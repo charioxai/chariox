@@ -626,7 +626,7 @@ impl KernelRuntimeState {
 
 fn machine_label(config: &crate::config::DaemonConfig) -> String {
     config
-        .host_machine_alias
+        .machine_name()
         .as_deref()
         .map(str::trim)
         .filter(|alias| !alias.is_empty())

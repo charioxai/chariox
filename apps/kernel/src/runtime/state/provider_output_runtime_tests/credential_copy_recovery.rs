@@ -134,7 +134,7 @@ async fn run_case(recovery: RecoveryCase) {
     #[cfg(test)]
     let _env = crate::env_lock::lock();
     let mut config = crate::config::DaemonConfig::for_tests();
-    config.host_machine_alias = Some("fixture-copy-worker".to_string());
+    config.machine_name_for_tests = Some("fixture-copy-worker".to_string());
     if relaunch_stall {
         config.provider_runtime_init_delay_ms = 65_000;
     }
