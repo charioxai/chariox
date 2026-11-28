@@ -27,7 +27,7 @@ pub(crate) fn provider_batch(
     let mut turn = TurnUsage {
         session_id: session_id.into(),
         agent_id: agent_id.into(),
-        parent_agent_id: agent.controlled_by_metaagent_id().map(str::to_string),
+        parent_agent_id: agent.parent_agent_id().map(str::to_string),
         prompt_id: prompt.id().into(),
         provider_run_id: provider_run_id.into(),
         provider: run.provider().into(),
