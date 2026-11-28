@@ -497,6 +497,29 @@ impl DaemonConfig {
         Ok(())
     }
 
+    /// Validate the complete no-ask transition before its single private-file replacement.
+    pub(crate) fn apply_no_ask_settings(
+        &mut self,
+        changes: Vec<(&'static str, Option<String>)>,
+    ) -> Result<(), DaemonError> {
+        let mut candidate = self.user_config.clone();
+        for (path, value) in changes {
+            if !matches!(path, "agents.offload_classes" | "agents.offload_max_machines" | "agents.offload_daily_cap_micros") {
+                return Err(DaemonError::InvalidConfig {
+                    field: "agents",
+                    message: "expected a no-ask limit setting",
+                });
+            }
+            match value {
+                Some(value) => candidate.set_value(path, value)?,
+                None => candidate.unset_value(path)?,
+            }
+        }
+        persist_user_config(&self.user_config_path, &candidate)?;
+        self.user_config = candidate;
+        Ok(())
+    }
+
     pub fn user_config_schema() -> Vec<UserConfigSchemaEntry> {
         user_config_schema::entries()
     }

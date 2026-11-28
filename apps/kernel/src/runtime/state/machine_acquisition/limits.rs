@@ -347,16 +347,7 @@ impl KernelRuntimeState {
                 {
                     return Err(stale_settings());
                 }
-                for (path, value) in changes {
-                    match value {
-                        Some(value) => {
-                            app.set_user_config_value(path, value)?;
-                        }
-                        None => {
-                            app.unset_user_config_value(path)?;
-                        }
-                    }
-                }
+                app.apply_no_ask_settings(changes)?;
                 Ok(app.config().clone())
             })
             .await?;

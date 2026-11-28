@@ -870,3 +870,98 @@ fn named_limit_refusals_keep_the_exact_amount_without_floating_point_rounding() 
     assert_eq!(limits::amount_text(15_010_000,"EUR"),"15.01 EUR");
     assert_eq!(limits::amount_text(u64::MAX,"EUR"),"18446744073709.551615 EUR");
 }
+
+
+#[tokio::test]
+async fn a_no_ask_write_failure_preserves_live_projection_and_disk() {
+    let service = service(8, 10_000_000).await;
+    let settings = crate::config::UserAgentsConfig {
+        offload_classes: Some(vec!["small".into(), "big".into()]),
+        ..no_ask(Some(4), Some(9_000_000))
+    };
+    let (state, token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), settings).await;
+    let initial_projection = state.owned.config_projection.snapshot();
+    let (path, before_live) = {
+        let mut app = state.app.lock().await;
+        // Seed this test kernel's own file through the ordinary successful settings path.
+        app.set_user_config_value("agents.offload_max_machines", "4").unwrap();
+        (app.config().user_config_path.clone(), app.config().user_config.clone())
+    };
+    // Keep the helper's synthetic connected-service projection after seeding its private file.
+    state.owned.config_projection.update(initial_projection);
+    let before_projection = state.owned.config_projection.snapshot().user_config;
+    let original = std::fs::read(&path).unwrap();
+    let saved = path.with_file_name("no-ask-original-config.toml");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let marker = path.join("OWNED_NO_ASK_WRITE_REFUSAL");
+    std::fs::write(&marker, b"synthetic no-ask persistence refusal").unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observe = seen.clone();
+    state.owned.config_projection.observe_updates(move |config| {
+        observe.lock().unwrap().push(config.user_config.clone());
+    });
+
+    let error = change(&state, &token, serde_json::json!({
+        "scope":"no_ask", "classes":["small"],
+        "machines_at_once":2, "spend_per_day_micros":4_000_000
+    })).await.unwrap_err();
+    assert!(matches!(error, DaemonError::LocalTransport { operation: "persist user config", .. }), "{error}");
+    assert_eq!(state.app.lock().await.config().user_config, before_live,
+        "a failed first write must not leave even the first planned class change live");
+    assert_eq!(state.owned.config_projection.snapshot().user_config, before_projection);
+    assert!(seen.lock().unwrap().is_empty(), "failed persistence publishes no projection");
+    assert_eq!(std::fs::read(&saved).unwrap(), original);
+    assert_eq!(std::fs::read(&marker).unwrap(), b"synthetic no-ask persistence refusal");
+    assert!(path.is_dir());
+    assert!(!std::fs::read_dir(path.parent().unwrap()).unwrap().any(|entry| {
+        let name = entry.unwrap().file_name();
+        name.to_string_lossy().starts_with(".chariox-private-")
+    }), "failed publication leaves no temporary config file");
+    assert!(service.sets.lock().unwrap().is_empty());
+    no_card(&state, &room);
+    // Restore the private fixture's valid file for its normal teardown.
+    std::fs::remove_file(marker).unwrap();
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(saved, path).unwrap();
+}
+
+#[tokio::test]
+async fn a_combined_no_ask_write_publishes_only_the_complete_persisted_settings() {
+    let service = service(8, 10_000_000).await;
+    let settings = crate::config::UserAgentsConfig {
+        offload_classes: Some(vec!["small".into(), "big".into()]),
+        ..no_ask(Some(4), Some(9_000_000))
+    };
+    let (state, token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), settings).await;
+    let (path, mut expected) = {
+        let app = state.app.lock().await;
+        (app.config().user_config_path.clone(), app.config().user_config.clone())
+    };
+    expected.agents.offload_classes = Some(vec!["small".into()]);
+    expected.agents.offload_max_machines = Some(2);
+    expected.agents.offload_daily_cap_micros = Some(4_000_000);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observe = seen.clone();
+    state.owned.config_projection.observe_updates(move |config| {
+        observe.lock().unwrap().push(config.user_config.clone());
+    });
+
+    change(&state, &token, serde_json::json!({
+        "scope":"no_ask", "classes":["small"],
+        "machines_at_once":2, "spend_per_day_micros":4_000_000
+    })).await.unwrap();
+    assert_eq!(state.app.lock().await.config().user_config, expected);
+    assert_eq!(state.owned.config_projection.snapshot().user_config, expected);
+    let persisted: crate::config::CharioxUserConfig =
+        toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(persisted, expected, "the one persisted candidate contains every planned value and preserves unrelated settings");
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "success reaches configuration observers");
+    assert!(seen.iter().all(|config| config == &expected),
+        "no observer sees a prefix of the three-field transition");
+    assert!(service.sets.lock().unwrap().is_empty());
+    no_card(&state, &room);
+}

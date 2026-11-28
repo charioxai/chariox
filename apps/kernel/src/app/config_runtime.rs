@@ -84,6 +84,15 @@ impl DaemonApp {
         Ok(())
     }
 
+    pub(crate) fn apply_no_ask_settings(
+        &mut self,
+        changes: Vec<(&'static str, Option<String>)>,
+    ) -> Result<(), DaemonError> {
+        self.config.apply_no_ask_settings(changes)?;
+        self.config_projection.update(self.config.clone());
+        Ok(())
+    }
+
     pub(crate) fn set_user_config_value(
         &mut self,
         path: impl AsRef<str>,
