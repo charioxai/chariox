@@ -52,14 +52,15 @@ class SweAdmissionTests(unittest.TestCase):
             with self.subTest(status=status):
                 self.campaign({'status': status, 'cleanup_complete': True, 'usage': None}, True)
 
-    def test_second_invocation_archives_admission_failure_and_reruns_task(self):
+    def test_second_invocation_archives_started_solver_and_reruns_task(self):
         with tempfile.TemporaryDirectory(prefix='chariox-evals-rerun-') as directory:
             root = Path(directory); runtime = root / 'runtime'; runtime.mkdir()
             (runtime / 'eval-runtime.json').write_text(json.dumps({
                 'source_commit': 'a' * 40, 'kernel_sha256': 'b' * 64}))
             output = root / 'output'; workspaces = root / 'workspaces'
             outcomes = [{'status': 'failed', 'cleanup_complete': True, 'usage': None,
-                         'first_failing_seam': 'profile_link'},
+                         'session_id': 's', 'agent_id': 'a', 'prompt_id': 'p',
+                         'first_failing_seam': 'provider_stream'},
                         {'status': 'provider_failed', 'cleanup_complete': True, 'provider_turn_settled': True,
                          'session_id': 's', 'agent_id': 'a', 'prompt_id': 'p', 'usage': None}]
             def solve(command, **_):
@@ -87,6 +88,25 @@ class SweAdmissionTests(unittest.TestCase):
             self.assertEqual(len(list((workspaces / 'unsettled-attempts').rglob('edit'))), 1)
             self.assertFalse((workspaces / 'task' / 'edit').exists())
             self.assertEqual(json.loads((output / 'predictions.jsonl').read_text())['model_patch'], '')
+
+    def test_pre_prompt_retry_keeps_workspace_and_archives_attempt_evidence(self):
+        for status in ['failed', 'quota_exhausted']:
+            with self.subTest(status=status), tempfile.TemporaryDirectory(prefix='chariox-evals-preprompt-') as directory:
+                root = Path(directory)
+                result = root / 'task.json'
+                prediction = root / 'task.prediction.jsonl'
+                workspace = root / 'workspace'; workspace.mkdir()
+                edit = workspace / 'edit'; edit.write_text('preserved pre-prompt state')
+                result.write_text(json.dumps({'status': status, 'cleanup_complete': True,
+                                             'session_id': None, 'agent_id': None, 'prompt_id': None}))
+                result.with_suffix('.evidence').mkdir()
+                self.assertTrue(swe_campaign.archive_unsettled_attempt(result, prediction, workspace))
+                self.assertEqual(edit.read_text(), 'preserved pre-prompt state')
+                kind = 'quota-attempts' if status == 'quota_exhausted' else 'unsettled-attempts'
+                archived = list((root / kind).rglob('task.json'))
+                self.assertEqual(len(archived), 1)
+                self.assertTrue((archived[0].parent / 'task.evidence').is_dir())
+                self.assertFalse(result.exists())
 
     def test_admitted_settled_rejection_keeps_empty_prediction(self):
         # A settled provider rejection is a solver outcome, unlike admission failure.

@@ -695,6 +695,38 @@ impl<'a> RemoteLeaseRuntime<'a> {
         )))
     }
 
+    /// MP-08 / MP-10: a fresh receipt for an already active home prompt
+    /// accepts the replayed worker submission and binds its accounting prompt.
+    pub(crate) fn replay_and_accept_leased_prompt(
+        &mut self,
+        leased_agent_id: &str,
+        git_context: Option<&RemoteGitTurnContext>,
+        new_receipt: bool,
+    ) -> Result<Option<(String, PromptSubmissionOutcome)>, DaemonError> {
+        let replayed = self.replay_active_leased_prompt_submission(leased_agent_id, git_context)?;
+        if let (true, Some(context), Some((worker_provider_run_id, outcome))) =
+            (new_receipt, git_context, replayed.as_ref())
+        {
+            let (PromptSubmissionOutcome::Started { prompt }
+            | PromptSubmissionOutcome::Queued { prompt }) = outcome;
+            self.begin_leased_prompt_receipt(leased_agent_id, &context.home_prompt_id)?;
+            let mut record = self
+                .app
+                .worker_prompt_receipts
+                .get(leased_agent_id, &context.home_prompt_id)
+                .cloned()
+                .ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "accept replayed leased prompt",
+                    message: "worker prompt admission receipt is missing".to_string(),
+                })?;
+            record.receipt.phase = WorkerPromptReceiptPhase::Accepted;
+            record.receipt.worker_provider_run_id = Some(worker_provider_run_id.clone());
+            record.backing_prompt_id = Some(prompt.id().to_string());
+            self.app.worker_prompt_receipts.persist(record)?;
+        }
+        Ok(replayed)
+    }
+
     /// The worker refuses a leased prompt whose account cannot start work here
     /// definitively, before any launch or receipt fence, so the home fails the
     /// prompt with the reason instead of reconciling an uncertain delivery.

@@ -735,6 +735,7 @@ impl KernelRuntimeState {
         // change which waited for a background command took effect, whatever the turn does.
         // Every batch of the production pump and of the test wrapper is applied here.
         owned.announce_settings_taken_by_run(session_id, provider_run_id);
+        owned.record_provider_usage(session_id, provider_run_id, &poll_result)?;
         owned
             .provider_store
             .apply_structured_output_metadata(provider_run_id, &poll_result)?;

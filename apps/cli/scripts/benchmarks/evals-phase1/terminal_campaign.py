@@ -87,7 +87,8 @@ def resume_interrupted_campaign(campaign, identity, output):
         raise ValueError('MP-08 / MP-10: interrupted campaign identity/status differs')
     recorded = {Path(item['official_result']).relative_to(output / 'jobs').parts[0]
                 for kind in ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts'] for item in campaign.get(kind, [])}
-    if any(job.name not in recorded for job in (output / 'jobs').iterdir()):
+    jobs = output / 'jobs'
+    if jobs.exists() and any(job.name not in recorded for job in jobs.iterdir()):
         raise ValueError('MP-08 / MP-10 / MP-11: unrecorded Harbor job requires review')
     campaign.setdefault('interruptions', []).append({'failure_kind': campaign.pop('failure_kind'), 'finished_at': campaign.pop('finished_at', None)})
     campaign['status'] = 'running'

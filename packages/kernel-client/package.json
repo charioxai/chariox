@@ -105,6 +105,7 @@
     "./workspace-live-sync-mode": "./dist/workspace-live-sync-mode.js",
     "./kernel-unix-socket-path": "./dist/kernel-unix-socket-path.js",
     "./hidden-input": "./dist/hidden-input.js",
+    "./usage-report": "./dist/usage-report.js",
     "./room-workflows": "./dist/room-workflows.js",
     "./room-workflows-controller": "./dist/room-workflows-controller.js",
     "./browser-mirror": "./dist/browser-mirror.js",

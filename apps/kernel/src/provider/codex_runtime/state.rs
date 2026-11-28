@@ -50,6 +50,8 @@ pub struct CodexRuntimeState {
     pub(super) next_request_id: u64,
     pub(super) buffered_notifications: Vec<CodexNotification>,
     pub(super) active_turn_id: Option<String>,
+    pub(super) usage_total: Option<crate::usage_accounting::Usage>,
+    pub(super) usage_baseline: Option<crate::usage_accounting::Usage>,
     pub(crate) native_approval_origin: Option<crate::session::NativeInteractionOrigin>,
     pub(super) unavailable_workspace_sandbox:
         Option<super::super::codex_client::UnavailableWorkspaceSandbox>,
@@ -128,6 +130,8 @@ impl CodexRuntimeState {
             next_request_id,
             buffered_notifications: Vec::new(),
             active_turn_id: None,
+            usage_total: None,
+            usage_baseline: None,
             native_approval_origin: None,
             unavailable_workspace_sandbox: None,
             turn_tracker: CodexTurnTracker::default(),
@@ -149,12 +153,14 @@ impl CodexRuntimeState {
         socket: CodexSocket,
         next_request_id: u64,
     ) -> Self {
+        let usage_total = thread_id.is_none().then(crate::usage_accounting::Usage::zero);
         let mut state = Self::new(
             endpoint,
             thread_id.unwrap_or_default(),
             socket,
             next_request_id,
         );
+        state.usage_total = usage_total;
         state.thread_ready = false;
         state
     }

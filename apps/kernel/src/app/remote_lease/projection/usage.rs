@@ -31,7 +31,7 @@ impl RemoteLeaseRuntime<'_> {
                     r.receipt.execution_lease_id == leased.lease_id
                         && r.receipt.worker_provider_run_id.as_deref() == Some(run_id)
                 })
-                .and_then(|r| r.worker_prompt_id.clone())
+                .and_then(|r| r.backing_prompt_id.clone())
         } else {
             // A worker-native turn has no home admission receipt. Its active or
             // settled worker prompt remains the accounting identity.
