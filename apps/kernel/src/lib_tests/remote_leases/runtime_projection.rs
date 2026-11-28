@@ -1011,3 +1011,122 @@ fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
         before
     );
 }
+
+#[test]
+fn mp08_context_only_update_preserves_only_its_own_measured_prompt() {
+    let scratch = crate::test_support::TestTempDir::new("billing-context-receipt");
+    let store =
+        crate::history::OperationalHistoryStore::open(scratch.join("history.sqlite")).unwrap();
+    let mut agent = crate::agent::AgentInstance::new(
+        "agent",
+        "agent-ref",
+        "room",
+        None,
+        "claude",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(0, 0, 1, 1),
+    );
+    agent.set_parent_agent(Some(crate::agent::AgentRef::local("parent")));
+    let request =
+        LaunchProviderRequest::new("room", "claude", "claude", "default", "claude-sonnet-4-6")
+            .with_agent_id(agent.id());
+    let run = RuntimeProviderRun::new(
+        "run",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "context-receipt-fixture".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let first = crate::session::PromptQueueItem::new(
+        "first",
+        "attachment",
+        agent.id(),
+        "first",
+        crate::session::PromptStatus::Running,
+    );
+    let second = crate::session::PromptQueueItem::new(
+        "second",
+        "attachment",
+        agent.id(),
+        "second",
+        crate::session::PromptStatus::Running,
+    );
+    let usage = crate::usage_accounting::claude_usage(&serde_json::json!({
+        "input_tokens": 20, "output_tokens": 5, "cache_read_input_tokens": 6,
+        "cache_creation_input_tokens": 4,
+        "cache_creation": {"ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": 0},
+    }))
+    .unwrap();
+    store
+        .save_model_usage(
+            "room",
+            agent.id(),
+            first.id(),
+            run.id(),
+            "claude",
+            &[crate::provider::ModelTurnUsage {
+                model: "claude-sonnet-4-6".into(),
+                tokens: crate::provider::ModelTokenCounts {
+                    input_tokens: 30,
+                    output_tokens: 5,
+                    cached_input_tokens: 6,
+                    cache_write_input_tokens: 4,
+                },
+            }],
+        )
+        .unwrap();
+    let measured = crate::provider::ProviderPromptSignalBatch {
+        resolved_model: Some("claude-sonnet-4-6".into()),
+        resolved_usage: Some(crate::provider::ProviderRunTokenUsage {
+            accounting: Some(usage),
+            turn_accounting: Some(usage),
+            ..Default::default()
+        }),
+        prompt_completed: true,
+        ..Default::default()
+    };
+    crate::usage_accounting::record::provider_batch(&store, &run, &agent, &first, &measured)
+        .unwrap();
+    let before = crate::usage_accounting::report::latest(&store, "room", first.id(), run.id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.usage, Some(usage));
+    assert_eq!(before.parent_agent_id.as_deref(), Some("parent"));
+    let context = crate::provider::ProviderPromptSignalBatch {
+        resolved_usage: Some(crate::provider::ProviderRunTokenUsage {
+            accounting: Some(usage),
+            turn_accounting: None,
+            context_tokens: Some(12),
+            context_window: Some(1_000_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    crate::usage_accounting::record::provider_batch(&store, &run, &agent, &first, &context)
+        .unwrap();
+    assert_eq!(
+        crate::usage_accounting::report::latest(&store, "room", first.id(), run.id())
+            .unwrap()
+            .unwrap(),
+        before,
+        "context without new turn authority preserves the exact measured prompt receipt"
+    );
+    crate::usage_accounting::record::provider_batch(&store, &run, &agent, &second, &context)
+        .unwrap();
+    let successor = crate::usage_accounting::report::latest(&store, "room", second.id(), run.id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(successor.usage, None);
+    assert_eq!(successor.api_equivalent_nanodollars, None);
+    assert_eq!(successor.parent_agent_id.as_deref(), Some("parent"));
+}

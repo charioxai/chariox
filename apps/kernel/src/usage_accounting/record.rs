@@ -39,11 +39,15 @@ pub(crate) fn provider_batch(
             || batch.terminal_failure.is_some()
             || previous.as_ref().is_some_and(|t| t.completed),
         usage: match counters {
-            Some(u) => u.turn_accounting,
+            Some(u) => u
+                .turn_accounting
+                .or_else(|| previous.as_ref().and_then(|t| t.usage)),
             None => previous.as_ref().and_then(|t| t.usage),
         },
         provider_counters: match counters {
-            Some(u) => u.accounting,
+            Some(u) => u
+                .accounting
+                .or_else(|| previous.as_ref().and_then(|t| t.provider_counters)),
             None => previous.as_ref().and_then(|t| t.provider_counters),
         },
         api_equivalent_nanodollars: None,
