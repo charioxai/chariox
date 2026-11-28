@@ -4,9 +4,16 @@ use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Point {
+    Admission,
+    Publication,
+}
+
 struct Hook {
     path: PathBuf,
     id: Uuid,
+    point: Point,
     reached: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
 }
@@ -35,6 +42,14 @@ impl Drop for Pause {
 }
 
 pub(super) fn pause(path: &Path, id: Uuid) -> Pause {
+    at(path, id, Point::Admission)
+}
+
+pub(super) fn before_publication(path: &Path, id: Uuid) -> Pause {
+    at(path, id, Point::Publication)
+}
+
+fn at(path: &Path, id: Uuid, point: Point) -> Pause {
     let (reached, observed) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let mut hook = HOOK.lock().unwrap();
@@ -42,6 +57,7 @@ pub(super) fn pause(path: &Path, id: Uuid) -> Pause {
     *hook = Some(Hook {
         path: path.to_path_buf(),
         id,
+        point,
         reached,
         release: released,
     });
@@ -53,11 +69,19 @@ pub(super) fn pause(path: &Path, id: Uuid) -> Pause {
 }
 
 pub(super) fn after_admission(path: &Path, id: Option<Uuid>) {
+    reached(path, id, Point::Admission);
+}
+
+pub(super) fn at_publication(path: &Path, id: Option<Uuid>) {
+    reached(path, id, Point::Publication);
+}
+
+fn reached(path: &Path, id: Option<Uuid>, point: Point) {
     let hook = {
         let mut hook = HOOK.lock().unwrap();
         if hook
             .as_ref()
-            .is_some_and(|hook| hook.path == path && Some(hook.id) == id)
+            .is_some_and(|hook| hook.path == path && Some(hook.id) == id && hook.point == point)
         {
             hook.take()
         } else {

@@ -29,6 +29,7 @@ const PARTIAL_SUFFIX: &str = ".chariox-partial";
 const TURN_WAIT: Duration = Duration::from_secs(30);
 const TURN_POLL: Duration = Duration::from_millis(2);
 
+mod staging_locks;
 #[cfg(test)]
 mod test_write_pause;
 mod upload_attempts;
@@ -440,6 +441,9 @@ fn open_staging(
     if !trusted_staging(&metadata) {
         return Err(untrusted());
     }
+    if upload_id.is_some_and(|id| !upload_attempts::matches(partial, id, &metadata)) {
+        return Err(upload_changed(path));
+    }
     if metadata.len() != offset {
         return Err(offset_mismatch(path, metadata.len()));
     }
@@ -620,6 +624,12 @@ pub(crate) fn write_at(
         ));
     }
     wait_for_turn(&partial, path, chunk.offset, chunk.upload_id)?;
+    // A fresh opener replaces the inode. Coordinate its name with older writers
+    // through publication and cleanup, after any wait for the offset-zero opener.
+    let staging_lock = staging_locks::for_path(&partial);
+    let _staging = staging_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let mut file = open_staging(&partial, path, chunk.offset, chunk.upload_id)?;
     #[cfg(test)]
     test_write_pause::after_admission(&partial, chunk.upload_id);
@@ -642,6 +652,8 @@ pub(crate) fn write_at(
             sha256: None,
         });
     }
+    #[cfg(test)]
+    test_write_pause::at_publication(&partial, chunk.upload_id);
     let sha256 = publish(&file, &partial, path, chunk.overwrite, chunk.sha256)?;
     // Published: this upload is over. A refused publish keeps its staged bytes, so it stays known.
     upload_attempts::forget(&partial, chunk.upload_id);
@@ -661,6 +673,10 @@ pub(crate) fn staged_bytes(staging: &Path) -> u64 {
 
 /// Drops the staging file `staging` of an unfinished upload.
 pub(crate) fn discard_staging(staging: &Path) {
+    let staging_lock = staging_locks::for_path(staging);
+    let _staging = staging_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     upload_attempts::forget(staging, None);
     let _ = std::fs::remove_file(staging);
 }
@@ -1111,7 +1127,47 @@ mod tests {
             original_result.is_ok(),
             "the admitted original chunk finishes first"
         );
-        assert_eq!(code(resumed_result.unwrap_err()), "file_offset_mismatch");
+        assert_eq!(code(resumed_result.unwrap_err()), "file_upload_changed");
+    }
+
+    #[test]
+    fn a_fresh_opener_waits_for_an_older_hash_mismatch_cleanup() {
+        let dir = scratch();
+        let target = dir.join("hash-cleanup.bin");
+        let first = chunk(&target, 0, b"abc", 6, Some("wrong"));
+        write(&first).unwrap();
+        let original_id = first.upload_id;
+        let mut last = chunk(&target, 3, b"def", 6, Some("wrong"));
+        last.upload_id = original_id;
+        let mut fresh = chunk(&target, 0, b"xy", 4, None);
+        fresh.upload_id = uuid::Uuid::new_v4();
+        let fresh_id = fresh.upload_id;
+        let (old_result, fresh_result, acknowledged_while_old_finishing) =
+            std::thread::scope(|scope| {
+                let pause = test_write_pause::before_publication(&partial_of(&target), original_id);
+                let old = scope.spawn(move || write(&last));
+                pause.wait_until_admitted();
+                let (done, completed) = std::sync::mpsc::channel();
+                let opener = scope.spawn(move || {
+                    let result = write(&fresh);
+                    let _ = done.send(());
+                    result
+                });
+                let premature = completed.recv_timeout(Duration::from_secs(3)).is_ok();
+                drop(pause);
+                (old.join().unwrap(), opener.join().unwrap(), premature)
+            });
+        assert_eq!(code(old_result.unwrap_err()), "file_hash_mismatch");
+        assert_eq!(written(fresh_result.unwrap()).0, 2);
+        assert!(
+            !acknowledged_while_old_finishing,
+            "a fresh opener must wait until the older publication and cleanup settle"
+        );
+        assert_eq!(std::fs::read(partial_of(&target)).unwrap(), b"xy");
+        let mut finish = chunk(&target, 2, b"zz", 4, None);
+        finish.upload_id = fresh_id;
+        assert!(written(write(&finish).unwrap()).1);
+        assert_eq!(std::fs::read(&target).unwrap(), b"xyzz");
     }
 
     #[test]

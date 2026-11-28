@@ -603,3 +603,100 @@ async fn an_external_answer_cancels_the_dialog_on_the_get_that_offered_it() {
         "a replacement GET does not cancel a request it never offered"
     );
 }
+
+#[tokio::test]
+async fn a_cancelled_dialog_stays_dismissed_when_its_get_disconnects_during_the_post() {
+    use crate::transport::mcp_server::terminal_pane_test_pause::{pause, Point};
+    let terminal = Arc::new(terminal().await);
+    let mut original = terminal.stream().await;
+    let _resolved = terminal
+        .raise(question("cancel-disconnect", &terminal.agent_id))
+        .await;
+    let dialog = next_message(&mut original, "elicitation/create", Duration::from_secs(3))
+        .await
+        .expect("the original GET offers the dialog");
+    let mut paused = pause(dialog["id"].as_str().unwrap(), Point::AnswerTaken);
+    let posting = terminal.clone();
+    let post = tokio::spawn(async move {
+        posting
+            .http(
+                Method::POST,
+                json!({"jsonrpc":"2.0","id":dialog["id"],
+            "result":{"action":"cancel"}})
+                .to_string(),
+            )
+            .await
+    });
+    paused.reached().await;
+    drop(original);
+    let mut replacement = terminal.stream().await;
+    let reopened = next_message(
+        &mut replacement,
+        "elicitation/create",
+        Duration::from_millis(2500),
+    )
+    .await;
+    drop(paused);
+    assert_eq!(post.await.unwrap().status(), hyper::StatusCode::ACCEPTED);
+    assert!(
+        reopened.is_none(),
+        "the consumed cancel dismisses the card before its offer is released"
+    );
+    assert_eq!(
+        terminal.feed().await.cards.len(),
+        1,
+        "cancel leaves the kernel card open"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_replacement_get_never_reopens_a_card_answered_in_another_client() {
+    use crate::transport::mcp_server::terminal_pane_test_pause::{pause, Point};
+    let terminal = Arc::new(terminal().await);
+    let mut original = terminal.stream().await;
+    let _resolved = terminal
+        .raise(question("answered-stale-feed", &terminal.agent_id))
+        .await;
+    let dialog = next_message(&mut original, "elicitation/create", Duration::from_secs(3))
+        .await
+        .expect("the original GET offers the dialog");
+    let mut paused = pause(&terminal.run_id, Point::FeedReadBehindOffer);
+    let connecting = terminal.clone();
+    let replacement = tokio::spawn(async move { connecting.stream().await });
+    paused.reached().await;
+    let request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+        session_id: terminal.session_id.clone(),
+        interaction_id: "answered-stale-feed".into(),
+        choice_id: "allow".into(),
+        custom_reply: None,
+        passkey: None,
+        passkey_remember_minutes: None,
+    });
+    let command = KernelCommand::from_local_request("web", None, None, &request);
+    terminal
+        .router
+        .dispatch(command, request)
+        .await
+        .expect("another client answers");
+    let cancelled = next_message(
+        &mut original,
+        "notifications/cancelled",
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("the owner GET cancels its visible dialog");
+    assert_eq!(cancelled["params"]["requestId"], dialog["id"]);
+    drop(paused);
+    let mut replacement = replacement.await.unwrap();
+    assert!(
+        next_message(
+            &mut replacement,
+            "elicitation/create",
+            Duration::from_millis(2500)
+        )
+        .await
+        .is_none(),
+        "an old feed cannot reoffer the settled card after the owner frees its slot"
+    );
+    assert!(terminal.feed().await.cards.is_empty());
+}

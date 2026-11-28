@@ -30,6 +30,8 @@ mod catalog_stream_tests;
 mod lean_tools;
 pub(crate) use lean_tools::LeanLoads;
 mod terminal_pane;
+#[cfg(test)]
+pub(crate) use terminal_pane::test_pause as terminal_pane_test_pause;
 mod tool_content;
 mod tool_loading;
 
