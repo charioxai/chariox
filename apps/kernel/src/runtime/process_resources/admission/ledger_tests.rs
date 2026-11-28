@@ -4936,6 +4936,10 @@ enum R9Output {
     ActiveAliases,
     Reassigned,
     PriorFiller,
+    PositionalSingle,
+    PositionalAliases,
+    MixedAppendAliases,
+    MixedAppendIndependent,
 }
 
 #[cfg(target_os = "linux")]
@@ -4949,11 +4953,22 @@ fn r9_progress_keeps_the_filler_visible(mode: R9Output) {
         R9Output::ActiveAliases => (1, "os.dup2(1,2)", ">", 8),
         R9Output::Reassigned => (2, "saved=fcntl.fcntl(1,fcntl.F_DUPFD_CLOEXEC,3)", ">", 8),
         R9Output::PriorFiller => (3, "os.dup2(1,2)", ">", 2),
+        R9Output::PositionalSingle => (4, "", ">", 2),
+        R9Output::PositionalAliases => (5, "os.dup2(1,2)", ">", 2),
+        R9Output::MixedAppendAliases => (6, "os.dup2(1,2)", ">>", 8),
+        R9Output::MixedAppendIndependent => (
+            7,
+            "other=os.open(os.path.join(sys.argv[1],\"status\"),os.O_WRONLY|os.O_APPEND); os.dup2(other,2); os.close(other)",
+            ">>",
+            8,
+        ),
     };
     let script = format!(
         r#"{DIE_WITH_PARENT}import os,fcntl,time
 {alias}
-os.write(1,b"x"*100); os.fsync(1)
+if {number} in (4,5): os.write(1,b"x"*(2*1024*1024))
+else: os.write(1,b"x"*100)
+os.fsync(1)
 with open(os.path.join(sys.argv[1],"ready.tmp"),"w") as f: f.write("ready")
 os.rename(os.path.join(sys.argv[1],"ready.tmp"),os.path.join(sys.argv[1],"ready"))
 end=time.monotonic()+15
@@ -4964,6 +4979,14 @@ for step in range(1,{last}+1):
  if {number}==2 and step==2:
   null=os.open("/dev/null",os.O_WRONLY); os.dup2(null,1); os.close(null)
  if {number}==3 and step==2: os.write(1,b"x"*(512*1024)); os.fsync(1)
+ if {number} in (4,5) and step==1:
+  before=os.lseek(1,0,os.SEEK_CUR)
+  assert os.pwrite(1,b"p"*(1024*1024),0)==1024*1024
+  assert os.lseek(1,0,os.SEEK_CUR)==before
+  os.write(1,b"a"*4096); os.fsync(1)
+ if {number}==6: os.write(1,b"a"*(20*1024)); os.fsync(1)
+ if {number}==7:
+  os.write(1,b"a"*(10*1024)); os.write(2,b"b"*(10*1024)); os.fsync(1)
  ack=os.path.join(sys.argv[1],"ack-"+str(step))
  with open(ack+".tmp","w") as f: f.write("ready")
  os.rename(ack+".tmp",ack)
@@ -4992,9 +5015,33 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
         .unwrap()
         .blocks();
     assert!(initial_blocks > 0);
+    let positional = matches!(
+        mode,
+        R9Output::PositionalSingle | R9Output::PositionalAliases
+    );
+    let mixed = matches!(
+        mode,
+        R9Output::MixedAppendAliases | R9Output::MixedAppendIndependent
+    );
+    let scale = if positional {
+        768
+    } else if mixed {
+        2560
+    } else {
+        1
+    };
+    let io_baseline = positional.then(|| super::disk_io(workload.pid("job") as u32).unwrap().1);
     let (entry, mut command, _) = stream_writer(1, 2, 600 * MIB);
     command.writes = 0;
-    let current = owner("agent", true, vec![command], vec![(1, entry)]);
+    let mut commands = vec![command];
+    let mut entries = vec![(1, entry)];
+    if positional {
+        let (filler, mut usage, _) = stream_writer(2, 1, 300 * MIB);
+        usage.writes = 0;
+        commands.push(usage);
+        entries.push((2, filler));
+    }
+    let current = owner("agent", true, commands, entries);
     let free = Arc::new(AtomicU64::new(10 * GIB));
     let volume = r6_volumes(&free);
     let mut growth = disk_use::WriteGrowth::default();
@@ -5006,11 +5053,29 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
             wait_for(&format!("ack-{step}"));
         }
         let at = match mode {
-            R9Output::PriorFiller => 1000 + step * 1000,
+            R9Output::PriorFiller | R9Output::PositionalSingle | R9Output::PositionalAliases => {
+                1000 + step * 1000
+            }
             R9Output::ActiveAliases => 1000 + (step / 2) * 500,
             _ => 1000 + step * 250,
         };
-        let written = if mode == R9Output::PriorFiller {
+        let io_delta = io_baseline.map(|before| {
+            super::disk_io(workload.pid("job") as u32)
+                .unwrap()
+                .1
+                .saturating_sub(before)
+        });
+        if positional && step == 1 {
+            assert!(
+                io_delta.unwrap() >= MIB,
+                "positional overwrite was not charged to the sampled command"
+            );
+        }
+        let written = if let Some(bytes) = io_delta {
+            bytes * scale
+        } else if mixed {
+            step * (30 + 20) * 1024 * scale
+        } else if mode == R9Output::PriorFiller {
             match step {
                 0 => 0,
                 1 => 550 * MIB,
@@ -5028,7 +5093,18 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
         assert!(!outputs.is_empty(), "redirected stream was not sampled");
         receiving |= outputs.iter().any(|output| output.receiving);
         for output in &mut outputs {
-            // Keep real descriptor attribution; only volume identity is synthetic.
+            // Descriptor attribution is real; volume identity and byte scale are synthetic.
+            output.written *= scale;
+            output.rate *= scale;
+            for value in output.written_by_inode.values_mut() {
+                *value *= scale;
+            }
+            for value in output.position_written_by_inode.values_mut() {
+                *value *= scale;
+            }
+            for value in output.stream_upper_by_inode.values_mut() {
+                *value *= scale;
+            }
             output.id = 2;
             output.path = "/log/status".into();
         }
@@ -5037,6 +5113,11 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
             observation.samples = vec![write_sample(1, at)];
             observation.commands[0].writes = written;
             observation.disk_writes.insert(1, outputs);
+            if positional {
+                observation.samples.push(write_sample(2, at));
+                observation.commands[1].writes = step * 300 * MIB;
+                observation.disk_writes.get_mut(&2).unwrap()[0].written = step * 300 * MIB;
+            }
         }
         if step == last {
             free.store(GIB, Ordering::SeqCst);
@@ -5052,7 +5133,11 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
             .map(|(pid, _)| pid)
             .collect::<Vec<_>>();
         if step == last {
-            assert_eq!(chosen, vec![1], "progress output hid the scratch filler");
+            assert_eq!(
+                chosen,
+                vec![if positional { 2 } else { 1 }],
+                "progress output hid or displaced the scratch filler"
+            );
             assert!(!receiving, "a saved stream alias became a receiver");
             if mode == R9Output::PriorFiller {
                 assert_eq!(
@@ -5063,6 +5148,20 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
                         .rate_at(at),
                     275 * MIB,
                     "a conservative stream bound debited earlier confirmed filler bytes"
+                );
+            } else if positional {
+                let status = std::fs::metadata(workload.dir.join("status")).unwrap();
+                assert_eq!(status.len(), 2 * MIB + 4096);
+                assert!(
+                    status.blocks().saturating_sub(initial_blocks) * 512 < MIB,
+                    "the overwrite was not inside preallocated blocks"
+                );
+            } else if mixed {
+                assert_eq!(
+                    std::fs::metadata(workload.dir.join("status"))
+                        .unwrap()
+                        .len(),
+                    100 + last * 20 * 1024
                 );
             } else {
                 assert_eq!(
@@ -5103,4 +5202,28 @@ fn r9_saved_stream_role_survives_stdout_reassignment() {
 #[test]
 fn r9_conservative_stream_bounds_preserve_earlier_filler_history() {
     r9_progress_keeps_the_filler_visible(R9Output::PriorFiller);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn r10_positional_writes_through_duplicated_streams_never_stop_the_healthy_logger() {
+    r9_progress_keeps_the_filler_visible(R9Output::PositionalAliases);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn r10_positional_writes_through_one_stream_never_stop_the_healthy_logger() {
+    r9_progress_keeps_the_filler_visible(R9Output::PositionalSingle);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn r10_substantial_shared_append_counts_once_and_stops_the_scratch_filler() {
+    r9_progress_keeps_the_filler_visible(R9Output::MixedAppendAliases);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn r10_substantial_independent_appends_keep_the_scratch_filler_visible() {
+    r9_progress_keeps_the_filler_visible(R9Output::MixedAppendIndependent);
 }
