@@ -338,7 +338,8 @@ impl KernelRuntimeState {
         expected: crate::config::UserAgentsConfig,
         changes: Vec<(&'static str, Option<String>)>,
     ) -> Result<(), DaemonError> {
-        let config = self
+        let projection = self.owned.config_projection.clone();
+        let publication = self
             .with_authorized_app_side_effect(move |app| {
                 let now = &app.config().user_config.agents;
                 if now.offload_classes != expected.offload_classes
@@ -347,12 +348,12 @@ impl KernelRuntimeState {
                 {
                     return Err(stale_settings());
                 }
-                app.apply_no_ask_settings(changes)?;
-                Ok(app.config().clone())
+                app.apply_no_ask_settings(changes, &projection)
             })
             .await?;
-        self.owned.config_projection.update(config);
-        Ok(())
+        // Publication happened under the app lock, once for aliased stores.
+        // Return only the commit outcome; never replay a full config after unlocking.
+        crate::config::finish_no_ask_publication(publication)
     }
 }
 

@@ -101,6 +101,17 @@ impl KernelRuntimeState {
         path: String,
         value: String,
     ) -> Result<crate::config::DaemonConfig, DaemonError> {
+        if let Some(no_ask_path) = crate::config::no_ask_setting_path(&path) {
+            let projection = self.owned.config_projection.clone();
+            let (config, publication) = self.with_authorized_app_side_effect(move |app| {
+                let publication = app.apply_no_ask_settings(
+                    vec![(no_ask_path, Some(value))], &projection,
+                )?;
+                Ok((app.config().clone(), publication))
+            }).await?;
+            crate::config::finish_no_ask_publication(publication)?;
+            return Ok(config);
+        }
         let config = self
             .with_authorized_app_side_effect(move |app| {
                 app.set_user_config_value(path, value)?;
@@ -115,6 +126,17 @@ impl KernelRuntimeState {
         &self,
         path: String,
     ) -> Result<crate::config::DaemonConfig, DaemonError> {
+        if let Some(no_ask_path) = crate::config::no_ask_setting_path(&path) {
+            let projection = self.owned.config_projection.clone();
+            let (config, publication) = self.with_authorized_app_side_effect(move |app| {
+                let publication = app.apply_no_ask_settings(
+                    vec![(no_ask_path, None)], &projection,
+                )?;
+                Ok((app.config().clone(), publication))
+            }).await?;
+            crate::config::finish_no_ask_publication(publication)?;
+            return Ok(config);
+        }
         let config = self
             .with_authorized_app_side_effect(move |app| {
                 app.unset_user_config_value(path)?;
