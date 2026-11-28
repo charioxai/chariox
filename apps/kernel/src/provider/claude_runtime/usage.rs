@@ -40,7 +40,12 @@ pub(super) fn apply_claude_usage_capture(
         merge_claude_account_usage(&mut batch.account_usage, snapshot);
     }
     if let Some((used, limit)) = claude_status_line_context_usage(&value) {
-        let mut usage = batch.resolved_usage.unwrap_or_else(|| run.usage());
+        let mut usage = batch.resolved_usage.unwrap_or_else(|| {
+            let mut usage = run.usage();
+            // A context snapshot observes this prompt, not the preceding turn's bill.
+            usage.turn_accounting = None;
+            usage
+        });
         usage.context_tokens = Some(used);
         usage.context_window = Some(limit);
         state.last_context_tokens = Some(used);
