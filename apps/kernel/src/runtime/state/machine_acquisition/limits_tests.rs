@@ -266,7 +266,7 @@ fn named_window(state: &KernelRuntimeState, room: &str, text: &str) -> String {
     let prompt = if let Some(prompt) = state.owned.prompt_state_owner.active_prompt_for_agent(&session, &agent) {
         prompt
     } else {
-        let attachment = state.attachment_store.list_session_attachment_ids(room)
+        let attachment = state.owned.attachment_store.list_session_attachment_ids(room)
             .into_iter().next().expect("the fixture has an attachment");
         let pending = crate::session::PromptQueueItem::new(
             "limits-owner-task", &attachment, &agent, "change the named limits", crate::session::PromptStatus::Queued,
@@ -842,7 +842,7 @@ async fn a_named_no_ask_raise_never_overwrites_a_newer_owner_setting() {
     let mut context=std::task::Context::from_waker(std::task::Waker::noop());
     assert!(change.as_mut().poll(&mut context).is_pending(),"the planned write waits on the app mutex");
     // The owner's normal app settings entry writes under its held mutex; no raw store or hook.
-    held.set_user_config_value("agents.offload_max_machines","1".into()).unwrap();
+    held.set_user_config_value("agents.offload_max_machines","1").unwrap();
     let owner_config=held.config().clone(); drop(held); state.owned.config_projection.update(owner_config);
     let error=change.await.unwrap_err().to_string();
     assert!(error.contains("changed while this was open"),"{error}");
