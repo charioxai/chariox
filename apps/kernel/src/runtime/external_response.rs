@@ -425,7 +425,6 @@ response_policies! {
         ProviderAccountProfileRemoved,
         ProviderAccountProfileDataDeleted,
         ProviderAccountCredentialStored,
-        ProviderAccountCopyWaiting,
         ProviderAccountCopied,
         ProviderAccountCopyWaiting,
         ProviderAccountCopyOffers,
