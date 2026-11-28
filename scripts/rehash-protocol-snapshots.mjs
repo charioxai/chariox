@@ -53,6 +53,10 @@ export function hashModules() {
 function runTests(modules) {
   const result = spawnSync('cargo', ['test', '-q', '-p', 'chariox-kernel', '--lib', '--', ...modules], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'pipe'] })
   if (result.error) throw result.error
+  if (result.status !== 0) {
+    process.stdout.write(result.stdout)
+    process.stderr.write(result.stderr)
+  }
   return { status: result.status, output: `${result.stdout}\n${result.stderr}` }
 }
 
