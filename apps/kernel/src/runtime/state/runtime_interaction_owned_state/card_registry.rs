@@ -4,6 +4,7 @@ use super::*;
 use crate::session::{RuntimeInteraction, RuntimeSession};
 
 mod live_room_interaction;
+mod machine_acquisition;
 pub(crate) use live_room_interaction::LiveRoomInteraction;
 
 #[derive(Clone, Copy, Debug)]

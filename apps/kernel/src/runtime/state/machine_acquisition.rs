@@ -8,8 +8,7 @@ use crate::local::{
 };
 use crate::runtime::command::KernelCommand;
 use crate::session::{
-    MachineApprovalReceipt, MachineApprovalReceiptState, RuntimeInteraction,
-    RuntimeInteractionChoice, RuntimeInteractionChoiceStyle,
+    MachineApprovalReceipt, MachineApprovalReceiptState,
 };
 use sha2::Digest;
 
@@ -278,25 +277,6 @@ impl KernelRuntimeState {
             Some(reason) => format!("{description} Asked because {reason}."),
             None => description,
         };
-        // The person sees how full the account is before they say yes.
-        let description = match capability.and_then(|c| c.account_machines) {
-            Some(machines) => format!("{description} The account has {}.", machines.in_use_text()),
-            None => description,
-        };
-        let description = match capability.and_then(|c| c.account_spend.as_ref()) {
-            Some(spend) => format!("{description} {}.", spend.spent_today_text()),
-            None => description,
-        };
-        let description = match request {
-            ControlPlaneRequest::Acquire {
-                timeout_s: Some(timeout_s),
-                ..
-            } => format!(
-                "{description} It stops by itself after {} minutes.",
-                timeout_s.saturating_add(59) / 60
-            ),
-            _ => description,
-        };
         // The owner tells the Room's agents apart by name, and decides on what the machine is for (row 257).
         let title = machine_request_title(
             agent.map(|agent| {
@@ -321,27 +301,20 @@ impl KernelRuntimeState {
                 .get(request_id)
                 .cloned(),
         );
-        let receipt_message = format!("{title} — {description}");
-        let mut interaction = RuntimeInteraction::for_kernel_operation(
-            &id,
-            &id,
-            title,
-            description,
-            vec![
-                RuntimeInteractionChoice::new(
-                    "approve",
-                    "Approve",
-                    "approve",
-                    Some(RuntimeInteractionChoiceStyle::Primary),
-                ),
-                RuntimeInteractionChoice::new(
-                    "deny",
-                    "Deny",
-                    "deny",
-                    Some(RuntimeInteractionChoiceStyle::Danger),
-                ),
-            ],
-        );
+        let timeout_s = match request {
+            ControlPlaneRequest::Acquire { timeout_s, .. } => *timeout_s,
+            _ => None,
+        };
+        let super::runtime_interaction_owned_state::InteractionRequest(kind, mut interaction) =
+            super::runtime_interaction_owned_state::InteractionRequest::machine_acquisition(
+                &id,
+                &title,
+                description,
+                capability.and_then(|capability| capability.account_machines),
+                capability.and_then(|capability| capability.account_spend.as_ref()),
+                timeout_s,
+            );
+        let receipt_message = format!("{title} — {}", interaction.message());
         if let Some(agent) = agent {
             interaction = interaction.with_related_agent_id(agent.into());
         }
@@ -350,7 +323,7 @@ impl KernelRuntimeState {
         }
         let receiver = self
             .create_kernel_operation_interaction(
-                crate::runtime::state::InteractionSurface::named("machine_acquisition"),
+                kind,
                 &room,
                 &owner,
                 interaction,
