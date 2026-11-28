@@ -436,6 +436,7 @@ response_policies! {
         RemoteJobPolicy,
         ProviderProcessesListed,
         ProviderProcessesTornDown,
+        SessionUsage,
         SessionHistoryOutline,
         SessionHistoryBlobContent,
         SessionHistoryBlobContents,
