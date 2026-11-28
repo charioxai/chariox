@@ -134,6 +134,7 @@ async fn run_case(recovery: RecoveryCase) {
     #[cfg(test)]
     let _env = crate::env_lock::lock();
     let mut config = crate::config::DaemonConfig::for_tests();
+    config.host_machine_alias = Some("fixture-copy-worker".to_string());
     if relaunch_stall {
         config.provider_runtime_init_delay_ms = 65_000;
     }
@@ -184,6 +185,21 @@ async fn run_case(recovery: RecoveryCase) {
         &copied.profile_id,
     )
     .unwrap();
+    let remembered = registry.get(owner, "codex", &copied.profile_id).unwrap();
+    let remembered_identity = Some("fixture@chariox.test".to_string());
+    let remembered_plan = Some("fixture-plan".to_string());
+    registry
+        .update_observation(
+            owner,
+            "codex",
+            &copied.profile_id,
+            crate::account_profile::ProviderAccountAuthState::Authenticated,
+            remembered_identity.clone(),
+            remembered_plan.clone(),
+            remembered.detected_provider_version,
+            Some(remembered.usage),
+        )
+        .unwrap();
     let target_environment = registry
         .resolve_environment(owner, "codex", &copied.profile_id)
         .unwrap();
@@ -332,11 +348,20 @@ async fn run_case(recovery: RecoveryCase) {
                 .get_session(session.id())
                 .unwrap();
             if let Some(interaction) = snapshot.active_interaction_for_agent(agent.id()) {
+                let recovering = runtime
+                    .owned
+                    .provider_account_profiles
+                    .get(owner, "codex", &copied.profile_id)
+                    .unwrap();
+                assert_eq!(recovering.identity_summary, remembered_identity);
+                assert_eq!(recovering.plan, remembered_plan);
+                assert_eq!(interaction.title(), Some("Sign in again on fixture-copy-worker"));
                 if sudo_recovery {
                     assert!(interaction.provider_login().is_some(), "already authorized recovery must open official login, not another Log in choice");
                     break;
                 }
-                assert_eq!(interaction.title(), Some("Log in to Codex on this machine"));
+                assert!(interaction.message().contains("Other machines are not affected"));
+                assert!(interaction.message().contains("fixture-copy-worker"));
                 assert_eq!(
                     runtime
                         .owned
@@ -364,12 +389,11 @@ async fn run_case(recovery: RecoveryCase) {
                 .session_store
                 .get_session(session.id())
                 .unwrap();
-            if let Some(login) = snapshot
-                .active_interaction_for_agent(agent.id())
-                .and_then(|i| i.provider_login())
-                .cloned()
-            {
-                break login;
+            if let Some(interaction) = snapshot.active_interaction_for_agent(agent.id()) {
+                if let Some(login) = interaction.provider_login().cloned() {
+                    assert_eq!(interaction.title(), Some("Sign in again on fixture-copy-worker"));
+                    break login;
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

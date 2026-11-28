@@ -57,6 +57,19 @@ pub(crate) fn oauth_renewal_evidence(error: &str) -> bool {
                 || error.contains("revoked")))
 }
 
+pub(crate) fn renewal_failure_reason(error: &str) -> &'static str {
+    let error = error.to_ascii_lowercase();
+    if error.contains("reused") || error.contains("already used") {
+        "another machine renewed this login first"
+    } else if error.contains("expired") {
+        "the saved login expired"
+    } else if error.contains("revoked") || error.contains("invalidated") {
+        "the login was signed out elsewhere"
+    } else {
+        "the provider no longer accepts the saved login"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
