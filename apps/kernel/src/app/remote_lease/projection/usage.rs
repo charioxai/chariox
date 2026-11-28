@@ -79,7 +79,7 @@ impl RemoteLeaseRuntime<'_> {
         let mut turn = TurnUsage {
             session_id: session.into(),
             agent_id: agent_id.into(),
-            parent_agent_id: agent.controlled_by_metaagent_id().map(str::to_string),
+            parent_agent_id: agent.parent_agent_id().map(str::to_string),
             prompt_id: prompt.into(),
             provider_run_id: run_id.into(),
             provider: agent.provider().into(),

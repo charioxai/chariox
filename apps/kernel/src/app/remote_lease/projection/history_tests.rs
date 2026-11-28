@@ -500,7 +500,7 @@ fn mp08_mp10_mp11_replay_accepted_receipt_binds_worker_prompt_usage() {
             app.durable_state.clone(),
         )
         .unwrap();
-    let receipt = app.worker_prompt_receipts.get(&leased.id, home_prompt).unwrap();
+    let receipt = app.worker_prompt_receipts.get(&leased.id, home_prompt).cloned().unwrap();
     assert_eq!(
         receipt.receipt.phase,
         crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
