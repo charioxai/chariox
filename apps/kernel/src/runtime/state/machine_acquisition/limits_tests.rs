@@ -959,9 +959,205 @@ async fn a_combined_no_ask_write_publishes_only_the_complete_persisted_settings(
         toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(persisted, expected, "the one persisted candidate contains every planned value and preserves unrelated settings");
     let seen = seen.lock().unwrap();
-    assert!(!seen.is_empty(), "success reaches configuration observers");
+    assert_eq!(seen.len(), 1, "one committed transition publishes once to the aliased app/owned store");
     assert!(seen.iter().all(|config| config == &expected),
         "no observer sees a prefix of the three-field transition");
+    assert!(service.sets.lock().unwrap().is_empty());
+    no_card(&state, &room);
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_no_ask_published_sync_failure_commits_live_and_both_projections_before_error() {
+    let service = service(8, 10_000_000).await;
+    let settings = crate::config::UserAgentsConfig {
+        offload_classes: Some(vec!["small".into(), "big".into()]),
+        ..no_ask(Some(4), Some(9_000_000))
+    };
+    let (state, token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), settings).await;
+    let initial_projection = state.owned.config_projection.snapshot();
+    let (path, app_projection, mut expected) = {
+        let mut app = state.app.lock().await;
+        app.set_user_config_value("agents.offload_max_machines", "4").unwrap();
+        // Per-instance cfg(test) stage control, consumed only after the real file rename.
+        app.test_fail_no_ask_directory_sync();
+        (app.config().user_config_path.clone(), app.config_projection_store(), app.config().user_config.clone())
+    };
+    state.owned.config_projection.update(initial_projection);
+    expected.agents.offload_classes = Some(vec!["small".into()]);
+    expected.agents.offload_max_machines = Some(2);
+    expected.agents.offload_daily_cap_micros = Some(4_000_000);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observe = seen.clone();
+    let observed_path = path.clone();
+    state.owned.config_projection.observe_updates(move |config| {
+        let disk: crate::config::CharioxUserConfig =
+            toml::from_str(&std::fs::read_to_string(&observed_path).unwrap()).unwrap();
+        observe.lock().unwrap().push((config.user_config.clone(), disk));
+    });
+    let error = change(&state, &token, serde_json::json!({
+        "scope":"no_ask", "classes":["small"],
+        "machines_at_once":2, "spend_per_day_micros":4_000_000
+    })).await.unwrap_err();
+    let persisted: crate::config::CharioxUserConfig =
+        toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(persisted, expected, "the real rename published all three values before the controlled sync error");
+    assert!(error.to_string().contains("controlled fixture directory-sync error"), "the first cause is retained: {error}");
+    assert!(matches!(&error, DaemonError::MachineRequest { code, .. }
+        if code == "config_published_durability_unconfirmed"), "{error}");
+    assert!(error.to_string().contains("were published"), "{error}");
+
+    let public = crate::transport::kernel_protocol::map_kernel_error(&error);
+    assert_eq!(public.code, "config_published_durability_unconfirmed");
+    assert!(!public.retryable, "do not advise an automatic retry of a committed write");
+    assert_eq!(state.app.lock().await.config().user_config, expected);
+    assert_eq!(app_projection.snapshot().user_config, expected);
+    assert_eq!(state.owned.config_projection.snapshot().user_config, expected);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "committed error still publishes exactly once");
+    assert!(seen.iter().all(|(projected, disk)| projected == &expected && disk == &expected),
+        "every projection publication follows the complete disk commit");
+    assert!(!std::fs::read_dir(path.parent().unwrap()).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().starts_with(".chariox-private-")
+    }));
+    assert!(service.sets.lock().unwrap().is_empty());
+    no_card(&state, &room);
+}
+
+#[tokio::test]
+async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Wake, Waker};
+    type Lower = Pin<Box<dyn Future<Output = ()> + Send>>;
+    struct OwnerLower {
+        future: std::sync::Mutex<Option<Lower>>,
+    }
+    impl OwnerLower {
+        fn poll_now(self: &Arc<Self>) {
+            let future = self.future.lock().unwrap().take();
+            let Some(mut future) = future else { return; };
+            let waker = Waker::from(self.clone());
+            if future.as_mut().poll(&mut Context::from_waker(&waker)) == Poll::Pending {
+                *self.future.lock().unwrap() = Some(future);
+            }
+        }
+    }
+    impl Wake for OwnerLower {
+        fn wake(self: Arc<Self>) { self.poll_now(); }
+        fn wake_by_ref(self: &Arc<Self>) { self.poll_now(); }
+    }
+    let service = service(8, 10_000_000).await;
+    let (state, token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2), None)).await;
+    named_window(&state, &room, "raise no-ask limits to 5 machines");
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let complete = done.clone();
+    let app = state.app.clone();
+    let lower = Arc::new(OwnerLower { future: std::sync::Mutex::new(Some(Box::pin(async move {
+        let mut app = app.lock().await;
+        // The owner's normal owned settings entry: actual persistence and projection, no raw store.
+        app.set_user_config_value("agents.offload_max_machines", "1").unwrap();
+        complete.store(true, std::sync::atomic::Ordering::SeqCst);
+    }))) });
+    let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observe = seen.clone();
+    state.owned.config_projection.observe_updates(move |config| {
+        let max = config.user_config.agents.offload_max_machines;
+        observe.lock().unwrap().push(max);
+        if max == Some(5) && !queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // Poll the real owner future while this publication holds the app mutex.
+            // Its actual mutex wake polls it at release, before the original caller can replay.
+            lower.poll_now();
+        }
+    });
+    change(&state, &token, serde_json::json!({"scope":"no_ask", "machines_at_once":5})).await.unwrap();
+    assert!(done.load(std::sync::atomic::Ordering::SeqCst), "the real owner lower must execute at app-lock release");
+    let (path, app_projection, live) = {
+        let app = state.app.lock().await;
+        (app.config().user_config_path.clone(), app.config_projection_store(), app.config().user_config.agents.offload_max_machines)
+    };
+    let disk: crate::config::CharioxUserConfig = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(live, Some(1));
+    assert_eq!(disk.agents.offload_max_machines, Some(1));
+    assert_eq!(app_projection.snapshot().user_config.agents.offload_max_machines, Some(1));
+    assert_eq!(state.owned.config_projection.snapshot().user_config.agents.offload_max_machines, Some(1),
+        "a lower owner cap cannot be replaced by the earlier higher snapshot");
+    assert_eq!(*seen.lock().unwrap(), vec![Some(5), Some(1)],
+        "exactly one publication per committed change; no stale higher-cap replay");
+    no_card(&state, &room);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn public_no_ask_settings_set_and_unset_keep_the_committed_error_and_single_publication() {
+    let service = service(8, 10_000_000).await;
+    let initial = crate::config::UserAgentsConfig {
+        offload_classes: Some(vec!["small".into(), "big".into()]),
+        ..no_ask(Some(4), Some(9_000_000))
+    };
+    let (state, _token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), initial).await;
+    let (path, app_projection, mut expected) = {
+        let mut app = state.app.lock().await;
+        app.test_fail_no_ask_directory_sync();
+        (app.config().user_config_path.clone(), app.config_projection_store(), app.config().user_config.clone())
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observe = seen.clone();
+    state.owned.config_projection.observe_updates(move |config| {
+        observe.lock().unwrap().push(config.user_config.clone());
+    });
+    let mut writes = 0;
+    for (key, value) in [
+        ("agents.offload_classes", "small"),
+        ("agents.offload_max_machines", "2"),
+        ("agents.offload_daily_cap_micros", "4000000"),
+    ] {
+        for unset in [false, true] {
+            let wire = if unset {
+                serde_json::json!({"UnsetUserConfigValue":{"path":key}})
+            } else {
+                serde_json::json!({"SetUserConfigValue":{"path":key,"value":value}})
+            };
+            let request: crate::local::LocalDaemonRequest = serde_json::from_value(wire).unwrap();
+            let command = crate::runtime::command::KernelCommand::from_local_request(
+                "controlled-no-ask-settings", None, None, &request,
+            );
+            let error = crate::runtime::user_config_executor::execute_user_config_request(
+                &state.owned.config_projection, &state, &command, request,
+            ).await.unwrap_err();
+            match key {
+                "agents.offload_classes" => expected.agents.offload_classes = if unset { None } else { Some(vec!["small".into()]) },
+                "agents.offload_max_machines" => expected.agents.offload_max_machines = if unset { None } else { Some(2) },
+                "agents.offload_daily_cap_micros" => expected.agents.offload_daily_cap_micros = if unset { None } else { Some(4_000_000) },
+                _ => unreachable!(),
+            }
+            let disk: crate::config::CharioxUserConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(disk, expected, "actual Set/Unset rename committed before the controlled directory-sync error");
+            assert!(error.to_string().contains("controlled fixture directory-sync error"), "{error}");
+            let public = crate::transport::kernel_protocol::map_kernel_error(&error);
+            assert_eq!(public.code, "config_published_durability_unconfirmed");
+            assert!(!public.retryable);
+            assert_eq!(state.app.lock().await.config().user_config, expected);
+            assert_eq!(app_projection.snapshot().user_config, expected);
+            assert_eq!(state.owned.config_projection.snapshot().user_config, expected);
+            writes += 1;
+            assert_eq!(seen.lock().unwrap().len(), writes, "one projection publication per actual public Settings mutation");
+            let read: crate::local::LocalDaemonRequest = serde_json::from_value(serde_json::json!({"GetUserConfig":null})).unwrap();
+            let command = crate::runtime::command::KernelCommand::from_local_request("reconcile-no-ask-settings", None, None, &read);
+            let response = crate::runtime::user_config_executor::execute_user_config_request(
+                &state.owned.config_projection, &state, &command, read,
+            ).await.unwrap();
+            let crate::local::LocalDaemonResponse::UserConfig { config, .. } = response else { panic!("a read confirms current settings"); };
+            assert_eq!(config, expected);
+            assert_eq!(seen.lock().unwrap().len(), writes, "reconciliation read performs no mutation/publication");
+        }
+    }
     assert!(service.sets.lock().unwrap().is_empty());
     no_card(&state, &room);
 }

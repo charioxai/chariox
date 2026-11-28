@@ -18,6 +18,55 @@ mod unix;
 #[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 
+/// An Err from the typed entry means the candidate was never published.
+/// Published-but-unsynced is a committed result that callers must reconcile explicitly.
+#[derive(Debug)]
+#[must_use = "a published candidate must be reflected in live state even if directory sync failed"]
+pub(crate) enum PrivateFilePublication {
+    Durable,
+    PublishedDurabilityUnconfirmed { source: io::Error },
+}
+
+impl PrivateFilePublication {
+    pub(super) fn require_durable(self) -> io::Result<()> {
+        match self {
+            Self::Durable => Ok(()),
+            Self::PublishedDurabilityUnconfirmed { source } => Err(source),
+        }
+    }
+}
+
+pub(super) fn write_private_file_publication(
+    path: &Path,
+    contents: &[u8],
+) -> io::Result<PrivateFilePublication> {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "private file has no parent")
+        })?;
+        fs::create_dir_all(parent)?;
+        unix::publish(path, parent, contents)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, contents);
+        // The ordinary Windows writer is in-place and cannot promise an unpublished Err.
+        Err(io::Error::new(io::ErrorKind::Unsupported,
+            "atomic no-ask settings publication requires the Unix private-file writer"))
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn write_private_file_with_directory_sync_error(
+    path: &Path,
+    contents: &[u8],
+) -> io::Result<PrivateFilePublication> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(parent)?;
+    unix::publish_with_directory_sync_error(path, parent, contents)
+}
+
 pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()

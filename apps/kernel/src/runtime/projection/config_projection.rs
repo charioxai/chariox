@@ -64,6 +64,10 @@ impl DaemonConfigProjectionStore {
         }
     }
 
+    pub(crate) fn is_same_store_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.config, &other.config)
+    }
+
     pub(crate) fn snapshot(&self) -> DaemonConfig {
         self.config
             .lock()
