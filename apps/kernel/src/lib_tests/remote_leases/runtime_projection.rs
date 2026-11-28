@@ -953,6 +953,9 @@ fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
         output_chunks: Vec::new(),
         notices: Vec::new(),
         completions: vec![RelayProjectedCompletion {
+            model_usage: Vec::new(),
+            background_notifications: Vec::new(),
+            failure: None,
             message_id: "usage-completion".into(),
             completed_at_ms: 1234,
             home_prompt_id: Some(prompt.id().into()),

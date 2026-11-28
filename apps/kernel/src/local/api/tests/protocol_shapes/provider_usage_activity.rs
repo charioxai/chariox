@@ -391,6 +391,7 @@ fn local_daemon_protocol_provider_run_usage_shape_is_versioned() {
         last_tokens: Some(8_900),
         context_tokens: Some(8_900),
         context_window: Some(128_000),
+        ..Default::default()
     });
 
     let response = LocalDaemonResponse::ProviderRun {
