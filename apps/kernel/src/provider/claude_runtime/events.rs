@@ -577,6 +577,10 @@ fn apply_result_message(
         state.last_context_window = Some(limit);
     }
     if let Some(mut usage) = value.get("usage").and_then(usage_from_value) {
+        usage.turn_accounting = value
+            .get("usage")
+            .and_then(crate::usage_accounting::claude_usage);
+        usage.accounting = usage.turn_accounting;
         // The result sums API calls. Preserve billing, replace only context.
         usage.context_tokens = state.last_context_tokens;
         usage.context_window = state.last_context_window;
@@ -902,6 +906,8 @@ fn usage_from_value(value: &Value) -> Option<ProviderRunTokenUsage> {
     let total = u64_field(value, "total_tokens")
         .unwrap_or_else(|| input + output + cache_create + cache_read);
     (total > 0).then_some(ProviderRunTokenUsage {
+        accounting: crate::usage_accounting::claude_usage(value),
+        turn_accounting: None,
         total_tokens: Some(total),
         last_tokens: Some(output),
         context_tokens: [
@@ -919,4 +925,141 @@ fn usage_from_value(value: &Value) -> Option<ProviderRunTokenUsage> {
 
 fn u64_field(value: &Value, field: &str) -> Option<u64> {
     value.get(field).and_then(Value::as_u64)
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn message_usage() -> Value {
+        json!({
+            "input_tokens": 7,
+            "output_tokens": 3,
+            "cache_creation_input_tokens": 2,
+            "cache_read_input_tokens": 3
+        })
+    }
+
+    #[test]
+    fn claude_stream_reports_measured_counters_without_turn_authority() {
+        let (mut state, mut batch) = super::super::tests::parser_state();
+        apply_claude_message(
+            "run-1",
+            &mut state,
+            json!({
+                "type": "stream_event",
+                "event": {"type": "message_start", "message": {"usage": message_usage()}}
+            }),
+            &mut batch,
+        );
+        let usage = batch.resolved_usage.unwrap();
+        let measured = usage
+            .accounting
+            .expect("official message counters are measured");
+        assert_eq!(measured.input, Some(12));
+        assert_eq!(measured.cached_input, Some(3));
+        assert_eq!(measured.cache_write, Some(2));
+        assert_eq!(measured.output, Some(3));
+        assert_eq!(usage.turn_accounting, None);
+        assert_eq!(usage.context_tokens, Some(12));
+    }
+
+    #[test]
+    fn claude_result_replaces_stream_counters_and_repeats_without_addition() {
+        let (mut state, mut batch) = super::super::tests::parser_state();
+        apply_claude_message(
+            "run-1",
+            &mut state,
+            json!({
+                "type": "stream_event",
+                "event": {"type": "message_start", "message": {"usage": message_usage()}}
+            }),
+            &mut batch,
+        );
+        let result = json!({
+            "type": "result", "subtype": "success", "result": "",
+            "usage": {
+                "input_tokens": 20, "output_tokens": 5,
+                "cache_creation_input_tokens": 4, "cache_read_input_tokens": 6
+            }
+        });
+        apply_claude_message("run-1", &mut state, result.clone(), &mut batch);
+        let usage = batch.resolved_usage.unwrap();
+        let measured = usage
+            .turn_accounting
+            .expect("result counters represent the whole turn");
+        assert_eq!(measured.input, Some(30));
+        assert_eq!(measured.cached_input, Some(6));
+        assert_eq!(measured.cache_write, Some(4));
+        assert_eq!(measured.output, Some(5));
+        assert_eq!(usage.accounting, Some(measured));
+        assert_eq!(usage.total_tokens, Some(35));
+        assert_eq!(usage.context_tokens, Some(12));
+        apply_claude_message("run-1", &mut state, result, &mut batch);
+        assert_eq!(batch.resolved_usage, Some(usage));
+    }
+
+    #[test]
+    fn claude_output_only_delta_keeps_context_without_inventing_accounting() {
+        let (mut state, mut batch) = super::super::tests::parser_state();
+        apply_claude_message(
+            "run-1",
+            &mut state,
+            json!({
+                "type": "stream_event",
+                "event": {"type": "message_start", "message": {"usage": message_usage()}}
+            }),
+            &mut batch,
+        );
+        apply_claude_message(
+            "run-1",
+            &mut state,
+            json!({
+                "type": "stream_event", "event": {
+                    "type": "message_delta", "usage": {"output_tokens": 4}
+                }
+            }),
+            &mut batch,
+        );
+        let usage = batch.resolved_usage.unwrap();
+        assert_eq!(usage.context_tokens, Some(12));
+        assert_eq!(usage.last_tokens, Some(4));
+        assert_eq!(usage.accounting, None);
+        assert_eq!(usage.turn_accounting, None);
+    }
+
+    #[test]
+    fn claude_incomplete_or_invalid_counters_do_not_invent_turn_accounting() {
+        let partial = usage_from_value(&json!({"input_tokens": 10, "output_tokens": 2})).unwrap();
+        let measured = partial
+            .accounting
+            .expect("reported categories remain visible");
+        assert_eq!(measured.input, None);
+        assert_eq!(measured.cached_input, None);
+        assert_eq!(measured.cache_write, None);
+        assert_eq!(measured.output, Some(2));
+        assert_eq!(partial.turn_accounting, None);
+        for counters in [
+            json!({"input_tokens": 10}),
+            json!({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": -1}),
+        ] {
+            let usage =
+                usage_from_value(&counters).expect("existing scalar counters remain visible");
+            assert_eq!(usage.accounting, None);
+            assert_eq!(usage.turn_accounting, None);
+            let (mut state, mut batch) = super::super::tests::parser_state();
+            apply_claude_message(
+                "run-1",
+                &mut state,
+                json!({
+                    "type": "result", "subtype": "success", "result": "", "usage": counters
+                }),
+                &mut batch,
+            );
+            let usage = batch.resolved_usage.unwrap();
+            assert_eq!(usage.accounting, None);
+            assert_eq!(usage.turn_accounting, None);
+        }
+    }
 }
