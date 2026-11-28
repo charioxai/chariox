@@ -69,7 +69,11 @@ impl ProviderAccountProfileRegistry {
             if value.len() > MAX_COPY_CREDENTIAL_BYTES {
                 return Err(failure("provider_account_copy_credential_too_large"));
             }
-            return Ok(ProviderAccountCopyCredential::new(value));
+            let credential = ProviderAccountCopyCredential::new(value);
+            // Persist source provenance before renewable bytes can leave this kernel.
+            // A lost handoff reply cannot prove that no other holder received them.
+            self.record_credential_issued(owner, &materialization)?;
+            return Ok(credential);
         }
         let selected =
             crate::provider::resolve_provider_account_credentials(config, owner, provider, &source)
