@@ -1,6 +1,7 @@
 use super::*;
 use crate::local::*;
 use crate::runtime::command::KernelCommand;
+use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
 
 fn fixture(
     automatic: bool,

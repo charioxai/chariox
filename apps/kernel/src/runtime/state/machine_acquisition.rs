@@ -8,7 +8,7 @@ use crate::local::{
 };
 use crate::runtime::command::KernelCommand;
 use crate::session::{
-    MachineApprovalReceipt, MachineApprovalReceiptState,
+    MachineApprovalReceipt, MachineApprovalReceiptState, RuntimeInteraction,
 };
 use sha2::Digest;
 
