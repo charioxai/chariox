@@ -297,4 +297,72 @@ pub(super) async fn check_native_copy(
         .file_name()
         .to_string_lossy()
         .starts_with(".account-copy-")));
+
+    // Exercise issuance through the real public copy entry, never a seeded vector.
+    let issued = source_profiles
+        .create_managed("local", "codex", "Renewable issuer")
+        .unwrap();
+    let sole = source_profiles
+        .create_managed("local", "codex", "Unrelated sole holder")
+        .unwrap();
+    let issued_environment = source_profiles
+        .resolve_environment("local", "codex", &issued.profile_id)
+        .unwrap();
+    let issued_auth = Path::new(&issued_environment["CODEX_HOME"]).join("auth.json");
+    let renewable = r#"{"tokens":{"access_token":"synthetic-issued-access","refresh_token":"synthetic-issued-refresh"}}"#;
+    std::fs::write(&issued_auth, renewable).unwrap();
+    source_profiles
+        .update_observation(
+            "local", "codex", &issued.profile_id,
+            ProviderAccountAuthState::Authenticated, None, None, None, None,
+        )
+        .unwrap();
+    assert!(!source_profiles.credential_is_shared("local", "codex", &issued.profile_id).unwrap());
+    assert!(!source_profiles.credential_is_shared("local", "codex", &sole.profile_id).unwrap());
+    // The official CLI fixture records any revocation: default source logout
+    // must take the local-discard path after the public copy has issued a login.
+    std::fs::write(&executable,
+        "#!/bin/sh\nif [ \"$1 $2\" = 'login status' ]; then [ -s \"$CODEX_HOME/auth.json\" ]; exit; fi\nif [ \"$1\" = logout ]; then : > \"$CODEX_HOME/issued-logout-called\"; rm -f \"$CODEX_HOME/auth.json\"; exit; fi\nexit 2\n",
+    ).unwrap();
+    let issued_request = serde_json::json!({"CopyProviderAccountToKernel": {
+        "provider":"codex", "account_profile":issued.profile_id,
+        "operation_id":"native-renewable-issued-copy",
+        "target_kernel_id":target.daemon_id,
+        "target_key_thumbprint":crate::runtime::terminal_pairings::public_key_thumbprint(&target.relay_public_key),
+        "replace":false
+    }});
+    assert!(request_as(source_router, issued_request.clone(), |caller| {
+        caller.user_id = Some("another-owner".into());
+    }).await.is_err(), "another owner cannot issue this source login");
+    assert!(!source_profiles.credential_is_shared("local", "codex", &issued.profile_id).unwrap());
+    let first_reply = source_request(source_router, issued_request.clone()).await.unwrap();
+    let copied_id = first_reply["ProviderAccountCopied"]["receipt"]["account_profile"].as_str().unwrap();
+    let copied_environment = target_profiles.resolve_environment("local", "codex", copied_id).unwrap();
+    let copied_auth = Path::new(&copied_environment["CODEX_HOME"]).join("auth.json");
+    assert_ne!(issued_environment["CODEX_HOME"], copied_environment["CODEX_HOME"]);
+    assert_eq!(std::fs::read_to_string(&copied_auth).unwrap(), renewable);
+    assert_eq!(std::fs::read_to_string(&issued_auth).unwrap(), renewable);
+    assert!(source_profiles.credential_is_shared("local", "codex", &issued.profile_id).unwrap(),
+        "the actual public export must record SOURCE issuance before handing off bytes");
+    assert!(!source_profiles.credential_is_shared("local", "codex", &sole.profile_id).unwrap());
+    assert!(source_profiles.credential_is_shared("another-owner", "codex", &issued.profile_id).is_err());
+    assert!(source_profiles.take_credential_copy_notice("local", "codex", &issued.profile_id, "issuer-machine").unwrap().is_none(),
+        "issuing a login is not a received-copy notice");
+    assert!(!first_reply.to_string().contains("synthetic-issued"));
+    // Simulate a lost first response by making the same public operation again.
+    assert_eq!(source_request(source_router, issued_request).await.unwrap(), first_reply);
+    let logged_out = source_request(source_router, serde_json::json!({"LogoutProvider": {
+        "provider":"codex", "account_profile":issued.profile_id, "end_everywhere":false
+    }})).await.unwrap();
+    assert_eq!(logged_out["ProviderLoggedOut"]["local_only"], true);
+    assert!(!issued_auth.exists(), "source logout discards only this holder's credential");
+    assert!(!issued_auth.parent().unwrap().join("issued-logout-called").exists(),
+        "shared source logout must not ask the provider to revoke the other holder");
+    assert_eq!(std::fs::read_to_string(&copied_auth).unwrap(), renewable,
+        "the receiver retains its independent installed login");
+    assert_eq!(source_profiles.get("local", "codex", &issued.profile_id).unwrap().auth_state,
+        ProviderAccountAuthState::NotConfigured);
+    assert!(source_profiles.credential_is_shared("local", "codex", &issued.profile_id).unwrap(),
+        "proven issuance survives a lost reply, retry and local source logout");
+    assert!(!source_profiles.credential_is_shared("local", "codex", &sole.profile_id).unwrap());
 }
