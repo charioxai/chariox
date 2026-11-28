@@ -1,10 +1,12 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { getSessionUsageRequest } from "./ipc-recall-requests.js"
 import { LOCAL_DAEMON_PROTOCOL_VERSION } from "./kernel-types.js"
 import { formatSessionUsage } from "./usage-report.js"
-test("MP-08 / MP-10 / MP-11: shared accounting request is bound to local448", () => {
-  assert.equal(LOCAL_DAEMON_PROTOCOL_VERSION, 448)
+test("MP-08 / MP-10 / MP-11: shared accounting request is bound to the current local protocol", () => {
+  const protocol = JSON.parse(readFileSync(new URL("../../../fixtures/protocol-versions.json", import.meta.url), "utf8"))
+  assert.equal(LOCAL_DAEMON_PROTOCOL_VERSION, protocol.local)
   assert.deepEqual(getSessionUsageRequest("s"), { GetSessionUsage: { session_id: "s" } })
 })
 test("MP-08 / MP-10 / MP-11: unavailable counters and price are explicit", () => {

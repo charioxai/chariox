@@ -135,7 +135,7 @@ pub use api::{
     GetRoomEnvironmentEventsRequest, GetRoomEnvironmentResourceInventoryRequest,
     GetRoomEnvironmentStateRequest, GetRoomEnvironmentTabAccessibilityRequest,
     GetRoomListSnapshotRequest, GetScriptRequest, GetSessionHistoryBlobContentRequest,
-    GetSessionHistoryBlobContentsRequest, GetSessionHistoryOutlineRequest, GetSessionStateRequest,
+    GetSessionHistoryBlobContentsRequest, GetSessionHistoryOutlineRequest, GetSessionStateRequest, GetSessionUsageRequest,
     GetSliceDisplayEndpointRequest, GetSliceLogsRequest, GetTerminalCommandCatalogRequest,
     GetUserConfigRequest, GetUserConfigSchemaRequest, GetWorkflowCodeArtifactRequest,
     GetWorkflowPublicationRequest, GetWorkflowRegistryEntryRequest, GetWorkflowRunRequest,

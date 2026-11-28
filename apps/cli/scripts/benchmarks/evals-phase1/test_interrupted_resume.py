@@ -28,6 +28,17 @@ class InterruptedResumeTests(unittest.TestCase):
         self.assertNotIn('failure_kind', result)
         self.assertNotIn('finished_at', result)
 
+    def test_interruption_before_first_job_resumes_without_jobs_directory(self):
+        output = self.output / 'before-first-job'
+        output.mkdir()
+        campaign = {**self.identity, 'status': 'blocked', 'failure_kind': 'RuntimeError',
+                    'finished_at': 10, 'tasks': []}
+        result = resume_interrupted_campaign(campaign, self.identity, output)
+        self.assertEqual(result['status'], 'running')
+        self.assertEqual(result['tasks'], [])
+        self.assertEqual(result['interruptions'], [{'failure_kind': 'RuntimeError', 'finished_at': 10}])
+        self.assertFalse((output / 'jobs').exists())
+
     def test_unaccounted_job_or_task_failure_forbids_resume(self):
         (self.output / 'jobs' / 'aborted-job').mkdir()
         with self.assertRaises(ValueError):

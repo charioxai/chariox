@@ -288,6 +288,7 @@ fn mp08_mp10_mp11_leased_reused_run_preserves_unmeasured_rejection() {
                     execution_lease_id: lease.id.clone(),
                     leased_agent_id: leased.id.clone(),
                     active_worker_provider_run_id: run_id.map(str::to_string),
+                    worker_worktree_id: None,
                     relay_url: None,
                     relay_token: None,
                     relay_peer_protocol_version: Some(
@@ -314,7 +315,10 @@ fn mp08_mp10_mp11_leased_reused_run_preserves_unmeasured_rejection() {
                 Some(agent.id()),
                 instruction,
                 "",
+                crate::session::PromptOrigin::Chariox,
                 Vec::new(),
+                Default::default(),
+                None,
             )
             .unwrap();
         let PromptSubmissionOutcome::Started {
@@ -348,7 +352,6 @@ fn mp08_mp10_mp11_leased_reused_run_preserves_unmeasured_rejection() {
                 None,
                 Some(context),
                 Vec::new(),
-                None,
                 crate::extension::RemoteExtensionManifest::default(),
             )
             .unwrap();
@@ -397,7 +400,7 @@ fn mp08_mp10_mp11_leased_reused_run_preserves_unmeasured_rejection() {
             "rejection leaves the old provider snapshot cached"
         );
         RemoteLeaseRuntime::new(&mut app)
-            .complete_leased_prompt(&leased.id)
+            .complete_leased_prompt(&leased.id, home_prompt, &run_id)
             .unwrap();
         let (_, event) = RemoteLeaseRuntime::new(&mut app)
             .drain_leased_runtime_projection(&leased.id, &run_id, false)
@@ -480,7 +483,6 @@ fn mp08_mp10_mp11_replay_accepted_receipt_binds_worker_prompt_usage() {
             None,
             Some(context.clone()),
             Vec::new(),
-            None,
             crate::extension::RemoteExtensionManifest::default(),
         )
         .unwrap();
@@ -493,6 +495,22 @@ fn mp08_mp10_mp11_replay_accepted_receipt_binds_worker_prompt_usage() {
         .unwrap()
         .expect("active prompt replays");
     assert_eq!(replayed_run, run_id);
+    app.worker_prompt_receipts =
+        crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptStore::restore(
+            app.durable_state.clone(),
+        )
+        .unwrap();
+    let receipt = app.worker_prompt_receipts.get(&leased.id, home_prompt).unwrap();
+    assert_eq!(
+        receipt.receipt.phase,
+        crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
+    );
+    let backing = app.prompt_owner_active_prompt_for_agent(
+        &leased.backing_session_id,
+        &leased.backing_agent_id,
+    ).unwrap().unwrap();
+    assert_eq!(receipt.backing_prompt_id.as_deref(), Some(backing.id()));
+    assert_eq!(receipt.receipt.worker_provider_run_id.as_deref(), Some(run_id.as_str()));
     let measured = crate::usage_accounting::codex_usage(&serde_json::json!({
         "inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 7
     }))
@@ -510,7 +528,7 @@ fn mp08_mp10_mp11_replay_accepted_receipt_binds_worker_prompt_usage() {
         .apply_structured_output_metadata_for_tests(&leased.backing_session_id, &run_id, batch)
         .unwrap();
     RemoteLeaseRuntime::new(&mut app)
-        .complete_leased_prompt(&leased.id)
+        .complete_leased_prompt(&leased.id, home_prompt, &run_id)
         .unwrap();
     let (_, event) = RemoteLeaseRuntime::new(&mut app)
         .drain_leased_runtime_projection(&leased.id, &run_id, false)

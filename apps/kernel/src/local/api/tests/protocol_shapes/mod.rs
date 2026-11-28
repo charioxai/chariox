@@ -69,6 +69,7 @@ mod project_environment;
 mod prompt_receipts;
 mod prompt_settings;
 mod provider_account_credential;
+mod provider_accounting;
 mod provider_auth_recovery;
 mod provider_catalog_aliases;
 mod provider_login_vault_entry;

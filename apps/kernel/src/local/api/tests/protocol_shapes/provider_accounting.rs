@@ -1,12 +1,15 @@
-//! MP-08 / MP-10 / MP-11: allocated accounting wire; local448 / peer91.
+//! MP-08 / MP-10 / MP-11: accounting wire bound to the current protocol contract.
 use super::*;
 use sha2::{Digest, Sha256};
 #[test]
 fn mp08_mp10_mp11_provider_accounting_wire_is_versioned() {
-    assert_eq!(LOCAL_DAEMON_PROTOCOL_VERSION, 448);
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
     assert_eq!(
         crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
-        91
+        crate::test_support::expected_relay_peer_protocol_version()
     );
     let request = LocalDaemonRequest::GetSessionUsage(crate::local::GetSessionUsageRequest {
         session_id: "session".into(),
