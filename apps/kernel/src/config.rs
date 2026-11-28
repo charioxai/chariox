@@ -508,7 +508,7 @@ impl DaemonConfig {
     ) -> Result<PrivateFilePublication, DaemonError> {
         let mut candidate = self.user_config.clone();
         for (path, value) in changes {
-            if !matches!(path, "agents.offload_classes" | "agents.offload_max_machines" | "agents.offload_daily_cap_micros") {
+            if !matches!(path, "agents.offload_without_asking" | "agents.offload_classes" | "agents.offload_max_machines" | "agents.offload_daily_cap_micros") {
                 return Err(DaemonError::InvalidConfig {
                     field: "agents",
                     message: "expected a no-ask limit setting",
@@ -549,6 +549,7 @@ impl DaemonConfig {
 
 pub(crate) fn no_ask_setting_path(path: &str) -> Option<&'static str> {
     match path.trim() {
+        "agents.offload_without_asking" => Some("agents.offload_without_asking"),
         "agents.offload_classes" => Some("agents.offload_classes"),
         "agents.offload_max_machines" => Some("agents.offload_max_machines"),
         "agents.offload_daily_cap_micros" => Some("agents.offload_daily_cap_micros"),

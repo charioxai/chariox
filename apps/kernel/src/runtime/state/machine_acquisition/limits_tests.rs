@@ -1161,3 +1161,151 @@ async fn public_no_ask_settings_set_and_unset_keep_the_committed_error_and_singl
     assert!(service.sets.lock().unwrap().is_empty());
     no_card(&state, &room);
 }
+
+#[tokio::test]
+async fn public_no_ask_enabled_set_and_unset_prepublication_failure_preserves_all_state() {
+    for value in [Some("true"), Some("false"), None] {
+        let service = service(8, 10_000_000).await;
+        let initial_enabled = value != Some("true");
+        let initial = crate::config::UserAgentsConfig {
+            offload_without_asking: Some(initial_enabled),
+            ..no_ask(Some(4), Some(9_000_000))
+        };
+        let (state, _token, room, _worktree) =
+            super::without_asking_tests::agent_kernel(service.api_url.clone(), initial).await;
+        let initial_projection = state.owned.config_projection.snapshot();
+        let (path, app_projection, before_live) = {
+            let mut app = state.app.lock().await;
+            app.set_user_config_value("agents.offload_without_asking", initial_enabled.to_string()).unwrap();
+            (app.config().user_config_path.clone(), app.config_projection_store(), app.config().user_config.clone())
+        };
+        state.owned.config_projection.update(initial_projection);
+        let before_app = app_projection.snapshot().user_config;
+        let before_owned = state.owned.config_projection.snapshot().user_config;
+        let original = std::fs::read(&path).unwrap();
+        let saved = path.with_file_name("enabled-original-config.toml");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let marker = path.join("OWNED_ENABLED_WRITE_REFUSAL");
+        std::fs::write(&marker, b"synthetic enabled persistence refusal").unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observe = seen.clone();
+        state.owned.config_projection.observe_updates(move |config| {
+            observe.lock().unwrap().push(config.user_config.clone());
+        });
+        let wire = match value {
+            Some(value) => serde_json::json!({"SetUserConfigValue": {
+                "path":"agents.offload_without_asking", "value":value
+            }}),
+            None => serde_json::json!({"UnsetUserConfigValue": {
+                "path":"agents.offload_without_asking"
+            }}),
+        };
+        let request: crate::local::LocalDaemonRequest = serde_json::from_value(wire).unwrap();
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "controlled-enabled-refusal", None, None, &request,
+        );
+        let error = crate::runtime::user_config_executor::execute_user_config_request(
+            &state.owned.config_projection, &state, &command, request,
+        ).await.unwrap_err();
+        assert!(matches!(&error, DaemonError::LocalTransport { operation: "persist user config", .. }), "{error}");
+        assert_eq!(state.app.lock().await.config().user_config, before_live,
+            "the actual Set/Unset boolean must not mutate live config before a failed publication");
+        assert_eq!(app_projection.snapshot().user_config, before_app);
+        assert_eq!(state.owned.config_projection.snapshot().user_config, before_owned);
+        assert!(seen.lock().unwrap().is_empty(), "a refused publication emits no config update");
+        assert_eq!(std::fs::read(&saved).unwrap(), original);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"synthetic enabled persistence refusal");
+        assert!(path.is_dir());
+        assert!(!std::fs::read_dir(path.parent().unwrap()).unwrap().any(|entry| {
+            entry.unwrap().file_name().to_string_lossy().starts_with(".chariox-private-")
+        }), "the refusal leaves no private writer temporary file");
+        assert!(service.sets.lock().unwrap().is_empty());
+        no_card(&state, &room);
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(saved, path).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn public_no_ask_enabled_set_and_unset_keep_committed_outcome_and_read_only_reconciliation() {
+    let service = service(8, 10_000_000).await;
+    let initial = crate::config::UserAgentsConfig {
+        offload_without_asking: Some(false),
+        ..no_ask(Some(4), Some(9_000_000))
+    };
+    let (state, _token, room, _worktree) =
+        super::without_asking_tests::agent_kernel(service.api_url.clone(), initial).await;
+    let (path, app_projection, mut expected) = {
+        let mut app = state.app.lock().await;
+        // Existing per-instance cfg(test) stage error follows the actual private-file rename.
+        app.test_fail_no_ask_directory_sync();
+        (app.config().user_config_path.clone(), app.config_projection_store(), app.config().user_config.clone())
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observe = seen.clone();
+    let observed_path = path.clone();
+    state.owned.config_projection.observe_updates(move |config| {
+        let disk: crate::config::CharioxUserConfig =
+            toml::from_str(&std::fs::read_to_string(&observed_path).unwrap()).unwrap();
+        observe.lock().unwrap().push((config.user_config.clone(), disk));
+    });
+    for (index, value) in [Some(true), Some(false), None].into_iter().enumerate() {
+        let wire = match value {
+            Some(value) => serde_json::json!({"SetUserConfigValue": {
+                "path":"agents.offload_without_asking", "value":value.to_string()
+            }}),
+            None => serde_json::json!({"UnsetUserConfigValue": {
+                "path":"agents.offload_without_asking"
+            }}),
+        };
+        let request: crate::local::LocalDaemonRequest = serde_json::from_value(wire).unwrap();
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "controlled-enabled-committed-error", None, None, &request,
+        );
+        let outcome = crate::runtime::user_config_executor::execute_user_config_request(
+            &state.owned.config_projection, &state, &command, request,
+        ).await;
+        expected.agents.offload_without_asking = value;
+        let disk: crate::config::CharioxUserConfig =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(disk, expected, "the actual boolean Set/Unset published its complete candidate");
+        assert!(outcome.is_err(), "the boolean route must reach the configured post-rename sync stage and report its committed error");
+        let error = outcome.unwrap_err();
+        assert!(error.to_string().contains("controlled fixture directory-sync error"), "{error}");
+        let public = crate::transport::kernel_protocol::map_kernel_error(&error);
+        assert_eq!(public.code, "config_published_durability_unconfirmed");
+        assert!(!public.retryable, "a committed boolean transition must not be replayed automatically");
+        assert_eq!(state.app.lock().await.config().user_config, expected);
+        assert_eq!(app_projection.snapshot().user_config, expected);
+        assert_eq!(state.owned.config_projection.snapshot().user_config, expected);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), index + 1, "one publication per actual boolean transition");
+            assert_eq!(seen.last().unwrap(), &(expected.clone(), expected.clone()),
+                "the projection follows its exact complete disk publication");
+        }
+        let before_read = std::fs::read(&path).unwrap();
+        let read: crate::local::LocalDaemonRequest =
+            serde_json::from_value(serde_json::json!({"GetUserConfig":null})).unwrap();
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "reconcile-enabled-settings", None, None, &read,
+        );
+        let response = crate::runtime::user_config_executor::execute_user_config_request(
+            &state.owned.config_projection, &state, &command, read,
+        ).await.unwrap();
+        let crate::local::LocalDaemonResponse::UserConfig { config, .. } = response else {
+            panic!("read-only reconciliation returns the actual current config");
+        };
+        assert_eq!(config, expected);
+        assert_eq!(std::fs::read(&path).unwrap(), before_read, "Retry reads without rewriting the committed file");
+        assert_eq!(seen.lock().unwrap().len(), index + 1, "reconciliation emits no publication");
+    }
+    assert!(!std::fs::read_dir(path.parent().unwrap()).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().starts_with(".chariox-private-")
+    }));
+    assert!(service.sets.lock().unwrap().is_empty());
+    no_card(&state, &room);
+}
