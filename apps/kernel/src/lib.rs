@@ -74,6 +74,7 @@ pub mod slice_provider_auth;
 pub(crate) mod substitute_admission;
 pub mod terminal;
 pub mod transport;
+pub mod usage_accounting;
 pub(crate) mod watcher;
 pub mod web_bot_auth;
 pub mod workflow_code;
