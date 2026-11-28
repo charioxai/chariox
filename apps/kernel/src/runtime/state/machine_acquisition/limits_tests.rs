@@ -1309,3 +1309,119 @@ async fn public_no_ask_enabled_set_and_unset_keep_committed_outcome_and_read_onl
     assert!(service.sets.lock().unwrap().is_empty());
     no_card(&state, &room);
 }
+
+#[tokio::test]
+async fn ordinary_public_settings_never_replay_an_old_cap_after_a_public_owner_lower() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Wake, Waker};
+    type Lower = Pin<Box<dyn Future<Output = ()> + Send>>;
+    struct OwnerLower {
+        future: std::sync::Mutex<Option<Lower>>,
+    }
+    impl OwnerLower {
+        fn poll_now(self: &Arc<Self>) {
+            let future = self.future.lock().unwrap().take();
+            let Some(mut future) = future else { return; };
+            let waker = Waker::from(self.clone());
+            if future.as_mut().poll(&mut Context::from_waker(&waker)) == Poll::Pending {
+                *self.future.lock().unwrap() = Some(future);
+            }
+        }
+    }
+    impl Wake for OwnerLower {
+        fn wake(self: Arc<Self>) { self.poll_now(); }
+        fn wake_by_ref(self: &Arc<Self>) { self.poll_now(); }
+    }
+    for (unset, distinct) in [(false, false), (true, false), (false, true), (true, true)] {
+        let service = service(8, 10_000_000).await;
+        let (mut state, _token, room, _worktree) =
+            super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(5), None)).await;
+        if distinct {
+            // Construct the supported explicit distinct-handle case using the normal store type.
+            state.owned.config_projection = crate::runtime::projection::DaemonConfigProjectionStore::new(
+                state.owned.config_projection.snapshot(),
+            );
+        }
+        let initial_projection = state.owned.config_projection.snapshot();
+        let (path, app_projection) = {
+            let mut app = state.app.lock().await;
+            // Seed this owned ordinary setting and its real config file before observing the race.
+            app.set_user_config_value("artifacts.operational.retention_days", "3").unwrap();
+            (app.config().user_config_path.clone(), app.config_projection_store())
+        };
+        state.owned.config_projection.update(initial_projection);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let complete = done.clone();
+        let lower_state = state.clone();
+        let lower = Arc::new(OwnerLower { future: std::sync::Mutex::new(Some(Box::pin(async move {
+            // The same public Settings executor used by the owner, not a raw projection write.
+            let request: crate::local::LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+                "SetUserConfigValue":{"path":"agents.offload_max_machines","value":"1"}
+            })).unwrap();
+            let command = crate::runtime::command::KernelCommand::from_local_request(
+                "interleaved-public-owner-lower", None, None, &request,
+            );
+            let response = crate::runtime::user_config_executor::execute_user_config_request(
+                &lower_state.owned.config_projection, &lower_state, &command, request,
+            ).await.unwrap();
+            let crate::local::LocalDaemonResponse::UserConfigUpdated { config, .. } = response else {
+                panic!("the actual public owner lower must complete");
+            };
+            assert_eq!(config.agents.offload_max_machines, Some(1));
+            complete.store(true, std::sync::atomic::Ordering::SeqCst);
+        }))) });
+        let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(app_projection.is_same_store_as(&state.owned.config_projection), !distinct);
+        let seen_owned = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observe_owned = seen_owned.clone();
+        state.owned.config_projection.observe_updates(move |config| {
+            observe_owned.lock().unwrap().push(config.user_config.agents.offload_max_machines);
+        });
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observe = seen.clone();
+        app_projection.observe_updates(move |config| {
+            let max = config.user_config.agents.offload_max_machines;
+            observe.lock().unwrap().push(max);
+            if max == Some(5) && !queued.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // Poll only until the actual lower waits for this writer's app mutex.
+                // The real mutex wake resumes that future at release, before any stale replay.
+                lower.poll_now();
+            }
+        });
+        let wire = if unset {
+            serde_json::json!({"UnsetUserConfigValue":{"path":"artifacts.operational.retention_days"}})
+        } else {
+            serde_json::json!({"SetUserConfigValue":{"path":"artifacts.operational.retention_days","value":"7"}})
+        };
+        let request: crate::local::LocalDaemonRequest = serde_json::from_value(wire).unwrap();
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "ordinary-public-settings-race", None, None, &request,
+        );
+        let response = crate::runtime::user_config_executor::execute_user_config_request(
+            &state.owned.config_projection, &state, &command, request,
+        ).await.unwrap();
+        let crate::local::LocalDaemonResponse::UserConfigUpdated { config, .. } = response else {
+            panic!("the ordinary Set/Unset retains its successful public response");
+        };
+        let expected_days = if unset { None } else { Some(7) };
+        assert_eq!(config.artifacts.operational.retention_days, expected_days);
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst),
+            "the real public owner lower must complete at the actual mutex release");
+        let live = state.app.lock().await.config().user_config.clone();
+        let disk: crate::config::CharioxUserConfig =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(live.agents.offload_max_machines, Some(1));
+        assert_eq!(disk.agents.offload_max_machines, Some(1));
+        assert_eq!(disk.artifacts.operational.retention_days, expected_days);
+        assert_eq!(app_projection.snapshot().user_config.agents.offload_max_machines, Some(1),
+            "an unrelated ordinary write cannot replay the captured higher cap over the owner's lower");
+        assert_eq!(state.owned.config_projection.snapshot().user_config.agents.offload_max_machines, Some(1));
+        assert_eq!(*seen.lock().unwrap(), vec![Some(5), Some(1)],
+            "one publication per committed change, without a stale full-config replay");
+        assert_eq!(*seen_owned.lock().unwrap(), vec![Some(5), Some(1)],
+            "the distinct owned handle is mirrored once under the app lock, never after the lower");
+        assert!(service.sets.lock().unwrap().is_empty());
+        no_card(&state, &room);
+    }
+}
