@@ -35,6 +35,9 @@ static DIALOGS: LazyLock<Mutex<HashMap<String, Dialog>>> = LazyLock::new(Default
 // settings. Only a live GET owns a dialog offer. Discard ended runs whenever another terminal connects or answers.
 static RUN_PANES: LazyLock<Mutex<HashMap<String, RunPane>>> = LazyLock::new(Default::default);
 
+#[cfg(test)]
+pub(crate) mod test_pause;
+
 struct RunPane {
     router: Weak<CommandRouter>,
     token: String,
@@ -271,6 +274,19 @@ impl Pane {
             self.feed_due = Instant::now() + FEED_REFRESH;
             self.read_feed(router).await;
         }
+        #[cfg(test)]
+        {
+            let behind_another_offer = self
+                .state
+                .lock()
+                .unwrap()
+                .open
+                .as_ref()
+                .is_some_and(|open| open.stream_id != self.stream_id);
+            if behind_another_offer {
+                test_pause::at(&self.run_id, test_pause::Point::FeedReadBehindOffer).await;
+            }
+        }
         let Some(feed) = &self.feed else {
             return Vec::new();
         };
@@ -287,6 +303,9 @@ impl Pane {
             if !feed.cards.iter().any(|card| card.id == open.card_id) {
                 // Only the GET with the visible dialog may reconcile and cancel it.
                 dialogs().remove(&open.request_id);
+                // A replacement may already hold an older feed. Settlement belongs
+                // to the run before releasing the offer, just like a dismissal.
+                state.closed_here.insert(open.card_id);
                 frames.extend(sse_message(&serde_json::json!({
                     "jsonrpc": JSON_RPC_VERSION,
                     "method": "notifications/cancelled",
@@ -659,21 +678,28 @@ pub(super) async fn answer(router: Arc<CommandRouter>, token: &str, payload: &Va
     let Some(run) = router.runtime_mcp_catalog_run(token) else {
         return;
     };
+    let state = run_state(&router, token, run.id());
     let dialog = {
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut dialogs = dialogs();
         match dialogs.get(request_id) {
-            Some(dialog) if dialog.run_id == run.id() => dialogs.remove(request_id),
+            Some(dialog) if dialog.run_id == run.id() => {
+                let dialog = dialogs.remove(request_id).expect("the run owns the dialog");
+                // Consuming a POST and recording its dismissal use the same offer
+                // lock as GET drop/reoffer, so disconnect cannot reopen it midway.
+                state.closed_here.insert(dialog.card_id.clone());
+                Some(dialog)
+            }
             _ => None,
         }
     };
     let Some(dialog) = dialog else {
         return;
     };
-    run_state(&router, token, run.id())
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .closed_here
-        .insert(dialog.card_id.clone());
+    #[cfg(test)]
+    test_pause::at(request_id, test_pause::Point::AnswerTaken).await;
     let Some(answer) = payload
         .get("result")
         .and_then(|result| answer_for(&dialog, result))

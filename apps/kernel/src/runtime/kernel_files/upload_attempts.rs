@@ -29,7 +29,7 @@ pub(super) fn resumable_id(metadata: &std::fs::Metadata) -> Uuid {
 
 // During out-of-order startup the parent may not exist yet. Once it exists, aliases of
 // that parent must address the same staging record as the offset-zero opener.
-fn identity_path(path: &Path) -> PathBuf {
+pub(super) fn identity_path(path: &Path) -> PathBuf {
     path.parent()
         .and_then(|parent| parent.canonicalize().ok())
         .map(|parent| parent.join(path.file_name().unwrap_or_default()))
