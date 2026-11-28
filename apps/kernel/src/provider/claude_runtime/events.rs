@@ -573,6 +573,19 @@ fn apply_result_message(
     if let Some(session_id) = string_field(value, "session_id") {
         record_claude_session_id(state, batch, session_id);
     }
+    if !result_answers_active_prompt(state, value) {
+        // The notification result ends its turn even when a prompt is already queued in Claude.
+        // Keep that prompt active: only the result naming its uuid can complete it.
+        if state.own_turn {
+            batch.provider_own_turn = match batch.provider_own_turn {
+                ProviderOwnTurnSignal::Running => ProviderOwnTurnSignal::StartedAndEnded,
+                _ => ProviderOwnTurnSignal::Ended,
+            };
+            state.own_turn = false;
+            state.tool_transcript.clear();
+        }
+        return;
+    }
     if let Some(limit) = result_context_window(state, value) {
         state.last_context_window = Some(limit);
     }
@@ -586,19 +599,6 @@ fn apply_result_message(
         usage.context_window = state.last_context_window;
         batch.resolved_usage_tokens_total = usage.total_tokens;
         batch.resolved_usage = Some(usage);
-    }
-    if !result_answers_active_prompt(state, value) {
-        // The notification result ends its turn even when a prompt is already queued in Claude.
-        // Keep that prompt active: only the result naming its uuid can complete it.
-        if state.own_turn {
-            batch.provider_own_turn = match batch.provider_own_turn {
-                ProviderOwnTurnSignal::Running => ProviderOwnTurnSignal::StartedAndEnded,
-                _ => ProviderOwnTurnSignal::Ended,
-            };
-            state.own_turn = false;
-            state.tool_transcript.clear();
-        }
-        return;
     }
     let subtype = value
         .get("subtype")
@@ -1061,5 +1061,152 @@ mod accounting_tests {
             assert_eq!(usage.accounting, None);
             assert_eq!(usage.turn_accounting, None);
         }
+    }
+
+    fn submit_accounting_fixture_prompt(
+        run: &crate::provider::RuntimeProviderRun,
+        state: &mut ClaudeRuntimeState,
+        text: &str,
+    ) -> String {
+        state.active_model = run.model().to_string();
+        state.active_variant = run.variant().map(str::to_string);
+        state.active_execution_mode = run.execution_mode();
+        state.active_permission_level = run.permission_level();
+        state.env = run.process_environment();
+        state.env_remove = super::super::claude_env_remove(run);
+        state.working_directory = run.working_directory().cloned();
+        let envelope = crate::prompt_assembly::PromptEnvelope::new(
+            text,
+            "",
+            Vec::new(),
+            crate::prompt_assembly::PromptManifest::default(),
+        );
+        super::super::submit_claude_prompt(run, state, &envelope).unwrap();
+        state.active_prompt_message.as_ref().unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn claude_nonmatching_result_cannot_replace_the_active_prompts_accounting() {
+        let run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-1",
+            "session-1".into(),
+            None,
+            "claude".into(),
+        );
+        let (mut state, mut batch) = super::super::tests::parser_state();
+        let prompt = submit_accounting_fixture_prompt(&run, &mut state, "current prompt");
+        state.last_context_window = Some(4000);
+        state.observed_context_model = Some("claude-sonnet-5-5".into());
+        apply_claude_message(
+            "run-1",
+            &mut state,
+            json!({
+                "type": "stream_event",
+                "event": {"type": "message_start", "message": {"usage": message_usage()}}
+            }),
+            &mut batch,
+        );
+        let measured = batch.resolved_usage;
+        state.own_turn = true;
+        apply_claude_message(
+            "run-1",
+            &mut state,
+            json!({
+                "type": "result", "subtype": "success", "result": "background notification",
+                "user_message_uuids": ["a-different-background-prompt"],
+                "modelUsage": {"claude-sonnet-5-5": {"contextWindow": 1000000}},
+                "usage": {"input_tokens": 20, "output_tokens": 5,
+                    "cache_creation_input_tokens": 4, "cache_read_input_tokens": 6}
+            }),
+            &mut batch,
+        );
+        assert_eq!(batch.resolved_usage, measured);
+        assert_eq!(state.last_context_window, Some(4000));
+        assert!(!batch.prompt_completed);
+        assert_eq!(
+            state.active_prompt_message.as_ref().unwrap()["uuid"],
+            prompt
+        );
+        assert!(state.active_turn_id.is_some());
+        assert!(!state.own_turn, "background-turn cleanup still completes");
+    }
+
+    #[test]
+    fn claude_context_between_submitted_prompts_does_not_reuse_turn_accounting() {
+        let worktree = crate::test_support::TestWorktree::new("claude-context-between-prompts");
+        let path = worktree.path().join("usage.json");
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "run-1",
+            "session-1".into(),
+            None,
+            "claude".into(),
+        );
+        let (mut state, mut first_batch) = super::super::tests::parser_state();
+        let first_prompt = submit_accounting_fixture_prompt(&run, &mut state, "first prompt");
+        apply_claude_message(
+            "run-1",
+            &mut state,
+            json!({
+                "type": "result", "subtype": "success", "result": "first",
+                "user_message_uuids": [first_prompt.clone()],
+                "usage": {"input_tokens": 20, "output_tokens": 5,
+                    "cache_creation_input_tokens": 4, "cache_read_input_tokens": 6}
+            }),
+            &mut first_batch,
+        );
+        assert!(first_batch.prompt_completed);
+        let first_usage = first_batch.resolved_usage.unwrap();
+        assert!(first_usage.turn_accounting.is_some());
+        run.set_usage(first_usage);
+        let second_prompt = submit_accounting_fixture_prompt(&run, &mut state, "second prompt");
+        assert_ne!(first_prompt, second_prompt);
+        state.usage_file = Some(path.clone());
+        std::fs::write(
+            &path,
+            json!({"context_window": {"context_window_size": 4000,
+            "current_usage": {"input_tokens": 100, "cache_creation_input_tokens": 20,
+                "cache_read_input_tokens": 30}}})
+            .to_string(),
+        )
+        .unwrap();
+        let mut second_batch = ProviderPromptSignalBatch::default();
+        super::super::usage::apply_claude_usage_capture(&run, &mut state, &mut second_batch);
+        let context_only = second_batch.resolved_usage.unwrap();
+        assert_eq!(context_only.total_tokens, first_usage.total_tokens);
+        assert_eq!(context_only.last_tokens, first_usage.last_tokens);
+        assert_eq!(context_only.accounting, first_usage.accounting);
+        assert_eq!(context_only.context_tokens, Some(150));
+        assert_eq!(context_only.turn_accounting, None);
+        apply_claude_message(
+            "run-1",
+            &mut state,
+            json!({
+                "type": "result", "subtype": "success", "result": "second",
+                "user_message_uuids": [second_prompt],
+                "usage": {"input_tokens": 12, "output_tokens": 4,
+                    "cache_creation_input_tokens": 2, "cache_read_input_tokens": 3}
+            }),
+            &mut second_batch,
+        );
+        assert!(second_batch.prompt_completed);
+        let second_usage = second_batch.resolved_usage.unwrap();
+        assert_ne!(second_usage.turn_accounting, first_usage.turn_accounting);
+        assert_eq!(second_usage.turn_accounting.unwrap().input, Some(17));
+        std::fs::write(
+            &path,
+            json!({"context_window": {"context_window_size": 4000,
+            "current_usage": {"input_tokens": 220}}})
+            .to_string(),
+        )
+        .unwrap();
+        super::super::usage::apply_claude_usage_capture(&run, &mut state, &mut second_batch);
+        let final_usage = second_batch.resolved_usage.unwrap();
+        assert_eq!(final_usage.accounting, second_usage.accounting);
+        assert_eq!(final_usage.turn_accounting, second_usage.turn_accounting);
+        assert_eq!(final_usage.total_tokens, second_usage.total_tokens);
+        assert_eq!(final_usage.context_tokens, Some(220));
     }
 }
