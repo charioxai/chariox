@@ -195,6 +195,8 @@ pub struct OpenCodeToolTime {
     /// When OpenCode started the tool, in milliseconds since the epoch.
     #[serde(default)]
     pub start: Option<u64>,
+    #[serde(default)]
+    pub end: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

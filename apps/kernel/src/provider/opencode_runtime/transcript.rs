@@ -86,7 +86,7 @@ pub(super) fn render_tool_transcript_update(
         tool: tool_name.to_string(),
         status: status.to_string(),
         started_at_ms: time.and_then(|time| time.start),
-        finished_at_ms: part.time.as_ref().and_then(|time| time.end),
+        finished_at_ms: time.and_then(|time| time.end),
         title,
         description,
         text: rendered_text,
@@ -233,8 +233,7 @@ mod tests {
     fn a_tool_update_keeps_its_provider_start_and_part_completion_times() {
         let part = serde_json::from_value(serde_json::json!({
             "id": "timed-tool", "type": "tool", "tool": "bash",
-            "state": {"status": "completed", "time": {"start": 1234}},
-            "time": {"end": 5678}
+            "state": {"status": "completed", "time": {"start": 1234, "end": 5678}}
         }))
         .unwrap();
         let rendered = super::render_tool_transcript_update(
@@ -245,6 +244,43 @@ mod tests {
         assert_eq!(update.started_at_ms, Some(1234));
         assert_eq!(update.finished_at_ms, Some(5678));
         assert_eq!(update.status, "completed");
+    }
+
+    #[test]
+    fn an_errored_tool_update_keeps_its_provider_start_and_completion_times() {
+        let part = serde_json::from_value(serde_json::json!({
+            "id": "failed-tool", "type": "tool", "tool": "bash",
+            "state": {"status": "error", "error": "command failed",
+                "time": {"start": 1234, "end": 5678}}
+        }))
+        .unwrap();
+        let rendered = super::render_tool_transcript_update(
+            &part,
+            &crate::extension::RemoteExtensionManifest::default(),
+        );
+        let update: super::ToolTranscriptUpdate = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(update.started_at_ms, Some(1234));
+        assert_eq!(update.finished_at_ms, Some(5678));
+        assert_eq!(update.status, "error");
+        assert_eq!(update.error.as_deref(), Some("command failed"));
+    }
+
+    #[test]
+    fn a_running_tool_does_not_invent_completion_from_a_part_level_time() {
+        let part = serde_json::from_value(serde_json::json!({
+            "id": "running-tool", "type": "tool", "tool": "bash",
+            "state": {"status": "running", "time": {"start": 1234}},
+            "time": {"end": 9999}
+        }))
+        .unwrap();
+        let rendered = super::render_tool_transcript_update(
+            &part,
+            &crate::extension::RemoteExtensionManifest::default(),
+        );
+        let update: super::ToolTranscriptUpdate = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(update.started_at_ms, Some(1234));
+        assert_eq!(update.finished_at_ms, None);
+        assert_eq!(update.status, "running");
     }
 
     #[test]
