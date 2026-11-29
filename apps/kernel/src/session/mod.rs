@@ -20,10 +20,10 @@ mod runtime_card_types;
 mod runtime_interactions;
 pub use runtime_card_types::runtime_card_class;
 pub(crate) use runtime_card_types::runtime_card_type;
-pub use runtime_interactions::NativeInteractionOrigin;
 pub(crate) use runtime_interactions::{
     bounded_display_text, is_blocked_task_decision, BLOCKED_TASK_DECISION_PREFIX,
 };
+pub use runtime_interactions::{NativeInteractionOrigin, RuntimeInteractionRoomBrowser};
 pub use runtime_interactions::{
     HANDOFF_CHANGE_LINE_MAX_CHARS, HANDOFF_CHANGE_MAX_LINES, HANDOFF_EXPLANATION_MAX_CHARS,
     HANDOFF_LABEL_MAX_CHARS, HANDOFF_MAX_TIMEOUT_SEC, HANDOFF_MIN_TIMEOUT_SEC,
@@ -110,9 +110,9 @@ pub use types::{
     RuntimeInteractionBrowserVerificationOutcome, RuntimeInteractionBrowserVerificationResult,
     RuntimeInteractionChoice, RuntimeInteractionChoiceStyle, RuntimeInteractionCustomChoice,
     RuntimeInteractionInputKind, RuntimeInteractionKind, RuntimeInteractionLevel,
-    RuntimeInteractionRoomBrowser, RuntimeInteractionSecretRequest, RuntimeInteractionSubject,
-    RuntimeInteractionView, RuntimeProviderLogin, RuntimeSession, RuntimeWorktreeAssignment,
-    SchedulerState, SessionAgentDefaults, SessionCollaborationAgentCounts, SessionConfigState,
+    RuntimeInteractionSecretRequest, RuntimeInteractionSubject, RuntimeInteractionView,
+    RuntimeProviderLogin, RuntimeSession, RuntimeWorktreeAssignment, SchedulerState,
+    SessionAgentDefaults, SessionCollaborationAgentCounts, SessionConfigState,
     SessionExecutionMode, SessionInvite, SessionMember, SessionStatus, SkillIntent,
     WorkflowArtifactRef, WorkflowCanvasLayout, WorkflowCanvasLayoutPatch, WorkflowCanvasPoint,
     WorkflowCodeSourceBinding, WorkflowCodeSourceOrigin, WorkflowCompletionSnapshot,
