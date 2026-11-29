@@ -174,9 +174,34 @@ function dataflowExpectation(file, source, code, owner, at) {
     if (!url.href.startsWith(new URL('apps/kernel/src/', repositoryRoot).href) || !url.pathname.endsWith('.rs')) return false
     let included
     try { included = rustCode(readFileSync(url, 'utf8')) } catch { return false }
-    // The pinned definition must declare a type actually used by this wire test.
-    return [...included.matchAll(/\bpub(?:\(crate\))?\s+(?:struct|enum)\s+(\w+)/g)]
-      .some(match => new RegExp(`\\b${match[1]}\\b`).test(body))
+    // Merely mentioning a declared type is insufficient: a value of that type
+    // must flow into this owner's JSON serialization.
+    const types = [...included.matchAll(/\bpub(?:\(crate\))?\s+(?:struct|enum)\s+(\w+)/g)].map(match => match[1])
+    const constructed = (expression, type, nested = false) => {
+      const text = expression.trim()
+      const direct = new RegExp(`^(?:\\w+::)*${type}\\s*([({])`).exec(text)
+      if (direct) return closing(text, direct[0].length - 1) === text.length - 1
+      // A declared request payload may be directly wrapped in its wire enum.
+      const wrapper = /^(?:\w+::)*LocalDaemon(?:Request|Response)::\w+\s*\(/.exec(text)
+      if (nested || !wrapper || closing(text, wrapper[0].length - 1) !== text.length - 1) return false
+      return constructed(text.slice(wrapper[0].length, -1).replace(/,\s*$/, ''), type, true)
+    }
+    for (const value of body.matchAll(/\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=/g)) {
+      const start = owner.open + value.index, initializer = start + value[0].length, end = statementEnd(initializer)
+      if (end < 0) continue
+      const declaration = code.slice(start, initializer), expression = code.slice(initializer, end)
+      const decoded = type => new RegExp(`:\\s*(?:\\w+::)*${type}\\s*=`).test(declaration)
+        && /^\s*serde_json::from_value\s*\(/.test(expression)
+      if (!types.some(type => constructed(expression, type) || decoded(type))) continue
+      for (const call of code.slice(end, owner.end).matchAll(/serde_json::(?:json!|to_value|to_vec|to_string)\s*\(/g)) {
+        const callAt = end + call.index, open = code.indexOf('(', callAt), close = closing(code, open)
+        const current = binding(value[1], callAt)
+        const reassigned = new RegExp(`\\b${value[1]}\\s*=(?!=)`).test(code.slice(end + 1, callAt))
+        if (current?.start !== initializer || reassigned) continue
+        if (close > open && new RegExp(`\\b${value[1]}\\b`).test(code.slice(open, close))) return true
+      }
+    }
+    return false
   }
   const input = (expression, before, depth = 0, seen = new Set(), variable, serialized = false) => {
     if (depth > 16) return false
