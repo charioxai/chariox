@@ -12,6 +12,8 @@ const fixture = async () => JSON.parse(await readFile(new URL("../../../fixtures
 test("the client reads the kernel's App and publisher frame and a person_confirmed catalog action", async () => {
   const shapes = await fixture()
   assert.equal(LOCAL_DAEMON_PROTOCOL_VERSION, shapes.local)
+  assert.equal(shapes.interaction.surface, "card")
+  assert.equal(shapes.interaction.card_type, "app_view_confirmation")
   assert.deepEqual(shapes.interaction.app_confirmation, { installation_id: "campaign", app_id: "com.chariox.campaign", app_name: "Campaign", publisher_id: "com.chariox", publisher_name: "Chariox", action_name: "pay", input: "{\n  \"amount\": 1200\n}" })
   assert.equal(shapes.action.effect, "person_confirmed")
   const catalog = { actions: [shapes.action], registrations: [], state: { ok: true, value: {} }, warnings: [] }
