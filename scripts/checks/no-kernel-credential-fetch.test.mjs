@@ -78,3 +78,42 @@ test('a credential type that starts with the marker is red', () => {
     r.dispose()
   }
 })
+
+
+test('an expiry-only Vault-locked response reports state without moving a credential', () => {
+  for (const variant of ['ProviderAccountCopyTargetVaultLocked', 'WorkerVaultLocked']) {
+    const r = makeRepo({ 'apps/kernel/src/transport/relay_peer.rs': `pub enum RelayPeerResponse {
+    ${variant} { expires_at_ms: u64 },
+}
+` })
+    try { assert.equal(r.run(check.name).status, 0, variant) } finally { r.dispose() }
+  }
+})
+
+test('a Vault-locked request or event still cannot ask another kernel for a value', () => {
+  for (const enumName of ['RelayPeerRequest', 'RelayPeerEvent', 'PeerVaultState']) {
+    const r = makeRepo({ 'apps/kernel/src/transport/relay_peer.rs': `pub enum ${enumName} {
+    ProviderAccountCopyTargetVaultLocked { expires_at_ms: u64 },
+}
+` })
+    try { assert.match(planted(r, enumName), /ProviderAccountCopyTargetVaultLocked moves a credential/) } finally { r.dispose() }
+  }
+})
+
+test('a Vault-locked response with any other payload remains red', () => {
+  for (const fields of [
+    '{ expires_at_ms: u64, value: RemoteCredentialSecretInput }',
+    '{ expires_at_ms: u64, value: String }',
+    '{ expires_at_ms: SecretTimestamp }',
+    '{ expires_at_ms: Token }',
+    '{ expires_at_ms: u64, credential_id: String }',
+    '(u64)',
+    '{}',
+  ]) {
+    const r = makeRepo({ 'apps/kernel/src/transport/relay_peer.rs': `pub enum RelayPeerResponse {
+    ProviderAccountCopyTargetVaultLocked ${fields},
+}
+` })
+    try { assert.match(planted(r, fields), /ProviderAccountCopyTargetVaultLocked moves a credential/) } finally { r.dispose() }
+  }
+})
