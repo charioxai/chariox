@@ -1,4 +1,6 @@
 //! Compaction invalidates the thread's hidden base without admitting another turn's output.
+mod injection_tests;
+
 use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
