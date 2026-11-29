@@ -1,4 +1,5 @@
 //! Compaction invalidates the thread's hidden base without admitting another turn's output.
+#[path = "compaction_tests/injection_tests.rs"]
 mod injection_tests;
 
 use std::collections::BTreeMap;
