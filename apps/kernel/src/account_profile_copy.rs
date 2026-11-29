@@ -41,6 +41,47 @@ enum AccountCopyPhase {
 }
 
 impl ProviderAccountProfileRegistry {
+    /// Read a committed operation fact, without opening a credential or reinstalling a profile.
+    pub(crate) fn committed_account_copy_receipt(
+        &self,
+        owner: &str,
+        binding: &ProviderAccountCopyBinding,
+        credential: Option<&ProviderAccountCopyCredential>,
+    ) -> Result<Option<ProviderAccountCopyReceipt>, DaemonError> {
+        binding.validate()?;
+        let guard = self.read_document().map_err(|_| failure("provider_account_copy_install_failed"))?;
+        let Some(recorded) = guard.account_copies.iter().find(|copy| {
+            copy.binding.source_kernel_id == binding.source_kernel_id
+                && copy.binding.source_key_thumbprint == binding.source_key_thumbprint
+                && copy.binding.operation_id == binding.operation_id
+        }) else { return Ok(None); };
+        if recorded.binding != *binding {
+            return Err(recorded_operation_conflict(&recorded.binding, binding));
+        }
+        if recorded.phase != AccountCopyPhase::Installed {
+            return Ok(None);
+        }
+        if !guard.profiles.iter().any(|stored| {
+            stored.public.owner_user_id == owner
+                && stored.public.provider == binding.provider
+                && stored.public.profile_id == binding.target_profile_id()
+        }) {
+            return Err(failure("provider_account_copy_conflict"));
+        }
+        // A normal non-native Install proves the original transfer digest without
+        // opening today's Vault value. The receipt-only request carries no value.
+        // Native installed receipts already survive official-tool credential refresh.
+        if native_copy_credential_path(&binding.provider).is_none() {
+            if let Some(credential) = credential {
+                let digest = format!("{:x}", Sha256::digest(credential.value().as_bytes()));
+                if digest != recorded.credential_sha256 {
+                    return Err(failure("provider_account_copy_conflict"));
+                }
+            }
+        }
+        Ok(Some(ProviderAccountCopyReceipt::installed(binding)))
+    }
+
     pub(crate) fn export_account_copy_credential(
         &self,
         config: &crate::config::DaemonConfig,

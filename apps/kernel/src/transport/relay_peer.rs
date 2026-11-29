@@ -1540,6 +1540,9 @@ pub enum RelayPeerRequest {
     RequestProviderAccountCopy {
         request: crate::local::CopyProviderAccountToKernelRequest,
     },
+    ReadProviderAccountCopyReceipt {
+        binding: crate::provider_account_copy::ProviderAccountCopyBinding,
+    },
     InstallProviderAccountCopy {
         binding: crate::provider_account_copy::ProviderAccountCopyBinding,
         credential: crate::provider_account_copy::ProviderAccountCopyCredential,
@@ -1990,6 +1993,9 @@ pub enum RelayPeerResponse {
     },
     ProviderAccountCopyFailed {
         code: String,
+    },
+    ProviderAccountCopyReceiptRead {
+        receipt: Option<crate::provider_account_copy::ProviderAccountCopyReceipt>,
     },
     ProviderAccountCopyInstalled {
         receipt: crate::provider_account_copy::ProviderAccountCopyReceipt,
