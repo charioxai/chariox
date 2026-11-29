@@ -882,3 +882,343 @@ fn native_public_explicit_end_everywhere_keeps_ordinary_logout_after_issuance() 
     crate::test_support::isolated_env_test!();
     run_copy_logout_order(true, CopyLogoutSelection::Exact, true);
 }
+
+#[test]
+fn native_public_confirmed_copy_survives_a_late_unavailable_answer() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("copy-late-answer", move || async move {
+        let _relay = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let root = PathBuf::from(std::env::var_os("CHARIOX_HOME").unwrap());
+        let _restore = Environment(
+            ["HOME", "CHARIOX_CODEX_BIN", "CHARIOX_LOG_DIR"]
+                .into_iter()
+                .map(|name| (name, std::env::var_os(name)))
+                .collect(),
+        );
+        std::env::set_var("HOME", root.join("home"));
+        std::env::set_var("CHARIOX_LOG_DIR", root.join("logs"));
+        let executable = root.join("codex-delayed-copy");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+if [ "$1 $2" = 'login status' ]; then [ -s "$CODEX_HOME/auth.json" ]; exit $?; fi
+if [ "$1" = logout ]; then
+ : > "$CODEX_HOME/revoked"
+ rm -f "$CODEX_HOME/auth.json"
+ exit 0
+fi
+exit 90
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("CHARIOX_CODEX_BIN", &executable);
+        let mut source = config(&root, "late-source");
+        let mut target = config(&root, "late-target");
+        target.user_config.credential_vault.unlock_policy =
+            crate::config::CredentialVaultUnlockPolicy::Always;
+        let cloud = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud.local_addr().unwrap());
+        source.cloud_relay.as_mut().unwrap().api_url = cloud_url.clone();
+        target.cloud_relay.as_mut().unwrap().api_url = cloud_url;
+        let peers: Vec<_> = [&source, &target].into_iter().map(|config| serde_json::json!({
+            "targetId": config.daemon_id, "peer": {
+                "relayRealmId": "copy-realm", "machineId": config.host_machine_id,
+                "kernelId": config.daemon_id, "relayPublicKey": config.relay_public_key,
+                "keyThumbprint": crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key)
+            }
+        })).collect();
+        let (stop_cloud, mut stopped_cloud) = watch::channel(false);
+        let cloud_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                tokio::select! {
+                    _ = stopped_cloud.changed() => break,
+                    accepted = cloud.accept() => {
+                        let (mut socket, _) = accepted.unwrap();
+                        let mut request = [0u8;8192];
+                        let _ = socket.read(&mut request).await.unwrap();
+                        let body = serde_json::json!({"peers": &peers}).to_string();
+                        let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        let verifier = ScopedTokenVerifier::new(
+            BTreeMap::from([
+                (source.relay_token.clone().unwrap(), claim(&source)),
+                (target.relay_token.clone().unwrap(), claim(&target)),
+            ]),
+            BTreeMap::new(),
+            None,
+        );
+        let relay = RelayServer::with_auth_verifier(
+            RelayConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                shared_token: None,
+            },
+            RelayAuthVerifier::ScopedToken(verifier),
+        );
+        let listener = relay.bind_listener().await.unwrap();
+        let relay_registry = relay.registry();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (stop_relay, stopped_relay) = oneshot::channel();
+        let relay_task = tokio::spawn(async move {
+            relay
+                .run_listener_until(listener, async {
+                    let _ = stopped_relay.await;
+                })
+                .await
+                .unwrap();
+        });
+        source.relay_url = Some(url.clone());
+        target.relay_url = Some(url.clone());
+        let source_app = Arc::new(Mutex::new(DaemonApp::bootstrap(source.clone()).unwrap()));
+        let target_app = Arc::new(Mutex::new(DaemonApp::bootstrap(target.clone()).unwrap()));
+        let source_state = source_app.lock().await.relay_client_state();
+        let target_state = target_app.lock().await.relay_client_state();
+        let profiles = source_app
+            .lock()
+            .await
+            .provider_account_profile_registry()
+            .clone();
+        let target_profiles = target_app
+            .lock()
+            .await
+            .provider_account_profile_registry()
+            .clone();
+        let source_router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            source_app, 16,
+        ));
+        let target_router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            target_app, 16,
+        ));
+        let (stop_source, stopped_source) = watch::channel(false);
+        let (stop_target, stopped_target) = watch::channel(false);
+        let source_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
+            source_router.clone(),
+            source_state.clone(),
+            stopped_source,
+            url.clone(),
+            source.relay_token.clone().unwrap(),
+        ));
+        let target_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
+            target_router.clone(),
+            target_state.clone(),
+            stopped_target,
+            url,
+            target.relay_token.clone().unwrap(),
+        ));
+        wait_for_copy_peer(relay_registry.clone(), &source.daemon_id).await;
+        wait_for_copy_peer(relay_registry, &target.daemon_id).await;
+        for config in [&source, &target] {
+            crate::secret::unlock_chariox_encrypted_vault(
+                &PathBuf::from(&config.user_config.credential_vault.path),
+                "fixture-pass",
+                crate::secret::VaultUnlockLease::KernelShutdown,
+            )
+            .unwrap();
+        }
+
+        let profile = profiles
+            .create_managed("local", "codex", "Delayed-answer source")
+            .unwrap();
+        let environment = profiles
+            .resolve_environment("local", "codex", &profile.profile_id)
+            .unwrap();
+        std::fs::write(
+            Path::new(&environment["CODEX_HOME"]).join("auth.json"),
+            r#"{"tokens":{"access_token":"synthetic-late-copy","refresh_token":"synthetic-late-renewable"}}"#,
+        ).unwrap();
+        profiles
+            .update_observation(
+                "local",
+                "codex",
+                &profile.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let target_vault = PathBuf::from(&target.user_config.credential_vault.path);
+        crate::secret::lock_chariox_encrypted_vault(&target_vault).unwrap();
+        let operation = "native-late-copy-answer";
+        let binding = crate::provider_account_copy::ProviderAccountCopyBinding {
+            operation_id: operation.into(),
+            provider: "codex".into(),
+            source_profile_id: profile.profile_id.clone(),
+            source_kernel_id: source.daemon_id.clone(),
+            source_key_thumbprint: crate::runtime::terminal_pairings::public_key_thumbprint(
+                &source.relay_public_key,
+            ),
+            target_kernel_id: target.daemon_id.clone(),
+            target_key_thumbprint: crate::runtime::terminal_pairings::public_key_thumbprint(
+                &target.relay_public_key,
+            ),
+            replace: false,
+        };
+        let expected = serde_json::to_value(
+            crate::provider_account_copy::ProviderAccountCopyReceipt::installed(&binding),
+        )
+        .unwrap();
+        let request = serde_json::json!({"CopyProviderAccountToKernel": {
+            "provider":"codex", "account_profile":profile.profile_id,
+            "operation_id":operation, "target_kernel_id":target.daemon_id,
+            "target_key_thumbprint":binding.target_key_thumbprint, "replace":false
+        }});
+        let mut settled = source_router
+            .runtime_state()
+            .test_observe_account_copy_background_settlement(binding.clone());
+        let waiting = source_request(&source_router, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            waiting["ProviderAccountCopyWaiting"]["wait"]["operation_id"],
+            operation
+        );
+        assert!(target_profiles
+            .find("local", "codex", &binding.target_profile_id())
+            .unwrap()
+            .is_none());
+
+        let (observer, mut observations) = tokio::sync::mpsc::unbounded_channel();
+        target_state
+            .write()
+            .await
+            .test_set_authenticated_peer_request_observer(observer);
+        source_request(
+            &target_router,
+            serde_json::json!({"UnlockCredentialVault": {
+                "passphrase":"fixture-pass", "duration":{"kind":"once"}, "surface":"vault_window"
+            }}),
+        )
+        .await
+        .unwrap();
+        use super::super::super::connection_state::TestPeerRequestObservation;
+        let observed = tokio::time::timeout(Duration::from_secs(15), observations.recv())
+            .await
+            .expect(
+                "INVALID fixture: the actual background install did not reach receiving admission",
+            )
+            .expect("INVALID fixture: the receiving observer closed");
+        let TestPeerRequestObservation::InstallProviderAccountCopy {
+            operation_id,
+            release,
+        } = observed;
+        assert_eq!(operation_id, operation);
+        target_state
+            .write()
+            .await
+            .test_clear_authenticated_peer_request_observer();
+        let (target_finished, target_reply) = tokio::sync::oneshot::channel();
+        let delayed_reply = {
+            let mut state = source_state.write().await;
+            assert_eq!(
+                state.pending_peer_requests.len(),
+                1,
+                "only the paused real install may own this reply channel"
+            );
+            let pending = state.pending_peer_requests.values_mut().next().unwrap();
+            std::mem::replace(pending, target_finished)
+        };
+        // Receive the real target response without releasing its original source await.
+        release.send(()).unwrap();
+        let actual_reply = tokio::time::timeout(Duration::from_secs(15), target_reply)
+            .await
+            .expect("INVALID fixture: the actual target operation did not finish")
+            .expect("INVALID fixture: the actual target response channel closed");
+        assert_eq!(actual_reply.from_daemon_id, target.daemon_id);
+        assert!(
+            actual_reply.error.is_none() && actual_reply.encrypted_response.is_some(),
+            "INVALID fixture: the real target operation must return an encrypted answer"
+        );
+        let confirmed = source_request(&source_router, request.clone())
+            .await
+            .expect("INVALID fixture: the same-operation public receipt lookup failed");
+        assert_eq!(confirmed["ProviderAccountCopied"]["receipt"], expected);
+        assert_eq!(
+            target_profiles
+                .get("local", "codex", &binding.target_profile_id())
+                .unwrap()
+                .auth_state,
+            ProviderAccountAuthState::Authenticated
+        );
+        let installed_environment = target_profiles
+            .resolve_environment("local", "codex", &binding.target_profile_id())
+            .unwrap();
+        let installed_auth = Path::new(&installed_environment["CODEX_HOME"]).join("auth.json");
+        let committed = (
+            std::fs::read(target.account_profile_registry_path()).unwrap(),
+            std::fs::read(&target_vault).unwrap(),
+            std::fs::read(&installed_auth).unwrap(),
+        );
+        assert!(
+            matches!(
+                settled.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "INVALID fixture: the original answer settled before the public receipt was confirmed"
+        );
+        // Closing the held real channel produces the ordinary unavailable result.
+        drop(delayed_reply);
+        let late_answer = tokio::time::timeout(Duration::from_secs(15), settled)
+            .await
+            .expect("INVALID fixture: the background settlement observation did not arrive")
+            .expect("INVALID fixture: the background settlement observer closed");
+        assert!(
+            matches!(late_answer,
+            crate::provider_account_copy::ProviderAccountCopyProgress::Failed { operation_id, code }
+            if operation_id == operation && code == "provider_account_copy_unavailable"),
+            "the observed late background answer must be the real unavailable result"
+        );
+        let progress = review_copy_progress(&source_router, operation).await;
+        assert_eq!(
+            progress["status"], "installed",
+            "a completed earlier unavailable answer must retain the confirmed receipt: {progress}"
+        );
+        assert_eq!(progress["receipt"], expected);
+        assert_eq!(
+            source_request(&source_router, request.clone())
+                .await
+                .unwrap(),
+            confirmed,
+            "the next ordinary retry must return the exact confirmed receipt"
+        );
+        let mut changed_binding = request;
+        changed_binding["CopyProviderAccountToKernel"]["replace"] = true.into();
+        assert_code(
+            source_request(&source_router, changed_binding).await,
+            "provider_account_copy_conflict",
+            "synthetic-late-copy",
+        );
+        assert_eq!(
+            std::fs::read(target.account_profile_registry_path()).unwrap(),
+            committed.0
+        );
+        assert_eq!(std::fs::read(&target_vault).unwrap(), committed.1);
+        assert_eq!(
+            std::fs::read(&installed_auth).unwrap(),
+            committed.2,
+            "receipt reads and late settlement cannot install again"
+        );
+        let _ = stop_target.send(true);
+        let _ = stop_source.send(true);
+        tokio::time::timeout(Duration::from_secs(5), target_task)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), source_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = stop_relay.send(());
+        relay_task.await.unwrap();
+        let _ = stop_cloud.send(true);
+        cloud_task.await.unwrap();
+    });
+}

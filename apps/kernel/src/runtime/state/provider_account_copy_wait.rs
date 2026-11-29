@@ -16,6 +16,14 @@ const COPY_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 pub(super) struct AccountCopyWaits {
     incoming: Arc<SyncMutex<BTreeMap<String, Incoming>>>,
     outgoing: Arc<SyncMutex<BTreeMap<String, Outgoing>>>,
+    #[cfg(test)]
+    settlement_observer: Arc<SyncMutex<Option<CopySettlementObserver>>>,
+}
+
+#[cfg(test)]
+struct CopySettlementObserver {
+    binding: ProviderAccountCopyBinding,
+    settled: tokio::sync::oneshot::Sender<ProviderAccountCopyProgress>,
 }
 
 struct Incoming {
@@ -68,6 +76,25 @@ fn retryable_failure(code: &str) -> bool {
 }
 
 impl KernelRuntimeState {
+    #[cfg(test)]
+    pub(crate) fn test_observe_account_copy_background_settlement(
+        &self,
+        binding: ProviderAccountCopyBinding,
+    ) -> tokio::sync::oneshot::Receiver<ProviderAccountCopyProgress> {
+        let (settled, observed) = tokio::sync::oneshot::channel();
+        let previous = self
+            .account_copy_waits
+            .settlement_observer
+            .lock()
+            .expect("copy settlement observer poisoned")
+            .replace(CopySettlementObserver { binding, settled });
+        assert!(
+            previous.is_none(),
+            "a copy settlement observer is already installed"
+        );
+        observed
+    }
+
     pub(crate) fn account_copy_unlock_requests(
         &self,
         caller: &str,
@@ -338,6 +365,8 @@ impl KernelRuntimeState {
                     code: "provider_account_copy_install_failed".into(),
                 },
             };
+            #[cfg(test)]
+            let observed_progress = progress.clone();
             {
                 let mut copies = state
                     .account_copy_waits
@@ -357,6 +386,23 @@ impl KernelRuntimeState {
                 }
             }
             state.notify_account_copy_progress();
+            #[cfg(test)]
+            {
+                // Observe only after the real decision and its public notification.
+                let mut observer = state
+                    .account_copy_waits
+                    .settlement_observer
+                    .lock()
+                    .expect("copy settlement observer poisoned");
+                if observer
+                    .as_ref()
+                    .is_some_and(|expected| expected.binding == binding)
+                {
+                    if let Some(observer) = observer.take() {
+                        let _ = observer.settled.send(observed_progress);
+                    }
+                }
+            }
         });
         Ok(ProviderAccountCopyOutcome::Waiting(wait))
     }
