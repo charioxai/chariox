@@ -45,14 +45,6 @@ def admit_token_usage(report, session_id):
     return report
 
 
-def admit_usage(report, session_id):
-    admit_token_usage(report, session_id)
-    cost = report.get('api_equivalent_nanodollars')
-    if type(cost) is not int or cost < 0:
-        raise ValueError('MP-08 / MP-10: unavailable price cannot be reported as zero')
-    return report
-
-
 def quota_exhausted(meters, now_ms):
     # Empty purchased credits do not prove a subscription plan is exhausted.
     return any(m.get('kind') == 'rolling_limit' and m.get('state') == 'exhausted'
@@ -115,9 +107,7 @@ def task_usage(report, session_id, agent_id, prompt_id, intended_bindings=()):
         values=[t['usage'].get(source_key) for t in turns]
         usage[key]=sum(values) if all(type(n) is int and n>=0 for n in values) else None
     if any(usage[k] is None for k in ['input_tokens','cached_input_tokens','output_tokens']):return None
-    costs=[t.get('api_equivalent_nanodollars') for t in turns]
-    return {'session_id':session_id,'complete':True,'provider_run_ids':run_ids,**usage,
-            'api_equivalent_nanodollars':sum(int(n) for n in costs) if all(n is not None for n in costs) else None}
+    return {'session_id':session_id,'complete':True,'provider_run_ids':run_ids,**usage}
 
 
 def session_usage_visible(report, visible):

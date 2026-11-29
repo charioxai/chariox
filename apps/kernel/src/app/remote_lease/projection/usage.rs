@@ -58,7 +58,12 @@ impl RemoteLeaseRuntime<'_> {
             })
             .transpose()?
             .flatten()
-            .filter(|turn| turn.agent_id == leased.backing_agent_id);
+            .filter(|turn| {
+                turn.agent_id == leased.backing_agent_id && turn.provider == run.provider()
+            });
+        if let Some(turn) = turn.as_ref() {
+            run.set_model(turn.model.clone());
+        }
         let mut counters = run.usage();
         counters.turn_accounting = turn.as_ref().and_then(|turn| turn.usage);
         counters.accounting = turn.as_ref().and_then(|turn| turn.provider_counters);
@@ -72,18 +77,33 @@ impl RemoteLeaseRuntime<'_> {
         agent_id: &str,
         prompt: &str,
         run_id: &str,
-        counters: Option<crate::provider::ProviderRunTokenUsage>,
+        projected: Option<(crate::provider::ProviderRunTokenUsage, String, String)>,
     ) -> Result<(), DaemonError> {
         let previous = report::latest(&self.app.operational_history, session, prompt, run_id)?;
+        let (counters, identity) = match projected {
+            Some((counters, provider, model)) => (Some(counters), Some((provider, model))),
+            None => (
+                None,
+                previous
+                    .as_ref()
+                    .map(|turn| (turn.provider.clone(), turn.model.clone())),
+            ),
+        };
         let agent = self.app.agents.get_agent(agent_id)?;
-        let mut turn = TurnUsage {
+        let turn = TurnUsage {
             session_id: session.into(),
             agent_id: agent_id.into(),
             parent_agent_id: agent.controlled_by_metaagent_id().map(str::to_string),
             prompt_id: prompt.into(),
             provider_run_id: run_id.into(),
-            provider: agent.provider().into(),
-            model: agent.model().unwrap_or("unknown").into(),
+            provider: identity
+                .as_ref()
+                .map(|value| value.0.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            model: identity
+                .as_ref()
+                .map(|value| value.1.clone())
+                .unwrap_or_else(|| "unknown".into()),
             completed: true,
             usage: counters
                 .map(|u| u.turn_accounting)
@@ -91,11 +111,7 @@ impl RemoteLeaseRuntime<'_> {
             provider_counters: counters
                 .map(|u| u.accounting)
                 .unwrap_or_else(|| previous.as_ref().and_then(|t| t.provider_counters)),
-            api_equivalent_nanodollars: None,
-            price_table_version: 0,
-            price_table_date: String::new(),
         };
-        report::stamp(&mut turn);
         if previous.as_ref() == Some(&turn) {
             return Ok(());
         }

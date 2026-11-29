@@ -895,6 +895,7 @@ fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
         },
     );
     let usage = crate::usage_accounting::codex_usage(&serde_json::json!({"inputTokens":30,"cachedInputTokens":10,"outputTokens":7,"reasoningOutputTokens":2})).unwrap();
+    run.set_model("provider-resolved-model");
     run.set_usage(crate::provider::ProviderRunTokenUsage {
         accounting: Some(usage),
         turn_accounting: Some(usage),
@@ -951,6 +952,8 @@ fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
     assert_eq!(turn.agent_id, agent.id());
     assert!(turn.completed);
     assert_eq!(turn.usage, Some(usage));
+    assert_eq!(turn.provider, "managed-dev-stub");
+    assert_eq!(turn.model, "provider-resolved-model");
     let before = report.clone();
     RemoteLeaseRuntime::new(&mut app)
         .project_remote_runtime_projection(

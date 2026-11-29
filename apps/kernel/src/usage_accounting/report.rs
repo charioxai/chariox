@@ -1,5 +1,5 @@
 //! MP-08 / MP-10 / MP-11: durable, deduplicated prompt accounting.
-use super::{quote, Usage, PRICE_TABLE_DATE, PRICE_TABLE_VERSION};
+use super::Usage;
 use crate::error::DaemonError;
 use crate::history::{HistoryEventKind, HistoryEventQuery, OperationalHistoryStore};
 use serde::{Deserialize, Serialize};
@@ -19,10 +19,6 @@ pub struct TurnUsage {
     pub completed: bool,
     pub usage: Option<Usage>,
     pub provider_counters: Option<Usage>,
-    /// Decimal string preserves integer nanodollars through JavaScript clients.
-    pub api_equivalent_nanodollars: Option<String>,
-    pub price_table_version: u32,
-    pub price_table_date: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +26,6 @@ pub struct UsageTotals {
     pub turns: usize,
     pub unavailable_turns: usize,
     pub usage: Usage,
-    pub api_equivalent_nanodollars: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +42,6 @@ pub fn totals<'a>(turns: impl Iterator<Item = &'a TurnUsage>) -> UsageTotals {
         turns: 0,
         unavailable_turns: 0,
         usage: Usage::zero(),
-        api_equivalent_nanodollars: Some("0".into()),
     };
     fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
         a?.checked_add(b?)
@@ -67,17 +61,6 @@ pub fn totals<'a>(turns: impl Iterator<Item = &'a TurnUsage>) -> UsageTotals {
             cache_write_5m: add(result.usage.cache_write_5m, u.cache_write_5m),
             cache_write_1h: add(result.usage.cache_write_1h, u.cache_write_1h),
         };
-        result.api_equivalent_nanodollars = result
-            .api_equivalent_nanodollars
-            .as_ref()
-            .and_then(|s| s.parse::<u128>().ok())
-            .zip(
-                turn.api_equivalent_nanodollars
-                    .as_ref()
-                    .and_then(|s| s.parse::<u128>().ok()),
-            )
-            .and_then(|(a, b)| a.checked_add(b))
-            .map(|n| n.to_string());
     }
     result
 }
@@ -127,9 +110,6 @@ pub fn load(
                             completed: false,
                             usage: None,
                             provider_counters: None,
-                            api_equivalent_nanodollars: None,
-                            price_table_version: PRICE_TABLE_VERSION,
-                            price_table_date: PRICE_TABLE_DATE.into(),
                         });
                 }
             }
@@ -219,19 +199,6 @@ pub fn from_turns(session_id: &str, turns: Vec<TurnUsage>) -> SessionUsageReport
         agents,
         delegation_trees,
     }
-}
-
-pub fn price(model: &str, usage: Option<Usage>) -> Option<String> {
-    // No alias or context-band guess. Exact unbanded model quotes only.
-    usage
-        .and_then(|u| quote(model, None, &u))
-        .map(|n| n.to_string())
-}
-
-pub fn stamp(turn: &mut TurnUsage) {
-    turn.price_table_version = PRICE_TABLE_VERSION;
-    turn.price_table_date = PRICE_TABLE_DATE.into();
-    turn.api_equivalent_nanodollars = price(&turn.model, turn.usage);
 }
 
 #[cfg(test)]

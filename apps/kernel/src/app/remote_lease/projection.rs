@@ -975,7 +975,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .unwrap_or_else(|| agent_id.to_string());
         let projected_provider_run_id =
             crate::provider::projected_leased_provider_run_id(&leased_agent_id, provider_run_id);
-        let projected_usage = provider_run.as_ref().map(|run| run.usage());
+        let projected_usage = provider_run.as_ref().map(|run| {
+            (
+                run.usage(),
+                run.provider().to_string(),
+                run.model().to_string(),
+            )
+        });
         if let Some(provider_run) = provider_run {
             let projected_run = provider_run.projected_for_home_agent_with_id(
                 projected_provider_run_id.clone(),

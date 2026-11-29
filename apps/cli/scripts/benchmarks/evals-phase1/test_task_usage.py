@@ -6,7 +6,7 @@ class TaskUsageTests(unittest.TestCase):
     def test_old_task_and_unrelated_active_agent_do_not_change_measurement(self):
         def turn(agent,prompt,completed,amount):
             return {'agent_id':agent,'prompt_id':prompt,'provider_run_id':'run-'+prompt,'completed':completed,'usage':{
-                'input_tokens':amount,'cached_input_tokens':0,'output_tokens':1,'reasoning_tokens':0},'api_equivalent_nanodollars':None}
+                'input_tokens':amount,'cached_input_tokens':0,'output_tokens':1,'reasoning_tokens':0}}
         report={'session_id':'s','turns':[turn('a','old',True,1000),turn('a','current',True,20),turn('other','active',False,999)]}
         result=task_usage(report,'s','a','current')
         self.assertEqual(result['input_tokens'],20)
@@ -22,7 +22,7 @@ class TaskUsageTests(unittest.TestCase):
 
     def test_descendants_require_explicit_agent_and_prompt_bindings(self):
         def turn(a,p,n):
-            return {'agent_id':a,'prompt_id':p,'provider_run_id':p,'completed':True,'usage':{'input_tokens':n,'cached_input_tokens':0,'output_tokens':1,'cache_write':2},'api_equivalent_nanodollars':None}
+            return {'agent_id':a,'prompt_id':p,'provider_run_id':p,'completed':True,'usage':{'input_tokens':n,'cached_input_tokens':0,'output_tokens':1,'cache_write':2}}
         report={'session_id':'s','turns':[turn('a','p',10),turn('child','old',500),turn('child','task-child',20)]}
         self.assertEqual(task_usage(report,'s','a','p')['input_tokens'],10)
         result=task_usage(report,'s','a','p',[('child','task-child')])

@@ -15,7 +15,22 @@ from turn import preflight, resource_sample
 
 
 
-def archive_unsettled_attempt(result, prediction, workspace=None):
+def unchanged_workspace(workspace, base_commit):
+    if not base_commit or not (workspace / '.git').exists():
+        return False
+    try:
+        head = subprocess.run(['git', '-C', str(workspace), 'rev-parse', '--verify', 'HEAD'],
+                              capture_output=True, text=True, timeout=30)
+        if head.returncode != 0 or head.stdout.strip() != base_commit:
+            return False
+        status = subprocess.run(['git', '-C', str(workspace), 'status', '--porcelain', '--untracked-files=normal'],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return status.returncode == 0 and not status.stdout
+
+
+def archive_unsettled_attempt(result, prediction, workspace=None, base_commit=None):
     """MP-08 / MP-10 / MP-11: a re-invocation retries an unscored attempt; keep its evidence."""
     if not result.exists():return False
     measurement=json.loads(result.read_text())
@@ -27,10 +42,11 @@ def archive_unsettled_attempt(result, prediction, workspace=None):
     archive.mkdir(parents=True,mode=0o700)
     for path in [result.with_suffix('.evidence'),result.with_suffix('.runner.log'),prediction,result]:
         if path.exists():path.rename(archive/path.name)
-    if workspace is not None and workspace.exists():
+    if workspace is not None and workspace.exists() and ('prompt_id' in measurement or not unchanged_workspace(workspace, base_commit)):
         # Unscored solver edits stay inspectable; the retry starts from a fresh pinned checkout.
         target=workspace.parent/'unsettled-attempts'/archive.name
-        target.mkdir(parents=True,mode=0o700)
+        if target != archive:
+            target.mkdir(parents=True,mode=0o700)
         workspace.rename(target/workspace.name)
     return True
 
@@ -76,7 +92,7 @@ def main():
         workspace = args.workspace_root / instance
         result = args.output_root / (instance + '.json')
         prediction = args.output_root / (instance + '.prediction.jsonl')
-        archive_unsettled_attempt(result, prediction, workspace)
+        archive_unsettled_attempt(result, prediction, workspace, task.get('base_commit'))
         if not result.exists():
             if not workspace.exists():
                 subprocess.run(['git', 'init', str(workspace)], check=True, stdout=subprocess.DEVNULL)

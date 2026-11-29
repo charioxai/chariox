@@ -1,4 +1,4 @@
-//! MP-08 / MP-10 / MP-11: API-equivalent accounting primitives.
+//! MP-08 / MP-10 / MP-11: provider-reported token accounting primitives.
 //!
 //! Provider/runtime/history share these counters at local448 / peer91. No
 //! credential access. Inputs are
@@ -10,7 +10,6 @@ pub mod report;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
@@ -139,74 +138,6 @@ fn counter(value: &Value, key: &str) -> Option<Option<u64>> {
         None => Some(None),
         Some(value) => value.as_u64().map(Some),
     }
-}
-
-#[derive(Deserialize)]
-struct PriceTable {
-    models: Vec<Price>,
-}
-
-#[derive(Deserialize)]
-struct Price {
-    model: String,
-    band: String,
-    input: u64,
-    cached_input: u64,
-    cache_write: Option<u64>,
-    cache_write_5m: Option<u64>,
-    cache_write_1h: Option<u64>,
-    output: u64,
-}
-
-pub const PRICE_TABLE_VERSION: u32 = 1;
-pub const PRICE_TABLE_DATE: &str = "2026-10-06";
-pub const PRICE_TABLE_JSON: &str = include_str!("usage_accounting/prices-2026-10-06.json");
-
-/// Exact integer nanodollars at standard global API list prices. Unknown model,
-/// cache-write TTL, context band or necessary counter returns None. This is not
-/// the amount billed by a provider subscription. Reasoning is already in output.
-pub fn quote(model: &str, band: Option<&str>, usage: &Usage) -> Option<u128> {
-    static TABLE: OnceLock<PriceTable> = OnceLock::new();
-    let table = TABLE.get_or_init(|| serde_json::from_str(PRICE_TABLE_JSON).expect("price table"));
-    let price = table.models.iter().find(|price| {
-        price.model == model && (price.band == "all" || band == Some(price.band.as_str()))
-    })?;
-    let input = usage.input?;
-    let cached = usage.cached_input?;
-    let output = usage.output?;
-    let write_rate = price.cache_write.or(price.cache_write_5m);
-    let write = match (usage.cache_write, write_rate) {
-        (Some(n), _) => n,
-        (None, None) => 0, // This model has no cache-write price category.
-        (None, Some(_)) => return None,
-    };
-    if usage.reasoning.is_some_and(|n| n > output) {
-        return None;
-    }
-    let uncached = input.checked_sub(cached)?.checked_sub(write)?;
-    let write_cost = if write == 0 {
-        0
-    } else if let Some(rate) = price.cache_write {
-        u128::from(write) * u128::from(rate)
-    } else {
-        let five = usage.cache_write_5m?;
-        let hour = usage.cache_write_1h?;
-        if five.checked_add(hour)? != write {
-            return None;
-        }
-        u128::from(five) * u128::from(price.cache_write_5m?)
-            + if hour == 0 {
-                0
-            } else {
-                u128::from(hour) * u128::from(price.cache_write_1h?)
-            }
-    };
-    Some(
-        u128::from(uncached) * u128::from(price.input)
-            + u128::from(cached) * u128::from(price.cached_input)
-            + u128::from(output) * u128::from(price.output)
-            + write_cost,
-    )
 }
 
 #[cfg(test)]

@@ -39,6 +39,17 @@ class InterruptedResumeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resume_interrupted_campaign(copy.deepcopy(self.campaign), {**self.identity, 'source_commit': 'other'}, self.output)
 
+    def test_first_interruption_with_no_jobs_directory_can_resume(self):
+        fresh = self.output / 'fresh'
+        fresh.mkdir()
+        campaign = {**self.identity, 'status': 'blocked', 'failure_kind': 'RuntimeError', 'tasks': []}
+        result = resume_interrupted_campaign(campaign, self.identity, fresh)
+        self.assertEqual(result['status'], 'running')
+        self.assertEqual(result['tasks'], [])
+        self.assertFalse((fresh / 'jobs').exists())
+        with self.assertRaises(ValueError):
+            resume_interrupted_campaign(copy.deepcopy(self.campaign), self.identity, fresh)
+
     def test_reserve_stops_only_started_harbor_job(self):
         low = {'mem_available_bytes': 7 * GIB, 'root_free_bytes': 80 * GIB}
         self.assertFalse(reserve_reached(low, started=False))

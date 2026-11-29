@@ -362,11 +362,9 @@ export type ProviderTurnUsage = {
   session_id: string; agent_id: string; parent_agent_id: string | null; prompt_id: string
   provider_run_id: string; provider: string; model: string; completed: boolean
   usage: ProviderTokenAccounting | null; provider_counters: ProviderTokenAccounting | null
-  api_equivalent_nanodollars: string | null; price_table_version: number; price_table_date: string
 }
 export type ProviderUsageTotals = {
   turns: number; unavailable_turns: number; usage: ProviderTokenAccounting
-  api_equivalent_nanodollars: string | null
 }
 export type SessionUsageReport = {
   session_id: string; turns: ProviderTurnUsage[]; total: ProviderUsageTotals

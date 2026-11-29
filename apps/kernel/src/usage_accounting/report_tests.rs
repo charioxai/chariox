@@ -3,7 +3,7 @@ use serde_json::json;
 
 fn turn(prompt: &str, agent: &str, parent: Option<&str>, amount: u64) -> TurnUsage {
     let usage = super::super::codex_usage(&json!({"inputTokens":amount,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0})).unwrap();
-    let mut t = TurnUsage {
+    let t = TurnUsage {
         session_id: "session".into(),
         agent_id: agent.into(),
         parent_agent_id: parent.map(str::to_string),
@@ -14,11 +14,7 @@ fn turn(prompt: &str, agent: &str, parent: Option<&str>, amount: u64) -> TurnUsa
         completed: true,
         usage: Some(usage),
         provider_counters: Some(usage),
-        api_equivalent_nanodollars: None,
-        price_table_version: 0,
-        price_table_date: String::new(),
     };
-    stamp(&mut t);
     t
 }
 #[test]
@@ -30,7 +26,6 @@ fn mp08_mp10_mp11_cumulative_reset_missing_and_reasoning_are_checked() {
     assert_eq!(diff.cached_input, Some(20));
     assert_eq!(diff.output, Some(5));
     assert_eq!(diff.reasoning, Some(2));
-    assert_eq!(quote("gpt-5.3-codex", None, &diff), Some(91_000));
     assert!(a.difference(b).is_none());
     assert_eq!(b.difference(Usage::default()).unwrap().input, None);
 }
@@ -78,16 +73,20 @@ fn mp08_mp10_mp11_durable_latest_update_survives_reopen_and_paging() {
     assert_eq!(a, b);
 }
 #[test]
-fn mp08_mp10_mp11_unknown_price_or_counter_remains_unavailable() {
+fn mp08_mp10_mp11_unknown_model_does_not_erase_counters_and_missing_remains_unavailable() {
     let mut t = turn("p1", "root", None, 10);
     t.model = "gpt-6.1-sol".into();
-    stamp(&mut t);
-    assert_eq!(t.api_equivalent_nanodollars, None);
+    let measured = from_turns("session", vec![t.clone()]);
+    assert_eq!(measured.total.usage.input, Some(10));
+    assert_eq!(measured.total.unavailable_turns, 0);
+    let wire = serde_json::to_value(&t).unwrap();
+    assert!(wire.get("api_equivalent_nanodollars").is_none());
+    assert!(wire.get("price_table_version").is_none());
+    assert!(wire.get("price_table_date").is_none());
     t.usage = None;
     let r = from_turns("session", vec![t]);
     assert_eq!(r.total.unavailable_turns, 1);
     assert_eq!(r.total.usage.input, None);
-    assert_eq!(r.total.api_equivalent_nanodollars, None);
 }
 
 #[test]
@@ -115,7 +114,6 @@ fn mp08_mp10_mp11_unmeasured_bound_prompt_does_not_disappear_from_total() {
     assert_eq!(report.total.turns, 1);
     assert_eq!(report.total.unavailable_turns, 1);
     assert_eq!(report.total.usage.input, None);
-    assert_eq!(report.total.api_equivalent_nanodollars, None);
 }
 
 #[test]
