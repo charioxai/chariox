@@ -67,6 +67,14 @@ pub fn submit_codex_prompt(
     let model = normalize_codex_model(run.model());
     let effort = normalize_variant(run.variant());
     let existing_thread = state.thread_ready() || state.pending_thread_id().is_some();
+    let context = if state.thread_ready()
+        && !envelope.hidden_base.is_empty()
+        && state.delivered_hidden_base.as_deref() == Some(envelope.hidden_base.as_str())
+    {
+        envelope.hidden_turn_context()
+    } else {
+        envelope.hidden_system_context.trim()
+    };
     // Durable steering settles only on an RPC acknowledgement, never a buffered error.
     if let Err(error) = ensure_codex_thread_ready(
         &client,
@@ -74,7 +82,7 @@ pub fn submit_codex_prompt(
         state,
         cwd.as_deref(),
         model.as_deref(),
-        hidden_context_for_provider(&envelope.hidden_system_context),
+        hidden_context_for_provider(context),
     ) {
         if run.resume_state().required_native_session().is_some() {
             let error = match error {
@@ -92,7 +100,7 @@ pub fn submit_codex_prompt(
     // same documented developer-item seam as native/resumed threads.
     let thread_id = state.thread_id().to_string();
     if existing_thread {
-        if let Some(context) = hidden_context_for_provider(&envelope.hidden_system_context) {
+        if let Some(context) = hidden_context_for_provider(context) {
             if let Err(error) = client.thread_inject_hidden_context(
                 &mut state.socket,
                 &mut state.next_request_id,
@@ -104,6 +112,10 @@ pub fn submit_codex_prompt(
             }
         }
     }
+    // Only acknowledged thread initialization or injection delivers the base.
+    // Turn-specific origins, grants and selected instructions still go every time.
+    state.delivered_hidden_base =
+        (!envelope.hidden_base.is_empty()).then(|| envelope.hidden_base.clone());
     let mut input = codex_input(&envelope.visible_user_prompt, &envelope.attachments);
     if let Some(delivery) = &envelope.skill_delivery {
         input.extend(delivery.codex_input.iter().cloned());
@@ -350,35 +362,45 @@ mod prompt_tests {
     use std::thread;
     use tokio_tungstenite::tungstenite::{accept, Message};
 
+    #[test]
+    fn managed_codex_sends_stable_base_once_and_turn_context_each_time() {
+        assert_codex_hidden_context_continuity(true, false, false, false, true);
+    }
+
+    #[test]
+    fn attached_codex_sends_stable_base_once_and_turn_context_each_time() {
+        assert_codex_hidden_context_continuity(false, false, false, false, true);
+    }
+
     // MP-08/MP-10: native input and Chariox-origin input share this provider seam.
     #[test]
     fn native_codex_turns_keep_hidden_context_out_of_user_input() {
-        assert_codex_hidden_context_continuity(false, false, false, false);
+        assert_codex_hidden_context_continuity(false, false, false, false, false);
     }
 
     // MP-08/MP-10: managed initialization and resume must keep the first
     // conversation when a later prompt refreshes hidden runtime context.
     #[test]
     fn managed_codex_hidden_context_refresh_preserves_conversation() {
-        assert_codex_hidden_context_continuity(true, false, false, false);
+        assert_codex_hidden_context_continuity(true, false, false, false, false);
     }
 
     #[test]
     fn resumed_codex_hidden_context_refresh_preserves_conversation() {
-        assert_codex_hidden_context_continuity(true, true, false, false);
+        assert_codex_hidden_context_continuity(true, true, false, false, false);
     }
 
     // MP-08 / MP-10 / MP-11: an unavailable hidden channel is not Loaded.
     #[test]
     fn skill_codex_context_failure_is_not_a_successful_delivery() {
-        assert_codex_hidden_context_continuity(false, false, true, false);
-        assert_codex_hidden_context_continuity(true, true, true, false);
+        assert_codex_hidden_context_continuity(false, false, true, false, false);
+        assert_codex_hidden_context_continuity(true, true, true, false, false);
     }
 
     #[test]
     fn leased_skill_existing_hidden_context_failure_is_not_a_delivery() {
-        assert_codex_hidden_context_continuity(false, false, true, true);
-        assert_codex_hidden_context_continuity(true, true, true, true);
+        assert_codex_hidden_context_continuity(false, false, true, true, false);
+        assert_codex_hidden_context_continuity(true, true, true, true, false);
     }
 
     fn assert_codex_hidden_context_continuity(
@@ -386,6 +408,7 @@ mod prompt_tests {
         resumed: bool,
         selected: bool,
         existing_context_only: bool,
+        base_once: bool,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture");
         let address = listener.local_addr().expect("fixture address");
@@ -406,6 +429,12 @@ mod prompt_tests {
                     .as_str()
                     .unwrap()
                     .contains("FIRST"));
+                if base_once {
+                    assert!(init["params"]["developerInstructions"]
+                        .as_str()
+                        .unwrap()
+                        .contains("STABLE RUNTIME"));
+                }
                 if resumed {
                     assert_eq!(init["params"]["threadId"], "native-thread");
                 }
@@ -419,7 +448,7 @@ mod prompt_tests {
                     ))
                     .expect("initialize thread");
             }
-            for index in 0..2 {
+            for index in 0..if base_once { 3 } else { 2 } {
                 let context = if managed && !resumed && index == 0 {
                     // Fresh thread/start already supplied its developer context.
                     serde_json::Value::Null
@@ -496,26 +525,38 @@ mod prompt_tests {
                 1,
             )
         };
-        for hidden in [
+        let mut turns = vec![
             "<runtime-instructions>FIRST</runtime-instructions>",
             "<native-permission-instructions>SECOND</native-permission-instructions>",
-        ] {
+        ];
+        if base_once {
+            turns.push("<runtime-instructions>THIRD</runtime-instructions>");
+        }
+        for hidden in turns {
+            let base = if hidden.contains("THIRD") {
+                "CHANGED RUNTIME"
+            } else {
+                "STABLE RUNTIME"
+            };
             state.active_turn_id = None;
-            super::submit_codex_prompt(
-                &run,
-                &mut state,
-                &PromptEnvelope::new(
-                    "visible prompt",
-                    hidden,
-                    vec![PromptAttachment::new(
-                        "file:///tmp/native%20image.png",
-                        "image/png",
-                        None,
-                    )],
-                    PromptManifest::current(),
-                ),
-            )
-            .expect("submit prompt");
+            let mut envelope = PromptEnvelope::new(
+                "visible prompt",
+                if base_once {
+                    format!("{base}\n\n{hidden}")
+                } else {
+                    hidden.to_string()
+                },
+                vec![PromptAttachment::new(
+                    "file:///tmp/native%20image.png",
+                    "image/png",
+                    None,
+                )],
+                PromptManifest::current(),
+            );
+            if base_once {
+                envelope.hidden_base = base.into();
+            }
+            super::submit_codex_prompt(&run, &mut state, &envelope).expect("submit prompt");
         }
         state.active_turn_id = None;
         let mut rejected = PromptEnvelope::new(
@@ -546,7 +587,8 @@ mod prompt_tests {
         assert!(error.to_string().contains("context injection unavailable"));
         drop(state);
         let requests = server.join().expect("join fixture");
-        for ((context, request), marker) in requests.iter().zip(["FIRST", "SECOND"]) {
+        assert_eq!(requests.len(), if base_once { 3 } else { 2 });
+        for ((context, request), marker) in requests.iter().zip(["FIRST", "SECOND", "THIRD"]) {
             assert_eq!(request["params"]["threadId"], "native-thread");
             assert_eq!(
                 request["params"]["input"],
@@ -560,10 +602,14 @@ mod prompt_tests {
             }
             assert_eq!(context["params"]["threadId"], "native-thread");
             assert_eq!(context["params"]["items"][0]["role"], "developer");
-            assert!(context["params"]["items"][0]["content"][0]["text"]
+            let text = context["params"]["items"][0]["content"][0]["text"]
                 .as_str()
-                .expect("hidden channel")
-                .contains(marker));
+                .expect("hidden channel");
+            assert!(text.contains(marker));
+            if base_once {
+                assert_eq!(text.contains("STABLE RUNTIME"), marker == "FIRST");
+                assert_eq!(text.contains("CHANGED RUNTIME"), marker == "THIRD");
+            }
         }
     }
 

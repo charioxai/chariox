@@ -14,6 +14,26 @@ pub(super) const CODEX_EVENT_DRAIN_MAX_LIVE_NOTIFICATIONS: usize = 64;
 pub(super) const CODEX_EVENT_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(10);
 const CODEX_MANAGED_BACKFILL_QUIET_GRACE: Duration = Duration::from_millis(250);
 
+fn context_was_compacted(
+    notification: &crate::provider::CodexNotification,
+    active_turn_id: Option<&str>,
+) -> bool {
+    use crate::provider::CodexNotification;
+    match notification {
+        CodexNotification::TurnScoped {
+            turn_id,
+            notification,
+        } => {
+            active_turn_id == Some(turn_id.as_str())
+                && context_was_compacted(notification, active_turn_id)
+        }
+        CodexNotification::ItemCompleted { item } => {
+            item.get("type").and_then(serde_json::Value::as_str) == Some("contextCompaction")
+        }
+        _ => false,
+    }
+}
+
 pub fn drain_codex_events(
     run: &RuntimeProviderRun,
     state: &mut CodexRuntimeState,
@@ -119,6 +139,9 @@ pub fn drain_codex_events(
             notification,
             crate::provider::CodexNotification::StreamClosed { .. }
         );
+        if context_was_compacted(&notification, state.active_turn_id.as_deref()) {
+            state.delivered_hidden_base = None;
+        }
         apply_notification_with_manifest(
             notification,
             &mut state.active_turn_id,
@@ -301,6 +324,31 @@ mod tests {
 
     use super::super::state::CodexRuntimeState;
     use super::drain_codex_events;
+
+    #[test]
+    fn compaction_forgets_the_base_only_for_the_current_turn() {
+        use crate::provider::CodexNotification;
+        let completed = || CodexNotification::ItemCompleted {
+            item: json!({"type": "contextCompaction", "id": "compact-1"}),
+        };
+        assert!(super::context_was_compacted(&completed(), None));
+        for (turn_id, expected) in [("current", true), ("previous", false)] {
+            let scoped = CodexNotification::TurnScoped {
+                turn_id: turn_id.into(),
+                notification: Box::new(completed()),
+            };
+            assert_eq!(
+                super::context_was_compacted(&scoped, Some("current")),
+                expected
+            );
+        }
+        assert!(!super::context_was_compacted(
+            &CodexNotification::ItemCompleted {
+                item: json!({"type": "agentMessage"})
+            },
+            Some("current"),
+        ));
+    }
 
     #[test]
     fn provider_failure_reason_distinguishes_stream_close_from_a_completed_turn() {
