@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::{accept, Message, WebSocket};
@@ -173,7 +173,9 @@ fn assert_compaction_followup(path: CompactionPath, compacted_thread: &str) {
         assert!(state.buffered_notifications.is_empty());
     } else {
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        for _ in 0..10 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        while Instant::now() < deadline {
             let poll = drain_codex_events(&run, &mut state, None).unwrap();
             if path == CompactionPath::Backfill {
                 assert_eq!(
@@ -187,9 +189,15 @@ fn assert_compaction_followup(path: CompactionPath, compacted_thread: &str) {
                 assert!(poll.chunks.is_empty());
             }
             if poll.prompt_completed {
+                completed = true;
                 break;
             }
+            thread::yield_now();
         }
+        assert!(
+            completed,
+            "provider completion must arrive before the socket deadline"
+        );
         if path == CompactionPath::IdleStop {
             assert!(state.active_turn_id.is_none());
             abort_codex_turn(run.id(), &mut state).unwrap();
