@@ -329,8 +329,10 @@ impl DaemonApp {
             // A hot reload stops like a planned restart, except that running
             // terminals are handed over; main then replaces the program.
             #[cfg(unix)]
+            let mut stop_signals = StopSignals::register();
+            #[cfg(unix)]
             tokio::select! {
-                () = wait_for_shutdown_signal() => {}
+                _ = stop_signals.recv() => {}
                 () = hot_reload => {}
             }
             #[cfg(not(unix))]
@@ -338,6 +340,11 @@ impl DaemonApp {
             #[cfg(unix)]
             if crate::hot_reload::handing_over() {
                 crate::shutdown::begin_hot_reload();
+                // A stop signal during the handover is a stop: the reload must not swallow it.
+                tokio::spawn(async move {
+                    let signal = stop_signals.recv().await;
+                    crate::hot_reload::reload_becomes_stop(signal);
+                });
             }
             crate::shutdown::begin();
             runtime_state.finish_outside_waits_on_shutdown().await;
@@ -451,37 +458,50 @@ async fn run_remote_execution_lease_reaper(
     }
 }
 
+/// The stop signals, registered once: a signal that arrives while the kernel already stops for a
+/// hot reload is still received.
 #[cfg(unix)]
-async fn wait_for_shutdown_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
+struct StopSignals {
+    terminate: Option<tokio::signal::unix::Signal>,
+    hangup: Option<tokio::signal::unix::Signal>,
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
 
-    let mut terminate = match signal(SignalKind::terminate()) {
-        Ok(signal) => Some(signal),
-        Err(error) => {
-            crate::logging::warn_with_fields(
-                "daemon.shutdown",
-                "failed to register SIGTERM handler",
-                serde_json::json!({ "error": error.to_string() }),
-            );
-            None
+#[cfg(unix)]
+impl StopSignals {
+    fn register() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        let register = |kind: SignalKind, name: &str| match signal(kind) {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.shutdown",
+                    format!("failed to register {name} handler"),
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                None
+            }
+        };
+        Self {
+            terminate: register(SignalKind::terminate(), "SIGTERM"),
+            hangup: register(SignalKind::hangup(), "SIGHUP"),
+            interrupt: register(SignalKind::interrupt(), "SIGINT"),
         }
-    };
-    let mut hangup = match signal(SignalKind::hangup()) {
-        Ok(signal) => Some(signal),
-        Err(error) => {
-            crate::logging::warn_with_fields(
-                "daemon.shutdown",
-                "failed to register SIGHUP handler",
-                serde_json::json!({ "error": error.to_string() }),
-            );
-            None
-        }
-    };
+    }
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = wait_for_unix_signal(&mut terminate) => {}
-        _ = wait_for_unix_signal(&mut hangup) => {}
+    /// The name of the next stop signal, logged: a stop always names what asked for it.
+    async fn recv(&mut self) -> &'static str {
+        let signal = tokio::select! {
+            () = wait_for_unix_signal(&mut self.terminate) => "SIGTERM",
+            () = wait_for_unix_signal(&mut self.hangup) => "SIGHUP",
+            () = wait_for_unix_signal(&mut self.interrupt) => "SIGINT",
+        };
+        crate::logging::info_with_fields(
+            "daemon.shutdown",
+            "kernel stop requested",
+            serde_json::json!({ "signal": signal }),
+        );
+        signal
     }
 }
 

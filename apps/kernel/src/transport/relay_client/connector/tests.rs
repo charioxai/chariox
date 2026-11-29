@@ -51,6 +51,25 @@ fn managed_slice_worker_does_not_request_remote_inventory_with_daemon_token() {
     assert!(!should_refresh_remote_inventory(false, false));
 }
 
+/// 20A7 11-29: every provider-account registry write re-sent the same registration and republished
+/// presence as "relay reauthenticated", every few seconds. Only a change the relay sees is sent.
+#[test]
+fn a_refreshed_registration_is_sent_only_when_it_changed() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.relay_token = Some("socket-token".to_string());
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should bootstrap");
+    let sent = app.relay_registration();
+    let mut same = sent.clone();
+    same.auth_token = "another-token".to_string();
+    assert!(!registration_changed(&sent, &same));
+    let mut renamed = sent.clone();
+    renamed.machine_alias = Some("renamed computer".to_string());
+    assert!(registration_changed(&sent, &renamed));
+    let mut leased = sent.clone();
+    leased.leased_agent_count += 1;
+    assert!(registration_changed(&sent, &leased));
+}
+
 #[tokio::test]
 async fn dynamic_relay_token_rotation_returns_one_registration_heartbeat() {
     let relay_url = "wss://relay.example.test";

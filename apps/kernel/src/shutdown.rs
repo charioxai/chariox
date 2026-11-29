@@ -149,10 +149,29 @@ pub fn begin_hot_reload() {
     }
 }
 
+/// A stop signal during a hot reload: the reload ends as a stop does, within the stop budget
+/// counted from this request, so the supervisor that asked for it sees the kernel exit.
+pub fn reload_becomes_stop() {
+    if let Some(shared) = WATCHDOG.get() {
+        shared.become_stop();
+    }
+}
+
+impl Shared {
+    fn become_stop(&self) {
+        let mut state = self.state.lock().expect("shutdown state");
+        state.reload = false;
+        state.started = Some(Instant::now());
+        self.changed.notify_one();
+    }
+}
+
 /// Fixed subsystem labels only: shutdown diagnostics never contain user data.
 pub fn stage(name: &'static str) {
     if let Some(shared) = WATCHDOG.get() {
         shared.state.lock().expect("shutdown state").stage = name;
+        // A slow hot reload names each stage it then waits in.
+        shared.changed.notify_one();
     }
 }
 
@@ -213,7 +232,7 @@ fn blocking_names(state: &State) -> String {
 
 fn watch(shared: Arc<Shared>, budget: Duration) {
     let mut state = shared.state.lock().expect("shutdown state");
-    let mut reload_slow_reported = false;
+    let mut reload_slow_reported: Option<&'static str> = None;
     loop {
         if state.finished {
             return;
@@ -221,11 +240,13 @@ fn watch(shared: Arc<Shared>, budget: Duration) {
         if let Some(started) = state.started {
             let remaining = budget.saturating_sub(started.elapsed());
             if remaining.is_zero() && state.reload {
-                // Never abandon the agents of a planned reload: say what it waits for.
-                if !reload_slow_reported {
-                    reload_slow_reported = true;
+                // Never abandon the agents of a planned reload: say what it waits for, at each
+                // stage it reaches, so a reload that never ends shows where it stopped.
+                if reload_slow_reported != Some(state.stage) {
+                    reload_slow_reported = Some(state.stage);
                     let (stage, tasks) = (state.stage, blocking_names(&state));
-                    eprintln!("kernel hot reload is still handing over after {} ms at {stage}; outstanding blocking jobs: {tasks}; it keeps waiting", budget.as_millis());
+                    let waited = started.elapsed().as_millis();
+                    eprintln!("kernel hot reload is still handing over after {waited} ms at {stage}; outstanding blocking jobs: {tasks}; it keeps waiting");
                 }
                 state = shared.changed.wait(state).expect("shutdown wait");
                 continue;
@@ -295,8 +316,12 @@ mod tests {
             state.stage = "provider sessions";
             watchdog.shared.changed.notify_one();
             drop(state);
-            // Well past the stop budget: the process must still be here.
-            std::thread::sleep(Duration::from_millis(800));
+            // Well past the stop budget: the process must still be here, and a later
+            // stage it waits in is named too.
+            std::thread::sleep(Duration::from_millis(400));
+            watchdog.shared.state.lock().unwrap().stage = "provider history";
+            watchdog.shared.changed.notify_one();
+            std::thread::sleep(Duration::from_millis(400));
             eprintln!("still-running-after-stop-budget");
             watchdog.finish(false);
             return;
@@ -321,8 +346,48 @@ mod tests {
             "{diagnostic}"
         );
         assert!(diagnostic.contains("at provider sessions"), "{diagnostic}");
+        assert!(diagnostic.contains("at provider history"), "{diagnostic}");
         assert!(!diagnostic.contains("abandoning"), "{diagnostic}");
         assert!(!diagnostic.contains("exiting 0"), "{diagnostic}");
+    }
+
+    #[test]
+    fn a_stop_signal_during_a_hot_reload_ends_it_within_the_stop_budget() {
+        const CHILD: &str = "CHARIOX_RELOAD_STOP_WATCHDOG_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let watchdog = ShutdownWatchdog::start(Duration::from_millis(200)).unwrap();
+            let mut state = watchdog.shared.state.lock().unwrap();
+            state.started = Some(Instant::now());
+            state.reload = true;
+            state.stage = "kernel browser";
+            watchdog.shared.changed.notify_one();
+            drop(state);
+            // The reload outlasts the stop budget and keeps waiting, as on 20A7 (11-29 07:11Z).
+            std::thread::sleep(Duration::from_millis(600));
+            eprintln!("stop-requested");
+            watchdog.shared.become_stop();
+            std::thread::sleep(Duration::from_secs(30));
+            panic!("the stop did not end the hot reload");
+        }
+        let started = Instant::now();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shutdown::tests::a_stop_signal_during_a_hot_reload_ends_it_within_the_stop_budget",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{diagnostic}");
+        assert!(started.elapsed() < Duration::from_secs(20), "{diagnostic}");
+        let stop = diagnostic.find("stop-requested").expect(&diagnostic);
+        assert!(
+            diagnostic[stop..].contains("abandoning kernel browser"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("exiting 0"), "{diagnostic}");
     }
 
     #[test]

@@ -897,6 +897,27 @@ pub(crate) fn handing_over() -> bool {
     lock(&PREPARED).is_some()
 }
 
+/// A stop signal arrived while the kernel stops for a hot reload: the person or supervisor that
+/// sent it wants the process to end, so the reload is dropped and the kernel stops as for any
+/// stop. Nothing replaces the program; a supervisor starts the installed one again.
+pub(crate) fn reload_becomes_stop(signal: &str) {
+    let Some(prepared) = lock(&PREPARED).take() else {
+        return;
+    };
+    let message = format!(
+        "kernel hot reload became a stop: {signal} arrived while it was handing over; the kernel exits within the stop budget"
+    );
+    eprintln!("{message}");
+    crate::logging::warn_with_fields(
+        "hot_reload",
+        &message,
+        serde_json::json!({ "signal": signal }),
+    );
+    crate::shutdown::reload_becomes_stop();
+    // Its terminals and stopped kernel state end as on a stop; their drops may block, so off this task.
+    std::thread::spawn(move || drop(prepared));
+}
+
 /// A prepared hot reload (with nothing to hand over) until dropped.
 #[cfg(test)]
 pub(crate) struct PreparedForTests;
@@ -1150,6 +1171,8 @@ type RestartAnswer = tokio::sync::oneshot::Sender<Result<(), String>>;
 struct RestartRequest {
     answer: RestartAnswer,
     deadline: Instant,
+    /// Who asked, for the kernel log: a reload always names its requester.
+    requester: String,
 }
 static RESTART_REQUESTS: OnceLock<tokio::sync::mpsc::UnboundedSender<RestartRequest>> =
     OnceLock::new();
@@ -1345,9 +1368,18 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
         // A request answers within the requester's own wait: its deadline was fixed when it was
         // enqueued, so a reload it was told "did not prepare in time" never commits behind its back,
         // and a request that waited behind another reload past its deadline is refused unprepared.
+        let requester = answer.as_ref().map_or_else(
+            || "SIGUSR2".to_string(),
+            |request| request.requester.clone(),
+        );
         let (answer, requested_deadline) = match answer {
             Some(request) => {
                 if Instant::now() >= request.deadline || request.answer.is_closed() {
+                    crate::logging::warn_with_fields(
+                        "hot_reload",
+                        "hot reload refused unprepared: its requester's wait had ended",
+                        serde_json::json!({ "requester": request.requester }),
+                    );
                     let _ = request.answer.send(Err(
                         "the hot reload did not prepare in time; nothing was changed and every agent keeps running".to_string(),
                     ));
@@ -1357,7 +1389,7 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
             }
             None => (None, None),
         };
-        match prepare(&terminals, &handover_path, requested_deadline).await {
+        match prepare(&terminals, &handover_path, requested_deadline, &requester).await {
             Ok(terminals) => {
                 *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Prepared::new(terminals, handover_path));
@@ -1371,7 +1403,7 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
                 crate::logging::error_with_fields(
                     "hot_reload",
                     "hot reload refused; the kernel keeps running",
-                    serde_json::json!({ "reason": reason }),
+                    serde_json::json!({ "reason": reason, "requester": requester }),
                 );
                 if let Some(answer) = answer {
                     let _ = answer.send(Err(reason));
@@ -1384,11 +1416,11 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
 
 /// A person's or agent's request to restart this kernel (row 551): the same preparation as a SIGUSR2, answered. `Ok` means the
 /// hot reload is prepared and the kernel is stopping; `Err` is why it was refused and the kernel keeps running.
-pub async fn request_restart() -> Result<(), String> {
+pub async fn request_restart(requester: String) -> Result<(), String> {
     let Some(requests) = RESTART_REQUESTS.get() else {
         return Err("hot reload is unavailable on this kernel".into());
     };
-    let reply = enqueue_restart(requests)?;
+    let reply = enqueue_restart(requests, requester)?;
     match tokio::time::timeout(request_wait(), reply).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err("the kernel is already stopping".into()),
@@ -1398,11 +1430,11 @@ pub async fn request_restart() -> Result<(), String> {
 
 /// `request_restart` for a thread outside the runtime (the kernel's own watchdog): the same
 /// request and wait. It cannot use the runtime's timer, which may be what stopped advancing.
-pub(crate) fn request_restart_from_thread() -> Result<(), String> {
+pub(crate) fn request_restart_from_thread(requester: String) -> Result<(), String> {
     let Some(requests) = RESTART_REQUESTS.get() else {
         return Err("hot reload is unavailable on this kernel".into());
     };
-    let mut reply = enqueue_restart(requests)?;
+    let mut reply = enqueue_restart(requests, requester)?;
     let deadline = Instant::now() + request_wait();
     loop {
         match reply.try_recv() {
@@ -1427,12 +1459,14 @@ pub(crate) fn reload_patience() -> Duration {
 /// Queues a restart request with its deadline, fixed now.
 fn enqueue_restart(
     requests: &tokio::sync::mpsc::UnboundedSender<RestartRequest>,
+    requester: String,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {
     let (answer, reply) = tokio::sync::oneshot::channel();
     requests
         .send(RestartRequest {
             answer,
             deadline: Instant::now() + requested_reload_patience(),
+            requester,
         })
         .map_err(|_| "hot reload is unavailable on this kernel".to_string())?;
     Ok(reply)
@@ -1453,11 +1487,15 @@ async fn prepare(
     terminals: &RoomTerminalService,
     handover_path: &std::path::Path,
     requested_deadline: Option<Instant>,
+    requester: &str,
 ) -> Result<Vec<(TerminalHandover, OwnedFd)>, String> {
     crate::logging::info_with_fields(
         "hot_reload",
         "hot reload requested; preparing",
-        serde_json::json!({ "deadline_ms": requested_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()).as_millis()) }),
+        serde_json::json!({
+            "requester": requester,
+            "deadline_ms": requested_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()).as_millis()),
+        }),
     );
     // Row 678: a preparation that stops advancing is named from the stall watchdog's own thread,
     // so a reload that cannot proceed is never silent, even when this task is no longer polled.
@@ -1915,8 +1953,8 @@ mod tests {
     async fn a_requests_deadline_is_fixed_when_it_is_enqueued_not_when_it_is_dequeued() {
         let (requests, mut queue) = tokio::sync::mpsc::unbounded_channel::<RestartRequest>();
         let before = Instant::now();
-        let _first = enqueue_restart(&requests).unwrap();
-        let _second = enqueue_restart(&requests).unwrap();
+        let _first = enqueue_restart(&requests, "test".into()).unwrap();
+        let _second = enqueue_restart(&requests, "test".into()).unwrap();
         // Another reload holds the queue; the second request is dequeued much later.
         tokio::time::sleep(Duration::from_millis(60)).await;
         let first = queue.recv().await.unwrap();

@@ -176,6 +176,14 @@ impl CommandRouter {
             .await
             .map(Some);
         }
+        if let LocalDaemonRequest::RestartKernel(_) = request {
+            crate::hot_reload::request_restart(restart_requester(&command.caller))
+                .await
+                .map_err(|reason| crate::runtime::state::restart_refused(&reason))?;
+            return Ok(Some(LocalDaemonResponse::KernelRestarting {
+                hot_reload: true,
+            }));
+        }
         if let LocalDaemonRequest::SkillsV2(skills_request) = request {
             return self
                 .dispatch_skills_v2(command, skills_request.clone(), caller_user_id)
@@ -262,4 +270,13 @@ impl CommandRouter {
         }
         Ok(None)
     }
+}
+
+/// Who asked for a restart, in the kernel log: the caller's kind and id, and its agent if any.
+fn restart_requester(caller: &crate::runtime::command::KernelCaller) -> String {
+    let mut requester = format!("{:?} {}", caller.caller_kind, caller.caller_id);
+    if let Some(agent) = caller.metaagent_id.as_deref() {
+        requester.push_str(&format!(" (agent {agent})"));
+    }
+    requester
 }
