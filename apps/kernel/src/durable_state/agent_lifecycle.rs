@@ -73,6 +73,8 @@ mod steered_turn_tests;
 mod subscriptions;
 mod supervision;
 #[cfg(test)]
+mod sweep_set_retirement_tests;
+#[cfg(test)]
 mod tests;
 mod transition_log;
 mod transitions;
@@ -422,15 +424,18 @@ impl DurableKernelStateStore {
         )
     }
     /// The tasks a lifecycle sweep can act on: unfinished or unreadable ones, cancelled ones whose
-    /// terminal outcome is not recorded yet, and finished ones that carry obligations or still
-    /// owe their terminal outcome. Recorded plain history stays out of the sweep.
+    /// terminal outcome is not recorded yet, and finished ones that carry an obligation still
+    /// requiring resolution or still owe their terminal outcome. Recorded plain history, and
+    /// tasks whose obligations all ended, stay out of the sweep (row 690): a settled obligation
+    /// is never acted on again, and visiting its task on every pass grows with uptime.
     pub(crate) fn agent_tasks_to_sweep(&self) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.sweep_tasks",
             "rowid IN (\
              SELECT rowid FROM agent_tasks WHERE state IN ('working','waiting','blocked') \
              UNION SELECT rowid FROM agent_tasks WHERE state IS NULL \
-             UNION SELECT rowid FROM agent_tasks WHERE obligated=1 \
+             UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_owes_resolution \
+              WHERE owes_resolution=1 \
              UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_cancelled_pending \
               WHERE state='cancelled' AND terminal_outcome_recorded=0 \
              UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
@@ -1438,6 +1443,26 @@ fn write_task(
     }
     Ok(())
 }
+/// Whether the payload `p` holds an obligation that still requires resolution (the SQL of
+/// `AgentObligation::requires_resolution`: open or settling, or failed after a dispatch that was
+/// not rejected), or an obligation entry that is not a readable obligation: such a task stays
+/// swept, where reading it quarantines the row for the owner. (`json_each` hands a string element
+/// back as plain text: only an object is read, by its fields.)
+fn owes_resolution(p: &str) -> String {
+    format!(
+        "CASE WHEN json_valid({p}) THEN EXISTS (SELECT 1 FROM json_each({p},'$.obligations') AS o \
+         WHERE CASE WHEN o.type='object' THEN ( \
+                json_type(o.value,'$.id') IS NOT 'text' \
+             OR json_type(o.value,'$.kind') IS NOT 'text' \
+             OR json_type(o.value,'$.status') IS NOT 'text' \
+             OR json_type(o.value,'$.dispatch_state') IS NOT 'text' \
+             OR json_extract(o.value,'$.status') IN ('open','settling') \
+             OR (json_extract(o.value,'$.status')='failed' \
+                 AND json_extract(o.value,'$.dispatch_state') IS NOT 'rejected')) \
+            ELSE 1 END) ELSE 0 END"
+    )
+}
+
 /// Tasks are kept after they finish, so the lookups that run on every turn and every sweep
 /// read an index instead of decoding the whole ledger. An unreadable payload indexes as NULL.
 fn index_task_lookups(db: &Connection) -> Result<(), DaemonError> {
@@ -1481,6 +1506,28 @@ fn index_task_lookups(db: &Connection) -> Result<(), DaemonError> {
         )
         .map_err(sql)?;
     }
+    if !columns.iter().any(|column| column == "owes_resolution") {
+        // Stored, and kept by the triggers below on every write of a payload: the sweep reads
+        // only the tasks that still owe something through an index, instead of scanning the
+        // obligations of every task that ever had one on each pass (row 690).
+        db.execute_batch(&format!(
+            "SAVEPOINT task_owes_resolution;
+             ALTER TABLE agent_tasks ADD COLUMN owes_resolution INTEGER NOT NULL DEFAULT 0
+                 CHECK(owes_resolution IN (0,1));
+             UPDATE agent_tasks SET owes_resolution=1 WHERE {};
+             RELEASE task_owes_resolution;",
+            owes_resolution("payload")
+        ))
+        .map_err(sql)?;
+    }
+    db.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS agent_tasks_owes_resolution_insert AFTER INSERT ON agent_tasks
+         BEGIN UPDATE agent_tasks SET owes_resolution=({0}) WHERE rowid=NEW.rowid; END;
+         CREATE TRIGGER IF NOT EXISTS agent_tasks_owes_resolution_update AFTER UPDATE OF payload ON agent_tasks
+         BEGIN UPDATE agent_tasks SET owes_resolution=({0}) WHERE rowid=NEW.rowid; END;",
+        owes_resolution("NEW.payload")
+    ))
+    .map_err(sql)?;
     if !columns
         .iter()
         .any(|column| column == "dismissed_card_revision")
@@ -1515,6 +1562,8 @@ fn index_task_lookups(db: &Connection) -> Result<(), DaemonError> {
          CREATE INDEX IF NOT EXISTS agent_tasks_pending_prompt ON agent_tasks(pending_prompt_id);
          CREATE INDEX IF NOT EXISTS agent_tasks_obligated ON agent_tasks(room_id,obligated,state);
          CREATE INDEX IF NOT EXISTS agent_tasks_obligated_any ON agent_tasks(obligated);
+         CREATE INDEX IF NOT EXISTS agent_tasks_owes_resolution ON agent_tasks(task_id)
+             WHERE owes_resolution=1;
          CREATE INDEX IF NOT EXISTS agent_registrations_task ON agent_registrations(task_id);
          CREATE INDEX IF NOT EXISTS agent_registrations_source ON agent_registrations(source_id);",
     )
