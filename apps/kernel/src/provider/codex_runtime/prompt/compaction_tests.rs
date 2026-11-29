@@ -36,7 +36,15 @@ fn reply(socket: &mut WebSocket<TcpStream>, request: &Value, result: Value) {
         .unwrap();
 }
 
-fn assert_compaction_followup(stopped: bool, compacted_thread: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactionPath {
+    Drain,
+    Stop,
+    IdleStop,
+    Backfill,
+}
+
+fn assert_compaction_followup(path: CompactionPath, compacted_thread: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let compacted_thread = compacted_thread.to_string();
@@ -53,7 +61,24 @@ fn assert_compaction_followup(stopped: bool, compacted_thread: &str) {
         let first = request(&mut socket, "turn/start");
         reply(&mut socket, &first, json!({"turn": {"id": "original"}}));
 
-        let interrupt = stopped.then(|| request(&mut socket, "turn/interrupt"));
+        let completed = json!({"method": "turn/completed", "params": {
+            "turn": {"id": "original", "status": "completed", "items": []}
+        }});
+        let pending = match path {
+            CompactionPath::Drain => None,
+            CompactionPath::Stop => Some(request(&mut socket, "turn/interrupt")),
+            CompactionPath::IdleStop => {
+                socket
+                    .send(Message::Text(completed.to_string().into()))
+                    .unwrap();
+                ready_tx.send(()).unwrap();
+                Some(request(&mut socket, "thread/backgroundTerminals/clean"))
+            }
+            CompactionPath::Backfill => {
+                ready_tx.send(()).unwrap();
+                Some(request(&mut socket, "thread/turns/list"))
+            }
+        };
         socket
             .send(Message::Text(
                 json!({
@@ -68,24 +93,40 @@ fn assert_compaction_followup(stopped: bool, compacted_thread: &str) {
                 .into(),
             ))
             .unwrap();
-        if let Some(interrupt) = interrupt {
-            assert_eq!(interrupt["params"]["turnId"], "original");
-            reply(&mut socket, &interrupt, json!({}));
-            let clean = request(&mut socket, "thread/backgroundTerminals/clean");
-            assert_eq!(clean["params"]["threadId"], "owned-thread");
-            reply(&mut socket, &clean, json!({}));
-        } else {
-            socket
-                .send(Message::Text(
-                    json!({"method": "turn/completed", "params": {
-                        "turn": {"id": "original", "status": "completed", "items": []}
-                    }})
-                    .to_string()
-                    .into(),
-                ))
-                .unwrap();
+        match path {
+            CompactionPath::Drain => {
+                socket
+                    .send(Message::Text(completed.to_string().into()))
+                    .unwrap();
+                ready_tx.send(()).unwrap();
+            }
+            CompactionPath::Stop => {
+                let interrupt = pending.unwrap();
+                assert_eq!(interrupt["params"]["turnId"], "original");
+                reply(&mut socket, &interrupt, json!({}));
+                let clean = request(&mut socket, "thread/backgroundTerminals/clean");
+                assert_eq!(clean["params"]["threadId"], "owned-thread");
+                reply(&mut socket, &clean, json!({}));
+            }
+            CompactionPath::IdleStop => {
+                let clean = pending.unwrap();
+                assert_eq!(clean["params"]["threadId"], "owned-thread");
+                reply(&mut socket, &clean, json!({}));
+            }
+            CompactionPath::Backfill => {
+                let list = pending.unwrap();
+                assert_eq!(list["params"]["threadId"], "owned-thread");
+                reply(
+                    &mut socket,
+                    &list,
+                    json!({"data": [{
+                        "id": "original", "status": "completed", "items": [{
+                            "type": "agentMessage", "id": "final", "phase": "final_answer", "text": "finished"
+                        }]
+                    }]}),
+                );
+            }
         }
-        ready_tx.send(()).unwrap();
         let second_context = request(&mut socket, "thread/inject_items");
         reply(&mut socket, &second_context, json!({}));
         let second = request(&mut socket, "turn/start");
@@ -114,7 +155,7 @@ fn assert_compaction_followup(stopped: bool, compacted_thread: &str) {
         },
     );
     let mut state = CodexRuntimeState::new(endpoint, "owned-thread".into(), socket, 1);
-    state.ephemeral = true;
+    state.ephemeral = path != CompactionPath::Backfill;
     let envelope = |visible: &str, turn: &str| {
         let mut envelope = PromptEnvelope::new(
             visible,
@@ -127,17 +168,32 @@ fn assert_compaction_followup(stopped: bool, compacted_thread: &str) {
     };
     submit_codex_prompt(&run, &mut state, &envelope("first", "TURN_ONE")).unwrap();
     assert_eq!(state.delivered_hidden_base.as_deref(), Some("STABLE_BASE"));
-    if stopped {
+    if path == CompactionPath::Stop {
         abort_codex_turn(run.id(), &mut state).unwrap();
         assert!(state.buffered_notifications.is_empty());
     } else {
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         for _ in 0..10 {
             let poll = drain_codex_events(&run, &mut state, None).unwrap();
-            assert!(poll.chunks.is_empty());
+            if path == CompactionPath::Backfill {
+                assert_eq!(
+                    poll.chunks
+                        .iter()
+                        .flat_map(|chunk| chunk.bytes.clone())
+                        .collect::<Vec<_>>(),
+                    b"finished"
+                );
+            } else {
+                assert!(poll.chunks.is_empty());
+            }
             if poll.prompt_completed {
                 break;
             }
+        }
+        if path == CompactionPath::IdleStop {
+            assert!(state.active_turn_id.is_none());
+            abort_codex_turn(run.id(), &mut state).unwrap();
+            assert!(state.buffered_notifications.is_empty());
         }
     }
     assert!(state.active_turn_id.is_none());
@@ -157,20 +213,40 @@ fn assert_compaction_followup(stopped: bool, compacted_thread: &str) {
 
 #[test]
 fn standalone_compaction_reinjects_the_base_on_the_same_thread() {
-    assert_compaction_followup(false, "owned-thread");
+    assert_compaction_followup(CompactionPath::Drain, "owned-thread");
 }
 
 #[test]
 fn accepted_stop_applies_buffered_compaction_before_reusing_the_thread() {
-    assert_compaction_followup(true, "owned-thread");
+    assert_compaction_followup(CompactionPath::Stop, "owned-thread");
 }
 
 #[test]
 fn another_threads_compaction_does_not_resend_the_base_after_drain() {
-    assert_compaction_followup(false, "other-thread");
+    assert_compaction_followup(CompactionPath::Drain, "other-thread");
 }
 
 #[test]
 fn another_threads_compaction_does_not_resend_the_base_after_stop() {
-    assert_compaction_followup(true, "other-thread");
+    assert_compaction_followup(CompactionPath::Stop, "other-thread");
+}
+
+#[test]
+fn completion_backfill_compaction_reinjects_the_base_for_the_successor() {
+    assert_compaction_followup(CompactionPath::Backfill, "owned-thread");
+}
+
+#[test]
+fn completion_backfill_from_another_thread_keeps_the_delivered_base() {
+    assert_compaction_followup(CompactionPath::Backfill, "other-thread");
+}
+
+#[test]
+fn idle_stop_applies_compaction_buffered_during_terminal_cleanup() {
+    assert_compaction_followup(CompactionPath::IdleStop, "owned-thread");
+}
+
+#[test]
+fn idle_stop_ignores_compaction_from_another_thread() {
+    assert_compaction_followup(CompactionPath::IdleStop, "other-thread");
 }
