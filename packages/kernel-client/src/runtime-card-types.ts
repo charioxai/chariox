@@ -55,3 +55,7 @@ export const runtimeCardTypes: Readonly<Record<string, string>> = Object.freeze(
 export function runtimeCardClass(type: string): string | undefined {
   return Object.hasOwn(runtimeCardTypes, type) ? runtimeCardTypes[type] : undefined
 }
+
+export const runtimeCardCopy = Object.freeze({
+  "popup_browser_region": Object.freeze({"show_page":"Show page"})
+})

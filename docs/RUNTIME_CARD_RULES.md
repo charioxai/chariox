@@ -4,6 +4,8 @@ Only individual types in `docs/runtime-card-types.json` may be cards. Every type
 
 The JSON is authoritative: the kernel includes it and client code is a checked projection. Cloud consumes the pinned OSS projection for its own cards as well as runtime cards. Unknown types are refused and logged at admission. Display changes never answer, cancel, resume or discard the underlying operation.
 
+Static card action copy also lives on its individual JSON entry and is exported by the checked client projection as `runtimeCardCopy`. The existing popup activation label is `runtimeCardCopy.popup_browser_region.show_page` (`Show page`). Clients consume that pinned export directly, without an independent label or fallback. Moving this existing wording does not register a type or authorize an action; all existing Room/browser/input admission still applies.
+
 | Individual type | Class |
 |---|---|
 | Question | person action or answer |
