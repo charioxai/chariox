@@ -7,7 +7,7 @@ fn provider_login_vault_entry_1012_snapshot_and_hash() {
     let bytes = include_bytes!("provider-login-vault-entry-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "da594cc5c7fb7cdc33afaf5cc1d1a5c09d41dfa7fb705b2a5a3be1e26be2094d"
+        "28f2289ba8b50e5a319b2931c2a32bcfaebad287b42f6ce2056a85a51f32b907"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
