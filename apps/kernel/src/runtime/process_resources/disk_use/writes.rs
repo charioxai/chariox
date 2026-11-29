@@ -91,7 +91,7 @@ impl FileSnapshot {
         // Allow only the filesystem's allocation rounding around new progress.
         (added > 0 && allocated >= added && allocated - added < self.block_size).then_some(added)
     }
-    fn stream_upper_bound(
+    fn stream_progress(
         &self,
         before: Option<&FileGrowth>,
         at: u64,
@@ -116,7 +116,7 @@ impl FileSnapshot {
         if growth > (self.allocated - before.allocated).saturating_add(tail) {
             return None;
         }
-        let mut upper = None;
+        let mut progress = None;
         for (key, descriptor) in &self.descriptors {
             let old = before.descriptors.get(key)?;
             if old.flags != descriptor.flags
@@ -141,7 +141,7 @@ impl FileSnapshot {
             };
             // All aliases of one description report the same progress. A
             // changing cursor during the scan is not one coherent observation.
-            if upper
+            if progress
                 .replace(added)
                 .is_some_and(|previous| previous != added)
             {
@@ -151,7 +151,7 @@ impl FileSnapshot {
         if self.descriptors.len() > 1 && !shared_description(&self.descriptors, inode)? {
             return None;
         }
-        upper.filter(|value| *value > 0)
+        progress.filter(|value| *value > 0)
     }
 }
 
@@ -350,7 +350,7 @@ impl WriteGrowth {
                 files: Default::default(),
                 open: Default::default(),
                 written_by_inode: Default::default(),
-                stream_upper_by_inode: Default::default(),
+                stream_progress_by_inode: Default::default(),
                 position_written_by_inode: Default::default(),
                 receiving: false,
             });
@@ -362,8 +362,8 @@ impl WriteGrowth {
                     .insert(key.1, position_written);
             }
             if position_added.is_none() {
-                if let Some(upper) = snapshot.stream_upper_bound(before, at, key) {
-                    volume.stream_upper_by_inode.insert(key.1, upper);
+                if let Some(progress) = snapshot.stream_progress(before, at, key) {
+                    volume.stream_progress_by_inode.insert(key.1, progress);
                 }
             }
             if !snapshot.stream {
@@ -436,7 +436,7 @@ impl WriteGrowth {
                     files: Default::default(),
                     open: Default::default(),
                     written_by_inode: Default::default(),
-                    stream_upper_by_inode: Default::default(),
+                    stream_progress_by_inode: Default::default(),
                     position_written_by_inode: Default::default(),
                     receiving: false,
                 });

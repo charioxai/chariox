@@ -39,6 +39,7 @@ period in which a runaway keeps growing, and no second command is stopped for
 the same cause within one second. The owner keeps running.
 
 A full disk is the same last resort, for the volume a command writes to.
+With no agent command identified as writing to the filling volume, nobody is stopped.
 A volume is short when its free space is below half its floor (1% of the
 volume, 64–512 MiB) or when it is within the fill horizon of full at the rate
 its free space is losing room (observed from the free space itself, over the
