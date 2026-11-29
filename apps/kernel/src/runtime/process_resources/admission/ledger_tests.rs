@@ -94,8 +94,6 @@ fn owner(
                         files: [u64::from(command.pid)].into(),
                         open: [u64::from(command.pid)].into(),
                         written_by_inode: Default::default(),
-                        stream_upper_by_inode: Default::default(),
-                        position_written_by_inode: Default::default(),
                         receiving: true,
                     }],
                 )
@@ -105,6 +103,32 @@ fn owner(
         admission: entries.into_iter().collect(),
         ..Observation::default()
     }))
+}
+
+fn observed_scratch(current: &Arc<Mutex<Observation>>, written: u64, rate: u64) {
+    let mut observation = current.lock().unwrap();
+    let outputs = observation.disk_writes.entry(1).or_default();
+    outputs.retain(|output| output.id != 1);
+    outputs.push(disk_use::VolumeWrites {
+        id: 1,
+        path: "/scratch/output".into(),
+        written,
+        rate,
+        files: (rate > 0).then_some(901).into_iter().collect(),
+        open: [901].into(),
+        written_by_inode: [(901, written)].into(),
+        receiving: true,
+    });
+}
+
+fn watched_writers<'a>(
+    members: &'a [Arc<Mutex<Observation>>],
+    watched: &BTreeMap<u64, (u64, PathBuf)>,
+) -> Vec<Writer<'a>> {
+    writers(members)
+        .into_iter()
+        .filter(|writer| watched.contains_key(&writer.volume) && writer.rate >= RUNAWAY_WRITE)
+        .collect()
 }
 
 fn wait(member: &Arc<Mutex<Observation>>, pid: u32) -> Option<Wait> {
@@ -1556,8 +1580,6 @@ fn the_disk_never_fills_up_while_five_builds_write_and_the_filler_goes() {
                         files: [u64::from(pid)].into(),
                         open: [u64::from(pid)].into(),
                         written_by_inode: Default::default(),
-                        stream_upper_by_inode: Default::default(),
-                        position_written_by_inode: Default::default(),
                         receiving: true,
                     }],
                 );
@@ -1818,8 +1840,6 @@ fn a_full_volume_stops_its_own_writer_and_leaves_one_on_a_roomy_volume_alone() {
                 files: [1].into(),
                 open: [1].into(),
                 written_by_inode: Default::default(),
-                stream_upper_by_inode: Default::default(),
-                position_written_by_inode: Default::default(),
                 receiving: true,
             }],
         ),
@@ -1833,8 +1853,6 @@ fn a_full_volume_stops_its_own_writer_and_leaves_one_on_a_roomy_volume_alone() {
                 files: [2].into(),
                 open: [2].into(),
                 written_by_inode: Default::default(),
-                stream_upper_by_inode: Default::default(),
-                position_written_by_inode: Default::default(),
                 receiving: true,
             }],
         ),
@@ -1887,8 +1905,6 @@ fn crossed_volume_writer(cwd: &str, output: &str, id: u64, should_stop: bool) {
             files: [1].into(),
             open: [1].into(),
             written_by_inode: Default::default(),
-            stream_upper_by_inode: Default::default(),
-            position_written_by_inode: Default::default(),
             receiving: true,
             path: output.into(),
             written: 6 * GIB,
@@ -1971,8 +1987,6 @@ fn between_files() -> Vec<disk_use::VolumeWrites> {
         files: Default::default(),
         open: Default::default(),
         written_by_inode: Default::default(),
-        stream_upper_by_inode: Default::default(),
-        position_written_by_inode: Default::default(),
         receiving: true,
     }]
 }
@@ -2053,10 +2067,9 @@ fn a_many_file_copy_filling_the_disk_in_seconds_is_stopped_while_room_is_left() 
 }
 
 #[test]
-fn a_generator_closing_each_file_is_stopped_though_no_sample_caught_a_file_open() {
-    // Fresh 64 MiB files at 300 MiB/s, one after another: each is open for a few
-    // milliseconds, so the sampler saw no output of it at all (its first
-    // sight of a new file is a baseline, not growth). A slow log writer and a
+fn a_generator_closing_each_file_is_stopped_on_its_observed_receiving_volume() {
+    // A receiving output was observed before the short-lived files closed.
+    // The existing retention rule keeps that destination between files. A slow log writer and a
     // moderate one share the volume; only the generator is a runaway.
     let (_, generator, generator_use) = writing(1, 3 * GIB, 300 * MIB);
     let (_, slow, slow_use) = writing(2, 30 * MIB, 2 * MIB);
@@ -2067,7 +2080,11 @@ fn a_generator_closing_each_file_is_stopped_though_no_sample_caught_a_file_open(
         vec![generator_use, slow_use, moderate_use],
         vec![(1, generator), (2, slow), (3, moderate)],
     );
-    current.lock().unwrap().disk_writes.remove(&1);
+    current
+        .lock()
+        .unwrap()
+        .disk_writes
+        .insert(1, between_files());
     // 1.5 GiB free losing 300 MiB/s: the volume really lost 75 MiB in the
     // quarter second between the two passes, and is under five seconds from full.
     let fillers = fillers_after_two_passes(GIB + 512 * MIB, 75 * MIB, &current);
@@ -2142,8 +2159,6 @@ fn a_command_logging_to_another_volume_is_not_the_filler_of_its_idle_output_volu
             files: Default::default(),
             open: [11].into(),
             written_by_inode: Default::default(),
-            stream_upper_by_inode: Default::default(),
-            position_written_by_inode: Default::default(),
             receiving: true,
         };
         let log = disk_use::VolumeWrites {
@@ -2154,8 +2169,6 @@ fn a_command_logging_to_another_volume_is_not_the_filler_of_its_idle_output_volu
             files: Default::default(),
             open: [12].into(),
             written_by_inode: Default::default(),
-            stream_upper_by_inode: Default::default(),
-            position_written_by_inode: Default::default(),
             receiving: false,
         };
         observation.disk_writes.insert(1, vec![idle, log]);
@@ -2196,8 +2209,6 @@ fn stream_writer(
         files: [u64::from(pid)].into(),
         open: [u64::from(pid)].into(),
         written_by_inode: [(u64::from(pid), 3 * GIB)].into(),
-        stream_upper_by_inode: Default::default(),
-        position_written_by_inode: [(u64::from(pid), 3 * GIB)].into(),
         receiving: false,
     };
     (entry, command, output)
@@ -2255,70 +2266,28 @@ fn stdout_only_writer_is_left_alone_when_another_volume_loses_room() {
 }
 
 #[test]
-fn unplaced_writer_rate_excludes_observed_stdout_growth() {
-    // The last interval can be steady or a burst faster than the command's
-    // two-second average. Neither changes its 600 MiB of unseen writes.
-    for latest_rate in [700 * MIB, 2800 * MIB] {
-        let (generator, mut usage, mut log) = stream_writer(1, 2, 700 * MIB);
-        usage.writes = 0;
-        usage.write_rate = 1000 * MIB;
-        log.written = 0;
-        log.written_by_inode
-            .values_mut()
-            .for_each(|bytes| *bytes = 0);
-        log.position_written_by_inode = log.written_by_inode.clone();
-        let current = owner("agent", true, vec![usage], vec![(1, generator)]);
-        {
-            let mut observation = current.lock().unwrap();
-            observation.samples = vec![write_sample(1, 1000)];
-            observation.disk_writes.insert(1, vec![log]);
-        }
+fn attributed_scratch_rate_is_limited_by_the_commands_current_write_rate() {
+    for (command_rate, expected_rate) in [
+        (1000 * MIB, Some(300 * MIB)),
+        (240 * MIB, Some(240 * MIB)),
+        (12 * MIB, None),
+    ] {
+        let (entry, mut usage, log) = stream_writer(1, 2, command_rate);
+        usage.write_rate = command_rate;
+        let current = owner("agent", true, vec![usage], vec![(1, entry)]);
+        current.lock().unwrap().disk_writes.insert(1, vec![log]);
+        observed_scratch(&current, 600 * MIB, 300 * MIB);
         let watched = [(1, (300 * MIB, PathBuf::from("/scratch")))].into();
         let members = std::slice::from_ref(&current);
-        assert!(unplaced_writers(members, &watched).is_empty());
-        {
-            let mut observation = current.lock().unwrap();
-            observation.samples = vec![write_sample(1, 3000)];
-            observation.commands[0].writes = 2000 * MIB;
-            let output = &mut observation.disk_writes.get_mut(&1).unwrap()[0];
-            output.written = 1400 * MIB;
-            output.written_by_inode = [(1, 1400 * MIB)].into();
-            let positions = output.written_by_inode.clone();
-            output.position_written_by_inode = positions;
-            output.rate = latest_rate;
-        }
-        let unplaced = unplaced_writers(members, &watched);
-        assert_eq!(unplaced.len(), 1);
-        assert_eq!(unplaced[0].rate, 300 * MIB);
-        assert_eq!(unplaced[0].volume, 1);
-        // Preserve the known residual, but do not count the closing
-        // interval's unmeasured final writes as unplaced.
-        {
-            let mut observation = current.lock().unwrap();
-            observation.samples = vec![write_sample(1, 3500)];
-            observation.commands[0].writes = 2500 * MIB;
-            observation.disk_writes.remove(&1);
-        }
-        assert_eq!(unplaced_writers(members, &watched)[0].rate, 240 * MIB);
-        // A protection/settling gap supplies no current delta. Nor may
-        // the residual exceed what the sampler says the command writes now.
-        {
-            let mut observation = current.lock().unwrap();
-            observation.samples = vec![write_sample(1, 10000)];
-            observation.commands[0].writes = 10000 * MIB;
-            observation.commands[0].write_rate = 12 * MIB;
-        }
-        assert!(unplaced_writers(members, &watched).is_empty());
-        // A replacement process must not inherit that byte history, even
-        // when its counters would make it a runaway under the old identity.
-        {
-            let mut observation = current.lock().unwrap();
-            observation.samples[0] = write_sample(1, 11000);
-            observation.samples[0].process_id = "replacement".into();
-            observation.commands[0].writes = 12000 * MIB;
-            observation.commands[0].write_rate = 1000 * MIB;
-        }
-        assert!(unplaced_writers(members, &watched).is_empty());
+        assert_eq!(
+            watched_writers(members, &watched)
+                .iter()
+                .map(|writer| (writer.pid, writer.volume, writer.rate))
+                .collect::<Vec<_>>(),
+            expected_rate
+                .map(|rate| vec![(1, 1, rate)])
+                .unwrap_or_default()
+        );
     }
 }
 
@@ -2330,7 +2299,6 @@ fn a_bursty_stdout_logger_is_not_charged_to_another_volume_during_its_quiet_inte
     log.written_by_inode
         .values_mut()
         .for_each(|bytes| *bytes = 0);
-    log.position_written_by_inode = log.written_by_inode.clone();
     let current = owner("agent", true, vec![usage], vec![(1, logger)]);
     current.lock().unwrap().disk_writes.insert(1, vec![log]);
     let volume = stream_volumes();
@@ -2345,8 +2313,6 @@ fn a_bursty_stdout_logger_is_not_charged_to_another_volume_during_its_quiet_inte
             let output = &mut observation.disk_writes.get_mut(&1).unwrap()[0];
             output.written = written;
             output.written_by_inode = [(1, written)].into();
-            let positions = output.written_by_inode.clone();
-            output.position_written_by_inode = positions;
             output.rate = rate;
         }
         ledger.pass(
@@ -2406,7 +2372,6 @@ fn r3_a_stream_closing_after_a_final_burst_does_not_make_its_logger_the_filler()
     log.written_by_inode
         .values_mut()
         .for_each(|bytes| *bytes = 0);
-    log.position_written_by_inode = log.written_by_inode.clone();
     log.rate = 0;
     log.files.clear();
     let current = owner("agent", true, vec![usage], vec![(1, logger)]);
@@ -2452,13 +2417,12 @@ fn r3_a_stream_closing_after_a_final_burst_does_not_make_its_logger_the_filler()
 }
 
 #[test]
-fn r3_stable_stdout_and_rotating_stderr_do_not_erase_a_generators_valid_residual() {
+fn r3_observed_scratch_growth_remains_selected_while_stderr_rotates() {
     let (generator, usage, mut log) = stream_writer(1, 2, 300 * MIB);
     log.written = 0;
     log.written_by_inode
         .values_mut()
         .for_each(|bytes| *bytes = 0);
-    log.position_written_by_inode = log.written_by_inode.clone();
     log.rate = 0;
     log.files.clear();
     let current = owner("agent", true, vec![usage], vec![(1, generator)]);
@@ -2473,13 +2437,11 @@ fn r3_stable_stdout_and_rotating_stderr_do_not_erase_a_generators_valid_residual
             observation.commands[0].writes = 3 * GIB + n * 75 * MIB;
             let output = &mut observation.disk_writes.get_mut(&1).unwrap()[0];
             // stdout inode11 stays open; the tiny stderr file rotates every
-            // half second, between samples. The scratch files remain unseen.
+            // half second, between samples. The receiving scratch output is supplied independently below.
             let stderr = 12 + n / 2;
             output.open = [11, stderr].into();
             output.written = (n % 2) * 4096;
             output.written_by_inode = [(11, 0), (stderr, output.written)].into();
-            let positions = output.written_by_inode.clone();
-            output.position_written_by_inode = positions;
             output.rate = if n % 2 == 1 { 16384 } else { 0 };
             output.files = if n % 2 == 1 {
                 [stderr].into()
@@ -2487,6 +2449,7 @@ fn r3_stable_stdout_and_rotating_stderr_do_not_erase_a_generators_valid_residual
                 Default::default()
             };
         }
+        observed_scratch(&current, n * 75 * MIB, if n == 0 { 0 } else { 300 * MIB });
         ledger.pass(
             std::slice::from_ref(&current),
             &current,
@@ -2504,135 +2467,85 @@ fn r3_stable_stdout_and_rotating_stderr_do_not_erase_a_generators_valid_residual
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    assert!(
-        stopped,
-        "stderr rotation erased the sustained scratch filler's valid write deltas"
-    );
+    assert!(stopped, "stderr rotation hid the observed scratch output");
 }
 
 #[test]
-fn later_stream_growth_corrects_an_earlier_apparent_residual_in_the_same_window() {
-    let (logger, mut usage, mut log) = stream_writer(1, 2, 500 * MIB);
-    usage.writes = 0;
-    log.written = 0;
-    log.written_by_inode
-        .values_mut()
-        .for_each(|bytes| *bytes = 0);
-    log.position_written_by_inode = log.written_by_inode.clone();
-    log.rate = 0;
-    let current = owner("agent", true, vec![usage], vec![(1, logger)]);
-    current.lock().unwrap().disk_writes.insert(1, vec![log]);
-    let watched = [(1, (300 * MIB, PathBuf::from("/scratch")))].into();
-    let members = std::slice::from_ref(&current);
-    for (at, written, streamed) in [
-        (1000, 0, 0),
-        (2000, 1000 * MIB, 0),
-        (3000, 1000 * MIB, 1000 * MIB),
+fn log_history_never_supplies_a_writer_for_another_filling_volume() {
+    for history in [
+        vec![
+            (1000, 0, 0, 12),
+            (2000, 1000 * MIB, 0, 12),
+            (3000, 1000 * MIB, 1000 * MIB, 12),
+        ],
+        vec![
+            (1000, 2000 * MIB, 2000 * MIB, 12),
+            (2000, 3000 * MIB, 2000 * MIB, 12),
+            (3000, 3000 * MIB, 1000 * MIB, 13),
+        ],
+        vec![
+            (1000, 0, 0, 12),
+            (2000, 0, 0, 12),
+            (2000, 400 * MIB, 0, 13),
+            (3000, 600 * MIB, 0, 13),
+        ],
     ] {
-        {
-            let mut observation = current.lock().unwrap();
-            observation.samples = vec![write_sample(1, at)];
-            observation.commands[0].writes = written;
-            observation.disk_writes.get_mut(&1).unwrap()[0].written = streamed;
-            observation.disk_writes.get_mut(&1).unwrap()[0].written_by_inode =
-                [(1, streamed)].into();
-            let positions = observation.disk_writes.get_mut(&1).unwrap()[0]
-                .written_by_inode
-                .clone();
-            observation.disk_writes.get_mut(&1).unwrap()[0].position_written_by_inode = positions;
+        let (entry, usage, log) = stream_writer(1, 2, 500 * MIB);
+        let current = owner("agent", true, vec![usage], vec![(1, entry)]);
+        current.lock().unwrap().disk_writes.insert(1, vec![log]);
+        let volume = stream_volumes();
+        let mut ledger = Ledger::new(None);
+        for (at, written, streamed, stderr) in history {
+            {
+                let mut observation = current.lock().unwrap();
+                observation.samples = vec![write_sample(1, at)];
+                observation.commands[0].writes = written;
+                let output = &mut observation.disk_writes.get_mut(&1).unwrap()[0];
+                output.open = [11, stderr].into();
+                output.written = streamed;
+                output.written_by_inode = [(11, streamed), (stderr, 0)].into();
+                output.files = (streamed > 0).then_some(11).into_iter().collect();
+                output.rate = if streamed > 0 { 500 * MIB } else { 0 };
+            }
+            ledger.pass(
+                std::slice::from_ref(&current),
+                &current,
+                &room(GIB, false, &*volume),
+            );
+            assert!(
+                ledger.take_fillers(&current).is_empty(),
+                "log-only evidence cannot stop a command for scratch pressure"
+            );
+            std::thread::sleep(Duration::from_millis(250));
         }
-        current.lock().unwrap().disk_writes.get_mut(&1).unwrap()[0].position_written_by_inode =
-            [(1, written)].into();
-        // Advance the measurements before inspecting the complete window.
-        assert!(unplaced_writers(members, &watched).is_empty());
     }
-    assert!(
-        unplaced_writers(members, &watched).is_empty(),
-        "all command bytes were accounted for by the stable stream"
-    );
 }
 
 #[test]
-fn r4_unchanged_stdout_growth_cancels_residual_when_stderr_rotates() {
-    let (logger, mut usage, mut log) = stream_writer(1, 2, 500 * MIB);
-    usage.writes = 2000 * MIB;
-    log.written = 2000 * MIB;
-    log.rate = 0;
-    log.files.clear();
-    log.open = [11, 12].into();
-    log.written_by_inode = [(11, 0), (12, 2000 * MIB)].into();
-    let positions = log.written_by_inode.clone();
-    log.position_written_by_inode = positions;
-    let current = owner("agent", true, vec![usage], vec![(1, logger)]);
-    current.lock().unwrap().disk_writes.insert(1, vec![log]);
-    let watched = [(1, (300 * MIB, PathBuf::from("/scratch")))].into();
-    let members = std::slice::from_ref(&current);
-    for (at, written, streamed, stderr) in [
-        (1000, 2000 * MIB, 2000 * MIB, 12),
-        (2000, 3000 * MIB, 2000 * MIB, 12),
-        (3000, 3000 * MIB, 1000 * MIB, 13),
-    ] {
-        {
-            let mut observation = current.lock().unwrap();
-            observation.samples = vec![write_sample(1, at)];
-            observation.commands[0].writes = written;
-            let output = &mut observation.disk_writes.get_mut(&1).unwrap()[0];
-            // stdout11's delayed growth must still cancel the residual when
-            // stderr12, including its earlier bytes, is replaced by stderr13.
-            output.open = [11, stderr].into();
-            output.written = streamed;
-            output.written_by_inode = if stderr == 12 {
-                [(11, 0), (12, 2000 * MIB)].into()
-            } else {
-                [(11, 1000 * MIB), (13, 0)].into()
-            };
-            let positions = output.written_by_inode.clone();
-            output.position_written_by_inode = positions;
+fn removing_the_observed_scratch_destination_removes_the_stop_candidate() {
+    for scratch_visible in [true, false] {
+        let (entry, usage, log) = stream_writer(1, 2, 600 * MIB);
+        let current = owner("agent", true, vec![usage], vec![(1, entry)]);
+        current.lock().unwrap().disk_writes.insert(1, vec![log]);
+        observed_scratch(&current, 600 * MIB, 300 * MIB);
+        if !scratch_visible {
+            current
+                .lock()
+                .unwrap()
+                .disk_writes
+                .get_mut(&1)
+                .unwrap()
+                .retain(|output| output.id != 1);
         }
-        current.lock().unwrap().disk_writes.get_mut(&1).unwrap()[0].position_written_by_inode =
-            if stderr == 12 {
-                [(11, written - 2000 * MIB), (12, 2000 * MIB)].into()
-            } else {
-                [(11, 1000 * MIB), (13, 0)].into()
-            };
-        assert!(unplaced_writers(members, &watched).is_empty());
-    }
-    assert!(
-        unplaced_writers(members, &watched).is_empty(),
-        "stderr rotation hid the unchanged stdout inode's measured growth"
-    );
-}
-
-#[test]
-fn r4_a_repeated_timestamp_keeps_the_first_command_counter_baseline() {
-    let (generator, mut usage, mut log) = stream_writer(1, 2, 300 * MIB);
-    usage.writes = 0;
-    log.written = 0;
-    log.written_by_inode
-        .values_mut()
-        .for_each(|bytes| *bytes = 0);
-    log.position_written_by_inode = log.written_by_inode.clone();
-    log.rate = 0;
-    log.files.clear();
-    let current = owner("agent", true, vec![usage], vec![(1, generator)]);
-    current.lock().unwrap().disk_writes.insert(1, vec![log]);
-    let watched = [(1, (300 * MIB, PathBuf::from("/scratch")))].into();
-    let members = std::slice::from_ref(&current);
-    for (at, written) in [(1000, 0), (2000, 0), (2000, 400 * MIB), (3000, 600 * MIB)] {
-        {
-            let mut observation = current.lock().unwrap();
-            observation.samples = vec![write_sample(1, at)];
-            observation.commands[0].writes = written;
+        let chosen = pass_twice(std::slice::from_ref(&current), &*stream_volumes());
+        assert_eq!(
+            chosen.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(),
+            if scratch_visible { vec![1] } else { vec![] }
+        );
+        if scratch_visible {
+            assert_eq!(chosen[0].1.rate, 300 * MIB);
         }
-        drop(unplaced_writers(members, &watched));
     }
-    assert_eq!(
-        unplaced_writers(members, &watched)
-            .iter()
-            .map(|writer| (writer.pid, writer.rate))
-            .collect::<Vec<_>>(),
-        vec![(1, 300 * MIB)]
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -2682,49 +2595,6 @@ fn r4_sampler_keeps_unchanged_inode_growth_across_rotation_and_repeated_timestam
     );
 }
 
-#[test]
-fn r5_new_stdout_bytes_in_an_excluded_interval_do_not_erase_prior_filler_writes() {
-    let (generator, mut usage, mut log) = stream_writer(1, 2, 600 * MIB);
-    usage.writes = 0;
-    log.written = 0;
-    log.rate = 0;
-    log.files.clear();
-    log.open = [11, 12].into();
-    log.written_by_inode = [(11, 0), (12, 0)].into();
-    let positions = log.written_by_inode.clone();
-    log.position_written_by_inode = positions;
-    let current = owner("agent", true, vec![usage], vec![(1, generator)]);
-    current.lock().unwrap().disk_writes.insert(1, vec![log]);
-    let watched = [(1, (300 * MIB, PathBuf::from("/scratch")))].into();
-    let members = std::slice::from_ref(&current);
-    for (at, written, streamed, stderr) in [
-        (1000, 0, 0, 12),
-        (2000, 600 * MIB, 0, 12),
-        (3000, 1700 * MIB, 500 * MIB, 13),
-    ] {
-        {
-            let mut observation = current.lock().unwrap();
-            observation.samples = vec![write_sample(1, at)];
-            observation.commands[0].writes = written;
-            let output = &mut observation.disk_writes.get_mut(&1).unwrap()[0];
-            output.open = [11, stderr].into();
-            output.written = streamed;
-            output.written_by_inode = [(11, streamed), (stderr, 0)].into();
-            let positions = output.written_by_inode.clone();
-            output.position_written_by_inode = positions;
-        }
-        drop(unplaced_writers(members, &watched));
-    }
-    assert_eq!(
-        unplaced_writers(members, &watched)
-            .iter()
-            .map(|writer| (writer.pid, writer.rate))
-            .collect::<Vec<_>>(),
-        vec![(1, 300 * MIB)],
-        "new stdout bytes consumed command bytes that were never credited"
-    );
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn r5_a_close_and_reopen_on_a_repeated_sample_does_not_make_the_logger_the_filler() {
@@ -2750,8 +2620,6 @@ fn r5_a_close_and_reopen_on_a_repeated_sample_does_not_make_the_logger_the_fille
                 output.open = [inode].into();
                 output.files.clear();
                 output.written_by_inode = [(inode, written)].into();
-                let positions = output.written_by_inode.clone();
-                output.position_written_by_inode = positions;
                 output.receiving = false;
                 Some(vec![output])
             })
@@ -2847,8 +2715,6 @@ fn r6_delayed_stdout_growth_and_a_final_stderr_burst_stop_only_the_scratch_fille
     log.files.clear();
     log.open = [11, 12].into();
     log.written_by_inode = [(11, 0), (12, 2000 * MIB)].into();
-    let positions = log.written_by_inode.clone();
-    log.position_written_by_inode = positions;
     let current = owner("agent", true, vec![usage], vec![(1, logger)]);
     current.lock().unwrap().disk_writes.insert(1, vec![log]);
     let free = Arc::new(AtomicU64::new(10 * GIB));
@@ -2859,8 +2725,6 @@ fn r6_delayed_stdout_growth_and_a_final_stderr_burst_stop_only_the_scratch_fille
             let mut observation = current.lock().unwrap();
             observation.samples = vec![write_sample(1, at)];
             observation.commands[0].writes = written;
-            observation.disk_writes.get_mut(&1).unwrap()[0].position_written_by_inode =
-                [(11, written - 2000 * MIB), (12, 2000 * MIB)].into();
         }
         ledger.pass(
             std::slice::from_ref(&current),
@@ -2879,8 +2743,6 @@ fn r6_delayed_stdout_growth_and_a_final_stderr_burst_stop_only_the_scratch_fille
         output.open = [11].into();
         output.written = 1000 * MIB;
         output.written_by_inode = [(11, 1000 * MIB)].into();
-        let positions = output.written_by_inode.clone();
-        output.position_written_by_inode = positions;
         output.rate = 1000 * MIB;
         output.files = [11].into();
         observation.commands.push(filler_use);
@@ -2905,7 +2767,7 @@ fn r6_delayed_stdout_growth_and_a_final_stderr_burst_stop_only_the_scratch_fille
 
 #[cfg(target_os = "linux")]
 #[test]
-fn r6_sampled_stream_position_keeps_an_overwriter_on_its_healthy_volume() {
+fn r6_sampled_overwrites_stay_on_their_observed_volume() {
     use std::io::{Seek, Write};
     use std::os::unix::fs::MetadataExt;
     let dir = crate::test_support::TestTempDir::new("stream-position-evidence");
@@ -2938,12 +2800,6 @@ fn r6_sampled_stream_position_keeps_an_overwriter_on_its_healthy_volume() {
                 for written in output.written_by_inode.values_mut() {
                     *written *= 500;
                 }
-                output
-                    .position_written_by_inode
-                    .retain(|inode, _| *inode == stdout_inode || *inode == stderr_inode);
-                for position in output.position_written_by_inode.values_mut() {
-                    *position *= 500;
-                }
                 output.written = output.written_by_inode.values().sum();
                 output.rate = 0;
                 output.files.clear();
@@ -2953,7 +2809,7 @@ fn r6_sampled_stream_position_keeps_an_overwriter_on_its_healthy_volume() {
             .unwrap_or_default()
     };
     let first = stream(growth.sample(&pids, 1000));
-    assert_eq!(first[0].position_written_by_inode[&stdout_inode], 0);
+    assert_eq!(first[0].written_by_inode[&stdout_inode], 0);
     let (logger, mut usage, _) = stream_writer(1, 2, 500 * MIB);
     usage.writes = 0;
     let current = owner("agent", true, vec![usage], vec![(1, logger)]);
@@ -2982,12 +2838,6 @@ fn r6_sampled_stream_position_keeps_an_overwriter_on_its_healthy_volume() {
     let second = stream(growth.sample(&pids, 2000));
     assert_eq!(second[0].written_by_inode[&stdout_inode], 0);
     assert_eq!(stdout.stream_position().unwrap(), 2 * MIB);
-    assert!(
-        !second[0]
-            .position_written_by_inode
-            .contains_key(&stdout_inode),
-        "an overwrite offset alone cannot prove how much was written"
-    );
     {
         let mut observation = current.lock().unwrap();
         observation.samples = vec![write_sample(1, 2000)];
@@ -3005,13 +2855,8 @@ fn r6_sampled_stream_position_keeps_an_overwriter_on_its_healthy_volume() {
     stderr.sync_all().unwrap();
     drop(stderr);
     let third = stream(growth.sample(&pids, 3000));
-    assert_eq!(
-        third[0].position_written_by_inode[&stdout_inode], 0,
-        "the next quiet sample must not credit the earlier unproven jump"
-    );
-    assert!(!third[0]
-        .position_written_by_inode
-        .contains_key(&stderr_inode));
+    assert_eq!(third[0].written_by_inode[&stdout_inode], 0);
+    assert!(!third[0].open.contains(&stderr_inode));
     let (filler, filler_use, scratch) = stream_writer(2, 1, 300 * MIB);
     {
         let mut observation = current.lock().unwrap();
@@ -3040,7 +2885,7 @@ fn r6_sampled_stream_position_keeps_an_overwriter_on_its_healthy_volume() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn r6_position_read_write_movement_is_not_trusted_for_write_attribution() {
+fn r6_read_write_cursor_movement_adds_no_allocated_write_evidence() {
     use std::io::{Read, Seek, Write};
     use std::os::unix::fs::MetadataExt;
     let dir = crate::test_support::TestTempDir::new("stream-rw-position");
@@ -3063,15 +2908,11 @@ fn r6_position_read_write_movement_is_not_trusted_for_write_attribution() {
     let rows = growth.sample(&pids, 2000);
     let output = rows.iter().find(|output| output.id == meta.dev()).unwrap();
     assert_eq!(output.written_by_inode[&meta.ino()], 0);
-    assert!(
-        !output.position_written_by_inode.contains_key(&meta.ino()),
-        "read movement supplied purported stream-write evidence"
-    );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn r6_position_forward_seek_is_not_stream_write_evidence() {
+fn r6_forward_seek_adds_no_allocated_write_evidence() {
     use std::io::{Seek, SeekFrom, Write};
     use std::os::unix::fs::MetadataExt;
     let dir = crate::test_support::TestTempDir::new("stream-seek-position");
@@ -3087,10 +2928,6 @@ fn r6_position_forward_seek_is_not_stream_write_evidence() {
     let rows = growth.sample(&pids, 2000);
     let output = rows.iter().find(|output| output.id == meta.dev()).unwrap();
     assert_eq!(output.written_by_inode[&meta.ino()], 0);
-    assert!(
-        !output.position_written_by_inode.contains_key(&meta.ino()),
-        "a pure seek supplied purported stream-write evidence"
-    );
 }
 
 /// A volume that starts with `free` and loses `per_second` from its first reading.
@@ -3460,8 +3297,6 @@ fn a_finished_run_remembers_the_volume_that_received_most_of_its_writes() {
             files: [9].into(),
             open: [9].into(),
             written_by_inode: Default::default(),
-            stream_upper_by_inode: Default::default(),
-            position_written_by_inode: Default::default(),
             receiving: true,
         });
     }
@@ -3666,8 +3501,6 @@ fn unresolved_sampled_destinations_are_not_remembered_as_a_receiving_volume() {
         files: Default::default(),
         open: Default::default(),
         written_by_inode: Default::default(),
-        stream_upper_by_inode: Default::default(),
-        position_written_by_inode: Default::default(),
         receiving: true,
     };
     assert_eq!(
@@ -4613,19 +4446,7 @@ fn r7_sample_streams(
             output
                 .written_by_inode
                 .retain(|inode, _| inodes.contains(inode));
-            output
-                .position_written_by_inode
-                .retain(|inode, _| inodes.contains(inode));
-            output
-                .stream_upper_by_inode
-                .retain(|inode, _| inodes.contains(inode));
-            for upper in output.stream_upper_by_inode.values_mut() {
-                *upper *= scale;
-            }
             for written in output.written_by_inode.values_mut() {
-                *written *= scale;
-            }
-            for written in output.position_written_by_inode.values_mut() {
                 *written *= scale;
             }
             // Sample real private descriptors; the ledger's two volumes and
@@ -4682,6 +4503,7 @@ fn r7_copy_with_status_output(mode: R7StatusOutput) {
     let volume = r6_volumes(&free);
     let mut ledger = Ledger::new(None);
     let mut written = 0;
+    let mut scratch = ScratchEvidence::new();
     for step in 0..=8 {
         let at = 1000 + step * 250;
         if step > 0 {
@@ -4713,7 +4535,8 @@ fn r7_copy_with_status_output(mode: R7StatusOutput) {
             status.sync_all().unwrap();
             written += 75 * MIB + bytes * 1000;
         }
-        let output = r7_sample_streams(&mut growth, at, &[inode], 1000);
+        let mut output = r7_sample_streams(&mut growth, at, &[inode], 1000);
+        output.push(scratch.sample(at, if step > 0 { 4096 } else { 0 }, 19200));
         {
             let mut observation = current.lock().unwrap();
             observation.samples = vec![write_sample(1, at)];
@@ -4812,13 +4635,11 @@ fn r7_shared_stream_inode(duplicate: bool) {
     let written = (2 * MIB + 4096) * 500;
     for at in [2000, 3000] {
         let output = r7_sample_streams(&mut growth, at, &[inode], 500);
-        let uncertain = !output[0].position_written_by_inode.contains_key(&inode);
-        if at == 2000 {
-            assert!(uncertain, "moving aliases remain ambiguous");
-        }
-        if at == 3000 {
-            assert_eq!(output[0].position_written_by_inode[&inode], 0);
-        }
+        assert_eq!(
+            output[0].open.len(),
+            1,
+            "one inode, regardless of FD aliases"
+        );
         {
             let mut observation = current.lock().unwrap();
             observation.samples = vec![write_sample(1, at)];
@@ -4851,10 +4672,6 @@ fn r7_shared_stream_inode(duplicate: bool) {
                 chosen,
                 vec![2],
                 "an incomplete stream inode charged the healthy logger to scratch"
-            );
-            assert!(
-                !uncertain,
-                "stable idle aliases must provide measurable zero progress"
             );
         } else {
             assert!(chosen.is_empty());
@@ -4921,6 +4738,7 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
     let volume = r6_volumes(&free);
     let mut ledger = Ledger::new(None);
     let mut received = false;
+    let mut scratch = ScratchEvidence::new();
     for (at, written) in [(1000, 0), (2000, 300 * MIB), (3000, 600 * MIB)] {
         let mut outputs = growth.sample(&[workload.pid("job") as u32], at);
         assert!(
@@ -4934,6 +4752,7 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
             output.id = 2;
             output.path = "/log/status".into();
         }
+        outputs.push(scratch.sample(at, if at > 1000 { 4096 } else { 0 }, 76800));
         {
             let mut observation = current.lock().unwrap();
             observation.samples = vec![write_sample(1, at)];
@@ -4984,7 +4803,7 @@ fn r8_non_stdio_alias_does_not_place_the_generator_on_the_log_volume() {
 }
 
 #[test]
-fn r8_late_allocation_after_an_unknown_interval_preserves_confirmed_filler_bytes() {
+fn r8_late_log_allocation_preserves_the_observed_scratch_candidate() {
     let (entry, mut usage, mut log) = stream_writer(1, 2, 600 * MIB);
     usage.writes = 0;
     log.open = [11].into();
@@ -4992,17 +4811,16 @@ fn r8_late_allocation_after_an_unknown_interval_preserves_confirmed_filler_bytes
     log.written = 0;
     log.rate = 0;
     log.written_by_inode = [(11, 0)].into();
-    log.position_written_by_inode = [(11, 0)].into();
     let current = owner("agent", true, vec![usage], vec![(1, entry)]);
     current.lock().unwrap().disk_writes.insert(1, vec![log]);
     let free = Arc::new(AtomicU64::new(10 * GIB));
     let volume = r6_volumes(&free);
     let mut ledger = Ledger::new(None);
-    for (at, written, allocated, known) in [
-        (1000, 0, 0, true),
-        (2000, 550 * MIB, 0, true),
-        (2500, 1050 * MIB, 0, false),
-        (3000, 1200 * MIB, 500 * MIB, true),
+    for (at, written, allocated) in [
+        (1000, 0, 0),
+        (2000, 550 * MIB, 0),
+        (2500, 1050 * MIB, 0),
+        (3000, 1200 * MIB, 500 * MIB),
     ] {
         {
             let mut observation = current.lock().unwrap();
@@ -5011,11 +4829,6 @@ fn r8_late_allocation_after_an_unknown_interval_preserves_confirmed_filler_bytes
             let output = &mut observation.disk_writes.get_mut(&1).unwrap()[0];
             output.written = allocated;
             output.written_by_inode = [(11, allocated)].into();
-            output.position_written_by_inode = if known {
-                [(11, 0)].into()
-            } else {
-                Default::default()
-            };
             if allocated > 0 {
                 output.files = [11].into();
                 output.rate = 1000 * MIB;
@@ -5024,31 +4837,28 @@ fn r8_late_allocation_after_an_unknown_interval_preserves_confirmed_filler_bytes
         if at == 3000 {
             free.store(GIB, Ordering::SeqCst);
         }
+        observed_scratch(
+            &current,
+            written.min(700 * MIB),
+            if at == 3000 { 350 * MIB } else { 0 },
+        );
         ledger.pass(
             std::slice::from_ref(&current),
             &current,
             &room(GIB, false, &*volume),
         );
-        let chosen = ledger
-            .take_fillers(&current)
-            .into_iter()
-            .map(|(pid, _)| pid)
-            .collect::<Vec<_>>();
+        let fillers = ledger.take_fillers(&current);
+        let chosen = fillers.iter().map(|(pid, _)| *pid).collect::<Vec<_>>();
         if at == 3000 {
             assert_eq!(
                 chosen,
                 vec![1],
                 "late allocation erased confirmed scratch writes"
             );
-            let observation = current.lock().unwrap();
             assert_eq!(
-                observation.admission[&1]
-                    .stream_writes
-                    .as_ref()
-                    .unwrap()
-                    .rate_at(at),
+                fillers[0].1.rate,
                 350 * MIB,
-                "all 550+150 MiB of confirmed filler bytes must remain in the two-second window"
+                "the observed scratch rate is not replaced by late allocation on the log volume"
             );
         } else {
             assert!(chosen.is_empty());
@@ -5077,7 +4887,69 @@ enum R9Output {
 }
 
 #[cfg(target_os = "linux")]
+struct ScratchEvidence {
+    _directory: crate::test_support::TestTempDir,
+    file: std::fs::File,
+    inode: u64,
+    growth: disk_use::WriteGrowth,
+    start: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ScratchEvidence {
+    fn new() -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let directory = crate::test_support::TestTempDir::new("attributed-scratch");
+        let file = std::fs::File::create(directory.join("output")).unwrap();
+        let inode = file.metadata().unwrap().ino();
+        Self {
+            _directory: directory,
+            file,
+            inode,
+            growth: Default::default(),
+            start: 1000,
+        }
+    }
+
+    fn sample(&mut self, at: u64, added: usize, scale: u64) -> disk_use::VolumeWrites {
+        use std::io::Write;
+        if added > 0 {
+            self.file.write_all(&vec![1; added]).unwrap();
+            self.file.sync_all().unwrap();
+        }
+        let mut output = self
+            .growth
+            .sample(&[std::process::id()], at)
+            .into_iter()
+            .find(|output| output.open.contains(&self.inode))
+            .expect("scratch FD observed");
+        assert!(
+            output.receiving,
+            "scratch evidence must be a real receiving file"
+        );
+        let allocated = output.written_by_inode[&self.inode];
+        let length = self.file.metadata().unwrap().len();
+        let written = allocated.min(length).saturating_mul(scale);
+        // As in the existing two-volume ledger fixtures, only the device ID and
+        // byte scale are synthetic; the writable inode and its allocation are observed.
+        output.id = 1;
+        output.path = "/scratch/output".into();
+        output.open = [self.inode].into();
+        output.files = (written > 0).then_some(self.inode).into_iter().collect();
+        output.written = written;
+        output.rate = written.saturating_mul(1000) / at.saturating_sub(self.start).max(2000);
+        output.written_by_inode = [(self.inode, written)].into();
+        output
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn r9_progress_keeps_the_filler_visible(mode: R9Output) {
+    r9_progress_with_scratch_evidence(mode, true);
+}
+
+#[cfg(target_os = "linux")]
+fn r9_progress_with_scratch_evidence(mode: R9Output, attributed: bool) {
     use crate::runtime::process_resources::pressure_tests::{
         domain as process_domain, pool as process_pool, Workload, DIE_WITH_PARENT,
     };
@@ -5181,6 +5053,7 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
     let mut growth = disk_use::WriteGrowth::default();
     let mut ledger = Ledger::new(None);
     let mut receiving = false;
+    let mut scratch = ScratchEvidence::new();
     for step in 0..=last {
         if step > 0 {
             std::fs::write(workload.dir.join(format!("go-{step}")), "").unwrap();
@@ -5233,14 +5106,16 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
             for value in output.written_by_inode.values_mut() {
                 *value *= scale;
             }
-            for value in output.position_written_by_inode.values_mut() {
-                *value *= scale;
-            }
-            for value in output.stream_upper_by_inode.values_mut() {
-                *value *= scale;
-            }
             output.id = 2;
             output.path = "/log/status".into();
+        }
+        if attributed && !positional {
+            let (added, scratch_scale) = if mode == R9Output::PriorFiller {
+                (if step == 1 { 550 * 4096 } else { 0 }, 256)
+            } else {
+                (if step > 0 { 4096 } else { 0 }, 19200)
+            };
+            outputs.push(scratch.sample(at, added, scratch_scale));
         }
         {
             let mut observation = current.lock().unwrap();
@@ -5261,25 +5136,24 @@ while not os.path.exists(os.path.join(sys.argv[1],"done")):
             &current,
             &room(GIB, false, &*volume),
         );
-        let chosen = ledger
-            .take_fillers(&current)
-            .into_iter()
-            .map(|(pid, _)| pid)
-            .collect::<Vec<_>>();
+        let fillers = ledger.take_fillers(&current);
+        let chosen = fillers.iter().map(|(pid, _)| *pid).collect::<Vec<_>>();
         if step == last {
             assert_eq!(
                 chosen,
-                vec![if positional { 2 } else { 1 }],
+                if positional {
+                    vec![2]
+                } else if attributed {
+                    vec![1]
+                } else {
+                    vec![]
+                },
                 "progress output hid or displaced the scratch filler"
             );
             assert!(!receiving, "a saved stream alias became a receiver");
-            if mode == R9Output::PriorFiller {
+            if mode == R9Output::PriorFiller && attributed {
                 assert_eq!(
-                    current.lock().unwrap().admission[&1]
-                        .stream_writes
-                        .as_ref()
-                        .unwrap()
-                        .rate_at(at),
+                    fillers[0].1.rate,
                     275 * MIB,
                     "a conservative stream bound debited earlier confirmed filler bytes"
                 );
@@ -5352,7 +5226,7 @@ fn r10_positional_writes_through_one_stream_never_stop_the_healthy_logger() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn r10_substantial_shared_append_counts_once_and_stops_the_scratch_filler() {
+fn r10_shared_append_aliases_stop_only_the_observed_scratch_filler() {
     r9_progress_keeps_the_filler_visible(R9Output::MixedAppendAliases);
 }
 
@@ -5360,4 +5234,36 @@ fn r10_substantial_shared_append_counts_once_and_stops_the_scratch_filler() {
 #[test]
 fn r10_substantial_independent_appends_keep_the_scratch_filler_visible() {
     r9_progress_keeps_the_filler_visible(R9Output::MixedAppendIndependent);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stream_only_sub_block_never_places_unexplained_bytes_on_the_filling_volume() {
+    r9_progress_with_scratch_evidence(R9Output::SubBlockAppend, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stream_only_duplicated_never_places_unexplained_bytes_on_the_filling_volume() {
+    r9_progress_with_scratch_evidence(R9Output::ActiveAliases, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stream_only_shared_append_never_places_unexplained_bytes_on_the_filling_volume() {
+    r9_progress_with_scratch_evidence(R9Output::MixedAppendAliases, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stream_only_independent_append_never_places_unexplained_bytes_on_the_filling_volume() {
+    r9_progress_with_scratch_evidence(R9Output::MixedAppendIndependent, false);
+}
+
+#[test]
+fn a_never_observed_generator_is_not_chosen_from_a_filling_volumes_free_loss() {
+    let (_, generator, usage) = writing(1, 3 * GIB, 300 * MIB);
+    let current = owner("agent", true, vec![usage], vec![(1, generator)]);
+    current.lock().unwrap().disk_writes.clear();
+    assert!(fillers_after_two_passes(GIB + 512 * MIB, 75 * MIB, &current).is_empty());
 }

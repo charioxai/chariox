@@ -15,19 +15,9 @@ pub(in crate::runtime::process_resources) struct WriteGrowth {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, PartialEq, Eq)]
-struct Descriptor {
-    position: Option<u64>,
-    flags: u32,
-}
-
-#[cfg(target_os = "linux")]
 struct FileSnapshot {
     allocated: u64,
-    length: u64,
-    modified: (i64, i64),
-    block_size: u64,
-    descriptors: BTreeMap<(u32, u32), Descriptor>,
+    descriptors: BTreeSet<(u32, u32)>,
     path: PathBuf,
     stream: bool,
 }
@@ -37,178 +27,8 @@ struct FileGrowth {
     allocated: u64,
     at: u64,
     written: u64,
-    position_written: u64,
-    length: u64,
-    modified: (i64, i64),
-    descriptors: BTreeMap<(u32, u32), Descriptor>,
+    descriptors: BTreeSet<(u32, u32)>,
     stream: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl FileSnapshot {
-    fn position_added(&self, before: Option<&FileGrowth>, at: u64) -> Option<u64> {
-        if self.descriptors.values().any(|fd| fd.position.is_none()) {
-            return None;
-        }
-        let Some(before) = before else {
-            return Some(0);
-        };
-        if at < before.at {
-            return None;
-        }
-        // Aliases need not share an open description to prove that every
-        // observed cursor and the file itself stayed idle.
-        if self.descriptors == before.descriptors
-            && self.modified == before.modified
-            && self.length == before.length
-        {
-            return Some(0);
-        }
-        if self.descriptors.len() != 1 || before.descriptors.len() != 1 {
-            return None;
-        }
-        let (key, descriptor) = self.descriptors.iter().next()?;
-        let old = before.descriptors.get(key)?;
-        if old.flags != descriptor.flags
-            || descriptor.flags & libc::O_ACCMODE as u32 != libc::O_WRONLY as u32
-            || self.modified == before.modified
-        {
-            return None;
-        }
-        let position = descriptor.position?;
-        let added = if descriptor.flags & libc::O_APPEND as u32 != 0 {
-            // A zero initial cursor must not credit an existing file prefix.
-            if position < before.length || position > self.length || self.length < before.length {
-                return None;
-            }
-            position - before.length
-        } else {
-            position.checked_sub(old.position?)?
-        };
-        let allocated = self.allocated.saturating_sub(before.allocated);
-        // Neither sparse extension nor a seek proves written bytes. Excess
-        // allocation can also be an older excluded write becoming visible.
-        // Allow only the filesystem's allocation rounding around new progress.
-        (added > 0 && allocated >= added && allocated - added < self.block_size).then_some(added)
-    }
-    fn stream_upper_bound(
-        &self,
-        before: Option<&FileGrowth>,
-        at: u64,
-        inode: (u64, u64),
-    ) -> Option<u64> {
-        let before = before?;
-        if at < before.at
-            || self.length <= before.length
-            || self.allocated < before.allocated
-            || self.modified == before.modified
-            || self.descriptors.keys().ne(before.descriptors.keys())
-        {
-            return None;
-        }
-        let growth = self.length - before.length;
-        // Small progress can fit in the previously allocated tail. A sparse
-        // extension beyond that tail must still have new allocation evidence.
-        let tail = match before.length % self.block_size {
-            used if used > 0 && before.allocated > 0 => self.block_size - used,
-            _ => 0,
-        };
-        if growth > (self.allocated - before.allocated).saturating_add(tail) {
-            return None;
-        }
-        let mut upper = None;
-        for (key, descriptor) in &self.descriptors {
-            let old = before.descriptors.get(key)?;
-            if old.flags != descriptor.flags
-                || descriptor.flags & libc::O_ACCMODE as u32 != libc::O_WRONLY as u32
-            {
-                return None;
-            }
-            let position = descriptor.position?;
-            let old_position = old.position?;
-            if position < old_position || position > self.length {
-                return None;
-            }
-            let added = if descriptor.flags & libc::O_APPEND as u32 != 0 {
-                growth
-            } else {
-                // Equal offsets do not prove a shared open description.
-                // An independent interior/overwriting cursor stays unknown.
-                if old_position != before.length || position <= old_position {
-                    return None;
-                }
-                position - old_position
-            };
-            // All aliases of one description report the same progress. A
-            // changing cursor during the scan is not one coherent observation.
-            if upper
-                .replace(added)
-                .is_some_and(|previous| previous != added)
-            {
-                return None;
-            }
-        }
-        if self.descriptors.len() > 1 && !shared_description(&self.descriptors, inode)? {
-            return None;
-        }
-        upper.filter(|value| *value > 0)
-    }
-}
-
-/// Whether the sampled descriptors currently share one open description.
-/// Matching cursors or inodes alone cannot distinguish independent opens.
-#[cfg(target_os = "linux")]
-fn shared_description(
-    descriptors: &BTreeMap<(u32, u32), Descriptor>,
-    inode: (u64, u64),
-) -> Option<bool> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::fs::MetadataExt;
-
-    // Linux UAPI: unsupported kernels reject this query; no heuristic fallback.
-    const F_DUPFD_QUERY: libc::c_int = 1027;
-    let copy = |&(pid, number): &(u32, u32), observed: &Descriptor| {
-        // SAFETY: these calls only duplicate an existing owned workload FD.
-        let handle = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if handle < 0 {
-            return None;
-        }
-        // SAFETY: pidfd_open returned this new owned descriptor.
-        let handle = unsafe { OwnedFd::from_raw_fd(handle as libc::c_int) };
-        // SAFETY: this live pidfd and descriptor number only request a copy.
-        let copied = unsafe { libc::syscall(libc::SYS_pidfd_getfd, handle.as_raw_fd(), number, 0) };
-        if copied < 0 {
-            return None;
-        }
-        // SAFETY: pidfd_getfd returned this new owned descriptor.
-        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(copied as libc::c_int) });
-        let metadata = file.metadata().ok()?;
-        // SAFETY: F_GETFL only reads the status of this pinned descriptor.
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        if (metadata.dev(), metadata.ino()) != inode
-            || flags < 0
-            || flags as u32 & (libc::O_ACCMODE | libc::O_APPEND) as u32 != observed.flags
-        {
-            return None;
-        }
-        Some(file)
-    };
-    let mut descriptors = descriptors.iter();
-    let (key, observed) = descriptors.next()?;
-    let first = copy(key, observed)?;
-    for (key, observed) in descriptors {
-        let other = copy(key, observed)?;
-        // Copies pin both descriptions for this comparison, without changing
-        // the workload's offsets/flags or retaining a file across monitor ticks.
-        // SAFETY: both pinned FDs are live; this command only queries sameness.
-        let same = unsafe { libc::fcntl(first.as_raw_fd(), F_DUPFD_QUERY, other.as_raw_fd()) };
-        match same {
-            1 => {}
-            0 => return Some(false),
-            _ => return None,
-        }
-    }
-    Some(true)
 }
 
 impl WriteGrowth {
@@ -264,37 +84,15 @@ impl WriteGrowth {
                     continue;
                 }
                 let key = (meta.dev(), meta.ino());
-                let position = info
-                    .lines()
-                    .find_map(|line| line.strip_prefix("pos:"))
-                    .and_then(|value| value.trim().parse::<u64>().ok())
-                    .filter(|_| {
-                        info.lines()
-                            .find_map(|line| line.strip_prefix("ino:"))
-                            .and_then(|value| value.trim().parse::<u64>().ok())
-                            == Some(key.1)
-                    });
                 let snapshot = snapshots.entry(key).or_insert_with(|| FileSnapshot {
                     allocated: 0,
-                    length: 0,
-                    modified: (0, 0),
-                    block_size: 1,
-                    descriptors: BTreeMap::new(),
+                    descriptors: BTreeSet::new(),
                     path,
                     stream: false,
                 });
                 snapshot.allocated = meta.blocks().saturating_mul(512);
-                snapshot.length = meta.len();
-                snapshot.modified = (meta.mtime(), meta.mtime_nsec());
-                snapshot.block_size = meta.blksize().max(1);
                 snapshot.stream |= number <= 2;
-                snapshot.descriptors.insert(
-                    (*pid, number),
-                    Descriptor {
-                        position,
-                        flags: flags & (libc::O_ACCMODE | libc::O_APPEND) as u32,
-                    },
-                );
+                snapshot.descriptors.insert((*pid, number));
             }
         }
         for (key, snapshot) in &mut snapshots {
@@ -302,8 +100,8 @@ impl WriteGrowth {
                 snapshot.stream |= before.stream
                     && snapshot
                         .descriptors
-                        .keys()
-                        .any(|fd| before.descriptors.contains_key(fd));
+                        .iter()
+                        .any(|fd| before.descriptors.contains(fd));
             }
         }
         let streams = snapshots
@@ -334,14 +132,6 @@ impl WriteGrowth {
                 Some(before) => (before.written, 0),
                 None => (0, 0),
             };
-            let position_added = snapshot.position_added(before, at);
-            let position_written = match before {
-                Some(before) if at > before.at => before
-                    .position_written
-                    .saturating_add(position_added.unwrap_or(0)),
-                Some(before) => before.position_written,
-                None => 0,
-            };
             let volume = volumes.entry(key.0).or_insert_with(|| VolumeWrites {
                 id: key.0,
                 path: snapshot.path.clone(),
@@ -350,22 +140,10 @@ impl WriteGrowth {
                 files: Default::default(),
                 open: Default::default(),
                 written_by_inode: Default::default(),
-                stream_upper_by_inode: Default::default(),
-                position_written_by_inode: Default::default(),
                 receiving: false,
             });
             volume.open.insert(key.1);
             volume.written_by_inode.insert(key.1, written);
-            if position_added.is_some() {
-                volume
-                    .position_written_by_inode
-                    .insert(key.1, position_written);
-            }
-            if position_added.is_none() {
-                if let Some(upper) = snapshot.stream_upper_bound(before, at, key) {
-                    volume.stream_upper_by_inode.insert(key.1, upper);
-                }
-            }
             if !snapshot.stream {
                 volume.receiving = true;
                 outputs
@@ -377,34 +155,17 @@ impl WriteGrowth {
             }
             volume.written = volume.written.saturating_add(written);
             volume.rate = volume.rate.saturating_add(rate);
-            let (allocated, at, length, modified, descriptors) =
-                before.filter(|before| at <= before.at).map_or(
-                    (
-                        snapshot.allocated,
-                        at,
-                        snapshot.length,
-                        snapshot.modified,
-                        snapshot.descriptors,
-                    ),
-                    |before| {
-                        (
-                            before.allocated,
-                            before.at,
-                            before.length,
-                            before.modified,
-                            before.descriptors.clone(),
-                        )
-                    },
-                );
+            let (allocated, at, descriptors) = before
+                .filter(|before| at <= before.at)
+                .map_or((snapshot.allocated, at, snapshot.descriptors), |before| {
+                    (before.allocated, before.at, before.descriptors.clone())
+                });
             files.insert(
                 key,
                 FileGrowth {
                     allocated,
                     at,
                     written,
-                    position_written,
-                    length,
-                    modified,
                     descriptors,
                     stream: snapshot.stream,
                 },
@@ -436,8 +197,6 @@ impl WriteGrowth {
                     files: Default::default(),
                     open: Default::default(),
                     written_by_inode: Default::default(),
-                    stream_upper_by_inode: Default::default(),
-                    position_written_by_inode: Default::default(),
                     receiving: false,
                 });
                 volume.path = dir.clone();
@@ -523,6 +282,48 @@ mod tests {
         drop(file);
         growth.sample(&pids, 5000);
         assert!(!growth.files.contains_key(&(id, inode)));
+    }
+
+    #[test]
+    fn shared_and_independently_opened_descriptors_count_one_inodes_growth_once() {
+        use std::fs::OpenOptions;
+        for shared in [true, false] {
+            let dir = crate::test_support::TestTempDir::new("inode-alias-growth");
+            let path = dir.join("output");
+            let mut first = OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let mut second = if shared {
+                first.try_clone().unwrap()
+            } else {
+                OpenOptions::new().append(true).open(&path).unwrap()
+            };
+            let metadata = first.metadata().unwrap();
+            let mut growth = WriteGrowth::default();
+            growth.sample(&[std::process::id()], 1000);
+            first.write_all(&vec![1; 1024 * 1024]).unwrap();
+            second.write_all(&vec![2; 1024 * 1024]).unwrap();
+            first.sync_all().unwrap();
+            let allocated = first.metadata().unwrap().blocks() * 512 - metadata.blocks() * 512;
+            assert!(allocated >= 2 * 1024 * 1024);
+            let outputs = growth.sample(&[std::process::id()], 2000);
+            let output = outputs
+                .iter()
+                .find(|output| output.id == metadata.dev())
+                .unwrap();
+            assert_eq!(
+                output.written_by_inode[&metadata.ino()],
+                allocated,
+                "count allocation once for the inode, regardless of open descriptions"
+            );
+            assert_eq!(
+                growth.files[&(metadata.dev(), metadata.ino())].written,
+                allocated
+            );
+            assert!(output.receiving);
+        }
     }
 
     #[test]

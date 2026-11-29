@@ -202,7 +202,7 @@ def run(request, evidence):
                    'placement': placement, 'kernel_sha256': request['kernel_sha256'], 'status': 'failed', 'usage': None,
                    'runner_sha256': file_hash(Path(__file__)),
                    'resources_before': resources_before,
-                   'usage_unavailable_reason': 'kernel has not reported a priced complete turn'}
+                   'usage_unavailable_reason': 'kernel has not reported complete counters'}
 
     kernel = None
     stage = 'launch'
@@ -399,9 +399,7 @@ def run(request, evidence):
             (evidence / 'kernel-usage.json').write_text(json.dumps(report, indent=2))
             measurement['usage'] = task_usage(report, session_id, agent_id, prompt_id, request.get('task_descendant_bindings', ()))
             measurement['usage_unavailable_reason'] = (
-                'selected task run accounting unavailable' if measurement['usage'] is None else
-                None if measurement['usage']['api_equivalent_nanodollars'] is not None else
-                'official harness lacks the fields required by the exact dated model price')
+                'selected task run accounting unavailable' if measurement['usage'] is None else None)
         client.send('submit_prompt', prompt='/session usage')
         screenshot('03-usage-report-collapsed')
         # Use the real TUI's user click handler to open its ordinary multiline
@@ -409,7 +407,7 @@ def run(request, evidence):
         snap = client.send('snapshot')
         view_actions = []
         for entry in snap.get('transcript', {}).get('entries', []):
-            selected = any('Usage (standard API-equivalent' in str(entry.get(key, '')) for key in ['text', 'blobTitle', 'blobSummary'])
+            selected = any('Usage (provider-reported counters)' in str(entry.get(key, '')) for key in ['text', 'blobTitle', 'blobSummary'])
             view_actions.append({**{key: entry.get(key) for key in ['id', 'role', 'blobCollapsible', 'blobCollapsed']}, 'usageSelected': selected})
             if selected:
                 client.send('toggle_blob', entryId=entry['id'], collapsed=False)
@@ -422,7 +420,7 @@ def run(request, evidence):
             measurement['status'] = 'accounting_projection_failed'
             measurement['first_failing_seam'] = 'real TUI usage projection'
 
-        if measurement['status'] == 'completed' and request.get('accounting_required') and (measurement['usage'] is None or measurement['usage']['api_equivalent_nanodollars'] is None):
+        if measurement['status'] == 'completed' and request.get('accounting_required') and measurement['usage'] is None:
             measurement['status'] = 'accounting_unavailable'
         client.send('exit')
     except Exception as error:

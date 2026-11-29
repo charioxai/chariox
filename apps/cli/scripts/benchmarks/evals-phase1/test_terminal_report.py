@@ -29,14 +29,13 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(s['accuracy_percent'],10)
             self.assertEqual(s['tokens']['output_tokens'],20)
             self.assertEqual(s['tokens']['reasoning_tokens'],10)
-            self.assertIsNotNone(s['proxy_cost'])
 
     def test_incomplete_campaign_has_no_full_accuracy_or_fake_zero_tokens(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);self.setup_campaign(root,count=1)
             s=report(root,root/'report')
             self.assertFalse(s['complete']);self.assertIsNone(s['accuracy_percent'])
-            self.assertIsNone(s['tokens']['input_tokens']);self.assertIsNone(s['proxy_cost'])
+            self.assertIsNone(s['tokens']['input_tokens'])
             self.assertEqual(s['denominator'],10)
 
     def test_official_runtime_identity_drift_rejected(self):
@@ -57,8 +56,6 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(s['known_token_subtotal']['input_tokens'],90)
             self.assertEqual(s['unknown_token_tasks']['input_tokens'],1)
             self.assertEqual(s['provider_failures'],1)
-            self.assertIsNone(s['proxy_cost'])
-            self.assertIsNotNone(s['known_proxy_subtotal'])
 
     def test_pre_prompt_auth_failure_is_not_solver_wall_or_a_scored_task(self):
         with tempfile.TemporaryDirectory() as directory:

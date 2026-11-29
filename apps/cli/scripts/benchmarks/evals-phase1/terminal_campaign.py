@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -51,8 +52,11 @@ def archive_last_attempt(campaign, identity, kind, admissible):
 
 def resume_quota_campaign(campaign, identity):
     """MP-08 / MP-10 / MP-11: retry only a clean proven quota admission."""
-    return archive_last_attempt(campaign, identity, 'quota', lambda official, measurement, last, campaign:
-        (measurement or {}).get('status') == 'quota_exhausted' and measurement.get('cleanup_complete'))
+    return archive_last_attempt(campaign, identity, 'quota', admissible_quota)
+
+
+def admissible_quota(official, measurement, last, campaign):
+    return (measurement or {}).get('status') == 'quota_exhausted' and measurement.get('cleanup_complete')
 
 
 def unverified(official, campaign, last, message):
@@ -66,18 +70,24 @@ def unverified(official, campaign, last, message):
 
 def resume_setup_campaign(campaign, identity):
     """MP-08 / MP-10 / MP-11: retry only a clean failure before any solver or oracle."""
-    return archive_last_attempt(campaign, identity, 'setup', lambda official, measurement, last, campaign:
-        unverified(official, campaign, last, 'MP-08 / MP-10: task runner dependencies unavailable')
-        and measurement is None and official.get('agent_execution') is None)
+    return archive_last_attempt(campaign, identity, 'setup', admissible_setup)
+
+
+def admissible_setup(official, measurement, last, campaign):
+    return (unverified(official, campaign, last, 'MP-08 / MP-10: task runner dependencies unavailable')
+            and measurement is None and official.get('agent_execution') is None)
 
 
 def resume_admission_campaign(campaign, identity):
     """MP-08 / MP-10 / MP-11: retry only a clean runtime/profile admission failure before any task prompt or oracle."""
-    return archive_last_attempt(campaign, identity, 'admission', lambda official, measurement, last, campaign:
-        unverified(official, campaign, last, 'MP-08 / MP-10: Chariox task did not settle; retain failed task in campaign ledger')
-        and measurement is not None and measurement.get('status') == 'failed'
-        and measurement.get('first_failing_seam') in PRE_PROMPT_SEAMS and measurement.get('cleanup_complete') is True
-        and measurement.get('usage') is None and 'prompt_id' not in measurement)
+    return archive_last_attempt(campaign, identity, 'admission', admissible_admission)
+
+
+def admissible_admission(official, measurement, last, campaign):
+    return (unverified(official, campaign, last, 'MP-08 / MP-10: Chariox task did not settle; retain failed task in campaign ledger')
+            and measurement is not None and measurement.get('status') == 'failed'
+            and measurement.get('first_failing_seam') in PRE_PROMPT_SEAMS and measurement.get('cleanup_complete') is True
+            and measurement.get('usage') is None and 'prompt_id' not in measurement)
 
 
 def resume_interrupted_campaign(campaign, identity, output):
@@ -85,9 +95,47 @@ def resume_interrupted_campaign(campaign, identity, output):
     if (any(campaign.get(k) != v for k, v in identity.items()) or campaign.get('status') != 'blocked'
             or not campaign.get('failure_kind') or 'first_failing_task' in campaign):
         raise ValueError('MP-08 / MP-10: interrupted campaign identity/status differs')
-    recorded = {Path(item['official_result']).relative_to(output / 'jobs').parts[0]
-                for kind in ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts'] for item in campaign.get(kind, [])}
+    entries = [(kind, item) for kind in ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts']
+               for item in campaign.get(kind, [])]
+    results = [Path(item['official_result']) for _, item in entries]
+    recorded = {path.relative_to(output / 'jobs').parts[0] for path in results}
+    for (kind, item), path in zip(entries, results):
+        try:
+            official = json.loads(path.read_text())
+            if (not isinstance(official, dict)
+                    or official['task_name'].split('/')[-1] != item['task_id']
+                    or item['task_id'] not in campaign['task_ids']
+                    or official['agent_info']['version'] != campaign['source_commit']):
+                raise ValueError('recorded task or source identity differs')
+            metadata = ((official.get('agent_result') or {}).get('metadata') or {}).get('chariox')
+            setup_failure = kind == 'setup_attempts' and admissible_setup(official, metadata, item, campaign)
+            if not setup_failure and (not isinstance(metadata, dict) or not metadata
+                                      or metadata['source_commit'] != campaign['source_commit']
+                                      or metadata['kernel_sha256'] != campaign['kernel_sha256']):
+                raise ValueError('recorded runtime artifact differs')
+            cleanup = item['cleanup']
+            if (cleanup['remaining_containers'] != []
+                    or any(r.get('removed_containers') or r.get('retained_volumes')
+                           for r in cleanup.get('manual_settlement', []))):
+                raise ValueError('recorded task cleanup is incomplete')
+            wall = item.get('wall_time_seconds')
+            if type(wall) not in (int, float) or not math.isfinite(wall) or wall < 0:
+                raise ValueError('recorded job duration is missing or invalid')
+            if kind == 'tasks':
+                reward = ((official.get('verifier_result') or {}).get('rewards') or {}).get('reward')
+                if (not settled_measurement(metadata) or metadata.get('cleanup_complete') is not True
+                        or official.get('exception_info') or type(reward) not in (int, float) or not math.isfinite(reward)):
+                    raise ValueError('recorded task is not settled and reportable')
+            elif not {'admission_attempts': admissible_admission, 'quota_attempts': admissible_quota,
+                      'setup_attempts': admissible_setup}[kind](official, metadata, item, campaign):
+                raise ValueError('recorded attempt is not an admissible archived failure')
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise ValueError('MP-08 / MP-10: recorded Harbor result is unavailable or has invalid identity: ' + str(path)) from error
     jobs = output / 'jobs'
+    if not jobs.exists() and recorded:
+        raise ValueError('MP-08 / MP-10: recorded Harbor job evidence is missing')
+    if jobs.exists() and not jobs.is_dir():
+        raise ValueError('MP-08 / MP-10: Harbor jobs path is not a directory')
     if jobs.exists() and any(job.name not in recorded for job in jobs.iterdir()):
         raise ValueError('MP-08 / MP-10 / MP-11: unrecorded Harbor job requires review')
     campaign.setdefault('interruptions', []).append({'failure_kind': campaign.pop('failure_kind'), 'finished_at': campaign.pop('finished_at', None)})

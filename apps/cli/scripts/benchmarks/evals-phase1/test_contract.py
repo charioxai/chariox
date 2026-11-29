@@ -1,6 +1,6 @@
 """MP-08 / MP-10 / MP-11: runner admission and attribution checks."""
 import unittest
-from contract import validate_lock, completed_answer, admit_usage, admit_token_usage, safe_pid, quota_exhausted
+from contract import validate_lock, completed_answer, admit_token_usage, safe_pid, quota_exhausted
 
 
 class ContractTests(unittest.TestCase):
@@ -44,18 +44,16 @@ class ContractTests(unittest.TestCase):
         snapshot['session']['agents'][0]['state'] = 'Error'
         self.assertIsNone(completed_answer(snapshot, 's', 'a', 'p'))
 
-    def test_known_tokens_do_not_require_an_invented_price(self):
+    def test_known_tokens_do_not_require_monetary_estimates(self):
         report = dict(session_id='s', complete=True, input_tokens=10, cached_input_tokens=2,
-                      output_tokens=3, api_equivalent_nanodollars=None)
+                      output_tokens=3)
         self.assertEqual(admit_token_usage(report, 's'), report)
-        with self.assertRaises(ValueError):
-            admit_usage(report, 's')
 
     def test_missing_accounting_is_not_zero(self):
         with self.assertRaises(ValueError):
-            admit_usage({}, 's')
+            admit_token_usage({}, 's')
         with self.assertRaises(ValueError):
-            admit_usage({'session_id': 'other', 'complete': True}, 's')
+            admit_token_usage({'session_id': 'other', 'complete': True}, 's')
 
 
 if __name__ == '__main__':

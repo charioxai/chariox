@@ -34,10 +34,22 @@ pub struct CodexAssistantCompletion {
     pub completed_at_ms: u64,
 }
 
+struct CodexReportedModel {
+    requested: Option<String>,
+    reported: String,
+}
+
+impl CodexReportedModel {
+    fn matches(&self, requested: Option<&str>) -> bool {
+        self.requested.as_deref() == requested || Some(self.reported.as_str()) == requested
+    }
+}
+
 pub struct CodexRuntimeState {
     endpoint: String,
     thread_id: String,
     thread_ready: bool,
+    reported_model: Option<CodexReportedModel>,
     /// Read-only discovery must keep its permission and MCP policy when the
     /// event drain reconstructs a client for server requests.
     read_only_discovery_permissions: bool,
@@ -121,6 +133,7 @@ impl CodexRuntimeState {
             endpoint,
             thread_id,
             thread_ready: true,
+            reported_model: None,
             read_only_discovery_permissions: false,
             ephemeral: false,
             metadata_only_discovery: false,
@@ -188,6 +201,31 @@ impl CodexRuntimeState {
         if let Some(readiness) = &self.output_readiness {
             readiness.polled();
         }
+    }
+
+    pub(crate) fn reported_model(&self, selection: &str) -> Option<&str> {
+        let requested = super::run_config::normalize_codex_model(selection);
+        self.reported_model
+            .as_ref()
+            .filter(|model| model.matches(requested.as_deref()))
+            .map(|model| model.reported.as_str())
+    }
+
+    pub(super) fn retain_reported_model_for(&mut self, requested: Option<&str>) {
+        if self
+            .reported_model
+            .as_ref()
+            .is_some_and(|model| !model.matches(requested))
+        {
+            self.reported_model = None;
+        }
+    }
+
+    pub(super) fn note_reported_model(&mut self, requested: Option<&str>, reported: &str) {
+        self.reported_model = (!reported.trim().is_empty()).then(|| CodexReportedModel {
+            requested: requested.map(str::to_string),
+            reported: reported.trim().to_string(),
+        });
     }
 
     pub fn endpoint(&self) -> &str {

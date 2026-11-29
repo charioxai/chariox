@@ -69,6 +69,11 @@ pub fn submit_codex_prompt(
         .working_directory()
         .map(|path| path.to_string_lossy().to_string());
     let model = normalize_codex_model(run.model());
+    if !envelope.steering {
+        // A different turn selection needs new provider confirmation, even if
+        // a later prompt switches back to the earlier requested alias.
+        state.retain_reported_model_for(model.as_deref());
+    }
     let effort = normalize_variant(run.variant());
     state.observe_buffered_context_compactions();
     let existing_thread = state.thread_ready() || state.pending_thread_id().is_some();
@@ -312,6 +317,7 @@ fn ensure_codex_thread_ready(
                         .confirm_model(&thread.model)
                         .map_err(crate::provider::NativeCheckpointFailure::into_daemon_error)?;
                 }
+                state.note_reported_model(model, &thread.model);
                 state.selected_model = Some(thread.model);
                 state.mark_thread_ready(thread.thread.id);
                 return Ok(());
