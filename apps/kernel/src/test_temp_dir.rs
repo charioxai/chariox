@@ -11,12 +11,91 @@ pub(crate) const KEEP_VARIABLE: &str = "CHARIOX_KEEP_TEST_TEMP";
 /// Returns whether it was removed.
 pub(crate) fn remove_or_keep(path: &Path) -> bool {
     if std::env::var_os(KEEP_VARIABLE).is_none() {
-        let _ = std::fs::remove_dir_all(path);
-        return true;
+        return match remove_test_tree(path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "could not remove test directory {}: {error}",
+                    path.display()
+                );
+                false
+            }
+        };
     }
     // Written past the test harness's output capture, which hides passing tests.
     let _ = writeln!(std::io::stderr(), "kept test directory {}", path.display());
     false
+}
+
+// Apps releases seal their directories. Keep traversal, mode changes and
+// removal relative to the same opened directories while tearing the test down.
+#[cfg(unix)]
+fn remove_test_tree(path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
+    use std::ffi::{CStr, CString};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn remove_entry(parent: &OwnedFd, name: &CStr) -> std::io::Result<()> {
+        let entry = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(entry.st_mode) != FileType::Directory {
+            fs::unlinkat(parent, name, AtFlags::empty())?;
+            return Ok(());
+        }
+        let directory = fs::openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let opened = fs::fstat(&directory)?;
+        if entry.st_dev != opened.st_dev || entry.st_ino != opened.st_ino {
+            return Err(std::io::Error::other(
+                "test directory changed before teardown",
+            ));
+        }
+        fs::fchmod(&directory, Mode::from_raw_mode(opened.st_mode) | Mode::WUSR)?;
+        for entry in Dir::read_from(&directory)? {
+            let entry = entry?;
+            let child = entry.file_name();
+            if child.to_bytes() != b"." && child.to_bytes() != b".." {
+                remove_entry(&directory, child)?;
+            }
+        }
+        let current = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if current.st_dev != opened.st_dev || current.st_ino != opened.st_ino {
+            return Err(std::io::Error::other(
+                "test directory changed during teardown",
+            ));
+        }
+        fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "test path has no entry name",
+        )
+    })?;
+    let name = CString::new(name.as_bytes())?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    remove_entry(&parent, &name)
+}
+
+#[cfg(not(unix))]
+fn remove_test_tree(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(path)
 }
 
 /// A directory one test owns. It is removed when the guard drops, whether the
@@ -142,5 +221,41 @@ impl Drop for TestTempPath {
         if let Some(parent) = self.path.parent().filter(|_| self.remove_empty_parent) {
             let _ = std::fs::remove_dir(parent);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cleanup_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn sealed_test_release_is_removed_without_following_an_external_link() {
+        let owned = TestTempDir::new("sealed-test-release");
+        let external = TestTempDir::new("retained-link-target");
+        let release = owned.join("release");
+        std::fs::create_dir(&release).unwrap();
+        std::fs::write(release.join("payload"), b"owned release").unwrap();
+        std::fs::write(external.join("retained"), b"unrelated data").unwrap();
+        symlink(external.as_ref(), release.join("external")).unwrap();
+        std::fs::set_permissions(&release, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(external.as_ref(), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+
+        assert!(remove_or_keep(owned.as_ref()));
+
+        assert!(!owned.exists());
+        assert_eq!(
+            std::fs::read(external.join("retained")).unwrap(),
+            b"unrelated data"
+        );
+        assert_eq!(
+            std::fs::metadata(external.as_ref())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o500
+        );
     }
 }
