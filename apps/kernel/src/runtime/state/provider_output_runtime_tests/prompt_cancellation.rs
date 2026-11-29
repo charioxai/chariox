@@ -2022,6 +2022,8 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
     let app = Arc::new(Mutex::new(app));
     let mut runtime = owned_runtime_state(&app).await;
     let flush_probe = final_flush.then(|| runtime.observe_prompt_abort_flush_for_test());
+    let history_write_probe =
+        final_flush.then(|| runtime.observe_provider_history_write_for_test(run.id()));
     let _cleanup = InertPtyCleanup {
         app: app.clone(),
         provider_run_id: run.id().into(),
@@ -2119,7 +2121,17 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
             let dispatch = dispatch.clone();
             tokio::spawn(async move {
                 if final_flush {
-                    return state.finish_owned_prompt_abort(&dispatch, false).await;
+                    loop {
+                        match state.finish_owned_prompt_abort(&dispatch, false).await {
+                            Err(DaemonError::PtyCleanup { message, .. })
+                                if message != "received provider output is still awaiting history publication" =>
+                            {
+                                // Reach the actual publication boundary, not an earlier physical retry.
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                            result => return result,
+                        }
+                    }
                 }
                 loop {
                     match state.finish_owned_prompt_abort(&dispatch, false).await {
@@ -2140,6 +2152,8 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                 }
             }
             let _release_probe = ReleaseProbe(probe.resume.clone());
+            let write_probe = history_write_probe.unwrap();
+            let _release_write_probe = ReleaseProbe(write_probe.resume.clone());
             let mut first = finishing;
             let paused_after_flush =
                 tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -2157,13 +2171,18 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
             probe
                 .enabled
                 .store(false, std::sync::atomic::Ordering::Release);
-            let database =
-                rusqlite::Connection::open(runtime.owned.operational_history_store.path()).unwrap();
-            database
-                .busy_timeout(std::time::Duration::from_secs(2))
-                .unwrap();
-            database.execute_batch("BEGIN IMMEDIATE").unwrap();
+            eprintln!("C final-flush seam entered: paused_after_flush={paused_after_flush}");
             drop(capacity);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                write_probe.reached.notified(),
+            )
+            .await
+            .expect("the real history append job must reach its write gate");
+            assert!(write_probe
+                .entered
+                .load(std::sync::atomic::Ordering::Acquire));
+            eprintln!("C real append job entered before store mutex");
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while runtime
                     .owned
@@ -2199,7 +2218,13 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                 .prompt_state_owner
                 .active_prompt_for_agent(&session, agent.id())
                 .map(|prompt| prompt.status());
-            database.execute_batch("ROLLBACK").unwrap();
+            write_probe.resume.notify_one();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                write_probe.released_signal.notified(),
+            )
+            .await
+            .expect("the real history append job must leave its write gate");
             let finished = match early {
                 Some(done) => done.unwrap(),
                 None => tokio::time::timeout(std::time::Duration::from_secs(3), finishing)
@@ -2208,6 +2233,10 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                     .unwrap(),
             };
             finished.unwrap();
+            assert!(write_probe
+                .released
+                .load(std::sync::atomic::Ordering::Acquire));
+            eprintln!("C real append job released to the actual store");
             match tokio::time::timeout(std::time::Duration::from_secs(3), pump)
                 .await
                 .unwrap()
@@ -2266,8 +2295,10 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                 .await
                 .unwrap()
                 .unwrap();
-            pumped.unwrap();
-            finished.unwrap();
+            eprintln!(
+                "A terminal pump failed before ownership check: {}",
+                pumped.is_err()
+            );
             assert_eq!(
                 status,
                 Some(crate::session::PromptStatus::Cancelling),
@@ -2281,6 +2312,8 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                 retained,
                 "terminal failure discarded the pending process ownership"
             );
+            pumped.unwrap();
+            finished.unwrap();
             return;
         }
         let finished = tokio::time::timeout(std::time::Duration::from_secs(3), finishing)
