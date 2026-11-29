@@ -2,7 +2,7 @@
 // This adapter never starts a browser or chooses a different target.
 import { readFile, mkdir, open, rename } from 'node:fs/promises';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { rememberCardReferences, resolveCardRegion, forgetCardAnchor } from './kernel-browser-card-region.mjs';
 import { restoreCardFrames } from './kernel-browser-card-frame.mjs';
 import { UserDomainRefusal } from './kernel-browser-refusal.mjs';
@@ -16,40 +16,50 @@ function retainedIdentity(params) {
 }
 
 async function roomCardHost(browser, params, scope) {
-  // One physical controller/profile is permanently owned by one Room (Rust StdioOwnership).
-  // Keep one host on that controller, rather than an independently admitted collection of Rooms.
-  let host = browser.roomCardRegionHost;
-  if (host && host.scope !== scope) throw new UserDomainRefusal('foreign_owner');
-  if (!host) {
-    const statePath = params.state_path;
-    if (!statePath) throw new Error('Room card region state directory is unavailable');
-    let saved;
-    try { saved = JSON.parse(await readFile(statePath, 'utf8')); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; saved = {}; }
-    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Invalid Room card region state');
-    host = { browser, scope, cardReferences:new Map(), cardAnchors:new Map(), cardFrames:restoreCardFrames(saved[scope]),
-      cardFrameRevision:0, savedCardFrameRevision:0, tabs:new Map(), generation:0,
-      async save() {
-        saved[scope] = [...host.cardFrames];
-        const bytes = JSON.stringify(saved);
-        await mkdir(path.dirname(statePath), { recursive:true, mode:0o700 });
-        const temporary = `${statePath}.${randomUUID()}.tmp`;
-        const file = await open(temporary, 'wx', 0o600);
-        try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
-        await rename(temporary, statePath);
-        const directory = await open(path.dirname(statePath), 'r');
-        try { await directory.sync(); } finally { await directory.close(); }
-      },
-      async displayTarget(binding) {
-        if (binding.generation !== this.generation) throw new UserDomainRefusal('stale_reference');
-        const tab = this.tabs.get(binding.tab_id);
-        if (!tab || binding.document_id !== undefined && binding.document_id !== tab.document_id) throw new UserDomainRefusal('stale_reference');
-        return tab;
-      },
-    };
-    browser.roomCardRegionHost = host;
+  // Reserve the canonical controller owner before the first asynchronous read.
+  let initialization = browser.roomCardRegionInitialization;
+  if (initialization && initialization.scope !== scope) throw new UserDomainRefusal('foreign_owner');
+  if (!initialization) {
+    initialization = {scope, disposed:false};
+    browser.roomCardRegionInitialization = initialization;
+    initialization.promise = (async () => {
+      if (!params.state_path) throw new Error('Room card region state directory is unavailable');
+      // Different Room controllers can share a private runtime root, never a captured registry file.
+      const statePath = `${params.state_path}.${createHash('sha256').update(scope).digest('hex')}.json`;
+      let saved;
+      try { saved = JSON.parse(await readFile(statePath, 'utf8')); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      const host = { browser, scope, cardReferences:new Map(), cardAnchors:new Map(), cardFrames:restoreCardFrames(saved),
+        cardFrameRevision:0, savedCardFrameRevision:0, tabs:new Map(), generation:0, saving:Promise.resolve(),
+        async save() {
+          const write = async () => {
+            const bytes = JSON.stringify([...host.cardFrames]);
+            await mkdir(path.dirname(statePath), { recursive:true, mode:0o700 });
+            const temporary = `${statePath}.${randomUUID()}.tmp`;
+            const file = await open(temporary, 'wx', 0o600);
+            try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+            await rename(temporary, statePath);
+            const directory = await open(path.dirname(statePath), 'r');
+            try { await directory.sync(); } finally { await directory.close(); }
+          };
+          const result = host.saving.then(write);
+          // Each caller receives its write failure; a completed failure cannot strand later saves.
+          host.saving = result.catch(() => {});
+          return result;
+        },
+        async displayTarget(binding) {
+          if (binding.generation !== this.generation) throw new UserDomainRefusal('stale_reference');
+          const tab = this.tabs.get(binding.tab_id);
+          if (!tab || binding.document_id !== undefined && binding.document_id !== tab.document_id) throw new UserDomainRefusal('stale_reference');
+          return tab;
+        },
+      };
+      if (initialization.disposed) throw new UserDomainRefusal('stale_epoch');
+      browser.roomCardRegionHost = host;
+      return host;
+    })();
   }
-  return host;
+  return initialization.promise;
 }
 
 // This cache follows active/retained cards; it never selects or restores another browser Tab.
@@ -63,6 +73,8 @@ function pruneRoomCardTabs(host) {
 
 // Shutdown drops live controller references, while persisted frame identities remain for same-Room recovery.
 export function disposeRoomCardRegions(browser) {
+  if (browser.roomCardRegionInitialization) browser.roomCardRegionInitialization.disposed = true;
+  delete browser.roomCardRegionInitialization;
   const host = browser.roomCardRegionHost;
   if (!host) return;
   for (const key of [...host.cardAnchors.keys()]) forgetCardAnchor(host, key, true);

@@ -1173,10 +1173,13 @@ async fn check_room_browser_on_environment_worker_serves_remote_agent_and_web_vi
                 .is_err(),
             "the leased worker cannot create a second Room authority",
         );
+        check_bound_room_popup_gates(&fixture, &agent_worker, &room, &token, &environment_id).await;
         let current = fixture.home.runtime_state.room_environment_snapshot(&room).unwrap();
         let final_tab = current.tabs.iter().find(|tab| tab.app.is_none()).expect("remaining Room browser Tab").tab_id.clone();
         check_bound_room_popup(&fixture, &agent_worker, &agent_worker_state, &room,
             &home_agent_id, &worker_provider_run_id, &token, &environment_id, &final_tab, true).await;
+        check_bound_room_popup_custom_replay(&fixture, &agent_worker, &agent_worker_state,
+            &room, &home_agent_id, &worker_provider_run_id, &token, &environment_id).await;
         agent_worker
             .app
             .lock()
@@ -2979,4 +2982,425 @@ async fn check_bound_room_popup(
         .active_interactions()
         .iter()
         .all(|card| card.message() != "Bound leased Room popup"));
+}
+
+// Actual home watcher + authenticated worker factory. External navigation is a page/CDP fault, not a view injection.
+async fn check_bound_room_popup_gates(
+    fixture: &LiveWorker,
+    worker: &Arc<CommandRouter>,
+    room: &str,
+    token: &str,
+    environment: &str,
+) {
+    use crate::transport::runtime_tools::REQUEST_POPUP_TOOL;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (gate, change) in [
+        ("text", "navigation"),
+        ("verification", "navigation"),
+        ("text", "restart"),
+        ("verification", "restart"),
+    ] {
+        let tab = fixture
+            .home
+            .runtime_state
+            .room_environment_snapshot(room)
+            .unwrap()
+            .tabs
+            .iter()
+            .find(|tab| tab.app.is_none())
+            .unwrap()
+            .tab_id
+            .clone();
+        let snapshot = fixture
+            .home
+            .runtime_state
+            .capture_browser_environment_snapshot(room, &tab)
+            .await
+            .unwrap();
+        let reference = snapshot
+            .dom_nodes
+            .iter()
+            .find(|node| node.node_name == "BUTTON")
+            .unwrap()
+            .element_ref
+            .clone();
+        let message = format!("Room popup {gate} must remain pending across {change}");
+        let mut region = json!({"tab_id":tab,"ref":reference});
+        if gate == "text" {
+            region["done_text"] = json!("Room popup finish after navigation");
+        } else {
+            let url = url::Url::parse(&snapshot.dom_documents[0].url)
+                .unwrap()
+                .origin()
+                .ascii_serialization();
+            region["verification"] = json!({"challenge_id":"room-popup-proof","url":format!("{url}/verify"),"accepted_json_pointer":"/accepted"});
+        }
+        let args = json!({"message":message,"choices":[{"id":"cancel","label":"Cancel","reply":"cancel"}],
+            "view":{"room_environment_id":environment,"browser_region":region},"timeout_sec":30});
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_call = completed.clone();
+        let call = async {
+            let result = worker
+                .runtime_state
+                .dispatch_authenticated_runtime_tool_call(token, REQUEST_POPUP_TOOL, args)
+                .await;
+            completed_call.store(true, Ordering::SeqCst);
+            result
+        };
+        let answer = async {
+            let original = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(session) = fixture.home.runtime_state.session_snapshot(room).await {
+                        if let Some(card) = session
+                            .active_interactions()
+                            .iter()
+                            .find(|card| card.message() == message)
+                            .cloned()
+                        {
+                            break card;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("gated factory card admitted at home");
+            let original_view = original.view().unwrap();
+            assert_eq!(original.card_type(), "popup_browser_region");
+            assert_eq!(
+                original_view.room_browser.as_ref().unwrap().environment_id,
+                environment
+            );
+            assert_eq!(
+                original_view.browser_region.done_text.is_some(),
+                gate == "text"
+            );
+            assert_eq!(
+                original_view.browser_region.verification.is_some(),
+                gate == "verification"
+            );
+            let before_runtime = fixture
+                .home
+                .runtime_state
+                .room_environment_snapshot(room)
+                .unwrap()
+                .runtime_generation;
+            if change == "navigation" {
+                std::fs::write(
+                    fixture
+                        ._worker_state
+                        .root
+                        .join("external-browser-navigation"),
+                    format!("https://room-popup-{gate}.test/next"),
+                )
+                .unwrap();
+            } else {
+                // Signal only the exact PID started and recorded by this fixture.
+                let pid =
+                    std::fs::read_to_string(fixture._worker_state.root.join("controller.pid"))
+                        .unwrap()
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap();
+                let recorded =
+                    std::fs::read_to_string(fixture._worker_state.root.join("controller.pids"))
+                        .unwrap();
+                assert!(recorded
+                    .lines()
+                    .any(|line| line.parse::<u32>().ok() == Some(pid)));
+                assert!(crate::runtime::process_health::process_running(pid));
+                #[cfg(unix)]
+                assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+            }
+            let rebound = timeout(Duration::from_secs(5), async {
+                loop {
+                    let session = fixture
+                        .home
+                        .runtime_state
+                        .session_snapshot(room)
+                        .await
+                        .unwrap();
+                    if let Some(card) = session
+                        .active_interactions()
+                        .iter()
+                        .find(|card| card.id() == original.id())
+                        .cloned()
+                    {
+                        if card.view().unwrap().browser_region.document_id
+                            != original_view.browser_region.document_id
+                            || card.view().unwrap().browser_region.reference
+                                != original_view.browser_region.reference
+                        {
+                            break card;
+                        }
+                    }
+                    assert!(
+                        !completed.load(Ordering::SeqCst),
+                        "navigation must not send a successful answer for {gate}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("actual watcher rebinds the pending gated card");
+            if change == "restart" {
+                assert!(
+                    fixture
+                        .home
+                        .runtime_state
+                        .room_environment_snapshot(room)
+                        .unwrap()
+                        .runtime_generation
+                        > before_runtime
+                );
+            }
+            assert_eq!(
+                rebound.view().unwrap().room_browser,
+                original_view.room_browser
+            );
+            assert_eq!(rebound.view().unwrap().browser_region.tab_id, tab);
+            assert_eq!(
+                rebound.view().unwrap().browser_region.done_text,
+                original_view.browser_region.done_text
+            );
+            assert!(
+                rebound
+                    .view()
+                    .unwrap()
+                    .browser_region
+                    .verification
+                    .is_none(),
+                "a document-bound proof is not carried to the replacement page"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !completed.load(Ordering::SeqCst),
+                "the gate remains pending without its text or accepted proof"
+            );
+            dispatch_json(&fixture.home,json!({"RespondToInteraction":{"session_id":room,"interaction_id":original.id(),"choice_id":"cancel"}})).await.unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(12), async {
+            tokio::join!(call, answer)
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
+        assert!(result.ok);
+        assert_eq!(result.payload["status"], "cancelled");
+        assert_eq!(result.payload["choice_id"], "cancel");
+    }
+}
+
+// Same real leased factory and peer route as the fixed-answer cell, with a returned custom answer and a lost retry reply.
+async fn check_bound_room_popup_custom_replay(
+    fixture: &LiveWorker,
+    worker: &Arc<CommandRouter>,
+    worker_state: &TestState,
+    room: &str,
+    home_agent: &str,
+    worker_run: &str,
+    token: &str,
+    environment: &str,
+) {
+    use crate::transport::runtime_tools::REQUEST_POPUP_TOOL;
+    // The external fixture's closure fault was removed by the preceding cell; bind its newly observed Tab afresh.
+    let current = fixture
+        .home
+        .runtime_state
+        .reconcile_browser_controller_environment(room)
+        .await
+        .unwrap();
+    let tab = current
+        .tabs
+        .iter()
+        .find(|tab| tab.app.is_none())
+        .unwrap()
+        .tab_id
+        .clone();
+    let snapshot = fixture
+        .home
+        .runtime_state
+        .capture_browser_environment_snapshot(room, &tab)
+        .await
+        .unwrap();
+    let reference = snapshot
+        .dom_nodes
+        .iter()
+        .find(|node| node.node_name == "BUTTON")
+        .unwrap()
+        .element_ref
+        .clone();
+    let args = json!({"message":"Bound popup custom answer replay","choices":[{"id":"cancel","label":"Cancel","reply":"cancel"}],
+        "custom_choice":{"id":"reply","label":"Something else","min_length":1},
+        "view":{"room_environment_id":environment,"browser_region":{"tab_id":tab,"ref":reference}},"timeout_sec":30});
+    let retained = std::sync::Mutex::new(None);
+    let call = worker
+        .runtime_state
+        .dispatch_authenticated_runtime_tool_call(token, REQUEST_POPUP_TOOL, args);
+    let answer = async {
+        let card = timeout(Duration::from_secs(5), async {
+            loop {
+                let session = fixture
+                    .home
+                    .runtime_state
+                    .session_snapshot(room)
+                    .await
+                    .unwrap();
+                if let Some(card) = session
+                    .active_interactions()
+                    .iter()
+                    .find(|card| card.message() == "Bound popup custom answer replay")
+                    .cloned()
+                {
+                    break card;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(card.card_type(), "popup_browser_region");
+        assert_eq!(card.agent_id(), Some(home_agent));
+        assert_eq!(card.custom_choice().unwrap().id(), "reply");
+        assert!(card.choice("cancel").is_some());
+        assert!(card.choice("done").is_some());
+        assert_eq!(
+            card.choices().len(),
+            2,
+            "the real plain browser producer adds its normal Done choice"
+        );
+        assert_eq!(
+            card.view()
+                .unwrap()
+                .room_browser
+                .as_ref()
+                .unwrap()
+                .environment_id,
+            environment
+        );
+        let remote = fixture
+            .home
+            .app
+            .lock()
+            .await
+            .agents()
+            .get_agent(home_agent)
+            .unwrap()
+            .remote_execution()
+            .unwrap()
+            .clone();
+        let context = crate::transport::relay_peer::RemoteNativeInteractionContext {
+            home_session_id: room.into(),
+            home_agent_id: home_agent.into(),
+            leased_agent_id: remote.leased_agent_id.clone(),
+            worker_provider_run_id: worker_run.into(),
+            home_prompt_id: match card.native_origin() {
+                Some(crate::session::NativeInteractionOrigin::Prompt { prompt_id, .. }) => {
+                    Some(prompt_id.clone())
+                }
+                _ => None,
+            },
+        };
+        // Observe the exact actual admitted frame, rather than construct a synthetic positive browser view.
+        let admitted =
+            crate::runtime::native_interaction_bridge::admitted_forwarded_interaction_for_test(
+                &context,
+                card.id(),
+            )
+            .unwrap();
+        let target = ClientTarget {
+            daemon_id: Some(fixture.home_state.config.daemon_id.clone()),
+            daemon_alias: None,
+        };
+        let lost=crate::transport::relay_client::send_peer_request_via_temporary_connection_with_timeout(
+            &worker_state.config,target,RelayPeerRequest::ForwardNativeTurnInteraction{context:context.clone(),interaction:admitted.clone()},Duration::from_millis(100)).await;
+        let lost =
+            lost.expect_err("the duplicate request cannot receive the person's future answer");
+        assert!(
+            matches!(lost, DaemonError::LocalTransport {operation:"read temporary relay peer response",ref message}
+            if message.starts_with("timed out waiting for relay peer response")),
+            "require an actual response wait timeout, never a connection or authority refusal"
+        );
+        *retained.lock().unwrap() = Some((context, admitted));
+        dispatch_json(&fixture.home,json!({"RespondToInteraction":{"session_id":room,"interaction_id":card.id(),"choice_id":"reply","reply":"Route Ω"}})).await.unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(call, answer)
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert!(result.ok);
+    assert_eq!(result.payload["status"], "answered");
+    assert_eq!(result.payload["choice_id"], "reply");
+    assert_eq!(result.payload["reply"], "Route Ω");
+    let (context, admitted) = retained.into_inner().unwrap().unwrap();
+    std::fs::write(
+        fixture._worker_state.root.join("close-browser-tabs"),
+        b"close",
+    )
+    .unwrap();
+    let closed = fixture
+        .home
+        .runtime_state
+        .reconcile_browser_controller_environment(room)
+        .await
+        .unwrap();
+    assert!(closed.tabs.iter().all(|current| current.tab_id != tab));
+    let target = || ClientTarget {
+        daemon_id: Some(fixture.home_state.config.daemon_id.clone()),
+        daemon_alias: None,
+    };
+    let retry = send_peer_request_via_temporary_connection(
+        &worker_state.config,
+        target(),
+        RelayPeerRequest::ForwardNativeTurnInteraction {
+            context: context.clone(),
+            interaction: admitted.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let RelayPeerResponse::NativeInteractionResolved { resolution } = retry else {
+        panic!("expected retained same-lease answer")
+    };
+    assert_eq!(resolution.status, "answered");
+    assert_eq!(resolution.choice_id.as_deref(), Some("reply"));
+    assert_eq!(resolution.reply.as_deref(), Some("Route Ω"));
+    let mut different_lease = context.clone();
+    different_lease.leased_agent_id = "another-lease".into();
+    assert!(send_peer_request_via_temporary_connection(
+        &worker_state.config,
+        target(),
+        RelayPeerRequest::ForwardNativeTurnInteraction {
+            context: different_lease,
+            interaction: admitted.clone()
+        }
+    )
+    .await
+    .is_err());
+    let altered = admitted.with_card_type("Question");
+    assert!(
+        send_peer_request_via_temporary_connection(
+            &worker_state.config,
+            target(),
+            RelayPeerRequest::ForwardNativeTurnInteraction {
+                context,
+                interaction: altered
+            }
+        )
+        .await
+        .is_err(),
+        "same ID cannot retrieve an answer for a changed admitted payload"
+    );
+    assert!(fixture
+        .home
+        .runtime_state
+        .session_snapshot(room)
+        .await
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .all(|card| card.id() != result.payload["interaction_id"].as_str().unwrap()));
+    std::fs::remove_file(fixture._worker_state.root.join("close-browser-tabs")).unwrap();
 }
