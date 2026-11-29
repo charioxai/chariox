@@ -535,10 +535,20 @@ pub(crate) async fn execute_get_room_environment_tab_accessibility_request(
     let snapshot = runtime_state
         .capture_browser_environment_snapshot(&request.session_id, &request.tab_id)
         .await?;
+    let display_binding = if request.include_display_binding {
+        Some(
+            runtime_state
+                .capture_room_page_display_binding(&snapshot)
+                .await?,
+        )
+    } else {
+        None
+    };
     let (nodes, truncated) =
         crate::runtime::room_tab_outline::outline(&snapshot.accessibility_nodes);
     Ok(LocalDaemonResponse::RoomEnvironmentTabAccessibility {
         accessibility: crate::local::RoomEnvironmentTabAccessibility {
+            display_binding,
             session_id: snapshot.session_id,
             tab_id: snapshot.tab_id,
             document_revision: snapshot.document_revision,

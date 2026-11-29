@@ -342,7 +342,7 @@ impl KernelRuntimeState {
         };
         let feature = match &command {
             Command::NoteObservation { .. } => Some("Room Notes"),
-            Command::Snapshot { .. } => Some("Browser observations"),
+            Command::Snapshot { .. } | Command::PageDisplay { .. } => Some("Browser observations"),
             Command::PopupRegion { .. } | Command::ReleasePopupRegion { .. } => {
                 Some("Browser observations")
             }
@@ -902,6 +902,13 @@ async fn execute_local(
                 &room_card_state_path,
             )
             .map(|observation| Response::PopupRegion { observation }),
+        Command::PageDisplay {
+            target_id,
+            document_id,
+            viewport,
+        } => processes
+            .capture_page_display(&session_id, &target_id, &document_id, &viewport)
+            .map(|display| Response::PageDisplay { display }),
         Command::ReleasePopupRegion { card_id, tab_id } => processes
             .release_popup_region(&session_id, &card_id, &tab_id, &room_card_state_path)
             .map(|observation| Response::PopupRegion { observation }),

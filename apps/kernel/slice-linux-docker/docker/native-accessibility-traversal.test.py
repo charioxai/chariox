@@ -95,6 +95,37 @@ class TraversalTest(unittest.TestCase):
             if module is None: sys.modules.pop(name, None)
             else: sys.modules[name] = module
 
+    def browser_geometry_fixture(self, dpr=1):
+        self.foreground()
+        page=Node('private-page-value-must-not-be-read','document web')
+        page.getState=lambda:types.SimpleNamespace(contains=lambda flag:True)
+        page.queryComponent=lambda:types.SimpleNamespace(getExtents=lambda coords:types.SimpleNamespace(x=110,y=130,width=280,height=140))
+        page.getChildAtIndex=lambda index:(_ for _ in ()).throw(AssertionError('document descendants must not be read'))
+        page.queryText=lambda:(_ for _ in ()).throw(AssertionError('page text must not be read'))
+        self.desktop=Node('Desktop','desktop',[Node('Chromium','application',[Node('Frame','frame',[page])])])
+        request={'processes':[{'pid':200,'started':'1'}],'browser_pid':200,'window':[100,80,300,200],
+                 'css_width':280//dpr,'css_height':140//dpr,'dpr':dpr}
+        return request,page
+
+    def test_room_browser_measured_document_rect_keeps_actual_origin_at_both_densities(self):
+        for dpr in (1,2):
+            request,page=self.browser_geometry_fixture(dpr)
+            self.assertEqual(self.driver.browser_page_geometry(request),{'x':110,'y':130,'width':280,'height':140})
+
+    def test_room_browser_geometry_refuses_foreign_process_window_ambiguous_document_and_changed_measurement(self):
+        for wrong in ('process','window','document','size','moved'):
+            with self.subTest(wrong=wrong):
+                request,page=self.browser_geometry_fixture()
+                if wrong=='process':request['browser_pid']=999
+                if wrong=='window':request['window'][0]+=1
+                if wrong=='document':
+                    frame=self.desktop.children[0].children[0];frame.children=[page,page];frame.childCount=2
+                if wrong=='size':request['css_width']-=1
+                if wrong=='moved':
+                    values=iter([110,111])
+                    page.queryComponent=lambda:types.SimpleNamespace(getExtents=lambda coords:types.SimpleNamespace(x=next(values),y=130,width=280,height=140))
+                with self.assertRaises(ValueError):self.driver.browser_page_geometry(request)
+
     def test_mp11_capture_ignores_echoes_unknown_windows_and_password_dots(self):
         self.desktop = Node('Desktop', 'desktop', [Node('Writer', 'application', [
             Label('v-secret'), Node('Password', 'password text', secret=True)])])

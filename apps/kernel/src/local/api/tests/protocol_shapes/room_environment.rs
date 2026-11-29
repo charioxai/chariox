@@ -1491,6 +1491,7 @@ fn room_environment_tab_accessibility_shape_is_versioned() {
 
     let request = LocalDaemonRequest::GetRoomEnvironmentTabAccessibility(
         GetRoomEnvironmentTabAccessibilityRequest {
+            include_display_binding: false,
             session_id: "session-1".to_string(),
             tab_id: "tab-1".to_string(),
         },
@@ -1506,6 +1507,7 @@ fn room_environment_tab_accessibility_shape_is_versioned() {
 
     let response = LocalDaemonResponse::RoomEnvironmentTabAccessibility {
         accessibility: RoomEnvironmentTabAccessibility {
+            display_binding: None,
             session_id: "session-1".to_string(),
             tab_id: "tab-1".to_string(),
             document_revision: 4,
@@ -1554,4 +1556,20 @@ fn room_environment_tab_accessibility_shape_is_versioned() {
         serde_json::from_value::<LocalDaemonResponse>(value).unwrap(),
         response
     );
+}
+
+#[test]
+fn room_page_display_binding_is_a_read_not_an_input_grant() {
+    // Synthetic wire values only; native geometry proof is a distinct runtime test.
+    let request = serde_json::json!({"GetRoomEnvironmentTabAccessibility":{"session_id":"session-1","tab_id":"tab-1","include_display_binding":true}});
+    let parsed: LocalDaemonRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+    let binding = serde_json::json!({"environment_id":"environment-1","runtime_generation":3,"viewport_revision":4,"document_revision":5,
+        "browser_generation":6,"document_id":"document-1","css_width":640,"css_height":400,
+        "content_rect":{"x":10,"y":100,"width":1280,"height":800}});
+    let parsed: crate::local::RoomEnvironmentTabDisplayBinding =
+        serde_json::from_value(binding.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), binding);
+    assert!(binding.get("actor_id").is_none());
+    assert!(binding.get("input_ownership").is_none());
 }

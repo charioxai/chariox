@@ -38,6 +38,7 @@ impl KernelRuntimeState {
                 | Command::Acquire
                 | Command::Reconcile { .. }
                 | Command::Snapshot { .. }
+                | Command::PageDisplay { .. }
                 | Command::PopupRegion { .. }
                 | Command::ReleasePopupRegion { .. }
                 | Command::Artifact { .. }

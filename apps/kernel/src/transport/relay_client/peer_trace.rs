@@ -272,6 +272,7 @@ fn browser_operation(command: &RoomBrowserControllerCommand) -> &'static str {
         RoomBrowserControllerCommand::Reconcile { .. } => "reconcile",
         RoomBrowserControllerCommand::Artifact { .. } => "artifact",
         RoomBrowserControllerCommand::Snapshot { .. } => "snapshot",
+        RoomBrowserControllerCommand::PageDisplay { .. } => "page_display",
         RoomBrowserControllerCommand::PopupRegion { .. } => "popup_region",
         RoomBrowserControllerCommand::ReleasePopupRegion { .. } => "release_popup_region",
         RoomBrowserControllerCommand::Tab { .. } => "tab",

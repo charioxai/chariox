@@ -240,7 +240,21 @@ export type RoomEnvironmentAccessibilityNode = {
   states?: string[]
 }
 
+/** Read-only measured document-to-desktop placement, under the existing Room/tab read admission. */
+export type RoomEnvironmentTabDisplayBinding = {
+  readonly environment_id: string
+  readonly runtime_generation: number
+  readonly viewport_revision: number
+  readonly document_revision: number
+  readonly browser_generation: number
+  readonly document_id: string
+  readonly css_width: number
+  readonly css_height: number
+  readonly content_rect: {readonly x:number;readonly y:number;readonly width:number;readonly height:number}
+}
+
 export type RoomEnvironmentTabAccessibility = {
+  readonly display_binding?: RoomEnvironmentTabDisplayBinding
   session_id: string
   tab_id: string
   document_revision: number
