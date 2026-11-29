@@ -871,7 +871,7 @@ mod tests {
     }
 }
 
-// MP-08 / MP-10 / MP-11: another thread cannot contribute billable counters.
+// MP-08 / MP-10 / MP-11: another thread cannot contribute accounting counters.
 fn usage_matches_thread(
     notification: &crate::provider::CodexNotification,
     thread_id: &str,

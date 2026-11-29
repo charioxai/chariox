@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Live D1 / D2 cells (rows 557 / 558): a real Claude agent on a drill kernel, the owned fixtures on the Boat, the never-seen scan after.
+// Live D1 / D2 cells (rows 557 / 558): a real Claude agent on a drill kernel, the owned fixtures on the configured SSH host, the never-seen scan after.
 //   node run-live.mjs --cells d1,d2 --evidence <dir under /root/.chariox/dev/> [--model claude-haiku-5-5]
-// Run inside a host unit (see README). Env: D3_CLIENT_DIST, D3_KERNEL_BIN (drill-kernel.mjs), BOAT_HOST / BOAT_KEY (boat.mjs).
+// Run inside a host unit (see README). Env: D3_CLIENT_DIST, D3_KERNEL_BIN (drill-kernel.mjs), D3_FIXTURE_SSH_HOST / D3_FIXTURE_SSH_KEY / D3_FIXTURE_PUBLIC_HOST (fixture-host.mjs).
 // Prints PASS / FAIL / BLOCKED per cell with the exact gap. Counts, hashes and file offsets only: no secret value is read or printed here.
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
@@ -9,7 +9,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { kernelBrowserScript, kernelStateSurfaces } from "./paths.mjs"
 import { startDrillKernel } from "./drill-kernel.mjs"
-import { boat, fixtureState, restartFixtures, stopFixtures } from "./boat.mjs"
+import { fixtureCommand, fixtureState, restartFixtures, stopFixtures } from "./fixture-host.mjs"
 import { spawn } from "node:child_process"
 import { surfaceMatrix, surfaceVerdicts } from "../never-seen/surface-scan.mjs"
 
@@ -112,8 +112,8 @@ Final answer: DONE.`
   const present = surfaceDefs.filter(s => s.kind === "proc" || hasDir(s.path)), absent = surfaceDefs.filter(s => !present.includes(s)).map(s => s.label)
   // Every needle the selected cells should have produced is EXPECTED; a missing one blocks the clean claim instead of silently shrinking it.
   const wanted = [
-    ...(cells.includes("d1") ? [["real-d1-password", () => boat("cat /home/user/fixture-state/f1-received-password.needle")], ["real-d1-capture", () => read(join(needles, "d1-capture.needle"))]] : []),
-    ...(cells.includes("d2") ? ["reveal", "copy", "qr"].map(kind => [`real-d2-${kind}`, () => boat(`cat /home/user/fixture-state/f2-${kind}.needle`)]) : []),
+    ...(cells.includes("d1") ? [["real-d1-password", () => fixtureCommand("cat /home/user/fixture-state/f1-received-password.needle")], ["real-d1-capture", () => read(join(needles, "d1-capture.needle"))]] : []),
+    ...(cells.includes("d2") ? ["reveal", "copy", "qr"].map(kind => [`real-d2-${kind}`, () => fixtureCommand(`cat /home/user/fixture-state/f2-${kind}.needle`)]) : []),
   ]
   const real = wanted.map(([label, get]) => { let value = ""; try { value = get() } catch { /* an unreadable needle stays missing */ } return { label, role: "real", value } }).filter(g => g.value)
   const expectedReal = wanted.map(([label]) => label)

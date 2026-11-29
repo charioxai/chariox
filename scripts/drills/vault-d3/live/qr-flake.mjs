@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { kernelBrowserScript } from "./paths.mjs"
 import { startDrillKernel } from "./drill-kernel.mjs"
-import { restartFixtures, stopFixtures, fixtureState } from "./boat.mjs"
+import { restartFixtures, stopFixtures, fixtureState } from "./fixture-host.mjs"
 
 const flags = new Map(); for (let i = 2; i < process.argv.length; i += 2) flags.set(process.argv[i], process.argv[i + 1])
 const evidence = flags.get("--evidence")
