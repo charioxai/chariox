@@ -319,6 +319,7 @@ fn the_agent_tree_read_and_change_event_have_their_shapes() {
             depth: 1,
             state: crate::local::AgentTreeState::Waiting,
             outcome: None,
+            reason: None,
             needs_user: true,
             deadline_ms: None,
             created_at_ms: 5,
@@ -342,6 +343,14 @@ fn the_agent_tree_read_and_change_event_have_their_shapes() {
             ),
         }],
     };
+    let mut failed = tree.nodes[0].clone();
+    failed.state = crate::local::AgentTreeState::Error;
+    failed.outcome = Some(crate::provider::TurnOutcomeKind::ModelRefused);
+    failed.reason = Some("The provider declined this request.".into());
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap()["reason"],
+        "The provider declined this request."
+    );
     assert_eq!(
         serde_json::to_value(crate::local::LocalDaemonResponse::AgentTree { tree }).unwrap(),
         serde_json::json!({"AgentTree":{"tree":{"root":"root","rev":7,
