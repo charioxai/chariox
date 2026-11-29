@@ -15,7 +15,7 @@ import { BrowserControllerError } from './browser-controller-cdp.mjs';
 
 async function withHost(run) {
   const root = await mkdtemp(path.join(tmpdir(), 'card-region-'));
-  const host = new KernelBrowserHost(root), calls = [], document = {};
+  const host = new KernelBrowserHost(root), calls = [], document = { elementFromPoint: () => null };
   const state = { document_id: 'doc', width: 800, height: 600, box: { left: 80, top: 90, right: 180, bottom: 140 } };
   const node = { isConnected: true, ownerDocument: document, innerText: '', getBoundingClientRect: () => state.box };
   const tab = { tab_id: 'one', target_id: 'target', document_id: 'doc', url: 'https://user:pass@example.com/login?token=private#fragment' };
@@ -825,4 +825,45 @@ test('655 a restarted frame card restores its observed iframe crop from the Tab 
   assert.deepEqual(resolved, [42], 'the restored iframe supplies geometry instead of the page body');
   await region({ card_id: 'restore-frame', release: true });
   assert.deepEqual(JSON.parse(await readFile(path.join(host.root, 'tabs.json'), 'utf8')).card_frames, []);
+}));
+
+
+test('666 an OAuth widget covering its opener grows the card; unrelated and covered frames do not', () => withHost(async ({ host, snapshot, region, state, node }) => {
+  const origin = 'https://widget.example', frames = {
+    checkbox: { frame: { id: 'checkbox', parentId: 'frame', loaderId: 'a-doc', securityOrigin: origin, url: origin + '/checkbox' }, owner: 99, box: [20, 520, 320, 520, 320, 590, 20, 590] },
+    challenge: { frame: { id: 'challenge', parentId: 'frame', loaderId: 'b-doc', securityOrigin: origin, url: origin + '/challenge' }, owner: 98, box: [50, 50, 400, 50, 400, 500, 50, 500] },
+    other: { frame: { id: 'other', parentId: 'frame', loaderId: 'c-doc', securityOrigin: 'https://unrelated.example', url: 'https://unrelated.example/' }, owner: 97, box: [600, 0, 799, 0, 799, 599, 600, 599] },
+  };
+  const owners = Object.fromEntries(Object.values(frames).map(f => [f.owner, { localName: 'iframe' }]));
+  let covering = null;
+  node.ownerDocument.elementFromPoint = () => covering;
+  node.contains = () => false; node.querySelector = () => null;
+  const connection = await host.browser.ensureConnection(), original = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getFrameTree') {
+      const own = Object.values(frames).find(f => session === f.frame.id + '-session');
+      return { frameTree: own ? { frame: own.frame } : { frame: { id: 'frame', loaderId: state.document_id, securityOrigin: 'https://page.example', url: 'https://page.example/' }, childFrames: Object.values(frames).map(f => ({ frame: f.frame })) } };
+    }
+    if (method === 'Target.getTargets') return { targetInfos: Object.keys(frames).map(id => ({ type: 'iframe', targetId: id, parentFrameId: 'frame' })) };
+    if (method === 'Target.attachToTarget') return { sessionId: params.targetId + '-session' };
+    if (method === 'DOM.getFrameOwner') return { backendNodeId: frames[params.frameId].owner };
+    if (method === 'DOM.resolveNode' && owners[params.backendNodeId]) return { object: { objectId: 'owner-' + params.backendNodeId } };
+    if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('this.contains(node)')) {
+      const fn = runInNewContext('(' + params.functionDeclaration + ')', { document: node.ownerDocument });
+      return { result: { value: fn.call(node, owners[Number(params.arguments[0].objectId.slice(6))]) } };
+    }
+    if (method === 'Runtime.callFunctionOn' && String(params.objectId).startsWith('owner-')) return { result: { value: true } };
+    if (method === 'DOM.getBoxModel') { const f = Object.values(frames).find(v => v.owner === params.backendNodeId); if (f) return { model: { content: f.box, border: f.box } }; }
+    return original(method, params, session);
+  };
+  await snapshot();
+  const anchor = (await region({ card_id: 'oauth' })).region.rect;
+  covering = owners[98];
+  const grown = (await region({ card_id: 'oauth' })).region.rect;
+  assert.ok(grown.x <= 50 && grown.y <= 50 && grown.x + grown.width >= 400 && grown.y + grown.height >= 590, JSON.stringify(grown));
+  assert.ok(grown.x + grown.width < 600, 'the unrelated visible origin is excluded');
+  covering = { localName: 'div' };
+  assert.deepEqual((await region({ card_id: 'oauth' })).region.rect, anchor, 'a non-frame covering the widget prevents that hidden frame being followed');
+  covering = null;
+  assert.deepEqual((await region({ card_id: 'oauth' })).region.rect, anchor, 'the card returns to the original anchor when the widget goes away');
 }));
