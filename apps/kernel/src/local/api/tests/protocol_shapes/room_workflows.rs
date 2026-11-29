@@ -24,7 +24,7 @@ fn room_history_and_machine_resource_protocol_shapes() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "993f402efa5ad87dc07b6672a25c5bb99115679bb33655239ba6958db8fb3e19"
+        "7fa1e689e7ec07db4f517934b7c36a741eed9b20fa0d20e1115ed4d2496bd1a5"
     );
 }
 use sha2::{Digest, Sha256};

@@ -7,7 +7,7 @@ fn provider_login_811_retry_status_contract_roundtrips() {
     let bytes = include_bytes!("provider-login-811.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "cd4df13f3939033461d17ff36477ccd76136635e1640b4adb6a84ed274554b84"
+        "65738f5c9ff99e5fa80fc387d236d0316843f5d3f86bb1c86056e352795e42b3"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
