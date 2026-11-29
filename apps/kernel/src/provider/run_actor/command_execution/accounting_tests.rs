@@ -46,7 +46,9 @@ fn batches(resume: bool, reported: &str, selections: &[&str]) -> Vec<ProviderPro
 }
 
 pub(crate) fn codex_accounting_runs_for_test() -> Vec<RuntimeProviderRun> {
-    batches_and_runs(true, "gpt-6.1-sol", &["codex/gpt-6.1-sol"; 2]).1
+    // Fresh threads have an observed zero baseline; a resumed thread without
+    // earlier totals correctly leaves its first turn accounting unavailable.
+    batches_and_runs(false, "gpt-6.1-sol", &["codex/gpt-6.1-sol"; 2]).1
 }
 
 fn batches_and_runs(
@@ -285,6 +287,7 @@ fn codex_batch_accounts_with_the_thread_resume_reported_model() {
         batch.resolved_usage.unwrap().accounting.unwrap().input,
         Some(30)
     );
+    assert_eq!(batch.resolved_usage.unwrap().turn_accounting, None);
 }
 
 #[test]
