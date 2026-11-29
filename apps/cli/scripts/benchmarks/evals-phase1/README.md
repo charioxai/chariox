@@ -1,7 +1,11 @@
 # MP-08 / MP-10 / MP-11 — evals phase 1 preparation
 
-MP-08 / MP-10: round 3 uses tokens as primary cost metrics and an explicit dated
-proxy mapping with unknown band/write bounds. The unchanged official SWE full
+The OSS runtime and benchmark runners retain provider-reported token counters,
+exact prompt/run bindings and scoring evidence. Dated monetary estimates and
+the historical mapping tables now live in the Cloud repository, under
+`scripts/benchmarks/evals-phase1` and `packages/terminal-domain/src/usage-cost.ts`.
+Unknown counters remain unavailable; measured zero remains zero. Earlier round-3
+proxy reports and their original provenance remain historical evidence. The unchanged official SWE full
 baseline scored 44/50 (88%). The coordinator approved official Harbor on the
 same builder, exposing the existing product-linked Codex profile through the
 standard environment bind mount and registering it through the normal TUI.
@@ -72,8 +76,9 @@ an evaluator from a changed or different upstream source.
 
 `turn.py` captures the actual PTY, per-step terminal screenshots, kernel logs
 and shared kernel usage report. `accounting_required=true` fails a completed
-turn if tokens or a price are unavailable; diagnostic tasks retain known tokens
-with null cost. A real base-red/candidate-green run is required for acceptance. A completed task with missing accounting remains unpriced. Preserve
+turn if complete task counters are unavailable; diagnostic tasks retain known
+counters and explicit unavailable fields. A real base-red/candidate-green run is
+required for acceptance. A completed task with missing accounting remains unavailable. Preserve
 failed attempts, timeouts and quota observations. Do not turn an infrastructure
 failure, partial campaign or skipped task into a successful full run.
 
@@ -88,7 +93,9 @@ python3 apps/cli/scripts/benchmarks/evals-phase1/report.py \
 ```
 
 The report validates campaign/scorer provenance and writes actual task CSV,
-summary and a cost/accuracy plot. Missing prices produce no cost/accuracy point.
+summary and a tokens/accuracy plot. Missing counters remain unknown; known
+subtotals are labeled separately. Monetary estimates are produced by the Cloud
+reporting tools from retained counters; they never affect OSS task admission.
 No fixture, imported interface or source check closes an MP item. See
 [`docs/EVALS_PHASE1.md`](../../../../../docs/EVALS_PHASE1.md) for exact blockers.
 
@@ -105,16 +112,16 @@ reader supports Bullseye's Python 3.9. Runner dependency venvs live in disposabl
 container scratch, outside the retained logs.
 
 `terminal_report.py --help` validates official task/runtime identities and writes
-the CSV, primary token totals, bounded proxy estimates, elapsed time and
-cost-versus-accuracy plot. `--compare-summary` can add the existing SWE result.
-Incomplete campaigns have no full accuracy score; missing accounting stays
-unknown. `proxy-prices-2026-10-07.json` is the editable model mapping. The exact
-public API model exists, so `gpt-6.1-sol` maps to itself. Every dollar estimate
-is labeled proxy. Unknown context bands span the public bands; cache-write
-counts span zero through non-cached input. Cache writes replace the uncached
-rate; the three input categories are disjoint, per the official prompt-caching
-guide linked by the mapping. Version-1 additive receipts remain archived; final
-reports reprice their original counters with version 2. Reasoning is already included in output and is never added twice.
+the CSV, token totals, elapsed time and tokens-versus-accuracy plot.
+`--compare-summary` can add the existing SWE result. Incomplete campaigns have
+no full accuracy score; missing accounting stays unknown. Output includes cached
+and reasoning counters without adding reasoning twice to provider output.
+
+Run Cloud's offline report tools for the original dated proxy calculations,
+context-band and cache-write bounds. Those tools require the exact OSS checkout
+pinned by Cloud and preserve original campaign/scorer evidence. Historical
+version-1 and version-2 reports remain archived; the tables describe their
+observation dates rather than current charges.
 
 MP-11: `signal_guard.py` wraps real harness child-process signal operations
 with explicit system/invalid PID rejection. `harbor_cleanup.py` settles only

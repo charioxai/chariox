@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MP-08 / MP-10: exact official Harbor outcomes, primary tokens and proxy bounds."""
+"""MP-08 / MP-10: exact official Harbor outcomes and provider token counters."""
 import argparse
 import csv
 import hashlib
