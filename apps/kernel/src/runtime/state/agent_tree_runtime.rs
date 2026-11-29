@@ -99,7 +99,7 @@ impl KernelRuntimeState {
                         .filter(|task| {
                             matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
                         })
-                        .map(|task| self.owned.finished_task_outcome(task, None).kind),
+                        .map(|task| self.owned.finished_task_outcome(task, None)),
                 })
             },
             &|agent| {
