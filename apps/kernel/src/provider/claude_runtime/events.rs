@@ -1164,9 +1164,9 @@ mod accounting_tests {
         assert!(first_batch.prompt_completed);
         let first_usage = first_batch.resolved_usage.unwrap();
         assert!(first_usage.turn_accounting.is_some());
-        crate::usage_accounting::record::provider_batch(app.operational_history_store(), &run, &agent,
+        crate::usage_accounting::record::provider_batch(&app.operational_history_store(), &run, &agent,
             &first_kernel_prompt, &first_batch).unwrap();
-        let first_record = crate::usage_accounting::report::latest(app.operational_history_store(),
+        let first_record = crate::usage_accounting::report::latest(&app.operational_history_store(),
             session.id(), first_kernel_prompt.id(), run.id()).unwrap().unwrap();
         run.set_usage(first_usage);
         let second_prompt = submit_accounting_fixture_prompt(&run, &mut state, "second prompt");
@@ -1190,13 +1190,13 @@ mod accounting_tests {
         assert_eq!(context_only.context_tokens, Some(150));
         assert_eq!(context_only.turn_accounting, None);
         for prompt in [&first_kernel_prompt, &second_kernel_prompt] {
-            crate::usage_accounting::record::provider_batch(app.operational_history_store(), &run, &agent,
+            crate::usage_accounting::record::provider_batch(&app.operational_history_store(), &run, &agent,
                 prompt, &second_batch).unwrap();
         }
-        assert_eq!(crate::usage_accounting::report::latest(app.operational_history_store(), session.id(),
+        assert_eq!(crate::usage_accounting::report::latest(&app.operational_history_store(), session.id(),
             first_kernel_prompt.id(), run.id()).unwrap().unwrap(), first_record,
             "an unreported context observation must retain this prompt's actual measured record");
-        let successor_record = crate::usage_accounting::report::latest(app.operational_history_store(), session.id(),
+        let successor_record = crate::usage_accounting::report::latest(&app.operational_history_store(), session.id(),
             second_kernel_prompt.id(), run.id()).unwrap().unwrap();
         assert_eq!(successor_record.provider_counters, None,
             "run display counters are not measured evidence for another prompt");
