@@ -38,6 +38,8 @@ mod projection;
 mod query;
 mod record;
 pub(super) mod refusal;
+#[cfg(test)]
+mod refused_submission_tests;
 mod remote;
 mod requests;
 #[cfg(test)]

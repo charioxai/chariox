@@ -251,7 +251,12 @@ impl KernelRuntimeState {
                     Ok(None) => {
                         drop(admission);
                         if wake.kind == super::jobs::KIND {
-                            self.refuse_placed_job(&wake, task, prompt)?;
+                            self.refuse_placed_job(
+                                &wake,
+                                task,
+                                prompt,
+                                &crate::secret_redaction::redact_secrets(&failure.to_string()),
+                            )?;
                         } else {
                             self.settle_failed_process_launch(
                                 &wake,

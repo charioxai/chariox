@@ -395,10 +395,17 @@ fn wakes_in(tx: &Transaction<'_>, states: &[&str]) -> Result<Vec<AgentWake>, Dae
 }
 
 fn terminal(wake: &AgentWake) -> bool {
-    matches!(
-        wake.state.as_str(),
-        "fired" | "exited" | "lost" | "cancelled"
-    )
+    wake.is_terminal()
+}
+
+impl AgentWake {
+    /// The source ended: nothing it started can still run or report.
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "fired" | "exited" | "lost" | "cancelled"
+        )
+    }
 }
 
 /// Records `event` as the latest occurrence of `wake`; receipts restart.
