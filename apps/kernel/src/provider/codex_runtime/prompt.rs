@@ -19,6 +19,10 @@ use super::run_config::{codex_client_for_run, normalize_codex_model, normalize_v
 use super::turn::CodexTurnTracker;
 use super::CodexRuntimeState;
 
+#[cfg(test)]
+#[path = "prompt/compaction_tests.rs"]
+mod compaction_tests;
+
 const CODEX_MCP_THREAD_INIT_RETRY_TIMEOUT: Duration = Duration::from_secs(150);
 const CODEX_MCP_THREAD_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
