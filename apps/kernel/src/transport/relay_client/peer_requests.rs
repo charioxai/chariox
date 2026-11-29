@@ -132,6 +132,21 @@ pub(super) async fn handle_daemon_peer_request(
         };
         return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
     }
+    if let RelayPeerRequest::ReadProviderAccountCopyReceipt { binding } = request {
+        let result = match require_bound_managed_context_sender(
+            caller_identity.as_ref(), &encrypted_request,
+        ) {
+            Ok(identity) => router.runtime_state().read_provider_account_copy_receipt(
+                stable_peer_daemon_id(from_daemon_id), &requester_public_key, identity, binding,
+            ).await,
+            Err(_) => Err(crate::provider_account_copy::failure("provider_account_copy_unauthorized")),
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => RelayPeerResponse::ProviderAccountCopyFailed { code: map_relay_error(&error).code },
+        };
+        return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
+    }
     if let RelayPeerRequest::InstallProviderAccountCopy {
         binding,
         credential,
@@ -863,7 +878,8 @@ pub(super) async fn handle_daemon_peer_request(
             }
         }
         RelayPeerRequest::InstallProviderAccountCopy { .. }
-        | RelayPeerRequest::RequestProviderAccountCopy { .. } => {
+        | RelayPeerRequest::RequestProviderAccountCopy { .. }
+        | RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {
             unreachable!("account copy is admitted before generic peer dispatch")
         }
         RelayPeerRequest::Ping { value } => RelayPeerResponse::Pong {
