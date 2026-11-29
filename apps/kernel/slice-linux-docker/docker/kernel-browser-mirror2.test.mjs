@@ -1912,3 +1912,23 @@ test('Row 497 on Row 426: repeated region lease checks during one long poll run 
   assert.ok(!packet.reset && !packet.ops?.length, 'an ordinary empty answer at the wait, not a reset');
   assert.equal(stream.regionWaiting, 0, 'nothing left waiting');
 });
+
+const rewrite=css=>sanitizeMirrorCss(css,'https://site.example/',()=>null);
+test('OAuth: escaped Tailwind pseudo class text remains an identifier',()=>{
+ const cls=String.raw`.group-has-\[\:where\(span\:active\)\:not\(\:defined\)\]\/btn\:layers-2-fill-button-layer`;
+ const css=`.group:has(:where(span:active):not(:defined)) ${cls}{color:red}`;
+ const expected=`.group:has(:where(span:active):not(:not([chariox-undefined]))) ${cls}{color:red}`;
+ assert.equal(rewrite(css),expected);
+});
+test('real target and defined pseudos still follow native state, including nested rules',()=>{
+ const css='@media(min-width:1px){a:target,:is(x:defined,x:target-within){color:red}}';
+ assert.equal(rewrite(css),'@media(min-width:1px){a[chariox-target],:is(x:not([chariox-undefined]),x:target-within){color:red}}');
+});
+test('pseudo-looking quoted, commented and attribute text stays literal',()=>{
+ const css=String.raw`/* :defined :target */[data-x=":defined"] .foo\:target::after{content:":target :defined"}`;
+ assert.equal(rewrite(css),css);
+});
+test('style attribute tokens are not selectors',()=>{
+ const css='--native-state:defined;--fragment:target;color:red';
+ assert.equal(rewrite(css),css);
+});
