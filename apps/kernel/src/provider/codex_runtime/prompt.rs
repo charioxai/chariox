@@ -118,8 +118,8 @@ pub fn submit_codex_prompt(
             // The injection RPC can read a standalone compaction before its
             // acknowledgement. A suffix accepted after that event no longer
             // proves the base is present; restore it before starting the turn.
-            state.observe_buffered_context_compactions();
-            if base_already_delivered && state.delivered_hidden_base.is_none() {
+            let compacted = state.observe_buffered_context_compactions();
+            let full_delivery_compacted = if base_already_delivered && compacted {
                 if let Err(error) = client.thread_inject_hidden_context(
                     &mut state.socket,
                     &mut state.next_request_id,
@@ -129,7 +129,20 @@ pub fn submit_codex_prompt(
                 ) {
                     return Err(error.steer_not_submitted(envelope.steering));
                 }
-                state.observe_buffered_context_compactions();
+                state.observe_buffered_context_compactions()
+            } else {
+                compacted
+            };
+            if full_delivery_compacted {
+                // Do not erase a second invalidation or retry forever. A later
+                // submission must acknowledge a full base before it can run.
+                return Err(DaemonError::ProviderProtocol {
+                    provider_run_id: run.id().to_string(),
+                    operation: "thread/inject_items",
+                    message: "Codex compacted during hidden context delivery; retry the prompt"
+                        .to_string(),
+                }
+                .steer_not_submitted(envelope.steering));
             }
         }
     }

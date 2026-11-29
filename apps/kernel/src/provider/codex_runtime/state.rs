@@ -208,14 +208,15 @@ impl CodexRuntimeState {
         }
     }
 
-    pub(super) fn observe_buffered_context_compactions(&mut self) {
-        if self.buffered_notifications.iter().any(|notification| {
+    pub(super) fn observe_buffered_context_compactions(&mut self) -> bool {
+        let compacted = self.buffered_notifications.iter().any(|notification| {
             super::drain::context_compaction_matches_thread(
                 notification,
                 &self.thread_id,
                 self.active_turn_id.as_deref(),
             )
-        }) {
+        });
+        if compacted {
             self.delivered_hidden_base = None;
         }
         // These events affect the cache only; an idle cleanup must not replay
@@ -223,6 +224,7 @@ impl CodexRuntimeState {
         self.buffered_notifications.retain(|notification| {
             !matches!(notification, CodexNotification::ContextCompacted { .. })
         });
+        compacted
     }
 
     pub(super) fn pending_thread_id(&self) -> Option<&str> {
