@@ -345,7 +345,7 @@ fn try_hot_reload(supervisor: &str, hold: u64) -> ReloadEnd {
         "trying a hot reload of the kernel",
         serde_json::json!({ "restart_supervisor": supervisor }),
     );
-    match crate::hot_reload::request_restart_from_thread(hold) {
+    match crate::hot_reload::request_restart_from_thread(hold, "the kernel wedge watchdog".into()) {
         Ok(()) => {
             crate::logging::warn_with_fields(
                 "kernel.wedge_watchdog",
