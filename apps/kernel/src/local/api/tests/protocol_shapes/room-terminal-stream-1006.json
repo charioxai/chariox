@@ -18,6 +18,16 @@
     "event": "room_terminals_listed",
     "terminals": []
   },
+  "listed_unavailable": {
+    "event": "room_terminals_listed",
+    "terminals": [],
+    "unavailable": [
+      {
+        "host_agent": "agent-w",
+        "message": "the machine that runs this agent could not be reached"
+      }
+    ]
+  },
   "heartbeat": {
     "event": "heartbeat"
   },
