@@ -21,14 +21,17 @@ pub(in crate::runtime::state) struct RoomPopupRegionReply {
 }
 
 // Match the shared region engine: losing a Tab cannot manufacture a page-text or verification result.
-fn closed_popup_tab(previous: &RuntimeInteractionBrowserRegion) -> RegionObservation {
+fn popup_page_changed(
+    previous: &RuntimeInteractionBrowserRegion,
+    reason: &str,
+) -> RegionObservation {
     if previous.verification.is_some() || previous.done_text.is_some() {
         RegionObservation::Unavailable {
-            reason: "Browser tab closed".into(),
+            reason: reason.into(),
         }
     } else {
         RegionObservation::ConditionMet {
-            reason: "Browser tab closed".into(),
+            reason: reason.into(),
         }
     }
 }
@@ -249,7 +252,7 @@ impl KernelRuntimeState {
         ) {
             (Ok(tab), _) => tab,
             (Err(crate::session::EnvironmentError::UnknownTab { .. }), Some(previous)) => {
-                return Ok(closed_popup_tab(previous));
+                return Ok(popup_page_changed(previous, "Browser tab closed"));
             }
             (Err(_), _) => {
                 return Err(region_error(
@@ -265,9 +268,10 @@ impl KernelRuntimeState {
             {
                 Ok(element) => element,
                 Err(_) if previous.is_some() => {
-                    return Ok(RegionObservation::ConditionMet {
-                        reason: "Browser document changed".into(),
-                    })
+                    return Ok(popup_page_changed(
+                        previous.expect("retained card"),
+                        "Browser document changed",
+                    ));
                 }
                 Err(_) => return Err(region_error("The Room browser element reference is stale")),
             };
@@ -275,10 +279,13 @@ impl KernelRuntimeState {
                 || element.runtime_generation != environment.runtime_generation
                 || element.document_revision != tab.document_revision
             {
-                if previous.is_some() {
-                    return Ok(RegionObservation::ConditionMet {
-                        reason: "Browser document changed".into(),
-                    });
+                if let Some(previous) = previous {
+                    let reason = if element.runtime_generation != environment.runtime_generation {
+                        "Browser restarted"
+                    } else {
+                        "Browser document changed"
+                    };
+                    return Ok(popup_page_changed(previous, reason));
                 }
                 return Err(region_error(
                     "The popup element does not match the current Room browser document",
@@ -311,7 +318,7 @@ impl KernelRuntimeState {
         ) {
             (Ok(tab), _) => tab,
             (Err(crate::session::EnvironmentError::UnknownTab { .. }), Some(previous)) => {
-                return Ok(closed_popup_tab(previous));
+                return Ok(popup_page_changed(previous, "Browser tab closed"));
             }
             (Err(_), _) => {
                 return Err(region_error(

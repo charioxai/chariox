@@ -484,21 +484,18 @@ pub(crate) async fn forward_relay_native_interaction(
             })
         }
     };
-    if let Some(view) = interaction.view() {
-        state
-            .validate_room_popup_view(&context.home_session_id, view)
-            .await?;
-    }
     let interaction = interaction
         .with_agent_id(context.home_agent_id.clone())
         .with_native_origin(Some(origin));
     join_forwarded_decision(state, context, interaction).await
 }
 
-type ForwardedDecisionKey = (String, String, String);
+type ForwardedDecisionKey = (String, String, String, String, String);
 type ForwardedDecisionAnswer = Option<Result<ProviderNativeInteractionResolution, String>>;
 
 struct ForwardedDecision {
+    /// A retry must be the same admitted payload, not merely reuse its interaction ID.
+    interaction: RuntimeInteraction,
     answer: tokio::sync::watch::Receiver<ForwardedDecisionAnswer>,
     /// When the answer was recorded: a held card can wait for hours, so its answer is kept for the
     /// retry window from here, not from `opened_at`.
@@ -524,6 +521,32 @@ fn forwarded_decisions() -> &'static Mutex<HashMap<ForwardedDecisionKey, Forward
     DECISIONS.get_or_init(Default::default)
 }
 
+fn forwarded_decision_key(
+    context: &RemoteNativeInteractionContext,
+    interaction_id: &str,
+) -> ForwardedDecisionKey {
+    (
+        context.home_session_id.clone(),
+        context.home_agent_id.clone(),
+        context.leased_agent_id.clone(),
+        context.worker_provider_run_id.clone(),
+        interaction_id.to_string(),
+    )
+}
+
+// Read-only wire observation for the real A/B test; never creates, admits or changes a decision.
+#[cfg(test)]
+pub(crate) fn admitted_forwarded_interaction_for_test(
+    context: &RemoteNativeInteractionContext,
+    interaction_id: &str,
+) -> Option<RuntimeInteraction> {
+    forwarded_decisions()
+        .lock()
+        .expect("forwarded decisions mutex poisoned")
+        .get(&forwarded_decision_key(context, interaction_id))
+        .map(|decision| decision.interaction.clone())
+}
+
 /// One home decision per forwarded worker interaction: a worker that lost its
 /// request or reply and forwards the same interaction again joins the pending
 /// decision, or gets its answer, instead of asking the human twice.
@@ -532,23 +555,40 @@ async fn join_forwarded_decision(
     context: RemoteNativeInteractionContext,
     interaction: RuntimeInteraction,
 ) -> Result<ProviderNativeInteractionResolution, DaemonError> {
-    let key = (
-        context.home_session_id.clone(),
-        context.worker_provider_run_id.clone(),
-        interaction.id().to_string(),
-    );
+    let key = forwarded_decision_key(&context, interaction.id());
+    // The relay caller has already revalidated the current worker/run/lease. Retained exact
+    // decisions survive loss of their page; a new decision still needs fresh live-view admission.
+    let retained = {
+        let mut decisions = forwarded_decisions()
+            .lock()
+            .expect("forwarded decisions mutex poisoned");
+        prune_forwarded_decisions(&mut decisions);
+        decisions
+            .get(&key)
+            .map(|decision| replayed_decision(decision, &interaction))
+            .transpose()?
+    };
+    if let Some(answer) = retained {
+        return await_forwarded_decision(answer).await;
+    }
+    if let Some(view) = interaction.view() {
+        state
+            .validate_room_popup_view(&context.home_session_id, view)
+            .await?;
+    }
     let opened = {
         let mut decisions = forwarded_decisions()
             .lock()
             .expect("forwarded decisions mutex poisoned");
         prune_forwarded_decisions(&mut decisions);
         match decisions.get(&key) {
-            Some(decision) => Err(decision.answer.clone()),
+            Some(decision) => Err(replayed_decision(decision, &interaction)?),
             None => {
                 let (sender, answer) = tokio::sync::watch::channel(None);
                 decisions.insert(
                     key.clone(),
                     ForwardedDecision {
+                        interaction: interaction.clone(),
                         answer,
                         settled_at: None,
                     },
@@ -557,7 +597,7 @@ async fn join_forwarded_decision(
             }
         }
     };
-    let mut answer = match opened {
+    let answer = match opened {
         Ok(sender) => {
             let result = request_runtime_interaction_with_timeout(
                 state,
@@ -592,6 +632,25 @@ async fn join_forwarded_decision(
         }
         Err(answer) => answer,
     };
+    await_forwarded_decision(answer).await
+}
+
+fn replayed_decision(
+    decision: &ForwardedDecision,
+    interaction: &RuntimeInteraction,
+) -> Result<tokio::sync::watch::Receiver<ForwardedDecisionAnswer>, DaemonError> {
+    if decision.interaction != *interaction {
+        return Err(DaemonError::LocalTransport {
+            operation: "relay_forward_native_interaction",
+            message: "forwarded decision retry changed its admitted interaction".into(),
+        });
+    }
+    Ok(decision.answer.clone())
+}
+
+async fn await_forwarded_decision(
+    mut answer: tokio::sync::watch::Receiver<ForwardedDecisionAnswer>,
+) -> Result<ProviderNativeInteractionResolution, DaemonError> {
     let answered = answer
         .wait_for(Option::is_some)
         .await
@@ -810,6 +869,7 @@ mod tests {
                 reply: None,
             })));
         ForwardedDecision {
+            interaction: interaction(Some(300)),
             answer,
             settled_at: Some(ago(settled_ago)),
         }
@@ -819,7 +879,15 @@ mod tests {
     /// retry after a lost reply must get that answer back, not open the permission again.
     #[test]
     fn an_answer_to_a_held_card_is_kept_for_the_retry_window_from_when_it_settled() {
-        let key = |name: &str| ("room".to_string(), "run".to_string(), name.to_string());
+        let key = |name: &str| {
+            (
+                "room".to_string(),
+                "agent".to_string(),
+                "lease".to_string(),
+                "run".to_string(),
+                name.to_string(),
+            )
+        };
         let mut decisions = HashMap::new();
         decisions.insert(key("held-then-answered"), answered_decision(60));
         decisions.insert(key("answered-long-ago"), answered_decision(700));
@@ -827,7 +895,7 @@ mod tests {
         prune_forwarded_decisions(&mut decisions);
         let mut kept = decisions
             .keys()
-            .map(|key| key.2.clone())
+            .map(|key| key.4.clone())
             .collect::<Vec<_>>();
         kept.sort();
         assert_eq!(kept, ["answered-just-now", "held-then-answered"]);
