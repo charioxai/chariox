@@ -1027,9 +1027,18 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
     );
 }
 
-#[tokio::test]
-async fn structured_prompt_acknowledgement_retries_until_profile_and_delivery_are_durable() {
-    let worktree = crate::test_support::TestWorktree::new("diagnostics-ack-retry");
+/// A structured Codex prompt whose submit is durably Dispatching on its run.
+async fn dispatching_structured_codex_prompt(
+    name: &str,
+) -> (
+    crate::test_support::TestWorktree,
+    KernelRuntimeState,
+    crate::session::RuntimeSession,
+    crate::agent::AgentInstance,
+    crate::provider::RuntimeProviderRun,
+    String,
+) {
+    let worktree = crate::test_support::TestWorktree::new(name);
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
         .expect("daemon bootstrap should succeed");
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
@@ -1109,6 +1118,13 @@ async fn structured_prompt_acknowledgement_retries_until_profile_and_delivery_ar
 
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
+    (worktree, runtime, session, agent, run, prompt_id)
+}
+
+#[tokio::test]
+async fn structured_prompt_acknowledgement_retries_until_profile_and_delivery_are_durable() {
+    let (_worktree, runtime, session, agent, run, prompt_id) =
+        dispatching_structured_codex_prompt("diagnostics-ack-retry").await;
     runtime
         .owned
         .provider_store
@@ -1269,6 +1285,110 @@ async fn structured_prompt_acknowledgement_retries_until_profile_and_delivery_ar
             .provider_store
             .get_run(run.id())
             .expect("provider run should exist")
+            .resume_state()
+            .codex_thread_id(),
+        Some("codex-thread-acknowledged"),
+    );
+}
+
+// Row 787: a leased worker reports its skill receipt to the home over the relay.
+// A refused or unreachable home must not leave the provider's accepted prompt
+// Dispatching, where its output is never read and the turn never ends.
+#[tokio::test]
+async fn a_skill_receipt_the_home_refuses_still_delivers_the_prompt() {
+    struct HomeRefusesReceipt;
+    impl crate::provider::skill_delivery::SkillPromptBridge for HomeRefusesReceipt {
+        fn acknowledge_prompt(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DaemonError> {
+            Err(DaemonError::RelayTransport {
+                operation: "read relay peer response",
+                code: "transport_error".into(),
+                message: "sender prompt or leased worker binding is no longer current".into(),
+                retryable: true,
+            })
+        }
+        fn acknowledge_hook_context(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn acknowledge_tools(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &crate::provider::ProviderPromptSignalBatch,
+        ) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn acknowledge_typed_leased(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext,
+            _: &str,
+            _: &[crate::provider::skill_delivery::TypedSkillLoad],
+        ) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn prepare(
+            &self,
+            _: &crate::provider::RuntimeProviderRun,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &crate::prompt_assembly::PromptEnvelope,
+        ) -> Result<Option<crate::provider::skill_delivery::ProviderSkillDelivery>, DaemonError>
+        {
+            Ok(None)
+        }
+    }
+    let (_worktree, runtime, session, agent, run, prompt_id) =
+        dispatching_structured_codex_prompt("diagnostics-ack-home-refuses").await;
+    runtime
+        .owned
+        .provider_store
+        .set_skill_prompt_bridge(Arc::new(HomeRefusesReceipt));
+    runtime
+        .owned
+        .provider_store
+        .push_finished_structured_prompt_submit_for_test(
+            session.id().to_string(),
+            run.id().to_string(),
+            agent.id().to_string(),
+            prompt_id,
+            Ok(crate::provider::ProviderPromptSubmitAcknowledgement {
+                resume_state: crate::provider::ProviderResumeState::from_codex_thread_id(
+                    "codex-thread-acknowledged",
+                ),
+            }),
+        );
+
+    runtime.owned.reap_structured_prompt_jobs();
+
+    assert_eq!(
+        runtime
+            .owned
+            .session_snapshot(session.id())
+            .unwrap()
+            .active_prompt_for_agent(agent.id())
+            .expect("the delivered prompt stays active until its turn ends")
+            .durable_delivery_phase(),
+        Some(crate::session::DurablePromptDeliveryPhase::Delivered),
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .provider_store
+            .get_run(run.id())
+            .unwrap()
             .resume_state()
             .codex_thread_id(),
         Some("codex-thread-acknowledged"),
