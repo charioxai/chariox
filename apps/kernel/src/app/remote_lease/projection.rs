@@ -323,7 +323,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             history_cursor.output_prompt_key =
                 Some(leased_home_prompt_projection_key(&leased_agent));
         }
-        let notices = self
+        let mut notices = self
             .app
             .terminal
             .drain_notice_records(
@@ -961,13 +961,27 @@ impl<'a> RemoteLeaseRuntime<'a> {
         // MP-08 / MP-10: resolve every projected counter snapshot from the exact
         // worker prompt, including output-only workflow settlement and replay.
         if let Some(run) = provider_run.as_mut() {
-            self.bind_worker_turn_usage(
+            if let Err(error) = self.bind_worker_turn_usage(
                 &leased_agent,
                 provider_run_id,
                 &completions,
+                receipt_backing_prompt_id
+                    .as_deref()
+                    .or(workflow_backing_prompt_id.as_deref()),
                 backing_active_prompt.as_ref().map(|prompt| prompt.id()),
                 run,
-            )?;
+            ) {
+                // Output and completion cursors have already been committed.
+                // An unavailable accounting read must not discard their batch,
+                // nor let an unverified run snapshot donate earlier counters.
+                run.set_turn_accounting_model(None);
+                let mut usage = run.usage();
+                usage.turn_accounting = None;
+                usage.accounting = None;
+                run.set_usage(usage);
+                tracing::warn!(%error, provider_run_id, "could not read leased turn accounting");
+                notices.push(format!("Leased turn accounting is unavailable: {error}"));
+            }
         }
         Ok(Some((
             lease.home_kernel_id,

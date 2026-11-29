@@ -13,7 +13,7 @@ impl RemoteLeaseRuntime<'_> {
         prompt: &str,
         run: &mut crate::provider::RuntimeProviderRun,
     ) {
-        self.bind_worker_turn_usage(leased, &run.id().to_string(), &[], Some(prompt), run)
+        self.bind_worker_turn_usage(leased, &run.id().to_string(), &[], None, Some(prompt), run)
             .unwrap();
     }
 
@@ -22,6 +22,7 @@ impl RemoteLeaseRuntime<'_> {
         leased: &crate::execution_lease::LeasedAgent,
         run_id: &str,
         completions: &[crate::transport::relay_peer::RelayProjectedCompletion],
+        verified_worker_prompt_id: Option<&str>,
         active_worker_prompt_id: Option<&str>,
         run: &mut crate::provider::RuntimeProviderRun,
     ) -> Result<(), DaemonError> {
@@ -34,15 +35,10 @@ impl RemoteLeaseRuntime<'_> {
             .all(|c| c.home_prompt_id.as_deref() == home_prompt);
         let worker_prompt_id = if !same_prompt {
             None
-        } else if let Some(home_prompt) = home_prompt {
-            self.app
-                .worker_prompt_receipts
-                .get(&leased.id, home_prompt)
-                .filter(|r| {
-                    r.receipt.execution_lease_id == leased.lease_id
-                        && r.receipt.worker_provider_run_id.as_deref() == Some(run_id)
-                })
-                .and_then(|r| r.backing_prompt_id.clone())
+        } else if home_prompt.is_some() {
+            // The drain already checked the receipt's lease/run ownership,
+            // including an ended predecessor and its admitted successor.
+            verified_worker_prompt_id.map(str::to_string)
         } else {
             // A worker-native turn has no home admission receipt. Its active or
             // settled worker prompt remains the accounting identity.
@@ -256,7 +252,7 @@ mod tests {
             )
             .unwrap();
             RemoteLeaseRuntime::new(&mut app)
-                .bind_worker_turn_usage(&leased, "worker-run", &[], Some(prompt_id), &mut run)
+                .bind_worker_turn_usage(&leased, "worker-run", &[], None, Some(prompt_id), &mut run)
                 .unwrap();
             assert_eq!(run.model(), "claude-sonnet-4-6");
             assert_eq!(
@@ -292,7 +288,14 @@ mod tests {
         )
         .unwrap();
         RemoteLeaseRuntime::new(&mut app)
-            .bind_worker_turn_usage(&leased, "worker-run", &[], Some(unknown.id()), &mut run)
+            .bind_worker_turn_usage(
+                &leased,
+                "worker-run",
+                &[],
+                None,
+                Some(unknown.id()),
+                &mut run,
+            )
             .unwrap();
         assert_eq!(run.model(), "claude-sonnet-4-6");
         assert_eq!(run.turn_accounting_model(), Some("unknown"));
@@ -302,6 +305,7 @@ mod tests {
                 &leased,
                 "worker-run",
                 &[],
+                None,
                 Some("unmeasured-next-prompt"),
                 &mut run,
             )
