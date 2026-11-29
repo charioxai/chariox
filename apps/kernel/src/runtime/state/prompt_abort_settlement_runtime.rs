@@ -43,9 +43,17 @@ impl KernelRuntimeState {
                 .with_cancelling_prompt_if_matches(&session, agent, &dispatch.prompt_id, || {
                     app.pty_mut()
                         .capture_prompt_abort_processes(&dispatch.provider_run_id)?;
-                    owned
-                        .provider_store
-                        .capture_claude_prompt_abort(&dispatch.provider_run_id, &dispatch.prompt_id)
+                    let captured = owned.provider_store.capture_claude_prompt_abort(&dispatch.provider_run_id, &dispatch.prompt_id);
+                    #[cfg(test)]
+                    if captured.is_ok() {
+                        let leased = !owned.provider_store.structured_runtime_state_bound_for_tests(&dispatch.provider_run_id);
+                        for process in owned.provider_store.read().claude_owned_processes(&dispatch.provider_run_id) {
+                            eprintln!("actual Stop supervisor capture: run={}, state_leased={}, retired={}, exact_context={}",
+                                dispatch.provider_run_id, leased, process.retiring_for_test(),
+                                process.prompt_abort_context().as_deref() == Some(dispatch.prompt_id.as_str()));
+                        }
+                    }
+                    captured
                 })
                 .map(|_| ())
         })
@@ -307,7 +315,10 @@ impl KernelRuntimeState {
                         .provider_store
                         .run_uses_structured_prompt_io(&run)
                 });
-            if !replace_run && native {
+            let shared_pty = state.with_app_side_effect(|app| {
+                app.pty().process_is_shared(&dispatch.provider_run_id)
+            }).await;
+            if !replace_run && native && !shared_pty {
                 state.settle_stopped_native_prompt(&dispatch).await;
             }
             let mut reported_cleanup_failure = false;
@@ -355,6 +366,17 @@ impl KernelRuntimeState {
         dispatch: &crate::app::KernelPromptAbortDispatch,
         replace_run: bool,
     ) -> Result<(), DaemonError> {
+        let follow_ups = Box::pin(self.finish_owned_prompt_abort_follow_ups(dispatch, replace_run)).await?;
+        self.spawn_workflow_prompt_dispatches(follow_ups);
+        Ok(())
+    }
+
+    // Physical settlement owns the turn until it can return the shared dispatcher's actions.
+    pub(super) async fn finish_owned_prompt_abort_follow_ups(
+        &self,
+        dispatch: &crate::app::KernelPromptAbortDispatch,
+        replace_run: bool,
+    ) -> Result<WorkflowPromptDispatches, DaemonError> {
         if self
             .owned
             .cancelling_prompt_for_abort(
@@ -364,7 +386,7 @@ impl KernelRuntimeState {
             )
             .is_none()
         {
-            return Ok(());
+            return Ok(WorkflowPromptDispatches::default());
         }
         self.owned
             .provider_store
@@ -422,7 +444,7 @@ impl KernelRuntimeState {
             }).await?
         };
         if finished != Some(true) {
-            return Ok(());
+            return Ok(WorkflowPromptDispatches::default());
         }
         // Reader teardown and actor leases must hand off their old prompt's
         // final batches before the publication fence can be considered empty.
@@ -460,7 +482,7 @@ impl KernelRuntimeState {
             &dispatch.provider_run_id,
             &dispatch.prompt_id,
         ) else {
-            return Ok(());
+            return Ok(WorkflowPromptDispatches::default());
         };
         // Output already received during cleanup has now reached history. Use
         // its final activity, not the IDs from before the cleanup await.
@@ -501,7 +523,7 @@ impl KernelRuntimeState {
                 // A concurrent completion already released this exact cancelled turn.
                 Box::pin(self.finish_agent_task_settlement_outside_lanes(settlement, &prompt))
                     .await?;
-                return Ok(());
+                return Ok(WorkflowPromptDispatches::default());
             }
             Err(error) => return Err(error),
         };
@@ -510,13 +532,18 @@ impl KernelRuntimeState {
         {
             self.record_prompt_abort_failure(dispatch, &error);
         }
-        if cancellation.released_claim {
-            self.spawn_workflow_prompt_dispatches(self.owned.workflow_retry_blocked_claims());
+        let mut follow_ups = if cancellation.released_claim {
+            self.owned.workflow_retry_blocked_claims()
+        } else {
+            WorkflowPromptDispatches::default()
+        };
+        if let Some(next) = cancellation.dispatch {
+            follow_ups.local.push(next);
         }
-        self.start_queue_head_after_cancellation(&dispatch.session_id, &agent_id, cancellation)
-            .await;
-
-        Ok(())
+        if cancellation.queue_head_deferred {
+            follow_ups.project_queue_promotions.push((dispatch.session_id.clone(), agent_id));
+        }
+        Ok(follow_ups)
     }
 }
 

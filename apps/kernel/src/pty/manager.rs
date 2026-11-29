@@ -1814,12 +1814,10 @@ impl PtyManager {
                 .child
                 .kill()
                 .map_err(|error| cleanup_error(error.to_string()))?;
-            // Keep main's existing reap bound; failure retains the child, alias,
-            // witnesses and domain instead of dropping physical ownership.
-            process
-                .child
-                .bounded_wait()
-                .map_err(|error| cleanup_error(error.to_string()))?;
+            // Removal never waits on a child. Keep every owner and witness for the next retry.
+            if try_wait_pty_process(process).map_err(cleanup_error)?.is_none() {
+                return Err(cleanup_error("provider reap has not completed; ownership retained for retry".into()));
+            }
         }
         let mut process = self
             .processes
@@ -2114,6 +2112,11 @@ mod tests {
                 ..process
             },
         );
+        struct ReleaseReapGate(std::sync::Arc<AtomicBool>);
+        impl Drop for ReleaseReapGate {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let _release_reap_gate = ReleaseReapGate(ready.clone());
         let started = std::time::Instant::now();
         let error = manager.remove_process(run.id()).unwrap_err();
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
@@ -2124,6 +2127,9 @@ mod tests {
             "a pending reap must retain its physical owner"
         );
         ready.store(true, Ordering::Release);
+        // The nonblocking attempt already signalled this child; wait only after the timed phase.
+        manager.processes.get_mut(&key).unwrap().child.bounded_wait()
+            .expect("the owned test child must exit before the explicit retry");
         manager
             .remove_process(run.id())
             .expect("a retry must reap the retained child");
