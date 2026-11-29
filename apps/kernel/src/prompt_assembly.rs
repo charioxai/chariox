@@ -1529,9 +1529,11 @@ mod tests {
         registry.materialize_bundled_defaults().unwrap();
         let service = PromptAssemblyService::new(registry);
         let prompt = |sub_agent| {
+            let run = provider_run("codex", "gpt-5.4", sub_agent);
+            assert_eq!(run.is_sub_agent(), sub_agent);
             service
                 .assemble_provider_turn(
-                    &test_run(sub_agent),
+                    &run,
                     "Research the source",
                     Some("current task context"),
                     Vec::new(),
