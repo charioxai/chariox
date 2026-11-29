@@ -27,6 +27,9 @@ pub struct GetRoomEnvironmentSliceRequest {
 pub struct GetRoomEnvironmentTabAccessibilityRequest {
     pub session_id: String,
     pub tab_id: String,
+    /// Request a fresh measured binding for the existing Room desktop stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_display_binding: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +56,8 @@ pub struct RoomEnvironmentAccessibilityNode {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoomEnvironmentTabAccessibility {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_binding: Option<RoomEnvironmentTabDisplayBinding>,
     pub session_id: String,
     pub tab_id: String,
     pub document_revision: u64,
@@ -375,4 +380,28 @@ pub struct RoomBrowserArtifactRequest {
     pub attachment_id: String,
     pub tab_id: String,
     pub operation: crate::transport::runtime_tools::SliceBrowserArtifactArgs,
+}
+
+/// A measured read-only document-to-desktop transform; no input or window authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomEnvironmentTabDisplayBinding {
+    pub environment_id: String,
+    pub runtime_generation: u64,
+    pub viewport_revision: u64,
+    pub document_revision: u64,
+    pub browser_generation: u64,
+    pub document_id: String,
+    pub css_width: u32,
+    pub css_height: u32,
+    pub content_rect: RoomEnvironmentContentRect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomEnvironmentContentRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }

@@ -450,3 +450,67 @@ def act(request):
     index=next((i for i in range(min(interface.nActions,16)) if interface.getName(i)==request['action']),None)
     if index is None or not interface.doAction(index):raise ValueError('action refused')
     return {'applied':True}
+
+
+# Geometry only: no page names, values, text, actions or descendants of a document are read.
+# This shares existing process/X11/AT-SPI scale proof and traversal budgets; it grants no input capability.
+def browser_page_geometry(request):
+    process = next((item for item in request['processes'] if item['pid'] == request['browser_pid'] and alive(item)), None)
+    if process is None:
+        raise ValueError('browser page process unavailable')
+    try:
+        from Xlib import X, display
+    except ModuleNotFoundError:
+        from selkies.Xlib import X, display
+    connection = _x11_module.open_display(display)
+    try:
+        root = connection.screen().root
+        def measure():
+            if not alive(process): raise ValueError('browser page process changed')
+            active = root.get_full_property(connection.intern_atom('_NET_ACTIVE_WINDOW'), X.AnyPropertyType)
+            if active is None or len(active.value) != 1: raise ValueError('browser page window unavailable')
+            window = connection.create_resource_object('window', int(active.value[0]))
+            if window.get_attributes().map_state != X.IsViewable: raise ValueError('browser page window is not visible')
+            owner = window.get_full_property(connection.intern_atom('_NET_WM_PID'), X.AnyPropertyType)
+            if owner is None or list(owner.value) != [process['pid']]: raise ValueError('browser page window owner changed')
+            geometry = window.get_geometry(); origin = root.translate_coords(window, 0, 0)
+            client = [origin.x, origin.y, geometry.width, geometry.height]
+            if _protection._screen_scale(request['window'], client) is None: raise ValueError('browser CDP and native window differ')
+            frame = frame_rect(root, window)
+            desktop = pyatspi.Registry.getDesktop(0)
+            if desktop.childCount > MAX_NODES: raise ValueError('browser application inventory incomplete')
+            apps = [desktop.getChildAtIndex(i) for i in range(desktop.childCount)]
+            apps = [app for app in apps if app and app.get_process_id() == process['pid']]
+            if len(apps) != 1: raise ValueError('browser native application is ambiguous')
+            pending = [(apps[0], 0, None)]; found = []; visited = desktop.childCount
+            while pending:
+                node, depth, scale = pending.pop(); visited += 1
+                if depth > MAX_DEPTH or visited > MAX_NODES: raise ValueError('browser page geometry traversal incomplete')
+                role = node.getRoleName(); state = node.getState()
+                if not state.contains(pyatspi.STATE_SHOWING) and depth: continue
+                if role in ('frame', 'window', 'dialog'):
+                    rect = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                    scale = native_frame_scale([rect.x, rect.y, rect.width, rect.height], frame, client)
+                    if scale is None: continue
+                if role == 'document web':
+                    if scale is not None:
+                        rect = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                        bounds = [part * scale for part in (rect.x, rect.y, rect.width, rect.height)]
+                        found.append(bounds)
+                    continue  # Never traverse renderer content, including names/values in nested frames.
+                if node.childCount + visited + len(pending) > MAX_NODES: raise ValueError('browser page geometry traversal incomplete')
+                pending.extend((node.getChildAtIndex(i), depth + 1, scale) for i in range(node.childCount))
+            if len(found) != 1: raise ValueError('browser page geometry is ambiguous')
+            x, y, width, height = found[0]
+            screen = connection.screen()
+            if (not all(type(v) is int for v in found[0]) or width <= 0 or height <= 0 or x < max(0, client[0]) or y < max(0, client[1])
+                    or x + width > min(screen.width_in_pixels, client[0] + client[2]) or y + height > min(screen.height_in_pixels, client[1] + client[3])):
+                raise ValueError('browser page content is outside its measured window')
+            if width != round(request['css_width'] * request['dpr']) or height != round(request['css_height'] * request['dpr']):
+                raise ValueError('browser document and native content sizes differ')
+            return {'x': x, 'y': y, 'width': width, 'height': height}
+        before = measure(); after = measure()
+        if before != after: raise ValueError('browser page geometry changed')
+        return before
+    finally:
+        connection.close()

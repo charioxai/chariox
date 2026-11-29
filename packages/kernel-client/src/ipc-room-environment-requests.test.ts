@@ -747,3 +747,10 @@ test("MP-08/MP-10/MP-11 Browser artifact request is protocol 435 and opaque", ()
   assert.deepEqual(request, expected)
   assert.equal(createHash("sha256").update(JSON.stringify(request)).digest("hex"), "6bbe9787f3b44bf15f019525f27b7642e932542df3c1c90065ba548225204eee")
 })
+
+
+test("Room Tab accessibility explicitly requests the measured display binding", () => {
+  assert.deepEqual(getRoomEnvironmentTabAccessibilityRequest("session-1", "tab-1", true), {
+    GetRoomEnvironmentTabAccessibility: {session_id:"session-1",tab_id:"tab-1",include_display_binding:true},
+  })
+})

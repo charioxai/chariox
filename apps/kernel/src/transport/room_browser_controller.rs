@@ -288,6 +288,11 @@ pub(crate) enum RoomBrowserControllerCommand {
         card_id: String,
         tab_id: String,
     },
+    PageDisplay {
+        target_id: String,
+        document_id: String,
+        viewport: CanonicalViewport,
+    },
     Tab {
         execution_id: String,
         target_id: String,
@@ -448,6 +453,7 @@ pub(crate) enum SecretObservationDisposition {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RoomBrowserControllerResult {
     PopupRegion { observation: serde_json::Value },
+    PageDisplay { display: BrowserPageDisplay },
     NoteObservation { observation: Option<crate::runtime::notes::observation::BrowserNoteObservation> },
     RecoveryRequired {
         process: BrowserControllerProcessSnapshot,
@@ -532,4 +538,15 @@ pub(crate) enum RoomBrowserControllerResult {
     Reconciled {
         reconciliation: Option<BrowserControllerReconciliation>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BrowserPageDisplay {
+    pub target_id: String,
+    pub browser_generation: u64,
+    pub document_id: String,
+    pub css_width: u32,
+    pub css_height: u32,
+    pub content_rect: crate::local::RoomEnvironmentContentRect,
 }

@@ -127,6 +127,8 @@ def main(request, connection=None):
     if op in ('accessibility','accessibility_action'):
         accessibility=load('native-accessibility')
         return accessibility.snapshot(request['processes'],request.get('browser_processes')) if op=='accessibility' else accessibility.act(request)
+    if op == 'browser_page_geometry':
+        return load('native-accessibility').browser_page_geometry(request)
     if op == 'input':
         started=time.time_ns()/1000000
         input_action(request['input'],request.get('processes',[]) if request.get('agent_input') else None,connection,request.get('browser_page'))

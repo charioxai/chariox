@@ -1,6 +1,6 @@
 {
-  "protocol_version": 1019,
-  "relay_peer_protocol_version": 456,
+  "protocol_version": 1020,
+  "relay_peer_protocol_version": 457,
   "shapes": [
     {
       "event": "session_processes_changed",

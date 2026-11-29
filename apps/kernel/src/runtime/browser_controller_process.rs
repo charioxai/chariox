@@ -2037,6 +2037,36 @@ impl BrowserControllerProcessStore {
         pending.wait(timeout)?.into_result(method)
     }
 
+    pub(crate) fn capture_page_display(
+        &self,
+        session_id: &str,
+        target_id: &str,
+        document_id: &str,
+        viewport: &CanonicalViewport,
+    ) -> Result<crate::transport::room_browser_controller::BrowserPageDisplay, String> {
+        let ownership = self
+            .ownership
+            .as_ref()
+            .ok_or("Room browser controller is not owned")?;
+        let (pending, timeout) = {
+            let mut ownership = ownership
+                .lock()
+                .map_err(|_| "browser controller supervisor lock poisoned")?;
+            self.authorize()?;
+            ownership.require_lease(session_id)?;
+            ownership.supervisor.prepare_unlocked_request()?;
+            let backend = &mut ownership.supervisor.backend;
+            let pending = backend.begin_observation_request(
+                "browser.page_display",
+                serde_json::json!({
+                    "target_id":target_id,"document_id":document_id,"viewport":viewport,
+                }),
+            )?;
+            (pending, backend.timeout)
+        };
+        pending.wait(timeout)?.into_result("browser.page_display")
+    }
+
     pub(crate) fn capture_browser_snapshot(
         &self,
         session_id: &str,

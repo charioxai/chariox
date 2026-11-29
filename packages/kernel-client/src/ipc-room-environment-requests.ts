@@ -34,8 +34,9 @@ export function getRoomEnvironmentResourceInventoryRequest(sessionId: string, sl
   }
 }
 
-export function getRoomEnvironmentTabAccessibilityRequest(sessionId: string, tabId: string) {
-  return { GetRoomEnvironmentTabAccessibility: { session_id: sessionId, tab_id: tabId } }
+export function getRoomEnvironmentTabAccessibilityRequest(sessionId: string, tabId: string, includeDisplayBinding = false) {
+  return { GetRoomEnvironmentTabAccessibility: { session_id: sessionId, tab_id: tabId,
+    ...(includeDisplayBinding ? {include_display_binding:true} : {}) } }
 }
 
 export function captureRoomEnvironmentScreenshotRequest(
