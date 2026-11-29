@@ -100,6 +100,27 @@ async fn mcp_skill_catalog_keeps_the_operation_union_below_the_provider_root() {
         ("claude", "sonnet"),
     ] {
         let fixture = Fixture::new(provider, model);
+        if provider == "opencode" {
+            let initial = rpc(&fixture.router, TOKEN, "tools/list", serde_json::json!({})).await;
+            assert!(initial["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["name"] != MANAGE));
+            let found = super::tool_loading::call_text(
+                &fixture.router,
+                TOKEN,
+                "chariox.tools.find",
+                serde_json::json!({"names": [MANAGE]}),
+            )
+            .await;
+            assert!(
+                found.find("notifications/tools/list_changed").unwrap()
+                    < found.find("loaded").unwrap(),
+                "{found}"
+            );
+            assert!(found.contains(MANAGE), "{found}");
+        }
         let catalog = rpc(&fixture.router, TOKEN, "tools/list", serde_json::json!({})).await;
         let tools = catalog["result"]["tools"].as_array().unwrap();
         let matching: Vec<_> = tools.iter().filter(|tool| tool["name"] == MANAGE).collect();
