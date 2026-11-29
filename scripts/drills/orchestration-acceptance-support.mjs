@@ -22,7 +22,7 @@ async function freePort() {
   await new Promise(r => server.close(r))
   return port
 }
-export async function createDrill(flags, { captureLedgers = true, kernelEnvironment = {}, copyClaudeAccount = true } = {}) {
+export async function createDrill(flags, { captureLedgers = true, kernelEnvironment = {}, copyClaudeAccount = true, cloudFault } = {}) {
   const required = key => { assert(flags.get(key), `${key} is required`); return resolve(flags.get(key)) }
   const stateRoot = required("--state-root"), evidence = required("--evidence-dir")
   assert(stateRoot.startsWith("/root/.chariox/dev/"))
@@ -79,9 +79,19 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       return `${h}.${b}.${createHmac("sha256", secret).update(`${h}.${b}`).digest("base64url")}`
     }
     const relayPort = await freePort()
-    start(required("--relay-binary"), [], { CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: realm, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret }, "relay")
+    const startRelay = () => start(required("--relay-binary"), [], { CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: realm, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret }, "relay")
+    let relayProcess = startRelay()
+    // A drill may cut the relay and bring it back on the same port.
+    const relay = {
+      stop: async () => {
+        relayProcess.kill("SIGTERM")
+        await until(() => relayProcess.exitCode !== null || relayProcess.signalCode !== null, "relay stopped", 15000)
+        record("relay-stopped", { pid: relayProcess.pid })
+      },
+      restart: () => { relayProcess = startRelay() },
+    }
     const enrolled = new Map()
-    const cloudEnv = await startOwnerCloud({ token, note: record, realm, relayPort, onServer: s => { cloud = s }, onPresence: peer => enrolled.set(peer.kernelId, peer) })
+    const cloudEnv = await startOwnerCloud({ token, note: record, realm, relayPort, onServer: s => { cloud = s }, onPresence: peer => enrolled.set(peer.kernelId, peer), fault: cloudFault })
     async function kernel(name) {
       const dir = join(root, name)
       for (const sub of ["chariox", "home", "tmp", "work", "logs", "history", "config", "cache", "state"]) mkdirSync(join(dir, sub), { recursive: true, mode: 0o700 })
@@ -187,6 +197,6 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       await tui.send("ping"); save("tui-initial.json", await tui.send("snapshot")); record("tui-ready")
     }
     save("provenance.json", { source, provider, model, profile, profileB, room, other, kernelA: a.status.daemon_id, kernelB: b.status.daemon_id, kernelSha256: createHash("sha256").update(readFileSync(required("--kernel-binary"))).digest("hex"), relaySha256: createHash("sha256").update(readFileSync(required("--relay-binary"))).digest("hex"), controlPlane: "loopback owner enrollment fixture; real kernels, encrypted relay, provider CLI and account copy" })
-    return { a, b, room, other, provider, model, profile, profileB, root, work, evidence, record, save, state, submit, query, cleanup, tui }
+    return { a, b, room, other, provider, model, profile, profileB, root, work, evidence, record, save, state, submit, query, cleanup, tui, relay }
   } catch (e) { await cleanup(); throw e }
 }
