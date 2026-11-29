@@ -1254,7 +1254,10 @@ mod accounting_tests {
             "run display counters are not measured evidence for another prompt"
         );
         assert_eq!(successor_record.usage, None);
-        assert_eq!(successor_record.api_equivalent_nanodollars, None);
+        assert!(serde_json::to_value(&successor_record)
+            .unwrap()
+            .get("api_equivalent_nanodollars")
+            .is_none());
 
         apply_claude_message(
             "run-1",
