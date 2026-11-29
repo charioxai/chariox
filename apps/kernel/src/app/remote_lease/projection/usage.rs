@@ -157,7 +157,7 @@ mod tests {
         config.user_config.state.path = Some(root.path().join("state.db").display().to_string());
         let mut app = crate::DaemonApp::bootstrap(config).unwrap();
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-            .create_session(crate::local::CreateSessionRequest::new(
+            .create_session(crate::session::CreateSessionRequest::new(
                 "workspace",
                 "worktree",
             ))
