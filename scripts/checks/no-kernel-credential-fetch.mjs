@@ -72,7 +72,12 @@ export default {
         if (end < 0) continue
         for (const { variant, at, fields } of variants(code, open, end)) {
           if (TRANSFERS.has(variant) || NAMED_EXCEPTIONS.has(variant)) continue
-          const hits = [...new Set([...(NAMED.test(variant) ? [variant] : []), ...(fields.match(TYPE_NAME) ?? []).filter(type => MARKER.test(type))])]
+          // A locked response containing only an expiry reports state; it neither carries
+          // a value nor asks another kernel for one. Requests and richer payloads still scan.
+          const expiryOnlyLockResponse = m[1] === 'RelayPeerResponse'
+            && variant.endsWith('VaultLocked')
+            && /^\{\s*expires_at_ms\s*:\s*u64\s*,?\s*\}$/.test(fields.trim())
+          const hits = [...new Set([...(NAMED.test(variant) && !expiryOnlyLockResponse ? [variant] : []), ...(fields.match(TYPE_NAME) ?? []).filter(type => MARKER.test(type))])]
           if (!hits.length) continue
           findings.push({ file, line: code.slice(0, at).split('\n').length, what: `${posix.basename(file)} ${m[1]}::${variant} moves a credential between kernels (${hits.join(', ')})` })
         }
