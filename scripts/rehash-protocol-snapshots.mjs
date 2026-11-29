@@ -36,6 +36,17 @@ export function mismatches(output) {
 
 // The test filter of a module path for a kernel source file: apps/kernel/src/a/b.rs -> a::b, a/mod.rs -> a.
 export function modulePath(file) {
+  // Rust registers this sibling file under relay_peer's explicit module alias.
+  // Verify the declaration so collection and failure ownership cannot silently
+  // authorize the physical filename if that wiring changes.
+  if (file === 'apps/kernel/src/transport/room_browser_snapshot_wire.rs') {
+    const source = readFileSync(new URL('apps/kernel/src/transport/relay_peer.rs', repositoryRoot), 'utf8')
+    const declaration = /#\[\s*path\s*=\s*"room_browser_snapshot_wire\.rs"\s*\]\s*mod\s+snapshot_wire\s*;/g
+    const code = rustCode(source)
+    const matches = [...source.matchAll(declaration)].filter(match => code[match.index] === '#')
+    if (matches.length !== 1) throw new Error(`cannot verify the Rust module declaration for ${file}`)
+    return 'transport::relay_peer::snapshot_wire'
+  }
   const parts = file.replace(/^apps\/kernel\/src\//, '').replace(/\.rs$/, '').split('/')
   if (parts.at(-1) === 'mod') parts.pop()
   return parts.join('::')
