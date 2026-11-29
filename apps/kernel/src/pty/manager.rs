@@ -2027,6 +2027,7 @@ impl Default for PtyManager {
 
 #[cfg(test)]
 mod tests {
+    use crate::runtime::bounded_process::BoundedChildExt as _;
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
