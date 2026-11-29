@@ -157,12 +157,12 @@ pub(crate) use jobs::JobHandover;
 #[cfg(test)]
 pub(crate) use sudo::leased::LEASED_SUDO_PEER_PROTOCOL_VERSION;
 pub(crate) use sudo::SudoWindowProjection;
-pub(crate) use sudo::{LimitGrant, RequestedRaise};
 #[cfg(test)]
 pub(crate) use sudo::SUDO_WINDOW_LENGTH_FOR_TEST;
 pub(crate) use sudo::{
     is_sudo_control, is_sudo_prompt, sudo_request_forbidden, sudo_window_minutes,
 };
+pub(crate) use sudo::{LimitGrant, RequestedRaise};
 mod passkey_prompts;
 pub(crate) use passkey_prompts::INTERACTION_CLOSED;
 #[cfg(test)]

@@ -257,7 +257,11 @@ impl AccountMachines {
             "{} of {} {} in use",
             self.in_use,
             self.allowed,
-            if self.allowed == 1 { "machine" } else { "machines" }
+            if self.allowed == 1 {
+                "machine"
+            } else {
+                "machines"
+            }
         )
     }
 }

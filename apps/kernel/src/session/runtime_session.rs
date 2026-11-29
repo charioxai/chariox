@@ -1599,7 +1599,10 @@ impl RuntimeSession {
     pub fn note_prompt_sent_at(&mut self, agent_id: &str, timestamp_ms: u64) {
         self.last_prompt_sent_at_ms = Some(timestamp_ms);
         self.note_activity_at(timestamp_ms);
-        if let Some(agent) = Arc::make_mut(&mut self.agents).iter_mut().find(|agent| agent.id() == agent_id) {
+        if let Some(agent) = Arc::make_mut(&mut self.agents)
+            .iter_mut()
+            .find(|agent| agent.id() == agent_id)
+        {
             agent.note_prompt_sent_at(timestamp_ms);
         }
     }

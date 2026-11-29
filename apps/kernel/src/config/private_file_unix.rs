@@ -1,4 +1,5 @@
 //! Parent-relative private publication; paths are never reopened after admission.
+use super::PrivateFilePublication;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -6,7 +7,6 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use super::PrivateFilePublication;
 
 pub(super) fn write(path: &Path, parent: &Path, contents: &[u8]) -> io::Result<()> {
     write_before_publish(path, parent, contents, || Ok(()))
@@ -21,18 +21,28 @@ fn write_before_publish(
     publish_with_sync(path, parent, contents, before_publish, File::sync_all)?.require_durable()
 }
 
-pub(super) fn publish(path: &Path, parent: &Path, contents: &[u8]) -> io::Result<PrivateFilePublication> {
+pub(super) fn publish(
+    path: &Path,
+    parent: &Path,
+    contents: &[u8],
+) -> io::Result<PrivateFilePublication> {
     publish_with_sync(path, parent, contents, || Ok(()), File::sync_all)
 }
 
 #[cfg(test)]
 pub(super) fn publish_with_directory_sync_error(
-    path: &Path, parent: &Path, contents: &[u8],
+    path: &Path,
+    parent: &Path,
+    contents: &[u8],
 ) -> io::Result<PrivateFilePublication> {
     // Controlled stage error only: the real private write, file sync and rename run first.
-    publish_with_sync(path, parent, contents, || Ok(()), |_| {
-        Err(io::Error::other("controlled fixture directory-sync error"))
-    })
+    publish_with_sync(
+        path,
+        parent,
+        contents,
+        || Ok(()),
+        |_| Err(io::Error::other("controlled fixture directory-sync error")),
+    )
 }
 
 fn publish_with_sync(
@@ -123,13 +133,20 @@ mod tests {
         let root = crate::test_temp_dir::TestTempDir::new("private-published-sync-error");
         let path = root.join("config.toml");
         write(&path, root.path(), b"original").unwrap();
-        let outcome = publish_with_directory_sync_error(&path, root.path(), b"complete candidate").unwrap();
+        let outcome =
+            publish_with_directory_sync_error(&path, root.path(), b"complete candidate").unwrap();
         let PrivateFilePublication::PublishedDurabilityUnconfirmed { source } = outcome else {
             panic!("a controlled sync-stage failure must report the actual publication point");
         };
-        assert_eq!(source.to_string(), "controlled fixture directory-sync error");
+        assert_eq!(
+            source.to_string(),
+            "controlled fixture directory-sync error"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"complete candidate");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 

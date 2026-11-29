@@ -4,8 +4,8 @@ use crate::execution_lease::{ExecutionLease, LeasedAgent, RemoteWorkflowTurnCont
 use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
 use crate::skill::CharioxSkillPackage;
 use crate::transport::relay_peer::{
-    LeasedPromptRejection, RelayPeerEvent, RelayPromptAttachment, RemoteGitObservation, RemoteGitTurnContext,
-    RemoteMcpAvailability, RemoteMcpCheckContext, RemoteSkillMaterialization,
+    LeasedPromptRejection, RelayPeerEvent, RelayPromptAttachment, RemoteGitObservation,
+    RemoteGitTurnContext, RemoteMcpAvailability, RemoteMcpCheckContext, RemoteSkillMaterialization,
     RemoteSkillSyncContext, RequiredRemoteMcp,
 };
 

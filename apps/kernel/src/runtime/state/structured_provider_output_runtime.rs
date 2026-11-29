@@ -1024,9 +1024,13 @@ impl KernelRuntimeState {
         // settlement is held behind another prompt-owned publication.
         if settle_prompt {
             if let Some(message) = terminal_failure.as_ref() {
-                owned.structured_output_records.retain_terminal_outcome(provider_run_id,
+                owned.structured_output_records.retain_terminal_outcome(
+                    provider_run_id,
                     prompt_metadata.prompt_id.clone(),
-                    message.clone(), provider_termination.clone(), failure.clone());
+                    message.clone(),
+                    provider_termination.clone(),
+                    failure.clone(),
+                );
             }
         }
         if !settle_prompt
@@ -1036,7 +1040,10 @@ impl KernelRuntimeState {
         {
             return Ok(records);
         }
-        if let Some(deferred) = owned.structured_output_records.terminal_outcome(provider_run_id, &prompt_metadata.prompt_id) {
+        if let Some(deferred) = owned
+            .structured_output_records
+            .terminal_outcome(provider_run_id, &prompt_metadata.prompt_id)
+        {
             terminal_failure = Some(deferred.message);
             provider_termination = deferred.termination;
             failure = deferred.outcome;
@@ -1050,7 +1057,9 @@ impl KernelRuntimeState {
                 // retires the run and the next prompt starts on a fresh one.
                 self.retire_owned_provider_run_after_terminal_failure(session_id, provider_run_id)
                     .await;
-                owned.structured_output_records.finish_terminal_outcome(provider_run_id, &prompt_metadata.prompt_id);
+                owned
+                    .structured_output_records
+                    .finish_terminal_outcome(provider_run_id, &prompt_metadata.prompt_id);
                 return Ok(records);
             }
             self.fail_owned_provider_prompt_with_termination_if_matches(
@@ -1063,7 +1072,9 @@ impl KernelRuntimeState {
                 failure,
             )
             .await?;
-            owned.structured_output_records.finish_terminal_outcome(provider_run_id, &prompt_metadata.prompt_id);
+            owned
+                .structured_output_records
+                .finish_terminal_outcome(provider_run_id, &prompt_metadata.prompt_id);
             return Ok(records);
         }
         if !self

@@ -1313,7 +1313,11 @@ fn a_units_counters_are_read_once_per_interval_however_many_watches_ask() {
         std::fs::create_dir_all(&leaf).unwrap();
         let unit_dir = leaf.parent().unwrap();
         std::fs::write(unit_dir.join("memory.current"), "1048576\n").unwrap();
-        std::fs::write(unit_dir.join("memory.stat"), "anon 1048576\nfile 0\nshmem 0\n").unwrap();
+        std::fs::write(
+            unit_dir.join("memory.stat"),
+            "anon 1048576\nfile 0\nshmem 0\n",
+        )
+        .unwrap();
         members.push(Arc::new(Mutex::new(Observation {
             unit: format!("unit-{unit}"),
             in_cgroup: true,

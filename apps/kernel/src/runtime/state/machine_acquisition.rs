@@ -7,9 +7,7 @@ use crate::local::{
     MachineAcquisitionRequest, MachineAcquisitionResult, MachineAllocationCapability,
 };
 use crate::runtime::command::KernelCommand;
-use crate::session::{
-    MachineApprovalReceipt, MachineApprovalReceiptState, RuntimeInteraction,
-};
+use crate::session::{MachineApprovalReceipt, MachineApprovalReceiptState, RuntimeInteraction};
 use sha2::Digest;
 
 /// Every machine acquisition decision's id starts with this; the rest is derived from the request.
@@ -322,12 +320,7 @@ impl KernelRuntimeState {
             interaction = interaction.with_timeout_sec(ACQUISITION_DECISION_SECONDS);
         }
         let receiver = self
-            .create_kernel_operation_interaction(
-                kind,
-                &room,
-                &owner,
-                interaction,
-            )
+            .create_kernel_operation_interaction(kind, &room, &owner, interaction)
             .await?;
         let wait = super::owner_wait::OwnerWait {
             room: room.clone(),
@@ -773,10 +766,7 @@ where
     limits::AccountLimits::from_response(&response)
         .map(Some)
         .ok_or_else(|| {
-            acquisition_error(
-                "invalid_response",
-                "The service returned no account limits",
-            )
+            acquisition_error("invalid_response", "The service returned no account limits")
         })
 }
 fn money(amount_micros: u64) -> String {
@@ -920,9 +910,14 @@ impl KernelRuntimeState {
                 agent: Some(reach.agent_id.clone()),
             });
         let result = match self
-            .machine_acquire(&reach.agent_id, request, caller, |request, command_id| async move {
-                self.job_control_plane(origin, &request, &command_id).await
-            })
+            .machine_acquire(
+                &reach.agent_id,
+                request,
+                caller,
+                |request, command_id| async move {
+                    self.job_control_plane(origin, &request, &command_id).await
+                },
+            )
             .await
         {
             Ok(result) => result,
@@ -1006,7 +1001,8 @@ impl KernelRuntimeState {
                 spend_per_day_micros,
                 classes,
             } => {
-                if machines_at_once.is_none() && spend_per_day_micros.is_none() && classes.is_none() {
+                if machines_at_once.is_none() && spend_per_day_micros.is_none() && classes.is_none()
+                {
                     return Err(acquisition_error(
                         "invalid_request",
                         "Name machines_at_once, spend_per_day_micros or classes to change",
@@ -1039,14 +1035,15 @@ impl KernelRuntimeState {
                                 "machines:set_limits".into(),
                             )
                             .await?;
-                            account = Some(limits::AccountLimits::from_response(&response).ok_or_else(
-                                || {
-                                    acquisition_error(
-                                        "invalid_response",
-                                        "The service returned no account limits",
-                                    )
-                                },
-                            )?);
+                            account =
+                                Some(limits::AccountLimits::from_response(&response).ok_or_else(
+                                    || {
+                                        acquisition_error(
+                                            "invalid_response",
+                                            "The service returned no account limits",
+                                        )
+                                    },
+                                )?);
                         }
                     }
                     crate::local::LimitScope::NoAsk => {
@@ -1159,25 +1156,26 @@ impl KernelRuntimeState {
                 };
                 Ok(MachineAcquisitionResult::Machine(
                     crate::local::ControlPlaneResponse::Machines {
-                        machines: machines.into_iter().filter(|m| m.state != "deleted").collect(),
+                        machines: machines
+                            .into_iter()
+                            .filter(|m| m.state != "deleted")
+                            .collect(),
                         saved_states: Vec::new(),
                     },
                 ))
             }
             MachineAcquisitionRequest::Status {
                 allocation_ref: Some(allocation_ref),
-            } => {
-                Ok(MachineAcquisitionResult::Machine(
-                    plane(
-                        ControlPlaneRequest::Get {
-                            allocation_ref: allocation_ref.clone(),
-                        },
-                        "machines:status".into(),
-                    )
-                    .await
-                    .map_err(|error| unknown_allocation(error, &allocation_ref))?,
-                ))
-            }
+            } => Ok(MachineAcquisitionResult::Machine(
+                plane(
+                    ControlPlaneRequest::Get {
+                        allocation_ref: allocation_ref.clone(),
+                    },
+                    "machines:status".into(),
+                )
+                .await
+                .map_err(|error| unknown_allocation(error, &allocation_ref))?,
+            )),
             MachineAcquisitionRequest::Release { allocation_ref } => {
                 let current = plane(
                     ControlPlaneRequest::Get {
@@ -1216,11 +1214,11 @@ mod build_toolchain;
 mod choice;
 pub(crate) mod limits;
 #[cfg(test)]
+mod limits_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 pub(in crate::runtime::state) mod tool_tests;
 pub(crate) mod without_asking;
-#[cfg(test)]
-mod limits_tests;
 #[cfg(test)]
 mod without_asking_tests;

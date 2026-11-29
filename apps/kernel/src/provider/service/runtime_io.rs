@@ -8,10 +8,10 @@ use crate::provider::{
 
 use super::super::{
     claude_runtime::{
-        ClaudeRunSelection, ClaudeRuntimeBinding, initialize_claude_runtime_with_credentials,
+        initialize_claude_runtime_with_credentials, ClaudeRunSelection, ClaudeRuntimeBinding,
     },
-    codex_runtime::{CodexRuntimeBinding, initialize_codex_runtime},
-    opencode_binding::{OpenCodeRunSelection, OpenCodeRuntimeBinding, initialize_opencode_runtime},
+    codex_runtime::{initialize_codex_runtime, CodexRuntimeBinding},
+    opencode_binding::{initialize_opencode_runtime, OpenCodeRunSelection, OpenCodeRuntimeBinding},
 };
 use super::ProviderProcessService;
 
@@ -793,7 +793,7 @@ mod tests {
     };
 
     use super::{
-        CodexRunSelection, normalize_claude_selection_model, record_initialized_claude_session,
+        normalize_claude_selection_model, record_initialized_claude_session, CodexRunSelection,
     };
 
     #[test]

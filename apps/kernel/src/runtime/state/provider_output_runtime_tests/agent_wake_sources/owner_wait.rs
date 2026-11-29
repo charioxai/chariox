@@ -252,7 +252,10 @@ async fn a_restart_while_the_card_is_open_never_reads_as_cancelled_denied_or_tim
         .into_iter()
         .filter(|event| event.source_id == wake.id)
         .count();
-    assert_eq!(told_by_old_kernel, 0, "the old kernel says nothing as it stops");
+    assert_eq!(
+        told_by_old_kernel, 0,
+        "the old kernel says nothing as it stops"
+    );
     assert_eq!(f.wake_state(&wake.id), "running");
     // The new kernel recovers the wake the old one armed (the scheduler's start-up recovery).
     let recovery = f

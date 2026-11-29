@@ -5,11 +5,11 @@
 //! raw control-plane request), `authorize_account_change` decides before the connected service is
 //! asked, and only it attaches the approval the service checks.
 use super::*;
+use crate::local::MachineAllocationCapability;
 use crate::local::{
     AccountLimitValues, AccountLimitsReading, LimitApproval, LimitApprovalKind, LimitScope,
     MachineLimitsReading, NoAskLimitsReading,
 };
-use crate::local::MachineAllocationCapability;
 use crate::runtime::state::{LimitGrant, RequestedRaise};
 
 /// The account's limits as the connected service answered them.
@@ -49,7 +49,9 @@ impl AccountLimits {
     /// The same limits at the same version and currency: what an approval was given for. How many machines run, or what is
     /// spent today, moves while the person decides and is not what they approved.
     pub(crate) fn same_limits(&self, other: &Self) -> bool {
-        self.values == other.values && self.currency == other.currency && self.version == other.version
+        self.values == other.values
+            && self.currency == other.currency
+            && self.version == other.version
     }
 
     fn reading(&self) -> AccountLimitsReading {
@@ -139,7 +141,12 @@ fn raised(from: &AccountLimitValues, to: &AccountLimitValues) -> RequestedRaise 
     }
 }
 
-fn missing_limit_authority(scope: LimitScope, raise: &RequestedRaise, currency: &str, classes: Option<&[String]>) -> DaemonError {
+fn missing_limit_authority(
+    scope: LimitScope,
+    raise: &RequestedRaise,
+    currency: &str,
+    classes: Option<&[String]>,
+) -> DaemonError {
     let step = LimitGrant::prompt_for(scope, raise, currency, classes).map_or_else(
         || {
             let scope_name = match scope { LimitScope::Account => "account", LimitScope::NoAsk => "without asking" };
@@ -222,12 +229,20 @@ impl KernelRuntimeState {
                 return Ok((LimitApprovalKind::Sudo, entry));
             }
         }
-        Err(missing_limit_authority(scope, &raised(from, to), currency, None))
+        Err(missing_limit_authority(
+            scope,
+            &raised(from, to),
+            currency,
+            None,
+        ))
     }
 
     /// What the owner's own `/sudo` named about limits, while that window is live and bound to this
     /// agent's running turn. A window that ended, or belongs to another agent, covers nothing.
-    fn sudo_limit_grant(&self, caller: &AgentCaller) -> Option<(String, crate::runtime::state::LimitGrant)> {
+    fn sudo_limit_grant(
+        &self,
+        caller: &AgentCaller,
+    ) -> Option<(String, crate::runtime::state::LimitGrant)> {
         let agent = caller.agent.as_deref()?;
         let run = self
             .owned
@@ -292,10 +307,20 @@ impl KernelRuntimeState {
             if let Some(plan) = class_plan.as_ref().filter(|plan| plan.adds) {
                 let currency = account.map_or("", |account| account.currency.as_str());
                 let authorized = self.sudo_limit_grant(caller).is_some_and(|(_, grant)| {
-                    grant.covers_change(LimitScope::NoAsk, &raised(&from, &to), currency, Some(&plan.target))
+                    grant.covers_change(
+                        LimitScope::NoAsk,
+                        &raised(&from, &to),
+                        currency,
+                        Some(&plan.target),
+                    )
                 });
                 if !authorized {
-                    return Err(missing_limit_authority(LimitScope::NoAsk, &raised(&from, &to), currency, Some(&plan.target)));
+                    return Err(missing_limit_authority(
+                        LimitScope::NoAsk,
+                        &raised(&from, &to),
+                        currency,
+                        Some(&plan.target),
+                    ));
                 }
             }
             if raised(&from, &to) != RequestedRaise::default() {
@@ -387,7 +412,11 @@ fn plan_no_ask_classes(
     classes: Vec<String>,
     capability: &MachineAllocationCapability,
 ) -> Result<ClassPlan, DaemonError> {
-    let offered: Vec<&str> = capability.offers.iter().map(|o| o.class_id.as_str()).collect();
+    let offered: Vec<&str> = capability
+        .offers
+        .iter()
+        .map(|o| o.class_id.as_str())
+        .collect();
     let mut wanted: Vec<String> = Vec::new();
     for class in classes {
         if !offered.contains(&class.as_str()) {
@@ -450,9 +479,14 @@ mod named_authority_refusal_tests {
     #[test]
     fn missing_numeric_and_class_authority_names_one_complete_owner_step() {
         let classes = vec!["small".to_owned(), "big".to_owned()];
-        let wanted = RequestedRaise { machines_at_once: Some(4), spend_per_day_micros: Some(15_000_000) };
+        let wanted = RequestedRaise {
+            machines_at_once: Some(4),
+            spend_per_day_micros: Some(15_000_000),
+        };
         let error = missing_limit_authority(LimitScope::NoAsk, &wanted, "EUR", Some(&classes));
-        let DaemonError::MachineRequest { code, message } = error else { panic!("expected the existing machine refusal") };
+        let DaemonError::MachineRequest { code, message } = error else {
+            panic!("expected the existing machine refusal")
+        };
         assert_eq!(code, "owner_action_required");
         assert!(message.contains(r#"/sudo raise no-ask limits to 4 machines and 15.00 EUR a day and classes ["small","big"]"#), "{message}");
         assert!(message.contains("Nothing changed"));
@@ -460,10 +494,23 @@ mod named_authority_refusal_tests {
 
     #[test]
     fn an_unrepresentable_exact_amount_is_never_rounded_into_a_broader_grant() {
-        let error = missing_limit_authority(LimitScope::Account, &RequestedRaise { machines_at_once: None, spend_per_day_micros: Some(15_000_001) }, "EUR", None);
-        let DaemonError::MachineRequest { code, message } = error else { panic!("expected the existing machine refusal") };
+        let error = missing_limit_authority(
+            LimitScope::Account,
+            &RequestedRaise {
+                machines_at_once: None,
+                spend_per_day_micros: Some(15_000_001),
+            },
+            "EUR",
+            None,
+        );
+        let DaemonError::MachineRequest { code, message } = error else {
+            panic!("expected the existing machine refusal")
+        };
         assert_eq!(code, "owner_action_required");
         assert!(message.contains("15.000001 EUR"), "{message}");
-        assert!(!message.contains("/sudo raise"), "no unusable or rounded owner command: {message}");
+        assert!(
+            !message.contains("/sudo raise"),
+            "no unusable or rounded owner command: {message}"
+        );
     }
 }

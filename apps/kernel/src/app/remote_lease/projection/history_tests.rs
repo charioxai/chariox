@@ -500,17 +500,24 @@ fn mp08_mp10_mp11_replay_accepted_receipt_binds_worker_prompt_usage() {
             app.durable_state.clone(),
         )
         .unwrap();
-    let receipt = app.worker_prompt_receipts.get(&leased.id, home_prompt).cloned().unwrap();
+    let receipt = app
+        .worker_prompt_receipts
+        .get(&leased.id, home_prompt)
+        .cloned()
+        .unwrap();
     assert_eq!(
         receipt.receipt.phase,
         crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
     );
-    let backing = app.prompt_owner_active_prompt_for_agent(
-        &leased.backing_session_id,
-        &leased.backing_agent_id,
-    ).unwrap().unwrap();
+    let backing = app
+        .prompt_owner_active_prompt_for_agent(&leased.backing_session_id, &leased.backing_agent_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(receipt.backing_prompt_id.as_deref(), Some(backing.id()));
-    assert_eq!(receipt.receipt.worker_provider_run_id.as_deref(), Some(run_id.as_str()));
+    assert_eq!(
+        receipt.receipt.worker_provider_run_id.as_deref(),
+        Some(run_id.as_str())
+    );
     let measured = crate::usage_accounting::codex_usage(&serde_json::json!({
         "inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 7
     }))

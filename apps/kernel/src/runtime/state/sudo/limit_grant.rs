@@ -36,13 +36,15 @@ impl LimitGrant {
     pub(crate) fn parse(prompt: &str) -> Option<Self> {
         fn word(input: &str) -> (&str, &str) {
             let input = input.trim_start();
-            input.find(char::is_whitespace).map_or((input, ""), |at| {
-                (&input[..at], input[at..].trim_start())
-            })
+            input
+                .find(char::is_whitespace)
+                .map_or((input, ""), |at| (&input[..at], input[at..].trim_start()))
         }
         let prompt = prompt.trim().trim_end_matches('.');
         let (raise, rest) = word(prompt);
-        if !raise.eq_ignore_ascii_case("raise") { return None; }
+        if !raise.eq_ignore_ascii_case("raise") {
+            return None;
+        }
         let (scope_or_limits, rest) = word(rest);
         let (scope, rest) = if scope_or_limits.eq_ignore_ascii_case("limits") {
             (LimitScope::Account, rest)
@@ -51,50 +53,87 @@ impl LimitGrant {
                 LimitScope::Account
             } else if scope_or_limits.eq_ignore_ascii_case("no-ask") {
                 LimitScope::NoAsk
-            } else { return None; };
+            } else {
+                return None;
+            };
             let (limits, rest) = word(rest);
-            if !limits.eq_ignore_ascii_case("limits") { return None; }
+            if !limits.eq_ignore_ascii_case("limits") {
+                return None;
+            }
             (scope, rest)
         };
         let (to, rest) = word(rest);
-        if !to.eq_ignore_ascii_case("to") { return None; }
+        if !to.eq_ignore_ascii_case("to") {
+            return None;
+        }
         let lowered = rest.to_ascii_lowercase();
         let (numeric, raw_classes) = if lowered.starts_with("classes ") {
             ("", Some(&rest[8..]))
         } else if let Some(at) = lowered.find(" and classes ") {
             (&rest[..at], Some(&rest[at + 13..]))
-        } else { (rest, None) };
+        } else {
+            (rest, None)
+        };
         let classes = if let Some(raw) = raw_classes {
-            if scope != LimitScope::NoAsk { return None; }
+            if scope != LimitScope::NoAsk {
+                return None;
+            }
             let classes: Vec<String> = serde_json::from_str(raw).ok()?;
-            if classes.iter().any(|name| name.is_empty() || name.chars().any(char::is_control))
-                || classes.iter().collect::<std::collections::BTreeSet<_>>().len() != classes.len() {
+            if classes
+                .iter()
+                .any(|name| name.is_empty() || name.chars().any(char::is_control))
+                || classes
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != classes.len()
+            {
                 return None;
             }
             Some(classes)
-        } else { None };
-        let mut grant = LimitGrant { scope, classes, machines_at_once: None, spend_per_day: None };
+        } else {
+            None
+        };
+        let mut grant = LimitGrant {
+            scope,
+            classes,
+            machines_at_once: None,
+            spend_per_day: None,
+        };
         if !numeric.trim().is_empty() {
             let lowered = numeric.to_lowercase();
             let words: Vec<&str> = lowered.split_whitespace().collect();
             for clause in words.split(|word| *word == "and") {
                 match clause {
                     [count, "machine" | "machines"] => {
-                        if grant.machines_at_once.is_some() { return None; }
-                        let count: u32 = count.parse().ok().filter(|n| (1..=MAX_MACHINES).contains(n))?;
+                        if grant.machines_at_once.is_some() {
+                            return None;
+                        }
+                        let count: u32 = count
+                            .parse()
+                            .ok()
+                            .filter(|n| (1..=MAX_MACHINES).contains(n))?;
                         grant.machines_at_once = Some(count);
                     }
                     [amount, currency, "a" | "per", "day"] => {
-                        if grant.spend_per_day.is_some() { return None; }
+                        if grant.spend_per_day.is_some() {
+                            return None;
+                        }
                         let micros = spend_micros(amount)?;
-                        if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_alphabetic()) { return None; }
+                        if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_alphabetic())
+                        {
+                            return None;
+                        }
                         grant.spend_per_day = Some((micros, currency.to_uppercase()));
                     }
                     _ => return None,
                 }
             }
         }
-        (grant.machines_at_once.is_some() || grant.spend_per_day.is_some() || grant.classes.is_some()).then_some(grant)
+        (grant.machines_at_once.is_some()
+            || grant.spend_per_day.is_some()
+            || grant.classes.is_some())
+        .then_some(grant)
     }
 
     /// Whether the grant covers every field of `raise`, in the account's currency.
@@ -113,26 +152,55 @@ impl LimitGrant {
         machines && spend
     }
 
-    pub(crate) fn covers_change(&self, scope: LimitScope, raise: &RequestedRaise, currency: &str, classes: Option<&[String]>) -> bool {
-        self.scope == scope && self.covers(raise, currency) && classes.is_none_or(|wanted| {
-            self.classes.as_ref().is_some_and(|named| {
-                wanted.iter().collect::<std::collections::BTreeSet<_>>() == named.iter().collect::<std::collections::BTreeSet<_>>()
+    pub(crate) fn covers_change(
+        &self,
+        scope: LimitScope,
+        raise: &RequestedRaise,
+        currency: &str,
+        classes: Option<&[String]>,
+    ) -> bool {
+        self.scope == scope
+            && self.covers(raise, currency)
+            && classes.is_none_or(|wanted| {
+                self.classes.as_ref().is_some_and(|named| {
+                    wanted.iter().collect::<std::collections::BTreeSet<_>>()
+                        == named.iter().collect::<std::collections::BTreeSet<_>>()
+                })
             })
-        })
     }
 
     /// The typed owner step for this exact request; nothing representable is rounded or widened.
-    pub(crate) fn prompt_for(scope: LimitScope, raise: &RequestedRaise, currency: &str, classes: Option<&[String]>) -> Option<String> {
+    pub(crate) fn prompt_for(
+        scope: LimitScope,
+        raise: &RequestedRaise,
+        currency: &str,
+        classes: Option<&[String]>,
+    ) -> Option<String> {
         let mut clauses = Vec::new();
-        if let Some(count) = raise.machines_at_once { clauses.push(format!("{count} machines")); }
-        if let Some(micros) = raise.spend_per_day_micros {
-            if micros % 10_000 != 0 { return None; }
-            clauses.push(format!("{}.{:02} {currency} a day", micros / 1_000_000, (micros % 1_000_000) / 10_000));
+        if let Some(count) = raise.machines_at_once {
+            clauses.push(format!("{count} machines"));
         }
-        if let Some(classes) = classes { clauses.push(format!("classes {}", serde_json::to_string(classes).ok()?)); }
-        let scope_name = match scope { LimitScope::Account => "account", LimitScope::NoAsk => "no-ask" };
+        if let Some(micros) = raise.spend_per_day_micros {
+            if micros % 10_000 != 0 {
+                return None;
+            }
+            clauses.push(format!(
+                "{}.{:02} {currency} a day",
+                micros / 1_000_000,
+                (micros % 1_000_000) / 10_000
+            ));
+        }
+        if let Some(classes) = classes {
+            clauses.push(format!("classes {}", serde_json::to_string(classes).ok()?));
+        }
+        let scope_name = match scope {
+            LimitScope::Account => "account",
+            LimitScope::NoAsk => "no-ask",
+        };
         let prompt = format!("raise {scope_name} limits to {}", clauses.join(" and "));
-        Self::parse(&prompt).filter(|grant| grant.covers_change(scope, raise, currency, classes)).map(|_| prompt)
+        Self::parse(&prompt)
+            .filter(|grant| grant.covers_change(scope, raise, currency, classes))
+            .map(|_| prompt)
     }
 }
 
@@ -297,26 +365,73 @@ mod scoped_authority_tests {
 
     #[test]
     fn numeric_bounds_do_not_cross_the_named_scope_or_currency() {
-        let grant = LimitGrant::parse("raise no-ask limits to 4 machines and 15 EUR a day").unwrap();
-        let wanted = RequestedRaise { machines_at_once: Some(3), spend_per_day_micros: Some(14_000_000) };
+        let grant =
+            LimitGrant::parse("raise no-ask limits to 4 machines and 15 EUR a day").unwrap();
+        let wanted = RequestedRaise {
+            machines_at_once: Some(3),
+            spend_per_day_micros: Some(14_000_000),
+        };
         assert!(grant.covers_change(LimitScope::NoAsk, &wanted, "EUR", None));
         assert!(!grant.covers_change(LimitScope::Account, &wanted, "EUR", None));
         assert!(!grant.covers_change(LimitScope::NoAsk, &wanted, "USD", None));
-        assert!(!grant.covers_change(LimitScope::NoAsk, &RequestedRaise { machines_at_once: Some(5), ..wanted }, "EUR", None));
-        assert_eq!(LimitGrant::parse("raise limits to 4 machines").unwrap().scope, LimitScope::Account);
+        assert!(!grant.covers_change(
+            LimitScope::NoAsk,
+            &RequestedRaise {
+                machines_at_once: Some(5),
+                ..wanted
+            },
+            "EUR",
+            None
+        ));
+        assert_eq!(
+            LimitGrant::parse("raise limits to 4 machines")
+                .unwrap()
+                .scope,
+            LimitScope::Account
+        );
     }
 
     #[test]
     fn classes_are_exact_named_targets_without_case_folding_or_a_wildcard() {
         let classes = vec!["small".to_owned(), "GPU-A".to_owned()];
-        let grant = LimitGrant::parse(r#"raise no-ask limits to classes ["small","GPU-A"]"#).unwrap();
-        assert!(grant.covers_change(LimitScope::NoAsk, &RequestedRaise::default(), "EUR", Some(&classes)));
-        assert!(!grant.covers_change(LimitScope::Account, &RequestedRaise::default(), "EUR", Some(&classes)));
-        assert!(!grant.covers_change(LimitScope::NoAsk, &RequestedRaise::default(), "EUR", Some(&["small".into()])));
-        assert!(!grant.covers_change(LimitScope::NoAsk, &RequestedRaise::default(), "EUR", Some(&["small".into(), "gpu-a".into()])));
+        let grant =
+            LimitGrant::parse(r#"raise no-ask limits to classes ["small","GPU-A"]"#).unwrap();
+        assert!(grant.covers_change(
+            LimitScope::NoAsk,
+            &RequestedRaise::default(),
+            "EUR",
+            Some(&classes)
+        ));
+        assert!(!grant.covers_change(
+            LimitScope::Account,
+            &RequestedRaise::default(),
+            "EUR",
+            Some(&classes)
+        ));
+        assert!(!grant.covers_change(
+            LimitScope::NoAsk,
+            &RequestedRaise::default(),
+            "EUR",
+            Some(&["small".into()])
+        ));
+        assert!(!grant.covers_change(
+            LimitScope::NoAsk,
+            &RequestedRaise::default(),
+            "EUR",
+            Some(&["small".into(), "gpu-a".into()])
+        ));
         let numeric = LimitGrant::parse("raise no-ask limits to 4 machines").unwrap();
-        assert!(!numeric.covers_change(LimitScope::NoAsk, &RequestedRaise::default(), "EUR", Some(&classes)));
-        for prompt in [r#"raise account limits to classes ["small"]"#, r#"raise no-ask limits to classes ["small","small"]"#, r#"raise no-ask limits to classes ["small"] then run"#] {
+        assert!(!numeric.covers_change(
+            LimitScope::NoAsk,
+            &RequestedRaise::default(),
+            "EUR",
+            Some(&classes)
+        ));
+        for prompt in [
+            r#"raise account limits to classes ["small"]"#,
+            r#"raise no-ask limits to classes ["small","small"]"#,
+            r#"raise no-ask limits to classes ["small"] then run"#,
+        ] {
             assert!(LimitGrant::parse(prompt).is_none(), "{prompt}");
         }
     }
@@ -324,11 +439,34 @@ mod scoped_authority_tests {
     #[test]
     fn the_owner_step_round_trips_all_named_fields_and_does_not_round_spend() {
         let classes = vec!["small".to_owned(), "GPU-A".to_owned()];
-        let wanted = RequestedRaise { machines_at_once: Some(4), spend_per_day_micros: Some(15_000_000) };
-        let prompt = LimitGrant::prompt_for(LimitScope::NoAsk, &wanted, "EUR", Some(&classes)).unwrap();
-        assert_eq!(prompt, r#"raise no-ask limits to 4 machines and 15.00 EUR a day and classes ["small","GPU-A"]"#);
-        assert!(LimitGrant::parse(&prompt).unwrap().covers_change(LimitScope::NoAsk, &wanted, "EUR", Some(&classes)));
-        assert!(LimitGrant::prompt_for(LimitScope::Account, &wanted, "EUR", Some(&classes)).is_none());
-        assert!(LimitGrant::prompt_for(LimitScope::Account, &RequestedRaise { spend_per_day_micros: Some(15_000_001), ..wanted }, "EUR", None).is_none());
+        let wanted = RequestedRaise {
+            machines_at_once: Some(4),
+            spend_per_day_micros: Some(15_000_000),
+        };
+        let prompt =
+            LimitGrant::prompt_for(LimitScope::NoAsk, &wanted, "EUR", Some(&classes)).unwrap();
+        assert_eq!(
+            prompt,
+            r#"raise no-ask limits to 4 machines and 15.00 EUR a day and classes ["small","GPU-A"]"#
+        );
+        assert!(LimitGrant::parse(&prompt).unwrap().covers_change(
+            LimitScope::NoAsk,
+            &wanted,
+            "EUR",
+            Some(&classes)
+        ));
+        assert!(
+            LimitGrant::prompt_for(LimitScope::Account, &wanted, "EUR", Some(&classes)).is_none()
+        );
+        assert!(LimitGrant::prompt_for(
+            LimitScope::Account,
+            &RequestedRaise {
+                spend_per_day_micros: Some(15_000_001),
+                ..wanted
+            },
+            "EUR",
+            None
+        )
+        .is_none());
     }
 }

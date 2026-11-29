@@ -70,7 +70,8 @@ impl KernelRuntimeState {
         owned
             .structured_output_records
             .stop_polling(&dispatch.provider_run_id);
-        let mut received = owned.provider_store
+        let mut received = owned
+            .provider_store
             .drain_finished_structured_output_poll_jobs_for_run(&dispatch.provider_run_id)
             .into_iter();
         while let Some(finished) = received.next() {
@@ -132,19 +133,30 @@ impl KernelRuntimeState {
             if let Err(error) = applied {
                 // Keep the failed batch and every unvisited batch owned through
                 // retry, including their exact prompt and publication claims.
-                if matches!(prompt_identity, crate::provider::ProviderOutputPromptIdentity::InFlightPoll) {
+                if matches!(
+                    prompt_identity,
+                    crate::provider::ProviderOutputPromptIdentity::InFlightPoll
+                ) {
                     owned.structured_output_records.mark_poll_enqueued(
-                        &dispatch.provider_run_id, Some(dispatch.prompt_id.clone()));
+                        &dispatch.provider_run_id,
+                        Some(dispatch.prompt_id.clone()),
+                    );
                 }
-                owned.provider_store.schedule_finished_structured_output_poll_retry(
-                    crate::provider::FinishedProviderOutputPollJob {
-                        prompt_identity,
-                        provider_run_id: dispatch.provider_run_id.clone(),
-                        result: Ok(Some(retry)), publication,
-                        settlement_retry_attempt: finished.settlement_retry_attempt,
-                    });
+                owned
+                    .provider_store
+                    .schedule_finished_structured_output_poll_retry(
+                        crate::provider::FinishedProviderOutputPollJob {
+                            prompt_identity,
+                            provider_run_id: dispatch.provider_run_id.clone(),
+                            result: Ok(Some(retry)),
+                            publication,
+                            settlement_retry_attempt: finished.settlement_retry_attempt,
+                        },
+                    );
                 for pending in received {
-                    owned.provider_store.schedule_finished_structured_output_poll_retry(pending);
+                    owned
+                        .provider_store
+                        .schedule_finished_structured_output_poll_retry(pending);
                 }
                 return Err(error);
             }
@@ -344,7 +356,8 @@ impl KernelRuntimeState {
         dispatch: &crate::app::KernelPromptAbortDispatch,
         replace_run: bool,
     ) -> Result<(), DaemonError> {
-        let follow_ups = Box::pin(self.finish_owned_prompt_abort_follow_ups(dispatch, replace_run)).await?;
+        let follow_ups =
+            Box::pin(self.finish_owned_prompt_abort_follow_ups(dispatch, replace_run)).await?;
         self.spawn_workflow_prompt_dispatches(follow_ups);
         Ok(())
     }
@@ -519,7 +532,9 @@ impl KernelRuntimeState {
             follow_ups.local.push(next);
         }
         if cancellation.queue_head_deferred {
-            follow_ups.project_queue_promotions.push((dispatch.session_id.clone(), agent_id));
+            follow_ups
+                .project_queue_promotions
+                .push((dispatch.session_id.clone(), agent_id));
         }
         Ok(follow_ups)
     }

@@ -320,19 +320,32 @@ async fn an_uncovered_program_can_follow_the_refusal_and_request_its_own_access(
     list_standing(&root, "claude", &approved.executable());
     let router = reopen_kernel(&root);
     let state = router.runtime_state();
-    approved.admitted(&state, KernelAccessTerm::UntilHolderExits).await;
+    approved
+        .admitted(&state, KernelAccessTerm::UntilHolderExits)
+        .await;
     let requester = process::inspect(uncovered.requester).unwrap().0;
     assert!(state.access_grants_for(&requester).unwrap().is_empty());
-    let rejected = state.cover_kernel_access_process(
-        &process::inspect(approved.requester).unwrap().0,
-        None,
-        &CoverKernelAccessProcessRequest { pid: uncovered.requester, start: None },
-    ).unwrap_err();
+    let rejected = state
+        .cover_kernel_access_process(
+            &process::inspect(approved.requester).unwrap().0,
+            None,
+            &CoverKernelAccessProcessRequest {
+                pid: uncovered.requester,
+                start: None,
+            },
+        )
+        .unwrap_err();
     assert_eq!(Refusal::exact(&rejected), Some(Refusal::CoverOutside));
     let message = Refusal::NotCovered.message();
     assert!(message.contains("From this program, run `chariox access request --until-exit`"));
     assert!(message.contains("cover cannot recover access after ancestry is lost"));
-    let grant = uncovered.admitted(&state, KernelAccessTerm::UntilHolderExits).await;
+    let grant = uncovered
+        .admitted(&state, KernelAccessTerm::UntilHolderExits)
+        .await;
     assert_eq!(grant.holder_pid, uncovered.holder);
-    assert!(state.access_grants_for(&requester).unwrap().iter().any(|g| g.summary.grant_id == grant.grant_id));
+    assert!(state
+        .access_grants_for(&requester)
+        .unwrap()
+        .iter()
+        .any(|g| g.summary.grant_id == grant.grant_id));
 }

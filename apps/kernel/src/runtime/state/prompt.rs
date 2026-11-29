@@ -313,22 +313,23 @@ impl KernelRuntimeOwnedState {
                 session_id: session_id.to_string(),
             })?;
 
-        let completed =
-            if matches!(settlement_status,
-                crate::git_observer::CompletedTurnSettlementStatus::Failed
-                | crate::git_observer::CompletedTurnSettlementStatus::Cancelled) {
-                self.prompt_state_owner.fail_active_prompt_if_matches(
-                    &session,
-                    agent_id,
-                    expected_prompt_id,
-                )
-            } else {
-                self.prompt_state_owner.complete_active_prompt_if_matches(
-                    &session,
-                    agent_id,
-                    expected_prompt_id,
-                )
-            };
+        let completed = if matches!(
+            settlement_status,
+            crate::git_observer::CompletedTurnSettlementStatus::Failed
+                | crate::git_observer::CompletedTurnSettlementStatus::Cancelled
+        ) {
+            self.prompt_state_owner.fail_active_prompt_if_matches(
+                &session,
+                agent_id,
+                expected_prompt_id,
+            )
+        } else {
+            self.prompt_state_owner.complete_active_prompt_if_matches(
+                &session,
+                agent_id,
+                expected_prompt_id,
+            )
+        };
         let Some(completed) = completed else {
             return Ok(None);
         };
@@ -637,9 +638,7 @@ impl KernelRuntimeOwnedState {
             external_provider_session_id: started_next
                 .external_provider_session_id()
                 .map(str::to_string),
-            external_provider_turn_id: started_next
-                .external_provider_turn_id()
-                .map(str::to_string),
+            external_provider_turn_id: started_next.external_provider_turn_id().map(str::to_string),
             steering: false,
         };
         // A substitute run serves only its own turn. A mixed notification also

@@ -3742,7 +3742,11 @@ async fn closing_a_terminal_reaps_a_child_delayed_past_the_first_poll() {
     let owner = service.terminal_for_test(&id);
     let ready = Arc::new(AtomicBool::new(false));
     struct Release(Arc<AtomicBool>);
-    impl Drop for Release { fn drop(&mut self) { self.0.store(true, Ordering::Release); } }
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
     let _release = Release(ready.clone());
     let (pending, reaped) = {
         let mut state = owner.lock();
@@ -3755,12 +3759,30 @@ async fn closing_a_terminal_reaps_a_child_delayed_past_the_first_poll() {
         move || service.close("room-1", &id, &TerminalActor::User)
     });
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !pending.load(Ordering::Acquire) { tokio::task::yield_now().await; }
-    }).await.expect("close must reach the real pending child poll");
-    assert!(!closing.is_finished(), "one-shot close must retain a reap owner after the first pending poll");
+        while !pending.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("close must reach the real pending child poll");
+    assert!(
+        !closing.is_finished(),
+        "one-shot close must retain a reap owner after the first pending poll"
+    );
     ready.store(true, Ordering::Release);
-    tokio::time::timeout(Duration::from_secs(5), closing).await.unwrap().unwrap().unwrap();
-    assert!(reaped.load(Ordering::Acquire), "close must observe the actual child exit before dropping its owner");
+    tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        reaped.load(Ordering::Acquire),
+        "close must observe the actual child exit before dropping its owner"
+    );
     assert!(service.list("room-1").is_empty());
-    assert!(!root.path().join("terminals").join(format!("{id}.json")).exists());
+    assert!(!root
+        .path()
+        .join("terminals")
+        .join(format!("{id}.json"))
+        .exists());
 }

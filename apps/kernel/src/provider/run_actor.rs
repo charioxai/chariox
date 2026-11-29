@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{Notify, Semaphore, mpsc as tokio_mpsc};
+use tokio::sync::{mpsc as tokio_mpsc, Notify, Semaphore};
 
 pub(in crate::provider) mod assessment;
 mod command_enqueue;
@@ -20,20 +20,20 @@ mod runtime_slots;
 mod worker;
 pub(crate) use command_execution::run_room_commands_on_fresh_claude;
 use finished_jobs::push_finished_output_poll;
+use finished_jobs::{
+    drain_finished_aborts, drain_finished_output_polls, drain_finished_selection_syncs,
+    drain_finished_submits, push_finished_submit,
+};
 pub(crate) use finished_jobs::{
     FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob, FinishedProviderPromptSubmitJob,
     FinishedProviderRunSelectionSyncJob, OutputPublicationClaim, ProviderOutputPromptIdentity,
     ProviderPromptSubmitAcknowledgement, ProviderPromptSubmitReceipt,
 };
-use finished_jobs::{
-    drain_finished_aborts, drain_finished_output_polls, drain_finished_selection_syncs,
-    drain_finished_submits, push_finished_submit,
-};
 use in_flight::ProviderRunInFlightState;
 pub(crate) use native_interaction::{
-    CodexApprovalHandover, CodexApprovalOutcome, NativeApprovalGoal,
+    setup_turn_origin, CodexApprovalHandover, CodexApprovalOutcome, NativeApprovalGoal,
     ProviderNativeInteractionBridge, ProviderNativeInteractionBridgeStore,
-    ProviderNativeInteractionResolution, setup_turn_origin,
+    ProviderNativeInteractionResolution,
 };
 pub(crate) use operation_lanes::{ProviderRunOperationLanes, ProviderRunOperationPermit};
 use runtime_slots::ProviderRunRuntimeRegistry;
@@ -43,8 +43,8 @@ use crate::error::DaemonError;
 use crate::prompt_assembly::PromptEnvelope;
 
 use super::{
-    ClaudeRuntimeState, CodexRuntimeState, ProviderUtilityExecutionPolicy, RuntimeProviderRun,
-    opencode_runtime::OpenCodeRuntimeState,
+    opencode_runtime::OpenCodeRuntimeState, ClaudeRuntimeState, CodexRuntimeState,
+    ProviderUtilityExecutionPolicy, RuntimeProviderRun,
 };
 
 #[derive(Clone)]

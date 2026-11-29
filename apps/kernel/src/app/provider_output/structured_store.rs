@@ -29,7 +29,8 @@ pub(crate) struct DeferredProviderTerminalOutcome {
 #[derive(Clone, Default)]
 pub(crate) struct StructuredOutputRecordStore {
     records: Arc<Mutex<BTreeMap<String, Vec<TerminalOutputRecord>>>>,
-    terminal_outcomes: Arc<Mutex<BTreeMap<(String, Option<String>), DeferredProviderTerminalOutcome>>>,
+    terminal_outcomes:
+        Arc<Mutex<BTreeMap<(String, Option<String>), DeferredProviderTerminalOutcome>>>,
     output_ready: Arc<Mutex<BTreeSet<String>>>,
     next_poll_due_at_ms: Arc<Mutex<BTreeMap<String, u64>>>,
     in_flight_prompt_ids: Arc<Mutex<BTreeMap<String, Option<String>>>>,
@@ -37,19 +38,41 @@ pub(crate) struct StructuredOutputRecordStore {
 }
 
 impl StructuredOutputRecordStore {
-    pub(crate) fn retain_terminal_outcome(&self, run: &str, prompt: Option<String>, message: String,
-        termination: Option<crate::provider::ProviderRunTermination>, outcome: Option<crate::provider::TurnOutcome>) {
-        self.terminal_outcomes.lock().expect("structured terminal outcomes poisoned")
-            .entry((run.into(), prompt)).or_insert(DeferredProviderTerminalOutcome { message, termination, outcome });
+    pub(crate) fn retain_terminal_outcome(
+        &self,
+        run: &str,
+        prompt: Option<String>,
+        message: String,
+        termination: Option<crate::provider::ProviderRunTermination>,
+        outcome: Option<crate::provider::TurnOutcome>,
+    ) {
+        self.terminal_outcomes
+            .lock()
+            .expect("structured terminal outcomes poisoned")
+            .entry((run.into(), prompt))
+            .or_insert(DeferredProviderTerminalOutcome {
+                message,
+                termination,
+                outcome,
+            });
     }
 
-    pub(crate) fn terminal_outcome(&self, run: &str, prompt: &Option<String>) -> Option<DeferredProviderTerminalOutcome> {
-        self.terminal_outcomes.lock().expect("structured terminal outcomes poisoned")
-            .get(&(run.into(), prompt.clone())).cloned()
+    pub(crate) fn terminal_outcome(
+        &self,
+        run: &str,
+        prompt: &Option<String>,
+    ) -> Option<DeferredProviderTerminalOutcome> {
+        self.terminal_outcomes
+            .lock()
+            .expect("structured terminal outcomes poisoned")
+            .get(&(run.into(), prompt.clone()))
+            .cloned()
     }
 
     pub(crate) fn finish_terminal_outcome(&self, run: &str, prompt: &Option<String>) {
-        self.terminal_outcomes.lock().expect("structured terminal outcomes poisoned")
+        self.terminal_outcomes
+            .lock()
+            .expect("structured terminal outcomes poisoned")
             .remove(&(run.into(), prompt.clone()));
     }
 

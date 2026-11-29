@@ -134,16 +134,29 @@ pub(super) async fn handle_daemon_peer_request(
     }
     if let RelayPeerRequest::ReadProviderAccountCopyReceipt { binding } = request {
         let result = match require_bound_managed_context_sender(
-            caller_identity.as_ref(), &encrypted_request,
+            caller_identity.as_ref(),
+            &encrypted_request,
         ) {
-            Ok(identity) => router.runtime_state().read_provider_account_copy_receipt(
-                stable_peer_daemon_id(from_daemon_id), &requester_public_key, identity, binding,
-            ).await,
-            Err(_) => Err(crate::provider_account_copy::failure("provider_account_copy_unauthorized")),
+            Ok(identity) => {
+                router
+                    .runtime_state()
+                    .read_provider_account_copy_receipt(
+                        stable_peer_daemon_id(from_daemon_id),
+                        &requester_public_key,
+                        identity,
+                        binding,
+                    )
+                    .await
+            }
+            Err(_) => Err(crate::provider_account_copy::failure(
+                "provider_account_copy_unauthorized",
+            )),
         };
         let response = match result {
             Ok(response) => response,
-            Err(error) => RelayPeerResponse::ProviderAccountCopyFailed { code: map_relay_error(&error).code },
+            Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
+                code: map_relay_error(&error).code,
+            },
         };
         return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
     }
@@ -3318,41 +3331,78 @@ mod tests {
     #[tokio::test]
     async fn a_bound_same_owner_worker_reaches_kernel_requests_through_the_encrypted_handler() {
         let _env = crate::env_lock::lock();
-        let worktree = crate::test_support::TestWorktree::new("same-owner-encrypted-kernel-request");
+        let worktree =
+            crate::test_support::TestWorktree::new("same-owner-encrypted-kernel-request");
         let mut config = lease_worker_config();
         config.kernel_runtime_role = crate::config::KernelRuntimeRole::General;
         config.remote_lease_capacity = None;
         config.room_agent_tools = true;
         let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-            .create_session(worktree.session_request().with_owner_user_id("user-1")).unwrap();
-        app.agents().bind_remote_execution(agent.id(), crate::agent::RemoteAgentBinding {
-            worker_kernel_id: "owner-worker".into(), worker_machine_id: "owner-machine".into(),
-            execution_lease_id: "owner-lease".into(), leased_agent_id: "owner-leased-agent".into(),
-            active_worker_provider_run_id: Some("owner-worker-run".into()), relay_url: None,
-            relay_token: None, relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION), worker_worktree_id: None,
-        }).unwrap();
-        let router = Arc::new(CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4));
+            .create_session(worktree.session_request().with_owner_user_id("user-1"))
+            .unwrap();
+        app.agents()
+            .bind_remote_execution(
+                agent.id(),
+                crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: "owner-worker".into(),
+                    worker_machine_id: "owner-machine".into(),
+                    execution_lease_id: "owner-lease".into(),
+                    leased_agent_id: "owner-leased-agent".into(),
+                    active_worker_provider_run_id: Some("owner-worker-run".into()),
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
+                    worker_worktree_id: None,
+                },
+            )
+            .unwrap();
+        let router = Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            4,
+        ));
         let state = Arc::new(RwLock::new(RelayClientState::default()));
         let private = relay_crypto::generate_private_key_base64();
         let public = relay_crypto::public_key_from_private_key_base64(&private).unwrap();
-        let identity = scoped_machine_identity("owner-machine", Some(public_key_thumbprint(&public)));
+        let identity =
+            scoped_machine_identity("owner-machine", Some(public_key_thumbprint(&public)));
         let context = crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext {
-            home_kernel_id: config.daemon_id.clone(), home_session_id: session.id().into(),
-            home_agent_id: agent.id().into(), home_prompt_id: None,
-            leased_agent_id: "owner-leased-agent".into(), worker_kernel_id: "owner-worker".into(),
-            worker_machine_id: "owner-machine".into(), worker_provider_run_id: "owner-worker-run".into(),
+            home_kernel_id: config.daemon_id.clone(),
+            home_session_id: session.id().into(),
+            home_agent_id: agent.id().into(),
+            home_prompt_id: None,
+            leased_agent_id: "owner-leased-agent".into(),
+            worker_kernel_id: "owner-worker".into(),
+            worker_machine_id: "owner-machine".into(),
+            worker_provider_run_id: "owner-worker-run".into(),
             worker_worktree_path: worktree.path().display().to_string(),
-            worker_workspace_identity: crate::io::WorkspaceIdentity::local(worktree.path().display().to_string()),
+            worker_workspace_identity: crate::io::WorkspaceIdentity::local(
+                worktree.path().display().to_string(),
+            ),
         };
         let ask = |identity| {
-            let (router, state, private, context) = (router.clone(), state.clone(), private.clone(), context.clone());
+            let (router, state, private, context) = (
+                router.clone(),
+                state.clone(),
+                private.clone(),
+                context.clone(),
+            );
             let target = config.relay_public_key.clone();
             async move {
-                send_authenticated_peer_request_for_test(&router, &state, "owner-worker", identity,
-                    &private, &target, RelayPeerRequest::ForwardMetaRuntimeTool { context,
-                        tool_name: "chariox_kernel_request".into(), arguments: serde_json::json!({"request":{"ListSessions":null}}),
-                    }).await
+                send_authenticated_peer_request_for_test(
+                    &router,
+                    &state,
+                    "owner-worker",
+                    identity,
+                    &private,
+                    &target,
+                    RelayPeerRequest::ForwardMetaRuntimeTool {
+                        context,
+                        tool_name: "chariox_kernel_request".into(),
+                        arguments: serde_json::json!({"request":{"ListSessions":null}}),
+                    },
+                )
+                .await
             }
         };
         let first = ask(identity.clone()).await;
@@ -3361,12 +3411,21 @@ mod tests {
             "the real encrypted handler must compose the bound same-owner identity with home reach: {first:?}");
         let mut unbound = identity.clone();
         unbound.public_key_thumbprint = Some("not-the-encrypted-sender".into());
-        assert!(ask(unbound).await.is_err(), "same-owner metadata without sender binding must not grant owner reach");
-        let mut foreign = identity.clone(); foreign.user_id = Some("another-owner".into());
-        assert!(ask(foreign).await.is_err(), "the same authenticated sender of another owner still needs its own sudo authority");
+        assert!(
+            ask(unbound).await.is_err(),
+            "same-owner metadata without sender binding must not grant owner reach"
+        );
+        let mut foreign = identity.clone();
+        foreign.user_id = Some("another-owner".into());
+        assert!(
+            ask(foreign).await.is_err(),
+            "the same authenticated sender of another owner still needs its own sudo authority"
+        );
         let after = ask(identity).await;
-        assert!(matches!(after, Ok(RelayPeerResponse::MetaRuntimeToolHandled { result }) if result.ok),
-            "refused peers must not change the current owner's successful encrypted path");
+        assert!(
+            matches!(after, Ok(RelayPeerResponse::MetaRuntimeToolHandled { result }) if result.ok),
+            "refused peers must not change the current owner's successful encrypted path"
+        );
     }
 
     // MP-08 / MP-09 / MP-10 / MP-11 (files r1): the files of this machine answer a kernel of the

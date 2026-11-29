@@ -107,13 +107,18 @@ impl KernelRuntimeState {
                 && card.handoff().is_none()
                 && card.app_confirmation().is_none()
                 && card.view().is_some_and(|view| {
-                    view.browser_region.verification.is_none() && view.browser_region.done_text.is_none()
+                    view.browser_region.verification.is_none()
+                        && view.browser_region.done_text.is_none()
                 })
         };
         if !plain(request) {
             return Ok(None);
         }
-        let tab = &request.view().expect("plain card has a view").browser_region.tab_id;
+        let tab = &request
+            .view()
+            .expect("plain card has a view")
+            .browser_region
+            .tab_id;
         let session = self.owned.session_store.get_session(session_id)?;
         let Some(existing) = session
             .active_interactions()
@@ -122,7 +127,9 @@ impl KernelRuntimeState {
                 card.id() != request.id()
                     && card.agent_id() == Some(agent_id)
                     && plain(card)
-                    && card.view().is_some_and(|open| open.browser_region.tab_id == *tab)
+                    && card
+                        .view()
+                        .is_some_and(|open| open.browser_region.tab_id == *tab)
             })
             .map(|card| card.id().to_owned())
         else {
@@ -405,7 +412,12 @@ impl KernelRuntimeState {
                 self.user_domain_agent_authority(run)?;
             }
             let (view, hidden) = self
-                .resolve_popup_view_seen(session_id, agent_id, &interaction_id, &view.browser_region)
+                .resolve_popup_view_seen(
+                    session_id,
+                    agent_id,
+                    &interaction_id,
+                    &view.browser_region,
+                )
                 .await?;
             (Some(view), hidden)
         } else {

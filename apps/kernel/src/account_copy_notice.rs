@@ -149,25 +149,28 @@ impl ProviderAccountProfileRegistry {
         )?;
         let shared = |profile: &ProviderAccountProfile, stored: &StoredProviderAccountProfile| {
             stored.materialized_replica
-            || stored.managed_context_replica.is_some()
-            || !profile.materializations.is_empty()
-            || stored.transferred_from.is_some()
-            || document.credential_copy_notices.iter().any(|notice| {
-                notice.owner_user_id == owner_user_id
-                    && notice.provider == profile.provider
-                    && notice.profile_id == profile.profile_id
-            })
-            || document.credential_copies_issued.iter().any(|issued| {
-                issued.owner_user_id == owner_user_id
-                    && issued.provider == profile.provider
-                    && issued.profile_id == profile.profile_id
-            })
+                || stored.managed_context_replica.is_some()
+                || !profile.materializations.is_empty()
+                || stored.transferred_from.is_some()
+                || document.credential_copy_notices.iter().any(|notice| {
+                    notice.owner_user_id == owner_user_id
+                        && notice.provider == profile.provider
+                        && notice.profile_id == profile.profile_id
+                })
+                || document.credential_copies_issued.iter().any(|issued| {
+                    issued.owner_user_id == owner_user_id
+                        && issued.provider == profile.provider
+                        && issued.profile_id == profile.profile_id
+                })
         };
         if shared(&profile, stored) || profile.provider != "codex" {
             return Ok(shared(&profile, stored));
         }
         let source = account_copy::credential_source_in_document(
-            &document, owner_user_id, &profile.provider, &profile.profile_id,
+            &document,
+            owner_user_id,
+            &profile.provider,
+            &profile.profile_id,
         )?;
         if shared(&source.public, source) {
             return Ok(true);
@@ -213,11 +216,13 @@ impl ProviderAccountProfileRegistry {
             return Ok(());
         }
         let original = document.clone();
-        document.credential_copies_issued.push(IssuedCredentialCopy {
-            owner_user_id: owner_user_id.into(),
-            provider: provider.into(),
-            profile_id: profile.profile_id,
-        });
+        document
+            .credential_copies_issued
+            .push(IssuedCredentialCopy {
+                owner_user_id: owner_user_id.into(),
+                provider: provider.into(),
+                profile_id: profile.profile_id,
+            });
         if let Err(error) = self.persist_locked(&document) {
             *document = original;
             return Err(error);
@@ -441,45 +446,99 @@ mod tests {
         let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
         let source = registry.create_managed("owner", "codex", "Source").unwrap();
         let other = registry.create_managed("owner", "codex", "Other").unwrap();
-        let foreign = registry.create_managed("other-owner", "codex", "Foreign").unwrap();
-        let environment = registry.resolve_environment("owner", "codex", &source.profile_id).unwrap();
+        let foreign = registry
+            .create_managed("other-owner", "codex", "Foreign")
+            .unwrap();
+        let environment = registry
+            .resolve_environment("owner", "codex", &source.profile_id)
+            .unwrap();
         let home = PathBuf::from(&environment["CODEX_HOME"]);
         fs::create_dir_all(&home).unwrap();
         fs::write(home.join("auth.json"), br#"{"OPENAI_API_KEY":"synthetic"}"#).unwrap();
-        let api_key = registry.export_materialization("owner", "codex", &source.profile_id).unwrap();
-        registry.record_credential_issued("owner", &api_key).unwrap();
-        assert!(!registry.credential_is_shared("owner", "codex", &source.profile_id).unwrap());
+        let api_key = registry
+            .export_materialization("owner", "codex", &source.profile_id)
+            .unwrap();
+        registry
+            .record_credential_issued("owner", &api_key)
+            .unwrap();
+        assert!(!registry
+            .credential_is_shared("owner", "codex", &source.profile_id)
+            .unwrap());
 
-        fs::write(home.join("auth.json"), br#"{"tokens":{"refresh_token":"synthetic"}}"#).unwrap();
+        fs::write(
+            home.join("auth.json"),
+            br#"{"tokens":{"refresh_token":"synthetic"}}"#,
+        )
+        .unwrap();
         fs::write(home.join("config.toml"), "keep").unwrap();
-        let issued = registry.export_materialization("owner", "codex", &source.profile_id).unwrap();
+        let issued = registry
+            .export_materialization("owner", "codex", &source.profile_id)
+            .unwrap();
         registry.record_credential_issued("owner", &issued).unwrap();
         registry.record_credential_issued("owner", &issued).unwrap();
-        assert!(registry.credential_is_shared("owner", "codex", &source.profile_id).unwrap());
-        assert!(!registry.credential_is_shared("owner", "codex", &other.profile_id).unwrap());
-        assert!(!registry.credential_is_shared("other-owner", "codex", &foreign.profile_id).unwrap());
-        assert!(registry.credential_is_shared("other-owner", "codex", &source.profile_id).is_err());
-        assert!(registry.record_credential_issued("other-owner", &issued).is_err());
+        assert!(registry
+            .credential_is_shared("owner", "codex", &source.profile_id)
+            .unwrap());
+        assert!(!registry
+            .credential_is_shared("owner", "codex", &other.profile_id)
+            .unwrap());
+        assert!(!registry
+            .credential_is_shared("other-owner", "codex", &foreign.profile_id)
+            .unwrap());
+        assert!(registry
+            .credential_is_shared("other-owner", "codex", &source.profile_id)
+            .is_err());
+        assert!(registry
+            .record_credential_issued("other-owner", &issued)
+            .is_err());
         {
             let document = registry.read_document().unwrap();
             assert_eq!(document.credential_copies_issued.len(), 1);
-            assert!(document.credential_copy_notices.is_empty(), "issuing is not receiving");
+            assert!(
+                document.credential_copy_notices.is_empty(),
+                "issuing is not receiving"
+            );
         }
-        assert!(registry.take_credential_copy_notice("owner", "codex", &source.profile_id, "source-machine").unwrap().is_none());
+        assert!(registry
+            .take_credential_copy_notice("owner", "codex", &source.profile_id, "source-machine")
+            .unwrap()
+            .is_none());
         let mut received = issued.clone();
         received.profile.profile_id = other.profile_id.clone();
-        registry.record_credential_copy("owner", &received, "source-machine").unwrap();
-        assert!(registry.credential_is_shared("owner", "codex", &other.profile_id).unwrap());
-        assert_eq!(registry.read_document().unwrap().credential_copies_issued.len(), 1);
-        assert!(registry.take_credential_copy_notice("owner", "codex", &other.profile_id, "receiver-machine").unwrap().is_some());
+        registry
+            .record_credential_copy("owner", &received, "source-machine")
+            .unwrap();
+        assert!(registry
+            .credential_is_shared("owner", "codex", &other.profile_id)
+            .unwrap());
+        assert_eq!(
+            registry
+                .read_document()
+                .unwrap()
+                .credential_copies_issued
+                .len(),
+            1
+        );
+        assert!(registry
+            .take_credential_copy_notice("owner", "codex", &other.profile_id, "receiver-machine")
+            .unwrap()
+            .is_some());
         drop(registry);
         let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
-        assert!(registry.credential_is_shared("owner", "codex", &source.profile_id).unwrap());
-        assert!(registry.discard_shared_login("owner", "codex", &source.profile_id).unwrap());
+        assert!(registry
+            .credential_is_shared("owner", "codex", &source.profile_id)
+            .unwrap());
+        assert!(registry
+            .discard_shared_login("owner", "codex", &source.profile_id)
+            .unwrap());
         assert!(!home.join("auth.json").exists());
-        assert_eq!(fs::read_to_string(home.join("config.toml")).unwrap(), "keep");
-        assert!(registry.discard_shared_login("owner", "codex", &source.profile_id).unwrap());
+        assert_eq!(
+            fs::read_to_string(home.join("config.toml")).unwrap(),
+            "keep"
+        );
+        assert!(registry
+            .discard_shared_login("owner", "codex", &source.profile_id)
+            .unwrap());
         assert!(!fs::read_to_string(&path).unwrap().contains("refresh_token"));
     }
-
 }

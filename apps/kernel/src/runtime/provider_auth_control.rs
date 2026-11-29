@@ -1158,13 +1158,23 @@ pub(crate) async fn execute_logout_provider_request(
     let config = runtime_state.config_snapshot().await;
     let response = tokio::task::spawn_blocking(move || {
         let request = if profile.provider == "codex" {
-            LogoutProviderRequest { account_profile: profile.profile_id.clone(), ..request }
-        } else { request };
+            LogoutProviderRequest {
+                account_profile: profile.profile_id.clone(),
+                ..request
+            }
+        } else {
+            request
+        };
         let copy_logout_gate = registry.copy_logout_gate(
-            &owner_user_id, &profile.provider, &profile.profile_id,
+            &owner_user_id,
+            &profile.provider,
+            &profile.profile_id,
             crate::account_profile::CopyLogoutRole::Logout,
         )?;
-        let _copy_logout_guard = copy_logout_gate.as_ref().map(|gate| gate.lock(&registry)).transpose()?;
+        let _copy_logout_guard = copy_logout_gate
+            .as_ref()
+            .map(|gate| gate.lock(&registry))
+            .transpose()?;
         let local_only = !request.end_everywhere
             && registry.discard_shared_login(
                 &owner_user_id,

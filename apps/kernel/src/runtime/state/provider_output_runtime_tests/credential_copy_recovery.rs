@@ -391,7 +391,10 @@ async fn run_case(recovery: RecoveryCase) {
                 .unwrap();
             if let Some(interaction) = snapshot.active_interaction_for_agent(agent.id()) {
                 if let Some(login) = interaction.provider_login().cloned() {
-                    assert_eq!(interaction.title(), Some("Sign in again on fixture-copy-worker"));
+                    assert_eq!(
+                        interaction.title(),
+                        Some("Sign in again on fixture-copy-worker")
+                    );
                     break login;
                 }
             }

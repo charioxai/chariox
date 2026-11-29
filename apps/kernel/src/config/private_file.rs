@@ -52,8 +52,10 @@ pub(super) fn write_private_file_publication(
     {
         let _ = (path, contents);
         // The ordinary Windows writer is in-place and cannot promise an unpublished Err.
-        Err(io::Error::new(io::ErrorKind::Unsupported,
-            "atomic no-ask settings publication requires the Unix private-file writer"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic no-ask settings publication requires the Unix private-file writer",
+        ))
     }
 }
 

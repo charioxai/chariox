@@ -64,20 +64,22 @@ pub(super) fn redacted_for_user(mut session: RuntimeSession, user_id: &str) -> R
             agent.set_visible_in_freeform(visible_agent_ids.contains(agent.id()));
         }
     } else {
-        session.agents = Arc::new(Arc::unwrap_or_clone(session.agents)
-            .into_iter()
-            .map(|agent| {
-                if agent.owner_user_id() == user_id {
-                    let mut agent = agent;
-                    agent.set_visible_in_freeform(true);
-                    agent
-                } else {
-                    let mut agent = agent.redacted_parameters();
-                    agent.set_visible_in_freeform(visible_agent_ids.contains(agent.id()));
-                    agent
-                }
-            })
-            .collect());
+        session.agents = Arc::new(
+            Arc::unwrap_or_clone(session.agents)
+                .into_iter()
+                .map(|agent| {
+                    if agent.owner_user_id() == user_id {
+                        let mut agent = agent;
+                        agent.set_visible_in_freeform(true);
+                        agent
+                    } else {
+                        let mut agent = agent.redacted_parameters();
+                        agent.set_visible_in_freeform(visible_agent_ids.contains(agent.id()));
+                        agent
+                    }
+                })
+                .collect(),
+        );
     }
     if user_id != session.owner_user_id() {
         for agent in Arc::make_mut(&mut session.agents) {

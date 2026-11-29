@@ -153,7 +153,9 @@ impl CodexRuntimeState {
         socket: CodexSocket,
         next_request_id: u64,
     ) -> Self {
-        let usage_total = thread_id.is_none().then(crate::usage_accounting::Usage::zero);
+        let usage_total = thread_id
+            .is_none()
+            .then(crate::usage_accounting::Usage::zero);
         let mut state = Self::new(
             endpoint,
             thread_id.unwrap_or_default(),

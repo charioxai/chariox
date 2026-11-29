@@ -144,9 +144,7 @@ pub(crate) async fn execute(
             if let Some(approval) = approval {
                 // The named approval still applies only to the same limit values, currency and version.
                 if !read().await?.same_limits(&current) {
-                    return Err(
-                        crate::runtime::state::machine_acquisition::limits::stale_limits(),
-                    );
+                    return Err(crate::runtime::state::machine_acquisition::limits::stale_limits());
                 }
                 if let ControlPlaneRequest::SetLimits {
                     expected_version,
@@ -237,12 +235,11 @@ pub(crate) async fn execute(
             .await
             .ok()
             .as_ref()
-            .and_then(crate::runtime::state::machine_acquisition::limits::AccountLimits::from_response)
-            {
+            .and_then(
+                crate::runtime::state::machine_acquisition::limits::AccountLimits::from_response,
+            ) {
                 Some(limits) => {
-                    crate::runtime::state::machine_acquisition::limits::AccountBound::Limits(
-                        limits,
-                    )
+                    crate::runtime::state::machine_acquisition::limits::AccountBound::Limits(limits)
                 }
                 None => crate::runtime::state::machine_acquisition::limits::AccountBound::Unread,
             }

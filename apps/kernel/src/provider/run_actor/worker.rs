@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc};
+use tokio::sync::{mpsc as tokio_mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::DaemonError;
 use crate::prompt_assembly::PromptEnvelope;
@@ -12,9 +12,9 @@ use super::command_execution::{
     execute_submit_command, execute_terminate_command, execute_utility_command,
 };
 use super::finished_jobs::{
-    FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob, FinishedProviderPromptSubmitJob,
-    FinishedProviderRunSelectionSyncJob, push_finished_abort, push_finished_output_poll,
-    push_finished_selection_sync, push_finished_submit,
+    push_finished_abort, push_finished_output_poll, push_finished_selection_sync,
+    push_finished_submit, FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob,
+    FinishedProviderPromptSubmitJob, FinishedProviderRunSelectionSyncJob,
 };
 use super::in_flight::ProviderRunInFlightState;
 use super::native_interaction::ProviderNativeInteractionBridgeStore;

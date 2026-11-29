@@ -35,7 +35,14 @@ pub(super) struct ProviderRunRuntimeRegistry {
     cleared_runs: Arc<Mutex<BTreeSet<String>>>,
     assessment_outputs: Arc<Mutex<BTreeMap<String, crate::provider::ProviderPromptSignalBatch>>>,
     #[cfg(test)]
-    clear_handoff_probe: Arc<Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>>,
+    clear_handoff_probe: Arc<
+        Mutex<
+            Option<(
+                std::sync::mpsc::SyncSender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
+    >,
 }
 
 impl ProviderRunRuntimeRegistry {
@@ -143,8 +150,12 @@ impl ProviderRunRuntimeRegistry {
             .insert(run_id.to_string());
         #[cfg(test)]
         if let Some((entered, release)) = self.clear_handoff_probe.lock().unwrap().take() {
-            entered.send(()).expect("handoff observer remains connected");
-            release.recv().expect("handoff observer releases clear on success or unwind");
+            entered
+                .send(())
+                .expect("handoff observer remains connected");
+            release
+                .recv()
+                .expect("handoff observer releases clear on success or unwind");
         }
         self.clear_runtime_state(run_id, stop_opencode);
     }
@@ -214,9 +225,13 @@ impl ProviderRunRuntimeRegistry {
             return;
         };
         process.begin_retirement();
-        let record = Arc::new(RetiringClaudeRuntime { process, slot,
-            #[cfg(test)] lease_observed: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)] lease_outcome: std::sync::atomic::AtomicU8::new(0),
+        let record = Arc::new(RetiringClaudeRuntime {
+            process,
+            slot,
+            #[cfg(test)]
+            lease_observed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            lease_outcome: std::sync::atomic::AtomicU8::new(0),
         });
         self.retiring_claude_runs
             .lock()
@@ -414,7 +429,9 @@ impl ProviderRunRuntimeRegistry {
         // Return the unique lease to its exact generation, never a live lookup.
         // Removal already owns this Arc while retirement registration is pending;
         // a replacement has another Arc and cannot receive this state.
-        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
     }
 
     pub(super) fn restore_codex_runtime_if_live(
@@ -1206,9 +1223,18 @@ while IFS= read -r line; do :; done
         let release = Release(process.defer_cleanup_for_test());
         registry.insert_claude_runtime(run.id().into(), old.state);
         let (old_slot, old_state) = registry.take_claude_runtime(run.id()).unwrap();
-        assert!(old_slot.lock().unwrap().is_none(), "the real old generation receiver is leased");
+        assert!(
+            old_slot.lock().unwrap().is_none(),
+            "the real old generation receiver is leased"
+        );
         registry.clear_runtime(run.id(), false);
-        let retired_record = registry.retiring_claude_runs.lock().unwrap().get(run.id()).unwrap()[0].clone();
+        let retired_record = registry
+            .retiring_claude_runs
+            .lock()
+            .unwrap()
+            .get(run.id())
+            .unwrap()[0]
+            .clone();
         let fresh = crate::provider::initialize_claude_runtime(&run).unwrap();
         let fresh_identity = fresh
             .state
@@ -1221,17 +1247,32 @@ while IFS= read -r line; do :; done
         assert_eq!(registry.claude_owned_processes(run.id()).len(), 2);
         drop(release);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while retired_record.lease_outcome.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            assert!(std::time::Instant::now() < until, "the real retired worker must report its leased-slot attempt");
+        while retired_record
+            .lease_outcome
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "the real retired worker must report its leased-slot attempt"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(retired_record.lease_outcome.load(std::sync::atomic::Ordering::Acquire), 1,
-            "a context-None retirement must retain its leased receiver for the exact generation");
+        assert_eq!(
+            retired_record
+                .lease_outcome
+                .load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "a context-None retirement must retain its leased receiver for the exact generation"
+        );
         assert!(process.prompt_abort_context().is_none());
         assert_eq!(registry.claude_owned_processes(run.id()).len(), 2);
         registry.restore_claude_runtime_if_live(run.id(), &old_slot, old_state);
-        assert_eq!(registry.claude_process_identities(), vec![(run.id().to_string(), fresh_identity.clone())],
-            "returning the old lease must never replace the same-run successor");
+        assert_eq!(
+            registry.claude_process_identities(),
+            vec![(run.id().to_string(), fresh_identity.clone())],
+            "returning the old lease must never replace the same-run successor"
+        );
         while registry.claude_owned_processes(run.id()).len() != 1 {
             assert!(
                 std::time::Instant::now() < until,
@@ -1293,11 +1334,14 @@ while IFS= read -r line; do :; done
                 &LaunchProviderRequest::new("s", "claude", "claude", "default", "default"),
                 ProviderLaunchResult {
                     endpoint_mode: AgentEndpointMode::External,
-                    process_label: "fixture-pipe".into(), pty_target: None,
+                    process_label: "fixture-pipe".into(),
+                    pty_target: None,
                     pty_program: Some("/bin/sh".into()),
                     pty_args: vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
-                    pty_env: Default::default(), pty_env_remove: vec![],
-                    working_directory: None, structured_endpoint: None,
+                    pty_env: Default::default(),
+                    pty_env_remove: vec![],
+                    working_directory: None,
+                    structured_endpoint: None,
                 },
             );
             let registry = ProviderRunRuntimeRegistry::default();
@@ -1313,24 +1357,39 @@ while IFS= read -r line; do :; done
             let (release, resume) = std::sync::mpsc::sync_channel(1);
             *registry.clear_handoff_probe.lock().unwrap() = Some((entered, resume));
             let clearing = std::thread::spawn({
-                let registry = registry.clone(); let id = run.id().to_string();
+                let registry = registry.clone();
+                let id = run.id().to_string();
                 move || registry.clear_runtime(&id, false)
             });
-            observing.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            observing
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
             assert!(registry.cleared_runs.lock().unwrap().contains(run.id()));
-            assert!(!registry.retiring_claude_runs.lock().unwrap().contains_key(run.id()));
+            assert!(!registry
+                .retiring_claude_runs
+                .lock()
+                .unwrap()
+                .contains_key(run.id()));
             registry.restore_claude_runtime_if_live(run.id(), &slot, state);
             let returned = slot.lock().unwrap().is_some();
             release.send(()).unwrap();
             clearing.join().unwrap();
             assert!(returned, "the actual lease returned between tombstone and retirement registration was discarded; captured={captured}");
             let fresh = crate::provider::initialize_claude_runtime(&run).unwrap();
-            let identity = fresh.state.process_identity_slot().lock().unwrap().clone().unwrap();
+            let identity = fresh
+                .state
+                .process_identity_slot()
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap();
             registry.insert_claude_runtime(run.id().into(), fresh.state);
-            assert_eq!(registry.claude_process_identities(), vec![(run.id().into(), identity)],
-                "the old returned slot must never replace the same-run successor");
+            assert_eq!(
+                registry.claude_process_identities(),
+                vec![(run.id().into(), identity)],
+                "the old returned slot must never replace the same-run successor"
+            );
             registry.clear_runtime(run.id(), false);
         }
     }
-
 }
