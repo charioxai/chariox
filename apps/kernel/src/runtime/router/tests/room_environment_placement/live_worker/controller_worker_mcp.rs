@@ -2956,7 +2956,12 @@ async fn check_bound_room_popup(
                 );
             }
         }
-        dispatch_json(&fixture.home,json!({"RespondToInteraction":{"session_id":room,"interaction_id":card.id(),"choice_id":"done"}})).await.unwrap();
+        dispatch_json(
+            &fixture.home,
+            json!({"RespondToInteraction":{"session_id":room,"interaction_id":card.id(),"choice_id":"done"}}),
+        )
+        .await
+        .unwrap();
     };
     let (result, ()) = timeout(Duration::from_secs(if close_tab { 5 } else { 30 }), async {
         tokio::join!(call, answer)
@@ -3177,7 +3182,12 @@ async fn check_bound_room_popup_gates(
                 !completed.load(Ordering::SeqCst),
                 "the gate remains pending without its text or accepted proof"
             );
-            dispatch_json(&fixture.home,json!({"RespondToInteraction":{"session_id":room,"interaction_id":original.id(),"choice_id":"cancel"}})).await.unwrap();
+            dispatch_json(
+            &fixture.home,
+            json!({"RespondToInteraction":{"session_id":room,"interaction_id":original.id(),"choice_id":"cancel"}}),
+        )
+        .await
+        .unwrap();
         };
         let (result, ()) = timeout(Duration::from_secs(12), async {
             tokio::join!(call, answer)
@@ -3312,17 +3322,33 @@ async fn check_bound_room_popup_custom_replay(
             daemon_id: Some(fixture.home_state.config.daemon_id.clone()),
             daemon_alias: None,
         };
-        let lost=crate::transport::relay_client::send_peer_request_via_temporary_connection_with_timeout(
-            &worker_state.config,target,RelayPeerRequest::ForwardNativeTurnInteraction{context:context.clone(),interaction:admitted.clone()},Duration::from_millis(100)).await;
+        let lost = crate::transport::relay_client::send_peer_request_via_temporary_connection_with_timeout(
+            &worker_state.config,
+            target,
+            RelayPeerRequest::ForwardNativeTurnInteraction {
+                context: context.clone(),
+                interaction: admitted.clone(),
+            },
+            Duration::from_millis(100),
+        )
+        .await;
         let lost =
             lost.expect_err("the duplicate request cannot receive the person's future answer");
         assert!(
-            matches!(lost, DaemonError::LocalTransport {operation:"read temporary relay peer response",ref message}
+            matches!(lost, DaemonError::LocalTransport {
+                operation: "read temporary relay peer response",
+                ref message
+            }
             if message.starts_with("timed out waiting for relay peer response")),
             "require an actual response wait timeout, never a connection or authority refusal"
         );
         *retained.lock().unwrap() = Some((context, admitted));
-        dispatch_json(&fixture.home,json!({"RespondToInteraction":{"session_id":room,"interaction_id":card.id(),"choice_id":"reply","reply":"Route Ω"}})).await.unwrap();
+        dispatch_json(
+            &fixture.home,
+            json!({"RespondToInteraction":{"session_id":room,"interaction_id":card.id(),"choice_id":"reply","reply":"Route Ω"}}),
+        )
+        .await
+        .unwrap();
     };
     let (result, ()) = timeout(Duration::from_secs(10), async {
         tokio::join!(call, answer)
