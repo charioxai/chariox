@@ -135,6 +135,59 @@ pub(super) async fn admit_frame(
         caller.user_id = Some(turn.owner_user_id);
         return Ok(caller);
     }
+    // A covered process names a background process: the covering needs this socket's OS peer.
+    // Before the owner's-agent branch: that agent covers its own background process too (row 776).
+    if let KernelIncomingFrame::Request {
+        request_id,
+        request: crate::local::LocalDaemonRequest::CoverKernelAccessProcess(request),
+        kernel: None,
+        ..
+    } = frame
+    {
+        let covered = {
+            let mut binding = bound_grant.lock().expect("bound grant poisoned");
+            let covered =
+                runtime_state.cover_kernel_access_process(peer, binding.as_deref(), request);
+            if let Ok((grant_id, _)) = &covered {
+                binding.get_or_insert_with(|| grant_id.clone());
+            }
+            covered
+        };
+        let (response, error) = match covered {
+            Ok((grant_id, process)) => (
+                Some(
+                    serde_json::to_value(crate::local::LocalDaemonResponse::KernelAccessCovered {
+                        grant_id,
+                        process,
+                    })
+                    .unwrap(),
+                ),
+                None,
+            ),
+            Err(e) => (
+                None,
+                Some(match Refusal::exact(&e) {
+                    Some(refusal) => refusal.transport_error_for(peer.pid),
+                    None => map_kernel_error(&e),
+                }),
+            ),
+        };
+        let _ = try_send_outgoing_frame(
+            outgoing_tx,
+            close_tx,
+            close_requested,
+            &runtime.transport_health,
+            KernelOutgoingFrame::Response {
+                kernel: None,
+                request_id: request_id.clone(),
+                response: Box::new(response),
+                error,
+            },
+            None,
+            None,
+        );
+        return Err(());
+    }
     // Row 405: the owner's agent, from its own shell, has the owner's authority here and,
     // with --kernel, on the owner's other kernels. Only payments and secrets are refused.
     let reach_prefix = crate::runtime::state::reach::REACH_PREFIX;
@@ -347,58 +400,6 @@ pub(super) async fn admit_frame(
                 None,
             );
         });
-        return Err(());
-    }
-    // A covered process names a background process: the covering needs this socket's OS peer.
-    if let KernelIncomingFrame::Request {
-        request_id,
-        request: crate::local::LocalDaemonRequest::CoverKernelAccessProcess(request),
-        kernel: None,
-        ..
-    } = frame
-    {
-        let covered = {
-            let mut binding = bound_grant.lock().expect("bound grant poisoned");
-            let covered =
-                runtime_state.cover_kernel_access_process(peer, binding.as_deref(), request);
-            if let Ok((grant_id, _)) = &covered {
-                binding.get_or_insert_with(|| grant_id.clone());
-            }
-            covered
-        };
-        let (response, error) = match covered {
-            Ok((grant_id, process)) => (
-                Some(
-                    serde_json::to_value(crate::local::LocalDaemonResponse::KernelAccessCovered {
-                        grant_id,
-                        process,
-                    })
-                    .unwrap(),
-                ),
-                None,
-            ),
-            Err(e) => (
-                None,
-                Some(match Refusal::exact(&e) {
-                    Some(refusal) => refusal.transport_error_for(peer.pid),
-                    None => map_kernel_error(&e),
-                }),
-            ),
-        };
-        let _ = try_send_outgoing_frame(
-            outgoing_tx,
-            close_tx,
-            close_requested,
-            &runtime.transport_health,
-            KernelOutgoingFrame::Response {
-                kernel: None,
-                request_id: request_id.clone(),
-                response: Box::new(response),
-                error,
-            },
-            None,
-            None,
-        );
         return Err(());
     }
     let (grant, verdict) = {
