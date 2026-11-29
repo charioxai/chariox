@@ -1092,6 +1092,64 @@ async fn d1_dismissing_a_question_card_does_not_cancel_the_task() {
         .all(|card| card.id() != id));
 }
 
+/// Row 684: Dismiss leaves the card for the person's Inbox. The agent that held it no longer
+/// does, so its decision event acknowledges by sequence instead of needing an answer.
+#[tokio::test]
+async fn a_dismissed_card_its_agent_held_acknowledges_once() {
+    use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+    let t = tree(
+        "d684-held-dismiss",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    t.begin_task(&t.g);
+    t.begin_task(&t.p);
+    let task = t.working_task_of(&t.c);
+    let store = &t.runtime.owned.durable_state_store;
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which snapshot should I delete?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
+    };
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let id = Tree::blocked_card_id(&task);
+    assert_eq!(t.holder(&id), DecisionHolder::Agent(t.p.clone()));
+    let sequence = t.decision_events(&t.p)[0].sequence;
+
+    t.runtime
+        .owned
+        .resolve_runtime_interaction(&t.room, &id, "cancel", None, Some("local"), false)
+        .unwrap();
+
+    assert_eq!(t.holder(&id), DecisionHolder::User);
+    let acked = t
+        .runtime
+        .ack_agent_inbox(
+            &t.room,
+            &t.p,
+            &serde_json::json!({"sequence": sequence, "handled": true}),
+            1,
+        )
+        .await
+        .expect("a dismissed card no longer needs its former holder's answer");
+    assert_eq!(acked["acknowledged"], sequence);
+    assert_eq!(
+        store.agent_task(&task.task_id).unwrap().unwrap().state,
+        ExecutionState::Blocked,
+        "Dismiss must not cancel the child's task"
+    );
+}
+
 /// D4: a child's question card that its parents passed up to the person (`agent pass`) is only
 /// set aside by the person's Cancel/Dismiss: the child's task keeps waiting and the decision
 /// stays answerable in the person's Inbox.
