@@ -40,6 +40,10 @@ function registrations(ctx) {
       problem(typesFile, 'card types must be individually named and unique'); continue
     }
     seen.add(entry.type)
+    if (entry.copy !== undefined && (!entry.copy || typeof entry.copy !== 'object' || Array.isArray(entry.copy)
+      || Object.entries(entry.copy).some(([key, value]) => !key.trim() || typeof value !== 'string' || !value.trim()))) {
+      problem(typesFile, `card ${entry.type} copy must contain named nonempty strings`)
+    }
     if (!classes.has(entry.class)) problem(typesFile, `card ${entry.type} has an unapproved class`)
     // Validate every live registration, so editing the decisions file cannot silently remove its authority.
     const approved = decisions.some(d => d?.approved_by === 'Miguel' && typeof d.id === 'string'

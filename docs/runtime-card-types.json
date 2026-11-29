@@ -189,7 +189,10 @@
   },
   {
     "type": "popup_browser_region",
-    "class": "live browser card"
+    "class": "live browser card",
+    "copy": {
+      "show_page": "Show page"
+    }
   },
   {
     "type": "notify_person_notice_origin_agent",
