@@ -6,7 +6,9 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { makeRepo } from './lib/check-fixture.mjs'
-import { hashModules, isEntryPoint, mismatches, modulePath, replaceLiteral } from './rehash-protocol-snapshots.mjs'
+import { closing } from './lib/rust-scan.mjs'
+import { rustCode } from './lib/rust-production-source.mjs'
+import { hashModules, isEntryPoint, mismatches, modulePath, protocolExpectation, replaceLiteral } from './rehash-protocol-snapshots.mjs'
 
 const a = 'a'.repeat(64)
 const b = 'b'.repeat(64)
@@ -246,4 +248,49 @@ test('an intended bump recognizes the versioned JSON string bytes used by agent_
   assert.equal(r.snapshot()[r.protocol], before[r.protocol].replace(b, a))
   assert.equal(r.snapshot()[r.unrelated], before[r.unrelated])
   assert.deepEqual(JSON.parse(readFileSync(r.pins, 'utf8')), { local: 8, relayPeer: 3 })
+})
+
+
+// Real source layouts: their current digest literals remain in the owner files.
+for (const [module, owner] of [
+  ['browser_mirror', 'browser_mirror2_font_cache_1011_shape_is_pinned'],
+  ['client_catalog_revisions', 'client_catalog_revisions_534_142_are_versioned_and_hashed'],
+  ['cloud_relay', 'relay_status_control_capabilities_are_versioned_and_hashed'],
+  ['kernel_gateway', 'kernel_gateway_protocol_568_shapes_and_hash'],
+  ['owner_handoff', 'mp08_mp10_mp11_owner_handoff_protocol_477_snapshot_and_hash'],
+  ['panes_history', 'panes_history_508_range_steering_and_initial_content_snapshot'],
+  ['payment_card', 'payment_card_1002_shapes_are_pinned'],
+  ['provider_usage_activity', 'local_daemon_protocol_provider_run_usage_shape_is_versioned'],
+  ['remote_agent_binding_worktree', 'mp11_remote_agent_binding_worktree_1000_snapshot_and_hash'],
+  ['session_outline_tool_images', 'mp10_session_outline_tool_image_count_1000_snapshot_and_hash'],
+  ['web_bot_auth', 'web_bot_auth_project_opt_in_protocol_shape_and_hash'],
+]) test(`the current ${module} digest retains its version and dataflow owner`, () => {
+  const file = `apps/kernel/src/local/api/tests/protocol_shapes/${module}.rs`
+  const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+  const code = rustCode(source), fn = code.indexOf(`fn ${owner}(`)
+  assert.ok(fn >= 0)
+  const args = code.indexOf('(', fn), open = code.indexOf('{', closing(code, args) + 1), end = closing(code, open)
+  const pins = [...source.slice(open, end).matchAll(/"([0-9a-f]{64})"/g)]
+  assert.ok(pins.length > 0)
+  for (const pin of pins) assert.equal(protocolExpectation(file, source, pin[1]), `local::api::tests::protocol_shapes::${module}::${owner}`)
+})
+
+for (const expression of [
+  'format!("{:x}", Sha256::digest(b"unrelated"))',
+  'format!("{:x}", Sha256::digest(serde_json::to_vec(&serde_json::json!({"unrelated": true})).unwrap()))',
+]) test(`a version check does not authorize unrelated bytes: ${expression}`, () => {
+  const file = 'apps/kernel/src/local/api/tests/protocol_shapes/unrelated.rs'
+  const source = `#[test] fn unrelated() { assert_eq!(LOCAL_DAEMON_PROTOCOL_VERSION, 8); assert_eq!(${expression}, "${b}"); }`
+  assert.equal(protocolExpectation(file, source, b), null)
+})
+
+test('a shadowed digest cannot borrow the earlier protocol value', () => {
+  const file = 'apps/kernel/src/local/api/tests/protocol_shapes/unrelated.rs'
+  const source = `#[test] fn unrelated() {
+    let wire = serde_json::json!({"local": LOCAL_DAEMON_PROTOCOL_VERSION});
+    let hash = Sha256::digest(serde_json::to_vec(&wire).unwrap());
+    let hash = Sha256::digest(b"unrelated");
+    assert_eq!(format!("{hash:x}"), "${b}");
+  }`
+  assert.equal(protocolExpectation(file, source, b), null)
 })

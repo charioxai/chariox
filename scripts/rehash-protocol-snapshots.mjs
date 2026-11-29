@@ -88,7 +88,7 @@ function versionedFixtureCompanion(source, code, fixturePath) {
 
 // A version bump may update a protocol serialization expectation, never an arbitrary
 // digest elsewhere in the same module. Inspect the assertion that owns this literal.
-function protocolExpectation(file, source, pinned) {
+export function protocolExpectation(file, source, pinned) {
   const at = source.indexOf(`"${pinned}"`)
   if (at < 0 || source.indexOf(`"${pinned}"`, at + 1) >= 0) return null
   const code = rustCode(source)
@@ -129,6 +129,113 @@ function protocolExpectation(file, source, pinned) {
     if (serialized && versioned(initializer)) return `${modulePath(file)}::${owner.name}`
     const fixture = source.slice(from, to).match(/include_(?:str|bytes)!\s*\(\s*"([^"\n]+\.json)"\s*\)/)?.[1]
     if (fixture && (versionInOwner || versionedFixtureCompanion(source, code, fixture))) return `${modulePath(file)}::${owner.name}`
+  }
+  return dataflowExpectation(file, source, code, owner, at)
+}
+
+// Follow the bytes of the failed assertion, including named digests and fixture
+// constants. A version check elsewhere does not authorize an unrelated digest.
+function dataflowExpectation(file, source, code, owner, at) {
+  const body = code.slice(owner.open, owner.end)
+  const versioned = text => /\b(?:LOCAL_DAEMON_PROTOCOL_VERSION|RELAY_PEER_PROTOCOL_VERSION)\b/.test(text)
+  const versionInOwner = versioned(body)
+  const name = `${modulePath(file)}::${owner.name}`
+  const statementEnd = start => {
+    for (let i = start; i < owner.end; i++) {
+      if ('([{'.includes(code[i])) { const end = closing(code, i); if (end < 0) return -1; i = end }
+      else if (code[i] === ';') return i
+    }
+    return -1
+  }
+  const binding = (variable, before) => {
+    const pattern = new RegExp(`\\b(?:let\\s+(?:mut\\s+)?|const\\s+)${variable}\\s*(?::[^=;]+)?=`, 'g')
+    // Only constants may come from module scope; locals are confined to this owner.
+    const from = /^[A-Z_][A-Z_0-9]*$/.test(variable) ? 0 : owner.open
+    const matches = [...code.slice(from, before).matchAll(pattern)]
+    const found = matches.at(-1)
+    if (!found) return null
+    const start = from + found.index + found[0].length, end = statementEnd(start)
+    return end >= 0 && end < before ? { start, declaration: code.slice(from + found.index, start), expression: source.slice(start, end) } : null
+  }
+  const fixtureIsVersioned = variable => {
+    const parsed = [...body.matchAll(new RegExp(`\\blet\\s+(\\w+)\\s*:\\s*serde_json::Value\\s*=\\s*serde_json::from_(?:slice|str)\\(\\s*${variable}\\s*\\)`, 'g'))]
+    return parsed.some(match => {
+      for (const call of body.matchAll(/\bassert(?:_eq)?!\s*\(/g)) {
+        const open = code.indexOf('(', owner.open + call.index), end = closing(code, open)
+        const raw = source.slice(open, end + 1)
+        if (versioned(code.slice(open, end)) && new RegExp(`\\b${match[1]}\\s*\\[\\s*"(?:local|local_protocol|protocol_version)"\\s*\\]`).test(raw)) return true
+      }
+      return false
+    })
+  }
+  const wireSource = path => {
+    if (!versionInOwner || !/LocalDaemon(?:Request|Response)/.test(body) || !/serde_json::from_value/.test(body)) return false
+    const url = new URL(path, new URL(file, repositoryRoot))
+    if (!url.href.startsWith(new URL('apps/kernel/src/', repositoryRoot).href) || !url.pathname.endsWith('.rs')) return false
+    let included
+    try { included = rustCode(readFileSync(url, 'utf8')) } catch { return false }
+    // The pinned definition must declare a type actually used by this wire test.
+    return [...included.matchAll(/\bpub(?:\(crate\))?\s+(?:struct|enum)\s+(\w+)/g)]
+      .some(match => new RegExp(`\\b${match[1]}\\b`).test(body))
+  }
+  const input = (expression, before, depth = 0, seen = new Set(), variable, serialized = false) => {
+    if (depth > 16) return false
+    const clean = rustCode(expression)
+    serialized ||= /serde_json::(?:json!|to_value|to_vec|to_string)/.test(clean)
+    const include = expression.match(/include_(?:str|bytes)!\s*\(\s*"([^"\n]+)"\s*\)/)
+    if (include) {
+      if (include[1].endsWith('.rs')) return wireSource(include[1])
+      return include[1].endsWith('.json') && variable !== undefined && fixtureIsVersioned(variable)
+    }
+    if (/serde_json::(?:json!|to_value|to_vec|to_string)/.test(clean) && versioned(clean)) return true
+    if (serialized && versionInOwner && /\b(?:LocalDaemonRequest|LocalDaemonResponse|KernelIncomingFrame|KernelOutgoingFrame|RuntimeInteraction)::/.test(clean)) return true
+    for (const match of clean.matchAll(/\b[A-Za-z_]\w*\b/g)) {
+      const next = binding(match[0], before)
+      if (!next) continue
+      const key = `${match[0]}:${next.start}`
+      if (seen.has(key)) continue
+      const visited = new Set(seen); visited.add(key)
+      if (serialized && versionInOwner && /(?:LocalDaemonRequest|LocalDaemonResponse|crate::(?:local|session|session_history_page|terminal)::[A-Z]\w*)/.test(next.declaration) && /serde_json::from_value/.test(rustCode(next.expression))) return true
+      if (input(next.expression, next.start, depth + 1, visited, match[0], serialized)) return true
+    }
+    return false
+  }
+  const digest = (expression, before, depth = 0) => {
+    if (depth > 8) return false
+    const clean = rustCode(expression), call = /\bSha256::digest\s*\(/.exec(clean)
+    if (call) {
+      const open = clean.indexOf('(', call.index), end = closing(clean, open)
+      return end >= 0 && input(expression.slice(open + 1, end), before)
+    }
+    const formatted = expression.match(/format!\s*\(\s*"\{(\w+):x\}"/)
+    const variable = formatted?.[1] ?? clean.trim().match(/^([A-Za-z_]\w*)$/)?.[1]
+    const next = variable && binding(variable, before)
+    return next ? digest(next.expression, next.start, depth + 1) : false
+  }
+  for (const call of body.matchAll(/\bassert_eq!\s*\(/g)) {
+    const open = code.indexOf('(', owner.open + call.index), end = closing(code, open)
+    if (!(at > open && at < end)) continue
+    let comma = open + 1
+    for (; comma < end; comma++) {
+      if ('([{'.includes(code[comma])) { const close = closing(code, comma); if (close < 0) break; comma = close }
+      else if (code[comma] === ',') break
+    }
+    if (digest(source.slice(open + 1, comma), open)) return name
+  }
+  // A tuple binds each definition to its own expected hash before a shared loop
+  // assertion. Verify both loop variables and the serialized types it exercises.
+  for (const loop of body.matchAll(/\bfor\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)\s+in\s*\[/g)) {
+    const array = code.indexOf('[', owner.open + loop.index), arrayEnd = closing(code, array)
+    if (!(at > array && at < arrayEnd)) continue
+    const tupleStart = [...code.slice(array, at).matchAll(/\(/g)].map(match => array + match.index).filter(open => closing(code, open) > at).at(-1)
+    if (tupleStart === undefined) continue
+    const tupleEnd = closing(code, tupleStart)
+    const include = source.slice(tupleStart, tupleEnd).match(/include_str!\s*\(\s*"([^"\n]+\.rs)"\s*\)/)
+    if (!include || !wireSource(include[1])) continue
+    const open = code.indexOf('{', arrayEnd), end = closing(code, open)
+    const loopBody = code.slice(open, end)
+    if (new RegExp(`Sha256::digest\\(\\s*${loop[1]}\\.as_bytes\\(\\)\\s*\\)`).test(loopBody)
+        && new RegExp(`\\b${loop[2]}\\s*,`).test(loopBody)) return name
   }
   return null
 }
