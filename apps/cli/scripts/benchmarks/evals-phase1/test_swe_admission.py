@@ -1,5 +1,6 @@
 """MP-08 / MP-10 / MP-11: admission blockers never become SWE predictions."""
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -97,10 +98,15 @@ class SweAdmissionTests(unittest.TestCase):
                 prediction = root / 'task.prediction.jsonl'
                 workspace = root / 'workspace'; workspace.mkdir()
                 edit = workspace / 'edit'; edit.write_text('preserved pre-prompt state')
+                subprocess.run(['git', 'init', '-q', str(workspace)], check=True)
+                subprocess.run(['git', '-C', str(workspace), 'add', 'edit'], check=True)
+                subprocess.run(['git', '-C', str(workspace), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                                'commit', '-qm', 'pinned pre-prompt state'], check=True)
+                base = subprocess.check_output(['git', '-C', str(workspace), 'rev-parse', 'HEAD'], text=True).strip()
                 result.write_text(json.dumps({'status': status, 'cleanup_complete': True,
                                              'session_id': None, 'agent_id': None, 'prompt_id': None}))
                 result.with_suffix('.evidence').mkdir()
-                self.assertTrue(swe_campaign.archive_unsettled_attempt(result, prediction, workspace))
+                self.assertTrue(swe_campaign.archive_unsettled_attempt(result, prediction, workspace, base))
                 self.assertEqual(edit.read_text(), 'preserved pre-prompt state')
                 kind = 'quota-attempts' if status == 'quota_exhausted' else 'unsettled-attempts'
                 archived = list((root / kind).rglob('task.json'))
