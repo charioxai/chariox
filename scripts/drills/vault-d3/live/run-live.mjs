@@ -9,7 +9,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { kernelBrowserScript, kernelStateSurfaces } from "./paths.mjs"
 import { startDrillKernel } from "./drill-kernel.mjs"
-import { fixtureCommand, fixtureState, restartFixtures, stopFixtures } from "./fixture-host.mjs"
+import { readFixtureNeedle, fixtureState, restartFixtures, stopFixtures } from "./fixture-host.mjs"
 import { spawn } from "node:child_process"
 import { surfaceMatrix, surfaceVerdicts } from "../never-seen/surface-scan.mjs"
 
@@ -112,8 +112,8 @@ Final answer: DONE.`
   const present = surfaceDefs.filter(s => s.kind === "proc" || hasDir(s.path)), absent = surfaceDefs.filter(s => !present.includes(s)).map(s => s.label)
   // Every needle the selected cells should have produced is EXPECTED; a missing one blocks the clean claim instead of silently shrinking it.
   const wanted = [
-    ...(cells.includes("d1") ? [["real-d1-password", () => fixtureCommand("cat /home/user/fixture-state/f1-received-password.needle")], ["real-d1-capture", () => read(join(needles, "d1-capture.needle"))]] : []),
-    ...(cells.includes("d2") ? ["reveal", "copy", "qr"].map(kind => [`real-d2-${kind}`, () => fixtureCommand(`cat /home/user/fixture-state/f2-${kind}.needle`)]) : []),
+    ...(cells.includes("d1") ? [["real-d1-password", () => readFixtureNeedle("f1-received-password.needle")], ["real-d1-capture", () => read(join(needles, "d1-capture.needle"))]] : []),
+    ...(cells.includes("d2") ? ["reveal", "copy", "qr"].map(kind => [`real-d2-${kind}`, () => readFixtureNeedle(`f2-${kind}.needle`)]) : []),
   ]
   const real = wanted.map(([label, get]) => { let value = ""; try { value = get() } catch { /* an unreadable needle stays missing */ } return { label, role: "real", value } }).filter(g => g.value)
   const expectedReal = wanted.map(([label]) => label)
