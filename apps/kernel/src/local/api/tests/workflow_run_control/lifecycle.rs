@@ -324,13 +324,20 @@ fn local_request_api_invokes_lists_gets_and_cancels_workflow_runs_inner(provider
     let deadline = Instant::now() + Duration::from_secs(3);
     if provider == "slow-structured" {
         loop {
-            let prompt_settled = harness.with_app(|app| {
-                app.sessions()
-                    .get_session(session.id())
-                    .expect("workflow session should resolve")
-                    .active_prompt_for_agent(agent.id())
-                    .is_none()
-            });
+            let current_session = match harness
+                .dispatch(LocalDaemonRequest::GetSessionState(
+                    GetSessionStateRequest {
+                        session_id: session.id().to_string(),
+                    },
+                ))
+                .expect("workflow session should resolve through the local API")
+            {
+                LocalDaemonResponse::SessionState { session, .. } => session,
+                _ => panic!("unexpected local response"),
+            };
+            let prompt_settled = current_session
+                .active_prompt_for_agent(agent.id())
+                .is_none();
             if prompt_settled {
                 break;
             }
