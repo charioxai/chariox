@@ -3,7 +3,7 @@ use crate::prompt_assembly::PromptManifest;
 use crate::provider::{AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -48,11 +48,11 @@ fn batches(resume: bool, reported: &str, selections: &[&str]) -> Vec<ProviderPro
     let reported = reported.to_string();
     let mut server = FixtureServer(Some(thread::spawn(move || {
         let mut ready = connection(&listener);
-        let mut request = [0u8; 2048];
-        let count = ready.read(&mut request).unwrap();
-        assert!(std::str::from_utf8(&request[..count])
-            .unwrap()
-            .starts_with("GET /readyz"));
+        let mut request = String::new();
+        std::io::BufReader::new(&mut ready)
+            .read_line(&mut request)
+            .unwrap();
+        assert!(request.starts_with("GET /readyz "));
         ready
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .unwrap();
