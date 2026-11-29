@@ -91,7 +91,12 @@ impl FileSnapshot {
         // Allow only the filesystem's allocation rounding around new progress.
         (added > 0 && allocated >= added && allocated - added < self.block_size).then_some(added)
     }
-    fn stream_upper_bound(&self, before: Option<&FileGrowth>, at: u64) -> Option<u64> {
+    fn stream_upper_bound(
+        &self,
+        before: Option<&FileGrowth>,
+        at: u64,
+        inode: (u64, u64),
+    ) -> Option<u64> {
         let before = before?;
         if at < before.at
             || self.length <= before.length
@@ -111,7 +116,7 @@ impl FileSnapshot {
         if growth > (self.allocated - before.allocated).saturating_add(tail) {
             return None;
         }
-        let mut upper = 0u64;
+        let mut upper = None;
         for (key, descriptor) in &self.descriptors {
             let old = before.descriptors.get(key)?;
             if old.flags != descriptor.flags
@@ -134,10 +139,76 @@ impl FileSnapshot {
                 }
                 position - old_position
             };
-            upper = upper.saturating_add(added);
+            // All aliases of one description report the same progress. A
+            // changing cursor during the scan is not one coherent observation.
+            if upper
+                .replace(added)
+                .is_some_and(|previous| previous != added)
+            {
+                return None;
+            }
         }
-        (upper > 0).then_some(upper)
+        if self.descriptors.len() > 1 && !shared_description(&self.descriptors, inode)? {
+            return None;
+        }
+        upper.filter(|value| *value > 0)
     }
+}
+
+/// Whether the sampled descriptors currently share one open description.
+/// Matching cursors or inodes alone cannot distinguish independent opens.
+#[cfg(target_os = "linux")]
+fn shared_description(
+    descriptors: &BTreeMap<(u32, u32), Descriptor>,
+    inode: (u64, u64),
+) -> Option<bool> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    // Linux UAPI: unsupported kernels reject this query; no heuristic fallback.
+    const F_DUPFD_QUERY: libc::c_int = 1027;
+    let copy = |&(pid, number): &(u32, u32), observed: &Descriptor| {
+        // SAFETY: these calls only duplicate an existing owned workload FD.
+        let handle = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if handle < 0 {
+            return None;
+        }
+        // SAFETY: pidfd_open returned this new owned descriptor.
+        let handle = unsafe { OwnedFd::from_raw_fd(handle as libc::c_int) };
+        // SAFETY: this live pidfd and descriptor number only request a copy.
+        let copied = unsafe { libc::syscall(libc::SYS_pidfd_getfd, handle.as_raw_fd(), number, 0) };
+        if copied < 0 {
+            return None;
+        }
+        // SAFETY: pidfd_getfd returned this new owned descriptor.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(copied as libc::c_int) });
+        let metadata = file.metadata().ok()?;
+        // SAFETY: F_GETFL only reads the status of this pinned descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if (metadata.dev(), metadata.ino()) != inode
+            || flags < 0
+            || flags as u32 & (libc::O_ACCMODE | libc::O_APPEND) as u32 != observed.flags
+        {
+            return None;
+        }
+        Some(file)
+    };
+    let mut descriptors = descriptors.iter();
+    let (key, observed) = descriptors.next()?;
+    let first = copy(key, observed)?;
+    for (key, observed) in descriptors {
+        let other = copy(key, observed)?;
+        // Copies pin both descriptions for this comparison, without changing
+        // the workload's offsets/flags or retaining a file across monitor ticks.
+        // SAFETY: both pinned FDs are live; this command only queries sameness.
+        let same = unsafe { libc::fcntl(first.as_raw_fd(), F_DUPFD_QUERY, other.as_raw_fd()) };
+        match same {
+            1 => {}
+            0 => return Some(false),
+            _ => return None,
+        }
+    }
+    Some(true)
 }
 
 impl WriteGrowth {
@@ -291,7 +362,7 @@ impl WriteGrowth {
                     .insert(key.1, position_written);
             }
             if position_added.is_none() {
-                if let Some(upper) = snapshot.stream_upper_bound(before, at) {
+                if let Some(upper) = snapshot.stream_upper_bound(before, at, key) {
                     volume.stream_upper_by_inode.insert(key.1, upper);
                 }
             }
