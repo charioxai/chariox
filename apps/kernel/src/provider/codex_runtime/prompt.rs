@@ -70,6 +70,7 @@ pub fn submit_codex_prompt(
         .map(|path| path.to_string_lossy().to_string());
     let model = normalize_codex_model(run.model());
     let effort = normalize_variant(run.variant());
+    state.observe_buffered_context_compactions();
     let existing_thread = state.thread_ready() || state.pending_thread_id().is_some();
     let context = if state.thread_ready()
         && !envelope.hidden_base.is_empty()
