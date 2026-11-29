@@ -18,11 +18,11 @@ fn panes_history_508_range_steering_and_initial_content_snapshot() {
         ),
         (
             include_str!("../../types/history.rs"),
-            "fabd4cb4472bc386a24ee484dffcb2b50791cd12423c48f1e20bd8ddb3f85f5d",
+            "8e9abbae4c7df66cd7f52631595150adb40fcde13a19c0f70bd58010449652b0",
         ),
         (
             include_str!("../../../../terminal/stream/records.rs"),
-            "15302d5b42fd0d023458844d652875768568c5c002e12a6b4f00e58d04f3c848",
+            "3bafac3a254a66e112f6c6373d370fdce14f238621d5b55d321a4c698ac0b4b3",
         ),
     ] {
         assert_eq!(

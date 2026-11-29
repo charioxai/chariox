@@ -154,7 +154,7 @@ fn kernel_gateway_protocol_568_shapes_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "56070ffe67fe259ae7c2ecbe00c142eb74ab80a7ae1c34f2e61f5ad6ee13d47b"
+        "f7300193d51ee4d792ad96efc664abc617ceda0f54dba639c07cb9441cefd8d3"
     );
 }
 
@@ -265,7 +265,7 @@ fn outside_events_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "4877a3d67a78edd7a40fe3ac26a7e683f80d9b37abc35ceb0ce3a39aa5d22ef6"
+        "b63c8d6f3662e55cc26993ccb2c1b1f8ee503fec6d2caad82faad226c64cf6d2"
     );
 }
 

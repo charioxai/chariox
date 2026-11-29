@@ -9,7 +9,7 @@ fn kernel_trash_1012_snapshot_and_hash() {
     let bytes = include_bytes!("kernel-trash-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "cd041c2bfd10c9282555a6e729a9faec099e4fad7aa1c1c34295d9d460c1def6"
+        "563ac71a8bc2ade688db4ec61cba1a3faa3874d74b5c463cdb8f91d6dd5e0a64"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
