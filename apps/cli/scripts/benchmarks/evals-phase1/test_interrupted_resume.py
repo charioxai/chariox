@@ -19,11 +19,18 @@ class InterruptedResumeTests(unittest.TestCase):
         self.identity = {'source_commit': 'source', 'kernel_sha256': 'kernel', 'task_ids': ['scored', 'next']}
         self.official = {
             'task_name': 'tasks/scored', 'agent_info': {'version': 'source'},
-            'agent_result': {'metadata': {'chariox': {'source_commit': 'source', 'kernel_sha256': 'kernel'}}},
+            'agent_result': {'metadata': {'chariox': {
+                'source_commit': 'source', 'kernel_sha256': 'kernel', 'status': 'completed',
+                'cleanup_complete': True, 'tui_usage_visible': True, 'session_id': 'session',
+                'agent_id': 'agent', 'prompt_id': 'prompt',
+                'usage': {'session_id': 'session', 'complete': True,
+                          'input_tokens': 10, 'cached_input_tokens': 0, 'output_tokens': 1}}}},
             'verifier_result': {'rewards': {'reward': 1}},
+            'exception_info': None,
         }
         (self.output / 'jobs/scored-job/trial/result.json').write_text(json.dumps(self.official))
-        self.scored = {'task_id': 'scored', 'official_result': str(self.output / 'jobs/scored-job/trial/result.json')}
+        self.scored = {'task_id': 'scored', 'official_result': str(self.output / 'jobs/scored-job/trial/result.json'),
+                       'wall_time_seconds': 1, 'cleanup': {'remaining_containers': [], 'manual_settlement': []}}
         self.campaign = {**self.identity, 'status': 'blocked', 'failure_kind': 'RuntimeError', 'finished_at': 10,
                          'tasks': [self.scored]}
 
@@ -99,10 +106,77 @@ class InterruptedResumeTests(unittest.TestCase):
         for group in ['admission_attempts', 'quota_attempts', 'setup_attempts']:
             with self.subTest(group=group):
                 campaign = {**copy.deepcopy(self.campaign), 'tasks': [], group: [self.scored]}
-                Path(self.scored['official_result']).write_text(json.dumps(self.official))
+                official = self.archived_result(group)
+                Path(self.scored['official_result']).write_text(json.dumps(official))
                 resumed = resume_interrupted_campaign(copy.deepcopy(campaign), self.identity, self.output)
                 self.assertEqual(resumed[group], [self.scored])
-                Path(self.scored['official_result']).write_text(json.dumps({**self.official, 'task_name': 'tasks/next'}))
+                Path(self.scored['official_result']).write_text(json.dumps({**official, 'task_name': 'tasks/next'}))
+                original = copy.deepcopy(campaign)
+                with self.assertRaises(ValueError):
+                    resume_interrupted_campaign(campaign, self.identity, self.output)
+                self.assertEqual(campaign, original)
+
+    def archived_result(self, group):
+        official = copy.deepcopy(self.official)
+        official.update(agent_execution=None, verifier=None, verifier_result=None)
+        official['exception_info'] = {'exception_type': 'RuntimeError', 'exception_message':
+            'MP-08 / MP-10: task runner dependencies unavailable' if group == 'setup_attempts' else
+            'MP-08 / MP-10: Chariox task did not settle; retain failed task in campaign ledger'}
+        metadata = official['agent_result']['metadata']['chariox']
+        metadata.update(status='quota_exhausted' if group == 'quota_attempts' else 'failed', usage=None)
+        metadata.pop('prompt_id')
+        metadata['first_failing_seam'] = 'profile_link'
+        if group == 'setup_attempts':
+            official['agent_result'] = None
+        return official
+
+    def test_retained_tasks_require_settlement_and_verifier_before_mutation(self):
+        metadata = self.official['agent_result']['metadata']['chariox']
+        variants = [
+            {**self.official, 'agent_result': {'metadata': {'chariox': {
+                'source_commit': 'source', 'kernel_sha256': 'kernel'}}}},
+            *[{**self.official, 'agent_result': {'metadata': {'chariox': {**metadata, **changes}}}}
+              for changes in [{'cleanup_complete': False}, {'cleanup_complete': None},
+                              {'tui_usage_visible': False}, {'status': 'running'}, {'usage': None}]],
+            *[{**self.official, 'verifier_result': value}
+              for value in [None, {}, {'rewards': {}}, {'rewards': {'reward': None}},
+                            {'rewards': {'reward': '1'}}]],
+            {**self.official, 'exception_info': {'exception_type': 'RuntimeError'}},
+        ]
+        for official in variants:
+            with self.subTest(official=official):
+                Path(self.scored['official_result']).write_text(json.dumps(official))
+                campaign = copy.deepcopy(self.campaign)
+                original = copy.deepcopy(campaign)
+                with self.assertRaises(ValueError):
+                    resume_interrupted_campaign(campaign, self.identity, self.output)
+                self.assertEqual(campaign, original)
+        Path(self.scored['official_result']).write_text(json.dumps(self.official))
+        for changes in [{'cleanup': {'remaining_containers': ['owned']}},
+                        {'cleanup': {'remaining_containers': [], 'manual_settlement': [{'removed_containers': ['owned']}] }},
+                        {'wall_time_seconds': None}]:
+            with self.subTest(changes=changes):
+                campaign = copy.deepcopy(self.campaign)
+                campaign['tasks'][0].update(changes)
+                original = copy.deepcopy(campaign)
+                with self.assertRaises(ValueError):
+                    resume_interrupted_campaign(campaign, self.identity, self.output)
+                self.assertEqual(campaign, original)
+
+    def test_settled_provider_failure_with_unknown_usage_remains_reportable(self):
+        official = copy.deepcopy(self.official)
+        official['agent_result']['metadata']['chariox'].update(
+            status='provider_failed', provider_turn_settled=True, usage=None)
+        official['verifier_result']['rewards']['reward'] = 0
+        Path(self.scored['official_result']).write_text(json.dumps(official))
+        resumed = resume_interrupted_campaign(copy.deepcopy(self.campaign), self.identity, self.output)
+        self.assertEqual(resumed['tasks'], [self.scored])
+
+    def test_archived_attempts_must_retain_their_own_failure_classification(self):
+        for group in ['admission_attempts', 'quota_attempts', 'setup_attempts']:
+            with self.subTest(group=group):
+                Path(self.scored['official_result']).write_text(json.dumps(self.official))
+                campaign = {**copy.deepcopy(self.campaign), 'tasks': [], group: [self.scored]}
                 original = copy.deepcopy(campaign)
                 with self.assertRaises(ValueError):
                     resume_interrupted_campaign(campaign, self.identity, self.output)
