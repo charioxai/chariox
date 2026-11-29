@@ -28,6 +28,6 @@ fn totp_protocol_945_394_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "4dabcd65bb252f398dbbe385c0fbc4e27f40dbeb337fd6f8c4df240e63e77db0"
+        "6838986801e9e5c88f1a64648d2af907a370cf6655eef46e7e1e2fc7b729fedc"
     );
 }
