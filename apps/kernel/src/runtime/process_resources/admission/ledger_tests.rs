@@ -2522,7 +2522,7 @@ fn r3_stable_stdout_and_rotating_stderr_do_not_erase_a_generators_valid_residual
                 Default::default()
             };
         }
-        observed_scratch(&current, n * 75 * MIB, 300 * MIB);
+        observed_scratch(&current, n * 75 * MIB, if n == 0 { 0 } else { 300 * MIB });
         ledger.pass(
             std::slice::from_ref(&current),
             &current,
