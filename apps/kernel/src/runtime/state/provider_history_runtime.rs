@@ -9,6 +9,56 @@ type HistoryJob = JoinHandle<Result<(), DaemonError>>;
 type HistoryRun = Arc<tokio::sync::Mutex<Option<HistoryJob>>>;
 const MAX_PENDING_HISTORY_BATCHES: usize = 64;
 
+#[cfg(test)]
+type HistoryWriteProbeKey = (std::path::PathBuf, String);
+#[cfg(test)]
+static HISTORY_WRITE_PROBES: std::sync::OnceLock<
+    StdMutex<BTreeMap<HistoryWriteProbeKey, std::sync::Weak<ProviderHistoryWriteProbe>>>,
+> = std::sync::OnceLock::new();
+#[cfg(test)]
+pub(super) struct ProviderHistoryWriteProbe {
+    key: HistoryWriteProbeKey,
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) resume: Arc<tokio::sync::Notify>,
+    enabled: std::sync::atomic::AtomicBool,
+    pub(super) entered: std::sync::atomic::AtomicBool,
+    pub(super) released: std::sync::atomic::AtomicBool,
+    pub(super) released_signal: tokio::sync::Notify,
+}
+#[cfg(test)]
+impl Drop for ProviderHistoryWriteProbe {
+    fn drop(&mut self) {
+        let mut probes = HISTORY_WRITE_PROBES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if probes
+            .get(&self.key)
+            .is_some_and(|probe| std::ptr::eq(probe.as_ptr(), self))
+        {
+            probes.remove(&self.key);
+        }
+    }
+}
+#[cfg(test)]
+fn history_write_probe_for_test(
+    owned: &KernelRuntimeOwnedState,
+    entries: &PreparedHistory,
+) -> Option<Arc<ProviderHistoryWriteProbe>> {
+    let probes = HISTORY_WRITE_PROBES.get()?;
+    let run = entries.first()?.context.provider_run_id.as_deref()?;
+    let key = (
+        owned.operational_history_store.path().to_path_buf(),
+        run.to_string(),
+    );
+    probes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .and_then(std::sync::Weak::upgrade)
+}
+
 #[derive(Clone)]
 pub(super) struct ProviderHistoryAppends {
     tails: Arc<StdMutex<BTreeMap<String, HistoryRun>>>,
@@ -49,6 +99,8 @@ impl ProviderHistoryAppends {
         entries: PreparedHistory,
         mut lease: ProviderHistoryLease,
     ) {
+        #[cfg(test)]
+        let write_probe = history_write_probe_for_test(&owned, &entries);
         let previous = lease.tail.take();
         let permit = lease.permit;
         let job = tokio::spawn(async move {
@@ -56,6 +108,23 @@ impl ProviderHistoryAppends {
                 Some(mut previous) => await_history_job(&mut previous).await.err(),
                 None => None,
             };
+            #[cfg(test)]
+            if let Some(probe) = write_probe {
+                if probe
+                    .enabled
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    probe
+                        .entered
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    probe.reached.notify_one();
+                    probe.resume.notified().await;
+                    probe
+                        .released
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    probe.released_signal.notify_one();
+                }
+            }
             let current =
                 tokio::task::spawn_blocking(move || owned.append_prepared_history_entries(entries))
                     .await
@@ -118,6 +187,37 @@ fn history_task_error(message: String) -> DaemonError {
     }
 }
 impl KernelRuntimeState {
+    #[cfg(test)]
+    pub(super) fn observe_provider_history_write_for_test(
+        &self,
+        run_id: &str,
+    ) -> Arc<ProviderHistoryWriteProbe> {
+        let key = (
+            self.owned.operational_history_store.path().to_path_buf(),
+            run_id.to_string(),
+        );
+        let probe = Arc::new(ProviderHistoryWriteProbe {
+            key: key.clone(),
+            reached: tokio::sync::Notify::new(),
+            resume: Arc::new(tokio::sync::Notify::new()),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            released_signal: tokio::sync::Notify::new(),
+        });
+        let mut probes = HISTORY_WRITE_PROBES
+            .get_or_init(|| StdMutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            probes
+                .get(&key)
+                .is_none_or(|probe| probe.strong_count() == 0),
+            "one history-write gate per runtime and exact run"
+        );
+        probes.insert(key, Arc::downgrade(&probe));
+        probe
+    }
     pub(super) async fn reserve_provider_history(
         &self,
         run_id: &str,
