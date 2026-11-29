@@ -23,6 +23,7 @@ fn browser_card(id: &str, asker: &str) -> RuntimeInteraction {
         None,
     )
     .with_view(RuntimeInteractionView {
+        room_browser: None,
         browser_region: RuntimeInteractionBrowserRegion {
             tab_id: "host-tab-1".into(),
             reference: "backend:42".into(),

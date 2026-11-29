@@ -770,6 +770,7 @@ async fn row666_a_handoff_card_shows_the_live_page_and_the_page_never_settles_it
     let (state, room) = fixture();
     let h = handoff();
     let view = crate::session::RuntimeInteractionView {
+        room_browser: None,
         browser_region: crate::session::RuntimeInteractionBrowserRegion {
             tab_id: "tab".into(),
             reference: "backend:7".into(),

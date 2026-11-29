@@ -43,6 +43,7 @@ async fn async_popup_browser_region_preserves_equal_timestamp_card_order() {
         let mut second = serde_json::to_value(second).unwrap();
         second["requested_at_ms"] = first.requested_at_ms().into();
         session.add_interaction_fixture(first.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: region.clone(),
         }));
         session.add_interaction_fixture(serde_json::from_value(second).unwrap());
@@ -129,6 +130,7 @@ async fn async_popup_browser_region_projects_movement_and_closes_exactly_once_on
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: initial.clone(),
         }));
         sessions.restore_session(session);
@@ -190,6 +192,7 @@ async fn a_browser_region_card_is_bound_again_to_the_page_a_restart_brought_back
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: initial.clone(),
         }));
         sessions.restore_session(session);
@@ -243,6 +246,7 @@ async fn a_restarted_card_whose_tab_cannot_be_restored_ends_with_a_plain_reason(
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(&id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: region,
         }));
         sessions.restore_session(session);
@@ -351,6 +355,7 @@ async fn a_browser_region_card_is_raised_answered_by_the_owner_and_closed() {
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: browser_region(),
         }));
         sessions.restore_session(session);
@@ -1723,6 +1728,7 @@ async fn async_popup_browser_verification_requires_this_cards_positive_receipt()
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: region.clone(),
         }));
         sessions.restore_session(session);
@@ -1839,6 +1845,7 @@ async fn row655_a_cancel_choice_with_another_id_leaves_one_cancel() {
 fn row655_a_card_on_an_element_without_visible_area_tells_the_agent_it_is_not_open() {
     let mut region = browser_region();
     let visible = crate::session::RuntimeInteractionView {
+        room_browser: None,
         browser_region: region.clone(),
     };
     assert_eq!(
@@ -1852,6 +1859,7 @@ fn row655_a_card_on_an_element_without_visible_area_tells_the_agent_it_is_not_op
         height: 0,
     };
     let hidden = crate::session::RuntimeInteractionView {
+        room_browser: None,
         browser_region: region,
     };
     let note = super::super::tool_dispatch::hidden_region_note(Some(&hidden)).unwrap();
@@ -1865,6 +1873,7 @@ fn row655_a_card_on_an_element_without_visible_area_tells_the_agent_it_is_not_op
 #[test]
 fn row574_a_plain_browser_card_gets_a_done_choice_and_a_self_closing_one_does_not() {
     let view = |done_text: Option<&str>| crate::transport::runtime_tools::RequestPopupViewArgs {
+        room_environment_id: None,
         browser_region: crate::transport::runtime_tools::RequestPopupBrowserRegionArgs {
             tab_id: "tab-one".into(),
             reference: "backend:42".into(),
@@ -1950,6 +1959,7 @@ async fn row655_a_newer_card_on_the_same_tab_replaces_the_open_one_but_never_a_s
             None,
         )
         .with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: region,
         })
     };
@@ -2012,6 +2022,7 @@ async fn seed_card(f: &Fixture, region: crate::session::RuntimeInteractionBrowse
     let mut session = sessions.get_session(&f.room).unwrap();
     let card = session.remove_active_interaction(&id).unwrap();
     session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+        room_browser: None,
         browser_region: region,
     }));
     sessions.restore_session(session);
@@ -2065,4 +2076,68 @@ async fn taxonomy_question_both_answer_shapes_use_one_type_and_deliver_exact_fre
             .active_interactions()
             .is_empty());
     }
+}
+
+// Internal view-state mutation only; the A/B controller fixture proves admission/factory authority.
+#[tokio::test]
+async fn room_popup_observation_and_rebind_preserve_the_original_room_authority() {
+    let f = fixture("room-popup-preserve-binding", true).await;
+    f.begin(&f.prompt_id);
+    let region = browser_region();
+    let id = seed_card(&f, region.clone()).await;
+    let authority = crate::session::RuntimeInteractionRoomBrowser {
+        session_id: f.room.clone(),
+        environment_id: "reserved-room-environment".into(),
+    };
+    {
+        let mut sessions = f.runtime.owned.session_store.write();
+        let mut session = sessions.get_session(&f.room).unwrap();
+        let card = session.remove_active_interaction(&id).unwrap();
+        session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: Some(authority.clone()),
+            browser_region: region.clone(),
+        }));
+        sessions.restore_session(session);
+    }
+    let current_view = || {
+        f.runtime
+            .owned
+            .session_store
+            .get_session(&f.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .find(|card| card.id() == id)
+            .unwrap()
+            .view()
+            .unwrap()
+            .clone()
+    };
+    let mut moved = region.clone();
+    moved.rect.y += 1;
+    f.runtime
+        .owned
+        .update_browser_region_card(&f.room, &id, &region, moved.clone())
+        .unwrap();
+    assert_eq!(current_view().room_browser.as_ref(), Some(&authority));
+    assert_eq!(current_view().browser_region, moved);
+    let mut navigated = moved.clone();
+    navigated.document_id = "next-document".into();
+    navigated.reference = "next-room-reference".into();
+    navigated.generation += 1;
+    f.runtime
+        .owned
+        .rebind_browser_region_card(&f.room, &id, &moved, navigated.clone())
+        .unwrap();
+    assert_eq!(current_view().room_browser.as_ref(), Some(&authority));
+    assert_eq!(current_view().browser_region, navigated);
+    let mut other_tab = navigated.clone();
+    other_tab.tab_id = "another-tab".into();
+    assert!(f
+        .runtime
+        .owned
+        .rebind_browser_region_card(&f.room, &id, &navigated, other_tab)
+        .is_err());
+    assert_eq!(current_view().room_browser.as_ref(), Some(&authority));
+    assert_eq!(current_view().browser_region, navigated);
 }

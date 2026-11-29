@@ -845,6 +845,8 @@ async fn check_room_browser_on_environment_worker_serves_remote_agent_and_web_vi
                 "leased Room agent is missing {tool}"
             );
         }
+        check_bound_room_popup(&fixture, &agent_worker, &agent_worker_state, &room, &home_agent_id,
+            &worker_provider_run_id, &token, &environment_id, &initial_tab_id, false).await;
         let url = "https://cross-kernel.worker-agent.test/";
         let opened = agent_worker
             .runtime_state
@@ -1171,6 +1173,10 @@ async fn check_room_browser_on_environment_worker_serves_remote_agent_and_web_vi
                 .is_err(),
             "the leased worker cannot create a second Room authority",
         );
+        let current = fixture.home.runtime_state.room_environment_snapshot(&room).unwrap();
+        let final_tab = current.tabs.iter().find(|tab| tab.app.is_none()).expect("remaining Room browser Tab").tab_id.clone();
+        check_bound_room_popup(&fixture, &agent_worker, &agent_worker_state, &room,
+            &home_agent_id, &worker_provider_run_id, &token, &environment_id, &final_tab, true).await;
         agent_worker
             .app
             .lock()
@@ -2714,4 +2720,263 @@ pub(super) async fn check(fixture: &LiveWorker, placement: Value) {
         std::panic::resume_unwind(panic);
     }
     cleanup.expect("destroy the leased worker agent after the MCP drill");
+}
+
+// Factory/peer proof with real kernel/relay/stdio/region engine; only external Chromium/CDP is synthetic.
+// This does not replace the retained headed leased-browser typing/media acceptance cell.
+async fn check_bound_room_popup(
+    fixture: &LiveWorker,
+    worker: &Arc<CommandRouter>,
+    worker_state: &TestState,
+    room: &str,
+    home_agent: &str,
+    worker_run: &str,
+    token: &str,
+    environment: &str,
+    tab: &str,
+    close_tab: bool,
+) {
+    use crate::transport::runtime_tools::REQUEST_POPUP_TOOL;
+    let snapshot = fixture
+        .home
+        .runtime_state
+        .capture_browser_environment_snapshot(room, tab)
+        .await
+        .unwrap();
+    let reference = snapshot
+        .dom_nodes
+        .iter()
+        .find(|node| node.node_name == "BUTTON")
+        .unwrap()
+        .element_ref
+        .clone();
+    let args = json!({"message":"Bound leased Room popup", "choices":[{"id":"cancel","label":"Cancel","reply":"cancel"}],
+        "view":{"room_environment_id":environment,"browser_region":{"tab_id":tab,"ref":reference}},"timeout_sec":30});
+    let mut wrong = args.clone();
+    wrong["view"]["room_environment_id"] = json!("another-environment");
+    assert!(worker
+        .runtime_state
+        .dispatch_authenticated_runtime_tool_call(token, REQUEST_POPUP_TOOL, wrong)
+        .await
+        .is_err());
+    let missing_region = json!({"message":"No implicit browser","choices":[],"view":{"room_environment_id":environment}});
+    assert!(worker
+        .runtime_state
+        .dispatch_authenticated_runtime_tool_call(token, REQUEST_POPUP_TOOL, missing_region)
+        .await
+        .is_err());
+    // An omitted selector is STILL the existing user-domain route and is refused for a leased run.
+    let mut unqualified = args.clone();
+    unqualified["view"]
+        .as_object_mut()
+        .unwrap()
+        .remove("room_environment_id");
+    assert!(matches!(
+        worker
+            .runtime_state
+            .dispatch_authenticated_runtime_tool_call(token, REQUEST_POPUP_TOOL, unqualified)
+            .await,
+        Err(DaemonError::UserDomainRefused {
+            reason: crate::error::UserDomainRefusalReason::NotGranted
+        })
+    ));
+    assert!(fixture
+        .home
+        .runtime_state
+        .session_snapshot(room)
+        .await
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .all(|card| card.message() != "Bound leased Room popup"));
+    let call = worker
+        .runtime_state
+        .dispatch_authenticated_runtime_tool_call(token, REQUEST_POPUP_TOOL, args);
+    let answer = async {
+        let card = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(snapshot) = fixture.home.runtime_state.session_snapshot(room).await {
+                    if let Some(card) = snapshot
+                        .active_interactions()
+                        .iter()
+                        .find(|card| card.message() == "Bound leased Room popup")
+                        .cloned()
+                    {
+                        break card;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("worker-created Room region crosses the real peer wire");
+        assert_eq!(card.card_type(), "popup_browser_region");
+        assert_eq!(card.agent_id(), Some(home_agent));
+        let view = card.view().unwrap();
+        let binding = view.room_browser.as_ref().unwrap();
+        assert_eq!(binding.session_id, room);
+        assert_eq!(binding.environment_id, environment);
+        assert_eq!(view.browser_region.tab_id, tab);
+        assert_eq!(view.browser_region.reference, reference);
+        assert_eq!(view.browser_region.generation, snapshot.browser_generation);
+        assert!(view.browser_region.rect.width > 0 && view.browser_region.rect.height > 0);
+        assert_eq!(
+            card.choices()
+                .iter()
+                .filter(|choice| choice.id() == "cancel")
+                .count(),
+            1
+        );
+        assert_eq!(
+            card.choices()
+                .iter()
+                .filter(|choice| choice.id() == "done")
+                .count(),
+            1
+        );
+        if close_tab {
+            // Existing external-CDP closure fault, not a resolved-view injection or Chariox state edit.
+            std::fs::write(
+                fixture._worker_state.root.join("close-browser-tabs"),
+                b"close",
+            )
+            .unwrap();
+            return;
+        }
+        let remote = fixture
+            .home
+            .app
+            .lock()
+            .await
+            .agents()
+            .get_agent(home_agent)
+            .unwrap()
+            .remote_execution()
+            .unwrap()
+            .clone();
+        // Cleanup retains Room/card/Tab authority even after the card is removed. A different binding never gets it.
+        for wrong in ["room", "environment"] {
+            let mut invalid = binding.clone();
+            if wrong == "room" {
+                invalid.session_id = "another-room".into();
+            } else {
+                invalid.environment_id = "another-environment".into();
+            }
+            assert!(
+                fixture
+                    .home
+                    .runtime_state
+                    .release_bound_room_popup_region(&invalid, card.id(), tab)
+                    .await
+                    .is_err(),
+                "{wrong}"
+            );
+        }
+        let context = crate::transport::relay_peer::RemoteNativeInteractionContext {
+            home_session_id: room.into(),
+            home_agent_id: home_agent.into(),
+            leased_agent_id: remote.leased_agent_id.clone(),
+            worker_provider_run_id: worker_run.into(),
+            home_prompt_id: match card.native_origin() {
+                Some(crate::session::NativeInteractionOrigin::Prompt { prompt_id, .. }) => {
+                    Some(prompt_id.clone())
+                }
+                _ => None,
+            },
+        };
+        for defect in [
+            "binding",
+            "room",
+            "environment",
+            "document",
+            "generation",
+            "lease",
+        ] {
+            let mut invalid_view = view.clone();
+            let mut invalid_context = context.clone();
+            match defect {
+                "binding" => invalid_view.room_browser = None,
+                "room" => {
+                    invalid_view.room_browser.as_mut().unwrap().session_id = "another-room".into()
+                }
+                "environment" => {
+                    invalid_view.room_browser.as_mut().unwrap().environment_id = "wrong".into()
+                }
+                "document" => invalid_view.browser_region.document_id = "stale-document".into(),
+                "generation" => invalid_view.browser_region.generation += 1,
+                "lease" => invalid_context.leased_agent_id = "wrong".into(),
+                _ => unreachable!(),
+            }
+            // The producer's origin remains worker-native; only the negative field is altered.
+            for label in [
+                "popup_browser_region",
+                "Question",
+                "provider_native_permission",
+            ] {
+                let mut wire = serde_json::to_value(&card).unwrap();
+                wire["card_type"] = json!(label);
+                wire["view"] = serde_json::to_value(&invalid_view).unwrap();
+                wire["custom_choice"] =
+                    serde_json::to_value(crate::session::RuntimeInteractionCustomChoice::new(
+                        "reply",
+                        "",
+                        None,
+                        Some(1),
+                        None,
+                    ))
+                    .unwrap();
+                let invalid: crate::session::RuntimeInteraction =
+                    serde_json::from_value(wire).unwrap();
+                crate::runtime::state::InteractionSurface::native(&invalid).expect(
+                    "every relabeling has a valid registered presentation before the browser guard",
+                );
+                let invalid = invalid.with_native_origin(Some(
+                    crate::session::NativeInteractionOrigin::ProviderStartup {
+                        provider_run_id: worker_run.into(),
+                    },
+                ));
+                assert!(
+                    send_peer_request_via_temporary_connection(
+                        &worker_state.config,
+                        ClientTarget {
+                            daemon_id: Some(fixture.home_state.config.daemon_id.clone()),
+                            daemon_alias: None
+                        },
+                        RelayPeerRequest::ForwardNativeTurnInteraction {
+                            context: invalid_context.clone(),
+                            interaction: invalid
+                        }
+                    )
+                    .await
+                    .is_err(),
+                    "{defect}/{label}"
+                );
+            }
+        }
+        dispatch_json(&fixture.home,json!({"RespondToInteraction":{"session_id":room,"interaction_id":card.id(),"choice_id":"done"}})).await.unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(if close_tab { 5 } else { 30 }), async {
+        tokio::join!(call, answer)
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert!(result.ok);
+    if close_tab {
+        assert_eq!(result.payload["status"], "answered");
+        assert_eq!(result.payload["choice_id"], "condition_met");
+        assert_eq!(result.payload["reply"], "Browser tab closed");
+        std::fs::remove_file(fixture._worker_state.root.join("close-browser-tabs")).unwrap();
+    } else {
+        assert_eq!(result.payload["choice_id"], "done");
+    }
+    assert!(fixture
+        .home
+        .runtime_state
+        .session_snapshot(room)
+        .await
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .all(|card| card.message() != "Bound leased Room popup"));
 }

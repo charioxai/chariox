@@ -244,6 +244,19 @@ pub(crate) struct RoomBrowserImportBinding {
 }
 
 /// Physical controller operations only. The home retains Room/tab authority.
+/// Only a region in the kernel's existing bound Room Tab; never browser selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoomPopupRegionCommand {
+    pub card_id: String,
+    pub tab_id: String,
+    pub node_ref: String,
+    pub previous: Option<crate::session::RuntimeInteractionBrowserRegion>,
+    pub verification: Option<crate::session::RuntimeInteractionBrowserVerification>,
+    pub done_text: Option<String>,
+    pub rebind: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RoomBrowserControllerCommand {
@@ -265,6 +278,15 @@ pub(crate) enum RoomBrowserControllerCommand {
     Snapshot {
         target_id: String,
         document_id: String,
+    },
+    PopupRegion {
+        target_id: String,
+        document_id: String,
+        request: RoomPopupRegionCommand,
+    },
+    ReleasePopupRegion {
+        card_id: String,
+        tab_id: String,
     },
     Tab {
         execution_id: String,
@@ -425,6 +447,7 @@ pub(crate) enum SecretObservationDisposition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RoomBrowserControllerResult {
+    PopupRegion { observation: serde_json::Value },
     NoteObservation { observation: Option<crate::runtime::notes::observation::BrowserNoteObservation> },
     RecoveryRequired {
         process: BrowserControllerProcessSnapshot,
