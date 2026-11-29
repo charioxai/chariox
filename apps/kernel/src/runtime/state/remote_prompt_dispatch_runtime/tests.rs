@@ -978,7 +978,7 @@ mod receipt_reconciliation {
             assert_eq!(receipt_request.target_id, worker_id);
             assert!(matches!(
                 &receipt_request.request,
-                RelayPeerRequest::GetLeasedPromptReceipt {
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id: requested_agent,
                     home_prompt_id: requested_prompt,
                 } if requested_agent == &leased_agent_id && requested_prompt == &prompt_id
@@ -1455,7 +1455,7 @@ mod receipt_reconciliation {
             );
             assert!(matches!(
                 &receipt_request.request,
-                RelayPeerRequest::GetLeasedPromptReceipt {
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id,
                     home_prompt_id,
                 } if leased_agent_id == &listener_leased_agent_id
@@ -1613,7 +1613,7 @@ mod receipt_reconciliation {
             .await;
             assert!(matches!(
                 &request.request,
-                RelayPeerRequest::GetLeasedPromptReceipt {
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id: queried_agent_id,
                     home_prompt_id,
                 } if queried_agent_id == &leased_agent_id && home_prompt_id == &prompt_id
@@ -1678,6 +1678,27 @@ mod receipt_reconciliation {
 
     #[tokio::test]
     async fn rejected_original_worker_receipt_settles_once_and_preserves_queued_successor() {
+        rejected_original_worker_receipt_settles_once(
+            crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
+            "Install it on that machine.",
+        )
+        .await;
+    }
+
+    // Row 787: a submit lost on the relay ends once with its reason, never left Running.
+    #[tokio::test]
+    async fn a_prompt_the_worker_never_received_settles_once_with_its_reason() {
+        rejected_original_worker_receipt_settles_once(
+            crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+            "nothing ran. Send it again.",
+        )
+        .await;
+    }
+
+    async fn rejected_original_worker_receipt_settles_once(
+        rejection: crate::transport::relay_peer::LeasedPromptRejection,
+        expected_reason: &str,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("fake relay listener should bind");
@@ -1709,7 +1730,7 @@ mod receipt_reconciliation {
             .await;
             assert!(matches!(
                 &request.request,
-                RelayPeerRequest::GetLeasedPromptReceipt {
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id: queried_agent_id,
                     home_prompt_id,
                 } if queried_agent_id == &leased_agent_id && home_prompt_id == &prompt_id
@@ -1724,7 +1745,7 @@ mod receipt_reconciliation {
                         home_prompt_id: prompt_id,
                         worker_provider_run_id: String::new(),
                         phase:
-                            crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing),
+                            crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(rejection),
                         target_home_prompt_id: None,
                         execution_lease_id: Some("lease-receipt-rejected".to_string()),
                     }),
@@ -1801,7 +1822,7 @@ mod receipt_reconciliation {
         let reason = settlement.metadata[crate::history::TURN_OUTCOME_METADATA_KEY]["reason"]
             .as_str()
             .expect("the failed admission should save its turn outcome reason");
-        assert!(reason.contains("Install it on that machine."));
+        assert!(reason.contains(expected_reason), "{reason}");
     }
 
     #[tokio::test]
@@ -1830,7 +1851,7 @@ mod receipt_reconciliation {
             .await;
             assert!(matches!(
                 &first.request,
-                RelayPeerRequest::GetLeasedPromptReceipt { .. }
+                RelayPeerRequest::ReconcileLeasedPromptReceipt { .. }
             ));
             drop(first);
 
@@ -1845,7 +1866,7 @@ mod receipt_reconciliation {
             .await;
             assert!(matches!(
                 &second.request,
-                RelayPeerRequest::GetLeasedPromptReceipt { leased_agent_id, home_prompt_id }
+                RelayPeerRequest::ReconcileLeasedPromptReceipt { leased_agent_id, home_prompt_id }
                     if leased_agent_id == &expected_leased_agent_id && home_prompt_id == &prompt_id
             ));
             send_fake_worker_peer_response(
@@ -1971,7 +1992,7 @@ mod receipt_reconciliation {
             );
             assert!(matches!(
                 &receipt_request.request,
-                RelayPeerRequest::GetLeasedPromptReceipt {
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id,
                     home_prompt_id,
                 } if leased_agent_id == &listener_leased_agent_id
@@ -2008,7 +2029,7 @@ mod receipt_reconciliation {
             assert_eq!(retry_request.target_id, listener_worker_id);
             assert!(matches!(
                 &retry_request.request,
-                RelayPeerRequest::GetLeasedPromptReceipt {
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id,
                     home_prompt_id,
                 } if leased_agent_id == &listener_leased_agent_id
@@ -2330,7 +2351,7 @@ mod receipt_reconciliation {
                 assert_eq!(target.daemon_id.as_deref(), Some("worker-receipt-query"));
                 assert!(matches!(
                     request,
-                    RelayPeerRequest::GetLeasedPromptReceipt {
+                    RelayPeerRequest::ReconcileLeasedPromptReceipt {
                         leased_agent_id,
                         home_prompt_id,
                     } if leased_agent_id == "leased-receipt-query"
@@ -6408,7 +6429,7 @@ mod projection_acknowledgement {
                         .await;
                         continue;
                     }
-                    RelayPeerRequest::GetLeasedPromptReceipt { .. } => {
+                    RelayPeerRequest::ReconcileLeasedPromptReceipt { .. } => {
                         RelayPeerResponse::LeasedPromptReceiptQueried {
                             receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
                                 home_prompt_id: prompt_id.clone(),
@@ -6550,7 +6571,7 @@ mod projection_acknowledgement {
                 )
                 .await;
                 let response = match &request.request {
-                    RelayPeerRequest::GetLeasedPromptReceipt { .. }
+                    RelayPeerRequest::ReconcileLeasedPromptReceipt { .. }
                         if !seen.contains(&"receipt lost") =>
                     {
                         // The worker is still reconnecting: no answer reaches the home.
@@ -6558,7 +6579,7 @@ mod projection_acknowledgement {
                         drop(request);
                         continue;
                     }
-                    RelayPeerRequest::GetLeasedPromptReceipt { .. } => {
+                    RelayPeerRequest::ReconcileLeasedPromptReceipt { .. } => {
                         seen.push("receipt");
                         RelayPeerResponse::LeasedPromptReceiptQueried {
                             receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
@@ -6748,14 +6769,14 @@ mod projection_acknowledgement {
                 )
                 .await;
                 let response = match &request.request {
-                    RelayPeerRequest::GetLeasedPromptReceipt { .. }
+                    RelayPeerRequest::ReconcileLeasedPromptReceipt { .. }
                         if !seen.contains(&"receipt lost") =>
                     {
                         seen.push("receipt lost");
                         drop(request);
                         continue;
                     }
-                    RelayPeerRequest::GetLeasedPromptReceipt { .. } => {
+                    RelayPeerRequest::ReconcileLeasedPromptReceipt { .. } => {
                         seen.push("receipt");
                         RelayPeerResponse::LeasedPromptReceiptQueried {
                             receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
@@ -7212,7 +7233,7 @@ mod agent_issued_remote_cancel {
             .await;
             assert!(matches!(
                 &receipt_request.request,
-                RelayPeerRequest::GetLeasedPromptReceipt { .. }
+                RelayPeerRequest::ReconcileLeasedPromptReceipt { .. }
             ));
             send_fake_worker_peer_response(
                 receipt_request,

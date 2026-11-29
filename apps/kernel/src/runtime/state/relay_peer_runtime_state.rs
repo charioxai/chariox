@@ -638,6 +638,36 @@ impl KernelRuntimeState {
         .await
     }
 
+    /// The query of `query_relay_leased_prompt_receipt`, made final: a prompt the worker never
+    /// received is recorded as not received, under the lock its admission takes.
+    pub(crate) async fn reconcile_relay_leased_prompt_receipt(
+        &self,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+    ) -> Result<crate::transport::relay_peer::LeasedPromptReceipt, DaemonError> {
+        let _operation = self.leased_agent_operations.lock(leased_agent_id).await;
+        let leased_agent_id = leased_agent_id.to_string();
+        let home_prompt_id = home_prompt_id.to_string();
+        let provider_run_id = self
+            .with_app_side_effect(|app| {
+                RemoteLeaseRuntime::new(app)
+                    .leased_prompt_receipt_provider_run_id(&leased_agent_id, &home_prompt_id)
+            })
+            .await?;
+        let _provider_lane = match provider_run_id.as_deref() {
+            Some(provider_run_id) => {
+                Some(self.provider_runtime_lanes.acquire(provider_run_id).await)
+            }
+            None => None,
+        };
+        self.with_app_side_effect(move |app| {
+            let mut runtime = RemoteLeaseRuntime::new(app);
+            runtime.consume_leased_agent_authorization(&leased_agent_id)?;
+            runtime.reconcile_leased_prompt_receipt(&leased_agent_id, &home_prompt_id)
+        })
+        .await
+    }
+
     pub(crate) async fn reconcile_relay_leased_prompt_steer_receipt(
         &self,
         leased_agent_id: &str,

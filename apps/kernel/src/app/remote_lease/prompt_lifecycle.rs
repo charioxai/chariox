@@ -299,6 +299,43 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .map(|run| run.id().to_string()))
     }
 
+    /// The exact prompt's receipt; one the worker never received is recorded now as
+    /// `AdmissionRejected(NotReceived)`, so its submit, should it still arrive, is not admitted.
+    pub(crate) fn reconcile_leased_prompt_receipt(
+        &mut self,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+    ) -> Result<LeasedPromptReceipt, DaemonError> {
+        if home_prompt_id.trim().is_empty() {
+            return Err(DaemonError::LocalTransport {
+                operation: "reconcile leased prompt receipt",
+                message: "a receipt names an exact home prompt".to_string(),
+            });
+        }
+        if let Some(receipt) = self.leased_prompt_receipt(leased_agent_id, home_prompt_id)? {
+            return Ok(receipt);
+        }
+        if self.leased_prompt_receipt_recorded(leased_agent_id, home_prompt_id) {
+            // A recorded receipt that reads as none (a completion of a later run) stays as it is.
+            return Err(DaemonError::LocalTransport {
+                operation: "reconcile leased prompt receipt",
+                message: "the worker receipt of this prompt is not settled yet".to_string(),
+            });
+        }
+        self.start_leased_prompt_receipt(
+            leased_agent_id,
+            home_prompt_id,
+            WorkerPromptReceiptPhase::Rejected(
+                crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+            ),
+        )?;
+        self.leased_prompt_receipt(leased_agent_id, home_prompt_id)?
+            .ok_or_else(|| DaemonError::LocalTransport {
+                operation: "reconcile leased prompt receipt",
+                message: "the not-received receipt was not recorded".to_string(),
+            })
+    }
+
     pub(crate) fn leased_prompt_receipt(
         &mut self,
         leased_agent_id: &str,

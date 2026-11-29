@@ -404,7 +404,9 @@ where
         daemon_id: Some(dispatch.worker_kernel_id.clone()),
         daemon_alias: None,
     };
-    let request = RelayPeerRequest::GetLeasedPromptReceipt {
+    // A final answer: a prompt the worker never received is recorded there as not received,
+    // so it settles once instead of staying uncertain (row 787).
+    let request = RelayPeerRequest::ReconcileLeasedPromptReceipt {
         leased_agent_id: dispatch.leased_agent_id.clone(),
         home_prompt_id: dispatch.prompt_id.clone(),
     };

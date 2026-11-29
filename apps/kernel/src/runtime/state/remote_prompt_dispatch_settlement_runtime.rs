@@ -395,6 +395,13 @@ pub(super) fn remote_dispatch_failure_outcome(
             TurnOutcomeKind::Other,
             format!("The provider could not open the Vault for worker kernel {worker_kernel_id}. Unlock the Vault in Chariox and retry."),
         ),
+        LeasedPromptRejection::NotReceived => {
+            return crate::provider::TurnOutcome::new(
+                TurnOutcomeKind::Network,
+                true,
+                &format!("This turn never reached worker kernel {worker_kernel_id}: the connection dropped while it was sent, so nothing ran. Send it again."),
+            );
+        }
         LeasedPromptRejection::Other => (
             TurnOutcomeKind::Other,
             format!("Worker kernel {worker_kernel_id} could not start the provider. Check the provider setup on that machine and retry."),

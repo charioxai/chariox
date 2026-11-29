@@ -193,7 +193,7 @@ async fn public_remote_completion_preserves_worker_termination_async(already_set
             let request = serde_json::from_slice::<RelayPeerRequest>(&decrypted.plaintext)
                 .expect("completion request should decode");
             match request {
-                RelayPeerRequest::GetLeasedPromptReceipt {
+                RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id,
                     home_prompt_id,
                 } => {

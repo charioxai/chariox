@@ -828,6 +828,8 @@ pub enum LeasedPromptRejection {
     AccountUnusable,
     ExecutableMissing,
     VaultLocked,
+    /// The home reconciled the prompt before its submit reached the worker.
+    NotReceived,
     Other,
 }
 
@@ -1393,6 +1395,13 @@ pub enum RelayPeerRequest {
         acknowledged_projection_sequence: u64,
     },
     GetLeasedPromptReceipt {
+        leased_agent_id: String,
+        home_prompt_id: String,
+    },
+    /// The home could not tell whether its submit arrived. The worker answers with its receipt
+    /// for the exact prompt, and when it has none it records `AdmissionRejected(NotReceived)`
+    /// under the admission lock, so the answer is final: a later submit is never admitted.
+    ReconcileLeasedPromptReceipt {
         leased_agent_id: String,
         home_prompt_id: String,
     },
@@ -2436,6 +2445,31 @@ mod tests {
             serde_json::from_value::<RelayPeerRequest>(request_snapshot)
                 .expect("request should deserialize"),
             request
+        );
+        let fence = RelayPeerRequest::ReconcileLeasedPromptReceipt {
+            leased_agent_id: "leased-agent-1".to_string(),
+            home_prompt_id: "home-prompt-1".to_string(),
+        };
+        let fence_snapshot = serde_json::to_value(&fence).expect("fence request should serialize");
+        assert_eq!(
+            fence_snapshot,
+            serde_json::json!({
+                "kind": "reconcile_leased_prompt_receipt",
+                "leased_agent_id": "leased-agent-1",
+                "home_prompt_id": "home-prompt-1"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RelayPeerRequest>(fence_snapshot)
+                .expect("fence request should deserialize"),
+            fence
+        );
+        assert_eq!(
+            serde_json::to_value(LeasedPromptReceiptPhase::AdmissionRejected(
+                LeasedPromptRejection::NotReceived
+            ))
+            .expect("not-received phase should serialize"),
+            serde_json::json!({"admission_rejected": "not_received"})
         );
         let reconcile = RelayPeerRequest::ReconcileLeasedPromptSteerReceipt {
             leased_agent_id: "leased-agent-1".to_string(),

@@ -23,6 +23,7 @@ mod subscriptions;
 mod support;
 mod terminal_actors;
 mod token_rollover;
+mod worker_prompt_not_received;
 mod worker_steer_receipt_restart;
 
 mod lease_context_refresh;
