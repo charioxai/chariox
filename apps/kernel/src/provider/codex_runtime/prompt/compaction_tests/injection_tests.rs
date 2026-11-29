@@ -7,8 +7,14 @@ fn context_text(context: &Value) -> &str {
         .unwrap()
 }
 
-fn assert_compaction_during_injection(compacted_thread: &str, reject_repair: bool) {
+fn assert_compaction_during_injection(
+    compacted_thread: &str,
+    reject_repair: bool,
+    repair_compaction: Option<&str>,
+) {
     let matching_thread = compacted_thread == "owned-thread";
+    let repair_invalidated = repair_compaction == Some("owned-thread");
+    let repair_compaction = repair_compaction.map(str::to_owned);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let compacted_thread = compacted_thread.to_owned();
@@ -49,10 +55,14 @@ fn assert_compaction_during_injection(compacted_thread: &str, reject_repair: boo
             ))
             .unwrap();
         reply(&mut socket, &suffix, json!({}));
-        let read_next = |socket: &mut WebSocket<TcpStream>| -> Value {
-            serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+        let read_next = |socket: &mut WebSocket<TcpStream>| -> Option<Value> {
+            match socket.read() {
+                Ok(Message::Text(text)) => Some(serde_json::from_str(&text).unwrap()),
+                Ok(Message::Close(_)) | Err(_) => None,
+                other => panic!("expected a provider request, got {other:?}"),
+            }
         };
-        let mut next = read_next(&mut socket);
+        let mut next = read_next(&mut socket).unwrap();
         let repaired_context = if next["method"] == "thread/inject_items" {
             assert_eq!(next["params"]["threadId"], "owned-thread");
             let repaired = context_text(&next).to_owned();
@@ -69,8 +79,23 @@ fn assert_compaction_during_injection(compacted_thread: &str, reject_repair: boo
                 assert!(!matches!(socket.read(), Ok(Message::Text(_))));
                 return (initial_context, Some(repaired), false);
             }
+            if let Some(thread_id) = repair_compaction {
+                socket
+                    .send(Message::Text(
+                        json!({"method":"item/completed","params":{
+                            "threadId":thread_id,"turnId":"second-compaction",
+                            "item":{"type":"contextCompaction","id":"second-compaction"}
+                        }})
+                        .to_string()
+                        .into(),
+                    ))
+                    .unwrap();
+            }
             reply(&mut socket, &next, json!({}));
-            next = read_next(&mut socket);
+            let Some(request) = read_next(&mut socket) else {
+                return (initial_context, Some(repaired), false);
+            };
+            next = request;
             Some(repaired)
         } else {
             None
@@ -147,8 +172,12 @@ fn assert_compaction_during_injection(compacted_thread: &str, reject_repair: boo
     if matching_thread {
         assert!(compaction_retired);
     }
-    if reject_repair {
-        assert!(result.unwrap_err().to_string().contains("repair refused"));
+    if reject_repair || repair_invalidated {
+        assert!(result.unwrap_err().to_string().contains(if reject_repair {
+            "repair refused"
+        } else {
+            "compacted during hidden context delivery"
+        }));
         assert!(!successor_started);
         assert!(active_turn.is_none());
         assert!(delivered_base.is_none());
@@ -162,15 +191,120 @@ fn assert_compaction_during_injection(compacted_thread: &str, reject_repair: boo
 
 #[test]
 fn compaction_before_injection_ack_restores_the_base_before_successor() {
-    assert_compaction_during_injection("owned-thread", false);
+    assert_compaction_during_injection("owned-thread", false, None);
 }
 
 #[test]
 fn foreign_compaction_before_injection_ack_keeps_the_suffix() {
-    assert_compaction_during_injection("other-thread", false);
+    assert_compaction_during_injection("other-thread", false, None);
 }
 
 #[test]
 fn rejected_base_repair_does_not_start_the_successor() {
-    assert_compaction_during_injection("owned-thread", true);
+    assert_compaction_during_injection("owned-thread", true, None);
+}
+
+#[test]
+fn compaction_before_repair_ack_does_not_start_the_successor() {
+    assert_compaction_during_injection("owned-thread", false, Some("owned-thread"));
+}
+
+#[test]
+fn foreign_compaction_before_repair_ack_keeps_the_repaired_base() {
+    assert_compaction_during_injection("owned-thread", false, Some("other-thread"));
+}
+
+fn assert_compaction_during_full_injection(compacted_thread: &str) {
+    let matching_thread = compacted_thread == "owned-thread";
+    let compacted_thread = compacted_thread.to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = accept(stream).unwrap();
+        let context = request(&mut socket, "thread/inject_items");
+        assert_eq!(context_text(&context), "STABLE_BASE\n\nTURN_ONE");
+        socket
+            .send(Message::Text(
+                json!({"method":"item/completed","params":{
+                    "threadId":compacted_thread,"turnId":"standalone-compaction",
+                    "item":{"type":"contextCompaction","id":"compaction"}
+                }})
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+        reply(&mut socket, &context, json!({}));
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let turn: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(turn["method"], "turn/start");
+                assert_eq!(turn["params"]["threadId"], "owned-thread");
+                assert_eq!(
+                    turn["params"]["input"],
+                    json!([{"type":"text","text":"first"}])
+                );
+                reply(&mut socket, &turn, json!({"turn":{"id":"original"}}));
+                true
+            }
+            Ok(Message::Close(_)) | Err(_) => false,
+            other => panic!("expected a provider request, got {other:?}"),
+        }
+    });
+    let (socket, _) = connect(&endpoint).unwrap();
+    let run = RuntimeProviderRun::new(
+        "full-injection-compaction-run",
+        &LaunchProviderRequest::new("session", "codex", "codex", "default", "default"),
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::External,
+            process_label: "full injection compaction fixture".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let mut state = CodexRuntimeState::new(endpoint, "owned-thread".into(), socket, 1);
+    let mut envelope = PromptEnvelope::new(
+        "first",
+        "STABLE_BASE\n\nTURN_ONE",
+        Vec::new(),
+        PromptManifest::current(),
+    );
+    envelope.hidden_base = "STABLE_BASE".into();
+    let result = submit_codex_prompt(&run, &mut state, &envelope);
+    let delivered_base = state.delivered_hidden_base.clone();
+    let active_turn = state.active_turn_id.clone();
+    drop(state);
+    let started = server.join().unwrap();
+    if matching_thread {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("compacted during hidden context delivery"));
+        assert!(!started);
+        assert!(active_turn.is_none());
+        assert!(delivered_base.is_none());
+    } else {
+        result.unwrap();
+        assert!(started);
+        assert_eq!(active_turn.as_deref(), Some("original"));
+        assert_eq!(delivered_base.as_deref(), Some("STABLE_BASE"));
+    }
+}
+
+#[test]
+fn compaction_before_full_injection_ack_does_not_start_the_turn() {
+    assert_compaction_during_full_injection("owned-thread");
+}
+
+#[test]
+fn foreign_compaction_before_full_injection_ack_keeps_the_base() {
+    assert_compaction_during_full_injection("other-thread");
 }
