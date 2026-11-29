@@ -228,7 +228,7 @@ async function widgetRects(connection, sessionId, tab, ref, child, anchorObjectI
         const { object } = await connection.send('DOM.resolveNode', { backendNodeId: await owner(frame), executionContextId: contextId }, root.sessionId);
         if (!object?.objectId) continue;
         try {
-          const { result } = await connection.send('Runtime.callFunctionOn', { objectId: anchorObjectId, functionDeclaration: 'function(node) { return this === node || this.contains(node); }', arguments: [{ objectId: object.objectId }], returnByValue: true }, root.sessionId);
+          const { result } = await connection.send('Runtime.callFunctionOn', { objectId: anchorObjectId, functionDeclaration: 'function(node) { const r = this.getBoundingClientRect(); return this === node || this.contains(node) || document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2) === node; }', arguments: [{ objectId: object.objectId }], returnByValue: true }, root.sessionId);
           if (result?.value === true) origins.add(frameOrigin(frame));
         } finally { await connection.send('Runtime.releaseObject', { objectId: object.objectId }, root.sessionId).catch(() => {}); }
       }
@@ -470,8 +470,8 @@ export async function resolveCardRegion(host, command, scope, signal, recovering
     if (anchor && box && box.done !== true && box.rect) anchor.anchorBox = { rect: box.rect, viewport_width: box.viewport_width, viewport_height: box.viewport_height };
     if (box && box.done !== true && hasArea(box) && !(command.app_confirmation === true)) {
       const child = remembered.children.has(command.ref) && !frameOwnerRef;
-      // A page element holding no frame belongs to no widget: no frame walk on ordinary pages.
-      const holdsFrame = child || (objectId && (await connection.send('Runtime.callFunctionOn', { objectId, functionDeclaration: "function() { return this.localName === 'iframe' || typeof this.querySelector === 'function' && !!this.querySelector('iframe'); }", arguments: [{ value: null }], returnByValue: true }, sessionId)).result?.value === true);
+      // A widget can cover its opener after an OAuth popup closes. Follow only the frame hit over that anchor; unrelated frames stay out.
+      const holdsFrame = child || (objectId && (await connection.send('Runtime.callFunctionOn', { objectId, functionDeclaration: "function() { const r = this.getBoundingClientRect(); return this.localName === 'iframe' || typeof this.querySelector === 'function' && !!this.querySelector('iframe') || document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)?.localName === 'iframe'; }", arguments: [{ value: null }], returnByValue: true }, sessionId)).result?.value === true);
       const extra = !holdsFrame ? [] : await widgetRects(connection, sessionId, tab, command.ref, child, child ? null : objectId, world.contextId, box.viewport_width, box.viewport_height, box.rect);
       if (extra.length) {
         // A page element that holds a widget (the agent named the page's main element, as its instructions say) is
