@@ -8,6 +8,7 @@ use uuid::Uuid;
 enum Point {
     Admission,
     Publication,
+    BeforeStagingLock,
 }
 
 struct Hook {
@@ -49,6 +50,10 @@ pub(super) fn before_publication(path: &Path, id: Uuid) -> Pause {
     at(path, id, Point::Publication)
 }
 
+pub(super) fn before_staging_lock(path: &Path, id: Uuid) -> Pause {
+    at(path, id, Point::BeforeStagingLock)
+}
+
 fn at(path: &Path, id: Uuid, point: Point) -> Pause {
     let (reached, observed) = mpsc::channel();
     let (release, released) = mpsc::channel();
@@ -74,6 +79,10 @@ pub(super) fn after_admission(path: &Path, id: Option<Uuid>) {
 
 pub(super) fn at_publication(path: &Path, id: Option<Uuid>) {
     reached(path, id, Point::Publication);
+}
+
+pub(super) fn at_staging_lock(path: &Path, id: Option<Uuid>) {
+    reached(path, id, Point::BeforeStagingLock);
 }
 
 fn reached(path: &Path, id: Option<Uuid>, point: Point) {

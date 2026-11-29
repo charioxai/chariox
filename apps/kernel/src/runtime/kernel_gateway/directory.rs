@@ -108,7 +108,11 @@ impl Directory {
     fn refused_refusal(&self, name: &str) -> Option<GatewayError> {
         let refused = self.refused.lock().expect("directory poisoned");
         let known: Vec<&RelayKernelPresence> = refused.values().map(|seen| &seen.kernel).collect();
-        let kernel = names::find(&known, name).ok()?;
+        let kernel = match names::find(&known, name) {
+            Ok(kernel) => kernel,
+            Err(error @ GatewayError::Ambiguous { .. }) => return Some(error),
+            Err(_) => return None,
+        };
         Some(match kernel.local_protocol {
             Some(kernel_protocol)
                 if super::update_needed::update_state(Some(kernel_protocol))
@@ -196,7 +200,10 @@ impl Directory {
         }
         let mut refused = self.refused.lock().expect("directory poisoned");
         // A kernel that updated and registered is live, not refused.
-        refused.retain(|id, _| !seen.get(id).is_some_and(|seen| seen.online));
+        refused.retain(|id, refused| {
+            !seen.get(id).is_some_and(|seen| seen.online)
+                && crate::runtime::machine_presence::still_reconnecting(refused.last_seen_ms, now)
+        });
         for kernel in self.source.update_needed_kernels() {
             if seen.get(&kernel.kernel_id).is_some_and(|seen| seen.online) {
                 continue;
@@ -714,6 +721,67 @@ mod tests {
         assert_eq!(pc.len(), 1, "{listed:?}");
         assert_eq!(pc[0].status, GatewayKernelStatus::Online);
         assert_eq!(pc[0].update, GatewayKernelUpdate::Current);
+    }
+
+    #[tokio::test]
+    async fn a_refused_kernel_forgotten_by_the_relay_expires_from_lookup_with_the_list() {
+        let source = Arc::new(Refusing {
+            live: Mutex::new(vec![]),
+            refused: Mutex::new(vec![UpdateNeededKernel {
+                kernel_id: "forgotten-refused".into(),
+                machine_id: "machine-pc".into(),
+                machine_alias: Some("pc".into()),
+                protocol: Some(1011),
+            }]),
+        });
+        let directory = Directory::new(source.clone());
+        assert_eq!(directory.kernels().await.unwrap().len(), 1);
+        source.refused.lock().unwrap().clear();
+        assert_eq!(
+            directory.resolve("pc").await.unwrap_err().code(),
+            "kernel_update_needed"
+        );
+        directory
+            .refused
+            .lock()
+            .unwrap()
+            .get_mut("forgotten-refused")
+            .unwrap()
+            .last_seen_ms = crate::session::unix_epoch_ms()
+            - crate::runtime::machine_presence::RECONNECTING_WINDOW_MS
+            - 1;
+        assert!(directory.kernels().await.unwrap().is_empty());
+        assert_eq!(
+            directory.resolve("pc").await.unwrap_err().code(),
+            "kernel_unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_shared_by_refused_kernels_reports_its_candidates() {
+        let source = Arc::new(Refusing {
+            live: Mutex::new(vec![]),
+            refused: Mutex::new(
+                ["refused-one", "refused-two"]
+                    .into_iter()
+                    .map(|id| UpdateNeededKernel {
+                        kernel_id: id.into(),
+                        machine_id: "machine-pc".into(),
+                        machine_alias: Some("pc".into()),
+                        protocol: Some(1011),
+                    })
+                    .collect(),
+            ),
+        });
+        let directory = Directory::new(source);
+        assert_eq!(directory.kernels().await.unwrap().len(), 2);
+        let error = directory.resolve("pc").await.unwrap_err();
+        assert_eq!(error.code(), "kernel_ambiguous");
+        assert!(error.message().contains("refused-one") && error.message().contains("refused-two"));
+        assert_eq!(
+            directory.resolve("refused-one").await.unwrap_err().code(),
+            "kernel_update_needed"
+        );
     }
 
     #[tokio::test]

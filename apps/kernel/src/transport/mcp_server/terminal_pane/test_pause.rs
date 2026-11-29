@@ -8,6 +8,14 @@ use tokio::sync::oneshot;
 pub(crate) enum Point {
     AnswerTaken,
     FeedReadBehindOffer,
+    OwnerBeforeFeedRead,
+}
+
+pub(crate) fn offer_is_open(run_id: &str) -> bool {
+    let panes = super::RUN_PANES.lock().unwrap();
+    let pane = panes.get(run_id).expect("the live run has pane state");
+    let state = pane.state.lock().unwrap();
+    state.open.is_some()
 }
 
 struct Pause {

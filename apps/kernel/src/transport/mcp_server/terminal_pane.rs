@@ -49,6 +49,8 @@ struct RunPaneState {
     /// The provider run survives reconnecting its notification stream.
     closed_here: BTreeSet<String>,
     open: Option<OpenDialog>,
+    /// A feed captured before an offer was released cannot authorize its replacement.
+    offer_sequence: u64,
     model_seen: Option<TerminalModel>,
 }
 
@@ -165,6 +167,7 @@ pub(super) fn stream(
         state,
         status: None,
         feed: None,
+        feed_offer_sequence: 0,
         feed_due: Instant::now(),
     };
     Some(futures_util::stream::unfold(pane, |mut pane| async move {
@@ -209,6 +212,7 @@ struct Pane {
     state: Arc<Mutex<RunPaneState>>,
     status: Option<String>,
     feed: Option<PaneFeed>,
+    feed_offer_sequence: u64,
     feed_due: Instant,
     sessions_seen: u64,
     inbox_seen: u64,
@@ -241,6 +245,7 @@ impl Pane {
             .is_some_and(|open| open.stream_id == self.stream_id)
         {
             let open = state.open.take().expect("this stream owns the offer");
+            state.offer_sequence = state.offer_sequence.wrapping_add(1);
             dialogs().remove(&open.request_id);
         }
     }
@@ -264,6 +269,7 @@ impl Pane {
                 if !dialogs().contains_key(&open.request_id) {
                     state.closed_here.insert(open.card_id);
                     state.open = None;
+                    state.offer_sequence = state.offer_sequence.wrapping_add(1);
                     self.feed_due = Instant::now();
                 }
             }
@@ -272,6 +278,19 @@ impl Pane {
             self.sessions_seen = router.session_projection_change_sequence();
             self.inbox_seen = router.person_inbox_change_sequence();
             self.feed_due = Instant::now() + FEED_REFRESH;
+            #[cfg(test)]
+            {
+                let owns_offer = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .open
+                    .as_ref()
+                    .is_some_and(|open| open.stream_id == self.stream_id);
+                if owns_offer {
+                    test_pause::at(&self.run_id, test_pause::Point::OwnerBeforeFeedRead).await;
+                }
+            }
             self.read_feed(router).await;
         }
         #[cfg(test)]
@@ -312,11 +331,16 @@ impl Pane {
                     "params": { "requestId": open.request_id, "reason": "Answered in Chariox." }
                 })));
                 state.open = None;
+                state.offer_sequence = state.offer_sequence.wrapping_add(1);
             }
         }
         // Dismissals last for the run. Another GET may still have a feed from before
         // this card was offered, so its snapshot cannot discard a later dismissal.
         if state.open.is_none() {
+            if self.feed_offer_sequence != state.offer_sequence {
+                self.feed_due = Instant::now();
+                return frames;
+            }
             // Claude's own permission dialog is the terminal face of its card.
             let next = feed.cards.iter().find(|card| {
                 !state.closed_here.contains(&card.id)
@@ -352,6 +376,11 @@ impl Pane {
     }
 
     async fn read_feed(&mut self, router: &CommandRouter) {
+        let offer_sequence = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offer_sequence;
         let request = LocalDaemonRequest::GetPaneFeed(GetPaneFeedRequest {
             session_id: self.session_id.clone(),
             agent_id: self.agent_id.clone(),
@@ -375,6 +404,7 @@ impl Pane {
             self.status = Some(status);
         }
         self.feed = Some(feed);
+        self.feed_offer_sequence = offer_sequence;
     }
 
     /// Reports a model, effort or mode the person switched to in the terminal.
