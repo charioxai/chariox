@@ -49,6 +49,8 @@ test('the modules to run include the hash tests no name filter would find', () =
   const modules = hashModules()
   assert.ok(modules.includes('runtime::router::tests::m23_metaagent_runtime_tools::cross_room_cards'))
   assert.ok(modules.includes('local::api::tests::protocol_shapes::workflow_gate'))
+  assert.ok(modules.includes('transport::relay_peer::snapshot_wire'))
+  assert.ok(!modules.includes('transport::room_browser_snapshot_wire'))
 })
 
 test('the entry point is recognised when the checkout path has a space', () => {
@@ -91,10 +93,17 @@ test('the command runs cargo in a checkout whose path has a space, and records t
 
 // Exercise the canonical entry point with fixture Cargo output, never a compiler.
 function guardedFixture(t, { pinsText = '{"local":7,"relayPeer":3}', local = 8, scenario = 'success', sameFile = false } = {}) {
-  const protocol = 'apps/kernel/src/local/api/tests/protocol_shapes/row403.rs'
+  const aliased = scenario.startsWith('module-alias')
+  const protocol = aliased ? 'apps/kernel/src/transport/room_browser_snapshot_wire.rs' : 'apps/kernel/src/local/api/tests/protocol_shapes/row403.rs'
   const unrelated = sameFile ? protocol : 'apps/kernel/src/runtime/row403_vault.rs'
   const secretPin = 'd'.repeat(64), secretComputed = 'c'.repeat(64)
   let protocolBody = `${scenario === 'wrapped' ? '' : '#[test]'}\nfn protocol_hash() {\n let wire = serde_json::json!({"local": LOCAL_DAEMON_PROTOCOL_VERSION});\n assert_eq!(format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())), "${b}");\n}\n`
+  if (aliased) {
+    protocolBody = readFileSync(new URL('../apps/kernel/src/transport/room_browser_snapshot_wire.rs', import.meta.url), 'utf8')
+    const pins = [...protocolBody.matchAll(/"([0-9a-f]{64})"/g)]
+    assert.equal(pins.length, 1)
+    protocolBody = protocolBody.replace(pins[0][1], b)
+  }
   if (scenario === 'string-snapshot') protocolBody = protocolBody.replace('serde_json::to_vec(&wire).unwrap()', 'serde_json::to_string(&wire).unwrap().as_bytes()')
   if (scenario.startsWith('split')) {
     protocolBody = readFileSync(new URL('../apps/kernel/src/local/api/tests/protocol_shapes/person_inbox.rs', import.meta.url), 'utf8')
@@ -108,7 +117,7 @@ function guardedFixture(t, { pinsText = '{"local":7,"relayPeer":3}', local = 8, 
   const unrelatedBody = `#[test]\nfn vault_hash() {\n assert_eq!(format!("{:x}", Sha256::digest(b"unrelated")), "${secretPin}");\n}\n`
   const sources = {
     'apps/kernel/src/local/api/types.rs': `pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = ${local};\n`,
-    'apps/kernel/src/transport/relay_peer.rs': 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 3;\n',
+    'apps/kernel/src/transport/relay_peer.rs': (aliased ? '#[path = "room_browser_snapshot_wire.rs"]\nmod snapshot_wire;\n' : '') + 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 3;\n',
     [protocol]: protocolBody + (scenario === 'wrapped' ? '#[test]\nfn wrapped_protocol() { protocol_hash(); }\n' : '') + (sameFile ? unrelatedBody : ''),
     ...(!sameFile ? { [unrelated]: unrelatedBody } : {}),
   }
@@ -133,10 +142,10 @@ const pending=fs.readFileSync(protocol,'utf8').includes(${JSON.stringify(`"${b}"
 const other=fs.readFileSync(unrelated,'utf8').includes(${JSON.stringify(`"${secretPin}"`)});
 const failures=[];let output='';
 const nl=${JSON.stringify('\n')};
-const moduleOf=file=>file.slice('apps/kernel/src/'.length,-3).split('/').join('::');
+const moduleOf=file=>file===protocol&&scenario==='module-alias'?'transport::relay_peer::snapshot_wire':file.slice('apps/kernel/src/'.length,-3).split('/').join('::');
 const mismatch=(file,name,left,right)=>{output+=["thread '"+moduleOf(file)+'::'+name+"' (1) panicked at "+file+':4:2:','  left: "'+left+'"',' right: "'+right+'"',''].join(nl);failures.push(moduleOf(file)+'::'+name)};
 if(pending&&scenario==='wrapped')output+='---- '+moduleOf(protocol)+'::wrapped_protocol stdout ----'+nl;
-if(pending)mismatch(protocol,scenario==='wrapped'?'wrapped_protocol':scenario.startsWith('split')?'person_inbox_1012_snapshot_and_hash':'protocol_hash',${JSON.stringify(a)},${JSON.stringify(b)});
+if(pending)mismatch(protocol,scenario==='wrapped'?'wrapped_protocol':scenario.startsWith('module-alias')?'tests::peer_snapshot_wire_protocol_snapshot_and_hash':scenario.startsWith('split')?'person_inbox_1012_snapshot_and_hash':'protocol_hash',${JSON.stringify(a)},${JSON.stringify(b)});
 if((scenario==='mixed-hash'||scenario==='same-file')&&other)mismatch(unrelated,'vault_hash',${JSON.stringify(secretComputed)},${JSON.stringify(secretPin)});
 if(scenario==='mixed-nonhash'){output+='an ordinary unrelated assertion failed'+nl;failures.push(moduleOf(unrelated)+'::ordinary_failure')}
 if(!failures.length)process.exit(0);
@@ -323,4 +332,19 @@ for (const [label, declaration] of [
     assert_eq!(format!("{:x}", Sha256::digest(include_str!("../../types/provider_control.rs").as_bytes())), "${b}");
   }`
   assert.equal(protocolExpectation(file, source, b), null)
+})
+
+for (const scenario of ['module-alias', 'module-alias-wrong-owner']) test(`the actual snapshot wire module alias: ${scenario}`, t => {
+  const f = guardedFixture(t, { scenario })
+  const before = f.snapshot(), result = f.run()
+  if (scenario === 'module-alias') {
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(f.snapshot()[f.protocol], before[f.protocol].replace(b, a))
+    assert.equal(f.snapshot()[f.unrelated], before[f.unrelated])
+    assert.deepEqual(JSON.parse(f.snapshot()['fixtures/protocol-hash-pins.json']), { local: 8, relayPeer: 3 })
+  } else {
+    assert.equal(result.status, 1, result.stderr)
+    assert.match(result.stderr, /failed test does not belong to this protocol fixture/)
+    assert.deepEqual(f.snapshot(), before)
+  }
 })
