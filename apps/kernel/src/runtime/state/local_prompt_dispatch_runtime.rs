@@ -1331,8 +1331,20 @@ impl KernelRuntimeState {
         for dispatch in dispatches.completed_prompt_aborts {
             let state = self.clone();
             tokio::spawn(async move {
-                if let Err(error) = state.finish_owned_prompt_abort(&dispatch, false).await {
-                    state.record_prompt_abort_failure(&dispatch, &error);
+                let mut reported_cleanup_failure = false;
+                loop {
+                    match state.finish_owned_prompt_abort(&dispatch, false).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            if !reported_cleanup_failure {
+                                state.record_prompt_abort_failure(&dispatch, &error);
+                                reported_cleanup_failure = true;
+                            }
+                            // The acknowledgement does not release a still-owned
+                            // process or a received batch awaiting publication.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
                 }
             });
         }

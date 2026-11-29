@@ -341,6 +341,23 @@ fn local_request_api_invokes_lists_gets_and_cancels_workflow_runs_inner(provider
             if prompt_settled {
                 break;
             }
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "Stop still owns prompt: {:?}",
+                    current_session
+                        .active_prompt_for_agent(agent.id())
+                        .map(|prompt| (
+                            prompt.id(),
+                            prompt.status(),
+                            prompt.durable_delivery_provider_run_id()
+                        ))
+                );
+                for notice in harness.with_app(|app| app.terminal().notice_records()) {
+                    if notice.session_id == session.id() {
+                        eprintln!("Stop receipt: {}", notice.message);
+                    }
+                }
+            }
             assert!(
                 Instant::now() < deadline,
                 "stopping a structured workflow node turn should settle its active prompt"

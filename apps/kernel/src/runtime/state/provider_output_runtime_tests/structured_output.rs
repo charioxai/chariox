@@ -2356,6 +2356,18 @@ async fn assert_received_output_survives_publication_deferral(case: PublicationD
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
         .unwrap();
+    app.providers_mut().use_manual_output_polls_for_tests();
+    let agent = app
+        .agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "codex",
+            Some("default".into()),
+            None,
+            Some("default".into()),
+            Default::default(),
+        )
+        .unwrap();
     let attachment = crate::app::KernelSessionService::new(&mut app)
         .attach(crate::attachment::AttachRequest::new(
             session.id(),
