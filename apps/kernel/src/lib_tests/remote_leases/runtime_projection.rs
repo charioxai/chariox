@@ -1298,6 +1298,9 @@ fn mp08_context_only_update_preserves_only_its_own_measured_prompt() {
         .unwrap()
         .unwrap();
     assert_eq!(successor.usage, None);
-    assert_eq!(successor.api_equivalent_nanodollars, None);
+    assert!(serde_json::to_value(&successor)
+        .unwrap()
+        .get("api_equivalent_nanodollars")
+        .is_none());
     assert_eq!(successor.parent_agent_id.as_deref(), Some("parent"));
 }
