@@ -579,20 +579,20 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                 "properties": {
                     "wait": {"type": "boolean", "default": true},
                     "title": {"type": "string"},
-                    "message": {"type": "string", "description": "Instructions written directly to the person; for a browser verification, their steps (press Send Code, then enter the code from their email). Keep agent scheduling, tools and bookkeeping out of the card."},
+                    "message": {"type": "string", "description": "Tell the person what to do (for example, press Send Code and enter the email code). Leave scheduling and bookkeeping out."},
                     "level": {
                         "type": "string",
                         "enum": ["info", "warning", "critical"]
                     },
                     "timeout_sec": {"type": "integer", "minimum": 1},
                     "default_on_timeout": {"type": "string"},
-                    "idempotency_key": {"type": "string", "minLength": 1, "description": "With wait:false only. Retrying with the same key in this turn returns the same interaction_id with deduplicated:true. Reuse in a later turn opens a new card."},
+                    "idempotency_key": {"type": "string", "minLength": 1, "description": "wait:false only. The same key in this turn returns the same interaction_id and deduplicated:true. A later turn opens a new card."},
                     "view": {
                         "type": "object", "required": ["browser_region"], "additionalProperties": false,
-                        "properties": {"room_environment_id": {"type":"string","minLength":1,"description":"Exact already-bound home Room environment; omitted uses user-domain browser."}, "browser_region": {
+                        "properties": {"room_environment_id": {"type":"string","minLength":1,"description":"Bound home Room environment ID. Omit for user-domain browser."}, "browser_region": {
                             "type": "object", "required": ["tab_id", "ref"], "additionalProperties": false,
                             "properties": {"tab_id": {"type": "string", "minLength": 1}, "ref": {"type": "string", "minLength": 1},
-                                "done_text": {"type":"string","minLength":1,"maxLength":200,"description":"Short text not on the element yet that appears in it once the person's step is done (for example the name of the field that reveals the token); the card then closes by itself and you continue. Use it when the element does not disappear when the step is done and no verification applies."},
+                                "done_text": {"type":"string","minLength":1,"maxLength":200,"description":"Short new text that appears inside the element after the person's step (e.g. a field label). It closes the card and lets you continue. Use when the element stays and no verification applies."},
                                 "verification": {"type":"object", "required":["challenge_id","url","accepted_json_pointer"], "additionalProperties":false,
                                     "properties":{"challenge_id":{"type":"string","minLength":1,"maxLength":128},"url":{"type":"string"},"accepted_json_pointer":{"type":"string","minLength":2,"maxLength":128}},
                                     "description":"For an actual site verification: one unique challenge id, exact same-origin POST URL without query/credentials, and JSON pointer to a boolean true on acceptance. Use wait:false and only Cancel, with no until or custom reply. The card remains on rejection, records only delivery/HTTP status/classification, and closes only on a positive response from this document. Show the card before requesting a fresh code; the person types inside its live region while you wait. Never infer acceptance from disappearance."}}
