@@ -358,7 +358,17 @@ pub struct RuntimeInteraction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInteractionView {
+    /// Kernel-validated Room authority for both the region and its later controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_browser: Option<RuntimeInteractionRoomBrowser>,
     pub browser_region: RuntimeInteractionBrowserRegion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeInteractionRoomBrowser {
+    pub session_id: String,
+    pub environment_id: String,
 }
 
 /// CSS pixels in the existing Tab display. No page text or pixel bytes are copied into the card.

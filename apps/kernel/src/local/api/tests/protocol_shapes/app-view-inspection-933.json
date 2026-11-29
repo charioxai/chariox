@@ -1,6 +1,6 @@
 {
-  "local_protocol": 1018,
-  "peer_protocol": 455,
+  "local_protocol": 1019,
+  "peer_protocol": 456,
   "requests": [
     {
       "InspectAppView": {

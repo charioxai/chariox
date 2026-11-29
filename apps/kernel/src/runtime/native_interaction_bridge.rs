@@ -457,6 +457,15 @@ pub(crate) async fn forward_relay_native_interaction(
     }
     // Refuse an invalid wire type before creating even a forwarded-decision receipt.
     crate::runtime::state::InteractionSurface::native(&interaction)?;
+    // Authority belongs to the browser view, never to a peer-controlled presentation label.
+    if interaction
+        .view()
+        .is_some_and(|view| view.room_browser.is_none())
+    {
+        return Err(DaemonError::UserDomainRefused {
+            reason: crate::error::UserDomainRefusalReason::NotGranted,
+        });
+    }
     let origin = match interaction.native_origin() {
         Some(NativeInteractionOrigin::ProviderStartup { .. }) => {
             NativeInteractionOrigin::ProviderStartup {
@@ -475,6 +484,11 @@ pub(crate) async fn forward_relay_native_interaction(
             })
         }
     };
+    if let Some(view) = interaction.view() {
+        state
+            .validate_room_popup_view(&context.home_session_id, view)
+            .await?;
+    }
     let interaction = interaction
         .with_agent_id(context.home_agent_id.clone())
         .with_native_origin(Some(origin));

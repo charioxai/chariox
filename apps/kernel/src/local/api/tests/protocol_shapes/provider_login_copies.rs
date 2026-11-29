@@ -17,7 +17,7 @@ fn credfix_logout_shapes_are_versioned_hashed_and_backward_compatible() {
             {"LogoutProvider": {"provider": "codex", "account_profile": "work", "end_everywhere": true}}
         ],
         "responses": [
-            {"ProviderLoggedOut": {"provider": "codex", "account_profile": "work"}},
+            {"ProviderLoggedOut": {"provider": "codex", "account_profile": "work", "local_only": false}},
             {"ProviderLoggedOut": {"provider": "codex", "account_profile": "work", "local_only": true}}
         ]
     });
@@ -36,4 +36,27 @@ fn credfix_logout_shapes_are_versioned_hashed_and_backward_compatible() {
         ),
         "d162ebb07acce6f378880057bdf0cb5ab0b3cff3e794804aa2688f8ca4751337"
     );
+}
+
+#[test]
+fn provider_logout_success_always_serializes_local_only() {
+    for local_only in [false, true] {
+        let response = LocalDaemonResponse::ProviderLoggedOut {
+            provider: "codex".into(),
+            account_profile: "work".into(),
+            local_only,
+        };
+        let actual = serde_json::to_value(response).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!({"ProviderLoggedOut": {
+                "provider": "codex", "account_profile": "work", "local_only": local_only
+            }})
+        );
+        assert_eq!(
+            actual["ProviderLoggedOut"].get("local_only"),
+            Some(&serde_json::Value::Bool(local_only)),
+            "logout success must serialize the actual false or true field"
+        );
+    }
 }

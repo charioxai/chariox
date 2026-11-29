@@ -587,6 +587,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/browser-lifecycle.py"),
     ),
     (
+        "browser-controller-room-card-region.mjs",
+        include_bytes!("../../slice-linux-docker/docker/browser-controller-room-card-region.mjs"),
+    ),
+    (
         "browser-controller.mjs",
         include_bytes!("../../slice-linux-docker/docker/browser-controller.mjs"),
     ),
