@@ -72,10 +72,10 @@ pub fn submit_codex_prompt(
     let effort = normalize_variant(run.variant());
     state.observe_buffered_context_compactions();
     let existing_thread = state.thread_ready() || state.pending_thread_id().is_some();
-    let context = if state.thread_ready()
+    let base_already_delivered = state.thread_ready()
         && !envelope.hidden_base.is_empty()
-        && state.delivered_hidden_base.as_deref() == Some(envelope.hidden_base.as_str())
-    {
+        && state.delivered_hidden_base.as_deref() == Some(envelope.hidden_base.as_str());
+    let context = if base_already_delivered {
         envelope.hidden_turn_context()
     } else {
         envelope.hidden_system_context.trim()
@@ -114,6 +114,22 @@ pub fn submit_codex_prompt(
                 &mut state.buffered_notifications,
             ) {
                 return Err(error.steer_not_submitted(envelope.steering));
+            }
+            // The injection RPC can read a standalone compaction before its
+            // acknowledgement. A suffix accepted after that event no longer
+            // proves the base is present; restore it before starting the turn.
+            state.observe_buffered_context_compactions();
+            if base_already_delivered && state.delivered_hidden_base.is_none() {
+                if let Err(error) = client.thread_inject_hidden_context(
+                    &mut state.socket,
+                    &mut state.next_request_id,
+                    &thread_id,
+                    envelope.hidden_system_context.trim(),
+                    &mut state.buffered_notifications,
+                ) {
+                    return Err(error.steer_not_submitted(envelope.steering));
+                }
+                state.observe_buffered_context_compactions();
             }
         }
     }
