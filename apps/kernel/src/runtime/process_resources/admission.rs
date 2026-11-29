@@ -2020,21 +2020,6 @@ impl StreamWrites {
                         || output.stream_upper_by_inode.contains_key(inode)
                 })
             });
-        let upper = outputs.iter().fold(0u64, |sum, output| {
-            output.open.iter().fold(sum, |sum, inode| {
-                if output.position_written_by_inode.contains_key(inode) {
-                    sum
-                } else {
-                    sum.saturating_add(
-                        output
-                            .stream_upper_by_inode
-                            .get(inode)
-                            .copied()
-                            .unwrap_or(0),
-                    )
-                }
-            })
-        });
         let streamed = observed.iter().fold(0u64, |sum, (key, written)| {
             sum.saturating_add(
                 self.outputs
@@ -2069,16 +2054,12 @@ impl StreamWrites {
         if let Some((_, before)) = self.previous {
             let command = writes - before;
             let streamed = streamed.saturating_add(self.pending_streamed);
-            if continuous && !self.streams_changed {
+            // Cursor progress describes logical stream output, not an upper
+            // bound for storage bytes: pwrite can dirty existing blocks without
+            // moving a cursor. Keep that interval out of residual ranking.
+            if continuous && !self.streams_changed && streamed == 0 {
                 known_writes = known_writes.saturating_add(command);
                 known_streamed = known_streamed.saturating_add(streamed);
-            } else if bounded && !self.streams_changed {
-                known_writes = known_writes.saturating_add(command);
-                known_streamed = known_streamed.saturating_add(streamed);
-                // An alias bound can count one write more than once. It may
-                // consume this command interval, never earlier valid history.
-                known_streamed =
-                    known_streamed.saturating_add(upper.min(command.saturating_sub(streamed)));
             } else {
                 // The excluded command delta can cover new writes on a
                 // stable stream. Only growth beyond those bytes can correct
