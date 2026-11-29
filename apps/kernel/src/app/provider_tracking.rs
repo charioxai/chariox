@@ -27,6 +27,10 @@ pub(crate) struct ProviderProcessTrackingStore {
 pub(crate) struct ProviderProcessTrackingState {
     pub(crate) processes: BTreeMap<String, TrackedProviderProcess>,
     pub(crate) run_processes: BTreeMap<String, String>,
+    /// Row 776: background processes an owner's agent asked to keep under its own access after
+    /// their parent exits, by provider run. They count as that run's process tree.
+    pub(crate) agent_covered:
+        BTreeMap<String, Vec<crate::runtime::kernel_access::process::ProcessIdentity>>,
 }
 
 impl ProviderProcessTrackingStore {

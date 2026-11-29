@@ -56,6 +56,22 @@ impl KernelRuntimeState {
                 .map(|identity| (identity, process.owner_provider_run_ids.clone()))
             })
             .collect::<Vec<_>>();
+        // A background process the agent covered stays in its run's tree after its parent
+        // exits; it was in that tree, verified by ancestry, when it was covered.
+        roots.extend(
+            self.owned
+                .provider_process_tracking
+                .read()
+                .agent_covered
+                .iter()
+                .flat_map(|(run_id, processes)| {
+                    processes
+                        .iter()
+                        .filter(|process| !process.gone())
+                        .map(|process| (process.clone(), vec![run_id.clone()]))
+                })
+                .collect::<Vec<_>>(),
+        );
         // Claude's stream-JSON child is owned by the provider actor, including
         // when its runtime state is leased for prompt I/O or restarted.
         roots.extend(
@@ -85,6 +101,57 @@ impl KernelRuntimeState {
             return Err(error("sudo requires one dedicated provider process"));
         };
         Ok((root_index, run_id.clone()))
+    }
+
+    /// Row 776: the owner's agent keeps a background process it started under its own access
+    /// once the shell that started it exits. The process must be in the agent's provider tree
+    /// now, verified by ancestry as every reach is, so the cover adds no authority: it only keeps
+    /// what the agent already reaches from lapsing when the linking parent goes.
+    pub(crate) fn cover_agent_process(
+        &self,
+        run_id: &str,
+        request: &crate::local::CoverKernelAccessProcessRequest,
+    ) -> Result<crate::local::CoveredProcess, DaemonError> {
+        use crate::runtime::kernel_access::Refusal;
+        let (target, _) =
+            crate::runtime::kernel_access::process::inspect(request.pid).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::PermissionDenied => Refusal::CoverOutside,
+                    std::io::ErrorKind::NotFound => Refusal::CoverGone,
+                    _ => Refusal::Unconfirmed,
+                }
+                .error()
+            })?;
+        if request.start.is_some_and(|start| start != target.start) {
+            return Err(Refusal::CoverIdentityChanged.error());
+        }
+        let chain = ancestry(&target).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Refusal::CoverGone
+            } else {
+                Refusal::Unconfirmed
+            }
+            .error()
+        })?;
+        if !self
+            .tracked_provider_run(&chain)
+            .is_ok_and(|(_, owner)| owner == run_id)
+        {
+            return Err(Refusal::CoverOutside.error());
+        }
+        let mut tracking = self.owned.provider_process_tracking.write();
+        let covered = tracking
+            .agent_covered
+            .entry(run_id.to_string())
+            .or_default();
+        covered.retain(|process| !process.gone());
+        if !covered.contains(&target) {
+            if covered.len() >= super::super::kernel_access::cover::MAX_COVERED {
+                return Err(Refusal::CoverLimit.error());
+            }
+            covered.push(target.clone());
+        }
+        Ok(super::super::kernel_access::cover::covered_process(&target))
     }
 
     /// A grant can bind only to the dedicated root identified in this peer's verified chain.

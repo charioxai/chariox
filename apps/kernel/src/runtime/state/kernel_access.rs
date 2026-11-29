@@ -921,8 +921,21 @@ impl KernelRuntimeState {
             });
         // The follow count reads the grant again under this lock: let go of it first.
         drop(state);
+        // The owner's agent and what runs under it act with the owner's authority and hold no
+        // grant: its status says so, as its access request does (row 776).
+        let agent_access = grant.is_none()
+            && self
+                .reach_for_peer(if holder_pid.is_some() { &holder } else { peer })
+                .is_ok();
         let (state, reason) = match (grant.is_some(), pending, ended) {
             (true, _, _) => (KernelAccessHolderState::Granted, None),
+            (false, None, None) if agent_access => (
+                KernelAccessHolderState::Granted,
+                Some(KernelAccessStatusReason {
+                    code: "kernel_access_agent".into(),
+                    message: "This process runs under the owner's agent and has the owner's access through it; it needs no grant. A background process it starts keeps that access after its shell exits once covered: chariox access cover --pid <pid>.".into(),
+                }),
+            ),
             (false, Some(deadline), _) => (
                 KernelAccessHolderState::Pending,
                 Some(KernelAccessStatusReason {
@@ -1172,7 +1185,7 @@ fn access_request_error(code: &str, message: String) -> DaemonError {
     }
 }
 
-mod cover;
+pub(crate) mod cover;
 mod delegate;
 #[cfg(test)]
 mod owner_authority_tests;

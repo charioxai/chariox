@@ -1207,3 +1207,87 @@ async fn a_sub_agent_requests_one_owner_access_card_with_its_own_identity() {
         assert!(f.state.passkey_prompts_for("local").is_empty());
     }
 }
+
+/// Row 776: the owner's agent starts a background command from a shell call that then exits.
+/// Covered while it was in the agent's tree, the command keeps the agent's access after the
+/// shell is gone; an uncovered sibling does not, and nothing outside the tree can be covered.
+#[tokio::test]
+async fn an_owners_agent_covers_its_background_process_past_the_shell_that_started_it() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sleep 120 & echo $! > {dir}/covered; sleep 120 & echo $! > {dir}/uncovered; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let covered: u32 = file(&scratch.path().join("covered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let uncovered: u32 = file(&scratch.path().join("uncovered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let identity = |pid: u32| inspect(pid).unwrap().0;
+    let reach = f
+        .state
+        .reach_for_peer(&identity(covered))
+        .expect("the command is in the agent's tree while its shell runs");
+    assert!(f.state.reach_for_peer(&identity(uncovered)).is_ok());
+    let process = f
+        .state
+        .cover_agent_process(
+            &reach.run_id,
+            &crate::local::CoverKernelAccessProcessRequest {
+                pid: covered,
+                start: Some(identity(covered).start),
+            },
+        )
+        .expect("the owner's agent covers its own background command");
+    assert_eq!(process.pid, covered);
+    // The kernel's own process is outside any agent's tree.
+    assert!(f
+        .state
+        .cover_agent_process(
+            &reach.run_id,
+            &crate::local::CoverKernelAccessProcessRequest {
+                pid: std::process::id(),
+                start: None,
+            },
+        )
+        .is_err());
+
+    std::fs::write(scratch.path().join("release"), b"1").unwrap();
+    let shell_gone = |pid: u32| {
+        let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1).map(str::to_owned))
+            });
+        f.state.reach_for_peer(&identity(pid)).is_err() || parent.as_deref() == Some("1")
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !shell_gone(uncovered) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the shell that linked the commands to the agent exits");
+    assert!(
+        f.state.reach_for_peer(&identity(uncovered)).is_err(),
+        "an uncovered command loses the agent's access with its shell"
+    );
+    let kept = f
+        .state
+        .reach_for_peer(&identity(covered))
+        .expect("the covered command keeps the agent's access after its shell exits");
+    assert_eq!(kept.id, reach.id);
+    for pid in [covered, uncovered] {
+        // SAFETY: one signal to exactly the pids this test started.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
