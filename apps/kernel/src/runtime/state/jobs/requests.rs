@@ -204,6 +204,18 @@ impl KernelRuntimeState {
         );
         if let Err(error) = self.arm_wake_source(task, &wake) {
             driver.pending.lock().expect("job pending").remove(&wake.id);
+            // A refused submission never became a job: unless a live wake still
+            // carries it, its saved record goes, so it never stays Starting (row 234).
+            let live = self
+                .owned
+                .durable_state_store
+                .agent_wake(&wake.id)
+                .map(|wake| wake.is_some_and(|wake| !wake.is_terminal()));
+            if live.is_ok_and(|live| !live) {
+                if let Err(cleanup) = driver.read(&id).and_then(|record| driver.remove(&record)) {
+                    tracing::warn!(%cleanup, "could not remove a refused job's record");
+                }
+            }
             return Err(error);
         }
         self.refresh_wake_projection(&task.room_id);
@@ -242,7 +254,7 @@ impl KernelRuntimeState {
     }
 }
 
-fn parse_request(args: &serde_json::Value) -> Result<RunJobRequest, DaemonError> {
+pub(super) fn parse_request(args: &serde_json::Value) -> Result<RunJobRequest, DaemonError> {
     let mut arguments = args.clone();
     let object = arguments
         .as_object_mut()
@@ -253,7 +265,7 @@ fn parse_request(args: &serde_json::Value) -> Result<RunJobRequest, DaemonError>
         .map_err(|error| ledger::error(format!("Invalid job request: {error}")))
 }
 
-fn new_job_wake(
+pub(super) fn new_job_wake(
     task: &AgentTaskExecution,
     request: &RunJobRequest,
 ) -> Result<AgentWake, DaemonError> {

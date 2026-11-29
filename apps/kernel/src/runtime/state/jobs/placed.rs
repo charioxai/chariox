@@ -120,23 +120,46 @@ impl KernelRuntimeState {
         )
     }
 
+    /// The worker never took the job. While the asking turn runs, its tool call
+    /// reports the refusal. Once that turn has ended the refusal would reach no
+    /// one, so the wake ends with it and tells the agent once. Either way the job
+    /// never started: its record goes, so it never stays Starting (row 234).
     pub(in crate::runtime::state) fn refuse_placed_job(
         &self,
         wake: &AgentWake,
         task: &str,
         prompt: &str,
+        refusal: &str,
     ) -> Result<(), DaemonError> {
-        self.owned
+        let driver = self.job_driver()?;
+        let record = driver.read(placed_job_id(wake)?)?;
+        if let Err(error) = self
+            .owned
             .durable_state_store
             .agent_lifecycle(Operation::CancelWake {
                 id: wake.id.clone(),
                 task: task.into(),
                 prompt: Some(prompt.into()),
                 pending: false,
+            })
+        {
+            tracing::warn!(%error, "the refused job's turn ended; its wake reports the refusal");
+            self.wake_sink(KIND).occurred(WakeOccurrence {
+                wake_id: wake.id.clone(),
+                occurrence_id: format!("{}-refused", wake.id),
+                kind: "job_refused".into(),
+                payload: serde_json::json!({"job_id": record.job_id, "refusal": refusal}),
+                summary: Some(
+                    format!("{} · refused", wake.label)
+                        .chars()
+                        .take(120)
+                        .collect(),
+                ),
+                end: Some(WakeEnd::Failed),
             })?;
+        }
         self.refresh_wake_projection(&wake.room_id);
-        let driver = self.job_driver()?;
-        driver.remove(&driver.read(placed_job_id(wake)?)?)
+        driver.remove(&record)
     }
 }
 
