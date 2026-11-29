@@ -34,6 +34,8 @@ pub(super) struct ProviderRunRuntimeRegistry {
     opencode_runs: Arc<Mutex<BTreeMap<String, OpenCodeRuntimeSlot>>>,
     cleared_runs: Arc<Mutex<BTreeSet<String>>>,
     assessment_outputs: Arc<Mutex<BTreeMap<String, crate::provider::ProviderPromptSignalBatch>>>,
+    #[cfg(test)]
+    clear_handoff_probe: Arc<Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>>,
 }
 
 impl ProviderRunRuntimeRegistry {
@@ -139,6 +141,11 @@ impl ProviderRunRuntimeRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(run_id.to_string());
+        #[cfg(test)]
+        if let Some((entered, release)) = self.clear_handoff_probe.lock().unwrap().take() {
+            entered.send(()).expect("handoff observer remains connected");
+            release.recv().expect("handoff observer releases clear on success or unwind");
+        }
         self.clear_runtime_state(run_id, stop_opencode);
     }
 
@@ -400,31 +407,14 @@ impl ProviderRunRuntimeRegistry {
 
     pub(super) fn restore_claude_runtime_if_live(
         &self,
-        run_id: &str,
+        _run_id: &str,
         slot: &ClaudeRuntimeSlot,
         state: ClaudeRuntimeState,
     ) {
-        let retiring = self
-            .retiring_claude_runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if retiring.get(run_id).is_some_and(|records| {
-            records.iter().any(|record| {
-                record
-                        .slot
-                        .as_ref()
-                        .is_some_and(|old| Arc::ptr_eq(old, slot))
-            })
-        }) {
-            // Return a leased old generation only to its retained private slot;
-            // it never becomes a live runtime or replaces the current generation.
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
-            return;
-        }
-        drop(retiring);
-        restore_claude_runtime_if_live(&self.claude_runs, &self.cleared_runs, run_id, slot, state);
+        // Return the unique lease to its exact generation, never a live lookup.
+        // Removal already owns this Arc while retirement registration is pending;
+        // a replacement has another Arc and cannot receive this state.
+        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
     }
 
     pub(super) fn restore_codex_runtime_if_live(
@@ -627,20 +617,6 @@ pub(super) fn runtime_slot_missing_or_empty_opencode(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_none(),
         Err(_) => true,
-    }
-}
-
-pub(super) fn restore_claude_runtime_if_live(
-    claude_runs: &Arc<Mutex<BTreeMap<String, ClaudeRuntimeSlot>>>,
-    cleared_runs: &Arc<Mutex<BTreeSet<String>>>,
-    run_id: &str,
-    slot: &ClaudeRuntimeSlot,
-    state: ClaudeRuntimeState,
-) {
-    if runtime_should_restore(cleared_runs, claude_runs, run_id, slot) {
-        *slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
     }
 }
 
@@ -1309,4 +1285,52 @@ while IFS= read -r line; do :; done
         registry.restore_claude_runtime_if_live(run.id(), &slot, state);
         assert!(registry.claude_process_identities().is_empty());
     }
+    #[test]
+    fn claude_lease_return_during_retirement_handoff_preserves_both_contexts() {
+        for captured in [false, true] {
+            let run = RuntimeProviderRun::new(
+                "retirement-handoff",
+                &LaunchProviderRequest::new("s", "claude", "claude", "default", "default"),
+                ProviderLaunchResult {
+                    endpoint_mode: AgentEndpointMode::External,
+                    process_label: "fixture-pipe".into(), pty_target: None,
+                    pty_program: Some("/bin/sh".into()),
+                    pty_args: vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
+                    pty_env: Default::default(), pty_env_remove: vec![],
+                    working_directory: None, structured_endpoint: None,
+                },
+            );
+            let registry = ProviderRunRuntimeRegistry::default();
+            let old = crate::provider::initialize_claude_runtime(&run).unwrap();
+            let process = old.state.owned_process();
+            if captured {
+                process.capture_prompt_abort().unwrap();
+                process.set_prompt_abort_context(Some("cancelled-handoff-prompt"));
+            }
+            registry.insert_claude_runtime(run.id().into(), old.state);
+            let (slot, state) = registry.take_claude_runtime(run.id()).unwrap();
+            let (entered, observing) = std::sync::mpsc::sync_channel(1);
+            let (release, resume) = std::sync::mpsc::sync_channel(1);
+            *registry.clear_handoff_probe.lock().unwrap() = Some((entered, resume));
+            let clearing = std::thread::spawn({
+                let registry = registry.clone(); let id = run.id().to_string();
+                move || registry.clear_runtime(&id, false)
+            });
+            observing.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(registry.cleared_runs.lock().unwrap().contains(run.id()));
+            assert!(!registry.retiring_claude_runs.lock().unwrap().contains_key(run.id()));
+            registry.restore_claude_runtime_if_live(run.id(), &slot, state);
+            let returned = slot.lock().unwrap().is_some();
+            release.send(()).unwrap();
+            clearing.join().unwrap();
+            assert!(returned, "the actual lease returned between tombstone and retirement registration was discarded; captured={captured}");
+            let fresh = crate::provider::initialize_claude_runtime(&run).unwrap();
+            let identity = fresh.state.process_identity_slot().lock().unwrap().clone().unwrap();
+            registry.insert_claude_runtime(run.id().into(), fresh.state);
+            assert_eq!(registry.claude_process_identities(), vec![(run.id().into(), identity)],
+                "the old returned slot must never replace the same-run successor");
+            registry.clear_runtime(run.id(), false);
+        }
+    }
+
 }

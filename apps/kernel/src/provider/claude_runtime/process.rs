@@ -66,11 +66,20 @@ struct ClaudeProcessOwnership {
     retiring: bool,
     #[cfg(test)]
     cleanup_pending: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    poll_lease_gate: Option<Arc<ClaudePollLeaseGate>>,
 }
 
 /// Physical ownership remains reachable while an actor leases its I/O state.
 #[derive(Clone)]
 pub(crate) struct ClaudeRuntimeProcess(Arc<Mutex<ClaudeProcessOwnership>>);
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ClaudePollLeaseGate {
+    pub(crate) entered: std::sync::atomic::AtomicBool,
+    pub(crate) released: std::sync::atomic::AtomicBool,
+}
 
 impl ClaudeRuntimeProcess {
     pub(super) fn new(child: ClaudeChild) -> std::io::Result<Self> {
@@ -81,6 +90,8 @@ impl ClaudeRuntimeProcess {
             retiring: false,
             #[cfg(test)]
             cleanup_pending: Arc::default(),
+            #[cfg(test)]
+            poll_lease_gate: None,
         }))))
     }
 
@@ -102,6 +113,20 @@ impl ClaudeRuntimeProcess {
             .clone();
         flag.store(true, std::sync::atomic::Ordering::Release);
         flag
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_poll_lease_for_test(&self) -> Arc<ClaudePollLeaseGate> {
+        let gate = Arc::new(ClaudePollLeaseGate::default());
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll_lease_gate = Some(gate.clone());
+        gate
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_lease_gate_for_test(&self) -> Option<Arc<ClaudePollLeaseGate>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .poll_lease_gate.clone()
     }
 
     #[cfg(test)]

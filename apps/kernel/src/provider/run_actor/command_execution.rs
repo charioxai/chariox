@@ -569,17 +569,19 @@ pub(super) fn execute_output_poll_command(
             thread::sleep(output_poll_delay);
             #[cfg(test)]
             {
-                // Hold the real lease until its test delay ends or its exact retired process captures Stop.
-                // Retirement still drains/restores this state through the production path below.
-                let until = std::time::Instant::now() + output_poll_delay;
-                while !delay_process.as_ref().is_some_and(|process| process.retiring_for_test() && process.prompt_abort_context().is_some()) {
-                    let remaining = until.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() { break; }
-                    thread::sleep(remaining.min(Duration::from_millis(10)));
+                if let Some(gate) = delay_process.as_ref().and_then(|p| p.poll_lease_gate_for_test()) {
+                    gate.entered.store(true, std::sync::atomic::Ordering::Release);
+                    let until = std::time::Instant::now() + output_poll_delay;
+                    while !gate.released.load(std::sync::atomic::Ordering::Acquire) {
+                        let remaining = until.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() { break; }
+                        thread::sleep(remaining.min(Duration::from_millis(10)));
+                    }
+                    eprintln!("Claude actor lease gate returned: run={run_id}, explicit_release={}",
+                        gate.released.load(std::sync::atomic::Ordering::Acquire));
+                } else {
+                    thread::sleep(output_poll_delay);
                 }
-                eprintln!("Claude synthetic poll-delay released: run={run_id}, retired={}, stop_capture={}",
-                    delay_process.as_ref().is_some_and(|process| process.retiring_for_test()),
-                    delay_process.as_ref().is_some_and(|process| process.prompt_abort_context().is_some()));
             }
         }
         let drain = drain_claude_events(run, &mut state);

@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicBool;
 struct DeferredReapChild {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     ready: Arc<AtomicBool>,
+    pending_poll: Arc<AtomicBool>,
+    reaped: Arc<AtomicBool>,
 }
 
 impl portable_pty::ChildKiller for DeferredReapChild {
@@ -29,8 +31,11 @@ impl portable_pty::ChildKiller for DeferredReapChild {
 impl portable_pty::Child for DeferredReapChild {
     fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
         if self.ready.load(Ordering::Acquire) {
-            self.child.try_wait()
+            let result = self.child.try_wait();
+            if matches!(&result, Ok(Some(_))) { self.reaped.store(true, Ordering::Release); }
+            result
         } else {
+            self.pending_poll.store(true, Ordering::Release);
             Ok(None)
         }
     }
@@ -52,7 +57,9 @@ impl portable_pty::Child for DeferredReapChild {
 }
 
 impl PtyManager {
-    pub(crate) fn defer_reap_for_test(&mut self, provider_run_id: &str, ready: Arc<AtomicBool>) {
+    pub(crate) fn defer_reap_for_test(&mut self, provider_run_id: &str, ready: Arc<AtomicBool>) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+        let pending_poll = Arc::new(AtomicBool::new(false));
+        let reaped = Arc::new(AtomicBool::new(false));
         let key = self.process_key(provider_run_id).unwrap();
         let process = self.processes.remove(&key).unwrap();
         self.processes.insert(
@@ -61,9 +68,12 @@ impl PtyManager {
                 child: Box::new(DeferredReapChild {
                     child: process.child,
                     ready,
+                    pending_poll: pending_poll.clone(),
+                    reaped: reaped.clone(),
                 }),
                 ..process
             },
         );
+        (pending_poll, reaped)
     }
 }

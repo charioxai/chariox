@@ -1411,6 +1411,15 @@ for line in sys.stdin: pass
         .parse()
         .unwrap();
     let busy_process = busy_actor.then(|| runtime.owned.provider_store.read().claude_owned_process(run.id()).unwrap());
+    let held_lease = busy_process.as_ref().map(|p| p.hold_poll_lease_for_test());
+    struct ReleaseLease<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for ReleaseLease<F> {
+        fn drop(&mut self) { if let Some(release) = self.0.take() { release(); } }
+    }
+    let release_lease = ReleaseLease(Some({
+        let held_lease = held_lease.clone();
+        move || { if let Some(gate) = held_lease { gate.released.store(true, std::sync::atomic::Ordering::Release); } }
+    }));
     if busy_actor {
         runtime
             .owned
@@ -1434,6 +1443,11 @@ for line in sys.stdin: pass
         .expect("the actual actor must lease the Claude state before Stop");
     }
     if busy_actor {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !held_lease.as_ref().unwrap().entered.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the real leased actor must enter its explicit gate before Stop");
         eprintln!("busy Claude actor holds the exact state lease before owner Stop");
     }
     runtime.owned.note_prompt_started(run.id());
@@ -1546,8 +1560,29 @@ for line in sys.stdin: pass
             .update(ended.into_run());
     }
     let cancelled_prompt_id = dispatch.prompt_id.clone();
+    let stop_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     runtime.spawn_prompt_abort(dispatch, runtime.provider_runtime_lanes.clone());
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    if let Some(gate) = &held_lease {
+        tokio::time::timeout_at(stop_deadline, async {
+            loop {
+                let live = |pid| std::fs::read(format!("/proc/{pid}/stat")).ok().is_some_and(|bytes| {
+                    bytes.windows(2).rposition(|p| p == b") ")
+                        .is_some_and(|end| !matches!(bytes.get(end + 2), Some(b'Z' | b'X')))
+                });
+                if !live(root_pid) && !live(tool_pid) { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("physical Stop must finish while the real actor lease is still held");
+        assert!(!gate.released.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!runtime.owned.provider_store.structured_runtime_state_bound_for_tests(run.id()),
+            "physical cleanup must not require returning the real lease");
+        assert_eq!(runtime.owned.session_snapshot(session.id()).unwrap()
+            .active_prompt_for_agent(agent.id()).unwrap().status(), crate::session::PromptStatus::Cancelling,
+            "logical settlement must still await the held reader's final handoff");
+        eprintln!("physical Stop receipt: root and descendant exited with the actor lease held");
+    }
+    drop(release_lease);
+    tokio::time::timeout_at(stop_deadline, async {
         while runtime
             .owned
             .session_snapshot(session.id())
