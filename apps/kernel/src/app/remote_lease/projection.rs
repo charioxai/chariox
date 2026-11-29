@@ -2132,6 +2132,375 @@ mod explicit_completion_tests {
         );
     }
 
+    fn append_accounting_fixture(
+        app: &crate::app::DaemonApp,
+        leased: &LeasedAgent,
+        prompt: &str,
+        run: &str,
+        value: serde_json::Value,
+    ) {
+        app.operational_history_store()
+            .append_operational_event(
+                crate::history::HistoryEventKind::ProviderStatus,
+                None,
+                None,
+                std::collections::BTreeMap::from([(
+                    crate::usage_accounting::report::METADATA_KEY.into(),
+                    value,
+                )]),
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(leased.backing_session_id.clone()),
+                    agent_id: Some(leased.backing_agent_id.clone()),
+                    prompt_id: Some(prompt.into()),
+                    provider_run_id: Some(run.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_accounting_read_failure_delivers_output_and_completion_then_recovers_usage() {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease("home", "session", "agent", false, "user")
+            .unwrap();
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (run_id, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt(&leased.id, "accounting retry", Vec::new())
+            .unwrap();
+        let PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("worker prompt starts");
+        };
+        correlate_home_prompt(&mut app, &leased, &run_id, "home-accounting-retry");
+        app.append_history_entry(
+            &leased.backing_session_id,
+            crate::history::SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                &run_id,
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                Some("accounting-retry-output".into()),
+                "output survives an unavailable accounting read".into(),
+            ),
+        );
+        let measured = crate::usage_accounting::codex_usage(&serde_json::json!({
+            "inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 7
+        }))
+        .unwrap();
+        let mut run = app.providers.get_run(&run_id).unwrap();
+        run.set_turn_accounting_model(Some("stale-snapshot-model".into()));
+        run.set_usage(crate::provider::ProviderRunTokenUsage {
+            accounting: Some(measured),
+            turn_accounting: Some(measured),
+            ..Default::default()
+        });
+        app.providers_mut().insert_run_for_test(run.clone());
+        let completed = app
+            .complete_active_prompt(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                Some(&run_id),
+            )
+            .unwrap();
+        assert_eq!(completed.completed.id(), prompt.id());
+        // Real indexed lookup fails decoding this turn exactly once. Replace the
+        // latest row with a valid receipt before requesting the recovery drain.
+        append_accounting_fixture(
+            &app,
+            &leased,
+            prompt.id(),
+            &run_id,
+            serde_json::json!({"malformed":true}),
+        );
+        let (_, event) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(&leased.id, &run_id, false, true)
+            .expect("accounting read failure must not discard the committed output batch")
+            .expect("output and completion still deliver");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            output_chunks,
+            completions,
+            notices,
+            provider_run,
+            ..
+        } = event;
+        assert_eq!(
+            output_chunks
+                .iter()
+                .flat_map(|chunk| chunk.bytes.clone())
+                .collect::<Vec<_>>(),
+            b"output survives an unavailable accounting read"
+        );
+        assert_eq!(completions.len(), 1);
+        assert_eq!(
+            completions[0].home_prompt_id.as_deref(),
+            Some("home-accounting-retry")
+        );
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.starts_with("Leased turn accounting is unavailable:"))
+                .count(),
+            1
+        );
+        let projected = provider_run.unwrap();
+        assert_eq!(projected.turn_accounting_model(), None);
+        assert_eq!(projected.usage().turn_accounting, None);
+        assert_eq!(projected.usage().accounting, None);
+        append_accounting_fixture(
+            &app,
+            &leased,
+            prompt.id(),
+            &run_id,
+            serde_json::to_value(crate::usage_accounting::report::TurnUsage {
+                session_id: leased.backing_session_id.clone(),
+                agent_id: leased.backing_agent_id.clone(),
+                parent_agent_id: None,
+                prompt_id: prompt.id().into(),
+                provider_run_id: run_id.clone(),
+                provider: run.provider().into(),
+                model: "measured-recovered-model".into(),
+                completed: true,
+                usage: Some(measured),
+                provider_counters: Some(measured),
+            })
+            .unwrap(),
+        );
+        let (_, recovered) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(&leased.id, &run_id, false, true)
+            .unwrap()
+            .expect("same completion retries the now-available accounting lookup");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            output_chunks: recovered_output,
+            completions: recovered_completions,
+            notices: recovered_notices,
+            provider_run,
+            ..
+        } = recovered;
+        assert!(
+            recovered_output.is_empty(),
+            "already delivered output is not duplicated"
+        );
+        assert_eq!(recovered_completions, completions);
+        assert!(!recovered_notices
+            .iter()
+            .any(|notice| notice.starts_with("Leased turn accounting is unavailable:")));
+        let recovered = provider_run.unwrap();
+        assert_eq!(
+            recovered.turn_accounting_model(),
+            Some("measured-recovered-model")
+        );
+        assert_eq!(recovered.usage().turn_accounting, Some(measured));
+        assert_eq!(recovered.usage().accounting, Some(measured));
+        if let Some((
+            _,
+            RelayPeerEvent::LeasedRuntimeProjection {
+                output_chunks,
+                completions,
+                ..
+            },
+        )) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection(&leased.id, &run_id, false)
+            .unwrap()
+        {
+            assert!(output_chunks.is_empty());
+            assert!(
+                completions.is_empty(),
+                "ordinary polling still deduplicates completion"
+            );
+        }
+        RemoteLeaseRuntime::new(&mut app)
+            .destroy_leased_agent(&leased.id)
+            .unwrap();
+    }
+
+    #[test]
+    fn successor_accounting_requires_the_matching_receipt_at_the_drain() {
+        use crate::durable_state::worker_prompt_receipts::{
+            WorkerPromptReceipt, WorkerPromptReceiptPhase, WorkerPromptReceiptRecord,
+        };
+        for receipt_case in ["missing", "wrong-lease", "wrong-run"] {
+            let mut config = DaemonConfig::for_tests();
+            config.accept_remote_leases = true;
+            let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+            let lease = RemoteLeaseRuntime::new(&mut app)
+                .create_execution_lease("home", "session", "agent", false, "user")
+                .unwrap();
+            let leased = RemoteLeaseRuntime::new(&mut app)
+                .create_leased_agent(
+                    &lease.id,
+                    "managed-dev-stub",
+                    "default",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (predecessor, outcome) = RemoteLeaseRuntime::new(&mut app)
+                .submit_leased_prompt(&leased.id, "scoped successor", Vec::new())
+                .unwrap();
+            let PromptSubmissionOutcome::Started { prompt } = outcome else {
+                panic!("worker prompt starts");
+            };
+            let home = "home-negative-successor";
+            app.leased_agents
+                .get_mut(&leased.id)
+                .unwrap()
+                .active_home_prompt_id = Some(home.into());
+            if receipt_case != "missing" {
+                app.worker_prompt_receipts
+                    .persist(WorkerPromptReceiptRecord {
+                        leased_agent_id: leased.id.clone(),
+                        receipt: WorkerPromptReceipt {
+                            home_prompt_id: home.into(),
+                            worker_provider_run_id: Some(if receipt_case == "wrong-run" {
+                                "unrelated-run".into()
+                            } else {
+                                predecessor.clone()
+                            }),
+                            execution_lease_id: if receipt_case == "wrong-lease" {
+                                "another-lease".into()
+                            } else {
+                                leased.lease_id.clone()
+                            },
+                            phase: WorkerPromptReceiptPhase::Accepted,
+                        },
+                        caller: None,
+                        backing_prompt_id: Some(prompt.id().into()),
+                    })
+                    .unwrap();
+            }
+            let mut ended = app.providers.get_run(&predecessor).unwrap();
+            ended.mark_ended();
+            app.providers_mut().insert_run_for_test(ended);
+            let mut successor = provider_run(
+                "negative-successor",
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                "managed-dev-stub",
+                "managed-dev-stub",
+                ProviderClientInterface::Chariox,
+            );
+            successor.mark_ended();
+            let measured = crate::usage_accounting::codex_usage(
+                &serde_json::json!({"inputTokens":30,"cachedInputTokens":10,"outputTokens":7}),
+            )
+            .unwrap();
+            append_accounting_fixture(
+                &app,
+                &leased,
+                prompt.id(),
+                successor.id(),
+                serde_json::to_value(crate::usage_accounting::report::TurnUsage {
+                    session_id: leased.backing_session_id.clone(),
+                    agent_id: leased.backing_agent_id.clone(),
+                    parent_agent_id: None,
+                    prompt_id: prompt.id().into(),
+                    provider_run_id: successor.id().into(),
+                    provider: successor.provider().into(),
+                    model: "foreign-successor-model".into(),
+                    completed: true,
+                    usage: Some(measured),
+                    provider_counters: Some(measured),
+                })
+                .unwrap(),
+            );
+            app.providers_mut().insert_run_for_test(successor);
+            app.complete_active_prompt(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                Some("negative-successor"),
+            )
+            .unwrap();
+            let (_, first) = RemoteLeaseRuntime::new(&mut app)
+                .drain_leased_runtime_projection_with_recovery(
+                    &leased.id,
+                    &predecessor,
+                    false,
+                    true,
+                )
+                .unwrap()
+                .expect("owned successor still projects without unverified accounting");
+            let RelayPeerEvent::LeasedRuntimeProjection {
+                provider_run_id,
+                provider_run,
+                completions,
+                ..
+            } = first;
+            assert_eq!(provider_run_id, "negative-successor");
+            assert!(
+                completions.is_empty(),
+                "unverified backing prompt cannot settle Home"
+            );
+            assert_eq!(
+                app.leased_agents
+                    .get(&leased.id)
+                    .unwrap()
+                    .active_home_prompt_id
+                    .as_deref(),
+                Some(home)
+            );
+            let first = provider_run.unwrap();
+            assert_eq!(first.turn_accounting_model(), None, "{receipt_case}");
+            assert_eq!(first.usage().turn_accounting, None, "{receipt_case}");
+            assert_eq!(first.usage().accounting, None, "{receipt_case}");
+            let (_, recovery) = RemoteLeaseRuntime::new(&mut app)
+                .drain_leased_runtime_projection_with_recovery(
+                    &leased.id,
+                    &predecessor,
+                    false,
+                    true,
+                )
+                .unwrap()
+                .expect("unverified receipt remains pending on recovery");
+            let RelayPeerEvent::LeasedRuntimeProjection {
+                provider_run_id,
+                provider_run,
+                completions,
+                ..
+            } = recovery;
+            assert_eq!(provider_run_id, "negative-successor");
+            assert!(
+                completions.is_empty(),
+                "recovery cannot settle an unverified Home prompt"
+            );
+            assert_eq!(
+                app.leased_agents
+                    .get(&leased.id)
+                    .unwrap()
+                    .active_home_prompt_id
+                    .as_deref(),
+                Some(home)
+            );
+            let recovery = provider_run.unwrap();
+            assert_eq!(recovery.turn_accounting_model(), None, "{receipt_case}");
+            assert_eq!(recovery.usage().turn_accounting, None, "{receipt_case}");
+            assert_eq!(recovery.usage().accounting, None, "{receipt_case}");
+            RemoteLeaseRuntime::new(&mut app)
+                .destroy_leased_agent(&leased.id)
+                .unwrap();
+        }
+    }
+
     #[test]
     fn a_lost_successor_completion_replays_for_its_admitted_predecessor() {
         let mut config = DaemonConfig::for_tests();
@@ -2186,6 +2555,29 @@ mod explicit_completion_tests {
             "managed-dev-stub",
             ProviderClientInterface::Chariox,
         );
+        let measured = crate::usage_accounting::codex_usage(&serde_json::json!({
+            "inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 7
+        }))
+        .unwrap();
+        append_accounting_fixture(
+            &app,
+            &leased,
+            &backing_prompt_id,
+            "completed-successor",
+            serde_json::to_value(crate::usage_accounting::report::TurnUsage {
+                session_id: leased.backing_session_id.clone(),
+                agent_id: leased.backing_agent_id.clone(),
+                parent_agent_id: None,
+                prompt_id: backing_prompt_id.clone(),
+                provider_run_id: "completed-successor".into(),
+                provider: successor.provider().into(),
+                model: "measured-successor-model".into(),
+                completed: true,
+                usage: Some(measured),
+                provider_counters: Some(measured),
+            })
+            .unwrap(),
+        );
         successor.mark_ended();
         app.providers_mut().insert_run_for_test(successor);
         let settled = app
@@ -2204,6 +2596,7 @@ mod explicit_completion_tests {
         let RelayPeerEvent::LeasedRuntimeProjection {
             provider_run_id,
             completions,
+            provider_run: first_accounting_run,
             ..
         } = first.1;
         assert_eq!(provider_run_id, "completed-successor");
@@ -2216,6 +2609,13 @@ mod explicit_completion_tests {
             completions[0].home_prompt_id.as_deref(),
             Some("home-successor-prompt")
         );
+        let first_accounting_run = first_accounting_run.unwrap();
+        assert_eq!(
+            first_accounting_run.turn_accounting_model(),
+            Some("measured-successor-model")
+        );
+        assert_eq!(first_accounting_run.usage().turn_accounting, Some(measured));
+        assert_eq!(first_accounting_run.usage().accounting, Some(measured));
         assert!(app
             .leased_agents
             .get(&leased.id)
@@ -2230,10 +2630,21 @@ mod explicit_completion_tests {
         let RelayPeerEvent::LeasedRuntimeProjection {
             provider_run_id,
             completions: replayed,
+            provider_run: replayed_accounting_run,
             ..
         } = repeated.1;
         assert_eq!(provider_run_id, "completed-successor");
         assert_eq!(replayed, completions);
+        let replayed_accounting_run = replayed_accounting_run.unwrap();
+        assert_eq!(
+            replayed_accounting_run.turn_accounting_model(),
+            Some("measured-successor-model")
+        );
+        assert_eq!(
+            replayed_accounting_run.usage().turn_accounting,
+            Some(measured)
+        );
+        assert_eq!(replayed_accounting_run.usage().accounting, Some(measured));
         let settled_lease = app.leased_agents.get(&leased.id).unwrap().clone();
         let mut wrong_lease = settled_lease.clone();
         wrong_lease.lease_id = "another-lease".into();
