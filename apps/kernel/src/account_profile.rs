@@ -7,6 +7,11 @@
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 #[path = "account_profile_copy.rs"]
 mod account_copy;
+#[path = "account_profile_copy_serial.rs"]
+mod copy_serial;
+pub(crate) use copy_serial::CopyLogoutRole;
+#[cfg(test)]
+pub(crate) use copy_serial::{CopyLogoutEvent, CopyLogoutPhase};
 #[path = "account_profile_vault_login.rs"]
 mod vault_login;
 pub(crate) use vault_login::{VaultLoginOpen, VaultLoginSeal};
@@ -1250,6 +1255,7 @@ pub struct ProviderAccountProfileRegistry {
     generation: Arc<AtomicU64>,
     /// Profiles whose Vault login an import or its rollback is writing right now.
     vault_login_slots: vault_login::VaultLoginSlots,
+    copy_logout_serial: copy_serial::CopyLogoutSerial,
     /// Tells the kernel when who is signed in changed, however it changed.
     auth_changes: Arc<discovery::AuthChanges>,
     /// Machine locations whose last probe found no usable login; memory only.
@@ -1344,6 +1350,7 @@ impl ProviderAccountProfileRegistry {
             usage_refresh_attempts: Arc::new(ProviderAccountUsageRefreshCoordinator::default()),
             generation: Arc::new(AtomicU64::new(0)),
             vault_login_slots: vault_login::VaultLoginSlots::default(),
+            copy_logout_serial: copy_serial::CopyLogoutSerial::default(),
             auth_changes,
             probe_backoff: Arc::default(),
         };

@@ -147,7 +147,8 @@ impl ProviderAccountProfileRegistry {
             &profile.provider,
             &profile.profile_id,
         )?;
-        Ok(stored.materialized_replica
+        let shared = |profile: &ProviderAccountProfile, stored: &StoredProviderAccountProfile| {
+            stored.materialized_replica
             || stored.managed_context_replica.is_some()
             || !profile.materializations.is_empty()
             || stored.transferred_from.is_some()
@@ -160,7 +161,27 @@ impl ProviderAccountProfileRegistry {
                 issued.owner_user_id == owner_user_id
                     && issued.provider == profile.provider
                     && issued.profile_id == profile.profile_id
-            }))
+            })
+        };
+        if shared(&profile, stored) || profile.provider != "codex" {
+            return Ok(shared(&profile, stored));
+        }
+        let source = account_copy::credential_source_in_document(
+            &document, owner_user_id, &profile.provider, &profile.profile_id,
+        )?;
+        if shared(&source.public, source) {
+            return Ok(true);
+        }
+        Ok(document.profiles.iter().any(|candidate| {
+            candidate.public.owner_user_id == owner_user_id
+                && candidate.public.provider == profile.provider
+                && candidate.locator.same_credential_scope(&source.locator)
+                && document.credential_copies_issued.iter().any(|issued| {
+                    issued.owner_user_id == owner_user_id
+                        && issued.provider == profile.provider
+                        && issued.profile_id == candidate.public.profile_id
+                })
+        }))
     }
 
     pub(crate) fn record_credential_issued(
