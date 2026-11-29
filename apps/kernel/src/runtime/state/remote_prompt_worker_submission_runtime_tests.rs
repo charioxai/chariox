@@ -36,6 +36,30 @@ fn an_aborted_relay_socket_is_a_transient_transport_error() {
     assert!(remote_prompt_error_should_retry_transport(&aborted));
 }
 
+// Row 787 (20A7 11-29 07:11Z): the home's projection drain stopped for good on
+// Cloud's 500 and 429 while it looked up the worker's relay, so the turn stayed
+// Running after its worker finished.
+#[test]
+fn a_cloud_outage_or_rate_limit_finding_the_relay_is_transient() {
+    let cloud = |message: &str| DaemonError::LocalTransport {
+        operation: "cloud relay request",
+        message: message.into(),
+    };
+    let outage = cloud("cloud relay request failed with 500: cloud_api_code=internal_error");
+    let limited = cloud(
+        "cloud relay request failed with 429: cloud_api_code=rate_limited: Rate limit exceeded, retry in 16 seconds",
+    );
+    assert!(remote_prompt_error_should_retry_transport(&outage));
+    assert!(remote_prompt_error_should_retry_transport(&limited));
+    assert_eq!(
+        crate::transport::relay_client::cloud_retry_hint(&limited.to_string()),
+        Some(std::time::Duration::from_secs(16))
+    );
+    assert!(!remote_prompt_error_should_retry_transport(&cloud(
+        "cloud relay request failed with 403: cloud_api_code=authorization_denied: not your kernel"
+    )));
+}
+
 use std::sync::Arc;
 
 use crate::app::{DaemonApp, KernelPreparedPromptSubmission};

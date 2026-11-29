@@ -1115,6 +1115,14 @@ pub(super) fn remote_prompt_error_should_retry_transport(error: &DaemonError) ->
             );
         }
         DaemonError::RelayTransport { .. } => return false,
+        // Finding the worker's relay asks Cloud first; its outage or rate limit
+        // (500, 429) is as transient as the relay's, so the turn keeps being
+        // carried (row 787). A refused grant or link stays final.
+        DaemonError::LocalTransport {
+            operation:
+                "cloud relay request" | "read cloud relay response" | "decode cloud relay response",
+            ..
+        } => return crate::runtime::cloud_api_client::cloud_error_is_retryable(error),
         DaemonError::LocalTransport { operation, message } => (*operation, message.as_str()),
         _ => return false,
     };
