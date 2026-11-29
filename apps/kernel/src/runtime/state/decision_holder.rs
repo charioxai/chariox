@@ -741,7 +741,7 @@ impl KernelRuntimeOwnedState {
     /// Hands the decision to `holder` for a new tenure. The holder is stored first: a pass to the
     /// user leaves no other trace, and a question registered again after a restart keeps it. The
     /// caller holds the interaction lock, so the tenure cannot change in between.
-    fn hand_decision_to(
+    pub(super) fn hand_decision_to(
         &self,
         session_id: &str,
         interaction_id: &str,
