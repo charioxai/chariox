@@ -238,7 +238,8 @@ impl WakeDriver for AdoptedProcessDriver {
     }
 
     /// The kernel's own restart does not end an agent's detached command: a command still the same
-    /// process is watched again, any other is reported as lost (it ended while nobody looked).
+    /// process is watched again; one that is gone ended while nobody looked, maybe after finishing
+    /// its work (a deploy or a migration), so it is not reported as work to start again.
     fn recover(&self, wake: &AgentWake) -> Recovery {
         match Self::detail(wake) {
             Ok(detail) if running(detail.pid, detail.start_ticks) => {
@@ -248,10 +249,11 @@ impl WakeDriver for AdoptedProcessDriver {
                     Recovery::Lost("no runtime was there to look at the command".into())
                 }
             }
-            _ => Recovery::Lost(
-                "the command ended while the kernel was not watching, or its identity is gone"
+            Ok(_) => Recovery::EndedUnwatched(
+                "the command ended while the kernel was not watching and its exit is unknown"
                     .into(),
             ),
+            Err(error) => Recovery::Lost(format!("its identity is gone: {error}")),
         }
     }
 

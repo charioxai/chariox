@@ -27,6 +27,9 @@ pub(crate) enum Recovery {
     Reattached,
     /// Reported as a terminal lost occurrence; the source is never relaunched.
     Lost(String),
+    /// The source ended while no kernel watched it: it may have finished its work, and its exit is
+    /// unknown. Reported like a loss, but the agent is told to check before running it again.
+    EndedUnwatched(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
