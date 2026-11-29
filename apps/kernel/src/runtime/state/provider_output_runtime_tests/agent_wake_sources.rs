@@ -2881,6 +2881,9 @@ async fn a_turn_a_fired_backstop_steered_into_keeps_its_own_rescue() {
             now,
         })
         .unwrap();
+    // The app prompt is already running; begin its independent durable task as real dispatch does.
+    let independent = f.begin(&f.prompt_id);
+    assert_eq!(independent.prompt_id, f.prompt_id);
     // The running turn is independent; retain the earlier task's actual firing.
     let fired = now + crate::durable_state::agent_lifecycle::DEFAULT_WAIT_TIMEOUT_MS + 1_000;
     let Outcome::Wakes(_) = f

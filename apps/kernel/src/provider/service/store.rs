@@ -629,7 +629,6 @@ impl ProviderProcessServiceStore {
             .update_run_execution_config(run_id, execution_mode, permission_level)
     }
 
-    #[cfg(test)]
     pub(crate) fn mark_run_ended_provider_only(
         &self,
         session_id: &str,

@@ -48,11 +48,13 @@ impl KernelRuntimeState {
                 closing,
             )?;
             records.extend(
-                self.apply_prepared_owned_structured_output_batch(
+                self.publish_prepared_owned_structured_output_batch(
                     &run_session_id,
                     provider_run_id,
                     recipient_attachment_ids.clone(),
                     prepared,
+                    &mut None,
+                    false,
                 )
                 .await?,
             );

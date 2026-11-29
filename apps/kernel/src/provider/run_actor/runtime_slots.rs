@@ -13,6 +13,10 @@ struct RetiringClaudeRuntime {
     process: crate::provider::claude_runtime::ClaudeRuntimeProcess,
     // Keep the old I/O slot alive until its exact child and descendants exit.
     slot: Option<ClaudeRuntimeSlot>,
+    #[cfg(test)]
+    lease_observed: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    lease_outcome: std::sync::atomic::AtomicU8,
 }
 
 #[derive(Clone, Default)]
@@ -203,7 +207,10 @@ impl ProviderRunRuntimeRegistry {
             return;
         };
         process.begin_retirement();
-        let record = Arc::new(RetiringClaudeRuntime { process, slot });
+        let record = Arc::new(RetiringClaudeRuntime { process, slot,
+            #[cfg(test)] lease_observed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)] lease_outcome: std::sync::atomic::AtomicU8::new(0),
+        });
         self.retiring_claude_runs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -225,11 +232,13 @@ impl ProviderRunRuntimeRegistry {
                     retired.process.settle_prompt_abort(true)?;
                     if let Some(slot) = &retired.slot {
                         let state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                        if let Some(prompt_id) = retired.process.prompt_abort_context() {
-                            let Some(mut state) = state else {
-                                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
-                                    "the cancelled Claude actor still owns its receiver"));
-                            };
+                    #[cfg(test)]
+                    retired.lease_observed.store(state.is_none(), std::sync::atomic::Ordering::Release);
+                        let Some(mut state) = state else {
+                        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                            "the retiring Claude actor still owns its receiver"));
+                    };
+                    if let Some(prompt_id) = retired.process.prompt_abort_context() {
                             let output = crate::provider::claude_runtime::drain_retired_claude_output(
                                 &output_run_id, &mut state,
                             ).map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -245,6 +254,10 @@ impl ProviderRunRuntimeRegistry {
                     }
                     Ok::<(), std::io::Error>(())
                 }).await;
+                #[cfg(test)]
+                if record.lease_observed.load(std::sync::atomic::Ordering::Acquire) {
+                    record.lease_outcome.store(if matches!(&result, Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock) { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+                }
                 match result {
                     Ok(Ok(_)) => break,
                     failure if !reported => {
@@ -397,8 +410,7 @@ impl ProviderRunRuntimeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if retiring.get(run_id).is_some_and(|records| {
             records.iter().any(|record| {
-                record.process.prompt_abort_context().is_some()
-                    && record
+                record
                         .slot
                         .as_ref()
                         .is_some_and(|old| Arc::ptr_eq(old, slot))
@@ -1217,7 +1229,10 @@ while IFS= read -r line; do :; done
         }
         let release = Release(process.defer_cleanup_for_test());
         registry.insert_claude_runtime(run.id().into(), old.state);
+        let (old_slot, old_state) = registry.take_claude_runtime(run.id()).unwrap();
+        assert!(old_slot.lock().unwrap().is_none(), "the real old generation receiver is leased");
         registry.clear_runtime(run.id(), false);
+        let retired_record = registry.retiring_claude_runs.lock().unwrap().get(run.id()).unwrap()[0].clone();
         let fresh = crate::provider::initialize_claude_runtime(&run).unwrap();
         let fresh_identity = fresh
             .state
@@ -1230,6 +1245,17 @@ while IFS= read -r line; do :; done
         assert_eq!(registry.claude_owned_processes(run.id()).len(), 2);
         drop(release);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while retired_record.lease_outcome.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            assert!(std::time::Instant::now() < until, "the real retired worker must report its leased-slot attempt");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(retired_record.lease_outcome.load(std::sync::atomic::Ordering::Acquire), 1,
+            "a context-None retirement must retain its leased receiver for the exact generation");
+        assert!(process.prompt_abort_context().is_none());
+        assert_eq!(registry.claude_owned_processes(run.id()).len(), 2);
+        registry.restore_claude_runtime_if_live(run.id(), &old_slot, old_state);
+        assert_eq!(registry.claude_process_identities(), vec![(run.id().to_string(), fresh_identity.clone())],
+            "returning the old lease must never replace the same-run successor");
         while registry.claude_owned_processes(run.id()).len() != 1 {
             assert!(
                 std::time::Instant::now() < until,

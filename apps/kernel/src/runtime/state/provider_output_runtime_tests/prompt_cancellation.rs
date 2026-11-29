@@ -882,7 +882,10 @@ async fn owner_stop_acknowledged_by_abort_cancels_the_agent_task() {
         })
         .unwrap();
 
-    runtime.owned.reap_structured_prompt_jobs();
+    let follow_ups = runtime.owned.reap_structured_prompt_jobs();
+    for dispatch in follow_ups.completed_prompt_aborts {
+        runtime.finish_owned_prompt_abort(&dispatch, false).await.unwrap();
+    }
 
     let task = store
         .agent_tasks(Some(session.id()), Some(agent.id()))
@@ -1036,7 +1039,12 @@ async fn an_acknowledged_stop_leaves_a_queued_workflow_node_for_the_shared_promo
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
 
-    let follow_ups = runtime.owned.reap_structured_prompt_jobs();
+    let mut follow_ups = runtime.owned.reap_structured_prompt_jobs();
+    for dispatch in std::mem::take(&mut follow_ups.completed_prompt_aborts) {
+        // Collect the production finisher's real shared-promotion action before dispatching it.
+        let settled = runtime.finish_owned_prompt_abort_follow_ups(&dispatch, false).await.unwrap();
+        follow_ups.extend(settled);
+    }
 
     assert!(
         follow_ups.local.is_empty(),
@@ -1402,6 +1410,7 @@ for line in sys.stdin: pass
         .unwrap()
         .parse()
         .unwrap();
+    let busy_process = busy_actor.then(|| runtime.owned.provider_store.read().claude_owned_process(run.id()).unwrap());
     if busy_actor {
         runtime
             .owned
@@ -1423,6 +1432,9 @@ for line in sys.stdin: pass
         })
         .await
         .expect("the actual actor must lease the Claude state before Stop");
+    }
+    if busy_actor {
+        eprintln!("busy Claude actor holds the exact state lease before owner Stop");
     }
     runtime.owned.note_prompt_started(run.id());
     let cancellation = runtime
@@ -1533,6 +1545,7 @@ for line in sys.stdin: pass
             .provider_run_projection
             .update(ended.into_run());
     }
+    let cancelled_prompt_id = dispatch.prompt_id.clone();
     runtime.spawn_prompt_abort(dispatch, runtime.provider_runtime_lanes.clone());
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while runtime
@@ -1547,6 +1560,10 @@ for line in sys.stdin: pass
     })
     .await
     .expect("Stop must settle without waiting for a busy provider actor");
+    if let Some(process) = busy_process {
+        assert_eq!(process.prompt_abort_context().as_deref(), Some(cancelled_prompt_id.as_str()),
+            "the exact leased controller must retain the acknowledged Stop's prompt identity");
+    }
     let running = |pid| {
         std::fs::read(format!("/proc/{pid}/stat"))
             .ok()
@@ -2195,11 +2212,14 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
             .await
             .expect("the normal pump must hand off history before its write can commit");
             let mut finishing = if paused_after_flush {
+                *write_probe.finisher_task_id.lock().unwrap() = Some(first.id());
                 probe.resume.notify_one();
                 first
             } else {
                 let state = runtime.clone();
-                tokio::spawn(async move {
+                let (start, ready) = tokio::sync::oneshot::channel();
+                let next = tokio::spawn(async move {
+                    ready.await.expect("the retry finisher must start after its task binding");
                     loop {
                         match state.finish_owned_prompt_abort(&dispatch, false).await {
                             Err(DaemonError::PtyCleanup { .. }) => {
@@ -2208,11 +2228,23 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                             other => return other,
                         }
                     }
-                })
+                });
+                *write_probe.finisher_task_id.lock().unwrap() = Some(next.id());
+                start.send(()).expect("the bound retry finisher must still be waiting to start");
+                next
             };
-            let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut finishing)
-                .await
-                .ok();
+            // Scheduling time is not proof. This exact finisher must select this blocked job,
+            // or expose its premature completion while the real writer gate is still held.
+            let early = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::select! {
+                    _ = write_probe.flush_selected.notified() => None,
+                    done = &mut finishing => Some(done),
+                }
+            }).await.expect("the actual finisher must select the blocked tail or settle while it is held");
+            eprintln!("C actual finisher decision: branch={}, selected_blocked_tail={}, completed_while_write_blocked={}",
+                if paused_after_flush { "resumed" } else { "retry" },
+                write_probe.selected_blocked_tail.load(std::sync::atomic::Ordering::Acquire),
+                early.is_some());
             let before_commit = runtime
                 .owned
                 .prompt_state_owner

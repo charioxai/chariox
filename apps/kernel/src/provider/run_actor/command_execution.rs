@@ -558,12 +558,29 @@ pub(super) fn execute_output_poll_command(
         if crate::hot_reload::handing_over() {
             return Ok(None);
         }
+        #[cfg(test)]
+        let delay_process = runtime_registry.claude_owned_process(run_id);
         let (slot, mut state) = match runtime_registry.take_claude_runtime(run_id) {
             Ok((slot, state)) => (slot, state),
             Err(_) => return Ok(None),
         };
         if !output_poll_delay.is_zero() {
+            #[cfg(not(test))]
             thread::sleep(output_poll_delay);
+            #[cfg(test)]
+            {
+                // Hold the real lease until its test delay ends or its exact retired process captures Stop.
+                // Retirement still drains/restores this state through the production path below.
+                let until = std::time::Instant::now() + output_poll_delay;
+                while !delay_process.as_ref().is_some_and(|process| process.retiring_for_test() && process.prompt_abort_context().is_some()) {
+                    let remaining = until.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() { break; }
+                    thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                eprintln!("Claude synthetic poll-delay released: run={run_id}, retired={}, stop_capture={}",
+                    delay_process.as_ref().is_some_and(|process| process.retiring_for_test()),
+                    delay_process.as_ref().is_some_and(|process| process.prompt_abort_context().is_some()));
+            }
         }
         let drain = drain_claude_events(run, &mut state);
         runtime_registry.restore_claude_runtime_if_live(run_id, &slot, state);
