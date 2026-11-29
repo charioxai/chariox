@@ -1014,7 +1014,7 @@ fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
 
 #[test]
 fn mp08_context_only_update_preserves_only_its_own_measured_prompt() {
-    let scratch = crate::test_support::TestTempDir::new("billing-context-receipt");
+    let scratch = crate::test_support::TestTempDir::new("accounting-context-receipt");
     let store =
         crate::history::OperationalHistoryStore::open(scratch.join("history.sqlite")).unwrap();
     let mut agent = crate::agent::AgentInstance::new(

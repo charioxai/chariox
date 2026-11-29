@@ -83,11 +83,12 @@ fn machine_acquire_answer_keeps_named_option_apart_from_service_default() {
 }
 
 #[test]
-fn machine_event_reason_codes_preserve_status_facts_and_reject_an_unknown_reason() {
+fn service_machine_reasons_are_opaque_and_rows_remain_strict() {
     for (reason, state) in [
         ("copy_failed", "failed"),
         ("hard_stop", "stopped"),
         ("rental_failed", "failed"),
+        ("service_capacity_unavailable", "failed"),
     ] {
         let input = serde_json::json!({"allocation_ref":"machine", "name":"Build box", "state":state,
             "revision":3,"since":"2026-11-22T08:00:00Z","kernel_id":null,"machine_id":null,
@@ -100,8 +101,16 @@ fn machine_event_reason_codes_preserve_status_facts_and_reject_an_unknown_reason
         assert_eq!(output["state"], state);
         assert_eq!(output["class_id"], "small");
         assert_eq!(output["available_actions"], serde_json::json!(["delete"]));
-        let mut unknown = input;
-        unknown["reason"] = "unknown".into();
-        assert!(serde_json::from_value::<crate::local::ControlPlaneMachineRow>(unknown).is_err());
+        // The service owns reason codes; the row shape and reason value type stay strict.
+        let mut extra = input.clone();
+        extra["unrecognized_field"] = "value".into();
+        assert!(serde_json::from_value::<crate::local::ControlPlaneMachineRow>(extra).is_err());
+        for invalid in [serde_json::json!(1), serde_json::json!({"code": "failed"})] {
+            let mut malformed = input.clone();
+            malformed["reason"] = invalid;
+            assert!(
+                serde_json::from_value::<crate::local::ControlPlaneMachineRow>(malformed).is_err()
+            );
+        }
     }
 }
