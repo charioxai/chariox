@@ -2136,12 +2136,6 @@ mod explicit_completion_tests {
             .unwrap();
         assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
         correlate_home_prompt(&mut app, &leased, &predecessor, "home-successor-prompt");
-        app.complete_active_prompt(
-            &leased.backing_session_id,
-            &leased.backing_agent_id,
-            Some(&predecessor),
-        )
-        .unwrap();
         let mut ended = app.providers.get_run(&predecessor).unwrap();
         ended.mark_ended();
         app.providers_mut().insert_run_for_test(ended);
@@ -2155,6 +2149,12 @@ mod explicit_completion_tests {
         );
         successor.mark_ended();
         app.providers_mut().insert_run_for_test(successor);
+        app.complete_active_prompt(
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            Some("completed-successor"),
+        )
+        .unwrap();
         let completed_at = app
             .leased_agents
             .get(&leased.id)
