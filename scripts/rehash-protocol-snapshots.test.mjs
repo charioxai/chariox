@@ -294,3 +294,33 @@ test('a shadowed digest cannot borrow the earlier protocol value', () => {
   }`
   assert.equal(protocolExpectation(file, source, b), null)
 })
+
+
+test('an unused wire type does not authorize a source-file digest', () => {
+  const file = 'apps/kernel/src/local/api/tests/protocol_shapes/unrelated.rs'
+  const source = `#[test] fn unrelated() {
+    assert_eq!(LOCAL_DAEMON_PROTOCOL_VERSION, 8);
+    let unused = std::any::type_name::<crate::local::GetProviderCatalogRequest>();
+    let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({"ListAgents": {}})).unwrap();
+    let _wire = serde_json::to_value(request).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(include_str!("../../types/provider_control.rs").as_bytes())), "${b}");
+  }`
+  assert.equal(protocolExpectation(file, source, b), null)
+})
+
+
+for (const [label, declaration] of [
+  ['type-name string', 'let value = std::any::type_name::<crate::local::GetProviderCatalogRequest>();'],
+  ['shadowed value', 'let value = crate::local::GetProviderCatalogRequest { provider: None, account_profiles: Default::default(), execution_location: crate::local::ProviderCatalogExecutionLocation::Local }; let value = "unrelated";'],
+  ['rebound value', 'let mut value = crate::local::GetProviderCatalogRequest { provider: None, account_profiles: Default::default(), execution_location: crate::local::ProviderCatalogExecutionLocation::Local }; value = unrelated_value();'],
+]) test(`a ${label} does not establish source digest ownership`, () => {
+  const file = 'apps/kernel/src/local/api/tests/protocol_shapes/unrelated.rs'
+  const source = `#[test] fn unrelated() {
+    assert_eq!(LOCAL_DAEMON_PROTOCOL_VERSION, 8);
+    let request: LocalDaemonRequest = serde_json::from_value(serde_json::json!({"ListAgents": {}})).unwrap();
+    ${declaration}
+    let _wire = serde_json::to_value(value).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(include_str!("../../types/provider_control.rs").as_bytes())), "${b}");
+  }`
+  assert.equal(protocolExpectation(file, source, b), null)
+})
