@@ -948,6 +948,26 @@ fn assert_leased_usage_model_with_runs(
     else {
         panic!("prompt starts")
     };
+    // Home selects the profile before admitting worker projections; a worker
+    // cannot switch the home agent from the stub used to start this fixture.
+    app.agents()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            provider,
+            Some(selected_model.into()),
+            None,
+            Some("default".into()),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        app.agents().get_agent(agent.id()).unwrap().provider(),
+        provider
+    );
+    assert_eq!(
+        app.agents().get_agent(agent.id()).unwrap().model(),
+        Some(selected_model)
+    );
     bind_projection_test_worker(&app, agent.id(), "worker-run");
     let request = LaunchProviderRequest::new(
         "worker-session",
