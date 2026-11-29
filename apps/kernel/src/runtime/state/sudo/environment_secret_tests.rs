@@ -211,7 +211,9 @@ async fn a_replace_names_the_linked_secrets_that_could_not_take_the_new_value() 
         .write_linked(
             &project_id(&f),
             "OTHER",
-            Some(crate::project_environment::SecretLink::Entry(handle.clone())),
+            Some(crate::project_environment::SecretLink::Entry(
+                handle.clone(),
+            )),
             || Ok(true),
         )
         .unwrap();
@@ -262,9 +264,13 @@ async fn owner_sends(f: &Fixture, request: crate::local::LocalDaemonRequest) {
 async fn filled_entry(f: &Fixture) -> (String, String) {
     save_secret_names(f, &["GH_TOKEN"]);
     let handle = capture_for(f, "GH_TOKEN").await;
-    call(f, FILL, json!({"name": "GH_TOKEN", "credential_id": handle}))
-        .await
-        .unwrap();
+    call(
+        f,
+        FILL,
+        json!({"name": "GH_TOKEN", "credential_id": handle}),
+    )
+    .await
+    .unwrap();
     let key = match &f
         .state
         .home_runtime_secret_service()
@@ -312,9 +318,13 @@ async fn a_raw_write_reports_a_failed_link_and_still_refreshes_a_later_entry() {
     unlock(&f);
     save_secret_names(&f, &["AA_BROKEN", "GH_TOKEN"]);
     let handle = capture_for(&f, "GH_TOKEN").await;
-    call(&f, FILL, json!({"name": "GH_TOKEN", "credential_id": handle}))
-        .await
-        .unwrap();
+    call(
+        &f,
+        FILL,
+        json!({"name": "GH_TOKEN", "credential_id": handle}),
+    )
+    .await
+    .unwrap();
     let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
     let entry = registry.get(&handle).unwrap().unwrap();
     let key = match &entry.source {
@@ -332,7 +342,9 @@ async fn a_raw_write_reports_a_failed_link_and_still_refreshes_a_later_entry() {
         .write_linked(
             &project_id(&f),
             "AA_BROKEN",
-            Some(crate::project_environment::SecretLink::Entry("raw-refill-a".into())),
+            Some(crate::project_environment::SecretLink::Entry(
+                "raw-refill-a".into(),
+            )),
             || Ok(true),
         )
         .unwrap();
@@ -340,7 +352,9 @@ async fn a_raw_write_reports_a_failed_link_and_still_refreshes_a_later_entry() {
         .write_linked(
             &project_id(&f),
             "GH_TOKEN",
-            Some(crate::project_environment::SecretLink::Entry("raw-refill-z".into())),
+            Some(crate::project_environment::SecretLink::Entry(
+                "raw-refill-z".into(),
+            )),
             || Ok(true),
         )
         .unwrap();
@@ -381,9 +395,15 @@ async fn a_raw_write_reports_a_failed_link_and_still_refreshes_a_later_entry() {
         .expect_err("a raw write must not report Stored when a linked refresh failed");
     let message = failure.to_string();
     assert!(message.contains("AA_BROKEN"), "{message}");
-    assert!(!message.contains("ghp_"), "no value in the message: {message}");
+    assert!(
+        !message.contains("ghp_"),
+        "no value in the message: {message}"
+    );
     // This entry is attempted after the failed one; the committed raw write is not rolled back.
-    assert_eq!(held(&f, "GH_TOKEN").as_deref(), Some("ghp_RawPartialRefresh91"));
+    assert_eq!(
+        held(&f, "GH_TOKEN").as_deref(),
+        Some("ghp_RawPartialRefresh91")
+    );
     assert_eq!(held(&f, "AA_BROKEN"), None);
     assert_eq!(
         links.filled_from("raw-refill-a").unwrap(),
@@ -411,6 +431,11 @@ async fn deleting_the_entry_keeps_the_copy_as_a_normal_secret() {
     .await;
     assert_eq!(held(&f, "GH_TOKEN").as_deref(), Some(SECRET));
     // Nothing stands behind it any more, so a kernel copying it no longer follows it.
-    assert!(f.state.secret_links().filled_from(&handle).unwrap().is_empty());
+    assert!(f
+        .state
+        .secret_links()
+        .filled_from(&handle)
+        .unwrap()
+        .is_empty());
     f.state.shutdown_cleanup().await.unwrap();
 }

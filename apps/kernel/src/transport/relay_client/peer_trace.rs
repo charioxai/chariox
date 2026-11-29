@@ -249,7 +249,9 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
             "read_leased_skill_native_inventory"
         }
         RelayPeerRequest::RequestProviderAccountCopy { .. } => "request_provider_account_copy",
-        RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => "read_provider_account_copy_receipt",
+        RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {
+            "read_provider_account_copy_receipt"
+        }
         RelayPeerRequest::InstallProviderAccountCopy { .. } => "install_provider_account_copy",
         RelayPeerRequest::EnsureRemoteProviderAccount { .. } => "ensure_remote_provider_account",
         RelayPeerRequest::CheckRemoteMcpAvailability { .. } => "check_remote_mcp_availability",

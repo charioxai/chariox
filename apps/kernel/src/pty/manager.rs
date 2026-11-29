@@ -1815,8 +1815,13 @@ impl PtyManager {
                 .kill()
                 .map_err(|error| cleanup_error(error.to_string()))?;
             // Removal never waits on a child. Keep every owner and witness for the next retry.
-            if try_wait_pty_process(process).map_err(cleanup_error)?.is_none() {
-                return Err(cleanup_error("provider reap has not completed; ownership retained for retry".into()));
+            if try_wait_pty_process(process)
+                .map_err(cleanup_error)?
+                .is_none()
+            {
+                return Err(cleanup_error(
+                    "provider reap has not completed; ownership retained for retry".into(),
+                ));
             }
         }
         let mut process = self
@@ -2115,7 +2120,9 @@ mod tests {
         );
         struct ReleaseReapGate(std::sync::Arc<AtomicBool>);
         impl Drop for ReleaseReapGate {
-            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
         }
         let _release_reap_gate = ReleaseReapGate(ready.clone());
         let started = std::time::Instant::now();
@@ -2129,7 +2136,12 @@ mod tests {
         );
         ready.store(true, Ordering::Release);
         // The nonblocking attempt already signalled this child; wait only after the timed phase.
-        manager.processes.get_mut(&key).unwrap().child.bounded_wait()
+        manager
+            .processes
+            .get_mut(&key)
+            .unwrap()
+            .child
+            .bounded_wait()
             .expect("the owned test child must exit before the explicit retry");
         manager
             .remove_process(run.id())

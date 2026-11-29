@@ -236,14 +236,16 @@ mod tests {
             vec!["COPIED".to_owned(), "GH_TOKEN".into(), "KEY".into()]
         );
         // A typed value ends the link; a write that stored nothing changes nothing.
-        assert!(!links
-            .write_linked("p", "KEY", None, || Ok(false))
+        assert!(!links.write_linked("p", "KEY", None, || Ok(false)).unwrap());
+        assert!(links
+            .write_linked("p", "GH_TOKEN", None, || Ok(true))
             .unwrap());
-        assert!(links.write_linked("p", "GH_TOKEN", None, || Ok(true)).unwrap());
         assert_eq!(links.filled_from("cap-1").unwrap().len(), 1);
         // A re-fill only writes while its link still stands.
         let peer = SecretLink::Peer("cap-1".into());
-        assert!(links.write_if_linked("p", "COPIED", &peer, || Ok(())).unwrap());
+        assert!(links
+            .write_if_linked("p", "COPIED", &peer, || Ok(()))
+            .unwrap());
         assert!(!links
             .write_if_linked("p", "GH_TOKEN", &peer, || panic!("not linked"))
             .unwrap());

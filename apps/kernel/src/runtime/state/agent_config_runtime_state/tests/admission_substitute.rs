@@ -678,7 +678,6 @@ fn exhaust_provider_account(
     )
 }
 
-
 #[tokio::test]
 async fn a_weekly_limit_refusal_marks_the_account_exhausted_until_its_reset() {
     crate::test_support::isolated_env_test!();
@@ -711,7 +710,6 @@ async fn a_weekly_limit_refusal_marks_the_account_exhausted_until_its_reset() {
         }
     ));
 }
-
 
 #[tokio::test]
 async fn a_refusal_wins_over_an_older_healthy_credit_reading() {

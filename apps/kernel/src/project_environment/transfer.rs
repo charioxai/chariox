@@ -2,12 +2,12 @@
 //! comes first when the source's revision is newer, then each Secret value and File one at a time,
 //! so every row has its own result and Stop keeps what already landed.
 use super::operations::OperationHandle;
-use super::{SecretLink, SecretLinks};
 use super::{
     environment_error, project_environment_vault_service, relative_project_path, ExtensionEntry,
     FilePresence, ProjectEnvironmentRecord, ProjectEnvironmentStore, Registration,
     RegistrationHost,
 };
+use super::{SecretLink, SecretLinks};
 use crate::error::DaemonError;
 use crate::local::{
     EnvironmentEntryKind, EnvironmentEntryRef, EnvironmentOperationEntry,
@@ -407,9 +407,10 @@ pub(crate) async fn run_import<S: EnvironmentSource>(
     // its value as a normal Secret.
     for name in &record.secrets {
         if !snapshot.linked.contains(name) && follows_source(&target, name) {
-            if let Err(error) = target
-                .links
-                .unlink_if(target.project_id, name, &from_source(&target))
+            if let Err(error) =
+                target
+                    .links
+                    .unlink_if(target.project_id, name, &from_source(&target))
             {
                 handle.finish(EnvironmentOperationState::Failed, Some(error.to_string()));
                 return;
@@ -1903,14 +1904,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_copy_of_a_linked_secret_follows_its_source_at_each_update_and_a_typed_value_is_kept() {
+    async fn a_copy_of_a_linked_secret_follows_its_source_at_each_update_and_a_typed_value_is_kept()
+    {
         let rig = Rig::new();
         let first = rig
-            .import("r1", &linked_source("v1", &["LINKED", "PLAIN"], &["LINKED"]), None)
+            .import(
+                "r1",
+                &linked_source("v1", &["LINKED", "PLAIN"], &["LINKED"]),
+                None,
+            )
             .await;
         assert_eq!(first.state, EnvironmentOperationState::Succeeded);
         assert_eq!(secret(&rig, "LINKED").as_deref(), Some("v1-LINKED"));
-        assert_eq!(rig.links.linked_names("p").unwrap(), vec!["LINKED".to_owned()]);
+        assert_eq!(
+            rig.links.linked_names("p").unwrap(),
+            vec!["LINKED".to_owned()]
+        );
 
         // The entry behind LINKED was rotated on the source: the next Update brings the new value.
         // PLAIN is not linked there, so the copy here stays as it is and is not even asked for.
@@ -1927,18 +1936,28 @@ mod tests {
         assert_eq!(secret(&rig, "LINKED").as_deref(), Some("v2-LINKED"));
         assert_eq!(secret(&rig, "PLAIN").as_deref(), Some("v1-PLAIN"));
         assert_eq!(*rotated.pulls.lock().unwrap(), vec!["LINKED".to_string()]);
-        assert!(!serde_json::to_string(&second).unwrap().contains("v2-LINKED"));
+        assert!(!serde_json::to_string(&second)
+            .unwrap()
+            .contains("v2-LINKED"));
 
         // The owner types a value here: that ends the link, and no later Update replaces it.
         rig.links
             .write_linked("p", "LINKED", None, || {
                 rig.vault
-                    .set_secret(&project_environment_vault_service("p"), "LINKED", "typed-here")
+                    .set_secret(
+                        &project_environment_vault_service("p"),
+                        "LINKED",
+                        "typed-here",
+                    )
                     .map(|()| true)
             })
             .unwrap();
         let third = rig
-            .import("r3", &linked_source("v3", &["LINKED", "PLAIN"], &["LINKED"]), None)
+            .import(
+                "r3",
+                &linked_source("v3", &["LINKED", "PLAIN"], &["LINKED"]),
+                None,
+            )
             .await;
         assert!(third.entries.is_empty());
         assert_eq!(secret(&rig, "LINKED").as_deref(), Some("typed-here"));
@@ -1984,11 +2003,16 @@ mod tests {
     async fn a_copy_from_another_kernel_is_not_replaced_by_this_source() {
         let rig = Rig::new();
         rig.links
-            .write_linked("p", "KEY", Some(SecretLink::Peer("kernel-b".into())), || {
-                rig.vault
-                    .set_secret(&project_environment_vault_service("p"), "KEY", "from-b")
-                    .map(|()| true)
-            })
+            .write_linked(
+                "p",
+                "KEY",
+                Some(SecretLink::Peer("kernel-b".into())),
+                || {
+                    rig.vault
+                        .set_secret(&project_environment_vault_service("p"), "KEY", "from-b")
+                        .map(|()| true)
+                },
+            )
             .unwrap();
         let view = rig
             .import("o1", &linked_source("v1", &["KEY"], &["KEY"]), None)
@@ -2008,7 +2032,9 @@ mod tests {
         rig.vault.set_secret(&service, "PLAIN", "y").unwrap();
         for name in ["LINKED", "EMPTY"] {
             rig.links
-                .write_linked("p", name, Some(SecretLink::Entry("cap".into())), || Ok(true))
+                .write_linked("p", name, Some(SecretLink::Entry("cap".into())), || {
+                    Ok(true)
+                })
                 .unwrap();
         }
         let held = source_holdings(

@@ -30,7 +30,6 @@ pub(crate) mod app_install_control;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_lifecycle;
 pub(crate) mod app_lock;
-pub(crate) mod kernel_wedge_watchdog;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_log_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -111,6 +110,7 @@ pub(crate) mod kernel_lifecycle_executor;
 pub(crate) mod kernel_process_identity;
 pub(crate) mod kernel_runtime_role_policy;
 pub(crate) mod kernel_trash;
+pub(crate) mod kernel_wedge_watchdog;
 pub(crate) mod machine_presence;
 pub(crate) mod managed_bootstrap_observation_control;
 pub(crate) mod managed_context_outbound_control;

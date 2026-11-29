@@ -265,8 +265,12 @@ impl KernelRuntimeState {
                 // A typed value replaces the copy, so nothing stands behind it any more; under the
                 // link lock, so a re-fill that is underway cannot overwrite it.
                 links.write_linked(project.id(), &request.name, None, || {
-                    self.store_environment_secret(project.id(), &request.name, value.expose_secret())
-                        .map(|()| true)
+                    self.store_environment_secret(
+                        project.id(),
+                        &request.name,
+                        value.expose_secret(),
+                    )
+                    .map(|()| true)
                 })?;
             }
             ProjectEnvironmentSecretSource::VaultEntry(credential_id) => {

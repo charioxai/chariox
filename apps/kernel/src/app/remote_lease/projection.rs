@@ -2126,7 +2126,6 @@ mod explicit_completion_tests {
         );
     }
 
-
     #[test]
     fn a_lost_successor_completion_replays_for_its_admitted_predecessor() {
         let mut config = DaemonConfig::for_tests();
@@ -2183,12 +2182,13 @@ mod explicit_completion_tests {
         );
         successor.mark_ended();
         app.providers_mut().insert_run_for_test(successor);
-        let settled = app.complete_active_prompt(
-            &leased.backing_session_id,
-            &leased.backing_agent_id,
-            Some("completed-successor"),
-        )
-        .unwrap();
+        let settled = app
+            .complete_active_prompt(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                Some("completed-successor"),
+            )
+            .unwrap();
         assert_eq!(settled.completed.id(), backing_prompt_id);
         let completed_at = app
             .leased_agents

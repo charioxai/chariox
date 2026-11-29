@@ -34,7 +34,11 @@ fn set(machines: u32, spend: u64) -> ControlPlaneRequest {
 }
 
 /// The sudo fixture's agent asking the control plane.
-fn from_the_agent(f: &Fixture, turn: &KernelSudoTurn, request: &ControlPlaneRequest) -> KernelCommand {
+fn from_the_agent(
+    f: &Fixture,
+    turn: &KernelSudoTurn,
+    request: &ControlPlaneRequest,
+) -> KernelCommand {
     let mut command = KernelCommand::from_local_request(
         "limits",
         None,
@@ -97,11 +101,24 @@ async fn sudo_grant_raises_without_a_card_exactly_as_named() {
     }
 }
 
-async fn refuses_without_named_authority(f: &Fixture, turn: &KernelSudoTurn, request: ControlPlaneRequest) -> String {
-    let error=f.state.authorize_account_change(&from_the_agent(f,turn,&request),&current(),&request)
-        .await.expect_err("the named owner window must cover every requested raise");
-    assert!(matches!(&error,DaemonError::MachineRequest {code,..} if code=="owner_action_required"),"{error}");
-    let message=error.to_string(); assert!(message.contains("/sudo"),"{message}"); no_card(f); message
+async fn refuses_without_named_authority(
+    f: &Fixture,
+    turn: &KernelSudoTurn,
+    request: ControlPlaneRequest,
+) -> String {
+    let error = f
+        .state
+        .authorize_account_change(&from_the_agent(f, turn, &request), &current(), &request)
+        .await
+        .expect_err("the named owner window must cover every requested raise");
+    assert!(
+        matches!(&error,DaemonError::MachineRequest {code,..} if code=="owner_action_required"),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("/sudo"), "{message}");
+    no_card(f);
+    message
 }
 
 #[tokio::test]
@@ -206,22 +223,45 @@ async fn the_owners_own_sudo_prompt_names_the_grant() {
     assert_eq!(live, machines(4), "the live window keeps the parsed grant");
 }
 
-
 #[tokio::test]
 async fn a_no_ask_grant_never_authorizes_the_account_scope() {
-    let f=fixture();
-    let turn=granted(&f,LimitGrant::parse("raise no-ask limits to 4 machines"));
-    refuses_without_named_authority(&f,&turn,set(3,10_000_000)).await;
+    let f = fixture();
+    let turn = granted(&f, LimitGrant::parse("raise no-ask limits to 4 machines"));
+    refuses_without_named_authority(&f, &turn, set(3, 10_000_000)).await;
     no_card(&f);
 }
 
 #[tokio::test]
 async fn runtime_authority_keeps_the_named_currency_and_exact_window_binding() {
-    let f=fixture();
-    let turn=granted(&f,LimitGrant::parse("raise account limits to 15 EUR a day"));
-    let request=set(2,15_000_000); let mut other_currency=current(); other_currency.currency="USD".into();
-    let error=f.state.authorize_account_change(&from_the_agent(&f,&turn,&request),&other_currency,&request).await.unwrap_err();
-    assert!(matches!(error,DaemonError::MachineRequest {ref code,..} if code=="owner_action_required")); no_card(&f);
-    f.state.owned.sudo_turns.lock().unwrap().get_mut(&turn.entry_id).unwrap().agent_id="another-agent".into();
-    refuses_without_named_authority(&f,&turn,request).await; no_card(&f);
+    let f = fixture();
+    let turn = granted(
+        &f,
+        LimitGrant::parse("raise account limits to 15 EUR a day"),
+    );
+    let request = set(2, 15_000_000);
+    let mut other_currency = current();
+    other_currency.currency = "USD".into();
+    let error = f
+        .state
+        .authorize_account_change(
+            &from_the_agent(&f, &turn, &request),
+            &other_currency,
+            &request,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error,DaemonError::MachineRequest {ref code,..} if code=="owner_action_required")
+    );
+    no_card(&f);
+    f.state
+        .owned
+        .sudo_turns
+        .lock()
+        .unwrap()
+        .get_mut(&turn.entry_id)
+        .unwrap()
+        .agent_id = "another-agent".into();
+    refuses_without_named_authority(&f, &turn, request).await;
+    no_card(&f);
 }

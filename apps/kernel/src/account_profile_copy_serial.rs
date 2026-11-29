@@ -86,11 +86,15 @@ impl CopyLogoutSerial {
         Ok({
             let mut entries = self.entries.lock().map_err(lock_error)?;
             entries.retain(|entry| entry.gate.strong_count() != 0);
-            if let Some(gate) = entries.iter().find(|entry| {
-                entry.owner == binding.owner
-                    && entry.provider == binding.provider
-                    && entry.locator.same_credential_scope(&binding.locator)
-            }).and_then(|entry| entry.gate.upgrade()) {
+            if let Some(gate) = entries
+                .iter()
+                .find(|entry| {
+                    entry.owner == binding.owner
+                        && entry.provider == binding.provider
+                        && entry.locator.same_credential_scope(&binding.locator)
+                })
+                .and_then(|entry| entry.gate.upgrade())
+            {
                 gate
             } else {
                 let gate = Arc::new(Mutex::new(()));
@@ -117,7 +121,10 @@ impl ProviderAccountProfileRegistry {
         let document = self.read_document()?;
         let selected = resolve_stored_profile(&document, owner, provider, requested)?;
         let source = account_copy::credential_source_in_document(
-            &document, owner, provider, &selected.public.profile_id,
+            &document,
+            owner,
+            provider,
+            &selected.public.profile_id,
         )?;
         Ok(Binding {
             owner: owner.into(),
@@ -142,10 +149,20 @@ impl ProviderAccountProfileRegistry {
         let binding = self.copy_logout_binding(owner, provider, requested)?;
         let gate = self.copy_logout_serial.gate_for(&binding)?;
         #[cfg(test)]
-        let observer = self.copy_logout_serial.observer.lock().map_err(lock_error)?.clone()
-            .filter(|observer| observer.binding.owner == binding.owner
-                && observer.binding.provider == binding.provider
-                && observer.binding.locator.same_credential_scope(&binding.locator));
+        let observer = self
+            .copy_logout_serial
+            .observer
+            .lock()
+            .map_err(lock_error)?
+            .clone()
+            .filter(|observer| {
+                observer.binding.owner == binding.owner
+                    && observer.binding.provider == binding.provider
+                    && observer
+                        .binding
+                        .locator
+                        .same_credential_scope(&binding.locator)
+            });
         Ok(Some(CopyLogoutGate {
             binding,
             gate,
@@ -194,8 +211,15 @@ pub(crate) struct CopyLogoutEvent {
 }
 
 #[cfg(test)]
-fn emit(observer: &Option<TestObserver>, role: CopyLogoutRole, phase: CopyLogoutPhase, pause: bool) {
-    let Some(observer) = observer else { return; };
+fn emit(
+    observer: &Option<TestObserver>,
+    role: CopyLogoutRole,
+    phase: CopyLogoutPhase,
+    pause: bool,
+) {
+    let Some(observer) = observer else {
+        return;
+    };
     let (release, resume) = std::sync::mpsc::channel();
     let paused = pause && observer.pause == phase;
     let event = CopyLogoutEvent {
@@ -221,13 +245,18 @@ impl ProviderAccountProfileRegistry {
     ) -> Result<tokio::sync::mpsc::UnboundedReceiver<CopyLogoutEvent>, DaemonError> {
         let binding = self.copy_logout_binding(owner, provider, profile_id)?;
         let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
-        *self.copy_logout_serial.observer.lock().map_err(lock_error)? =
-            Some(TestObserver { binding, pause, events });
+        *self
+            .copy_logout_serial
+            .observer
+            .lock()
+            .map_err(lock_error)? = Some(TestObserver {
+            binding,
+            pause,
+            events,
+        });
         Ok(receiver)
     }
-
 }
-
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -243,28 +272,49 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         std::os::unix::fs::symlink(&home, &alias).unwrap();
         let binding = |owner: &str, profile: &str, path: PathBuf| Binding {
-            owner: owner.into(), provider: "codex".into(),
-            requested: profile.into(), selection: profile.into(), source: profile.into(),
+            owner: owner.into(),
+            provider: "codex".into(),
+            requested: profile.into(),
+            selection: profile.into(),
+            source: profile.into(),
             locator: ProviderAccountLocator::Codex { codex_home: path },
         };
         let serial = CopyLogoutSerial::default();
-        let first = serial.gate_for(&binding("owner", "one", home.clone())).unwrap();
+        let first = serial
+            .gate_for(&binding("owner", "one", home.clone()))
+            .unwrap();
         let equivalent = serial.gate_for(&binding("owner", "two", alias)).unwrap();
         let distinct = serial.gate_for(&binding("owner", "three", other)).unwrap();
-        let foreign = serial.gate_for(&binding("other-owner", "one", home.clone())).unwrap();
-        assert!(Arc::ptr_eq(&first, &equivalent), "same credential scope must share the actual gate despite profile IDs/root spellings");
+        let foreign = serial
+            .gate_for(&binding("other-owner", "one", home.clone()))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &equivalent),
+            "same credential scope must share the actual gate despite profile IDs/root spellings"
+        );
         let held = first.lock().unwrap();
-        assert!(matches!(equivalent.try_lock(), Err(TryLockError::WouldBlock)));
+        assert!(matches!(
+            equivalent.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
         assert!(distinct.try_lock().is_ok());
         assert!(foreign.try_lock().is_ok());
         drop(held);
         assert!(equivalent.try_lock().is_ok());
-        let ambient = ProviderAccountLocator::Claude { claude_config_dir: home.clone(), ambient_default: Some(true) };
-        let explicit = ProviderAccountLocator::Claude { claude_config_dir: home, ambient_default: None };
-        assert!(!ambient.same_credential_scope(&explicit), "existing literal Claude scope stays distinct");
+        let ambient = ProviderAccountLocator::Claude {
+            claude_config_dir: home.clone(),
+            ambient_default: Some(true),
+        };
+        let explicit = ProviderAccountLocator::Claude {
+            claude_config_dir: home,
+            ambient_default: None,
+        };
+        assert!(
+            !ambient.same_credential_scope(&explicit),
+            "existing literal Claude scope stays distinct"
+        );
     }
 }
-
 
 #[cfg(test)]
 impl CopyLogoutGate {
@@ -273,13 +323,16 @@ impl CopyLogoutGate {
     }
 }
 
-
 #[cfg(test)]
 impl CopyLogoutGate {
     pub(crate) fn source_read_failure_for_test(&self, error: &DaemonError) {
-        let Some(observer) = &self.observer else { return; };
+        let Some(observer) = &self.observer else {
+            return;
+        };
         let (operation, message) = match error {
-            DaemonError::LocalTransport { operation, message } => (Some(*operation), Some(message.clone())),
+            DaemonError::LocalTransport { operation, message } => {
+                (Some(*operation), Some(message.clone()))
+            }
             _ => (None, None),
         };
         // This is the original materialization error, before the unchanged public mapping.

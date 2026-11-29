@@ -508,7 +508,13 @@ impl DaemonConfig {
     ) -> Result<PrivateFilePublication, DaemonError> {
         let mut candidate = self.user_config.clone();
         for (path, value) in changes {
-            if !matches!(path, "agents.offload_without_asking" | "agents.offload_classes" | "agents.offload_max_machines" | "agents.offload_daily_cap_micros") {
+            if !matches!(
+                path,
+                "agents.offload_without_asking"
+                    | "agents.offload_classes"
+                    | "agents.offload_max_machines"
+                    | "agents.offload_daily_cap_micros"
+            ) {
                 return Err(DaemonError::InvalidConfig {
                     field: "agents",
                     message: "expected a no-ask limit setting",
@@ -522,12 +528,18 @@ impl DaemonConfig {
         let payload = user_config_payload(&self.user_config_path, &candidate)?;
         #[cfg(all(test, unix))]
         let publication = if self.test_no_ask_directory_sync_error {
-            private_file::write_private_file_with_directory_sync_error(&self.user_config_path, payload.as_bytes())
+            private_file::write_private_file_with_directory_sync_error(
+                &self.user_config_path,
+                payload.as_bytes(),
+            )
         } else {
             private_file::write_private_file_publication(&self.user_config_path, payload.as_bytes())
         };
         #[cfg(not(all(test, unix)))]
-        let publication = private_file::write_private_file_publication(&self.user_config_path, payload.as_bytes());
+        let publication = private_file::write_private_file_publication(
+            &self.user_config_path,
+            payload.as_bytes(),
+        );
         let publication = publication.map_err(|error| DaemonError::LocalTransport {
             operation: "persist user config",
             message: error.to_string(),
@@ -557,7 +569,9 @@ pub(crate) fn no_ask_setting_path(path: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn finish_no_ask_publication(publication: PrivateFilePublication) -> Result<(), DaemonError> {
+pub(crate) fn finish_no_ask_publication(
+    publication: PrivateFilePublication,
+) -> Result<(), DaemonError> {
     match publication {
         PrivateFilePublication::Durable => Ok(()),
         PrivateFilePublication::PublishedDurabilityUnconfirmed { source } => {

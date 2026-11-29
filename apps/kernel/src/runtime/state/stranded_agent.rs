@@ -342,9 +342,12 @@ impl KernelRuntimeOwnedState {
                 let rescued = match store.agent_event_for_prompt(room, agent, &task.prompt_id)? {
                     Some(event) if event.target_prompt_id.is_none() => {
                         matches!(event.kind.as_str(), "timer_fired" | "source_completed")
-                            && [&event.payload, &event.payload["public_answer"]].into_iter()
-                                .any(|payload| payload["kind"] == "timer"
-                                    && payload["kernel_origin"] == "stated_wait_backstop")
+                            && [&event.payload, &event.payload["public_answer"]]
+                                .into_iter()
+                                .any(|payload| {
+                                    payload["kind"] == "timer"
+                                        && payload["kernel_origin"] == "stated_wait_backstop"
+                                })
                     }
                     _ => false,
                 };

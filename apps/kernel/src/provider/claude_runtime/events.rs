@@ -1138,16 +1138,32 @@ mod accounting_tests {
     fn claude_context_between_submitted_prompts_does_not_reuse_turn_accounting() {
         let worktree = crate::test_support::TestWorktree::new("claude-context-between-prompts");
         let path = worktree.path().join("usage.json");
-        let mut app = crate::test_support::bootstrap_authenticated_app(crate::DaemonConfig::for_tests()).unwrap();
+        let mut app =
+            crate::test_support::bootstrap_authenticated_app(crate::DaemonConfig::for_tests())
+                .unwrap();
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
-            .create_session(worktree.session_request()).unwrap();
+            .create_session(worktree.session_request())
+            .unwrap();
         let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
-            "run-1", session.id().into(), Some(agent.id().into()), "claude".into(),
+            "run-1",
+            session.id().into(),
+            Some(agent.id().into()),
+            "claude".into(),
         );
         let first_kernel_prompt = crate::session::PromptQueueItem::new(
-            "first-kernel-prompt", "client", agent.id(), "first", crate::session::PromptStatus::Queued);
+            "first-kernel-prompt",
+            "client",
+            agent.id(),
+            "first",
+            crate::session::PromptStatus::Queued,
+        );
         let second_kernel_prompt = crate::session::PromptQueueItem::new(
-            "second-kernel-prompt", "client", agent.id(), "second", crate::session::PromptStatus::Queued);
+            "second-kernel-prompt",
+            "client",
+            agent.id(),
+            "second",
+            crate::session::PromptStatus::Queued,
+        );
         let (mut state, mut first_batch) = super::super::tests::parser_state();
         let first_prompt = submit_accounting_fixture_prompt(&run, &mut state, "first prompt");
         apply_claude_message(
@@ -1164,10 +1180,22 @@ mod accounting_tests {
         assert!(first_batch.prompt_completed);
         let first_usage = first_batch.resolved_usage.unwrap();
         assert!(first_usage.turn_accounting.is_some());
-        crate::usage_accounting::record::provider_batch(&app.operational_history_store(), &run, &agent,
-            &first_kernel_prompt, &first_batch).unwrap();
-        let first_record = crate::usage_accounting::report::latest(&app.operational_history_store(),
-            session.id(), first_kernel_prompt.id(), run.id()).unwrap().unwrap();
+        crate::usage_accounting::record::provider_batch(
+            &app.operational_history_store(),
+            &run,
+            &agent,
+            &first_kernel_prompt,
+            &first_batch,
+        )
+        .unwrap();
+        let first_record = crate::usage_accounting::report::latest(
+            &app.operational_history_store(),
+            session.id(),
+            first_kernel_prompt.id(),
+            run.id(),
+        )
+        .unwrap()
+        .unwrap();
         run.set_usage(first_usage);
         let second_prompt = submit_accounting_fixture_prompt(&run, &mut state, "second prompt");
         assert_ne!(first_prompt, second_prompt);
@@ -1185,21 +1213,46 @@ mod accounting_tests {
         let context_only = second_batch.resolved_usage.unwrap();
         assert_eq!(context_only.total_tokens, first_usage.total_tokens);
         assert_eq!(context_only.last_tokens, first_usage.last_tokens);
-        assert_eq!(context_only.accounting, None,
-            "a context-only observation is not measured provider evidence for the successor");
+        assert_eq!(
+            context_only.accounting, None,
+            "a context-only observation is not measured provider evidence for the successor"
+        );
         assert_eq!(context_only.context_tokens, Some(150));
         assert_eq!(context_only.turn_accounting, None);
         for prompt in [&first_kernel_prompt, &second_kernel_prompt] {
-            crate::usage_accounting::record::provider_batch(&app.operational_history_store(), &run, &agent,
-                prompt, &second_batch).unwrap();
+            crate::usage_accounting::record::provider_batch(
+                &app.operational_history_store(),
+                &run,
+                &agent,
+                prompt,
+                &second_batch,
+            )
+            .unwrap();
         }
-        assert_eq!(crate::usage_accounting::report::latest(&app.operational_history_store(), session.id(),
-            first_kernel_prompt.id(), run.id()).unwrap().unwrap(), first_record,
-            "an unreported context observation must retain this prompt's actual measured record");
-        let successor_record = crate::usage_accounting::report::latest(&app.operational_history_store(), session.id(),
-            second_kernel_prompt.id(), run.id()).unwrap().unwrap();
-        assert_eq!(successor_record.provider_counters, None,
-            "run display counters are not measured evidence for another prompt");
+        assert_eq!(
+            crate::usage_accounting::report::latest(
+                &app.operational_history_store(),
+                session.id(),
+                first_kernel_prompt.id(),
+                run.id()
+            )
+            .unwrap()
+            .unwrap(),
+            first_record,
+            "an unreported context observation must retain this prompt's actual measured record"
+        );
+        let successor_record = crate::usage_accounting::report::latest(
+            &app.operational_history_store(),
+            session.id(),
+            second_kernel_prompt.id(),
+            run.id(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            successor_record.provider_counters, None,
+            "run display counters are not measured evidence for another prompt"
+        );
         assert_eq!(successor_record.usage, None);
         assert_eq!(successor_record.api_equivalent_nanodollars, None);
 

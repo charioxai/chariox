@@ -884,7 +884,10 @@ async fn owner_stop_acknowledged_by_abort_cancels_the_agent_task() {
 
     let follow_ups = runtime.owned.reap_structured_prompt_jobs();
     for dispatch in follow_ups.completed_prompt_aborts {
-        runtime.finish_owned_prompt_abort(&dispatch, false).await.unwrap();
+        runtime
+            .finish_owned_prompt_abort(&dispatch, false)
+            .await
+            .unwrap();
     }
 
     let task = store
@@ -1042,7 +1045,10 @@ async fn an_acknowledged_stop_leaves_a_queued_workflow_node_for_the_shared_promo
     let mut follow_ups = runtime.owned.reap_structured_prompt_jobs();
     for dispatch in std::mem::take(&mut follow_ups.completed_prompt_aborts) {
         // Collect the production finisher's real shared-promotion action before dispatching it.
-        let settled = runtime.finish_owned_prompt_abort_follow_ups(&dispatch, false).await.unwrap();
+        let settled = runtime
+            .finish_owned_prompt_abort_follow_ups(&dispatch, false)
+            .await
+            .unwrap();
         follow_ups.extend(settled);
     }
 
@@ -1410,15 +1416,31 @@ for line in sys.stdin: pass
         .unwrap()
         .parse()
         .unwrap();
-    let busy_process = busy_actor.then(|| runtime.owned.provider_store.read().claude_owned_process(run.id()).unwrap());
+    let busy_process = busy_actor.then(|| {
+        runtime
+            .owned
+            .provider_store
+            .read()
+            .claude_owned_process(run.id())
+            .unwrap()
+    });
     let held_lease = busy_process.as_ref().map(|p| p.hold_poll_lease_for_test());
     struct ReleaseLease<F: FnOnce()>(Option<F>);
     impl<F: FnOnce()> Drop for ReleaseLease<F> {
-        fn drop(&mut self) { if let Some(release) = self.0.take() { release(); } }
+        fn drop(&mut self) {
+            if let Some(release) = self.0.take() {
+                release();
+            }
+        }
     }
     let release_lease = ReleaseLease(Some({
         let held_lease = held_lease.clone();
-        move || { if let Some(gate) = held_lease { gate.released.store(true, std::sync::atomic::Ordering::Release); } }
+        move || {
+            if let Some(gate) = held_lease {
+                gate.released
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }));
     if busy_actor {
         runtime
@@ -1444,10 +1466,17 @@ for line in sys.stdin: pass
     }
     if busy_actor {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !held_lease.as_ref().unwrap().entered.load(std::sync::atomic::Ordering::Acquire) {
+            while !held_lease
+                .as_ref()
+                .unwrap()
+                .entered
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 tokio::task::yield_now().await;
             }
-        }).await.expect("the real leased actor must enter its explicit gate before Stop");
+        })
+        .await
+        .expect("the real leased actor must enter its explicit gate before Stop");
         eprintln!("busy Claude actor holds the exact state lease before owner Stop");
     }
     runtime.owned.note_prompt_started(run.id());
@@ -1565,20 +1594,43 @@ for line in sys.stdin: pass
     if let Some(gate) = &held_lease {
         tokio::time::timeout_at(stop_deadline, async {
             loop {
-                let live = |pid| std::fs::read(format!("/proc/{pid}/stat")).ok().is_some_and(|bytes| {
-                    bytes.windows(2).rposition(|p| p == b") ")
-                        .is_some_and(|end| !matches!(bytes.get(end + 2), Some(b'Z' | b'X')))
-                });
-                if !live(root_pid) && !live(tool_pid) { break; }
+                let live = |pid| {
+                    std::fs::read(format!("/proc/{pid}/stat"))
+                        .ok()
+                        .is_some_and(|bytes| {
+                            bytes
+                                .windows(2)
+                                .rposition(|p| p == b") ")
+                                .is_some_and(|end| !matches!(bytes.get(end + 2), Some(b'Z' | b'X')))
+                        })
+                };
+                if !live(root_pid) && !live(tool_pid) {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.expect("physical Stop must finish while the real actor lease is still held");
+        })
+        .await
+        .expect("physical Stop must finish while the real actor lease is still held");
         assert!(!gate.released.load(std::sync::atomic::Ordering::Acquire));
-        assert!(!runtime.owned.provider_store.structured_runtime_state_bound_for_tests(run.id()),
-            "physical cleanup must not require returning the real lease");
-        assert_eq!(runtime.owned.session_snapshot(session.id()).unwrap()
-            .active_prompt_for_agent(agent.id()).unwrap().status(), crate::session::PromptStatus::Cancelling,
-            "logical settlement must still await the held reader's final handoff");
+        assert!(
+            !runtime
+                .owned
+                .provider_store
+                .structured_runtime_state_bound_for_tests(run.id()),
+            "physical cleanup must not require returning the real lease"
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .session_snapshot(session.id())
+                .unwrap()
+                .active_prompt_for_agent(agent.id())
+                .unwrap()
+                .status(),
+            crate::session::PromptStatus::Cancelling,
+            "logical settlement must still await the held reader's final handoff"
+        );
         eprintln!("physical Stop receipt: root and descendant exited with the actor lease held");
     }
     drop(release_lease);
@@ -1596,8 +1648,11 @@ for line in sys.stdin: pass
     .await
     .expect("Stop must settle without waiting for a busy provider actor");
     if let Some(process) = busy_process {
-        assert_eq!(process.prompt_abort_context().as_deref(), Some(cancelled_prompt_id.as_str()),
-            "the exact leased controller must retain the acknowledged Stop's prompt identity");
+        assert_eq!(
+            process.prompt_abort_context().as_deref(),
+            Some(cancelled_prompt_id.as_str()),
+            "the exact leased controller must retain the acknowledged Stop's prompt identity"
+        );
     }
     let running = |pid| {
         std::fs::read(format!("/proc/{pid}/stat"))
@@ -1981,7 +2036,8 @@ async fn a_final_history_flush_cannot_be_overtaken_by_the_last_publication() {
 
 #[tokio::test]
 async fn a_provider_reported_cancel_during_stop_keeps_the_physical_owner() {
-    assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::ProviderCancelled).await;
+    assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::ProviderCancelled)
+        .await;
 }
 
 enum CancellationOutputBoundary {
@@ -1996,7 +2052,8 @@ enum CancellationOutputBoundary {
 async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBoundary) {
     let queued = matches!(mode, CancellationOutputBoundary::Mailbox);
     let provider_cancelled = matches!(mode, CancellationOutputBoundary::ProviderCancelled);
-    let terminal_failure = matches!(mode, CancellationOutputBoundary::TerminalFailure) || provider_cancelled;
+    let terminal_failure =
+        matches!(mode, CancellationOutputBoundary::TerminalFailure) || provider_cancelled;
     let final_flush = matches!(mode, CancellationOutputBoundary::FinalFlushInterleaving);
     let claimed =
         matches!(mode, CancellationOutputBoundary::Claimed) || terminal_failure || final_flush;
@@ -2103,8 +2160,13 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
     let cancelled_prompt_id = dispatch.prompt_id.clone();
     if claimed {
         let mut batch = crate::provider::ProviderPromptSignalBatch {
-            terminal_failure: terminal_failure
-                .then(|| if provider_cancelled { "message_aborted".into() } else { "provider runtime stopped during cancellation".into() }),
+            terminal_failure: terminal_failure.then(|| {
+                if provider_cancelled {
+                    "message_aborted".into()
+                } else {
+                    "provider runtime stopped during cancellation".into()
+                }
+            }),
             explicit_provider_error: terminal_failure,
             chunks: vec![
                 crate::provider::ProviderPromptChunk {
@@ -2261,7 +2323,9 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                 let state = runtime.clone();
                 let (start, ready) = tokio::sync::oneshot::channel();
                 let next = tokio::spawn(async move {
-                    ready.await.expect("the retry finisher must start after its task binding");
+                    ready
+                        .await
+                        .expect("the retry finisher must start after its task binding");
                     loop {
                         match state.finish_owned_prompt_abort(&dispatch, false).await {
                             Err(DaemonError::PtyCleanup { .. }) => {
@@ -2272,7 +2336,9 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                     }
                 });
                 *write_probe.finisher_task_id.lock().unwrap() = Some(next.id());
-                start.send(()).expect("the bound retry finisher must still be waiting to start");
+                start
+                    .send(())
+                    .expect("the bound retry finisher must still be waiting to start");
                 next
             };
             // Scheduling time is not proof. This exact finisher must select this blocked job,
@@ -2282,7 +2348,9 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                     _ = write_probe.flush_selected.notified() => None,
                     done = &mut finishing => Some(done),
                 }
-            }).await.expect("the actual finisher must select the blocked tail or settle while it is held");
+            })
+            .await
+            .expect("the actual finisher must select the blocked tail or settle while it is held");
             eprintln!("C actual finisher decision: branch={}, selected_blocked_tail={}, completed_while_write_blocked={}",
                 if paused_after_flush { "resumed" } else { "retry" },
                 write_probe.selected_blocked_tail.load(std::sync::atomic::Ordering::Acquire),

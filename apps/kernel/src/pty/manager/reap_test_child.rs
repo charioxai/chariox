@@ -32,7 +32,9 @@ impl portable_pty::Child for DeferredReapChild {
     fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
         if self.ready.load(Ordering::Acquire) {
             let result = self.child.try_wait();
-            if matches!(&result, Ok(Some(_))) { self.reaped.store(true, Ordering::Release); }
+            if matches!(&result, Ok(Some(_))) {
+                self.reaped.store(true, Ordering::Release);
+            }
             result
         } else {
             self.pending_poll.store(true, Ordering::Release);
@@ -57,7 +59,11 @@ impl portable_pty::Child for DeferredReapChild {
 }
 
 impl PtyManager {
-    pub(crate) fn defer_reap_for_test(&mut self, provider_run_id: &str, ready: Arc<AtomicBool>) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    pub(crate) fn defer_reap_for_test(
+        &mut self,
+        provider_run_id: &str,
+        ready: Arc<AtomicBool>,
+    ) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
         let pending_poll = Arc::new(AtomicBool::new(false));
         let reaped = Arc::new(AtomicBool::new(false));
         let key = self.process_key(provider_run_id).unwrap();

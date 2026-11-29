@@ -122,12 +122,12 @@ impl KernelRuntimeState {
             return Err(failure("provider_account_copy_conflict"));
         }
         match &copy.progress {
-            ProviderAccountCopyProgress::WaitingForUnlock { wait } => {
-                Ok(AccountCopyReuse::Cached(ProviderAccountCopyOutcome::Waiting(wait.clone())))
-            }
-            ProviderAccountCopyProgress::Installed { receipt } => {
-                Ok(AccountCopyReuse::Cached(ProviderAccountCopyOutcome::Installed(receipt.clone())))
-            }
+            ProviderAccountCopyProgress::WaitingForUnlock { wait } => Ok(AccountCopyReuse::Cached(
+                ProviderAccountCopyOutcome::Waiting(wait.clone()),
+            )),
+            ProviderAccountCopyProgress::Installed { receipt } => Ok(AccountCopyReuse::Cached(
+                ProviderAccountCopyOutcome::Installed(receipt.clone()),
+            )),
             ProviderAccountCopyProgress::Failed { code, .. } => {
                 if !retryable_failure(code) {
                     return Err(super::provider_account_copy_offer::copy_peer_failure(code));
@@ -149,10 +149,16 @@ impl KernelRuntimeState {
 
     /// Match only authority and immutable reservation; reading a fact never unlocks or extends it.
     pub(super) fn check_account_copy_receipt_binding(
-        &self, owner: &str, binding: &ProviderAccountCopyBinding,
+        &self,
+        owner: &str,
+        binding: &ProviderAccountCopyBinding,
     ) -> Result<(), DaemonError> {
         let id = copy_unlock_id(binding)?;
-        let incoming = self.account_copy_waits.incoming.lock().expect("copy waits poisoned");
+        let incoming = self
+            .account_copy_waits
+            .incoming
+            .lock()
+            .expect("copy waits poisoned");
         if let Some(copy) = incoming.get(&id) {
             if copy.owner != owner || &copy.binding != binding {
                 return Err(failure("provider_account_copy_conflict"));
@@ -162,18 +168,27 @@ impl KernelRuntimeState {
     }
 
     pub(super) fn remember_committed_account_copy_receipt(
-        &self, owner: &str, binding: &ProviderAccountCopyBinding, receipt: &ProviderAccountCopyReceipt,
+        &self,
+        owner: &str,
+        binding: &ProviderAccountCopyBinding,
+        receipt: &ProviderAccountCopyReceipt,
     ) -> Result<(), DaemonError> {
         if receipt != &ProviderAccountCopyReceipt::installed(binding) {
             return Err(failure("provider_account_copy_conflict"));
         }
         {
-            let mut copies = self.account_copy_waits.outgoing.lock().expect("copy waits poisoned");
+            let mut copies = self
+                .account_copy_waits
+                .outgoing
+                .lock()
+                .expect("copy waits poisoned");
             if let Some(copy) = copies.get_mut(&binding.operation_id) {
                 if copy.owner != owner || &copy.binding != binding {
                     return Err(failure("provider_account_copy_conflict"));
                 }
-                copy.progress = ProviderAccountCopyProgress::Installed { receipt: receipt.clone() };
+                copy.progress = ProviderAccountCopyProgress::Installed {
+                    receipt: receipt.clone(),
+                };
             }
         }
         self.notify_account_copy_progress();
@@ -332,7 +347,10 @@ impl KernelRuntimeState {
                 if let Some(copy) = copies.get_mut(&binding.operation_id) {
                     if copy.owner == owner
                         && copy.binding == binding
-                        && !matches!(&copy.progress, ProviderAccountCopyProgress::Installed { .. })
+                        && !matches!(
+                            &copy.progress,
+                            ProviderAccountCopyProgress::Installed { .. }
+                        )
                     {
                         copy.progress = progress;
                     }
