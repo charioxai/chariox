@@ -22,6 +22,8 @@ async function roomCardHost(browser, params, scope) {
   if (!initialization) {
     initialization = {scope, disposed:false};
     browser.roomCardRegionInitialization = initialization;
+  }
+  if (!initialization.promise) {
     initialization.promise = (async () => {
       if (!params.state_path) throw new Error('Room card region state directory is unavailable');
       // Different Room controllers can share a private runtime root, never a captured registry file.
@@ -59,7 +61,15 @@ async function roomCardHost(browser, params, scope) {
       return host;
     })();
   }
-  return initialization.promise;
+  const attempt = initialization.promise;
+  try { return await attempt; }
+  catch (error) {
+    // Keep the controller's Room owner, but let a failed read retry. A retired
+    // attempt cannot clear a newer attempt or replacement controller owner.
+    if (browser.roomCardRegionInitialization === initialization && initialization.promise === attempt)
+      delete initialization.promise;
+    throw error;
+  }
 }
 
 // This cache follows active/retained cards; it never selects or restores another browser Tab.
