@@ -1975,6 +1975,68 @@ impl BrowserControllerProcessStore {
         self.reconcile_browser_observation(session_id, viewport, browser_bar_visible)
     }
 
+    pub(crate) fn observe_popup_region(
+        &self,
+        session_id: &str,
+        target_id: &str,
+        document_id: &str,
+        request: &crate::transport::room_browser_controller::RoomPopupRegionCommand,
+        state_path: &std::path::Path,
+    ) -> Result<serde_json::Value, String> {
+        self.popup_region_request(
+            session_id,
+            "browser.popup_region",
+            serde_json::json!({
+                "target_id": target_id, "document_id": document_id, "request": request,
+            }),
+            state_path,
+        )
+    }
+
+    pub(crate) fn release_popup_region(
+        &self,
+        session_id: &str,
+        card_id: &str,
+        tab_id: &str,
+        state_path: &std::path::Path,
+    ) -> Result<serde_json::Value, String> {
+        self.popup_region_request(
+            session_id,
+            "browser.popup_region.release",
+            serde_json::json!({
+                "request": {"card_id":card_id,"tab_id":tab_id},
+            }),
+            state_path,
+        )
+    }
+
+    fn popup_region_request(
+        &self,
+        session_id: &str,
+        method: &str,
+        mut params: serde_json::Value,
+        state_path: &std::path::Path,
+    ) -> Result<serde_json::Value, String> {
+        let ownership = self
+            .ownership
+            .as_ref()
+            .ok_or("Room browser controller is not owned")?;
+        let (pending, timeout) = {
+            let mut ownership = ownership
+                .lock()
+                .map_err(|_| "browser controller supervisor lock poisoned")?;
+            self.authorize()?;
+            ownership.require_lease(session_id)?;
+            ownership.supervisor.prepare_unlocked_request()?;
+            params["session_id"] = serde_json::json!(session_id);
+            params["state_path"] = serde_json::json!(state_path);
+            let backend = &mut ownership.supervisor.backend;
+            let pending = backend.begin_observation_request(method, params)?;
+            (pending, backend.timeout)
+        };
+        pending.wait(timeout)?.into_result(method)
+    }
+
     pub(crate) fn capture_browser_snapshot(
         &self,
         session_id: &str,

@@ -24,6 +24,7 @@ import {RoomSharedDisplay} from './room-shared-display.mjs';
 import {roomDisplayTiming} from './kernel-browser-timing.mjs';
 import {RoomNativeAccessibility} from "./room-native-accessibility.mjs";
 import {UserDomainRefusal} from "./kernel-browser-refusal.mjs";
+import { roomCardRegion, releaseRoomCardRegion, disposeRoomCardRegions } from './browser-controller-room-card-region.mjs';
 let browserImportModule;
 
 export async function handleBrowserControllerRequest(request, options = {}) {
@@ -90,6 +91,12 @@ async function handleBrowserControllerRequestInner(
       );
     }
     if (request.method === "browser.notes.observe") return successResponse(request.id, await browser.observeNote(request.params));
+    if (request.method === "browser.popup_region") {
+      return successResponse(request.id, await roomCardRegion(browser, request.params, { signal }));
+    }
+    if (request.method === "browser.popup_region.release") {
+      return successResponse(request.id, await releaseRoomCardRegion(browser, request.params));
+    }
     if (request.method === "browser.snapshot") {
       return successResponse(
         request.id,
@@ -190,6 +197,7 @@ async function handleBrowserControllerRequestInner(
       return successResponse(request.id,await recoverProductionBrowserImport({controller:browser,params:request.params}));
     }
     if (request.method === "shutdown") {
+      disposeRoomCardRegions(browser);
       await browser.roomDisplay?.close();
       await browser.close();
       return successResponse(request.id, {
@@ -461,7 +469,7 @@ function classifyScheduling(request, browser) {
   if (["health", "browser.reconcile", "browser.tab", "browser.downloads.configure",
     "browser.downloads.cancel", "browser.permission", "browser.cookies.import",
     "browser.cookies.recover", "shutdown"].includes(method)) return { kind: "barrier" };
-  if (["computer.snapshot", "browser.snapshot", "browser.wait", "browser.artifact"].includes(method)) return targetScheduling(request, "read");
+  if (["computer.snapshot", "browser.snapshot", "browser.popup_region", "browser.wait", "browser.artifact"].includes(method)) return targetScheduling(request, "read");
   if (["browser.action", "browser.navigate", "browser.history", "browser.dialog", "browser.upload"].includes(method)) {
     return targetScheduling(request, "mutation");
   }

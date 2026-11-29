@@ -321,6 +321,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controlle
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-permissions.mjs /opt/chariox-slice/browser-controller-permissions.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-snapshot.mjs /opt/chariox-slice/browser-controller-snapshot.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller.mjs /opt/chariox-slice/browser-controller.mjs
+COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-room-card-region.mjs /opt/chariox-slice/browser-controller-room-card-region.mjs
 COPY --chown=slice:slice apps/browser-session-import/chrome-cookie-batch.mjs /opt/chariox-slice/browser-session-import/chrome-cookie-batch.mjs
 COPY --chown=slice:slice apps/browser-session-import/controller-cookie-import.mjs /opt/chariox-slice/browser-session-import/controller-cookie-import.mjs
 COPY --chown=slice:slice apps/browser-session-import/cookie-import-completion.mjs /opt/chariox-slice/browser-session-import/cookie-import-completion.mjs
@@ -374,6 +375,7 @@ RUN chmod +x /opt/chariox-slice/browser-cdp.mjs \
     /opt/chariox-slice/browser-controller-permissions.mjs \
     /opt/chariox-slice/browser-controller-snapshot.mjs \
     /opt/chariox-slice/browser-controller.mjs \
+    /opt/chariox-slice/browser-controller-room-card-region.mjs \
     /opt/chariox-slice/managed-provider-isolation-probe.mjs \
     /opt/chariox-slice/managed-provider-isolation-probe-wrapper.sh \
     /opt/chariox-slice/provider-port-bridge.mjs \
