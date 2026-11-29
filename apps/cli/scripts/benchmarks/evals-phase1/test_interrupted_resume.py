@@ -182,6 +182,29 @@ class InterruptedResumeTests(unittest.TestCase):
                     resume_interrupted_campaign(campaign, self.identity, self.output)
                 self.assertEqual(campaign, original)
 
+    def test_every_retained_row_requires_a_finite_nonnegative_duration(self):
+        missing = object()
+        for group in ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts']:
+            official = self.official if group == 'tasks' else self.archived_result(group)
+            Path(self.scored['official_result']).write_text(json.dumps(official))
+            for duration in [missing, None, -1, float('inf'), float('-inf'), float('nan'), '1', True]:
+                with self.subTest(group=group, duration=duration):
+                    campaign = {**copy.deepcopy(self.campaign), 'tasks': [], group: [copy.deepcopy(self.scored)]}
+                    if duration is missing:
+                        campaign[group][0].pop('wall_time_seconds')
+                    else:
+                        campaign[group][0]['wall_time_seconds'] = duration
+                    original = copy.deepcopy(campaign)
+                    with self.assertRaises(ValueError):
+                        resume_interrupted_campaign(campaign, self.identity, self.output)
+                    self.assertEqual(campaign, original)
+            for duration in [0, 1.25]:
+                with self.subTest(group=group, duration=duration):
+                    campaign = {**copy.deepcopy(self.campaign), 'tasks': [], group: [copy.deepcopy(self.scored)]}
+                    campaign[group][0]['wall_time_seconds'] = duration
+                    resumed = resume_interrupted_campaign(campaign, self.identity, self.output)
+                    self.assertEqual(resumed[group][0]['wall_time_seconds'], duration)
+
     def test_retained_tasks_require_nonempty_runtime_metadata_before_mutation(self):
         for agent_result in [None, {}, {'metadata': {}}, {'metadata': {'chariox': None}},
                              {'metadata': {'chariox': {}}}]:

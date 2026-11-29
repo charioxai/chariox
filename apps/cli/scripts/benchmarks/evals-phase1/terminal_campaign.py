@@ -118,12 +118,13 @@ def resume_interrupted_campaign(campaign, identity, output):
                     or any(r.get('removed_containers') or r.get('retained_volumes')
                            for r in cleanup.get('manual_settlement', []))):
                 raise ValueError('recorded task cleanup is incomplete')
+            wall = item.get('wall_time_seconds')
+            if type(wall) not in (int, float) or not math.isfinite(wall) or wall < 0:
+                raise ValueError('recorded job duration is missing or invalid')
             if kind == 'tasks':
                 reward = ((official.get('verifier_result') or {}).get('rewards') or {}).get('reward')
-                wall = item.get('wall_time_seconds')
                 if (not settled_measurement(metadata) or metadata.get('cleanup_complete') is not True
-                        or official.get('exception_info') or type(reward) not in (int, float) or not math.isfinite(reward)
-                        or type(wall) not in (int, float) or not math.isfinite(wall) or wall < 0):
+                        or official.get('exception_info') or type(reward) not in (int, float) or not math.isfinite(reward)):
                     raise ValueError('recorded task is not settled and reportable')
             elif not {'admission_attempts': admissible_admission, 'quota_attempts': admissible_quota,
                       'setup_attempts': admissible_setup}[kind](official, metadata, item, campaign):
