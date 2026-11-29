@@ -1011,12 +1011,52 @@ fn assert_leased_usage_model(provider: &str, selected_model: &str, accounted_mod
         completions[0].home_prompt_id = Some(second.id().into());
         completions[0].message_id = "second-usage-completion".into();
     }
-    RemoteLeaseRuntime::new(&mut app)
+    let before_second_projection =
+        crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
+            .unwrap();
+    assert_eq!(
+        app.agents()
+            .get_agent(agent.id())
+            .unwrap()
+            .remote_execution()
+            .unwrap()
+            .active_worker_provider_run_id,
+        None
+    );
+    let refused = RemoteLeaseRuntime::new(&mut app)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            second_event.clone(),
+        )
+        .unwrap();
+    assert!(
+        !refused.accepted,
+        "a completed run must be admitted for the next prompt"
+    );
+    assert_eq!(
+        crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
+            .unwrap(),
+        before_second_projection
+    );
+    assert_eq!(
+        app.prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+            .unwrap()
+            .unwrap()
+            .id(),
+        second.id()
+    );
+    // This projection fixture models the dispatch acknowledgement separately:
+    // completion retired the previous admission, even when the worker reuses its run.
+    app.agents()
+        .set_remote_execution_active_worker_provider_run_id(agent.id(), Some("worker-run".into()))
+        .expect("second dispatch acknowledgement binds its worker run");
+    let accepted = RemoteLeaseRuntime::new(&mut app)
         .project_remote_runtime_projection(
             crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
             second_event,
         )
         .unwrap();
+    assert!(accepted.accepted);
     let second_report =
         crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
             .unwrap();
