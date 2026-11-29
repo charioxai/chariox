@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -194,6 +194,58 @@ test('concurrent saves within one owner retain the latest complete frame state',
     const second=host.save();
     await Promise.all([first,second]);
     assert.deepEqual(JSON.parse(await readFile(roomFile(state_path),'utf8')),[...host.cardFrames]);
+    disposeRoomCardRegions(browser);
+  });
+});
+
+test('failed first registry read or parse retries on the same controller while retaining its Room authority', async () => {
+  for (const fault of ['read','parse']) await withRegistry(async state_path => {
+    const registry = roomFile(state_path), browser = noDomBrowser();
+    if (fault === 'read') await mkdir(registry);
+    else await writeFile(registry, '{invalid-json');
+    await assert.rejects(releaseRoomCardRegion(browser,{...retained(),state_path}),
+      error => fault === 'read' ? error.code === 'EISDIR' : error instanceof SyntaxError);
+    const owner = browser.roomCardRegionInitialization;
+    assert.equal(owner.scope,scope);
+    assert.equal(browser.roomCardRegionHost,undefined);
+    await assert.rejects(releaseRoomCardRegion(browser,{session_id:'wrong-room',state_path,request:retained().request}),
+      error=>error.code==='user_domain_foreign_owner');
+    if (fault === 'read') await rm(registry,{recursive:true});
+    await writeFile(registry,JSON.stringify([[key,frame('room-tab')]]));
+    assert.deepEqual(await releaseRoomCardRegion(browser,{...retained(),state_path}),{released:true});
+    assert.equal(browser.roomCardRegionInitialization,owner,'successful retry retains the admitted Room owner');
+    assert.deepEqual(JSON.parse(await readFile(registry,'utf8')),[]);
+    assert.equal(browser.reads,0);
+    disposeRoomCardRegions(browser);
+  });
+});
+
+// Deferred rejected attempts model only promise settlement order; the owner and
+// host are initialized/replaced through the real adapter and filesystem above.
+test('late rejected initialization cannot erase a replacement owner or a newer attempt on the same owner', async () => {
+  for (const replacement of ['owner','attempt']) await withRegistry(async state_path => {
+    const browser=noDomBrowser(),load=()=>releaseRoomCardRegion(browser,{...retained(),state_path});
+    await load();
+    const oldOwner=browser.roomCardRegionInitialization,original=oldOwner.promise;
+    let reject;
+    const stale=new Promise((_,fail)=>{reject=fail;});
+    oldOwner.promise=stale;
+    const error=new Error('retired initialization read failed');
+    const rejected=assert.rejects(load(),actual=>actual===error);
+    if (replacement === 'owner') {
+      disposeRoomCardRegions(browser);
+      await load();
+      assert.notEqual(browser.roomCardRegionInitialization,oldOwner);
+    } else oldOwner.promise=original;
+    const current=browser.roomCardRegionInitialization,currentAttempt=current.promise,host=browser.roomCardRegionHost;
+    reject(error);
+    await rejected;
+    if (replacement === 'owner') assert.equal(oldOwner.promise,stale,'a retired owner attempt is not cleared');
+    assert.equal(browser.roomCardRegionInitialization,current);
+    assert.equal(current.promise,currentAttempt,'late rejection preserves the current attempt');
+    assert.equal(browser.roomCardRegionHost,host);
+    assert.deepEqual(await load(),{released:true});
+    assert.equal(browser.reads,0);
     disposeRoomCardRegions(browser);
   });
 });
