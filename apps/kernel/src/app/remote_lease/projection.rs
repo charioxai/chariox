@@ -2190,21 +2190,7 @@ mod explicit_completion_tests {
             )
             .unwrap();
         assert_eq!(settled.completed.id(), backing_prompt_id);
-        let completed_at = app
-            .leased_agents
-            .get(&leased.id)
-            .unwrap()
-            .active_home_prompt_started_at_ms
-            .unwrap()
-            .saturating_add(1);
-        app.terminal_mut().record_assistant_message_completion(
-            &leased.backing_session_id,
-            "completed-successor",
-            Some(&leased.backing_agent_id),
-            vec![leased.backing_attachment_id.clone()],
-            "successor-completed",
-            completed_at,
-        );
+        // The stub's public prompt settlement emits the completion to replay.
         let first = RemoteLeaseRuntime::new(&mut app)
             .drain_leased_runtime_projection_with_recovery(&leased.id, &predecessor, false, true)
             .unwrap()
@@ -2215,7 +2201,11 @@ mod explicit_completion_tests {
             ..
         } = first.1;
         assert_eq!(provider_run_id, "completed-successor");
-        assert_eq!(completions.len(), 1);
+        assert_eq!(completions.len(), 1, "{completions:?}");
+        assert_eq!(
+            completions[0].message_id,
+            format!("prompt-complete:{backing_prompt_id}")
+        );
         assert_eq!(
             completions[0].home_prompt_id.as_deref(),
             Some("home-successor-prompt")
@@ -2238,7 +2228,8 @@ mod explicit_completion_tests {
         } = repeated.1;
         assert_eq!(provider_run_id, "completed-successor");
         assert_eq!(replayed, completions);
-        let mut wrong_lease = app.leased_agents.get(&leased.id).unwrap().clone();
+        let settled_lease = app.leased_agents.get(&leased.id).unwrap().clone();
+        let mut wrong_lease = settled_lease.clone();
         wrong_lease.lease_id = "another-lease".into();
         assert_eq!(
             RemoteLeaseRuntime::new(&mut app).successor_provider_run_id(&wrong_lease, &predecessor),
@@ -2247,7 +2238,7 @@ mod explicit_completion_tests {
         );
         assert_eq!(
             RemoteLeaseRuntime::new(&mut app)
-                .successor_provider_run_id(&wrong_lease, "unrelated-run"),
+                .successor_provider_run_id(&settled_lease, "unrelated-run"),
             "unrelated-run",
             "a different request cannot reuse the completion"
         );
