@@ -44,6 +44,11 @@ pub fn submit_codex_prompt(
         .working_directory()
         .map(|path| path.to_string_lossy().to_string());
     let model = normalize_codex_model(run.model());
+    if !envelope.steering {
+        // A different turn selection needs new provider confirmation, even if
+        // a later prompt switches back to the earlier requested alias.
+        state.retain_reported_model_for(model.as_deref());
+    }
     let effort = normalize_variant(run.variant());
     let existing_thread = state.thread_ready() || state.pending_thread_id().is_some();
     if let Err(error) = ensure_codex_thread_ready(
@@ -202,6 +207,7 @@ fn ensure_codex_thread_ready(
         };
         match result {
             Ok(thread) => {
+                state.note_reported_model(model, &thread.model);
                 state.mark_thread_ready(thread.thread.id);
                 return Ok(());
             }

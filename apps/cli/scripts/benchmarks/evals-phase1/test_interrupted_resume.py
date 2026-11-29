@@ -1,5 +1,6 @@
 """MP-08 / MP-10 / MP-11: a runner interruption before any new Harbor job resumes without retrying scored work."""
 import copy
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,8 +16,13 @@ class InterruptedResumeTests(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.output = Path(self.scratch.name)
         (self.output / 'jobs' / 'scored-job' / 'trial').mkdir(parents=True)
-        self.identity = {'source_commit': 'source', 'task_ids': ['scored', 'next']}
-        (self.output / 'jobs/scored-job/trial/result.json').write_text('{}')
+        self.identity = {'source_commit': 'source', 'kernel_sha256': 'kernel', 'task_ids': ['scored', 'next']}
+        self.official = {
+            'task_name': 'tasks/scored', 'agent_info': {'version': 'source'},
+            'agent_result': {'metadata': {'chariox': {'source_commit': 'source', 'kernel_sha256': 'kernel'}}},
+            'verifier_result': {'rewards': {'reward': 1}},
+        }
+        (self.output / 'jobs/scored-job/trial/result.json').write_text(json.dumps(self.official))
         self.scored = {'task_id': 'scored', 'official_result': str(self.output / 'jobs/scored-job/trial/result.json')}
         self.campaign = {**self.identity, 'status': 'blocked', 'failure_kind': 'RuntimeError', 'finished_at': 10,
                          'tasks': [self.scored]}
@@ -65,6 +71,42 @@ class InterruptedResumeTests(unittest.TestCase):
         original=copy.deepcopy(self.campaign)
         with self.assertRaises(ValueError):resume_interrupted_campaign(self.campaign,self.identity,self.output)
         self.assertEqual(self.campaign,original)
+
+    def test_empty_or_swapped_recorded_result_refuses_before_mutation(self):
+        for official in [{}, {**self.official, 'task_name': 'tasks/next'},
+                         {**self.official, 'agent_info': {'version': 'other'}}]:
+            with self.subTest(official=official):
+                Path(self.scored['official_result']).write_text(json.dumps(official))
+                campaign = copy.deepcopy(self.campaign)
+                original = copy.deepcopy(campaign)
+                with self.assertRaises(ValueError):
+                    resume_interrupted_campaign(campaign, self.identity, self.output)
+                self.assertEqual(campaign, original)
+
+    def test_recorded_runtime_identity_refuses_before_mutation(self):
+        for field in ['source_commit', 'kernel_sha256']:
+            with self.subTest(field=field):
+                official = copy.deepcopy(self.official)
+                official['agent_result']['metadata']['chariox'][field] = 'other'
+                Path(self.scored['official_result']).write_text(json.dumps(official))
+                campaign = copy.deepcopy(self.campaign)
+                original = copy.deepcopy(campaign)
+                with self.assertRaises(ValueError):
+                    resume_interrupted_campaign(campaign, self.identity, self.output)
+                self.assertEqual(campaign, original)
+
+    def test_every_recorded_attempt_checks_task_identity_before_mutation(self):
+        for group in ['admission_attempts', 'quota_attempts', 'setup_attempts']:
+            with self.subTest(group=group):
+                campaign = {**copy.deepcopy(self.campaign), 'tasks': [], group: [self.scored]}
+                Path(self.scored['official_result']).write_text(json.dumps(self.official))
+                resumed = resume_interrupted_campaign(copy.deepcopy(campaign), self.identity, self.output)
+                self.assertEqual(resumed[group], [self.scored])
+                Path(self.scored['official_result']).write_text(json.dumps({**self.official, 'task_name': 'tasks/next'}))
+                original = copy.deepcopy(campaign)
+                with self.assertRaises(ValueError):
+                    resume_interrupted_campaign(campaign, self.identity, self.output)
+                self.assertEqual(campaign, original)
 
     def test_reserve_stops_only_started_harbor_job(self):
         low = {'mem_available_bytes': 7 * GIB, 'root_free_bytes': 80 * GIB}

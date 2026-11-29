@@ -85,15 +85,24 @@ def resume_interrupted_campaign(campaign, identity, output):
     if (any(campaign.get(k) != v for k, v in identity.items()) or campaign.get('status') != 'blocked'
             or not campaign.get('failure_kind') or 'first_failing_task' in campaign):
         raise ValueError('MP-08 / MP-10: interrupted campaign identity/status differs')
-    results = [Path(item['official_result']) for kind in
-               ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts'] for item in campaign.get(kind, [])]
+    entries = [item for kind in ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts']
+               for item in campaign.get(kind, [])]
+    results = [Path(item['official_result']) for item in entries]
     recorded = {path.relative_to(output / 'jobs').parts[0] for path in results}
-    for path in results:
+    for item, path in zip(entries, results):
         try:
-            if not path.is_file() or not isinstance(json.loads(path.read_text()), dict):
-                raise ValueError('recorded result is missing or is not an object')
-        except (OSError, ValueError) as error:
-            raise ValueError('MP-08 / MP-10: recorded Harbor result is unavailable: ' + str(path)) from error
+            official = json.loads(path.read_text())
+            if (not isinstance(official, dict)
+                    or official['task_name'].split('/')[-1] != item['task_id']
+                    or item['task_id'] not in campaign['task_ids']
+                    or official['agent_info']['version'] != campaign['source_commit']):
+                raise ValueError('recorded task or source identity differs')
+            metadata = ((official.get('agent_result') or {}).get('metadata') or {}).get('chariox') or {}
+            if metadata and (metadata['source_commit'] != campaign['source_commit']
+                             or metadata['kernel_sha256'] != campaign['kernel_sha256']):
+                raise ValueError('recorded runtime artifact differs')
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise ValueError('MP-08 / MP-10: recorded Harbor result is unavailable or has invalid identity: ' + str(path)) from error
     jobs = output / 'jobs'
     if not jobs.exists() and recorded:
         raise ValueError('MP-08 / MP-10: recorded Harbor job evidence is missing')
