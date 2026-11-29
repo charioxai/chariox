@@ -15,6 +15,9 @@ pub enum CodexNotification {
         turn_id: String,
         notification: Box<CodexNotification>,
     },
+    ContextCompacted {
+        thread_id: String,
+    },
     AgentMessageDelta {
         item_id: String,
         delta: String,
@@ -162,9 +165,20 @@ pub(super) fn parse_notification(message: JsonRpcMessage) -> Option<CodexNotific
         "item/started" => Some(CodexNotification::ItemStarted {
             item: params.get("item").cloned().unwrap_or(Value::Null),
         }),
-        "item/completed" => Some(CodexNotification::ItemCompleted {
-            item: params.get("item").cloned().unwrap_or(Value::Null),
-        }),
+        "item/completed" => {
+            let item = params.get("item").cloned().unwrap_or(Value::Null);
+            match (
+                item.get("type").and_then(Value::as_str),
+                params.get("threadId").and_then(Value::as_str),
+            ) {
+                (Some("contextCompaction"), Some(thread_id)) if !thread_id.is_empty() => {
+                    Some(CodexNotification::ContextCompacted {
+                        thread_id: thread_id.to_string(),
+                    })
+                }
+                _ => Some(CodexNotification::ItemCompleted { item }),
+            }
+        }
         "codex/event/exec_command_begin" => {
             let msg = params.get("msg").unwrap_or(&Value::Null);
             Some(CodexNotification::ExecCommandStarted {
@@ -400,6 +414,7 @@ pub(super) fn parse_notification(message: JsonRpcMessage) -> Option<CodexNotific
             | CodexNotification::TurnCompleted { .. }
             | CodexNotification::TaskComplete { .. }
             | CodexNotification::TokenUsageUpdated { .. }
+            | CodexNotification::ContextCompacted { .. }
             | CodexNotification::AccountRateLimitsUpdated { .. },
             _,
         )

@@ -34,6 +34,7 @@ pub fn abort_codex_turn(
                 json!({"provider_run_id":provider_run_id,"error":error.to_string()}),
             );
         }
+        state.observe_buffered_context_compactions();
         state.tool_snapshots = Default::default();
         return Ok(());
     };
@@ -88,6 +89,7 @@ pub fn abort_codex_turn(
                 if reconciliation.reconcile(state) != InterruptDecision::Settled {
                     continue;
                 }
+                state.observe_buffered_context_compactions();
                 note_codex_turn_interrupt_accepted(
                     &mut state.active_turn_id,
                     &mut state.turn_tracker,
