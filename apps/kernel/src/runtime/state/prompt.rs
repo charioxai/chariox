@@ -314,7 +314,9 @@ impl KernelRuntimeOwnedState {
             })?;
 
         let completed =
-            if settlement_status == crate::git_observer::CompletedTurnSettlementStatus::Failed {
+            if matches!(settlement_status,
+                crate::git_observer::CompletedTurnSettlementStatus::Failed
+                | crate::git_observer::CompletedTurnSettlementStatus::Cancelled) {
                 self.prompt_state_owner.fail_active_prompt_if_matches(
                     &session,
                     agent_id,

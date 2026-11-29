@@ -1979,17 +1979,24 @@ async fn a_final_history_flush_cannot_be_overtaken_by_the_last_publication() {
         .await;
 }
 
+#[tokio::test]
+async fn a_provider_reported_cancel_during_stop_keeps_the_physical_owner() {
+    assert_tool_updates_received_during_cleanup(CancellationOutputBoundary::ProviderCancelled).await;
+}
+
 enum CancellationOutputBoundary {
     Applied,
     Mailbox,
     Claimed,
     TerminalFailure,
+    ProviderCancelled,
     FinalFlushInterleaving,
 }
 
 async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBoundary) {
     let queued = matches!(mode, CancellationOutputBoundary::Mailbox);
-    let terminal_failure = matches!(mode, CancellationOutputBoundary::TerminalFailure);
+    let provider_cancelled = matches!(mode, CancellationOutputBoundary::ProviderCancelled);
+    let terminal_failure = matches!(mode, CancellationOutputBoundary::TerminalFailure) || provider_cancelled;
     let final_flush = matches!(mode, CancellationOutputBoundary::FinalFlushInterleaving);
     let claimed =
         matches!(mode, CancellationOutputBoundary::Claimed) || terminal_failure || final_flush;
@@ -2097,7 +2104,7 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
     if claimed {
         let mut batch = crate::provider::ProviderPromptSignalBatch {
             terminal_failure: terminal_failure
-                .then(|| "provider runtime stopped during cancellation".into()),
+                .then(|| if provider_cancelled { "message_aborted".into() } else { "provider runtime stopped during cancellation".into() }),
             explicit_provider_error: terminal_failure,
             chunks: vec![
                 crate::provider::ProviderPromptChunk {

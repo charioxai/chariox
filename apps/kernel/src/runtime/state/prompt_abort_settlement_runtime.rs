@@ -70,10 +70,10 @@ impl KernelRuntimeState {
         owned
             .structured_output_records
             .stop_polling(&dispatch.provider_run_id);
-        for finished in owned
-            .provider_store
+        let mut received = owned.provider_store
             .drain_finished_structured_output_poll_jobs_for_run(&dispatch.provider_run_id)
-        {
+            .into_iter();
+        while let Some(finished) = received.next() {
             let mut publication = finished.publication;
             let prompt_identity = finished.prompt_identity;
             let prompt = match &prompt_identity {
@@ -130,27 +130,21 @@ impl KernelRuntimeState {
             }
             .await;
             if let Err(error) = applied {
-                if crate::durable_state::is_retryable_durable_write_error(&error) {
-                    if matches!(
+                // Keep the failed batch and every unvisited batch owned through
+                // retry, including their exact prompt and publication claims.
+                if matches!(prompt_identity, crate::provider::ProviderOutputPromptIdentity::InFlightPoll) {
+                    owned.structured_output_records.mark_poll_enqueued(
+                        &dispatch.provider_run_id, Some(dispatch.prompt_id.clone()));
+                }
+                owned.provider_store.schedule_finished_structured_output_poll_retry(
+                    crate::provider::FinishedProviderOutputPollJob {
                         prompt_identity,
-                        crate::provider::ProviderOutputPromptIdentity::InFlightPoll
-                    ) {
-                        owned.structured_output_records.mark_poll_enqueued(
-                            &dispatch.provider_run_id,
-                            Some(dispatch.prompt_id.clone()),
-                        );
-                    }
-                    owned
-                        .provider_store
-                        .schedule_finished_structured_output_poll_retry(
-                            crate::provider::FinishedProviderOutputPollJob {
-                                prompt_identity,
-                                provider_run_id: dispatch.provider_run_id.clone(),
-                                result: Ok(Some(retry)),
-                                publication,
-                                settlement_retry_attempt: finished.settlement_retry_attempt,
-                            },
-                        );
+                        provider_run_id: dispatch.provider_run_id.clone(),
+                        result: Ok(Some(retry)), publication,
+                        settlement_retry_attempt: finished.settlement_retry_attempt,
+                    });
+                for pending in received {
+                    owned.provider_store.schedule_finished_structured_output_poll_retry(pending);
                 }
                 return Err(error);
             }
