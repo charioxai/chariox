@@ -42,7 +42,7 @@ def archive_unsettled_attempt(result, prediction, workspace=None, base_commit=No
     archive.mkdir(parents=True,mode=0o700)
     for path in [result.with_suffix('.evidence'),result.with_suffix('.runner.log'),prediction,result]:
         if path.exists():path.rename(archive/path.name)
-    if workspace is not None and workspace.exists() and ('prompt_id' in measurement or not unchanged_workspace(workspace, base_commit)):
+    if workspace is not None and workspace.exists() and (measurement.get('prompt_id') or not unchanged_workspace(workspace, base_commit)):
         # Unscored solver edits stay inspectable; the retry starts from a fresh pinned checkout.
         target=workspace.parent/'unsettled-attempts'/archive.name
         if target != archive:
