@@ -1379,7 +1379,6 @@ mod tests {
 
     #[test]
     fn public_auth_status_has_registered_presentation_on_every_input_phase() {
-        let store = ProviderLoginProcessStore::default();
         for (index, (operation, prompt, card_type)) in [
             (
                 ProviderAuthProcessOperation::Login,
@@ -1410,6 +1409,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let store = ProviderLoginProcessStore::default();
             let id = format!("status-{index}");
             let mut login = record("owner-a", &id);
             login.operation = operation;
