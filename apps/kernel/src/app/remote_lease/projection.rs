@@ -131,6 +131,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })?;
         // A relaunch after a provider sign-in retains the home turn on a successor run; the home
         // still names the ended one, so answer for the run that now carries the turn.
+        let requested_provider_run_id = provider_run_id;
         let provider_run_id = self.successor_provider_run_id(&leased_agent, provider_run_id);
         let provider_run_id = provider_run_id.as_str();
         let home_prompt_id = leased_agent.active_home_prompt_id.clone().or_else(|| {
@@ -354,8 +355,31 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .worker_prompt_receipts
                 .get(&leased_agent.id, home)
                 .filter(|record| {
-                    record.receipt.execution_lease_id == leased_agent.lease_id
-                        && record.receipt.worker_provider_run_id.as_deref() == Some(provider_run_id)
+                    if record.receipt.execution_lease_id != leased_agent.lease_id {
+                        return false;
+                    }
+                    if record.receipt.worker_provider_run_id.as_deref() == Some(provider_run_id) {
+                        return true;
+                    }
+                    // Admission retains the original run even when a successor
+                    // completes the same home turn and backing prompt.
+                    if record.receipt.phase
+                        != crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
+                        || record.receipt.worker_provider_run_id.as_deref()
+                            != Some(requested_provider_run_id)
+                    {
+                        return false;
+                    }
+                    let owns_run = |id: &str| {
+                        self.app.providers.get_run(id).ok().filter(|run| {
+                            run.session_id() == leased_agent.backing_session_id
+                                && run.agent_instance_id()
+                                    == Some(leased_agent.backing_agent_id.as_str())
+                        })
+                    };
+                    owns_run(requested_provider_run_id)
+                        .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
+                        && owns_run(provider_run_id).is_some()
                 })
                 .and_then(|record| record.backing_prompt_id.clone())
         });
@@ -2135,6 +2159,16 @@ mod explicit_completion_tests {
             .submit_leased_prompt(&leased.id, "complete after provider sign-in", Vec::new())
             .unwrap();
         assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+        let backing_prompt_id = app
+            .prompt_owner_active_prompt_for_agent_snapshot(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+            )
+            .unwrap()
+            .unwrap()
+            .id()
+            .to_string();
+        assert_ne!(backing_prompt_id, "home-successor-prompt");
         correlate_home_prompt(&mut app, &leased, &predecessor, "home-successor-prompt");
         let mut ended = app.providers.get_run(&predecessor).unwrap();
         ended.mark_ended();
@@ -2149,12 +2183,13 @@ mod explicit_completion_tests {
         );
         successor.mark_ended();
         app.providers_mut().insert_run_for_test(successor);
-        app.complete_active_prompt(
+        let settled = app.complete_active_prompt(
             &leased.backing_session_id,
             &leased.backing_agent_id,
             Some("completed-successor"),
         )
         .unwrap();
+        assert_eq!(settled.completed.id(), backing_prompt_id);
         let completed_at = app
             .leased_agents
             .get(&leased.id)
