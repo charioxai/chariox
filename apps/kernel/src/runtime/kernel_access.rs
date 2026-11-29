@@ -328,7 +328,7 @@ impl Refusal {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::HumanOnly => "Only the person can do this, in a Chariox terminal: payments and secrets stay with them. Ask them.",
-            Self::NotCovered => "This process has no access. Only the agent you approved, and the programs it starts, are covered. To cover this process, run `chariox access cover --pid <its pid>` from the approved agent's shell (for a background process, right after starting it); to get access for a new agent, run `chariox access request --until-exit`.",
+            Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost.",
             Self::Ended => "Access ended. Run `chariox access request --no-wait` if you still need access.",
             Self::EndedExpired => "Access expired. Run `chariox access request --no-wait` to continue.",
             Self::EndedHolderExited => "Access ended when its program exited. Run `chariox access request --no-wait` from the current program.",
