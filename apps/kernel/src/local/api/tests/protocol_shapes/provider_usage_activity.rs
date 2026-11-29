@@ -377,8 +377,8 @@ fn local_daemon_protocol_provider_run_usage_shape_is_versioned() {
     );
     provider_run.set_usage(ProviderRunTokenUsage {
         accounting: None,
-            turn_accounting: None,
-            total_tokens: Some(42_100),
+        turn_accounting: None,
+        total_tokens: Some(42_100),
         last_tokens: Some(8_900),
         context_tokens: Some(8_900),
         context_window: Some(128_000),

@@ -18,9 +18,9 @@ pub(crate) mod leased_projection;
 mod operational_archive;
 mod operational_legacy_import;
 mod operational_query;
-mod operational_usage;
 mod operational_retention;
 mod operational_session;
+mod operational_usage;
 mod session_log;
 
 pub use operational_archive::HistoryArchiveOutboxItem;
