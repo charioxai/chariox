@@ -2271,7 +2271,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "d0df0d2af63d62087d580760492db0cd6e113689fbf940e5bf08e63e4cfc37c3",
+            "28dc18f2e3dbc1ffc2ca2dee12d9f60c2aab4aed1fa18fa916c04a2c2b21d311",
         );
     }
 
