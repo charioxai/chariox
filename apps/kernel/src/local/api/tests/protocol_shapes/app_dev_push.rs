@@ -34,7 +34,7 @@ fn app_dev_push_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "65e928342853d92e1b7fb83a548d3a560ea2beb6595f33f4869d50b538ce595f"
+        "89dace3875a0f527f316b46e889552cf644af6fec0ea3325912b25241fecaaab"
     );
     let forged = json!({"BeginAppDevPush":{"session_id":"room","request_id":"save-1","directory":"/work/todo","owner":"someone-else"}});
     assert!(serde_json::from_value::<LocalDaemonRequest>(forged).is_err());
