@@ -58,6 +58,7 @@ pub struct CodexRuntimeState {
     pub(super) turn_tracker: CodexTurnTracker,
     pub(super) usage_tracker: super::model_usage::CodexUsageTracker,
     pub(super) selected_model: Option<String>,
+    pub(super) delivered_hidden_base: Option<String>,
     pub(super) authoritative_backfill_gate: CodexAuthoritativeBackfillGate,
     pub(super) text_items: BTreeMap<String, CodexTextTranscriptState>,
     pub(super) tool_items: BTreeMap<String, CodexToolTranscriptState>,
@@ -137,6 +138,7 @@ impl CodexRuntimeState {
             turn_tracker: CodexTurnTracker::default(),
             usage_tracker: Default::default(),
             selected_model: None,
+            delivered_hidden_base: None,
             authoritative_backfill_gate: CodexAuthoritativeBackfillGate::default(),
             text_items: BTreeMap::new(),
             tool_items: BTreeMap::new(),
@@ -217,6 +219,7 @@ impl CodexRuntimeState {
     }
 
     pub(super) fn mark_thread_ready(&mut self, thread_id: impl Into<String>) {
+        self.delivered_hidden_base = None;
         self.thread_id = thread_id.into();
         self.thread_ready = true;
     }
