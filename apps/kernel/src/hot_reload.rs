@@ -1196,10 +1196,75 @@ static ADMISSION_CLOSED: std::sync::RwLock<bool> = std::sync::RwLock::new(false)
 const ADMISSION_CLOSED_REASON: &str =
     "the kernel is preparing a planned reload; try again in a moment";
 
-/// Held by a command while it registers its work, so a closing reload sees it.
-pub(crate) fn admit_provider_work(
-) -> Result<std::sync::RwLockReadGuard<'static, bool>, &'static str> {
-    admit_into(&ADMISSION_CLOSED)
+thread_local! {
+    /// Admissions this thread holds: a command admitted once (a queued prompt from its promotion
+    /// to its submit) is not asked again, which with a reload waiting to close would deadlock.
+    static ADMITTED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Held by a command while it registers its work, so a closing reload sees it. Never hold it
+/// across an await: it is a read lock the reload's close waits for.
+pub(crate) struct ProviderWorkAdmission {
+    _guard: Option<std::sync::RwLockReadGuard<'static, bool>>,
+}
+
+impl Drop for ProviderWorkAdmission {
+    fn drop(&mut self) {
+        ADMITTED_HERE.with(|count| count.set(count.get() - 1));
+    }
+}
+
+pub(crate) fn admit_provider_work() -> Result<ProviderWorkAdmission, &'static str> {
+    let guard = if ADMITTED_HERE.with(std::cell::Cell::get) > 0 {
+        None
+    } else {
+        Some(admit_into(&ADMISSION_CLOSED)?)
+    };
+    ADMITTED_HERE.with(|count| count.set(count.get() + 1));
+    Ok(ProviderWorkAdmission { _guard: guard })
+}
+
+/// Agents whose queued prompt waits because a reload closed admission when their turn ended.
+/// A reload that commits leaves them to the next kernel, which starts idle agents' queues; one
+/// that opens admission again starts them here.
+static HELD_FOR_RELOAD: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+type HeldQueues = Box<dyn Fn(Vec<(String, String)>) + Send + Sync>;
+static START_HELD_QUEUES: OnceLock<HeldQueues> = OnceLock::new();
+
+/// Set once by the runtime: how an agent's held queue is started again.
+pub(crate) fn start_held_queues_with(
+    start: impl Fn(Vec<(String, String)>) + Send + Sync + 'static,
+) {
+    let _ = START_HELD_QUEUES.set(Box::new(start));
+}
+
+/// A planned reload holding admission closed, until dropped.
+#[cfg(test)]
+pub(crate) struct ReloadAdmissionClosedForTests(());
+
+#[cfg(test)]
+impl ReloadAdmissionClosedForTests {
+    pub(crate) fn new() -> Self {
+        set_admission_closed(true);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReloadAdmissionClosedForTests {
+    fn drop(&mut self) {
+        set_admission_closed(false);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn queues_held_for_reload_for_tests() -> Vec<(String, String)> {
+    lock(&HELD_FOR_RELOAD).clone()
+}
+
+/// The agent's queued prompt waits for the reload's outcome instead of being refused.
+pub(crate) fn hold_queue_for_reload(session_id: &str, agent_id: &str) {
+    lock(&HELD_FOR_RELOAD).push((session_id.to_string(), agent_id.to_string()));
 }
 
 fn admit_into(
@@ -1222,6 +1287,19 @@ fn set_admission_closed(closed: bool) {
     // A new attempt starts clean; an opened gate is no longer committed.
     LATE_ABORTS.store(0, std::sync::atomic::Ordering::SeqCst);
     COMMITTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    if !closed {
+        start_held_queues();
+    }
+}
+
+fn start_held_queues() {
+    let held = std::mem::take(&mut *lock(&HELD_FOR_RELOAD));
+    if held.is_empty() {
+        return;
+    }
+    if let Some(start) = START_HELD_QUEUES.get() {
+        start(held);
+    }
 }
 
 /// Aborts admitted while the gate was closed and the reload not yet committed. An abort is never

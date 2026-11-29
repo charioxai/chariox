@@ -17,6 +17,8 @@ mod operation_lanes;
 #[cfg(test)]
 mod refusal_tests;
 mod runtime_slots;
+#[cfg(test)]
+mod safe_point_tests;
 mod worker;
 pub(crate) use command_execution::run_room_commands_on_fresh_claude;
 use finished_jobs::push_finished_output_poll;
@@ -201,6 +203,9 @@ impl ProviderRunActorMailbox {
         // A prompt or steer queued behind the worker is work too: it takes the runtime next.
         runs.extend(self.in_flight.prompt_io_in_flight_runs());
         runs.extend(self.in_flight.output_poll_in_flight_runs());
+        // A finished poll not yet published can still end the turn and start the queued prompt:
+        // that start would meet a closed admission and the queued prompt would be cancelled.
+        runs.extend(self.output_publications.pending_runs());
         runs.extend(self.in_flight.plan_publication_in_flight_runs());
         runs.sort();
         runs.dedup();
