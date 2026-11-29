@@ -408,18 +408,32 @@ impl KernelRuntimeState {
         let interaction_id =
             keyed_id.unwrap_or_else(|| format!("interaction-{:032x}", rand::random::<u128>()));
         let (view, anchor_hidden) = if let Some(view) = args.view.as_ref() {
-            if let Some(run) = provider_run {
-                self.user_domain_agent_authority(run)?;
+            if let Some(environment_id) = view.room_environment_id.as_deref() {
+                let (view, hidden) = self
+                    .resolve_room_popup_view(
+                        provider_run,
+                        session_id,
+                        agent_id,
+                        &interaction_id,
+                        environment_id,
+                        &view.browser_region,
+                    )
+                    .await?;
+                (Some(view), hidden)
+            } else {
+                if let Some(run) = provider_run {
+                    self.user_domain_agent_authority(run)?;
+                }
+                let (view, hidden) = self
+                    .resolve_popup_view_seen(
+                        session_id,
+                        agent_id,
+                        &interaction_id,
+                        &view.browser_region,
+                    )
+                    .await?;
+                (Some(view), hidden)
             }
-            let (view, hidden) = self
-                .resolve_popup_view_seen(
-                    session_id,
-                    agent_id,
-                    &interaction_id,
-                    &view.browser_region,
-                )
-                .await?;
-            (Some(view), hidden)
         } else {
             (None, false)
         };

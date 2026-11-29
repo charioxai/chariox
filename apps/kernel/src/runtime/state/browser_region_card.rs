@@ -1,7 +1,9 @@
 //! MP-08 / MP-09 / MP-10 / MP-11: the kernel owns a card's live browser crop.
 use super::*;
+mod room_browser;
 use crate::session::{RuntimeInteractionBrowserRegion, RuntimeInteractionView};
 use crate::transport::runtime_tools::RequestPopupBrowserRegionArgs;
+pub(in crate::runtime::state) use room_browser::{RoomPopupRegionReply, RoomPopupRegionRequest};
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -137,6 +139,11 @@ impl KernelRuntimeState {
         previous: Option<&RuntimeInteractionBrowserRegion>,
         app_confirmation: bool,
     ) -> Result<RegionObservation, DaemonError> {
+        if let Some(authority) = self.room_popup_authority(session_id, card_id) {
+            return self
+                .observe_bound_room_popup_region(&authority, card_id, target, previous, false)
+                .await;
+        }
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {
             return Err(region_error(
@@ -180,6 +187,17 @@ impl KernelRuntimeState {
         tab_id: &str,
         done_text: Option<&str>,
     ) -> Result<RegionObservation, DaemonError> {
+        if let Some(authority) = self.room_popup_authority(session_id, card_id) {
+            let target = RequestPopupBrowserRegionArgs {
+                tab_id: tab_id.into(),
+                reference: String::new(),
+                verification: None,
+                done_text: done_text.map(str::to_owned),
+            };
+            return self
+                .observe_bound_room_popup_region(&authority, card_id, &target, None, true)
+                .await;
+        }
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {
             return Err(region_error(
@@ -240,6 +258,7 @@ impl KernelRuntimeState {
             .map_err(|_| region_error("browser region observation is invalid"))?
         {
             RegionObservation::Present { region, .. } => Ok(RuntimeInteractionView {
+                room_browser: None,
                 browser_region: *region,
             }),
             RegionObservation::ConditionMet { reason }
@@ -253,7 +272,7 @@ impl KernelRuntimeState {
         card_id: &str,
         tab_id: &str,
     ) {
-        self.release_browser_region_card(agent_id, card_id, tab_id, true)
+        self.release_browser_region_card(agent_id, card_id, tab_id, true, None)
             .await;
     }
 
@@ -287,6 +306,7 @@ impl KernelRuntimeState {
                 anchor_hidden,
             } => Ok((
                 RuntimeInteractionView {
+                    room_browser: None,
                     browser_region: *region,
                 },
                 anchor_hidden,
@@ -330,6 +350,9 @@ impl KernelRuntimeState {
                     .clone();
                 let id = interaction.id().to_owned();
                 let app_confirmation = interaction.app_confirmation().is_some();
+                let room_browser = interaction
+                    .view()
+                    .and_then(|view| view.room_browser.clone());
                 if !self
                     .owned
                     .browser_region_cards
@@ -348,7 +371,13 @@ impl KernelRuntimeState {
                 tokio::spawn(async move {
                     state.follow_browser_region_card(&room, &watch.id).await;
                     state
-                        .release_browser_region_card(&agent, &watch.id, &tab, app_confirmation)
+                        .release_browser_region_card(
+                            &agent,
+                            &watch.id,
+                            &tab,
+                            app_confirmation,
+                            room_browser.as_ref(),
+                        )
                         .await;
                     drop(watch);
                 });
@@ -527,7 +556,11 @@ impl KernelRuntimeState {
                     tracing::debug!(interaction_id=%id, error=%crate::secret_redaction::redact_secrets(&error.to_string()), "browser card observation will retry");
                     // The controller is stopped after a restart: start it, then observe again.
                     if !app_confirmation && error.to_string().contains("browser_unavailable") {
-                        let started = self.start_card_browser(agent).await;
+                        let started = if let Some(authority) = &view.room_browser {
+                            self.recover_bound_room_popup_browser(authority).await
+                        } else {
+                            self.start_card_browser(agent).await
+                        };
                         if after_start_attempt(&mut failures, &started) == StartRecovery::GiveUp
                             && self
                                 .close_unavailable_browser_region_card(
@@ -629,7 +662,14 @@ impl KernelRuntimeState {
         card: &str,
         tab: &str,
         app_confirmation: bool,
+        room_browser: Option<&crate::session::RuntimeInteractionRoomBrowser>,
     ) {
+        if let Some(authority) = room_browser {
+            let _ = self
+                .release_bound_room_popup_region(authority, card, tab)
+                .await;
+            return;
+        }
         let Ok(agent_record) = self.owned.agent_store.get_agent(agent) else {
             return;
         };
@@ -687,9 +727,11 @@ impl KernelRuntimeOwnedState {
                 "browser card rebind changed its Tab or its proof",
             ));
         }
+        let room_browser = card.view().and_then(|view| view.room_browser.clone());
         session.update_active_interaction_view(
             id,
             RuntimeInteractionView {
+                room_browser,
                 browser_region: region,
             },
         );
@@ -732,9 +774,11 @@ impl KernelRuntimeOwnedState {
                 "browser card observation changed its document binding",
             ));
         }
+        let room_browser = card.view().and_then(|view| view.room_browser.clone());
         session.update_active_interaction_view(
             id,
             RuntimeInteractionView {
+                room_browser,
                 browser_region: region,
             },
         );

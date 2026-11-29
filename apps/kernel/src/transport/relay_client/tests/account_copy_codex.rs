@@ -767,6 +767,12 @@ exit 90
             .unwrap();
         }
         let logged_out = logged_out.unwrap();
+        assert!(
+            logged_out
+                .get("ProviderLoggedOut")
+                .is_some_and(serde_json::Value::is_object),
+            "the public logout must return ProviderLoggedOut: {logged_out}"
+        );
         assert_eq!(
             logged_out["ProviderLoggedOut"]["account_profile"],
             logout_profile.as_str(),
@@ -776,7 +782,7 @@ exit 90
         if end_everywhere {
             assert_eq!(
                 logged_out["ProviderLoggedOut"]["local_only"], false,
-                "explicit end-everywhere keeps ordinary provider logout even after source issuance"
+                "explicit end-everywhere keeps ordinary provider logout even after source issuance: {logged_out}"
             );
             assert!(source_home.join("revoked").exists());
             assert!(profiles
@@ -804,7 +810,10 @@ exit 90
                 .credential_is_shared("local", "codex", &profile.profile_id)
                 .unwrap());
         } else {
-            assert_eq!(logged_out["ProviderLoggedOut"]["local_only"], false);
+            assert_eq!(
+                logged_out["ProviderLoggedOut"]["local_only"], false,
+                "the ordinary logout must contain an explicit false field: {logged_out}"
+            );
             assert!(
                 source_home.join("revoked").exists(),
                 "sole-holder logout actually completes ordinary provider logout"

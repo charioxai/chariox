@@ -164,6 +164,9 @@ pub struct RequestPopupArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestPopupViewArgs {
+    /// Explicitly use this already-bound home Room environment, never a user-domain tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_environment_id: Option<String>,
     pub browser_region: RequestPopupBrowserRegionArgs,
 }
 
@@ -586,7 +589,7 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                     "idempotency_key": {"type": "string", "minLength": 1, "description": "With wait:false only. Retrying with the same key in this turn returns the same interaction_id with deduplicated:true. Reuse in a later turn opens a new card."},
                     "view": {
                         "type": "object", "required": ["browser_region"], "additionalProperties": false,
-                        "properties": {"browser_region": {
+                        "properties": {"room_environment_id": {"type":"string","minLength":1,"description":"Exact already-bound home Room environment; omitted uses user-domain browser."}, "browser_region": {
                             "type": "object", "required": ["tab_id", "ref"], "additionalProperties": false,
                             "properties": {"tab_id": {"type": "string", "minLength": 1}, "ref": {"type": "string", "minLength": 1},
                                 "done_text": {"type":"string","minLength":1,"maxLength":200,"description":"Short text not on the element yet that appears in it once the person's step is done (for example the name of the field that reveals the token); the card then closes by itself and you continue. Use it when the element does not disappear when the step is done and no verification applies."},

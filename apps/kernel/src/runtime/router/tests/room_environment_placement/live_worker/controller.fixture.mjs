@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { deflateSync, crc32 } from "node:zlib";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from 'node:vm';
 import { fixtureUploadBrowser } from "./upload-browser.fixture.mjs";
 
 const [directory, pidFile] = process.argv.slice(2);
@@ -178,6 +179,7 @@ const chromium = {
         executionContextId: sessionId === "worker-popup-session" ? 8 : 7,
       };
       case "Runtime.evaluate":
+        if (params.expression === 'document.baseURI') return { result: { value: state.url } };
         if (String(params.expression).includes("innerWidth")) return { result: { value: { width: 1280, height: 800 } } };
         return { result: { value:
         state.focusedTarget === (sessionId === "worker-popup-session" ? "worker-popup" : "worker-tab")
@@ -236,6 +238,20 @@ const chromium = {
         return { object: { objectId } };
       }
       case "Runtime.callFunctionOn": {
+        if (String(params.objectId).startsWith('card-resolver:')) return {result:{objectId:params.objectId.slice(14)}};
+        if (params.functionDeclaration.includes('function trackCardElement')) return {result:{objectId:`card-resolver:${params.objectId}`}};
+        // Only external page/CDP replies are synthetic. The production card geometry function runs unchanged.
+        if (params.functionDeclaration.includes('function watchBox') || params.functionDeclaration.includes("document.elementFromPoint")) {
+          const document = {querySelectorAll:()=>[],elementFromPoint:()=>null};
+          const node = {isConnected:true,ownerDocument:document,innerText:state.note,localName:'button',querySelector:()=>null,
+            getBoundingClientRect:()=>({left:10,top:20,right:110,bottom:50})};
+          const context = {document,innerWidth:1280,innerHeight:800,setTimeout,clearTimeout,
+            requestAnimationFrame:callback=>setTimeout(callback,5),cancelAnimationFrame:clearTimeout};
+          const value = await runInNewContext(`(${params.functionDeclaration})`,context).call(node,
+            params.arguments?.[0]?.value ?? null, params.arguments?.[1]?.value ?? null,
+            params.arguments?.[2]?.objectId ? ()=>node : undefined);
+          return {result:{value:JSON.parse(JSON.stringify(value))}};
+        }
         if (!["worker-save", "worker-note", "worker-shadow", "worker-frame"].includes(params.objectId)) throw new Error("wrong worker object");
         if (params.functionDeclaration.includes('return "detached"') && params.functionDeclaration.includes('this.type')) {
           if (existsSync(join(dirname(pidFile), "hold-upload"))) {

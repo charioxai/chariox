@@ -420,7 +420,7 @@ pub enum LocalDaemonResponse {
         provider: String,
         account_profile: String,
         /// The login is shared with other machines, so only this machine's copy was removed.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(default)]
         local_only: bool,
     },
     ProviderAccountProfilesListed {

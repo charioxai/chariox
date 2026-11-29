@@ -752,6 +752,7 @@ async fn taxonomy_forwarded_popup_keeps_both_question_shapes_and_browser_type_at
         }));
         if browser {
             popup = popup.with_view(RuntimeInteractionView {
+                room_browser: None,
                 browser_region: RuntimeInteractionBrowserRegion {
                     tab_id: "tab".into(),
                     reference: "region".into(),
@@ -795,6 +796,52 @@ async fn taxonomy_forwarded_popup_keeps_both_question_shapes_and_browser_type_at
             expected_type,
             "the received peer frame retains the exact individual type before home classification"
         );
+        if browser {
+            // A typed DTO with no bound Room authority is not a successful leased browser producer.
+            // Keep its wire/type/shape checks, but never admit it into the person's user-domain browser.
+            assert_eq!(popup.choices().len(), usize::from(fixed));
+            assert_eq!(popup.custom_choice().unwrap().id(), "reply");
+            for label in [
+                "popup_browser_region",
+                "Question",
+                "provider_native_permission",
+            ] {
+                // The Question here already has its required free-text choice: its ordinary shape guard passes.
+                for invalid_binding in [
+                    None,
+                    Some(crate::session::RuntimeInteractionRoomBrowser {
+                        session_id: "wrong-room".into(),
+                        environment_id: "wrong-environment".into(),
+                    }),
+                ] {
+                    let mut view = popup.view().unwrap().clone();
+                    view.room_browser = invalid_binding.clone();
+                    let relabeled = popup.clone().with_card_type(label).with_view(view);
+                    crate::runtime::state::InteractionSurface::native(&relabeled)
+                        .expect("the registered presentation and Question answer shape are valid");
+                    let error = crate::runtime::native_interaction_bridge::forward_relay_native_interaction(&f.runtime, context.clone(), relabeled).await.unwrap_err();
+                    if invalid_binding.is_none() {
+                        assert!(
+                            matches!(
+                                error,
+                                DaemonError::UserDomainRefused {
+                                    reason: crate::error::UserDomainRefusalReason::NotGranted
+                                }
+                            ),
+                            "{label}"
+                        );
+                    }
+                    assert!(f
+                        .runtime
+                        .owned
+                        .session_snapshot(&f.session)
+                        .unwrap()
+                        .active_interactions()
+                        .is_empty());
+                }
+            }
+            continue;
+        }
         let runtime = f.runtime.clone();
         let handle = tokio::spawn(async move {
             crate::runtime::native_interaction_bridge::forward_relay_native_interaction(
