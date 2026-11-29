@@ -213,8 +213,21 @@ mod tests {
                 output: Some(1),
                 ..Default::default()
             };
-            let batch = ProviderPromptSignalBatch {
+            let metadata = ProviderPromptSignalBatch {
                 resolved_model: Some("claude/claude-sonnet-4-6".into()),
+                ..Default::default()
+            };
+            assert!(crate::usage_accounting::record::should_record(&metadata));
+            crate::usage_accounting::record::provider_batch(
+                &app.operational_history,
+                &run,
+                &agent,
+                &prompt,
+                &metadata,
+            )
+            .unwrap();
+            let batch = ProviderPromptSignalBatch {
+                resolved_model: None,
                 resolved_usage: Some(ProviderRunTokenUsage {
                     accounting: Some(usage),
                     turn_accounting: Some(usage),
@@ -247,6 +260,32 @@ mod tests {
                 Some("claude/claude-sonnet-4-6")
             );
         }
+        let unknown = crate::session::PromptQueueItem::new(
+            "unknown-model-turn",
+            "attachment",
+            agent.id(),
+            "task",
+            crate::session::PromptStatus::Running,
+        );
+        let counters = run.usage();
+        crate::usage_accounting::record::provider_batch(
+            &app.operational_history,
+            &run,
+            &agent,
+            &unknown,
+            &ProviderPromptSignalBatch {
+                resolved_usage: Some(counters),
+                prompt_completed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        RemoteLeaseRuntime::new(&mut app)
+            .bind_worker_turn_usage(&leased, "worker-run", &[], Some(unknown.id()), &mut run)
+            .unwrap();
+        assert_eq!(run.model(), "claude-sonnet-4-6");
+        assert_eq!(run.turn_accounting_model(), Some("unknown"));
+        assert_eq!(run.usage().turn_accounting, counters.turn_accounting);
         RemoteLeaseRuntime::new(&mut app)
             .bind_worker_turn_usage(
                 &leased,
