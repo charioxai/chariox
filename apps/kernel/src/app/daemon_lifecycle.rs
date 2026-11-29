@@ -229,6 +229,23 @@ impl DaemonApp {
             ),
         );
         let runtime_state = router.runtime_state();
+        #[cfg(unix)]
+        {
+            let state = runtime_state.clone();
+            crate::hot_reload::start_held_queues_with(move |held| {
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                for (session_id, agent_id) in held {
+                    let state = state.clone();
+                    runtime.spawn(async move {
+                        state
+                            .start_queue_held_for_reload(&session_id, &agent_id)
+                            .await;
+                    });
+                }
+            });
+        }
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let managed_activity_task = managed_activity_reporter
             .map(|reporter| tokio::spawn(reporter.run(runtime_state.clone(), shutdown_rx.clone())));

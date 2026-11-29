@@ -515,6 +515,28 @@ impl KernelRuntimeOwnedState {
                 },
             );
         }
+        // Held from the promotion through the submit (row 741): a planned reload that closed
+        // admission would refuse the submit and the queued prompt would be cancelled. The prompt
+        // waits for the reload's outcome instead: the next kernel starts it, or this one does when
+        // the reload opens admission again.
+        #[cfg(unix)]
+        let _reload_admission = match crate::hot_reload::admit_provider_work() {
+            Ok(admission) => admission,
+            Err(_) => {
+                crate::hot_reload::hold_queue_for_reload(session_id, agent_id);
+                return self.finalize_local_completion_without_queued_advance(
+                    session_id,
+                    agent_id,
+                    completed,
+                    &provider_run_id,
+                    released_workflow_claim,
+                    QueueHeadHeld {
+                        next_prompt_id: next_queued_prompt.id(),
+                        cause: "a planned reload is handing the kernel over",
+                    },
+                );
+            }
+        };
         let _admission = match self.begin_managed_activity_admission() {
             Ok(admission) => admission,
             Err(_) => {
@@ -854,6 +876,9 @@ impl KernelRuntimeOwnedState {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "prompt_reload_hold_tests.rs"]
+mod prompt_reload_hold_tests;
 #[cfg(test)]
 #[path = "prompt_workspace_claim_conflict_tests.rs"]
 mod prompt_workspace_claim_conflict_tests;

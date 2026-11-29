@@ -97,6 +97,14 @@ impl KernelRuntimeState {
         Ok(Some(completion))
     }
 
+    /// A queued prompt held while a planned reload had admission closed, after the reload opened
+    /// it again: it starts as after any settlement.
+    pub(crate) async fn start_queue_held_for_reload(&self, session_id: &str, agent_id: &str) {
+        let _ = self
+            .advance_project_queued_prompt_after_settlement(session_id, agent_id)
+            .await;
+    }
+
     pub(super) async fn advance_project_queued_prompt_after_settlement(
         &self,
         session_id: &str,
