@@ -278,6 +278,16 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     params![room, agent, sql_integer(*sequence)?],
                 )
                 .map_err(sql)?;
+                let Some(mut event) = find_event(tx, &room, &agent, *sequence)? else {
+                    continue;
+                };
+                if event.kind == "message" && event.state == "pending" && event.urgent {
+                    // An explicit recipient read delivered the deferred message in this turn.
+                    // Keep its acknowledgement pending without scheduling another turn.
+                    event.state = "accepted".into();
+                    save_event(tx, &event)?;
+                    super::wakes::record_delivery(tx, &event)?;
+                }
             }
             apply_row(
                 tx,
