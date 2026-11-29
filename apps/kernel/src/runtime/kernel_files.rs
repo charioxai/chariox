@@ -585,17 +585,9 @@ pub(crate) struct StagedWrite {
     pub sha256: Option<String>,
 }
 
-/// Stages `chunk` for `path` in the file `staging` and installs the file when its last byte lands;
-/// nothing appears under the name before then, and an existing file is replaced only with
-/// `overwrite`.
-pub(crate) fn write_at(
-    path: &Path,
-    staging: &Path,
-    chunk: &StagedChunk<'_>,
-) -> Result<StagedWrite, DaemonError> {
-    let partial = staging.to_path_buf();
+fn check_write_destination(path: &Path, overwrite: bool) -> Result<(), DaemonError> {
     let existing = std::fs::symlink_metadata(path);
-    if existing.is_ok() && !chunk.overwrite {
+    if existing.is_ok() && !overwrite {
         return Err(fail(
             "file_exists",
             format!(
@@ -613,6 +605,19 @@ pub(crate) fn write_at(
             ),
         ));
     }
+    Ok(())
+}
+
+/// Stages `chunk` for `path` in the file `staging` and installs the file when its last byte lands;
+/// nothing appears under the name before then, and an existing file is replaced only with
+/// `overwrite`.
+pub(crate) fn write_at(
+    path: &Path,
+    staging: &Path,
+    chunk: &StagedChunk<'_>,
+) -> Result<StagedWrite, DaemonError> {
+    let partial = staging.to_path_buf();
+    check_write_destination(path, chunk.overwrite)?;
     let end = chunk.offset.saturating_add(chunk.data.len() as u64);
     if end > chunk.total_size {
         return Err(fail(
@@ -624,12 +629,15 @@ pub(crate) fn write_at(
         ));
     }
     wait_for_turn(&partial, path, chunk.offset, chunk.upload_id)?;
+    #[cfg(test)]
+    test_write_pause::at_staging_lock(&partial, chunk.upload_id);
     // A fresh opener replaces the inode. Coordinate its name with older writers
     // through publication and cleanup, after any wait for the offset-zero opener.
     let staging_lock = staging_locks::for_path(&partial);
     let _staging = staging_lock
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    check_write_destination(path, chunk.overwrite)?;
     let mut file = open_staging(&partial, path, chunk.offset, chunk.upload_id)?;
     #[cfg(test)]
     test_write_pause::after_admission(&partial, chunk.upload_id);
@@ -1168,6 +1176,47 @@ mod tests {
         finish.upload_id = fresh_id;
         assert!(written(write(&finish).unwrap()).1);
         assert_eq!(std::fs::read(&target).unwrap(), b"xyzz");
+    }
+
+    #[test]
+    fn a_non_overwriting_opener_rechecks_the_destination_after_waiting_for_publication() {
+        let dir = scratch();
+        let target = dir.join("successful-publication.bin");
+        let first = chunk(&target, 0, b"abc", 6, None);
+        write(&first).unwrap();
+        let mut last = chunk(&target, 3, b"def", 6, None);
+        last.upload_id = first.upload_id;
+        let mut fresh = chunk(&target, 0, b"xy", 4, None);
+        fresh.upload_id = uuid::Uuid::new_v4();
+        fresh.overwrite = false;
+        let (published, refused) = std::thread::scope(|scope| {
+            let publication =
+                test_write_pause::before_publication(&partial_of(&target), first.upload_id);
+            let older = scope.spawn(|| write(&last));
+            publication.wait_until_admitted();
+            let admission =
+                test_write_pause::before_staging_lock(&partial_of(&target), fresh.upload_id);
+            let opener = scope.spawn(|| write(&fresh));
+            admission.wait_until_admitted();
+            assert!(
+                !target.exists(),
+                "the fresh opener passed its first destination check"
+            );
+            drop(admission);
+            drop(publication);
+            (older.join().unwrap(), opener.join().unwrap())
+        });
+        assert!(written(published.unwrap()).1);
+        assert_eq!(
+            refused.err().map(code).as_deref(),
+            Some("file_exists"),
+            "a non-overwriting opener must refuse a destination published while it waited"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"abcdef");
+        assert!(
+            !partial_of(&target).exists(),
+            "a refused opener must not leave staging bytes"
+        );
     }
 
     #[test]

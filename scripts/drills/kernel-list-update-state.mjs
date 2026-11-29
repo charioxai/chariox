@@ -7,11 +7,10 @@ import { spawn } from "node:child_process"
 import { createHmac, randomBytes, randomUUID, createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, rmSync } from "node:fs"
 import { createServer } from "node:net"
-import { resolve, join, dirname } from "node:path"
+import { resolve, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { LocalIpcClient } from "../../packages/kernel-client/dist/ipc.js"
-import { DatabaseSync } from "node:sqlite"
 
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i++) {
@@ -35,7 +34,7 @@ const children = [], clients = [], steps = []
 const note = (name, data = {}) => {
   steps.push({ at: new Date().toISOString(), name, ...data })
   writeFileSync(join(evidence, "steps.json"), JSON.stringify(steps, null, 2) + "\n", { mode: 0o600 })
-  console.log(`MP-08/09/10/11 ${name}`)
+  console.log(`row490 ${name}`)
 }
 const env = { PATH: process.env.PATH, NODE_OPTIONS: "--max-old-space-size=3072", IS_SANDBOX: "1", SHELL: "/bin/bash" }
 const secret = randomBytes(32).toString("base64url"), issuer = `list-update-${randomUUID()}`
@@ -143,10 +142,6 @@ function cli(r, args, input) {
   })
 }
 
-function signal(child, name) {
-  if (!Number.isSafeInteger(child.pid) || child.pid <= 1) throw new Error("invalid owned PID")
-  child.kill(name)
-}
 const failures = []
 function check(name, ok, detail = {}) {
   note(ok ? "check-pass" : "check-FAIL", { check: name, ...detail })

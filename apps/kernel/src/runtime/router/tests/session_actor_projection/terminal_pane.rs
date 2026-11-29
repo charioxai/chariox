@@ -700,3 +700,63 @@ async fn a_stale_replacement_get_never_reopens_a_card_answered_in_another_client
     );
     assert!(terminal.feed().await.cards.is_empty());
 }
+
+#[tokio::test]
+async fn a_replacement_get_refreshes_after_its_owner_disconnects_before_observing_an_answer() {
+    use crate::transport::mcp_server::terminal_pane_test_pause::{pause, Point};
+    let terminal = Arc::new(terminal().await);
+    let mut original = terminal.stream().await;
+    let _resolved = terminal
+        .raise(question(
+            "answered-before-owner-disconnect",
+            &terminal.agent_id,
+        ))
+        .await;
+    let _dialog = next_message(&mut original, "elicitation/create", Duration::from_secs(3))
+        .await
+        .expect("the original GET offers the dialog");
+    let mut paused = pause(&terminal.run_id, Point::FeedReadBehindOffer);
+    let connecting = terminal.clone();
+    let replacement = tokio::spawn(async move { connecting.stream().await });
+    paused.reached().await;
+    let mut owner_read = pause(&terminal.run_id, Point::OwnerBeforeFeedRead);
+    let request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+        session_id: terminal.session_id.clone(),
+        interaction_id: "answered-before-owner-disconnect".into(),
+        choice_id: "allow".into(),
+        custom_reply: None,
+        passkey: None,
+        passkey_remember_minutes: None,
+    });
+    let command = KernelCommand::from_local_request("web", None, None, &request);
+    terminal
+        .router
+        .dispatch(command, request)
+        .await
+        .expect("another client answers");
+    owner_read.reached().await;
+    drop(original);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while crate::transport::mcp_server::terminal_pane_test_pause::offer_is_open(
+            &terminal.run_id,
+        ) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnect releases the original offer before replacement resumes");
+    drop(owner_read);
+    drop(paused);
+    let mut replacement = replacement.await.unwrap();
+    assert!(
+        next_message(
+            &mut replacement,
+            "elicitation/create",
+            Duration::from_millis(2500)
+        )
+        .await
+        .is_none(),
+        "a replacement must refresh its old feed after the owner disconnects without observing the answer"
+    );
+    assert!(terminal.feed().await.cards.is_empty());
+}
