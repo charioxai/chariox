@@ -2396,12 +2396,17 @@ async fn assert_received_output_survives_publication_deferral(case: PublicationD
         "finish the received result",
         crate::session::PromptStatus::Queued,
     );
-    app.prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
-        .unwrap();
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .unwrap()
+    else {
+        panic!("publication prompt should start immediately");
+    };
+    let prompt_id = prompt.id().to_string();
     app.mark_active_prompt_delivery(
         session.id(),
         agent.id(),
-        "publication-prompt",
+        prompt_id.as_str(),
         crate::session::DurablePromptDeliveryPhase::Delivered,
         Some(run.id().into()),
         None,
@@ -2456,6 +2461,7 @@ async fn assert_received_output_survives_publication_deferral(case: PublicationD
             let state = runtime.clone();
             let room = session.id().to_string();
             let run = run.id().to_string();
+            let prompt_id = prompt_id.clone();
             async move {
                 start.await.unwrap();
                 state
@@ -2464,7 +2470,7 @@ async fn assert_received_output_survives_publication_deferral(case: PublicationD
                         &run,
                         "message_aborted",
                         false,
-                        Some("publication-prompt"),
+                        Some(prompt_id.as_str()),
                         None,
                         Some(crate::provider::TurnOutcome::cancelled()),
                     )
@@ -2599,12 +2605,13 @@ async fn assert_received_output_survives_publication_deferral(case: PublicationD
             .unwrap();
         for id in ["first-final-tool", "second-final-tool"] {
             assert!(
-                history.iter().any(|event| event.prompt_id.as_deref()
-                    == Some("publication-prompt")
-                    && event
-                        .content
-                        .as_deref()
-                        .is_some_and(|text| text.contains(id) && text.contains("completed"))),
+                history.iter().any(
+                    |event| event.prompt_id.as_deref() == Some(prompt_id.as_str())
+                        && event
+                            .content
+                            .as_deref()
+                            .is_some_and(|text| text.contains(id) && text.contains("completed"))
+                ),
                 "the failed first publication discarded received final batch {id}"
             );
         }
@@ -2630,7 +2637,7 @@ async fn assert_received_output_survives_publication_deferral(case: PublicationD
         runtime
             .owned
             .structured_output_records
-            .mark_poll_enqueued(run.id(), Some("publication-prompt".into()));
+            .mark_poll_enqueued(run.id(), Some(prompt_id.as_str().into()));
         runtime
             .owned
             .provider_store
@@ -2664,7 +2671,7 @@ async fn assert_received_output_survives_publication_deferral(case: PublicationD
         runtime
             .owned
             .structured_output_records
-            .mark_poll_enqueued(run.id(), Some("publication-prompt".into()));
+            .mark_poll_enqueued(run.id(), Some(prompt_id.as_str().into()));
         runtime
             .owned
             .provider_store
