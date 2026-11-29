@@ -851,6 +851,21 @@ fn leased_claude_accounting_model_does_not_change_second_turn_profile() {
 }
 
 fn assert_leased_usage_model(provider: &str, selected_model: &str, accounted_model: &str) {
+    assert_leased_usage_model_with_runs(provider, selected_model, accounted_model, None);
+}
+
+#[test]
+fn leased_codex_accounting_metadata_preserves_second_task_admission() {
+    let runs = crate::provider::codex_accounting_runs_for_test();
+    assert_leased_usage_model_with_runs("codex", "codex/gpt-6.1-sol", "gpt-6.1-sol", Some(runs));
+}
+
+fn assert_leased_usage_model_with_runs(
+    provider: &str,
+    selected_model: &str,
+    accounted_model: &str,
+    mut measured_runs: Option<Vec<RuntimeProviderRun>>,
+) {
     let worktree = crate::test_support::TestWorktree::new("mp08-leased-usage");
     let mut config =
         DaemonConfig::for_tests().with_session_history_root(worktree.path().join("history"));
@@ -920,6 +935,13 @@ fn assert_leased_usage_model(provider: &str, selected_model: &str, accounted_mod
         turn_accounting: Some(usage),
         ..Default::default()
     });
+    if let Some(runs) = &mut measured_runs {
+        run = runs.remove(0).projected_for_home_agent_with_id(
+            "worker-run",
+            "worker-session",
+            "worker-agent",
+        );
+    }
     let event = crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
         home_session_id: session.id().into(),
         home_agent_id: agent.id().into(),
@@ -977,6 +999,38 @@ fn assert_leased_usage_model(provider: &str, selected_model: &str, accounted_mod
         app.agents().get_agent(agent.id()).unwrap().model(),
         Some(selected_model)
     );
+    if measured_runs.is_some() {
+        // Use the benchmark's actual next-task admission check over Home's
+        // post-completion profile and retained worker binding.
+        let current = app.agents().get_agent(agent.id()).unwrap();
+        let payload = serde_json::json!({
+            "snapshot": {"session": {"id": session.id(), "agents": [{
+                "id": current.id(), "provider": current.provider(), "model": current.model(),
+                "remoteExecution": {"workerKernelId": current.remote_execution().unwrap().worker_kernel_id}
+            }]}},
+            "request": {"home_session_ref": session.id(), "home_agent_id": agent.id(),
+                "worker_kernel_id": "worker-kernel", "provider": provider, "model": selected_model}
+        });
+        let mut gate = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import json,sys; from contract import leased_target; x=json.load(sys.stdin); leased_target(x['snapshot'],x['request'])")
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/scripts/benchmarks/evals-phase1"))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        {
+            let mut input = gate.stdin.take().unwrap();
+            std::io::Write::write_all(&mut input, payload.to_string().as_bytes()).unwrap();
+        }
+        let result = gate.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "second leased task admission: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     let before = report.clone();
     RemoteLeaseRuntime::new(&mut app)
         .project_remote_runtime_projection(
@@ -1005,11 +1059,20 @@ fn assert_leased_usage_model(provider: &str, selected_model: &str, accounted_mod
     let mut second_event = event;
     if let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
         completions,
+        provider_run,
         ..
     } = &mut second_event
     {
         completions[0].home_prompt_id = Some(second.id().into());
         completions[0].message_id = "second-usage-completion".into();
+        if let Some(runs) = &mut measured_runs {
+            *provider_run = Some(runs.remove(0).projected_for_home_agent_with_id(
+                "worker-run",
+                "worker-session",
+                "worker-agent",
+            ));
+            assert!(runs.is_empty());
+        }
     }
     let before_second_projection =
         crate::usage_accounting::report::load(&app.operational_history_store(), session.id())

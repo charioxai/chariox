@@ -85,11 +85,11 @@ def resume_interrupted_campaign(campaign, identity, output):
     if (any(campaign.get(k) != v for k, v in identity.items()) or campaign.get('status') != 'blocked'
             or not campaign.get('failure_kind') or 'first_failing_task' in campaign):
         raise ValueError('MP-08 / MP-10: interrupted campaign identity/status differs')
-    entries = [item for kind in ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts']
+    entries = [(kind, item) for kind in ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts']
                for item in campaign.get(kind, [])]
-    results = [Path(item['official_result']) for item in entries]
+    results = [Path(item['official_result']) for _, item in entries]
     recorded = {path.relative_to(output / 'jobs').parts[0] for path in results}
-    for item, path in zip(entries, results):
+    for (kind, item), path in zip(entries, results):
         try:
             official = json.loads(path.read_text())
             if (not isinstance(official, dict)
@@ -97,9 +97,13 @@ def resume_interrupted_campaign(campaign, identity, output):
                     or item['task_id'] not in campaign['task_ids']
                     or official['agent_info']['version'] != campaign['source_commit']):
                 raise ValueError('recorded task or source identity differs')
-            metadata = ((official.get('agent_result') or {}).get('metadata') or {}).get('chariox') or {}
-            if metadata and (metadata['source_commit'] != campaign['source_commit']
-                             or metadata['kernel_sha256'] != campaign['kernel_sha256']):
+            metadata = ((official.get('agent_result') or {}).get('metadata') or {}).get('chariox')
+            setup_failure = (kind == 'setup_attempts' and metadata is None
+                             and unverified(official, campaign, item, 'MP-08 / MP-10: task runner dependencies unavailable')
+                             and official.get('agent_execution') is None)
+            if not setup_failure and (not isinstance(metadata, dict) or not metadata
+                                      or metadata['source_commit'] != campaign['source_commit']
+                                      or metadata['kernel_sha256'] != campaign['kernel_sha256']):
                 raise ValueError('recorded runtime artifact differs')
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             raise ValueError('MP-08 / MP-10: recorded Harbor result is unavailable or has invalid identity: ' + str(path)) from error

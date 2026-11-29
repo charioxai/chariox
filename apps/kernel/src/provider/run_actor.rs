@@ -8,6 +8,8 @@ use tokio::sync::{mpsc as tokio_mpsc, Notify, Semaphore};
 
 mod command_enqueue;
 mod command_execution;
+#[cfg(test)]
+pub(crate) use command_execution::codex_accounting_runs_for_test;
 mod finished_jobs;
 mod in_flight;
 mod native_interaction;

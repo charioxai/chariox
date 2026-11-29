@@ -29,6 +29,8 @@ pub struct ProviderPromptSignalBatch {
     // prompt settlement but must not be promoted across that trust boundary.
     pub explicit_provider_error: bool,
     pub notices: Vec<String>,
+    /// Provider-confirmed identity for this prompt's ledger, never runtime selection.
+    pub accounting_model: Option<String>,
     pub resolved_model: Option<String>,
     pub resolved_model_source: Option<&'static str>,
     pub resolved_variant: Option<String>,

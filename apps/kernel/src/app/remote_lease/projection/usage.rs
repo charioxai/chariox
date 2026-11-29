@@ -6,6 +6,17 @@ use crate::{
     usage_accounting::report::{self, TurnUsage},
 };
 impl RemoteLeaseRuntime<'_> {
+    #[cfg(test)]
+    pub(crate) fn bind_worker_turn_usage_for_test(
+        &self,
+        leased: &crate::execution_lease::LeasedAgent,
+        prompt: &str,
+        run: &mut crate::provider::RuntimeProviderRun,
+    ) {
+        self.bind_worker_turn_usage(leased, &run.id().to_string(), &[], Some(prompt), run)
+            .unwrap();
+    }
+
     pub(super) fn bind_worker_turn_usage(
         &self,
         leased: &crate::execution_lease::LeasedAgent,

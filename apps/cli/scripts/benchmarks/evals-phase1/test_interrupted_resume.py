@@ -108,6 +108,48 @@ class InterruptedResumeTests(unittest.TestCase):
                     resume_interrupted_campaign(campaign, self.identity, self.output)
                 self.assertEqual(campaign, original)
 
+    def test_retained_tasks_require_nonempty_runtime_metadata_before_mutation(self):
+        for agent_result in [None, {}, {'metadata': {}}, {'metadata': {'chariox': None}},
+                             {'metadata': {'chariox': {}}}]:
+            with self.subTest(agent_result=agent_result):
+                official = {**self.official, 'agent_result': agent_result}
+                Path(self.scored['official_result']).write_text(json.dumps(official))
+                campaign = copy.deepcopy(self.campaign)
+                original = copy.deepcopy(campaign)
+                with self.assertRaises(ValueError):
+                    resume_interrupted_campaign(campaign, self.identity, self.output)
+                self.assertEqual(campaign, original)
+
+    def test_only_archived_pre_execution_setup_failure_can_omit_metadata(self):
+        official = {
+            'task_name': 'tasks/scored', 'agent_info': {'version': 'source'},
+            'exception_info': {'exception_type': 'RuntimeError',
+                'exception_message': 'MP-08 / MP-10: task runner dependencies unavailable'},
+            'agent_execution': None, 'verifier': None, 'verifier_result': None,
+            'agent_result': None,
+        }
+        Path(self.scored['official_result']).write_text(json.dumps(official))
+        campaign = {**copy.deepcopy(self.campaign), 'tasks': [], 'setup_attempts': [self.scored]}
+        resumed = resume_interrupted_campaign(copy.deepcopy(campaign), self.identity, self.output)
+        self.assertEqual(resumed['setup_attempts'], [self.scored])
+        for changes in [{'agent_execution': {}}, {'verifier_result': {}},
+                        {'agent_result': {'metadata': {'chariox': {}}}},
+                        {'exception_info': {'exception_type': 'RuntimeError', 'exception_message': 'other'}}]:
+            with self.subTest(changes=changes):
+                Path(self.scored['official_result']).write_text(json.dumps({**official, **changes}))
+                original = copy.deepcopy(campaign)
+                with self.assertRaises(ValueError):
+                    resume_interrupted_campaign(campaign, self.identity, self.output)
+                self.assertEqual(campaign, original)
+        Path(self.scored['official_result']).write_text(json.dumps(official))
+        for group in ['tasks', 'admission_attempts', 'quota_attempts']:
+            with self.subTest(group=group):
+                candidate = {**copy.deepcopy(self.campaign), 'tasks': [], group: [self.scored]}
+                original = copy.deepcopy(candidate)
+                with self.assertRaises(ValueError):
+                    resume_interrupted_campaign(candidate, self.identity, self.output)
+                self.assertEqual(candidate, original)
+
     def test_reserve_stops_only_started_harbor_job(self):
         low = {'mem_available_bytes': 7 * GIB, 'root_free_bytes': 80 * GIB}
         self.assertFalse(reserve_reached(low, started=False))

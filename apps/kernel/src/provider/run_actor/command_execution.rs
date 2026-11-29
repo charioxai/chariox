@@ -284,8 +284,7 @@ pub(super) fn execute_output_poll_command(
         let poll = drain_codex_events(run, &mut state, native_interaction_bridge.read());
         let resolved_resume_state =
             completed_codex_turn_resume_state(state.thread_id(), poll.as_ref().ok());
-        let resolved_model = state.reported_model(run.model()).map(str::to_string);
-        let resolved_model_source = resolved_model.as_ref().map(|_| "codex/thread");
+        let accounting_model = state.reported_model(run.model()).map(str::to_string);
         runtime_registry.restore_codex_runtime_if_live(run_id, &slot, state);
         let poll = poll?;
         let explicit_provider_error = poll.terminal_failure.is_some();
@@ -326,8 +325,9 @@ pub(super) fn execute_output_poll_command(
             terminal_failure: poll.terminal_failure,
             explicit_provider_error,
             notices: poll.notices,
-            resolved_model,
-            resolved_model_source,
+            accounting_model,
+            resolved_model: None,
+            resolved_model_source: None,
             resolved_variant: None,
             resolved_usage_tokens_total: poll.resolved_usage.and_then(|usage| usage.total_tokens),
             resolved_usage: poll.resolved_usage,
@@ -383,6 +383,7 @@ pub(super) fn execute_output_poll_command(
         terminal_failure: drain.terminal_failure,
         explicit_provider_error,
         notices: drain.notices,
+        accounting_model: None,
         resolved_model: drain.resolved_model,
         resolved_model_source: drain.resolved_model_source,
         resolved_variant: drain.resolved_variant,
@@ -446,3 +447,6 @@ mod tests {
 #[cfg(test)]
 #[path = "command_execution/accounting_tests.rs"]
 mod accounting_tests;
+
+#[cfg(test)]
+pub(crate) use accounting_tests::codex_accounting_runs_for_test;

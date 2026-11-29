@@ -9,7 +9,8 @@ use crate::{
 };
 
 pub(crate) fn should_record(batch: &ProviderPromptSignalBatch) -> bool {
-    batch.resolved_model.is_some()
+    batch.accounting_model.is_some()
+        || batch.resolved_model.is_some()
         || batch.resolved_usage.is_some()
         || batch.prompt_completed
         || batch.terminal_failure.is_some()
@@ -35,8 +36,9 @@ pub(crate) fn provider_batch(
         provider_run_id: provider_run_id.into(),
         provider: run.provider().into(),
         model: batch
-            .resolved_model
+            .accounting_model
             .clone()
+            .or_else(|| batch.resolved_model.clone())
             .or_else(|| previous.as_ref().map(|turn| turn.model.clone()))
             .unwrap_or_else(|| "unknown".into()),
         completed: batch.prompt_completed

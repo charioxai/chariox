@@ -42,6 +42,33 @@ fn connection(listener: &TcpListener) -> TcpStream {
 }
 
 fn batches(resume: bool, reported: &str, selections: &[&str]) -> Vec<ProviderPromptSignalBatch> {
+    batches_and_runs(resume, reported, selections).0
+}
+
+pub(crate) fn codex_accounting_runs_for_test() -> Vec<RuntimeProviderRun> {
+    batches_and_runs(true, "gpt-6.1-sol", &["codex/gpt-6.1-sol"; 2]).1
+}
+
+fn batches_and_runs(
+    resume: bool,
+    reported: &str,
+    selections: &[&str],
+) -> (Vec<ProviderPromptSignalBatch>, Vec<RuntimeProviderRun>) {
+    let worktree = crate::test_support::TestWorktree::new("codex-accounting-selection");
+    let mut config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    config.user_config_path = worktree.path().join("config.toml");
+    config.user_config.history.operational.path =
+        Some(worktree.path().join("history.db").display().to_string());
+    config.user_config.artifacts.operational.root =
+        Some(worktree.path().join("artifacts").display().to_string());
+    config.user_config.artifacts.operational.index_path =
+        Some(worktree.path().join("artifacts.db").display().to_string());
+    config.user_config.state.path = Some(worktree.path().join("state.db").display().to_string());
+    let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
@@ -108,13 +135,8 @@ fn batches(resume: bool, reported: &str, selections: &[&str]) -> Vec<ProviderPro
     })));
     let mut run = RuntimeProviderRun::new(
         "accounting-run",
-        &LaunchProviderRequest::new(
-            "accounting-session",
-            "codex",
-            "codex",
-            "default",
-            selections[0],
-        ),
+        &LaunchProviderRequest::new(session.id(), "codex", "codex", "default", selections[0])
+            .with_agent_id(agent.id()),
         ProviderLaunchResult {
             endpoint_mode: AgentEndpointMode::Managed,
             process_label: "accounting-fixture".into(),
@@ -136,6 +158,21 @@ fn batches(resume: bool, reported: &str, selections: &[&str]) -> Vec<ProviderPro
     let binding = crate::provider::codex_runtime::initialize_codex_runtime(&run).unwrap();
     registry.insert_codex_runtime(run.id().into(), binding.state);
     let mut results = Vec::new();
+    let mut runs = Vec::new();
+    let leased = crate::execution_lease::LeasedAgent::new(
+        "leased".into(),
+        "lease".into(),
+        "home-agent".into(),
+        "codex".into(),
+        "default".into(),
+        Some(selections[0].into()),
+        None,
+        None,
+        None,
+        session.id().into(),
+        agent.id().into(),
+        "attachment".into(),
+    );
     for (index, selection) in selections.iter().enumerate() {
         if index > 0 {
             execute_abort_command(&registry, run.clone()).unwrap();
@@ -148,27 +185,93 @@ fn batches(resume: bool, reported: &str, selections: &[&str]) -> Vec<ProviderPro
             &format!("prompt-{index}"),
         )
         .unwrap();
-        results.push(
-            execute_output_poll_command(
-                &ProviderNativeInteractionBridgeStore::default(),
-                &registry,
-                &run,
-                Duration::ZERO,
-            )
-            .unwrap()
-            .unwrap(),
+        let batch = execute_output_poll_command(
+            &ProviderNativeInteractionBridgeStore::default(),
+            &registry,
+            &run,
+            Duration::ZERO,
+        )
+        .unwrap()
+        .unwrap();
+        app.providers_mut().insert_run_for_test(run.clone());
+        let preview = app
+            .providers_mut()
+            .preview_structured_output_metadata(run.id(), &batch)
+            .unwrap();
+        assert_eq!(
+            preview.model(),
+            *selection,
+            "accounting metadata must preserve preview selection"
         );
+        app.providers_mut()
+            .apply_structured_output_metadata(run.id(), &batch)
+            .unwrap();
+        let mut applied = app.providers_mut().get_run(run.id()).unwrap();
+        assert_eq!(
+            applied.model(),
+            *selection,
+            "accounting metadata must preserve applied selection"
+        );
+        let prompt = crate::session::PromptQueueItem::new(
+            format!("prompt-{index}"),
+            "attachment",
+            agent.id(),
+            "task",
+            crate::session::PromptStatus::Running,
+        );
+        if let Some(model) = batch.accounting_model.clone() {
+            let identity = ProviderPromptSignalBatch {
+                accounting_model: Some(model),
+                ..Default::default()
+            };
+            assert!(crate::usage_accounting::record::should_record(&identity));
+            crate::usage_accounting::record::provider_batch(
+                &app.operational_history_store(),
+                &applied,
+                &agent,
+                &prompt,
+                &identity,
+            )
+            .unwrap();
+        }
+        assert!(crate::usage_accounting::record::should_record(&batch));
+        crate::usage_accounting::record::provider_batch(
+            &app.operational_history_store(),
+            &applied,
+            &agent,
+            &prompt,
+            &batch,
+        )
+        .unwrap();
+        crate::app::RemoteLeaseRuntime::new(&mut app).bind_worker_turn_usage_for_test(
+            &leased,
+            prompt.id(),
+            &mut applied,
+        );
+        assert_eq!(applied.model(), *selection);
+        assert_eq!(
+            applied.turn_accounting_model(),
+            batch.accounting_model.as_deref().or(Some("unknown"))
+        );
+        assert_eq!(
+            applied.usage().turn_accounting,
+            batch.resolved_usage.unwrap().turn_accounting
+        );
+        // Exercise the real serialized sidecar passed to Home, preserving selection.
+        runs.push(serde_json::from_value(serde_json::to_value(applied).unwrap()).unwrap());
+        results.push(batch);
     }
     drop(registry);
     assert_eq!(server.0.take().unwrap().join().unwrap(), selections.len());
-    results
+    (results, runs)
 }
 
 #[test]
 fn codex_batch_accounts_with_the_thread_start_reported_model() {
     let batch = batches(false, "gpt-6.1-sol", &["default"]).remove(0);
-    assert_eq!(batch.resolved_model.as_deref(), Some("gpt-6.1-sol"));
-    assert_eq!(batch.resolved_model_source, Some("codex/thread"));
+    assert_eq!(batch.accounting_model.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(batch.resolved_model, None);
+    assert_eq!(batch.resolved_model_source, None);
     let usage = batch.resolved_usage.unwrap().turn_accounting.unwrap();
     assert_eq!(usage.input, Some(30));
     assert_eq!(usage.output, Some(7));
@@ -177,7 +280,7 @@ fn codex_batch_accounts_with_the_thread_start_reported_model() {
 #[test]
 fn codex_batch_accounts_with_the_thread_resume_reported_model() {
     let batch = batches(true, "gpt-6.1-sol", &["codex/gpt-6.1-sol"]).remove(0);
-    assert_eq!(batch.resolved_model.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(batch.accounting_model.as_deref(), Some("gpt-6.1-sol"));
     assert_eq!(
         batch.resolved_usage.unwrap().accounting.unwrap().input,
         Some(30)
@@ -188,6 +291,7 @@ fn codex_batch_accounts_with_the_thread_resume_reported_model() {
 fn codex_batch_keeps_an_unreported_model_unavailable() {
     let batch = batches(false, "", &["gpt-6.1-sol"]).remove(0);
     assert_eq!(batch.resolved_model, None);
+    assert_eq!(batch.accounting_model, None);
     assert_eq!(batch.resolved_model_source, None);
     assert_eq!(
         batch.resolved_usage.unwrap().accounting.unwrap().input,
@@ -202,9 +306,9 @@ fn codex_batch_does_not_reuse_confirmation_after_a_different_turn_selection() {
         "gpt-6.1-sol",
         &["default", "gpt-6.1-sol", "gpt-other", "default"],
     );
-    assert_eq!(values[0].resolved_model.as_deref(), Some("gpt-6.1-sol"));
-    assert_eq!(values[1].resolved_model.as_deref(), Some("gpt-6.1-sol"));
-    assert_eq!(values[2].resolved_model, None);
-    assert_eq!(values[3].resolved_model, None);
+    assert_eq!(values[0].accounting_model.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(values[1].accounting_model.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(values[2].accounting_model, None);
+    assert_eq!(values[3].accounting_model, None);
     assert!(values.iter().all(|batch| batch.resolved_usage.is_some()));
 }
