@@ -101,6 +101,15 @@ async fn a_watch_whose_process_ended_while_the_kernel_was_down_says_so() {
             text.contains("exit is unknown"),
             "{what} says its exit is unknown: {text}"
         );
+        // Row 740: it may have finished (a deploy, a migration): running it again repeats it.
+        assert!(
+            text.contains("may have finished") && text.contains("before running it again"),
+            "{what} says to check before running it again: {text}"
+        );
+        assert!(
+            !text.contains("start it again"),
+            "{what} must not tell the agent to start finished work again: {text}"
+        );
     }
 }
 
