@@ -77,9 +77,19 @@ reads error entries and Codex surfaced the policy as a notice; screenshots
 show the policy text. Round-5 evidence is
 `/root/.codex/evidence/browser-resume-20260930/evals/round5/`.
 
-## MP-08 / MP-10 — dated, editable proxy mapping
+## Current accounting boundary
 
-The [mapping table](../apps/cli/scripts/benchmarks/evals-phase1/proxy-prices-2026-10-07.json)
+OSS now records provider counters and trusted task/run provenance only. `/session
+usage` and OSS benchmark reports show counters with unavailable values preserved.
+Monetary valuation, dated catalogs and proxy report generation live in the Cloud
+repository under `packages/terminal-domain/src/usage-cost.ts` and
+`scripts/benchmarks/evals-phase1`. The existing baseline results and calculations
+below describe their original dated runs; moving valuation does not grant new
+benchmark or staging credit.
+
+## MP-08 / MP-10 — dated proxy mapping retained as historical evidence
+
+The [archived mapping table](https://github.com/charioxai/chariox/blob/687f67b89e37423b02193eaf2eee40b0400e21f1/apps/cli/scripts/benchmarks/evals-phase1/proxy-prices-2026-10-07.json)
 records source URL, observation date, units, version and assumptions. The closest
 public API model is the same published model:
 

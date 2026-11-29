@@ -85,7 +85,7 @@ class CharioxAgent(BaseAgent):
         if cwd.return_code != 0 or not cwd.stdout.strip().startswith('/'):
             raise RuntimeError('MP-08 / MP-10: task workspace unavailable')
         self._workspace = cwd.stdout.strip()
-        for name in ['turn.py', 'contract.py', 'product_status.mjs', 'usage_status.mjs', 'terminal_screen.py', 'relay_target.mjs', 'proxy_prices.py', 'proxy-prices-2026-10-07.json']:
+        for name in ['turn.py', 'contract.py', 'product_status.mjs', 'usage_status.mjs', 'terminal_screen.py', 'relay_target.mjs']:
             await environment.upload_file(source_path=Path(__file__).with_name(name),
                                           target_path=f'{self._runner_root}/{name}')
         # Runner-only dependencies live outside the task workspace. Official
@@ -133,9 +133,6 @@ class CharioxAgent(BaseAgent):
             local_result = Path(scratch) / 'result.json'
             await environment.download_file(source_path=result_path, target_path=local_result)
             measurement = json.loads(local_result.read_text())
-        from proxy_prices import proxy_quote
-        if measurement.get('usage'):
-            measurement['proxy_cost'] = proxy_quote(self.model_name, measurement['usage'])
         context.metadata = {'chariox': measurement, 'mp_items': ['MP-08', 'MP-10', 'MP-11']}
         # Preserve unavailable counts as null. Do not invent a zero-cost baseline.
         usage = measurement.get('usage')
@@ -145,8 +142,6 @@ class CharioxAgent(BaseAgent):
             context.n_input_tokens = usage['input_tokens']
             context.n_cache_tokens = usage['cached_input_tokens']
             context.n_output_tokens = usage['output_tokens']
-            if usage['api_equivalent_nanodollars'] is not None:
-                context.cost_usd = usage['api_equivalent_nanodollars'] / 1_000_000_000
         from contract import settled_measurement
         if result.return_code not in {0,1} or not settled_measurement(measurement):
             raise RuntimeError('MP-08 / MP-10: Chariox task did not settle; retain failed task in campaign ledger')

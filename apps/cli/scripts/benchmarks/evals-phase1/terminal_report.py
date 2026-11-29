@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""MP-08 / MP-10: exact official Harbor outcomes, primary tokens and proxy bounds."""
+"""MP-08 / MP-10: exact official Harbor outcomes and provider token counters."""
 import argparse
 import csv
 import hashlib
 import json
 from pathlib import Path
-from decimal import Decimal
 
 from contract import validate_lock, admit_token_usage
-from proxy_prices import proxy_quote, load_price_table
 
 
 def report(campaign_dir, output):
@@ -26,7 +24,7 @@ def report(campaign_dir, output):
         item=entries.get(task)
         row={'benchmark':'terminal_bench_2','phase':campaign['phase'],'task_id':task,'status':'not_run',
              'reward':'','official_exception':'','cleanup_complete':False,**{key:'' for key in tokens},
-             'proxy_usd_lower':'','proxy_usd_upper':'','proxy_unknown_fields':'','wall_time_seconds':'','official_result_sha256':''}
+             'wall_time_seconds':'','official_result_sha256':''}
         if item:
             path=Path(item['official_result']);official=json.loads(path.read_text())
             if official['task_name'].split('/')[-1]!=task or official['agent_info']['version']!=campaign['source_commit']:
@@ -44,11 +42,6 @@ def report(campaign_dir, output):
             if usage:
                 admit_token_usage(usage,metadata['session_id'])
                 row.update({key:usage.get(key,'') for key in tokens})
-                quote=proxy_quote(campaign['model'],usage)
-                if quote:
-                    row.update(proxy_usd_lower=str(Decimal(quote['lower_nanodollars'])/10**9),
-                               proxy_usd_upper=str(Decimal(quote['upper_nanodollars'])/10**9),
-                               proxy_unknown_fields=','.join(quote['unknown_fields']))
         rows.append(row)
     complete=campaign['status']=='completed' and len(entries)==len(expected) and all(r['reward']!='' and not r['official_exception'] and r['cleanup_complete'] for r in rows)
     successes=sum(r['reward']==1 for r in rows)
@@ -70,14 +63,6 @@ def report(campaign_dir, output):
              'provider_failures':sum(r['status']=='provider_failed' for r in rows),
              'provider_timeouts':sum(r['status']=='provider_timed_out' for r in rows),
              'measured_tasks':sum(type(r['input_tokens']) is int for r in rows),
-             'known_proxy_subtotal':{'label':'proxy measured subtotal; excludes unknown tasks',
-                           'lower_usd':str(sum(Decimal(r['proxy_usd_lower']) for r in rows if r['proxy_usd_lower']!='')),
-                           'upper_usd':str(sum(Decimal(r['proxy_usd_upper']) for r in rows if r['proxy_usd_upper']!='')),
-                           'measured_tasks':sum(r['proxy_usd_lower']!='' for r in rows)},
-             'proxy_cost':{'label':'proxy','lower_usd':str(sum(Decimal(r['proxy_usd_lower']) for r in rows)),
-                           'upper_usd':str(sum(Decimal(r['proxy_usd_upper']) for r in rows)),
-                           'unknown_fields':['context_band','cache_write_tokens']} if all(r['proxy_usd_lower']!='' for r in rows) else None,
-             'proxy_mapping':load_price_table(),
              'scope':'local official Harbor reproduction; incomplete campaigns have no accuracy score; smoke is not full acceptance'}
     output.mkdir(parents=True,exist_ok=False)
     with (output/'task-results.csv').open('w',newline='') as f:
@@ -90,7 +75,7 @@ def plot(summaries, output):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    fig,(token_ax,proxy_ax)=plt.subplots(1,2,figsize=(12,4.5),sharey=True)
+    fig,token_ax=plt.subplots(figsize=(7,4.5))
     colors=plt.rcParams['axes.prop_cycle'].by_key()['color']
     for index,summary in enumerate(summaries):
         accuracy=summary.get('accuracy_percent');denominator=summary['denominator']
@@ -99,7 +84,7 @@ def plot(summaries, output):
         color=colors[index % len(colors)]
         if accuracy is None:
             label=('TB2' if summary.get('benchmark')=='terminal_bench_2' else 'SWE Mini')+' '+summary['phase']+f" ({summary.get('scored',summary.get('attempted'))}/{denominator} scored)"
-            for ax in (token_ax,proxy_ax):ax.plot([],[],color=color,label=label+'; incomplete')
+            token_ax.plot([],[],color=color,label=label+'; incomplete')
             continue
         counts=summary.get('tokens') or {}
         if all(type(counts.get(k)) is int for k in ['input_tokens','output_tokens']):
@@ -108,21 +93,11 @@ def plot(summaries, output):
         elif (known:=summary.get('known_token_subtotal')) and summary.get('measured_tasks'):
             token_ax.scatter((known['input_tokens']+known['output_tokens'])/denominator,accuracy,color=color,marker='>',label=label+'; lower bound')
         else:token_ax.plot([],[],color=color,label=label+'; tokens unknown')
-        quote=summary.get('proxy_cost')
-        if quote:
-            lo=float(quote['lower_usd'])/denominator;hi=float(quote['upper_usd'])/denominator
-            proxy_ax.plot([lo,hi],[accuracy]*2,color=color,marker='|',linewidth=3,label=label)
-        elif (known:=summary.get('known_proxy_subtotal')) and known['measured_tasks']:
-            lo=float(known['lower_usd'])/denominator
-            proxy_ax.scatter(lo,accuracy,color=color,marker='>',label=label+'; lower bound')
-            proxy_ax.annotate('Total upper bound unknown',xy=(lo,accuracy),xytext=(12,-18),textcoords='offset points',fontsize=8)
-        else:proxy_ax.plot([],[],color=color,label=label+'; proxy unknown')
     token_ax.set(xlabel='Provider tokens per task (input + output)',ylabel='Official task accuracy (%)',title='Primary metric: tokens')
     token_ax.ticklabel_format(axis='x',style='sci',scilimits=(0,0))
-    proxy_ax.set(xlabel='Proxy API cost per task (USD interval)',title='Proxy: context band/cache writes unknown')
-    for ax in (token_ax,proxy_ax):
+    for ax in (token_ax,):
         ax.set_ylim(0,100);ax.grid(alpha=.2);ax.legend(loc='lower right',fontsize=8)
-    fig.suptitle('MP-08 / MP-10: cost versus accuracy; cached/reasoning tokens included once')
+    fig.suptitle('MP-08 / MP-10: tokens versus accuracy; cached/reasoning tokens included once')
     fig.tight_layout();fig.savefig(output,dpi=160);plt.close(fig)
 
 
@@ -130,7 +105,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--campaign',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--compare-summary',type=Path,action='append',default=[]);a=p.parse_args()
     if not a.output.is_absolute() or a.output.resolve().is_relative_to(Path(__file__).resolve().parents[5]):raise ValueError('MP-11: external evidence output required')
     summary=report(a.campaign,a.output)
-    plot([summary,*[json.loads(s.read_text()) for s in a.compare_summary]],a.output/'cost-vs-accuracy.png')
+    plot([summary,*[json.loads(s.read_text()) for s in a.compare_summary]],a.output/'tokens-vs-accuracy.png')
     print('MP-08 / MP-10: official terminal report written; complete='+str(summary['complete']))
 
 

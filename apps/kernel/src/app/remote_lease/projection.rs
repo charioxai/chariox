@@ -1263,7 +1263,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .unwrap_or_else(|| agent_id.to_string());
         let projected_provider_run_id =
             crate::provider::projected_leased_provider_run_id(&leased_agent_id, provider_run_id);
-        let projected_usage = provider_run.as_ref().map(|run| run.usage());
+        let projected_usage = provider_run.as_ref().map(|run| {
+            (
+                run.usage(),
+                run.provider().to_string(),
+                run.turn_accounting_model().unwrap_or("unknown").to_string(),
+            )
+        });
         let worker_adapter = provider_run
             .as_ref()
             .map(|run| run.adapter_key().to_string());

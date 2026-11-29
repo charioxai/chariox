@@ -263,7 +263,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// credential; a worker launches a leased Claude agent from its own tracked copy of the account. A request that
 /// still carries the field is refused as an unknown field.
 /// Peer 454 carries the recipient's urgent Room message delivery disposition.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 457;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 458;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -2197,7 +2197,7 @@ mod tests {
                 137, 1_234,
             )),
         };
-        let snapshot = serde_json::to_value(completion).expect("completion should serialize");
+        let snapshot = serde_json::to_value(&completion).expect("completion should serialize");
         assert_eq!(
             snapshot.pointer("/provider_termination/category"),
             Some(&serde_json::json!("process_exit")),
@@ -2216,7 +2216,58 @@ mod tests {
             snapshot.pointer("/provider_termination/failure/kind"),
             Some(&serde_json::json!("provider_crashed")),
         );
-        let serialized = serde_json::to_string(&snapshot).expect("completion should encode");
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            "worker-run",
+            "worker-session".into(),
+            Some("worker-agent".into()),
+            "codex".into(),
+        );
+        run.set_model("codex/gpt-6.1-sol");
+        run.set_turn_accounting_model(Some("gpt-6.1-sol".into()));
+        let usage = crate::usage_accounting::Usage {
+            input: Some(30),
+            cached_input: Some(10),
+            output: Some(7),
+            reasoning: Some(2),
+            ..Default::default()
+        };
+        run.set_usage(crate::provider::ProviderRunTokenUsage {
+            accounting: Some(usage),
+            turn_accounting: Some(usage),
+            ..Default::default()
+        });
+        let mut projection = serde_json::to_value(RelayPeerEvent::LeasedRuntimeProjection {
+            home_session_id: "home-session".into(),
+            home_agent_id: "home-agent".into(),
+            provider_run_id: "worker-run".into(),
+            provider_run: Some(run),
+            prompts: Vec::new(),
+            output_chunks: Vec::new(),
+            notices: Vec::new(),
+            completions: vec![completion],
+        })
+        .unwrap();
+        // Only timestamps vary in this otherwise real populated runtime wire.
+        for field in ["started_at_ms", "last_activity_at_ms"] {
+            *projection["provider_run"]
+                .get_mut(field)
+                .expect("runtime timestamp is serialized") = serde_json::json!(1234);
+        }
+        assert_eq!(projection["provider_run"]["model"], "codex/gpt-6.1-sol");
+        assert_eq!(
+            projection["provider_run"]["turn_accounting_model"],
+            "gpt-6.1-sol"
+        );
+        assert_eq!(
+            projection["provider_run"]["usage"]["turn_accounting"]["input_tokens"],
+            30
+        );
+        let restored: RelayPeerEvent = serde_json::from_value(projection.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), projection);
+        let wire = serde_json::json!({"relay_peer_protocol_version": RELAY_PEER_PROTOCOL_VERSION,
+            "completion": snapshot, "populated_projection": projection});
+        let serialized = serde_json::to_string(&wire)
+            .expect("completion and populated projection should encode");
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),

@@ -9,7 +9,11 @@ use crate::{
 };
 
 pub(crate) fn should_record(batch: &ProviderPromptSignalBatch) -> bool {
-    batch.resolved_usage.is_some() || batch.prompt_completed || batch.terminal_failure.is_some()
+    batch.accounting_model.is_some()
+        || batch.resolved_model.is_some()
+        || batch.resolved_usage.is_some()
+        || batch.prompt_completed
+        || batch.terminal_failure.is_some()
 }
 
 pub(crate) fn provider_batch(
@@ -24,7 +28,7 @@ pub(crate) fn provider_batch(
     let agent_id = agent.id();
     let previous = report::latest(store, session_id, prompt.id(), provider_run_id)?;
     let counters = batch.resolved_usage;
-    let mut turn = TurnUsage {
+    let turn = TurnUsage {
         session_id: session_id.into(),
         agent_id: agent_id.into(),
         parent_agent_id: agent.parent_agent_id().map(str::to_string),
@@ -32,9 +36,11 @@ pub(crate) fn provider_batch(
         provider_run_id: provider_run_id.into(),
         provider: run.provider().into(),
         model: batch
-            .resolved_model
+            .accounting_model
             .clone()
-            .unwrap_or_else(|| run.model().into()),
+            .or_else(|| batch.resolved_model.clone())
+            .or_else(|| previous.as_ref().map(|turn| turn.model.clone()))
+            .unwrap_or_else(|| "unknown".into()),
         completed: batch.prompt_completed
             || batch.terminal_failure.is_some()
             || previous.as_ref().is_some_and(|t| t.completed),
@@ -50,11 +56,7 @@ pub(crate) fn provider_batch(
                 .or_else(|| previous.as_ref().and_then(|t| t.provider_counters)),
             None => previous.as_ref().and_then(|t| t.provider_counters),
         },
-        api_equivalent_nanodollars: None,
-        price_table_version: 0,
-        price_table_date: String::new(),
     };
-    report::stamp(&mut turn);
     if previous.as_ref() == Some(&turn) {
         return Ok(());
     }

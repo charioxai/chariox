@@ -51,6 +51,7 @@ A run the OS's out-of-memory killer may have cut off (the system's kill count gr
 for admission: the next run starts unknown, not at the size where it was cut off.
 
 A full disk is the same last resort, for the volume a command writes to.
+With no agent command identified as writing to the filling volume, nobody is stopped.
 A volume is short when its free space is below half its floor (1% of the
 volume, 64–512 MiB) or when it is within the fill horizon of full at the rate
 its free space is losing room (observed from the free space itself, over the
