@@ -4,10 +4,13 @@ use super::*;
 #[test]
 fn credfix_logout_shapes_are_versioned_hashed_and_backward_compatible() {
     use sha2::{Digest, Sha256};
-    assert_eq!(LOCAL_DAEMON_PROTOCOL_VERSION, 549);
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
     assert_eq!(
         crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
-        157
+        crate::test_support::expected_relay_peer_protocol_version()
     );
     let snapshot = serde_json::json!({
         "local_protocol": LOCAL_DAEMON_PROTOCOL_VERSION,
@@ -34,7 +37,7 @@ fn credfix_logout_shapes_are_versioned_hashed_and_backward_compatible() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "d162ebb07acce6f378880057bdf0cb5ab0b3cff3e794804aa2688f8ca4751337"
+        "d93fe03535c1ec0f04da3ccd435ab21de1483f20e16cfa543b6cf2e31b1755b8"
     );
 }
 
