@@ -260,12 +260,34 @@ fn the_owner(state: &KernelRuntimeState, room: &str) -> String {
 
 /// The existing synthetic running-window precondition, bound to the actual admitted prompt.
 /// The public tool still derives its agent and verifies this window; this is not live approval proof.
-fn named_window(state: &KernelRuntimeState, room: &str, text: &str) -> String {
+async fn named_window(state: &KernelRuntimeState, room: &str, text: &str) -> String {
     let agent = super::without_asking_tests::only_agent(state);
     let session = state.owned.session_store.get_session(room).unwrap();
     let prompt = if let Some(prompt) = state.owned.prompt_state_owner.active_prompt_for_agent(&session, &agent) {
         prompt
     } else {
+        if state.owned.attachment_store.list_session_attachment_ids(room).is_empty() {
+            let request = crate::local::LocalDaemonRequest::AttachToSession(
+                crate::local::AttachToSessionRequest {
+                    session_id: room.into(),
+                    client_id: "limits-owner-terminal".into(),
+                    capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+                },
+            );
+            let command = crate::runtime::command::KernelCommand::from_local_request(
+                "limits-owner-attach", None, None, &request,
+            );
+            let response = state.job_router.as_ref().expect("the fixture has its router")
+                .dispatch(command, request).await.expect("the owner attaches through the public route");
+            let crate::local::LocalDaemonResponse::SessionAttached { attachment } = response else {
+                panic!("the public owner attach returns its actual attachment: {response:?}");
+            };
+            assert_eq!(attachment.session_id(), room);
+            assert_eq!(attachment.client_id(), "limits-owner-terminal");
+            assert_eq!(attachment.owner_user_id(), session.owner_user_id());
+            assert!(state.owned.attachment_store.list_session_attachment_ids(room)
+                .iter().any(|id| id == attachment.id()));
+        }
         let attachment = state.owned.attachment_store.list_session_attachment_ids(room)
             .into_iter().next().expect("the fixture has an attachment");
         let pending = crate::session::PromptQueueItem::new(
@@ -452,7 +474,7 @@ async fn agent_raise_needs_the_exact_named_owner_window() {
     assert!(error.to_string().contains("15") && error.to_string().contains("EUR"));
     assert!(service.sets.lock().unwrap().is_empty(), "nothing is sent without the named owner authority");
     no_card(&state, &room);
-    let entry = named_window(&state, &room, "raise account limits to 15 EUR a day");
+    let entry = named_window(&state, &room, "raise account limits to 15 EUR a day").await;
     let answer = change(&state, &token, args).await.unwrap();
     assert_eq!(answer["limits"]["account"]["spend_per_day_micros"], 15_000_000);
     assert_eq!(answer["limits"]["account"]["machines_at_once"], 2);
@@ -469,7 +491,7 @@ async fn an_unnamed_or_insufficient_raise_changes_nothing() {
     let service = service(2, 10_000_000).await;
     let (state, token, room, _worktree) = super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None, None)).await;
     for grant in [None, Some("raise account limits to 3 machines"), Some("raise no-ask limits to 4 machines")] {
-        if let Some(text) = grant { named_window(&state, &room, text); }
+        if let Some(text) = grant { named_window(&state, &room, text).await; }
         owner_step(&change(&state, &token, serde_json::json!({"machines_at_once":4})).await.unwrap_err());
         assert!(service.sets.lock().unwrap().is_empty());
         assert_eq!(service.account.lock().unwrap().machines, 2);
@@ -481,7 +503,7 @@ async fn an_unnamed_or_insufficient_raise_changes_nothing() {
 async fn an_agent_cannot_send_an_obsolete_expected_limit_version() {
     let service = service(2, 10_000_000).await;
     let (state, _token, room, _worktree) = super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(None, None)).await;
-    named_window(&state, &room, "raise account limits to 4 machines");
+    named_window(&state, &room, "raise account limits to 4 machines").await;
     { let mut account = service.account.lock().unwrap(); account.machines = 3; account.version += 1; }
     let request = ControlPlaneRequest::SetLimits { expected_version:1, machines_at_once:4, spend_per_day_micros:10_000_000, approval:None };
     let agent = super::without_asking_tests::only_agent(&state);
@@ -500,11 +522,11 @@ async fn a_no_ask_raise_needs_its_own_named_owner_scope() {
     let service = service(8, 10_000_000).await;
     let (state, token, room, _worktree) = super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2), None)).await;
     let args = serde_json::json!({"scope":"no_ask","machines_at_once":5});
-    named_window(&state, &room, "raise account limits to 5 machines");
+    named_window(&state, &room, "raise account limits to 5 machines").await;
     owner_step(&change(&state, &token, args.clone()).await.unwrap_err());
     assert_eq!(no_ask_max(&state), Some(2), "account authority cannot raise no-ask limits");
     no_card(&state, &room);
-    named_window(&state, &room, "raise no-ask limits to 5 machines");
+    named_window(&state, &room, "raise no-ask limits to 5 machines").await;
     let answer = change(&state, &token, args).await.unwrap();
     assert_eq!(answer["limits"]["no_ask"]["machines_at_once"], 5);
     assert!(service.sets.lock().unwrap().is_empty(), "the service holds no no-ask limits");
@@ -738,11 +760,11 @@ async fn no_ask_classes_lower_directly_and_need_the_exact_named_target_to_expand
     assert_eq!(lowered["limits"]["no_ask"]["classes"], serde_json::json!(["small"]));
     assert_eq!(classes_of(&state),Some(vec!["small".into()])); keep_the_account(&state,&account); no_card(&state,&room);
     for text in ["raise no-ask limits to 8 machines", "raise account limits to 8 machines", "raise no-ask limits to classes [\"small\"]"] {
-        named_window(&state,&room,text);
+        named_window(&state,&room,text).await;
         owner_step(&change(&state,&token,serde_json::json!({"scope":"no_ask","classes":["small","big"]})).await.unwrap_err());
         assert_eq!(classes_of(&state),Some(vec!["small".into()])); no_card(&state,&room);
     }
-    named_window(&state,&room,"raise no-ask limits to classes [\"big\",\"small\"]");
+    named_window(&state,&room,"raise no-ask limits to classes [\"big\",\"small\"]").await;
     let answer=change(&state,&token,serde_json::json!({"scope":"no_ask","classes":["small","big"]})).await.unwrap();
     assert_eq!(answer["limits"]["no_ask"]["classes"],serde_json::json!(["small","big"]));
     assert_eq!(classes_of(&state),Some(vec!["small".into(),"big".into()])); keep_the_account(&state,&account);
@@ -797,7 +819,7 @@ async fn a_named_approval_is_not_stale_when_only_usage_moves_between_reads() {
     service.counts.store(true,std::sync::atomic::Ordering::SeqCst);
     service.move_usage_on_third_read.store(true,std::sync::atomic::Ordering::SeqCst);
     let (state,token,room,_worktree)=super::without_asking_tests::agent_kernel(service.api_url.clone(),crate::config::UserAgentsConfig::default()).await;
-    named_window(&state,&room,"raise account limits to 15 EUR a day");
+    named_window(&state,&room,"raise account limits to 15 EUR a day").await;
     let answer=change(&state,&token,serde_json::json!({"spend_per_day_micros":15_000_000})).await.unwrap();
     assert_eq!(answer["limits"]["account"]["spend_per_day_micros"],15_000_000);
     assert!(service.limits_reads.load(std::sync::atomic::Ordering::SeqCst)>=3, "the actual request rechecks the limits");
@@ -816,11 +838,11 @@ async fn a_combined_no_ask_change_requires_one_grant_for_every_raise_before_any_
     change(&state,&token,serde_json::json!({"scope":"no_ask","classes":["small"]})).await.unwrap(); keep_the_account(&state,&account);
     let before=state.owned.config_projection.snapshot().user_config.agents;
     for text in ["raise no-ask limits to classes [\"small\",\"big\"]", "raise no-ask limits to 5 machines"] {
-        named_window(&state,&room,text);
+        named_window(&state,&room,text).await;
         owner_step(&change(&state,&token,serde_json::json!({"scope":"no_ask","classes":["small","big"],"machines_at_once":5})).await.unwrap_err());
         assert_eq!(state.owned.config_projection.snapshot().user_config.agents,before,"alternating partial grants never change either field"); no_card(&state,&room);
     }
-    named_window(&state,&room,"raise no-ask limits to 5 machines and classes [\"small\",\"big\"]");
+    named_window(&state,&room,"raise no-ask limits to 5 machines and classes [\"small\",\"big\"]").await;
     change(&state,&token,serde_json::json!({"scope":"no_ask","classes":["small","big"],"machines_at_once":5})).await.unwrap();
     assert_eq!(classes_of(&state),Some(vec!["small".into(),"big".into()])); assert_eq!(no_ask_max(&state),Some(5)); no_card(&state,&room);
 }
@@ -830,7 +852,7 @@ async fn a_named_no_ask_raise_never_overwrites_a_newer_owner_setting() {
     use std::future::Future;
     let service=service(8,10_000_000).await;
     let (state,_token,room,_worktree)=super::without_asking_tests::agent_kernel(service.api_url.clone(),no_ask(Some(2),None)).await;
-    named_window(&state,&room,"raise no-ask limits to 5 machines");
+    named_window(&state,&room,"raise no-ask limits to 5 machines").await;
     let capability: MachineAllocationCapability=serde_json::from_value(serde_json::json!({
         "revision":"v1","actions":["acquire","limits","set_limits"],"offer":null,
         "offers":[option("small",2,1_000),option("big",8,4_000)]
@@ -1053,7 +1075,7 @@ async fn a_committed_no_ask_change_never_replays_over_an_interleaved_owner_lower
     let service = service(8, 10_000_000).await;
     let (state, token, room, _worktree) =
         super::without_asking_tests::agent_kernel(service.api_url.clone(), no_ask(Some(2), None)).await;
-    named_window(&state, &room, "raise no-ask limits to 5 machines");
+    named_window(&state, &room, "raise no-ask limits to 5 machines").await;
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let complete = done.clone();
     let app = state.app.clone();
