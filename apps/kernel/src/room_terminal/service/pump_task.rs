@@ -144,7 +144,13 @@ impl RoomTerminalService {
             if let Some(sweep) = &terminal.session_sweep {
                 sweep.stop();
             }
-            if let Err(error) = pty.remove_process(run_id) {
+            // Close is one-shot: keep the real child in the existing bounded
+            // reap owner until its exit is observed, before ending the terminal.
+            let mut reaps = crate::pty::PtyShutdownReaps::default();
+            if let Err(error) = pty
+                .remove_process_with_reaps(run_id, Some(&mut reaps))
+                .and_then(|_| reaps.finish())
+            {
                 crate::logging::error_with_fields(
                     "room_terminal.close",
                     "terminal process could not be removed",

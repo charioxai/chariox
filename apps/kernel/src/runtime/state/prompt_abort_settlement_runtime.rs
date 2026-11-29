@@ -303,24 +303,8 @@ impl KernelRuntimeState {
             let replace_run = tokio::time::timeout(PROMPT_ABORT_TIMEOUT, attempt)
                 .await
                 .unwrap_or(true);
-            // Native interruption keeps the process for the next turn. Its compaction
-            // and workflow-aware queue settlement run after provider I/O's deadline.
-            let native = state
-                .owned
-                .provider_store
-                .get_run(&dispatch.provider_run_id)
-                .is_ok_and(|run| {
-                    !state
-                        .owned
-                        .provider_store
-                        .run_uses_structured_prompt_io(&run)
-                });
-            let shared_pty = state.with_app_side_effect(|app| {
-                app.pty().process_is_shared(&dispatch.provider_run_id)
-            }).await;
-            if !replace_run && native && !shared_pty {
-                state.settle_stopped_native_prompt(&dispatch).await;
-            }
+            // Interrupt admission is not physical settlement. The exact
+            // finisher retains every owned native turn until cleanup completes.
             let mut reported_cleanup_failure = false;
             loop {
                 match state
