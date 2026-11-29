@@ -44,6 +44,7 @@ pub(super) fn apply_claude_usage_capture(
             let mut usage = run.usage();
             // A context snapshot observes this prompt, not the preceding turn's bill.
             usage.turn_accounting = None;
+            usage.accounting = None;
             usage
         });
         usage.context_tokens = Some(used);
