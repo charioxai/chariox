@@ -23,7 +23,7 @@ def unchanged_workspace(workspace, base_commit):
                               capture_output=True, text=True, timeout=30)
         if head.returncode != 0 or head.stdout.strip() != base_commit:
             return False
-        status = subprocess.run(['git', '-C', str(workspace), 'status', '--porcelain', '--untracked-files=normal'],
+        status = subprocess.run(['git', '-C', str(workspace), 'status', '--porcelain', '--untracked-files=all', '--ignored=matching'],
                                 capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return False

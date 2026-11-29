@@ -85,8 +85,15 @@ def resume_interrupted_campaign(campaign, identity, output):
     if (any(campaign.get(k) != v for k, v in identity.items()) or campaign.get('status') != 'blocked'
             or not campaign.get('failure_kind') or 'first_failing_task' in campaign):
         raise ValueError('MP-08 / MP-10: interrupted campaign identity/status differs')
-    recorded = {Path(item['official_result']).relative_to(output / 'jobs').parts[0]
-                for kind in ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts'] for item in campaign.get(kind, [])}
+    results = [Path(item['official_result']) for kind in
+               ['tasks', 'admission_attempts', 'quota_attempts', 'setup_attempts'] for item in campaign.get(kind, [])]
+    recorded = {path.relative_to(output / 'jobs').parts[0] for path in results}
+    for path in results:
+        try:
+            if not path.is_file() or not isinstance(json.loads(path.read_text()), dict):
+                raise ValueError('recorded result is missing or is not an object')
+        except (OSError, ValueError) as error:
+            raise ValueError('MP-08 / MP-10: recorded Harbor result is unavailable: ' + str(path)) from error
     jobs = output / 'jobs'
     if not jobs.exists() and recorded:
         raise ValueError('MP-08 / MP-10: recorded Harbor job evidence is missing')

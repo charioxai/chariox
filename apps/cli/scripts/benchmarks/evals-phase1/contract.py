@@ -107,7 +107,15 @@ def task_usage(report, session_id, agent_id, prompt_id, intended_bindings=()):
         values=[t['usage'].get(source_key) for t in turns]
         usage[key]=sum(values) if all(type(n) is int and n>=0 for n in values) else None
     if any(usage[k] is None for k in ['input_tokens','cached_input_tokens','output_tokens']):return None
-    return {'session_id':session_id,'complete':True,'provider_run_ids':run_ids,**usage}
+    measured_turns=[]
+    for turn in turns:
+        counters={key:turn['usage'].get(key.removesuffix('_tokens') if key.startswith('cache_write') else key)
+                  for key in usage}
+        measured_turns.append({'session_id':session_id,'agent_id':turn['agent_id'],'prompt_id':turn['prompt_id'],
+                               'provider_run_id':turn['provider_run_id'],'provider':turn.get('provider') or None,
+                               'model':turn.get('model') or None,'usage':counters})
+    return {'receipt_version':2,'session_id':session_id,'complete':True,
+            'provider_run_ids':run_ids,'turns':measured_turns,**usage}
 
 
 def session_usage_visible(report, visible):

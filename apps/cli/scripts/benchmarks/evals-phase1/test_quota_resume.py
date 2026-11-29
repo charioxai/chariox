@@ -37,6 +37,22 @@ class QuotaResumeTests(unittest.TestCase):
                 if submitted or not matches:
                     self.assertEqual(len(list((root / 'unsettled-attempts').rglob('.git'))), 1)
 
+    def test_ignored_additions_are_archived_instead_of_reused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);workspace=root/'workspace'
+            subprocess.run(['git','init','-q',str(workspace)],check=True)
+            (workspace/'.gitignore').write_text('generated-module/\n')
+            subprocess.run(['git','-C',str(workspace),'add','.gitignore'],check=True)
+            subprocess.run(['git','-C',str(workspace),'-c','user.name=Test','-c','user.email=test@example.invalid',
+                            'commit','-qm','baseline'],check=True)
+            base=subprocess.check_output(['git','-C',str(workspace),'rev-parse','HEAD'],text=True).strip()
+            (workspace/'generated-module').mkdir();(workspace/'generated-module/state.txt').write_text('retained')
+            result=root/'task.json';result.write_text(json.dumps({'status':'failed','cleanup_complete':True}))
+            self.assertTrue(archive_unsettled_attempt(result,root/'prediction',workspace,base))
+            self.assertFalse(workspace.exists())
+            retained=list((root/'unsettled-attempts').rglob('state.txt'))
+            self.assertEqual(len(retained),1);self.assertEqual(retained[0].read_text(),'retained')
+
     def test_completed_or_unclean_attempt_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);result=root/'task.json';prediction=root/'task.prediction.jsonl'

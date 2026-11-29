@@ -34,6 +34,9 @@ pub struct RuntimeProviderRun {
     usage_tokens_total: Option<u64>,
     #[serde(default, skip_serializing_if = "ProviderRunTokenUsage::is_empty")]
     usage: ProviderRunTokenUsage,
+    /// Prompt-bound accounting identity; never used to select a runtime model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_accounting_model: Option<String>,
     state: ProviderRunState,
     endpoint_mode: AgentEndpointMode,
     #[serde(default, skip_serializing_if = "ProviderClientInterface::is_chariox")]
@@ -154,6 +157,7 @@ impl RuntimeProviderRun {
             variant: request.variant.clone(),
             usage_tokens_total: None,
             usage: ProviderRunTokenUsage::default(),
+            turn_accounting_model: None,
             state: ProviderRunState::Starting,
             endpoint_mode: launch_result.endpoint_mode,
             client_interface: request.client_interface,
@@ -231,6 +235,7 @@ impl RuntimeProviderRun {
             variant: None,
             usage_tokens_total: None,
             usage: ProviderRunTokenUsage::default(),
+            turn_accounting_model: None,
             state: ProviderRunState::Starting,
             endpoint_mode: AgentEndpointMode::Managed,
             client_interface: ProviderClientInterface::Chariox,
@@ -332,6 +337,14 @@ impl RuntimeProviderRun {
 
     pub fn usage(&self) -> ProviderRunTokenUsage {
         self.usage
+    }
+
+    pub fn turn_accounting_model(&self) -> Option<&str> {
+        self.turn_accounting_model.as_deref()
+    }
+
+    pub(crate) fn set_turn_accounting_model(&mut self, model: Option<String>) {
+        self.turn_accounting_model = model;
     }
 
     pub fn set_usage_tokens_total(&mut self, usage_tokens_total: Option<u64>) {

@@ -16,6 +16,7 @@ class InterruptedResumeTests(unittest.TestCase):
         self.output = Path(self.scratch.name)
         (self.output / 'jobs' / 'scored-job' / 'trial').mkdir(parents=True)
         self.identity = {'source_commit': 'source', 'task_ids': ['scored', 'next']}
+        (self.output / 'jobs/scored-job/trial/result.json').write_text('{}')
         self.scored = {'task_id': 'scored', 'official_result': str(self.output / 'jobs/scored-job/trial/result.json')}
         self.campaign = {**self.identity, 'status': 'blocked', 'failure_kind': 'RuntimeError', 'finished_at': 10,
                          'tasks': [self.scored]}
@@ -49,6 +50,21 @@ class InterruptedResumeTests(unittest.TestCase):
         self.assertFalse((fresh / 'jobs').exists())
         with self.assertRaises(ValueError):
             resume_interrupted_campaign(copy.deepcopy(self.campaign), self.identity, fresh)
+
+    def test_missing_recorded_trial_result_refuses_before_mutation(self):
+        path=Path(self.scored['official_result']);path.unlink()
+        original=copy.deepcopy(self.campaign)
+        with self.assertRaises(ValueError):resume_interrupted_campaign(self.campaign,self.identity,self.output)
+        self.assertEqual(self.campaign,original)
+        path.parent.rmdir();path.parent.parent.rmdir()
+        with self.assertRaises(ValueError):resume_interrupted_campaign(self.campaign,self.identity,self.output)
+        self.assertEqual(self.campaign,original)
+
+    def test_invalid_recorded_result_refuses_before_mutation(self):
+        Path(self.scored['official_result']).write_text('{broken')
+        original=copy.deepcopy(self.campaign)
+        with self.assertRaises(ValueError):resume_interrupted_campaign(self.campaign,self.identity,self.output)
+        self.assertEqual(self.campaign,original)
 
     def test_reserve_stops_only_started_harbor_job(self):
         low = {'mem_available_bytes': 7 * GIB, 'root_free_bytes': 80 * GIB}

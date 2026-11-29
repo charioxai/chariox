@@ -61,9 +61,7 @@ impl RemoteLeaseRuntime<'_> {
             .filter(|turn| {
                 turn.agent_id == leased.backing_agent_id && turn.provider == run.provider()
             });
-        if let Some(turn) = turn.as_ref() {
-            run.set_model(turn.model.clone());
-        }
+        run.set_turn_accounting_model(turn.as_ref().map(|turn| turn.model.clone()));
         let mut counters = run.usage();
         counters.turn_accounting = turn.as_ref().and_then(|turn| turn.usage);
         counters.accounting = turn.as_ref().and_then(|turn| turn.provider_counters);
@@ -134,5 +132,132 @@ impl RemoteLeaseRuntime<'_> {
             },
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{
+        AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, ProviderPromptSignalBatch,
+        ProviderRunTokenUsage, RuntimeProviderRun,
+    };
+    #[test]
+    fn worker_accounting_model_preserves_selection_across_two_bound_turns() {
+        let root = crate::test_support::TestWorktree::new("worker-accounted-model");
+        let mut config = crate::config::DaemonConfig::for_tests()
+            .with_session_history_root(root.path().join("history"));
+        config.user_config_path = root.path().join("config.toml");
+        config.user_config.history.operational.path =
+            Some(root.path().join("history.db").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(root.path().join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path =
+            Some(root.path().join("artifacts.db").display().to_string());
+        config.user_config.state.path = Some(root.path().join("state.db").display().to_string());
+        let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::local::CreateSessionRequest::new(
+                "workspace",
+                "worktree",
+            ))
+            .unwrap();
+        let request = LaunchProviderRequest::new(
+            session.id(),
+            "claude",
+            "claude",
+            "default",
+            "claude-sonnet-4-6",
+        )
+        .with_agent_id(agent.id());
+        let mut run = RuntimeProviderRun::new(
+            "worker-run",
+            &request,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "accounting-fixture".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        let leased = crate::execution_lease::LeasedAgent::new(
+            "leased".into(),
+            "lease".into(),
+            "home-agent".into(),
+            "claude".into(),
+            "default".into(),
+            Some("claude-sonnet-4-6".into()),
+            None,
+            None,
+            None,
+            session.id().into(),
+            agent.id().into(),
+            "attachment".into(),
+        );
+        for prompt_id in ["worker-prompt-one", "worker-prompt-two"] {
+            let prompt = crate::session::PromptQueueItem::new(
+                prompt_id,
+                "attachment",
+                agent.id(),
+                "task",
+                crate::session::PromptStatus::Running,
+            );
+            let usage = crate::usage_accounting::Usage {
+                input: Some(10),
+                cached_input: Some(0),
+                output: Some(1),
+                ..Default::default()
+            };
+            let batch = ProviderPromptSignalBatch {
+                resolved_model: Some("claude/claude-sonnet-4-6".into()),
+                resolved_usage: Some(ProviderRunTokenUsage {
+                    accounting: Some(usage),
+                    turn_accounting: Some(usage),
+                    ..Default::default()
+                }),
+                prompt_completed: true,
+                ..Default::default()
+            };
+            crate::usage_accounting::record::provider_batch(
+                &app.operational_history,
+                &run,
+                &agent,
+                &prompt,
+                &batch,
+            )
+            .unwrap();
+            RemoteLeaseRuntime::new(&mut app)
+                .bind_worker_turn_usage(&leased, "worker-run", &[], Some(prompt_id), &mut run)
+                .unwrap();
+            assert_eq!(run.model(), "claude-sonnet-4-6");
+            assert_eq!(
+                run.turn_accounting_model(),
+                Some("claude/claude-sonnet-4-6")
+            );
+            assert_eq!(run.usage().turn_accounting, Some(usage));
+            run = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+            assert_eq!(run.model(), "claude-sonnet-4-6");
+            assert_eq!(
+                run.turn_accounting_model(),
+                Some("claude/claude-sonnet-4-6")
+            );
+        }
+        RemoteLeaseRuntime::new(&mut app)
+            .bind_worker_turn_usage(
+                &leased,
+                "worker-run",
+                &[],
+                Some("unmeasured-next-prompt"),
+                &mut run,
+            )
+            .unwrap();
+        assert_eq!(run.model(), "claude-sonnet-4-6");
+        assert_eq!(run.turn_accounting_model(), None);
+        assert_eq!(run.usage().turn_accounting, None);
     }
 }

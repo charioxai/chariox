@@ -842,8 +842,27 @@ fn native_completion_correlation_distinguishes_durable_and_native_prompts() {
 
 #[test]
 fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
+    assert_leased_usage_model("managed-dev-stub", "default", "provider-resolved-model");
+}
+
+#[test]
+fn leased_claude_accounting_model_does_not_change_second_turn_profile() {
+    assert_leased_usage_model("claude", "claude-sonnet-4-6", "claude/claude-sonnet-4-6");
+}
+
+fn assert_leased_usage_model(provider: &str, selected_model: &str, accounted_model: &str) {
     let worktree = crate::test_support::TestWorktree::new("mp08-leased-usage");
-    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let mut config =
+        DaemonConfig::for_tests().with_session_history_root(worktree.path().join("history"));
+    config.user_config_path = worktree.path().join("config.toml");
+    config.user_config.history.operational.path =
+        Some(worktree.path().join("history.db").display().to_string());
+    config.user_config.artifacts.operational.root =
+        Some(worktree.path().join("artifacts").display().to_string());
+    config.user_config.artifacts.operational.index_path =
+        Some(worktree.path().join("artifacts.db").display().to_string());
+    config.user_config.state.path = Some(worktree.path().join("state.db").display().to_string());
+    let mut app = DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(
             worktree
@@ -873,10 +892,10 @@ fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
     bind_projection_test_worker(&app, agent.id(), "worker-run");
     let request = LaunchProviderRequest::new(
         "worker-session",
-        "managed-dev-stub",
-        "managed-dev-stub",
+        provider,
+        provider,
         "default",
-        "default",
+        selected_model,
     )
     .with_agent_id("worker-agent");
     let mut run = RuntimeProviderRun::new(
@@ -895,7 +914,7 @@ fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
         },
     );
     let usage = crate::usage_accounting::codex_usage(&serde_json::json!({"inputTokens":30,"cachedInputTokens":10,"outputTokens":7,"reasoningOutputTokens":2})).unwrap();
-    run.set_model("provider-resolved-model");
+    run.set_turn_accounting_model(Some(accounted_model.into()));
     run.set_usage(crate::provider::ProviderRunTokenUsage {
         accounting: Some(usage),
         turn_accounting: Some(usage),
@@ -952,18 +971,64 @@ fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
     assert_eq!(turn.agent_id, agent.id());
     assert!(turn.completed);
     assert_eq!(turn.usage, Some(usage));
-    assert_eq!(turn.provider, "managed-dev-stub");
-    assert_eq!(turn.model, "provider-resolved-model");
+    assert_eq!(turn.provider, provider);
+    assert_eq!(turn.model, accounted_model);
+    assert_eq!(
+        app.agents().get_agent(agent.id()).unwrap().model(),
+        Some(selected_model)
+    );
     let before = report.clone();
     RemoteLeaseRuntime::new(&mut app)
         .project_remote_runtime_projection(
             crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
-            event,
+            event.clone(),
         )
         .unwrap();
     assert_eq!(
         crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
             .unwrap(),
         before
+    );
+    let second = crate::session::PromptQueueItem::new(
+        "second-home-prompt",
+        attachment.id(),
+        agent.id(),
+        "next task",
+        crate::session::PromptStatus::Queued,
+    );
+    let PromptSubmissionOutcome::Started { prompt: second } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), second, false)
+        .unwrap()
+    else {
+        panic!("second leased prompt starts")
+    };
+    let mut second_event = event;
+    if let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+        completions,
+        ..
+    } = &mut second_event
+    {
+        completions[0].home_prompt_id = Some(second.id().into());
+        completions[0].message_id = "second-usage-completion".into();
+    }
+    RemoteLeaseRuntime::new(&mut app)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            second_event,
+        )
+        .unwrap();
+    let second_report =
+        crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
+            .unwrap();
+    let second_usage = second_report
+        .turns
+        .iter()
+        .find(|turn| turn.prompt_id == second.id())
+        .expect("second bound accounting turn");
+    assert_eq!(second_usage.model, accounted_model);
+    assert_eq!(second_usage.usage, Some(usage));
+    assert_eq!(
+        app.agents().get_agent(agent.id()).unwrap().model(),
+        Some(selected_model)
     );
 }

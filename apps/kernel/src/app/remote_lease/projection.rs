@@ -979,7 +979,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             (
                 run.usage(),
                 run.provider().to_string(),
-                run.model().to_string(),
+                run.turn_accounting_model().unwrap_or("unknown").to_string(),
             )
         });
         if let Some(provider_run) = provider_run {

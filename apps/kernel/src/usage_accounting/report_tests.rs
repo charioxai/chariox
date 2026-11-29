@@ -154,3 +154,24 @@ fn mp08_mp10_mp11_previous_usage_lookup_does_not_decode_other_turns() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn session_usage_empty_and_populated_preserve_counter_only_wire() {
+    for turns in [vec![], vec![turn("prompt", "agent", None, 0)]] {
+        let response = crate::local::LocalDaemonResponse::SessionUsage {
+            report: from_turns("session", turns),
+        };
+        let wire = serde_json::to_value(&response).unwrap();
+        let report = &wire["SessionUsage"]["report"];
+        assert!(report["total"]["usage"]["input_tokens"].is_number());
+        assert!(report["total"].get("api_equivalent_nanodollars").is_none());
+        for turn in report["turns"].as_array().unwrap() {
+            assert_eq!(turn["usage"]["input_tokens"], 0);
+            assert!(turn.get("api_equivalent_nanodollars").is_none());
+            assert!(turn.get("price_table_version").is_none());
+            assert!(turn.get("price_table_date").is_none());
+        }
+        let decoded: crate::local::LocalDaemonResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, response);
+    }
+}

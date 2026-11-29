@@ -37,3 +37,20 @@ class SessionProjectionTests(unittest.TestCase):
         report={'total':{'turns':2,'usage':{'input_tokens':1020,'cached_input_tokens':None,'output_tokens':24,'reasoning_tokens':None}}}
         self.assertTrue(session_usage_visible(report,'Session: 2 turns; input 1020; cached unavailable; output 24; reasoning unavailable;'))
         self.assertFalse(session_usage_visible(report,'Session: 2 turns; input 20; cached unavailable; output 24; reasoning unavailable;'))
+
+
+class MeasuredIdentityTests(unittest.TestCase):
+    def test_receipt_retains_each_bound_turn_model_and_counters(self):
+        def turn(agent, prompt, provider, model, count):
+            return {'agent_id':agent, 'prompt_id':prompt, 'provider_run_id':'run-'+prompt,
+                    'provider':provider, 'model':model, 'completed':True,
+                    'usage':{'input_tokens':count, 'cached_input_tokens':0, 'output_tokens':1}}
+        selected=[turn('a','p','codex','resolved-model',10),turn('child','cp','claude',None,20)]
+        receipt=task_usage({'session_id':'s','turns':selected},'s','a','p',[('child','cp')])
+        self.assertEqual(receipt['input_tokens'],30)
+        self.assertEqual(receipt['receipt_version'],2)
+        self.assertEqual([(t['provider'],t['model'],t['usage']['input_tokens']) for t in receipt['turns']],
+                         [('codex','resolved-model',10),('claude',None,20)])
+        self.assertEqual([t['provider_run_id'] for t in receipt['turns']], receipt['provider_run_ids'])
+        self.assertEqual([(t['agent_id'],t['prompt_id'],t['session_id']) for t in receipt['turns']],
+                         [('a','p','s'),('child','cp','s')])
