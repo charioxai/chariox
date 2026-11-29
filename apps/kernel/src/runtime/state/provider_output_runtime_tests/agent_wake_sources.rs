@@ -2737,7 +2737,16 @@ async fn an_ordinary_timer_named_like_a_backstop_keeps_its_turns_rescue() {
     assert_stated_wait_rescue(true).await;
 }
 
+#[tokio::test]
+async fn a_backstop_keeps_its_origin_after_finished_wake_retention() {
+    assert_stated_wait_rescue_after_retention(false, true).await;
+}
+
 async fn assert_stated_wait_rescue(ordinary_timer: bool) {
+    assert_stated_wait_rescue_after_retention(ordinary_timer, false).await;
+}
+
+async fn assert_stated_wait_rescue_after_retention(ordinary_timer: bool, prune: bool) {
     let f = fixture("row-554-backstop-chain", false).await;
     let turn_1 = f.begin("turn-1");
     if ordinary_timer {
@@ -2831,6 +2840,24 @@ async fn assert_stated_wait_rescue(ordinary_timer: bool) {
             .any(|wake| wake.last_fired_at_ms.is_some()),
         "the backstop fired to start the next turn"
     );
+    if prune {
+        let task = f.store().agent_tasks(Some(&f.room), Some(&f.agent)).unwrap()
+            .into_iter().find(|task| task.prompt_id == delivered).unwrap();
+        for n in 0..65 {
+            let mut timer = f.wake(&task, &format!("retention-timer-{n}"));
+            timer.kind = "timer".into(); timer.state = "scheduled".into();
+            timer.next_due_ms = Some(fired + n + 1);
+            f.store().agent_lifecycle(Operation::ArmWake { task: task.task_id.clone(), prompt: task.prompt_id.clone(), wake: Box::new(timer) }).unwrap();
+            f.store().agent_lifecycle(Operation::FireWakes { now: fired + n + 1 }).unwrap();
+            let fired_wake = f.store().agent_wake(&format!("retention-timer-{n}")).unwrap().unwrap();
+            f.store().agent_lifecycle(Operation::Ack { room: f.room.clone(), agent: f.agent.clone(),
+                sequence: fired_wake.last_sequence.unwrap(), handled: true, now: fired + n + 1 }).unwrap();
+        }
+        assert!(f.store().agent_wake(&armed[0].id).unwrap().is_none(),
+            "the real finished-wake retention must remove the original source");
+        assert!(f.store().agent_event_for_prompt(&f.room, &f.agent, &delivered).unwrap().is_some(),
+            "the actual durable delivery remains the prompt's provenance");
+    }
     f.runtime.owned.arm_wakes_at_turn_end(
         &f.room,
         &f.agent,
@@ -2840,7 +2867,7 @@ async fn assert_stated_wait_rescue(ordinary_timer: bool) {
     );
     assert_eq!(
         backstops(&f).len(),
-        if ordinary_timer { 2 } else { 1 },
+        if ordinary_timer { 2 } else if prune { 0 } else { 1 },
         "only a genuine kernel backstop delivery suppresses another rescue"
     );
     assert!(

@@ -793,7 +793,7 @@ impl KernelRuntimeState {
         let native_error = terminal_failure
             .as_deref()
             .map(|message| provider_error_message(message).unwrap_or_else(|| message.to_string()));
-        let terminal_failure = terminal_failure
+        let mut terminal_failure = terminal_failure
             .as_deref()
             .map(provider_prompt_dispatch_failure_notice);
         let mut failure = poll_result.turn_outcome.clone().or_else(|| {
@@ -808,7 +808,7 @@ impl KernelRuntimeState {
         // Only adapter-protocol error frames set this provenance bit. PTY or
         // stderr text may still fail the prompt, but never becomes durable
         // provider termination evidence.
-        let provider_termination = poll_result
+        let mut provider_termination = poll_result
             .process_memory_limit_bytes
             .map(|limit| {
                 crate::provider::ProviderRunTermination::memory_limit(
@@ -838,7 +838,7 @@ impl KernelRuntimeState {
             });
         // A kernel-ended tree (memory limit, controller stop) names its own
         // outcome; otherwise the harness's error is classified.
-        let failure = provider_termination
+        let mut failure = provider_termination
             .as_ref()
             .and_then(|termination| termination.failure.clone())
             .or(failure);
@@ -1020,6 +1020,15 @@ impl KernelRuntimeState {
                 owned.mark_prompt_completion_recorded(provider_run_id);
             }
         }
+        // An empty follow-up poll must not erase a terminal result whose
+        // settlement is held behind another prompt-owned publication.
+        if settle_prompt {
+            if let Some(message) = terminal_failure.as_ref() {
+                owned.structured_output_records.retain_terminal_outcome(provider_run_id,
+                    prompt_metadata.prompt_id.clone(),
+                    message.clone(), provider_termination.clone(), failure.clone());
+            }
+        }
         if !settle_prompt
             || owned
                 .provider_store
@@ -1027,7 +1036,13 @@ impl KernelRuntimeState {
         {
             return Ok(records);
         }
+        if let Some(deferred) = owned.structured_output_records.terminal_outcome(provider_run_id, &prompt_metadata.prompt_id) {
+            terminal_failure = Some(deferred.message);
+            provider_termination = deferred.termination;
+            failure = deferred.outcome;
+        }
         if let Some(message) = terminal_failure {
+            self.flush_provider_history(provider_run_id).await?;
             if !prompt_completed
                 && !owned.provider_run_has_bound_prompt(session_id, provider_run_id)?
             {
@@ -1035,6 +1050,7 @@ impl KernelRuntimeState {
                 // retires the run and the next prompt starts on a fresh one.
                 self.retire_owned_provider_run_after_terminal_failure(session_id, provider_run_id)
                     .await;
+                owned.structured_output_records.finish_terminal_outcome(provider_run_id, &prompt_metadata.prompt_id);
                 return Ok(records);
             }
             self.fail_owned_provider_prompt_with_termination_if_matches(
@@ -1042,11 +1058,12 @@ impl KernelRuntimeState {
                 provider_run_id,
                 &message,
                 false,
-                None,
+                prompt_metadata.prompt_id.as_deref(),
                 provider_termination,
                 failure,
             )
             .await?;
+            owned.structured_output_records.finish_terminal_outcome(provider_run_id, &prompt_metadata.prompt_id);
             return Ok(records);
         }
         if !self

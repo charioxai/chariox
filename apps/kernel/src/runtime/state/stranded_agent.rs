@@ -341,11 +341,10 @@ impl KernelRuntimeOwnedState {
                 // on its own did not start it, so that turn keeps its rescue.
                 let rescued = match store.agent_event_for_prompt(room, agent, &task.prompt_id)? {
                     Some(event) if event.target_prompt_id.is_none() => {
-                        store.agent_wake(&event.source_id)?.is_some_and(|wake| {
-                            wake.room_id == room
-                                && wake.agent_id == agent
-                                && is_kernel_backstop(&wake)
-                        })
+                        matches!(event.kind.as_str(), "timer_fired" | "source_completed")
+                            && [&event.payload, &event.payload["public_answer"]].into_iter()
+                                .any(|payload| payload["kind"] == "timer"
+                                    && payload["kernel_origin"] == "stated_wait_backstop")
                     }
                     _ => false,
                 };
