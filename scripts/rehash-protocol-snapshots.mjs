@@ -113,11 +113,11 @@ function protocolExpectation(file, source, pinned) {
       continue
     }
     if (!/Sha256::digest/.test(assertion)) continue
-    const serialized = assertion.match(/serde_json::to_vec\(\s*&?\s*([A-Za-z_]\w*)\s*\)/)
+    const serialized = assertion.match(/serde_json::to_(?:vec|string)\(\s*&?\s*([A-Za-z_]\w*)\s*\)/)
     const bytes = assertion.match(/Sha256::digest\(\s*&?\s*([A-Za-z_]\w*)\s*\)/)
     const variable = serialized?.[1] ?? bytes?.[1]
     if (!variable) {
-      if (/serde_json::to_vec/.test(assertion) && versioned(assertion)) return `${modulePath(file)}::${owner.name}`
+      if (/serde_json::to_(?:vec|string)/.test(assertion) && versioned(assertion)) return `${modulePath(file)}::${owner.name}`
       continue
     }
     const prefix = code.slice(owner.open, start)

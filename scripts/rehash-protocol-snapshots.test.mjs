@@ -93,6 +93,7 @@ function guardedFixture(t, { pinsText = '{"local":7,"relayPeer":3}', local = 8, 
   const unrelated = sameFile ? protocol : 'apps/kernel/src/runtime/row403_vault.rs'
   const secretPin = 'd'.repeat(64), secretComputed = 'c'.repeat(64)
   let protocolBody = `${scenario === 'wrapped' ? '' : '#[test]'}\nfn protocol_hash() {\n let wire = serde_json::json!({"local": LOCAL_DAEMON_PROTOCOL_VERSION});\n assert_eq!(format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())), "${b}");\n}\n`
+  if (scenario === 'string-snapshot') protocolBody = protocolBody.replace('serde_json::to_vec(&wire).unwrap()', 'serde_json::to_string(&wire).unwrap().as_bytes()')
   if (scenario.startsWith('split')) {
     protocolBody = readFileSync(new URL('../apps/kernel/src/local/api/tests/protocol_shapes/person_inbox.rs', import.meta.url), 'utf8')
     const pins = [...protocolBody.matchAll(/"([0-9a-f]{64})"/g)]
@@ -234,4 +235,15 @@ for (const scenario of ['split-unrelated', 'split-comment', 'split-no-roundtrip'
   const before = f.snapshot(), run = f.run()
   assert.equal(run.status, 1, run.stderr)
   assert.deepEqual(f.snapshot(), before)
+})
+
+
+test('an intended bump recognizes the versioned JSON string bytes used by agent_peek', t => {
+  const r = guardedFixture(t, { scenario: 'string-snapshot' })
+  const before = r.snapshot()
+  const run = r.run()
+  assert.equal(run.status, 0, run.stderr)
+  assert.equal(r.snapshot()[r.protocol], before[r.protocol].replace(b, a))
+  assert.equal(r.snapshot()[r.unrelated], before[r.unrelated])
+  assert.deepEqual(JSON.parse(readFileSync(r.pins, 'utf8')), { local: 8, relayPeer: 3 })
 })
