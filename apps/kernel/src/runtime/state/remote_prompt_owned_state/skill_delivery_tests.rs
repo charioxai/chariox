@@ -23,6 +23,14 @@ async fn fixture_with_dispatch(
 ) {
     let (runtime, session_id, agent_id, attachment, binding) =
         super::tests::mp11_fixture(crate::DaemonConfig::for_tests()).await;
+    if !settled {
+        // A completed turn clears the worker run; the next turn binds it on its ACK.
+        runtime
+            .owned
+            .agent_store
+            .set_remote_execution_active_worker_provider_run_id(&agent_id, None)
+            .unwrap();
+    }
     let submission = runtime
         .owned
         .submit_remote_prepared_prompt(&crate::app::KernelPreparedPromptSubmission {
@@ -40,30 +48,24 @@ async fn fixture_with_dispatch(
         .unwrap()
         .unwrap();
     let dispatch = submission.remote_dispatch.unwrap();
-    runtime
-        .owned
-        .settle_remote_dispatch_if_current(&dispatch, Some("worker-run-1"))
-        .unwrap();
+    // Until home settles the worker's submit ACK, the turn stays Dispatching and
+    // the binding names no worker run.
+    if settled {
+        runtime
+            .owned
+            .settle_remote_dispatch_if_current(&dispatch, Some("worker-run-1"))
+            .unwrap();
+    }
     let session = runtime
         .owned
         .session_store
         .get_session(&session_id)
         .unwrap();
-    let mut prompt = runtime
+    let prompt = runtime
         .owned
         .prompt_state_owner
         .active_prompt_for_agent(&session, &agent_id)
         .unwrap();
-    if !settled {
-        // A promoted queued prompt stays Dispatching until its worker settles the submit.
-        let mut dispatching = prompt.clone();
-        dispatching.set_status(crate::session::PromptStatus::Dispatching);
-        assert!(runtime
-            .owned
-            .prompt_state_owner
-            .replace_active_prompt_if_matches(&session, &agent_id, &prompt, dispatching.clone()));
-        prompt = dispatching;
-    }
     let run_id = super::super::skills_dispatch::leased_run_id(&binding.leased_agent_id);
     let record = |skill: &str, reason| SkillLoadRecord {
         skill_id: skill.into(),
@@ -796,22 +798,24 @@ async fn leased_skill_receipts_wait_for_delivery_and_bind_tool_digest() {
     ));
 }
 
-// The headless worker acknowledges its submit only after the hook delivered the
-// body, and reports that receipt while the home turn is still Dispatching.
+// Row 787: the worker reports its delivery receipt as soon as its provider takes
+// the prompt, which can be before home settles the submit ACK and binds the run.
+// Refusing it left the worker turn undelivered and the agent Running forever.
 #[tokio::test]
 async fn leased_delivery_receipt_is_admitted_while_the_home_turn_is_dispatching() {
     let (runtime, context, storage, _) = fixture_with_dispatch(false).await;
-    let session = runtime
+    let agent = runtime
         .owned
-        .session_store
-        .get_session(&context.home_session_id)
+        .agent_store
+        .get_agent(&context.home_agent_id)
         .unwrap();
-    let prompt = runtime
-        .owned
-        .prompt_state_owner
-        .active_prompt_for_agent(&session, &context.home_agent_id)
-        .unwrap();
-    assert_eq!(prompt.status(), crate::session::PromptStatus::Dispatching);
+    assert_eq!(
+        agent
+            .remote_execution()
+            .unwrap()
+            .active_worker_provider_run_id,
+        None
+    );
     acknowledge(&runtime, &context, serde_json::json!({"delivery":"prompt"}))
         .await
         .unwrap();
@@ -828,6 +832,24 @@ async fn leased_delivery_receipt_is_admitted_while_the_home_turn_is_dispatching(
     other.home_prompt_id = Some("another-prompt".into());
     assert!(peer
         .authorize_forwarded_delivery_receipt_context(&other)
+        .is_err());
+}
+
+// Row 787: home binds the worker run only when it settles the submit ACK, so a
+// receipt for a bound turn must still name that exact run.
+#[tokio::test]
+async fn leased_delivery_receipt_for_a_bound_turn_needs_its_worker_run() {
+    let (runtime, context, _storage, _) = fixture().await;
+    let peer = runtime.with_relay_peer_authority(
+        crate::runtime::relay_peer_authority::test_peer_authority(&context.worker_kernel_id),
+    );
+    assert!(peer
+        .authorize_forwarded_delivery_receipt_context(&context)
+        .is_ok());
+    let mut other_run = context.clone();
+    other_run.worker_provider_run_id = "worker-run-0".into();
+    assert!(peer
+        .authorize_forwarded_delivery_receipt_context(&other_run)
         .is_err());
 }
 
