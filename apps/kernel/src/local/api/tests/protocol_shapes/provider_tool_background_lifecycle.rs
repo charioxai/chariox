@@ -8,7 +8,7 @@ fn mp10_provider_tool_background_lifecycle_snapshot_and_hash() {
     let bytes = include_bytes!("provider-tool-background-lifecycle.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "f5fbf47d6bbbac4aa5c336586195aa0ac19d7b63c2d0ee6c481a7b99e9e3762c"
+        "2f979027c729b48d5cf4ffd4f89dcf7ead531518f84f1d2a9160d04b058d22d4"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

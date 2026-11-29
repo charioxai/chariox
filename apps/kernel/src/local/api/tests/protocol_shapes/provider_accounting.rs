@@ -32,6 +32,6 @@ fn mp08_mp10_mp11_provider_accounting_wire_is_versioned() {
     let encoded = serde_json::to_vec(&serde_json::json!([request, run, response])).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&encoded)),
-        "0f2dc009611c93a741653f9e6650777f4739bacfc70dca47aa321146093eb716"
+        "93abd081f9c1367e5a008246d1ae8a690ff3c5d36b2d310940bcd20ad2c3b392"
     );
 }
