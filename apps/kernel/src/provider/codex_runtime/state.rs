@@ -198,6 +198,33 @@ impl CodexRuntimeState {
         &self.thread_id
     }
 
+    pub(super) fn observe_context_compaction(&mut self, notification: &CodexNotification) {
+        if super::drain::context_compaction_matches_thread(
+            notification,
+            &self.thread_id,
+            self.active_turn_id.as_deref(),
+        ) {
+            self.delivered_hidden_base = None;
+        }
+    }
+
+    pub(super) fn observe_buffered_context_compactions(&mut self) {
+        if self.buffered_notifications.iter().any(|notification| {
+            super::drain::context_compaction_matches_thread(
+                notification,
+                &self.thread_id,
+                self.active_turn_id.as_deref(),
+            )
+        }) {
+            self.delivered_hidden_base = None;
+        }
+        // These events affect the cache only; an idle cleanup must not replay
+        // an old compaction after a later prompt delivered a fresh base.
+        self.buffered_notifications.retain(|notification| {
+            !matches!(notification, CodexNotification::ContextCompacted { .. })
+        });
+    }
+
     pub(super) fn pending_thread_id(&self) -> Option<&str> {
         (!self.thread_id.trim().is_empty()).then_some(self.thread_id.as_str())
     }
