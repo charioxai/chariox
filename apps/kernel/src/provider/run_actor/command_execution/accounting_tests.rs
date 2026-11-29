@@ -122,6 +122,10 @@ fn batches_and_runs(
                     json!({"turn":{"id":format!("turn-{turns}")}})
                 }
                 "thread/turns/list" => json!({"data":[],"nextCursor":null}),
+                "thread/backgroundTerminals/clean" => {
+                    assert_eq!(request["params"], json!({"threadId":"confirmed-thread"}));
+                    json!({})
+                }
                 "turn/interrupt" => json!({}),
                 other => panic!("unexpected Codex accounting RPC {other}"),
             };
