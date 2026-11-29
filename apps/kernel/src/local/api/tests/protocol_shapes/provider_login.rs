@@ -13,6 +13,14 @@ fn provider_login_811_retry_status_contract_roundtrips() {
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
     let response: LocalDaemonResponse =
         serde_json::from_value(fixture["response"].clone()).unwrap();
+    assert_eq!(
+        fixture["response"]["ProviderLoginStatus"]["login"]["interaction"]["surface"],
+        "card"
+    );
+    assert_eq!(
+        fixture["response"]["ProviderLoginStatus"]["login"]["interaction"]["card_type"],
+        "provider_account_login"
+    );
     assert_eq!(serde_json::to_value(request).unwrap(), fixture["request"]);
     assert_eq!(serde_json::to_value(response).unwrap(), fixture["response"]);
     const {
