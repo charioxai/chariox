@@ -1013,7 +1013,28 @@ impl<'a> RemoteLeaseRuntime<'a> {
 
     fn successor_provider_run_id(&self, leased_agent: &LeasedAgent, requested: &str) -> String {
         if leased_agent.active_home_prompt_id.is_none() {
-            return requested.to_string();
+            let settled_successor = leased_agent.replayable_completion.as_ref().filter(|replay| {
+                let Some(home_prompt_id) = replay.home_prompt_id.as_deref() else {
+                    return false;
+                };
+                let admitted = self.app.worker_prompt_receipts.get(&leased_agent.id, home_prompt_id)
+                    .is_some_and(|record| {
+                        record.receipt.execution_lease_id == leased_agent.lease_id
+                            && record.receipt.phase == crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
+                            && record.receipt.worker_provider_run_id.as_deref() == Some(requested)
+                    });
+                let owns_run = |run_id: &str| self.app.providers.get_run(run_id).ok().filter(|run| {
+                    run.session_id() == leased_agent.backing_session_id
+                        && run.agent_instance_id() == Some(leased_agent.backing_agent_id.as_str())
+                });
+                admitted
+                    && owns_run(requested).is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
+                    && owns_run(&replay.provider_run_id).is_some()
+            });
+            return settled_successor.map_or_else(
+                || requested.to_string(),
+                |replay| replay.provider_run_id.clone(),
+            );
         }
         let Ok(requested_run) = self.app.providers.get_run(requested) else {
             return requested.to_string();
@@ -2078,6 +2099,122 @@ mod explicit_completion_tests {
                 .expect("provider projection should remain available")
                 .state(),
             crate::provider::ProviderRunState::Running
+        );
+    }
+
+
+    #[test]
+    fn a_lost_successor_completion_replays_for_its_admitted_predecessor() {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "home-kernel",
+                "session-1",
+                "agent-home-1",
+                false,
+                "user-home",
+            )
+            .unwrap();
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let (predecessor, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt(&leased.id, "complete after provider sign-in", Vec::new())
+            .unwrap();
+        assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+        correlate_home_prompt(&mut app, &leased, &predecessor, "home-successor-prompt");
+        app.complete_active_prompt(
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            Some(&predecessor),
+        )
+        .unwrap();
+        let mut ended = app.providers.get_run(&predecessor).unwrap();
+        ended.mark_ended();
+        app.providers_mut().insert_run_for_test(ended);
+        let mut successor = provider_run(
+            "completed-successor",
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            "managed-dev-stub",
+            "managed-dev-stub",
+            ProviderClientInterface::Chariox,
+        );
+        successor.mark_ended();
+        app.providers_mut().insert_run_for_test(successor);
+        let completed_at = app
+            .leased_agents
+            .get(&leased.id)
+            .unwrap()
+            .active_home_prompt_started_at_ms
+            .unwrap()
+            .saturating_add(1);
+        app.terminal_mut().record_assistant_message_completion(
+            &leased.backing_session_id,
+            "completed-successor",
+            Some(&leased.backing_agent_id),
+            vec![leased.backing_attachment_id.clone()],
+            "successor-completed",
+            completed_at,
+        );
+        let first = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(&leased.id, &predecessor, false, true)
+            .unwrap()
+            .expect("the first response must introduce and complete the successor");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id,
+            completions,
+            ..
+        } = first.1;
+        assert_eq!(provider_run_id, "completed-successor");
+        assert_eq!(completions.len(), 1);
+        assert_eq!(
+            completions[0].home_prompt_id.as_deref(),
+            Some("home-successor-prompt")
+        );
+        assert!(app
+            .leased_agents
+            .get(&leased.id)
+            .unwrap()
+            .active_home_prompt_id
+            .is_none());
+        // Discard that response: the home still requests the original admitted run.
+        let repeated = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(&leased.id, &predecessor, false, true)
+            .unwrap()
+            .expect("the original request must recover the settled successor");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id,
+            completions: replayed,
+            ..
+        } = repeated.1;
+        assert_eq!(provider_run_id, "completed-successor");
+        assert_eq!(replayed, completions);
+        let mut wrong_lease = app.leased_agents.get(&leased.id).unwrap().clone();
+        wrong_lease.lease_id = "another-lease".into();
+        assert_eq!(
+            RemoteLeaseRuntime::new(&mut app).successor_provider_run_id(&wrong_lease, &predecessor),
+            predecessor,
+            "a different lease cannot reuse the association"
+        );
+        assert_eq!(
+            RemoteLeaseRuntime::new(&mut app)
+                .successor_provider_run_id(&wrong_lease, "unrelated-run"),
+            "unrelated-run",
+            "a different request cannot reuse the completion"
         );
     }
 
