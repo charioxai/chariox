@@ -147,6 +147,16 @@ impl KernelRuntimeState {
             .unwrap_or_default();
         let exited: Vec<_> = covers.into_iter().filter(ProcessIdentity::exited).collect();
         let mut tracking = self.owned.provider_process_tracking.write();
+        // A stopping kernel copies the covers for a hot reload under this lock once it has set the
+        // flag: a cover either lands before that copy or is refused for a retry against the next
+        // kernel, never acknowledged and then lost.
+        if self
+            .owned
+            .kernel_stopping
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Refusal::Unconfirmed.error());
+        }
         let covered = tracking
             .agent_covered
             .entry(run_id.to_string())

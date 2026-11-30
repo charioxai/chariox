@@ -1421,6 +1421,59 @@ async fn an_owners_agent_covers_end_with_its_run() {
     );
 }
 
+/// Row 776: a stopping kernel has copied, or is about to copy, the covers it hands to the next
+/// program, so it refuses a later cover for a retry there instead of acknowledging one it drops.
+#[tokio::test]
+async fn a_stopping_kernel_refuses_an_owners_agent_cover_for_a_retry() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sleep 120 & echo $! > {dir}/covered; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let covered: u32 = file(&scratch.path().join("covered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let _cleanup = SiblingCleanup::new(vec![covered]);
+    let run_id = f
+        .state
+        .reach_for_peer(&inspect(covered).unwrap().0)
+        .unwrap()
+        .run_id;
+    let stopping = |value: bool| {
+        f.state
+            .owned
+            .kernel_stopping
+            .store(value, std::sync::atomic::Ordering::SeqCst)
+    };
+    stopping(true);
+    let refused = f.state.cover_agent_process(
+        &run_id,
+        &crate::local::CoverKernelAccessProcessRequest {
+            pid: covered,
+            start: None,
+        },
+    );
+    stopping(false);
+    let refusal = crate::runtime::kernel_access::Refusal::exact(&refused.unwrap_err());
+    assert_eq!(
+        refusal,
+        Some(crate::runtime::kernel_access::Refusal::Unconfirmed)
+    );
+    assert!(refusal.unwrap().transport_error().retryable);
+    assert!(!f
+        .state
+        .owned
+        .provider_process_tracking
+        .snapshot()
+        .agent_covered
+        .contains_key(&run_id));
+}
+
 #[test]
 #[ignore = "background command of the owner's agent for the cover drill"]
 fn agent_cover_background_child() {
