@@ -31,6 +31,8 @@ mod plan_exit;
 mod process;
 pub(crate) use plan_exit::publish_claude_plan;
 pub(crate) use process::ClaudeRuntimeProcess;
+#[cfg(all(test, unix))]
+pub(crate) use tests::stopped_turn::turn_after_a_stopped_one;
 mod runtime_tool_wait;
 mod session_restart;
 mod state;
@@ -301,6 +303,9 @@ pub(crate) fn submit_claude_prompt(
         }
     });
     write_json_line(&mut state.stdin, &message)?;
+    // A turn the kernel stopped was settled before this prompt was written: its pending end
+    // must not end the turn this prompt starts.
+    state.cancelled_turn_pending_settlement = false;
     state.last_context_tokens = None;
     state.active_turn_id = Some(turn_id);
     state.active_prompt_message = Some(message);
@@ -925,6 +930,8 @@ mod tests {
     mod process_resources;
     #[cfg(target_os = "linux")]
     mod sandbox_lifetime;
+    #[cfg(unix)]
+    pub(super) mod stopped_turn;
     mod tool_results;
 
     #[cfg(unix)]
