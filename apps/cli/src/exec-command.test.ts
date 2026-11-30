@@ -390,6 +390,8 @@ test("exec says why a held command has not started, once, and names the wait at 
     ] })
     if (op === "exec_read") {
       reads++
+      // Each held page waits long enough for the previous notice to finish.
+      await new Promise(resolve => setImmediate(resolve))
       return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 3 ? null : { kind: "timed_out", timeout_ms: 30_000, exit: { kind: "not_started" } } } })
     }
     return result({ result: "exec_closed" })
@@ -400,6 +402,30 @@ test("exec says why a held command has not started, once, and names the wait at 
       && error.message === "command didn't finish in 30 s and did not start before the deadline: it waited for memory (about 1 GB needed, 0 GB free)")
   assert.equal(Buffer.concat(stderr).toString(), "chariox: the command is waiting to start for memory (about 1 GB needed, 0 GB free) on its kernel; it starts by itself when there is room, or Start now in Machines runs it at once.\n")
   assert.deepEqual(calls, ["exec_open", "exec_read", "exec_list", "exec_read", "exec_list", "exec_read", "exec_close"])
+})
+
+test("exec keeps reading a held command's output while its hold notice is blocked on stderr", { timeout: 5_000 }, async () => {
+  let reads = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    if (op === "exec_list") return result({ result: "exec_listed", execs: [
+      { exec_id: "exec-1", state: { kind: "queued", wait: { reason: "disk", need_bytes: 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "echo", command: ["echo"], owner: { kind: "terminal", id: "t" } },
+    ] })
+    if (op === "exec_read") {
+      reads++
+      if (reads === 1) return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: null } })
+      if (reads === 2) return result({ result: "exec_output", output: { chunks: [{ cursor: 1, stream: "stdout", data_base64: "b2sK" }], next_cursor: 1, outcome: null } })
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 1, outcome: { kind: "exited", code: 0 } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  // The notice write never completes: stderr is backpressured for the whole command.
+  const stderr = new Writable({ write(_chunk, _encoding, _done) {} })
+  const stdout: Buffer[] = []
+  assert.equal(await runExec(options, send, { stdin: new PassThrough(), stdout: sink(stdout), stderr }), 0)
+  assert.equal(Buffer.concat(stdout).toString(), "ok\n")
+  assert.equal(reads, 3)
 })
 
 test("exec stops asking for the hold once the command has started", async () => {

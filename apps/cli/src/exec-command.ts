@@ -189,14 +189,18 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
       }
     })()
     // A held launch has no output yet; its reason is in the target's command
-    // list. Asked only until the command is seen to start.
+    // list. Asked only until the command is seen to start, one lookup at a
+    // time, and beside the read loop: a stalled lookup or a backpressured
+    // stderr must not stop reading output or renewing the reader lease.
     let started = false
     let held: LaunchWait | undefined
+    let noticing: Promise<void> | undefined
+    let noticeFailure: unknown
     const noticeHold = async () => {
-      const listed = await request({ operation: "exec_list" }).catch(() => undefined)
+      const listed = await recoveryRead(request({ operation: "exec_list" }), commandDeadline - Date.now(), undefined, stopOutput.signal).catch(() => undefined)
       if (listed?.result !== "exec_listed") return
       const state = listed.execs.find(exec => exec.exec_id === execId)?.state
-      if (!state) return
+      if (!state || started) return
       if (state.kind !== "queued") { started = true; return }
       const shown = held?.reason
       held = state.wait
@@ -231,10 +235,15 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
           // Settle an in-flight renewal before the next read acknowledges more.
           await renewing
         }
+        if (noticeFailure !== undefined) throw noticeFailure
         if (output.next_cursor !== cursor) throw new Error("kernel returned an unexpected exec cursor")
         if (output.outcome) return output.outcome
         if (output.chunks.length > 0) started = true
-        else if (!started) await noticeHold()
+        else if (!started && !noticing) {
+          noticing = noticeHold()
+            .catch(error => { if (!stopped) noticeFailure = error })
+            .finally(() => { noticing = undefined })
+        }
       }
     })()
     // Either pipe can fail first; observe both promises without leaving an
