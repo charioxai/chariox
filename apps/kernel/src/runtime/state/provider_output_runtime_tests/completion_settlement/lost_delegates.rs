@@ -213,8 +213,16 @@ async fn the_sweep_settles_a_placed_childs_finished_task_as_done_after_its_room_
     assert_eq!(events[0].kind, "source_completed");
     let payload = &events[0].payload;
     assert_eq!(payload["success"], true, "{payload}");
-    assert_eq!(payload["public_answer"]["task_id"], placed.child_task.as_str(), "{payload}");
-    assert_eq!(payload["public_answer"]["agent_id"], placed.child.as_str(), "{payload}");
+    assert_eq!(
+        payload["public_answer"]["task_id"],
+        placed.child_task.as_str(),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["public_answer"]["agent_id"],
+        placed.child.as_str(),
+        "{payload}"
+    );
     // Replaying the child's genuine result into the parent's Room agrees with the receipt.
     placed
         .runtime

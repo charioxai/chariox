@@ -2005,9 +2005,7 @@ impl KernelRuntimeState {
                         // The exact recorded result wins over the child's liveness: its Room
                         // may end after the child finished and before this sweep.
                         Some(ref child) if child.state == ExecutionState::Done => Some(true),
-                        Some(ref child) if child.state == ExecutionState::Cancelled => {
-                            Some(false)
-                        }
+                        Some(ref child) if child.state == ExecutionState::Cancelled => Some(false),
                         _ if !self.owned.agent_store.get_agent(source).is_ok_and(|agent| {
                             agent.state() != crate::agent::AgentState::Error
                         }) =>
