@@ -1417,3 +1417,144 @@ async fn stop_of_an_idle_agent_cancels_independent_parked_tasks_the_fold_leaves_
         "cancelled"
     );
 }
+
+/// Row 816: the owner moved an orchestrator's lane under its successor and then stopped the
+/// retired orchestrator. Stop ends the orchestrator's task, and the lane keeps its work under its
+/// new parent.
+#[tokio::test]
+async fn stop_ends_the_task_of_an_agent_whose_delegate_moved_to_another_parent() {
+    let f = super::tests::fixture_with_run_profile(None, true, "claude", "claude");
+    let room = f.request.session_id.clone();
+    let retired = f.request.target_agent_id.clone().unwrap();
+    let owner = f
+        .state
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let (lane, successor, turn) = {
+        let mut app = f.app.lock().await;
+        let successor = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(crate::agent::CreateAgentRequest::new(&room, "dev-stub"))
+            .unwrap();
+        crate::test_support::admit_room_test_turn(&mut app, &room, &retired);
+        let turn = app
+            .sessions()
+            .get_session(&room)
+            .unwrap()
+            .active_prompt_for_agent(&retired)
+            .unwrap()
+            .id()
+            .to_owned();
+        let lane = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&room, "dev-stub")
+                    .with_parent_agent_id(&retired),
+            )
+            .unwrap();
+        (lane.id().to_owned(), successor.id().to_owned(), turn)
+    };
+    let store = &f.state.owned.durable_state_store;
+    let retired_task = store
+        .agent_tasks(Some(&room), Some(&retired))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.prompt_id == turn)
+        .expect("spawning registered the delegate on the orchestrator's turn");
+    let Outcome::Task(lane_task) = store
+        .agent_lifecycle(Operation::Begin {
+            owner,
+            room: room.clone(),
+            agent: lane.clone(),
+            prompt: "lane-work".into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("lane task missing")
+    };
+    store
+        .agent_lifecycle(Operation::BindDelegate {
+            parent_task: retired_task.task_id.clone(),
+            child_task: lane_task.task_id.clone(),
+        })
+        .unwrap();
+    f.state
+        .owned
+        .complete_local_prompt_without_advance(&room, &retired, Some(f.run.id()))
+        .unwrap();
+    let Outcome::Settled { task: done, .. } = store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: retired.clone(),
+            prompt: turn.clone(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("orchestrator settle missing")
+    };
+    assert!(
+        done.obligations
+            .iter()
+            .any(|o| o.kind == "delegate" && o.status == "open"),
+        "the orchestrator retains its lane's work: {:?}",
+        done.obligations
+    );
+    f.state
+        .set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: room.clone(),
+                agent_id: lane.clone(),
+                parent_agent_id: Some(successor.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+        session_id: room.clone(),
+        attachment_id: f.request.attachment_id.clone(),
+        target_agent_id: Some(retired.clone()),
+        expected_prompt_id: None,
+    });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "stop-retired-orchestrator",
+        None,
+        None,
+        &request,
+    );
+    let response = f.router.dispatch(command, request).await;
+    assert!(
+        matches!(response, Ok(LocalDaemonResponse::AgentTaskUpdated { .. })),
+        "the owner's Stop must end the retired orchestrator's task: {response:?}"
+    );
+    let stopped = store.agent_task(&done.task_id).unwrap().unwrap();
+    assert!(
+        stopped.obligations.iter().all(|o| o.status != "open"),
+        "no claim on the moved lane remains: {:?}",
+        stopped.obligations
+    );
+    let lane_after = store.agent_task(&lane_task.task_id).unwrap().unwrap();
+    assert_eq!(
+        lane_after.state, lane_task.state,
+        "the moved lane's work belongs to its new parent and keeps running"
+    );
+    assert_eq!(
+        f.state
+            .owned
+            .agent_store
+            .get_agent(&lane)
+            .unwrap()
+            .parent_agent_id(),
+        Some(successor.as_str())
+    );
+}

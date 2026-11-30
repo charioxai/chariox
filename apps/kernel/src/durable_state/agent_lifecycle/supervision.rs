@@ -145,6 +145,26 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             Ok(Outcome::Saved)
         }
+        Operation::ReleaseMovedDelegate { task, obligation } => {
+            let mut t = load(tx, &task)?;
+            let mut released = false;
+            for o in &mut t.obligations {
+                if o.id == obligation
+                    && o.kind == "delegate"
+                    && o.status == "open"
+                    && o.dispatch_state == "cancel_requested"
+                {
+                    o.status = "cancelled".into();
+                    o.dispatch_state = "cancelled".into();
+                    released = true;
+                }
+            }
+            if released {
+                t.revision += 1;
+                save(tx, &t)?;
+            }
+            Ok(Outcome::Task(t))
+        }
         Operation::WorkerResultReturned { room, parent, task } => {
             tx.execute(
                 "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success)
