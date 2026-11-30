@@ -345,6 +345,44 @@ fn sudo_shell_cli_child() {
         });
 }
 
+/// Serves `f`'s kernel on `kernel.sock` in `root`, the socket its agents' shells reach, until
+/// the returned shutdown is sent or dropped.
+async fn serve_on_socket(
+    f: &super::tests::Fixture,
+    root: &Path,
+) -> (
+    ShellDrillShutdown,
+    tokio::task::JoinHandle<Result<(), DaemonError>>,
+) {
+    let socket = root.join("kernel.sock");
+    let mut config = f.state.owned.config_projection.snapshot();
+    config.local_socket_path = socket.clone();
+    config.runtime_mcp_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    f.state.owned.config_projection.update(config);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        crate::runtime_transport::run_kernel_websocket_server_with_router_on_listener(
+            Arc::new(f.router.clone()),
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            async {
+                let _ = stopped.await;
+            },
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (ShellDrillShutdown(Some(stop)), server)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sudo_shell_live_throwaway_kernel_cli_keeps_owner_authority_after_yield() {
     let scratch = ShellDrillScratch::new();
@@ -371,36 +409,7 @@ done
         cli_command
     );
     let f = fixture_with_provider(Some(&script));
-    let socket = scratch_root.join("kernel.sock");
-    {
-        let mut config = f.state.owned.config_projection.snapshot();
-        config.local_socket_path = socket.clone();
-        config.runtime_mcp_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        f.state.owned.config_projection.update(config);
-    }
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let mut shutdown = ShellDrillShutdown(Some(stop));
-    let router = Arc::new(f.router.clone());
-    let server = tokio::spawn(
-        crate::runtime_transport::run_kernel_websocket_server_with_router_on_listener(
-            router,
-            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            async {
-                let _ = stopped.await;
-            },
-        ),
-    );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !socket.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (mut shutdown, server) = serve_on_socket(&f, scratch_root).await;
     let state = f.state.clone();
     let request = f.request.clone();
     let entry = tokio::spawn(async move {
@@ -1423,4 +1432,185 @@ async fn an_owners_agent_covers_end_with_its_run() {
         !covers().contains_key(&run_id),
         "the ended run's covers stay behind"
     );
+}
+
+#[test]
+#[ignore = "background command of the owner's agent for the cover drill"]
+fn agent_cover_background_child() {
+    let (Ok(root), Ok(label)) = (
+        std::env::var("CHARIOX_AGENT_COVER_ROOT"),
+        std::env::var("CHARIOX_AGENT_COVER_LABEL"),
+    ) else {
+        return;
+    };
+    // Its own session, as a detached command's: the end of the agent's terminal leaves it running.
+    unsafe { libc::setsid() };
+    let root = Path::new(&root);
+    let go = root.join(format!("{label}-go"));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            loop {
+                let Ok(frame) = std::fs::read_to_string(&go) else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                std::fs::remove_file(&go).unwrap();
+                let (mut socket, _) = tokio_tungstenite::client_async(
+                    "ws://localhost/kernel",
+                    tokio::net::UnixStream::connect(root.join("kernel.sock"))
+                        .await
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                socket.send(Message::Text(frame.into())).await.unwrap();
+                let text = loop {
+                    let Some(Ok(Message::Text(text))) = socket.next().await else {
+                        continue;
+                    };
+                    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if result["request_id"] == "probe" {
+                        break text;
+                    }
+                };
+                let partial = root.join(format!("{label}-result.partial"));
+                std::fs::write(&partial, text.as_bytes()).unwrap();
+                std::fs::rename(&partial, root.join(format!("{label}-result"))).unwrap();
+            }
+        });
+}
+
+/// What the background command `label` got back for `request` through the kernel's socket.
+async fn from_background(
+    root: &Path,
+    label: &str,
+    request: serde_json::Value,
+) -> serde_json::Value {
+    let result = root.join(format!("{label}-result"));
+    let _ = std::fs::remove_file(&result);
+    let frame = serde_json::json!({"type": "request", "request_id": "probe",
+        "command_id": format!("{label}-{}", rand::random::<u64>()), "request": request});
+    // Renamed into place, so the command never reads a half-written request.
+    let partial = root.join(format!("{label}-go.partial"));
+    std::fs::write(&partial, frame.to_string()).unwrap();
+    std::fs::rename(&partial, root.join(format!("{label}-go"))).unwrap();
+    let response = serde_json::from_str(&file(&result).await).unwrap();
+    std::fs::remove_file(&result).unwrap();
+    response
+}
+
+/// Row 776 through the real socket: the owner's agent covers a background command from its shell;
+/// once the shell exits, the command still has the agent's access and a sibling it did not cover
+/// has none; the cover ends with the agent's run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owners_agent_covers_its_background_command_through_the_kernel_socket() {
+    let scratch = ShellDrillScratch::new();
+    let root = scratch.path();
+    let executable = std::env::current_exe().unwrap();
+    let background = |label: &str| {
+        format!(
+            "CHARIOX_AGENT_COVER_ROOT='{0}' CHARIOX_AGENT_COVER_LABEL={label} '{1}' \
+             agent_cover_background_child --ignored > /dev/null 2>&1 & echo $! > '{0}/{label}'",
+            root.display(),
+            executable.display()
+        )
+    };
+    let script = format!(
+        r#"
+(
+    {2}
+    {3}
+    while [ ! -e '{0}/release' ]; do
+        if test -f '{0}/probe'; then
+            rm '{0}/probe'
+            CHARIOX_SUDO_SHELL_PROBE_ROOT='{0}' '{1}' sudo_shell_cli_child --ignored > /dev/null 2>&1
+        fi
+        sleep .02
+    done
+) &
+while :; do sleep 1; done
+"#,
+        root.display(),
+        executable.display(),
+        background("covered"),
+        background("sibling"),
+    );
+    let f = fixture_with_provider(Some(&script));
+    let (mut shutdown, server) = serve_on_socket(&f, root).await;
+    let _turn = running(&f);
+    let pid = |label: &str| {
+        let path = root.join(label);
+        async move { file(&path).await.trim().parse::<u32>().unwrap() }
+    };
+    let (covered, sibling) = (pid("covered").await, pid("sibling").await);
+    let settled = |pid: u32| {
+        let executable = std::fs::canonicalize(&executable).unwrap();
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while Path::new(&inspect(pid).unwrap().0.executable) != executable {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    settled(covered).await;
+    settled(sibling).await;
+    let _cleanup = SiblingCleanup::new(vec![covered, sibling]);
+    let shell = parent_of(covered).unwrap();
+
+    // The shell names the command it started, as `chariox access cover --pid $!` does.
+    std::fs::write(
+        root.join("probe-frame.json"),
+        serde_json::json!({"type": "request", "request_id": "probe", "command_id": "cover",
+            "request": {"CoverKernelAccessProcess": {"pid": covered}}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(root.join("probe"), "probe").unwrap();
+    let cover: serde_json::Value = serde_json::from_str(&file(&root.join("result")).await).unwrap();
+    assert!(cover["error"].is_null(), "{cover}");
+    assert_eq!(
+        cover["response"]["KernelAccessCovered"]["process"]["pid"],
+        covered
+    );
+
+    std::fs::write(root.join("release"), b"1").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while parent_of(covered) == Some(shell) || parent_of(sibling) == Some(shell) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the shell that linked the commands to the agent exits");
+    let status = serde_json::json!({"GetKernelAccessStatus": {}});
+    let list = serde_json::json!({"ListSessions": null});
+    let state = |response: &serde_json::Value| {
+        response["response"]["KernelAccessStatus"]["status"]["state"].clone()
+    };
+    let kept = from_background(root, "covered", status.clone()).await;
+    assert_eq!(state(&kept), "granted", "{kept}");
+    let listed = from_background(root, "covered", list.clone()).await;
+    assert!(listed["error"].is_null(), "{listed}");
+    let refused = from_background(root, "sibling", list.clone()).await;
+    assert!(!refused["error"].is_null(), "{refused}");
+    assert_ne!(
+        state(&from_background(root, "sibling", status.clone()).await),
+        "granted"
+    );
+
+    crate::app::ProviderProcessTracker::new(&mut *f.app.lock().await)
+        .remove_run(f.run.id())
+        .unwrap();
+    let ended = from_background(root, "covered", status).await;
+    assert_ne!(state(&ended), "granted", "{ended}");
+    let refused = from_background(root, "covered", list).await;
+    assert!(!refused["error"].is_null(), "{refused}");
+
+    let _ = shutdown.0.take().unwrap().send(());
+    server.await.unwrap().unwrap();
 }
