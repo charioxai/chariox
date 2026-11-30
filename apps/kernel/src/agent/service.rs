@@ -1102,6 +1102,8 @@ impl AgentService {
             .ok_or_else(|| DaemonError::AgentNotFound {
                 agent_id: agent_id.to_string(),
             })?;
+        // Preserve inheritance when the worker only updates model/effort and keeps the same tier,
+        // so a later binding refresh can still drop the inherited tier if the catalog removes it.
         let keep_inherited_tier =
             agent.service_tier_inherited() && agent.service_tier() == service_tier.as_deref();
         agent.set_model(model);
