@@ -86,18 +86,26 @@ impl Directory {
 
     /// The one kernel `name` means; unknown and ambiguous are errors. Offline is the relay's answer.
     pub(super) async fn resolve(&self, name: &str) -> Result<RelayKernelPresence, GatewayError> {
-        // A request is never held for the kernel list: a kernel any earlier list showed is
-        // used at once and the list is renewed behind the request, however old that list is
-        // and whether or not it still shows the kernel live. The list (relay presence and Cloud
-        // status, sampled) can lag a kernel that answers; the relay knows whether the kernel
-        // is connected now and answers `not_connected` at once when it is not. Only a name no
+        // A request is not held for the kernel list: a kernel the list shows live, or any
+        // kernel an earlier list showed asked for by its id, is used at once and the list is
+        // renewed behind the request, however old that list is. The list (relay presence and
+        // Cloud status, sampled) can lag a kernel that answers; the relay knows whether the
+        // kernel is connected now and answers `not_connected` at once when it is not. A name no
         // list showed, or no list at all, asks for a fresh list before answering.
         self.merge();
-        if let Ok(kernel) = self.lookup_known(name) {
-            self.refresh_behind();
-            return Ok(kernel);
+        match self.lookup_known(name) {
+            Ok(kernel) if kernel.kernel_id == name || self.is_live(&kernel.kernel_id) => {
+                self.refresh_behind();
+                return Ok(kernel);
+            }
+            // The relay gives a machine's names to its kernels in registration order, so a name
+            // only a kernel that left the list carries may now belong to another one: a fresh
+            // list decides. When the list cannot be renewed, the kernel it named is still asked.
+            Ok(_) => {
+                let _ = self.refresh().await;
+            }
+            Err(_) => self.refresh().await?,
         }
-        self.refresh().await?;
         self.lookup_known(name).map_err(|error| match error {
             GatewayError::Unknown { .. } => self.refused_refusal(name).unwrap_or(error),
             other => other,
@@ -134,6 +142,11 @@ impl Directory {
             }
             _ => GatewayError::Offline { name: name.into() },
         })
+    }
+
+    fn is_live(&self, kernel_id: &str) -> bool {
+        let seen = self.seen.lock().expect("directory poisoned");
+        seen.get(kernel_id).is_some_and(|seen| seen.online)
     }
 
     pub(super) fn known_kernel_id(&self, name: &str) -> Option<String> {
@@ -559,6 +572,65 @@ mod tests {
         assert_eq!(
             directory.resolve("nope").await.unwrap_err().code(),
             "kernel_unreachable"
+        );
+    }
+
+    /// An old list whose renewal shows the relay's names as they are now.
+    struct Renamed {
+        listed: Mutex<Vec<RelayKernelPresence>>,
+        renewed: Mutex<Vec<RelayKernelPresence>>,
+    }
+
+    impl InventorySource for Renamed {
+        fn via(&self) -> GatewayKernelVia {
+            GatewayKernelVia::Hosted
+        }
+        fn kernels(&self) -> Vec<RelayKernelPresence> {
+            self.listed.lock().unwrap().clone()
+        }
+        fn is_fresh(&self) -> bool {
+            false
+        }
+        fn refreshed_within(&self, _max_age_ms: u64) -> bool {
+            false
+        }
+        fn refresh(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), crate::error::DaemonError>> + Send + '_>>
+        {
+            *self.listed.lock().unwrap() = self.renewed.lock().unwrap().clone();
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    // The first kernel of a machine disconnects and the relay gives its name `b3` to the next
+    // one (`b3-2` before). An old list still shows that one as `b3-2`: `b3` is not sent to the
+    // kernel that left, the renewed list shows both kernels carry it.
+    #[tokio::test]
+    async fn a_name_the_relay_gave_to_another_kernel_is_asked_of_a_renewed_list() {
+        let (first, second) = (
+            kernel("k-first", Some("b3"), "ovh-b3", true),
+            kernel("k-second", Some("b3-2"), "ovh-b3", true),
+        );
+        let source = Arc::new(Renamed {
+            listed: Mutex::new(vec![first.clone(), second.clone()]),
+            renewed: Mutex::new(vec![first, second.clone()]),
+        });
+        let directory = Directory::new(source.clone());
+        assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-first");
+        *source.listed.lock().unwrap() = vec![second.clone()];
+        *source.renewed.lock().unwrap() = vec![kernel("k-second", Some("b3"), "ovh-b3", true)];
+        let ambiguous = directory.resolve("b3").await.unwrap_err();
+        assert_eq!(ambiguous.code(), "kernel_ambiguous");
+        let message = ambiguous.message();
+        assert!(
+            message.contains("k-first") && message.contains("k-second"),
+            "{message}"
+        );
+        // The kernel that left is still asked by its id, at once.
+        assert_eq!(
+            directory.resolve("k-first").await.unwrap().kernel_id,
+            "k-first"
         );
     }
 
