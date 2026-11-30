@@ -68,6 +68,7 @@ pub(crate) fn restart_supervisor() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn systemd_restart_supervisor() -> Option<String> {
+    use crate::runtime::bounded_process::BoundedCommandExt;
     std::env::var_os("INVOCATION_ID")?;
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let (unit, user) = systemd_unit_of(&cgroup)?;
@@ -83,7 +84,7 @@ fn systemd_restart_supervisor() -> Option<String> {
     for (key, value) in systemctl_environment(user, uid, |key| std::env::var_os(key)) {
         command.env(key, value);
     }
-    let output = match command.output() {
+    let output = match command.bounded_output() {
         Ok(output) if output.status.success() => output,
         failed => {
             crate::logging::warn_with_fields(
