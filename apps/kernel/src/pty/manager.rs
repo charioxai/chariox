@@ -448,6 +448,12 @@ impl PtyProcessState {
 pub(crate) const PTY_TARGET_RETIRING: &str =
     "provider target is retiring; ownership retained for retry";
 
+/// A removal (or a spawn onto a retiring target) that kept every owner for a later retry.
+pub(crate) fn cleanup_retained_for_retry(error: &DaemonError) -> bool {
+    matches!(error, DaemonError::PtyCleanup { message, .. }
+        if message.ends_with("ownership retained for retry"))
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct RetirementHoldState {
