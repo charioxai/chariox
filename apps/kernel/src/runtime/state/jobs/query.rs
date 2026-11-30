@@ -8,11 +8,7 @@ pub(super) const WAIT_ACTION: &str = "Wait for memory or disk pressure to clear;
 impl KernelRuntimeState {
     pub(super) fn own_job_list(&self, task: &AgentTaskExecution) -> serde_json::Value {
         use crate::runtime::process_resources::SessionProcessState;
-        let jobs: Vec<_> = self
-            .session_jobs(&task.room_id)
-            .into_iter()
-            .filter(|job| job.agent_id == task.agent_id)
-            .collect();
+        let (jobs, own) = self.own_jobs(&task.room_id, &task.agent_id);
         let held: Vec<_> = self
             .queued_job_processes_for(&task.room_id, Some(&task.agent_id))
             .into_iter()
@@ -21,12 +17,6 @@ impl KernelRuntimeState {
                 _ => None,
             })
             .collect();
-        // Read once for every held row, and only when one waits for memory.
-        let own = held
-            .iter()
-            .any(|(_, pressure)| pressure.reason == WaitReason::Memory)
-            .then(|| self.live_job_execs(&task.room_id, &task.agent_id))
-            .unwrap_or_default();
         let waiting: Vec<_> = held
             .into_iter()
             .map(|(job_id, pressure)| {
@@ -60,16 +50,18 @@ impl KernelRuntimeState {
                     _ => None,
                 })
         });
-        let running: Vec<_> = wait
-            .as_ref()
-            .map(|_| {
-                self.session_jobs(&record.room_id)
+        let (running, own) = match wait {
+            Some(_) => {
+                let (jobs, own) = self.own_jobs(&record.room_id, &record.agent_id);
+                let running: Vec<_> = jobs
                     .into_iter()
-                    .filter(|job| job.agent_id == record.agent_id && job.state == "running")
+                    .filter(|job| job.state == "running")
                     .map(|job| job.job_id)
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .collect();
+                (running, own)
+            }
+            None => Default::default(),
+        };
         let live_output = if record.result.is_none() {
             // Status stays available while the log cannot be read (not yet written, or
             // being recovered after a restart); the tail is simply absent until it can.
@@ -77,14 +69,9 @@ impl KernelRuntimeState {
         } else {
             None
         };
-        let action = wait.as_ref().map(|wait| {
-            let own = if wait.reason == WaitReason::Memory {
-                self.live_job_execs(&record.room_id, &record.agent_id)
-            } else {
-                Default::default()
-            };
-            self.wait_action(record.exec_id.as_deref(), wait.reason, &own)
-        });
+        let action = wait
+            .as_ref()
+            .map(|wait| self.wait_action(record.exec_id.as_deref(), wait.reason, &own));
         let limit = self.limit_cancellation(&record);
         let mut value = public_record(record)?;
         if let Some(tail) = live_output {
@@ -118,22 +105,25 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The agent's queued and running jobs by the exec that runs them. A finished job holds no
-    /// launch, and its record carries its result, so it is never opened here.
-    fn live_job_execs(&self, room: &str, agent: &str) -> BTreeMap<String, String> {
-        let Some(driver) = &self.job_wake_driver else {
-            return BTreeMap::new();
-        };
-        self.session_jobs(room)
+    /// The agent's jobs in `room`, oldest first, with its queued and running ones by the exec that
+    /// runs them. Read from the small saved headers only: no job body is opened, so a job that
+    /// finishes meanwhile never has its saved result loaded here.
+    fn own_jobs(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> (Vec<crate::local::JobView>, BTreeMap<String, String>) {
+        let headers: Vec<_> = summary::read(self, room)
             .into_iter()
-            .filter(|job| {
-                job.agent_id == agent
-                    && job.result.is_none()
-                    && job.state != "finished"
-                    && job.read_error.is_none()
-            })
-            .filter_map(|job| Some((driver.read(&job.job_id).ok()?.exec_id?, job.job_id)))
-            .collect()
+            .filter(|header| header.view.agent_id == agent)
+            .collect();
+        let execs = headers
+            .iter()
+            .filter_map(|header| Some((header.live_exec()?.to_owned(), header.view.job_id.clone())))
+            .collect();
+        let mut jobs: Vec<_> = headers.into_iter().map(|header| header.view).collect();
+        jobs.sort_by_key(|job| job.started_at_ms);
+        (jobs, execs)
     }
 
     /// TL6: a job cancelled because its agent's time limit ended says so, and when, for the parent
