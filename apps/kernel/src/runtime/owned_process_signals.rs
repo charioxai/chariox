@@ -396,6 +396,15 @@ impl OwnedProcessSignals {
         )
     }
 
+    /// Teardown with nobody to poll again: keeps retiring through recoverable errors until the
+    /// tree has ended or `deadline` passes, then ends what is left of the retained tree
+    /// without the stop confirmation.
+    pub(crate) fn end_for_teardown(&mut self, deadline: std::time::Instant) {
+        if !retry_until(|| self.retire_owned_processes(), deadline) {
+            let _ = self.kill_owned_processes();
+        }
+    }
+
     /// Freezes every member, then kills nothing until each is confirmed stopped or gone by its
     /// birth and a following read admits no new member: a stopped tree cannot fork, so no child
     /// is missed. Stops just sent are read back once; Ok(false) when that read still finds a
@@ -976,6 +985,22 @@ pub(crate) fn linux_ancestors() -> io::Result<std::collections::BTreeSet<u32>> {
     Ok(ancestors)
 }
 
+/// Repeats `attempt` until it reports done or `deadline` passes; an error is retried too.
+fn retry_until(
+    mut attempt: impl FnMut() -> io::Result<bool>,
+    deadline: std::time::Instant,
+) -> bool {
+    loop {
+        if matches!(attempt(), Ok(true)) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Whether every thread of `pid` is stopped or gone, so it cannot fork any more. A process
 /// that already exited counts as stopped.
 #[cfg(target_os = "linux")]
@@ -1457,6 +1482,48 @@ mod tests {
             )
             .unwrap());
         assert_eq!(sent, [(44, Signal::Kill), (42, Signal::Kill)]);
+    }
+
+    #[test]
+    fn teardown_retries_an_attempt_that_failed_after_its_stop() {
+        let rows = vec![row(42, 1, 42, "root"), row(43, 42, 42, "tool")];
+        let mut signals = tree(&rows);
+        let mut sent = Vec::new();
+        let mut attempts = 0;
+        let ended = retry_until(
+            || {
+                attempts += 1;
+                let mut reads = 0;
+                signals.retire_with(
+                    || {
+                        reads += 1;
+                        if attempts == 1 && reads > 1 {
+                            return Err(io::Error::other("process table unreadable"));
+                        }
+                        Ok(rows.clone())
+                    },
+                    |row, signal| {
+                        sent.push((row.pid, signal));
+                        Ok(())
+                    },
+                    |row| Ok(row.pid != 43 || attempts > 1),
+                )
+            },
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        assert!(ended);
+        assert_eq!(attempts, 2);
+        use Signal::{Kill, Stop};
+        assert_eq!(sent, [(43, Stop), (43, Kill), (42, Kill)]);
+        let mut failing = 0;
+        assert!(!retry_until(
+            || {
+                failing += 1;
+                Err(io::Error::other("process table unreadable"))
+            },
+            std::time::Instant::now() + std::time::Duration::from_millis(20),
+        ));
+        assert!(failing > 1, "a failed teardown attempt is retried");
     }
 
     #[test]

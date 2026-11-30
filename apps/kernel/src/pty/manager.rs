@@ -400,12 +400,9 @@ impl Drop for PtyManager {
         {
             #[cfg(unix)]
             if let Some(signals) = process.abort_owned_processes.as_mut() {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-                while !signals.retire_owned_processes().unwrap_or(true)
-                    && std::time::Instant::now() < deadline
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
+                signals.end_for_teardown(
+                    std::time::Instant::now() + std::time::Duration::from_secs(1),
+                );
             }
             let _ = process.child.bounded_wait();
         }
@@ -1294,6 +1291,10 @@ impl PtyManager {
             provider_run_id: provider_run_id.to_string(),
             message: message.to_string(),
         };
+        // A retiring tree (fenced, maybe frozen) ends with this kernel, never in the next one.
+        if process.retirement_requested {
+            return Err(unavailable("the PTY is retiring"));
+        }
         let master = process
             .master
             .as_raw_fd()
@@ -1722,13 +1723,18 @@ impl PtyManager {
             return Ok(());
         }
         self.capture_prompt_abort_processes(provider_run_id)?;
-        #[cfg(unix)]
-        if let Some(signals) = self
+        let Some(process) = self
             .process_aliases
             .get(provider_run_id)
             .and_then(|key| self.processes.get_mut(key))
-            .and_then(|process| process.abort_owned_processes.as_mut())
-        {
+        else {
+            return Ok(());
+        };
+        // Fenced before its first signal: no new run joins a tree that is being stopped, so a
+        // later attempt still finds it unshared.
+        process.retirement_requested = true;
+        #[cfg(unix)]
+        if let Some(signals) = process.abort_owned_processes.as_mut() {
             let cleanup_error = |error: std::io::Error| DaemonError::PtyCleanup {
                 provider_run_id: provider_run_id.into(),
                 message: error.to_string(),
@@ -1738,7 +1744,9 @@ impl PtyManager {
             if !signals.retire_owned_processes().map_err(cleanup_error)? {
                 return Err(DaemonError::PtyCleanup {
                     provider_run_id: provider_run_id.into(),
-                    message: "owned provider processes have not exited; retry cleanup".into(),
+                    message:
+                        "owned provider processes have not exited; ownership retained for retry"
+                            .into(),
                 });
             }
         }
@@ -1878,48 +1886,37 @@ impl PtyManager {
         }
     }
 
-    /// A new run never joins a process that is retiring: finish that retirement first. Its
-    /// child was already killed, so the reap is brief; the wait is bounded and a target
-    /// still retiring after it is refused for the caller to retry. A cleanup that cannot
-    /// succeed reports its own error.
+    /// A new run never joins a process that is retiring: it makes one attempt to finish that
+    /// retirement, and a target still retiring is refused for the caller to retry outside the
+    /// app lock. A cleanup that cannot succeed reports its own error.
     fn finish_retiring_target(
         &mut self,
         process_key: &str,
         provider_run_id: &str,
     ) -> Result<(), DaemonError> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        while let Some(process) = self.processes.get(process_key) {
-            if !process.retirement_requested {
-                break;
-            }
-            match self.remove_process_by_key(process_key, None) {
-                Ok(_) => break,
-                Err(error) if !cleanup_retained_for_retry(&error) => return Err(error),
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(_) => {
-                    return self
-                        .processes
-                        .get(process_key)
-                        .map_or(Ok(()), |process| process.check_retirement(provider_run_id));
-                }
-            }
+        if !self
+            .processes
+            .get(process_key)
+            .is_some_and(|process| process.retirement_requested)
+        {
+            return Ok(());
         }
-        Ok(())
+        match self.remove_process_by_key(process_key, None) {
+            Err(error) if !cleanup_retained_for_retry(&error) => Err(error),
+            _ => self
+                .processes
+                .get(process_key)
+                .map_or(Ok(()), |process| process.check_retirement(provider_run_id)),
+        }
     }
 
-    /// Retries every retirement a single-attempt teardown left pending (the GC sweep calls it).
-    pub(crate) fn finish_retirements(&mut self) {
-        let retiring = self
-            .processes
+    /// The processes a single-attempt teardown left retiring (the GC sweep finishes them).
+    pub(crate) fn retiring_process_keys(&self) -> Vec<String> {
+        self.processes
             .iter()
             .filter(|(_, process)| process.retirement_requested)
             .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for key in retiring {
-            let _ = self.remove_process_by_key(&key, None);
-        }
+            .collect()
     }
 
     /// Removal never blocks on a reap; synchronous teardown (the hidden facade and tests)

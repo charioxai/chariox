@@ -138,13 +138,28 @@ fn removing_claude_native_process_cleans_hook_files() {
         .spawn_for_launch(&run)
         .expect("Claude native process should start");
 
-    app.pty_mut()
-        .remove_process_retrying(run.id())
-        .expect("Claude native process should stop");
-    crate::app::ProviderLaunchProcessRuntime::new(&mut app)
-        .remove_run(run.id())
-        .expect("Claude native process should stop");
+    // Removal is one attempt under the app lock; the hook root stays while it is pending.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match crate::app::ProviderLaunchProcessRuntime::new(&mut app).remove_run(run.id()) {
+            Ok(_) => break,
+            Err(error) if crate::pty::cleanup_retained_for_retry(&error) => {
+                assert!(
+                    app.pty().has_process(run.id()),
+                    "a pending removal keeps the live PTY"
+                );
+                assert!(root.exists(), "the hook root outlives a pending removal");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Claude native process should stop: {error}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("Claude native process should stop: {error}"),
+        }
+    }
 
+    assert!(!app.pty().has_process(run.id()));
     assert!(!root.exists(), "Claude native hook root should be removed");
 }
 
