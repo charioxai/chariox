@@ -65,6 +65,20 @@ impl ProcessIdentity {
         self.presence() == Presence::Gone
     }
 
+    /// The same OS process: an exec keeps the pid, owner and start, and changes the executable.
+    pub(crate) fn same_process(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.uid == other.uid && self.start == other.start
+    }
+
+    /// Confirmed exited, or the pid names a process born later. Unlike `gone`, an exec in the
+    /// same process is no exit.
+    pub(crate) fn exited(&self) -> bool {
+        match inspect(self.pid) {
+            Ok((current, _)) => !self.same_process(&current),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
     /// Only the identity tests ask this: approval binds to the holder, not to where the requester sits now.
     #[cfg(test)]
     pub(crate) fn contains(&self, peer: &Self) -> bool {
