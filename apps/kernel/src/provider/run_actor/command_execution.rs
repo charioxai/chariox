@@ -10,7 +10,9 @@ use crate::provider::{
 };
 
 use super::super::{
-    claude_runtime::{abort_claude_turn, drain_claude_events, submit_claude_prompt},
+    claude_runtime::{
+        abort_claude_turn, drain_claude_events, end_claude_runtime, submit_claude_prompt,
+    },
     codex_runtime::CodexPollResult,
     codex_runtime::{abort_codex_turn, drain_codex_events, submit_codex_prompt},
     opencode_binding::{
@@ -405,6 +407,16 @@ pub(super) fn execute_terminate_command(
         let result = crate::provider::OpenCodeClient::new(&run_id, state.base_url())
             .and_then(|client| client.abort_session(state.session_id()));
         state.stop();
+        return result;
+    }
+    if run.adapter_key() == "claude" {
+        if !run.client_interface().is_chariox() {
+            return Ok(());
+        }
+        // The run ends: stop its process without starting the next one.
+        let (slot, mut state) = runtime_registry.take_claude_runtime(&run_id)?;
+        let result = end_claude_runtime(&run, &mut state);
+        runtime_registry.restore_claude_runtime_if_live(&run_id, &slot, state);
         return result;
     }
     execute_abort_command(runtime_registry, run)

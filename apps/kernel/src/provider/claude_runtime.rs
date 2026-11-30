@@ -323,7 +323,7 @@ pub(crate) fn hand_over_claude_runtime(
     handover::hand_over(state)
 }
 
-pub(crate) fn abort_claude_turn(
+fn interrupt_claude_turn(
     run: &RuntimeProviderRun,
     state: &mut ClaudeRuntimeState,
 ) -> Result<(), DaemonError> {
@@ -339,7 +339,24 @@ pub(crate) fn abort_claude_turn(
     state.pending_cancelled_output.push(output);
     clear_active_claude_turn(state);
     state.cancelled_turn_pending_settlement = true;
+    Ok(())
+}
+
+pub(crate) fn abort_claude_turn(
+    run: &RuntimeProviderRun,
+    state: &mut ClaudeRuntimeState,
+) -> Result<(), DaemonError> {
+    interrupt_claude_turn(run, state)?;
     restart_claude_runtime(run, state, "claude_restart_after_abort")
+}
+
+/// A run that ends stops its turn and process as an abort does, without starting the next process.
+pub(crate) fn end_claude_runtime(
+    run: &RuntimeProviderRun,
+    state: &mut ClaudeRuntimeState,
+) -> Result<(), DaemonError> {
+    interrupt_claude_turn(run, state)?;
+    stop_claude_process(run, state, "claude_end_on_terminate")
 }
 
 pub(crate) fn drain_claude_events(
@@ -761,7 +778,8 @@ pub(crate) fn take_closing_compaction_chunks(
     std::mem::take(&mut state.unsent_chunks)
 }
 
-fn restart_claude_runtime(
+/// Ends the current process; the jobs its tools detached stay the agent's.
+fn stop_claude_process(
     run: &RuntimeProviderRun,
     state: &mut ClaudeRuntimeState,
     operation: &'static str,
@@ -782,6 +800,15 @@ fn restart_claude_runtime(
             })?;
     }
     state.child.stop();
+    Ok(())
+}
+
+fn restart_claude_runtime(
+    run: &RuntimeProviderRun,
+    state: &mut ClaudeRuntimeState,
+    operation: &'static str,
+) -> Result<(), DaemonError> {
+    stop_claude_process(run, state, operation)?;
     state.runtime_tools_unavailable = None;
     state.turn_watchdog.record_process_spawn();
     // A new process may start a new conversation: it needs the run base again.
