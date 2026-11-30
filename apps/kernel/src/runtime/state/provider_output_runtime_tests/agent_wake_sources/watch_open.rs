@@ -337,3 +337,75 @@ async fn a_turn_end_publishes_every_finished_task_of_its_agent_without_a_sweep()
         "an idle agent costs a sweep nothing"
     );
 }
+
+/// Row 816: a finished task whose turn ended while its timer was armed publishes the moment the
+/// owner ends that timer, while its agent is idle: no sweep and no later turn carries it.
+#[tokio::test]
+async fn a_finished_task_publishes_when_its_last_wait_ends_while_its_agent_is_idle() {
+    let f = child_fixture("watch-open-idle-wait-end").await;
+    let publisher = {
+        let runtime = f.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let task = f.begin(&f.prompt_id);
+    let token = {
+        let app = f.app.lock().await;
+        app.providers
+            .get_run(&f.run)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .expect("runtime MCP auth")
+            .to_string()
+    };
+    let timer = call(
+        &f,
+        &token,
+        "chariox.events.timer",
+        &task,
+        serde_json::json!({"label":"check in","delay_ms":3_600_000}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let wake = timer["wake_id"].as_str().unwrap().to_owned();
+    let ended = f.end_turn(&f.prompt_id).await;
+    assert_eq!(ended.state, ExecutionState::Done, "{ended:?}");
+    // Work the turn end started (a sweep it asked for) runs out before the wait ends.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        f.child_finished().is_empty(),
+        "the armed timer keeps the task open: {:?}",
+        f.child_finished()
+    );
+
+    f.store()
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake,
+            room: f.room.clone(),
+            owner: f.task(&task.task_id).owner_user_id,
+        })
+        .unwrap();
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if !f.child_finished().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    assert!(
+        heard.is_ok(),
+        "the parent hears the task's end when its last wait ends"
+    );
+    assert_eq!(
+        f.child_finished()[0].payload["child_task_id"],
+        task.task_id.as_str()
+    );
+    assert_eq!(
+        swept_tasks_of(&f),
+        Vec::<String>::new(),
+        "an idle agent costs a sweep nothing"
+    );
+}

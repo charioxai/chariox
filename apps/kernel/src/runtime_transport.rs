@@ -790,6 +790,10 @@ where
         let runtime = router.runtime_state().clone();
         tokio::spawn(async move { runtime.run_app_wake_scheduler().await })
     };
+    let finished_task_publisher = {
+        let runtime = router.runtime_state().clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
     let mut durable_snapshot_task = durable_snapshot_scheduler.map(|scheduler| {
         tokio::spawn(scheduler.run(Duration::from_millis(DURABLE_SNAPSHOT_POLL_INTERVAL_MS)))
     });
@@ -864,6 +868,7 @@ where
                 }
                 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
                 app_wake_task.abort();
+                finished_task_publisher.abort();
                 if let Some(task) = durable_snapshot_task.take() {
                     task.abort();
                 }

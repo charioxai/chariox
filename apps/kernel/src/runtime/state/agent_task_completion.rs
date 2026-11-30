@@ -3,6 +3,49 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState, Operation};
 
 impl KernelRuntimeState {
+    /// Row 816: a finished task publishes the moment its last wait ends, not on a later sweep.
+    /// Every committed lifecycle step can be that end, so after each one the tasks that wait on
+    /// nothing the ledger holds publish. A task whose agent is in a turn is left to the end of
+    /// that turn, which publishes every finished task of its agent, and is not read again here.
+    pub(crate) async fn run_finished_task_publisher(&self) {
+        let mut left_to_turn_end = std::collections::BTreeSet::new();
+        loop {
+            self.publish_due_finished_tasks(&mut left_to_turn_end).await;
+            self.owned
+                .durable_state_store
+                .agent_lifecycle_commit()
+                .await;
+        }
+    }
+
+    async fn publish_due_finished_tasks(
+        &self,
+        left_to_turn_end: &mut std::collections::BTreeSet<String>,
+    ) {
+        let due = match self.owned.durable_state_store.agent_finished_tasks_due() {
+            Ok(due) => due,
+            Err(error) => return finished_task_retained(None, &error),
+        };
+        left_to_turn_end.retain(|id| due.iter().any(|task| &task.task_id == id));
+        for task in due {
+            if left_to_turn_end.contains(&task.task_id) {
+                continue;
+            }
+            // A task of a deleted Room has nobody left to publish to.
+            let published = match self.owned.session_store.get_session(&task.room_id) {
+                Ok(session) => self.publish_finished_task(&task, &session).await,
+                Err(_) => Ok(false),
+            };
+            match published {
+                Ok(true) => {}
+                Ok(false) => {
+                    left_to_turn_end.insert(task.task_id);
+                }
+                Err(error) => finished_task_retained(Some(&task.task_id), &error),
+            }
+        }
+    }
+
     /// Publishes a finished task that has not published yet, with the answer from its own
     /// history, once its agent is between turns and nothing the task started still runs. False
     /// while that is not so: the end of the agent's turn or of the task's last wait publishes it.
@@ -106,4 +149,14 @@ impl KernelRuntimeState {
         self.spawn_peer_agent_outcome_delivery();
         Ok(())
     }
+}
+
+/// A publication that failed is read again after the next committed step.
+fn finished_task_retained(task: Option<&str>, error: &DaemonError) {
+    crate::logging::warn_with_fields(
+        "runtime.agent_lifecycle",
+        "a finished task's outcome is published after the next committed step",
+        serde_json::json!({"task_id": task,
+            "error": crate::secret_redaction::redact_secrets(&error.to_string())}),
+    );
 }

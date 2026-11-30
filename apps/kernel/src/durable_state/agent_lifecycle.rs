@@ -190,7 +190,15 @@ impl DurableKernelStateStore {
         if let Some(step) = step {
             transition_log::log_step(step, &outcome);
         }
+        // Any commit can end the last wait of a finished task: its publisher reads what is due.
+        self.agent_lifecycle_committed.notify_one();
         Ok(outcome)
+    }
+
+    /// Returns after the next committed lifecycle step, or at once if one committed since the
+    /// last return.
+    pub(crate) async fn agent_lifecycle_commit(&self) {
+        self.agent_lifecycle_committed.notified().await;
     }
 
     pub(crate) fn enqueue_agent_lifecycle(
@@ -425,9 +433,11 @@ impl DurableKernelStateStore {
     }
     /// The tasks a lifecycle sweep can act on: unfinished or unreadable ones, cancelled ones whose
     /// terminal outcome is not recorded yet, and finished ones that carry an obligation still
-    /// requiring resolution or still owe their terminal outcome. Recorded plain history, and
-    /// tasks whose obligations all ended, stay out of the sweep (row 690): a settled obligation
-    /// is never acted on again, and visiting its task on every pass grows with uptime.
+    /// requiring resolution. Recorded plain history, and tasks whose obligations all ended, stay
+    /// out of the sweep (row 690): a settled obligation is never acted on again, and visiting its
+    /// task on every pass grows with uptime. A finished task that only owes its terminal outcome
+    /// stays out too (row 816): the end of its agent's turn or of its last wait publishes it
+    /// (`agent_finished_tasks_due`), so an idle agent costs a pass nothing.
     pub(crate) fn agent_tasks_to_sweep(&self) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.sweep_tasks",
@@ -437,9 +447,23 @@ impl DurableKernelStateStore {
              UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_owes_resolution \
               WHERE owes_resolution=1 \
              UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_cancelled_pending \
-              WHERE state='cancelled' AND terminal_outcome_recorded=0 \
-             UNION SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
-              WHERE state='done' AND terminal_outcome_recorded=0)",
+              WHERE state='cancelled' AND terminal_outcome_recorded=0)",
+            [],
+        )
+    }
+    /// Finished tasks that have not published their terminal outcome and wait on nothing the
+    /// ledger holds: no live wake and no open obligation. Whether their agent is between turns is
+    /// the runtime's to say.
+    pub(crate) fn agent_finished_tasks_due(&self) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+        self.read_tasks(
+            "agent.lifecycle.finished_due",
+            "rowid IN (SELECT rowid FROM agent_tasks INDEXED BY agent_tasks_done_pending \
+             WHERE state='done' AND terminal_outcome_recorded=0 \
+             AND NOT EXISTS (SELECT 1 FROM agent_wakes AS w WHERE w.task_id=agent_tasks.task_id \
+              AND json_extract(w.payload,'$.state') IN ('scheduled','starting','running','cancelling')) \
+             AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(agent_tasks.payload) \
+              THEN agent_tasks.payload ELSE '{}' END,'$.obligations') AS o \
+              WHERE json_extract(o.value,'$.status')='open'))",
             [],
         )
     }
