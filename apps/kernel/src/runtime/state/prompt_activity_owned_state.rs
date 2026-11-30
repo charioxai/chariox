@@ -12,7 +12,12 @@ const QUIET_PROVIDER_RECHECK_MS: u64 = 10 * 60 * 1000;
 
 enum FailedPromptResumePreparation {
     NotRequired,
-    Cleared(crate::runtime::prompt_state::PromptDeliverySettlementClaim),
+    Cleared {
+        claim: crate::runtime::prompt_state::PromptDeliverySettlementClaim,
+        /// The owner's cancellation reached the prompt before the refusal: the turn ends cancelled,
+        /// as the owner asked, and the stale thread is still retired.
+        cancelled_first: bool,
+    },
     Superseded,
 }
 
@@ -286,6 +291,7 @@ impl KernelRuntimeOwnedState {
         };
         let provider_run = self.provider_store.get_run(&finished.provider_run_id).ok();
         let mut _settlement_claim = None;
+        let mut cancelled_first = false;
         if let Some(provider_run) = provider_run.as_ref() {
             match self.prepare_failed_prompt_resume_invalidation(
                 &finished.session_id,
@@ -295,8 +301,12 @@ impl KernelRuntimeOwnedState {
                 &error,
             ) {
                 Ok(FailedPromptResumePreparation::NotRequired) => {}
-                Ok(FailedPromptResumePreparation::Cleared(claim)) => {
+                Ok(FailedPromptResumePreparation::Cleared {
+                    claim,
+                    cancelled_first: cancelled,
+                }) => {
                     _settlement_claim = Some(claim);
+                    cancelled_first = cancelled;
                 }
                 Ok(FailedPromptResumePreparation::Superseded) => {
                     crate::logging::warn_with_fields(
@@ -389,7 +399,7 @@ impl KernelRuntimeOwnedState {
             &finished.prompt_id,
             &finished.provider_run_id,
             &diagnostic,
-            failure.clone(),
+            failure.clone().filter(|_| !cancelled_first),
         ) {
             Ok(Some(released_claim)) => {
                 self.record_failed_request(
@@ -524,6 +534,7 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(FailedPromptResumePreparation::Superseded);
         };
+        let cancelled_first = active_prompt.status() == crate::session::PromptStatus::Cancelling;
         let Some(stale_provider_session_id) = active_prompt
             .durable_delivery_provider_session_id()
             .map(str::to_string)
@@ -568,7 +579,10 @@ impl KernelRuntimeOwnedState {
                 return Ok(FailedPromptResumePreparation::NotRequired);
             }
             crate::agent::ProviderResumeClearOutcome::AlreadyAbsent => {
-                return Ok(FailedPromptResumePreparation::Cleared(settlement_claim));
+                return Ok(FailedPromptResumePreparation::Cleared {
+                    claim: settlement_claim,
+                    cancelled_first,
+                });
             }
             crate::agent::ProviderResumeClearOutcome::Superseded {
                 current_provider_session_id,
@@ -596,7 +610,10 @@ impl KernelRuntimeOwnedState {
                     )
                 }),
         );
-        Ok(FailedPromptResumePreparation::Cleared(settlement_claim))
+        Ok(FailedPromptResumePreparation::Cleared {
+            claim: settlement_claim,
+            cancelled_first,
+        })
     }
 
     fn finish_structured_prompt_delivery(

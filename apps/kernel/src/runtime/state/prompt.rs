@@ -198,7 +198,8 @@ impl KernelRuntimeOwnedState {
         // run identity if the failed provider was already retired.
         // A delivery that failed while clearing its stale provider thread is already Cancelling
         // under this settlement. The failure path leaves Cancelling turns to their physical
-        // cancellation, so this one ends here and still carries the provider's reason.
+        // cancellation, so this one ends here: failed with the provider's reason, or cancelled
+        // when the owner's cancellation reached it first and the caller passes no failure.
         let failed_delivery_pending = active_prompt.status()
             == crate::session::PromptStatus::Cancelling
             && active_prompt.durable_delivery_failure_pending();
