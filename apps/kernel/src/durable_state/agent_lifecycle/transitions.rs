@@ -871,6 +871,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         | Operation::CancelTask { .. }
         | Operation::CancelTaskByAgent { .. }
         | Operation::NoteTurnCancel { .. }
+        | Operation::HandOverOwnerStop { .. }
         | Operation::LiftOwnerStop { .. }
         | Operation::RetireRestartFailure { .. }
         | Operation::AnswerTaskQuestion { .. }

@@ -102,7 +102,12 @@ impl AgentTaskExecution {
     /// until prompted again.
     pub(crate) fn stopped_by_owner(&self) -> bool {
         matches!(self.state, ExecutionState::Cancelled | ExecutionState::Done)
-            && self.reason == super::supervision::OWNER_CANCELLED_REASON
+            && (self.reason == super::supervision::OWNER_CANCELLED_REASON || self.handing_over())
+    }
+    /// A move to a new parent takes this owner-stopped agent up once the moved team's limits are
+    /// applied; until then the agent stays stopped.
+    pub(crate) fn handing_over(&self) -> bool {
+        self.reason == super::supervision::HANDING_OVER_REASON
     }
     /// Someone stopped this task on purpose, the owner or an agent. A task a failure cancelled
     /// carries the failure text as its reason, so it is not this.
@@ -111,6 +116,7 @@ impl AgentTaskExecution {
             && [
                 super::supervision::OWNER_CANCELLED_REASON,
                 super::supervision::AGENT_CANCELLED_REASON,
+                super::supervision::HANDING_OVER_REASON,
                 super::supervision::HANDED_OVER_REASON,
             ]
             .contains(&self.reason.as_str())
@@ -742,9 +748,15 @@ pub(crate) enum Operation {
         owner: String,
         revision: u64,
     },
-    /// The agent the owner stopped got a new parent, who takes it up as the owner's next prompt
-    /// would: its messages run again. Only the Stop the move saw, at the revision it saw: a
-    /// later Stop stands.
+    /// The agent the owner stopped is placed under a new parent. Saved with the parent edge, so
+    /// a retry of a move that failed later still takes the agent up. Answers the task.
+    HandOverOwnerStop {
+        task: String,
+        revision: u64,
+    },
+    /// The agent handed over got the new parent's limits; the parent takes it up as the owner's
+    /// next prompt would: its messages run again. Only the handover the move saved, at the
+    /// revision it saved: a later Stop stands.
     LiftOwnerStop {
         task: String,
         revision: u64,
