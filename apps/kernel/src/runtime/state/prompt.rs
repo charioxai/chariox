@@ -196,8 +196,14 @@ impl KernelRuntimeOwnedState {
         // MP-08 / MP-10 / MP-11: cancellation owns completion fan-out even
         // before dispatch creates prompt activity. Preserve this dispatch's
         // run identity if the failed provider was already retired.
+        // A delivery that failed while clearing its stale provider thread is already Cancelling
+        // under this settlement. The failure path leaves Cancelling turns to their physical
+        // cancellation, so this one ends here and still carries the provider's reason.
+        let failed_delivery_pending = active_prompt.status()
+            == crate::session::PromptStatus::Cancelling
+            && active_prompt.durable_delivery_failure_pending();
         match failure {
-            Some(failure) => {
+            Some(failure) if !failed_delivery_pending => {
                 self.fail_local_prompt_without_advance_with_termination_if_matches(
                     session_id,
                     agent_id,
@@ -207,11 +213,12 @@ impl KernelRuntimeOwnedState {
                     failure,
                 )?;
             }
-            None => {
-                self.cancel_active_prompt_only_for_provider_run(
+            failure => {
+                self.end_active_prompt_only_for_provider_run(
                     session_id,
                     agent_id,
                     Some(provider_run_id),
+                    failure,
                 )?;
             }
         }

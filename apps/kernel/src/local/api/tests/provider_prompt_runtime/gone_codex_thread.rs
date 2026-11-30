@@ -98,6 +98,31 @@ fn a_codex_thread_without_its_rollout_is_retired_and_the_next_prompt_starts_a_ne
             .is_none()
         })
     });
+    let refused_turn = match fixture
+        .harness
+        .dispatch(LocalDaemonRequest::GetSessionState(
+            GetSessionStateRequest {
+                session_id: fixture.session_id.clone(),
+            },
+        ))
+        .unwrap()
+    {
+        LocalDaemonResponse::SessionState { agent_activity, .. } => agent_activity
+            .get(&fixture.agent_id)
+            .and_then(|activity| activity.last_completed_turn.clone())
+            .expect("the refused turn is settled"),
+        other => panic!("unexpected state response: {other:?}"),
+    };
+    assert_eq!(
+        refused_turn.settlement_status,
+        crate::git_observer::CompletedTurnSettlementStatus::Failed,
+        "the refused delivery ends as a failed turn, not a cancelled one: {refused_turn:?}"
+    );
+    let outcome = refused_turn.outcome.expect("a settled turn has an outcome");
+    assert!(
+        outcome.reason.contains("no rollout found"),
+        "the turn outcome keeps the provider's refusal: {outcome:?}"
+    );
     assert!(matches!(
         fixture.submit_text("reply briefly").unwrap(),
         LocalDaemonResponse::PromptSubmitted { .. }

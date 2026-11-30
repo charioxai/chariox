@@ -37,6 +37,18 @@ impl KernelRuntimeOwnedState {
         agent_id: &str,
         provider_run_id: Option<&str>,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        self.end_active_prompt_only_for_provider_run(session_id, agent_id, provider_run_id, None)
+    }
+
+    /// Takes the active prompt whatever its status. With a `failure` the turn settles as failed
+    /// and keeps that reason; without one it settles as cancelled.
+    pub(super) fn end_active_prompt_only_for_provider_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_run_id: Option<&str>,
+        failure: Option<crate::provider::TurnOutcome>,
+    ) -> Result<crate::session::PromptQueueItem, DaemonError> {
         let agent = self.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {
             return Err(DaemonError::AgentNotInSession {
@@ -56,12 +68,21 @@ impl KernelRuntimeOwnedState {
                 .get_run_for_agent(session_id, agent_id)
                 .map(|run| run.id().to_string())
         });
-        self.record_cancelled_prompt_settlement(
-            session_id,
-            agent_id,
-            &cancelled,
-            provider_run_id.as_deref(),
-        );
+        match failure {
+            Some(failure) => self.record_failed_prompt_settlement(
+                session_id,
+                agent_id,
+                &cancelled,
+                provider_run_id.as_deref(),
+                failure,
+            ),
+            None => self.record_cancelled_prompt_settlement(
+                session_id,
+                agent_id,
+                &cancelled,
+                provider_run_id.as_deref(),
+            ),
+        }
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(&session, agent_id);
         self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;

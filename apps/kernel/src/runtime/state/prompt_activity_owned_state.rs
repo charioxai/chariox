@@ -286,7 +286,6 @@ impl KernelRuntimeOwnedState {
         };
         let provider_run = self.provider_store.get_run(&finished.provider_run_id).ok();
         let mut _settlement_claim = None;
-        let mut resume_cleared = false;
         if let Some(provider_run) = provider_run.as_ref() {
             match self.prepare_failed_prompt_resume_invalidation(
                 &finished.session_id,
@@ -298,7 +297,6 @@ impl KernelRuntimeOwnedState {
                 Ok(FailedPromptResumePreparation::NotRequired) => {}
                 Ok(FailedPromptResumePreparation::Cleared(claim)) => {
                     _settlement_claim = Some(claim);
-                    resume_cleared = true;
                 }
                 Ok(FailedPromptResumePreparation::Superseded) => {
                     crate::logging::warn_with_fields(
@@ -385,16 +383,13 @@ impl KernelRuntimeOwnedState {
                 .unwrap_or_default(),
             &error,
         );
-        // Clearing the resume already marked the delivery failed (Cancelling), which a failed
-        // turn outcome cannot settle: the prompt ends as cancelled, as a failed `thread/resume`
-        // does, and a provider's refusal stays the recorded reason.
         match self.settle_failed_local_prompt_without_advance(
             &finished.session_id,
             &finished.agent_id,
             &finished.prompt_id,
             &finished.provider_run_id,
             &diagnostic,
-            failure.clone().filter(|_| !resume_cleared),
+            failure.clone(),
         ) {
             Ok(Some(released_claim)) => {
                 self.record_failed_request(
@@ -570,7 +565,7 @@ impl KernelRuntimeOwnedState {
         match cleared {
             crate::agent::ProviderResumeClearOutcome::Cleared => {}
             crate::agent::ProviderResumeClearOutcome::Required => {
-                return Ok(FailedPromptResumePreparation::NotRequired)
+                return Ok(FailedPromptResumePreparation::NotRequired);
             }
             crate::agent::ProviderResumeClearOutcome::AlreadyAbsent => {
                 return Ok(FailedPromptResumePreparation::Cleared(settlement_claim));
