@@ -139,7 +139,8 @@ for line in sys.stdin:
             "result": {
                 "configOptions": [
                     {"id": "model", "category": "model", "type": "select", "currentValue": current_model, "options": []},
-                    {"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": current_thought, "options": []}
+                    {"id": "thought_level", "category": "thought_level", "type": "select", "currentValue": current_thought, "options": []},
+                    {"id": "mode", "category": "mode", "type": "select", "currentValue": current_mode, "options": []}
                 ]
             }
         })
@@ -463,7 +464,7 @@ for line in sys.stdin:
     elif method == "session/resume":
         send({"jsonrpc":"2.0","id":req_id,"error":{"code":-32002,"message":"session not found"}})
     elif method == "session/new":
-        send({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"ag-new-1","configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[]}]}})
+        send({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"ag-new-1","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[]},{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[]}]}})
     elif method == "session/set_config_option":
         send({"jsonrpc":"2.0","id":req_id,"error":{"code":-32602,"message":"plan mode rejected"}})
 "#;
@@ -567,12 +568,19 @@ for line in sys.stdin:
             sys.exit(1)
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
     elif method == "session/new":
-        send({{"jsonrpc":"2.0","id":req_id,"result":{{"sessionId":"ag-confirm-1","configOptions":[]}}}})
+        # Confirm model only (or model + mode) so effort/mode setters are exercised without model failure.
+        opts = [{{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[]}}]
+        if os.environ.get("CONFIRM_DEFAULT_MODE") == "1":
+            opts.append({{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[]}})
+        send({{"jsonrpc":"2.0","id":req_id,"result":{{"sessionId":"ag-confirm-1","configOptions":opts}}}})
     elif method == "session/resume":
         sid = msg["params"]["sessionId"]
-        send({{"jsonrpc":"2.0","id":req_id,"result":{{"sessionId":sid,"configOptions":[{{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[]}}]}}}})
+        opts = [{{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[]}}]
+        if os.environ.get("OMIT_MODE_ON_RESUME") != "1":
+            opts.append({{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[]}})
+        send({{"jsonrpc":"2.0","id":req_id,"result":{{"sessionId":sid,"configOptions":opts}}}})
     elif method == "session/set_config_option":
-        # Return success with empty configOptions (omitting the requested entry).
+        # Return success with empty configOptions (omitting confirmation).
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"configOptions":[]}}}})
     elif method == "session/prompt":
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"stopReason":"end_turn"}}}})
@@ -583,10 +591,10 @@ for line in sys.stdin:
         #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod confirm mock");
 
-        let make_launch = |extra_env: Option<(&str, &str)>| {
+        let make_launch = |extra_env: &[(&str, &str)]| {
             let mut env = BTreeMap::new();
-            if let Some((k, v)) = extra_env {
-                env.insert(k.to_string(), v.to_string());
+            for (k, v) in extra_env {
+                env.insert((*k).to_string(), (*v).to_string());
             }
             ProviderLaunchResult {
                 endpoint_mode: AgentEndpointMode::Managed,
@@ -602,7 +610,7 @@ for line in sys.stdin:
         };
         let env = PromptEnvelope::new("hi", "", Vec::new(), Default::default());
 
-        // 1. Missing mode confirmation in session/set_config_option must fail Plan submission.
+        // 1. Initial setup: missing mode confirmation must fail Plan submission.
         let plan_req = LaunchProviderRequest::new(
             "session-1",
             "antigravity",
@@ -612,8 +620,11 @@ for line in sys.stdin:
         )
         .with_working_directory(std::env::temp_dir())
         .with_execution_mode(AgentExecutionMode::Plan);
-        let plan_run = RuntimeProviderRun::new("run-ag-omit-plan", &plan_req, make_launch(None));
+        let plan_run = RuntimeProviderRun::new("run-ag-omit-plan", &plan_req, make_launch(&[]));
         let mut binding = initialize_antigravity_runtime(&plan_run).expect("init plan");
+        assert!(binding.state.active_model.is_none());
+        assert!(binding.state.active_variant.is_none());
+        assert!(binding.state.active_mode.is_none());
         let err = submit_antigravity_prompt(&plan_run, &mut binding.state, &env)
             .expect_err("omitted mode confirmation must fail prompt submission");
         assert!(err
@@ -622,7 +633,7 @@ for line in sys.stdin:
         assert!(binding.state.active_mode.is_none());
         drop(binding);
 
-        // 2. Missing thought_level confirmation in session/set_config_option must fail submission.
+        // 2. Initial setup: missing thought_level confirmation must fail (not be skipped by init seeding).
         let effort_req = LaunchProviderRequest::new(
             "session-1",
             "antigravity",
@@ -633,9 +644,17 @@ for line in sys.stdin:
         .with_variant("high")
         .with_working_directory(std::env::temp_dir())
         .with_execution_mode(AgentExecutionMode::Build);
-        let effort_run =
-            RuntimeProviderRun::new("run-ag-omit-effort", &effort_req, make_launch(None));
+        let effort_run = RuntimeProviderRun::new(
+            "run-ag-omit-effort",
+            &effort_req,
+            make_launch(&[("CONFIRM_DEFAULT_MODE", "1")]),
+        );
         let mut binding = initialize_antigravity_runtime(&effort_run).expect("init effort");
+        assert_eq!(binding.selection.variant.as_deref(), Some("high"));
+        assert!(
+            binding.state.active_variant.is_none(),
+            "requested effort must not be treated as provider-confirmed before ACP confirms it"
+        );
         let err = submit_antigravity_prompt(&effort_run, &mut binding.state, &env)
             .expect_err("omitted effort confirmation must fail prompt submission");
         assert!(err
@@ -644,7 +663,27 @@ for line in sys.stdin:
         assert!(binding.state.active_variant.is_none());
         drop(binding);
 
-        // 3. Consecutive child restart after a failed replacement must preserve pending_resume_session_id.
+        // 3. Resumed setup after restart: old child's confirmed Plan mode must be cleared on restart.
+        let resumed_plan_run = RuntimeProviderRun::new(
+            "run-ag-resume-omit-plan",
+            &plan_req,
+            make_launch(&[("OMIT_MODE_ON_RESUME", "1")]),
+        );
+        let mut binding = initialize_antigravity_runtime(&resumed_plan_run).expect("init plan #1");
+        binding.state.session_id = Some("ag-plan-keep".to_string());
+        binding.state.active_mode = Some("plan".to_string());
+        binding.state.active_model = Some("gemini-4-neon".to_string());
+        let _ = binding.state.child.kill();
+        let _ = binding.state.child.wait();
+        let err = submit_antigravity_prompt(&resumed_plan_run, &mut binding.state, &env)
+            .expect_err("resumed replacement omitting Plan mode must not inherit old child mode");
+        assert!(err
+            .to_string()
+            .contains("omitted confirmation for requested mode"));
+        assert!(binding.state.active_mode.is_none());
+        drop(binding);
+
+        // 4. Failed spawn followed by failed initialize followed by successful retry must preserve resume ID.
         let _ = fs::remove_file(&marker);
         let resume_req = LaunchProviderRequest::new(
             "session-1",
@@ -658,13 +697,29 @@ for line in sys.stdin:
         let resume_run = RuntimeProviderRun::new(
             "run-ag-double-restart",
             &resume_req,
-            make_launch(Some(("FAIL_INIT_ON_COUNT", "2"))),
+            make_launch(&[("FAIL_INIT_ON_COUNT", "2")]),
         );
         let mut binding = initialize_antigravity_runtime(&resume_run).expect("init #1");
         binding.state.session_id = Some("ag-keep-me".to_string());
-        // Simulate retired first child; restart #2 fails initialize after saving pending_resume_session_id.
+        binding.state.active_mode = Some("default".to_string());
         let _ = binding.state.child.kill();
         let _ = binding.state.child.wait();
+
+        // 4a. Transient spawn failure must save pending_resume_session_id before returning Err.
+        let real_program = binding.state.program.clone();
+        binding.state.program = "/nonexistent/chariox-missing-antigravity-bin".to_string();
+        let spawn_err = submit_antigravity_prompt(&resume_run, &mut binding.state, &env)
+            .expect_err("missing binary should fail spawn");
+        assert!(spawn_err.to_string().contains("failed to spawn"));
+        assert!(binding.state.session_id.is_none());
+        assert!(binding.state.active_mode.is_none());
+        assert_eq!(
+            binding.state.pending_resume_session_id.as_deref(),
+            Some("ag-keep-me")
+        );
+
+        // 4b. Restore program; replacement #2 fails initialize and must still preserve resume ID.
+        binding.state.program = real_program;
         let restart_err = submit_antigravity_prompt(&resume_run, &mut binding.state, &env)
             .expect_err("second child init should fail");
         assert!(restart_err.to_string().contains("transient init failure"));
@@ -674,7 +729,8 @@ for line in sys.stdin:
             binding.state.pending_resume_session_id.as_deref(),
             Some("ag-keep-me")
         );
-        // Restart #3 succeeds and must still resume "ag-keep-me" rather than calling session/new.
+
+        // 4c. Replacement #3 succeeds and resumes "ag-keep-me" rather than calling session/new.
         submit_antigravity_prompt(&resume_run, &mut binding.state, &env)
             .expect("third child should resume preserved session id");
         assert_eq!(binding.state.session_id(), Some("ag-keep-me"));

@@ -57,6 +57,9 @@ pub(crate) fn initialize_antigravity_runtime(
         "initialize_antigravity_runtime",
     )?;
 
+    let requested_model = normalize_antigravity_model(run.model());
+    let requested_variant = normalize_antigravity_variant(run.variant());
+
     let mut state = AntigravityRuntimeState {
         program,
         args,
@@ -76,8 +79,8 @@ pub(crate) fn initialize_antigravity_runtime(
             .antigravity_session_id()
             .map(str::to_string),
         session_system_prompt_hash: None,
-        active_model: normalize_antigravity_model(run.model()),
-        active_variant: normalize_antigravity_variant(run.variant()),
+        active_model: None,
+        active_variant: None,
         active_mode: None,
         active_execution_mode: run.execution_mode(),
         active_permission_level: run.permission_level(),
@@ -92,8 +95,8 @@ pub(crate) fn initialize_antigravity_runtime(
 
     Ok(AntigravityRuntimeBinding {
         selection: AntigravityRunSelection {
-            model: state.active_model.clone(),
-            variant: state.active_variant.clone(),
+            model: requested_model,
+            variant: requested_variant,
         },
         state,
     })
@@ -589,15 +592,9 @@ fn apply_session_setup_result(
         .get("configOptions")
         .and_then(Value::as_array)
         .map(Vec::as_slice);
-    if let Some(model) = current_config_value(config_options, "model") {
-        state.active_model = Some(model);
-    }
-    if let Some(thought) = current_config_value(config_options, "thought_level") {
-        state.active_variant = Some(thought);
-    }
-    if let Some(mode) = current_config_value(config_options, "mode") {
-        state.active_mode = Some(mode);
-    }
+    state.active_model = current_config_value(config_options, "model");
+    state.active_variant = current_config_value(config_options, "thought_level");
+    state.active_mode = current_config_value(config_options, "mode");
 }
 
 fn sync_antigravity_session_config(
@@ -612,7 +609,23 @@ fn sync_antigravity_session_config(
         if state.active_model.as_deref() != Some(desired_model.as_str()) {
             let confirmed =
                 set_config_option(run.id(), state, &session_id, "model", &desired_model)?;
-            state.active_model = Some(confirmed.unwrap_or(desired_model));
+            let effective = confirmed.ok_or_else(|| DaemonError::ProviderProtocol {
+                provider_run_id: run.id().to_string(),
+                operation: "antigravity_set_config_option",
+                message: format!(
+                    "Antigravity ACP response omitted confirmation for requested model `{desired_model}`"
+                ),
+            })?;
+            if effective != desired_model {
+                return Err(DaemonError::ProviderProtocol {
+                    provider_run_id: run.id().to_string(),
+                    operation: "antigravity_set_config_option",
+                    message: format!(
+                        "Antigravity ACP did not apply requested model `{desired_model}` (confirmed `{effective}`)"
+                    ),
+                });
+            }
+            state.active_model = Some(effective);
         }
     }
 
@@ -704,25 +717,15 @@ fn set_config_option(
             message: format!("failed to set `{config_id}` to `{value}`: {message}"),
         });
     }
-    let mut confirmed = None;
-    if let Some(options) = response
+    let options = response
         .get("result")
         .and_then(|result| result.get("configOptions"))
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-    {
-        if let Some(model) = current_config_value(Some(options), "model") {
-            state.active_model = Some(model);
-        }
-        if let Some(thought) = current_config_value(Some(options), "thought_level") {
-            state.active_variant = Some(thought);
-        }
-        if let Some(mode) = current_config_value(Some(options), "mode") {
-            state.active_mode = Some(mode);
-        }
-        confirmed = current_config_value(Some(options), config_id);
-    }
-    Ok(confirmed)
+        .map(Vec::as_slice);
+    state.active_model = current_config_value(options, "model");
+    state.active_variant = current_config_value(options, "thought_level");
+    state.active_mode = current_config_value(options, "mode");
+    Ok(current_config_value(options, config_id))
 }
 
 fn wait_for_response(
@@ -782,7 +785,13 @@ fn restart_antigravity_child(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
 ) -> Result<(), DaemonError> {
-    let previous_session_id = state.session_id.take();
+    if let Some(previous_session_id) = state.session_id.take() {
+        state.pending_resume_session_id = Some(previous_session_id);
+    }
+    state.active_model = None;
+    state.active_variant = None;
+    state.active_mode = None;
+    state.session_system_prompt_hash = None;
     stop_child(&mut state.child);
     let (child, stdin, receiver) = spawn_antigravity_child(
         run.id(),
@@ -801,10 +810,6 @@ fn restart_antigravity_child(
     state.active_prompt_request_id = None;
     state.cancel_requested_at = None;
     state.exit_reported = false;
-    if let Some(previous_session_id) = previous_session_id {
-        state.pending_resume_session_id = Some(previous_session_id);
-    }
-    state.session_system_prompt_hash = None;
     perform_initialize_handshake(run, state)
 }
 

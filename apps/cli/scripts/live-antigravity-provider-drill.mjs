@@ -615,14 +615,18 @@ async function main() {
           ) {
             const cardText = JSON.stringify({
               title: interaction.title ?? null,
+              message: interaction.message ?? null,
               summary: interaction.summary ?? null,
               prompt: interaction.prompt ?? null,
               body: interaction.body ?? null,
               detail: interaction.detail ?? null,
               facts: interaction.facts ?? null,
             })
-            if (!cardText.includes(permMarker) && !cardText.includes('perm-drill-created.txt')) {
-              throw new Error(`unexpected antigravity permission card did not match intended shell command (${permMarker} / perm-drill-created.txt): ${cardText}`)
+            const matchesShellCommand = /\becho\b|run_command|shell|command/i.test(cardText)
+              && cardText.includes(permMarker)
+              && (cardText.includes(permTarget) || cardText.includes('perm-drill-created.txt'))
+            if (!matchesShellCommand) {
+              throw new Error(`unexpected antigravity permission card did not match intended shell command (echo + ${permMarker} + ${permTarget}): ${cardText}`)
             }
             const choices = interaction.choices ?? []
             const approveOption = choices.find((opt) => opt.id === 'allow_once')
