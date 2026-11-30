@@ -1612,13 +1612,17 @@ pub(crate) fn managed_isolated_utility_launch(
 
 /// A job's launch. A job given a kernel credential runs `chariox` by name, and an
 /// agent's job reaches the agent's local access endpoint (`local_access_socket`)
-/// exactly as the agent's own shell does: the same variables, the same binds.
+/// exactly as the agent's own shell does: the same variables, the same binds. It writes
+/// its scratch in the agent's own folder: the kernel's own TMPDIR may lie inside
+/// protected service state, where programs that check their paths refuse to work.
 pub(crate) fn managed_isolated_job_launch(
     program: impl Into<String>,
     args: Vec<String>,
     environment: BTreeMap<String, String>,
     working_directory: PathBuf,
     local_access_socket: Option<PathBuf>,
+    room: &str,
+    agent: Option<&str>,
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let chariox_command = environment.contains_key("CHARIOX_AGENT_CLI_TOKEN");
     isolated_launch(
@@ -1630,6 +1634,8 @@ pub(crate) fn managed_isolated_job_launch(
         |request| {
             request.chariox_command = chariox_command;
             request.local_access_socket = local_access_socket;
+            request.session_id = room.to_string();
+            request.agent_id = agent.map(str::to_string);
         },
     )
 }

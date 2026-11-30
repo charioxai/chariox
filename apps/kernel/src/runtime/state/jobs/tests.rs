@@ -1058,3 +1058,32 @@ async fn a_parent_reads_a_sub_agents_job_and_a_sub_agent_does_not_read_its_paren
     let refused = status(&child_task, &parent_job).await.unwrap_err();
     assert!(refused.to_string().contains("no such job"), "{refused}");
 }
+
+/// Row 709: a job writes its scratch in its agent's own folder, not in the
+/// kernel's TMPDIR, which may lie inside protected service state.
+#[tokio::test]
+async fn a_job_gets_its_agents_own_writable_tmpdir() {
+    let (state, run, task, _worktree) = fixture().await;
+    let result = state
+        .dispatch_job_tool(
+            Some(&run),
+            "chariox.jobs.run",
+            &serde_json::json!({
+                "command":["/bin/sh","-c","touch \"$TMPDIR/written\" && printf %s \"$TMPDIR\""],
+                "wait_s":10,
+            }),
+            &task,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["exit_code"], 0, "{result}");
+    let own = crate::agent_temp::dir(&task.room_id, &task.agent_id).unwrap();
+    let own = own.display().to_string();
+    assert_eq!(
+        result["result"]["output_tail"].as_str().unwrap().trim(),
+        own,
+        "{result}"
+    );
+    assert!(std::path::Path::new(&own).join("written").exists());
+    crate::agent_temp::clear_agent(&task.room_id, &task.agent_id);
+}

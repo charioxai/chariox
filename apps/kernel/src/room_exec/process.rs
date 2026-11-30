@@ -59,8 +59,9 @@ pub(super) fn spawn_job(
     intent: &super::LaunchIntent,
     kernel_access: std::collections::BTreeMap<String, String>,
 ) -> Result<Process, DaemonError> {
+    // TMPDIR is the agent's own folder, never the kernel's (see the launch).
     let mut environment: std::collections::BTreeMap<_, _> = [
-        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
     ]
     .into_iter()
     .filter_map(|key| {
@@ -80,6 +81,8 @@ pub(super) fn spawn_job(
         environment,
         cwd.to_path_buf(),
         local_access_socket,
+        &intent.session_id,
+        intent.acting_agent.as_deref(),
     )?;
     let mut command = vec![launch
         .pty_program
