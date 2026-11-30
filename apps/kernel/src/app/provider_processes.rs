@@ -315,7 +315,25 @@ impl<'a> ProviderProcessTracker<'a> {
         idle_ttl_ms: u64,
     ) -> Result<ProviderProcessReapSummary, DaemonError> {
         let mut summary = ProviderProcessReapSummary::default();
-        self.app.pty.finish_retirements();
+        // Retirements a single-attempt teardown left pending finish here, through their runs
+        // so tracking and state directories go with the process.
+        for process_key in self.app.pty.retiring_process_keys() {
+            let runs: Vec<_> = self
+                .app
+                .provider_process_tracking
+                .read()
+                .run_processes
+                .iter()
+                .filter(|(_, key)| **key == process_key)
+                .map(|(run, _)| run.clone())
+                .collect();
+            if runs.is_empty() {
+                let _ = self.app.pty.remove_process_by_key(&process_key, None);
+            }
+            for run in runs {
+                let _ = self.remove_run(&run);
+            }
+        }
         let safe_processes = Self::snapshot(self.app)
             .into_iter()
             .filter(|process| process.teardown_safe)

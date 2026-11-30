@@ -14,6 +14,16 @@ fn agent_run(
     agent_id: &str,
     script: &str,
 ) -> RuntimeProviderRun {
+    agent_run_on(worktree, run_id, agent_id, script, None)
+}
+
+fn agent_run_on(
+    worktree: &crate::test_support::TestWorktree,
+    run_id: &str,
+    agent_id: &str,
+    script: &str,
+    pty_target: Option<&str>,
+) -> RuntimeProviderRun {
     let request = LaunchProviderRequest::new("pty-room", "codex", "codex", "default", "gpt")
         .with_agent_id(agent_id);
     RuntimeProviderRun::new(
@@ -22,7 +32,7 @@ fn agent_run(
         ProviderLaunchResult {
             endpoint_mode: AgentEndpointMode::Managed,
             process_label: "pty-detached-job".into(),
-            pty_target: None,
+            pty_target: pty_target.map(Into::into),
             pty_program: Some("/bin/sh".into()),
             pty_args: vec!["-c".into(), script.into()],
             pty_env: [
@@ -457,4 +467,64 @@ while IFS= read -r line; do :; done"#,
         survivors.is_empty(),
         "commands the tool started during the cancel survived it: {survivors:?}"
     );
+}
+
+/// A run that opens the same PTY target between two attempts of a cancel never joins the
+/// process being stopped, and the cancel still ends that whole process.
+#[test]
+fn a_run_opening_the_target_between_cancel_attempts_never_joins_the_stopping_process() {
+    let worktree = crate::test_support::TestWorktree::new("pty-cancel-fence");
+    let idle = "while IFS= read -r line; do :; done";
+    let target = Some("pty-cancel-fence-target");
+    let first = agent_run_on(
+        &worktree,
+        "pty-fence-first",
+        "pty-fence-agent",
+        idle,
+        target,
+    );
+    let second = agent_run_on(
+        &worktree,
+        "pty-fence-second",
+        "pty-fence-agent",
+        idle,
+        target,
+    );
+    let mut manager = PtyManager::new();
+    manager
+        .spawn_for_run(&first)
+        .expect("the provider process starts");
+    let leader = manager
+        .process_id(first.id())
+        .ok()
+        .flatten()
+        .expect("the provider process has a PID");
+    // Whatever the first attempt returns, the endpoint is fenced from now on.
+    let _ = manager.terminate_owned_processes(first.id());
+    match manager.spawn_for_run(&second) {
+        Err(error) => assert!(
+            super::cleanup_retained_for_retry(&error),
+            "a fenced target is refused for retry: {error}"
+        ),
+        Ok(()) => assert_ne!(
+            manager.process_id(second.id()).ok().flatten(),
+            Some(leader),
+            "the new run joined the process being stopped"
+        ),
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(error) = manager.terminate_owned_processes(first.id()) {
+        assert!(
+            Instant::now() < deadline,
+            "the cancel never settled: {error}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        birth(leader as i32),
+        None,
+        "the cancel left the provider it fenced running"
+    );
+    let _ = manager.remove_process_retrying(first.id());
+    let _ = manager.remove_process_retrying(second.id());
 }

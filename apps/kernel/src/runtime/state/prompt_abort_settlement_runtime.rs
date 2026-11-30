@@ -2,6 +2,8 @@
 use super::owned::OwnedPromptCancellation;
 use super::*;
 const PROMPT_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Physical cleanup still pending this long is reported in the Room, once.
+const CLEANUP_PENDING_NOTICE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 enum PromptAbortDispatchOutcome {
     Done,
     Retry,
@@ -312,6 +314,7 @@ impl KernelRuntimeState {
             // Interrupt admission is not physical settlement. The exact
             // finisher retains every owned native turn until cleanup completes.
             let mut reported_cleanup_failure = false;
+            let cleanup_started = std::time::Instant::now();
             loop {
                 match state
                     .finish_owned_prompt_abort(&dispatch, replace_run)
@@ -319,7 +322,12 @@ impl KernelRuntimeState {
                 {
                     Ok(()) => break,
                     Err(error) => {
-                        if !reported_cleanup_failure {
+                        // A stop or reap still in progress retries quietly; a real failure, or
+                        // cleanup still pending after a while, is reported once.
+                        if !reported_cleanup_failure
+                            && (!crate::pty::cleanup_retained_for_retry(&error)
+                                || cleanup_started.elapsed() >= CLEANUP_PENDING_NOTICE_AFTER)
+                        {
                             state.record_prompt_abort_failure(&dispatch, &error);
                             reported_cleanup_failure = true;
                         }

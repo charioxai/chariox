@@ -259,7 +259,7 @@ impl ClaudeRuntimeProcess {
         if !stopped {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                "the owned Claude child or its descendants have not exited",
+                "the owned Claude child or its descendants have not exited; ownership retained for retry",
             ));
         }
         ownership.abort_child = None;

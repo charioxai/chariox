@@ -1975,6 +1975,22 @@ async fn assert_unresponsive_abort_settles(
     .expect("Stop must settle within seconds even while the provider lane is hung");
     let snapshot = runtime.owned.session_snapshot(session.id()).unwrap();
     assert!(snapshot.active_prompt_for_agent(agent.id()).is_none());
+    if !detached_tool && !deferred_reap {
+        assert!(
+            runtime
+                .owned
+                .operational_history_store
+                .query_events(crate::history::HistoryEventQuery {
+                    session_id: Some(session.id().into()),
+                    kind: Some("notice".into()),
+                    text: Some("Provider cancellation cleanup failed".into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty(),
+            "a stop that settles on a later attempt is not a cleanup failure"
+        );
+    }
     let tasks = runtime
         .owned
         .durable_state_store
