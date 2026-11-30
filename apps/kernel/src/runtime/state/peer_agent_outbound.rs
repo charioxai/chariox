@@ -366,7 +366,11 @@ impl KernelRuntimeState {
         let follow = task
             .as_ref()
             .map(|(task, _)| crate::transport::relay_peer::PeerFollow {
-                subscription_id: peer_spawn_follow_id(&request_id, task),
+                subscription_id:
+                    crate::durable_state::agent_lifecycle::created_peers::spawn_follow_id(
+                        &request_id,
+                        task,
+                    ),
                 generation: PEER_FOLLOW_GENERATION,
             });
         // A retry after a lost answer finds the follow still held, with what it recorded since.
@@ -713,16 +717,6 @@ impl KernelRuntimeState {
         self.send_same_owner_peer_request(owner, kernel, request, timeout)
             .await
     }
-}
-
-fn peer_spawn_follow_id(request_id: &str, task: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(serde_json::json!([request_id, task]).to_string());
-    let hex: String = digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("follow-{hex}")
 }
 
 /// Peer refusals for attachments are decided here: files stay on this kernel.

@@ -860,6 +860,7 @@ fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest> {
                 source: source.clone(),
                 occurrence_id: "perm-fence".into(),
                 event: PeerEventKind::TurnEnded,
+                public_answer: None,
             },
         },
         RelayPeerRequest::DeliverPeerAgentOutcome {

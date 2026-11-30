@@ -22,6 +22,38 @@ pub(crate) struct CreatedPeer {
     pub created_at_ms: u64,
 }
 
+/// The follow a spawn on another kernel takes for its creator's task: named by the call and the
+/// task, so a retry in the same turn asks for the same follow.
+pub(crate) fn spawn_follow_id(request_id: &str, task: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(serde_json::json!([request_id, task]).to_string());
+    let hex: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("follow-{hex}")
+}
+
+/// Whether `registration` is the follow `task`'s agent took when it created that peer on another
+/// kernel: such a peer reports its end with its answer, as a child does.
+pub(super) fn is_creator_follow(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+    registration: &Registration,
+) -> Result<bool, DaemonError> {
+    let mut q = tx
+        .prepare("SELECT peer FROM created_peers WHERE creator_agent=?1 AND kernel<>''")
+        .map_err(sql)?;
+    let requests = q
+        .query_map(params![task.agent_id], |r| r.get::<_, String>(0))
+        .map_err(sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql)?;
+    Ok(requests
+        .iter()
+        .any(|request| spawn_follow_id(request, &task.task_id) == registration.id))
+}
+
 pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
     match op {
         Operation::RecordCreatedPeer { peer } => {

@@ -42,8 +42,14 @@ fn close_outlived(
         }
     }
     if !told_elsewhere {
-        let mut told =
-            super::transitions::source_end(t, source, occurrence, success, public_answer, false);
+        let mut told = super::transitions::source_end(
+            t,
+            source,
+            occurrence,
+            success,
+            public_answer,
+            super::transitions::EndHeardBy::Waiter,
+        );
         told.payload["after_turn"] = true.into();
         event(tx, told)?;
     }
@@ -246,12 +252,16 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 let obligations_changed = changed;
                 let mut peers_ended = false;
+                let mut creator_ended = false;
                 for mut reg in registrations {
                     if reg.source_id == source
                         && reg.live
                         && !(success && super::delegation::unbound(&t, &reg))
                     {
                         peers_ended |= reg.peer;
+                        creator_ended |= reg.peer
+                            && super::transitions::heard_by(tx, &t, &reg)?
+                                == super::transitions::EndHeardBy::Creator;
                         if !super::peer_follows::outlives(tx, &reg, &id)? {
                             reg.live = false;
                             tx.execute(
@@ -279,7 +289,11 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         &id,
                         success,
                         &public_answer,
-                        peers_ended && !obligations_changed,
+                        match (peers_ended && !obligations_changed, creator_ended) {
+                            (false, _) => super::transitions::EndHeardBy::Waiter,
+                            (true, false) => super::transitions::EndHeardBy::Follower,
+                            (true, true) => super::transitions::EndHeardBy::Creator,
+                        },
                     );
                     let told = event(tx, e)?;
                     // The child's end was already handled through its child_finished, so its
@@ -297,7 +311,15 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     save(tx, &t)?;
                 }
             }
-            super::peer_follows::turn_ended(tx, &room, &source, &id, success, now)?;
+            super::peer_follows::turn_ended(
+                tx,
+                &room,
+                &source,
+                &id,
+                success,
+                public_answer.as_ref(),
+                now,
+            )?;
             replies::forward_to_sender_room(
                 tx,
                 &room,

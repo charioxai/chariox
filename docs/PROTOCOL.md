@@ -8457,6 +8457,12 @@ with `sender_kernel_id`, never a prompt; one `request_id` of one kernel is one d
 minimums do not change. Snapshot: `fixtures/peer-agent-link-protocol.json`.
 Focused check: `cargo test -p chariox-kernel --lib -- peer_rooms::kernels peer_agent_link_shapes peer_agent_stamp`.
 
+Row 812 (relay peer 458): a followed peer's `event` outcome carries `public_answer`, the same final
+answer (bounded excerpt, secrets redacted) that a follower on the peer's own kernel gets with its
+`turn_ended` or `turn_failed`, so a parent following a child on another kernel learns what the child
+reported, as a same-kernel parent does from `child_finished`. The followed kernel keeps the answer
+in its outbox row until the follower takes it; `source_lost` carries none.
+
 ### Chunked kernel uploads and the measured window — relay peer 441
 
 MP-08 / MP-09 / MP-10 / MP-11: a small or control frame waits about a round trip behind bulk on a

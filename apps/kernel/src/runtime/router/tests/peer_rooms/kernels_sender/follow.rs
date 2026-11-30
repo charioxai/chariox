@@ -185,6 +185,7 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source_id, source_of(&b));
         assert_eq!(events[0].payload["event"], "turn_ended", "{:?}", events[0]);
+        // A follower that did not create the peer gets what happened, not the peer's text.
         assert!(events[0].payload.get("public_answer").is_none());
         assert!(
             b.outbox_drained().await,
@@ -214,6 +215,92 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
                 .contains(&format!("{}/{}", b.id, b.agent.id())),
             "{view}"
         );
+        unlink(&[&a, &b]);
+    });
+}
+
+/// Row 812: an agent that created a peer on another kernel hears its turn end with the peer's
+/// final answer, the same one the peer's kernel records, as a parent hears its child's.
+#[test]
+fn a_peer_created_on_another_kernel_ends_with_its_answer_for_its_creator() {
+    run_peer_test("peer-follow-answer", || async {
+        let (a, b) = two_kernels(
+            "peer-follow-answer",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        with_task(&a).await;
+        let spawned = a
+            .command(format!(
+                "agent spawn installer --room {} --kernel {}",
+                b.room, b.name
+            ))
+            .await
+            .expect("a followed peer spawns on the other kernel");
+        let peer = spawned["response"]["spawned"]["agent"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{spawned}"))
+            .to_owned();
+        let (_, prompt_id) = running_turn(&mut *b.app.lock().await, &b.room, &peer);
+        let run = b
+            .router
+            .runtime_state
+            .agent_turn_run_for_tests(&b.room, &peer)
+            .unwrap();
+        let mut prompt = crate::history::SessionHistoryEntry::user_prompt(
+            &b.room,
+            &prompt_id,
+            &peer,
+            "install Chrome",
+        );
+        prompt.merge_key = Some(format!("prompt:{prompt_id}"));
+        let output = crate::history::SessionHistoryEntry::provider_output(
+            &b.room,
+            &run,
+            Some(&peer),
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            None,
+            "Installed google-chrome-stable 158; the installer exited 0.",
+        );
+        for entry in [prompt, output] {
+            b.router
+                .operational_history_store
+                .append_transcript(&entry, Default::default())
+                .unwrap();
+        }
+
+        b.router
+            .runtime_state
+            .end_agent_turn_for_tests(&b.room, &peer, false)
+            .await
+            .unwrap();
+        let events = a.peer_events_after_delivery(1).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let answer = &events[0].payload["public_answer"];
+        assert!(
+            answer["excerpt"]
+                .as_str()
+                .is_some_and(|excerpt| excerpt.contains("the installer exited 0")),
+            "{:?}",
+            events[0]
+        );
+        let store = b.app.lock().await;
+        let task = store
+            .durable_state_store()
+            .agent_tasks(Some(&b.room), Some(&peer))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let own = store
+            .durable_state_store()
+            .agent_source_occurrence_answer(
+                &b.room,
+                &task.task_id,
+                &format!("task-terminal-{}", task.task_id),
+            )
+            .unwrap();
+        assert_eq!(Some(answer), own.as_ref(), "the same answer as on B");
+        drop(store);
         unlink(&[&a, &b]);
     });
 }
@@ -281,6 +368,7 @@ fn the_same_peer_outcome_delivered_twice_is_one_inbox_row() {
                 },
                 occurrence_id: owed[0].occurrence_id.clone(),
                 event: PeerEventKind::TurnEnded,
+                public_answer: None,
             },
         };
         let first = a.peer_request(&b.id, deliver.clone()).await;
