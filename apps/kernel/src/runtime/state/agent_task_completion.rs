@@ -94,11 +94,11 @@ impl KernelRuntimeState {
         Ok(true)
     }
 
-    /// The answer a finished task publishes, the same whoever publishes it first. A wait that a
-    /// receipt turn resolved takes that turn's answer once the turn is done with nothing left
-    /// running, as the end of that turn gives it: the first recorded answer is kept, so the
-    /// publisher, running between the turn's prompt and its settlement, must not pick another.
-    /// Any other task answers from its own history.
+    /// The answer a finished task publishes, the same whoever publishes it first. A wait that
+    /// receipt turns resolved takes the answer of the newest of them, the turn whose end closed
+    /// the wait, once that turn is done with nothing left running, as the end of that turn gives
+    /// it: the first recorded answer is kept, so the publisher, running between the turn's prompt
+    /// and its settlement, must not pick another. Any other task answers from its own history.
     fn finished_task_answer(
         &self,
         task: &AgentTaskExecution,
@@ -112,27 +112,18 @@ impl KernelRuntimeState {
                 .into_iter()
                 .map(|registration| registration.source_id)
                 .collect();
-            for event in
-                store.agent_handled_events_reporting(&task.room_id, &task.agent_id, &sources)?
-            {
-                for prompt in [
-                    event.prompt_id.as_deref(),
-                    event.target_prompt_id.as_deref(),
-                ]
+            let prompts: Vec<String> = store
+                .agent_handled_events_reporting(&task.room_id, &task.agent_id, &sources)?
                 .into_iter()
+                .flat_map(|event| [event.prompt_id, event.target_prompt_id])
                 .flatten()
-                {
-                    let Some(receipt_turn) =
-                        store.agent_turn_task(&task.room_id, &task.agent_id, prompt)?
-                    else {
-                        continue;
-                    };
-                    if receipt_turn.task_id != task.task_id
-                        && receipt_turn.state == ExecutionState::Done
-                        && !self.owned.agent_task_resources_unsettled(&receipt_turn)?
-                    {
-                        return self.owned.public_agent_task_answer(&receipt_turn);
-                    }
+                .collect();
+            if let Some(receipt_turn) = store
+                .agent_newest_turn_task(&task.room_id, &task.agent_id, &prompts)?
+                .filter(|turn| turn.task_id != task.task_id && turn.state == ExecutionState::Done)
+            {
+                if !self.owned.agent_task_resources_unsettled(&receipt_turn)? {
+                    return self.owned.public_agent_task_answer(&receipt_turn);
                 }
             }
         }

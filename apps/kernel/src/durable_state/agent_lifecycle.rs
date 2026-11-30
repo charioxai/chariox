@@ -469,6 +469,23 @@ impl DurableKernelStateStore {
             [],
         )
     }
+    /// The newest of the agent's turn tasks for `prompts`, in ledger order: of the turns that
+    /// handled a wait's receipts, the one whose end closed the wait (an agent's turns run one
+    /// after another).
+    pub(crate) fn agent_newest_turn_task(
+        &self,
+        room: &str,
+        agent: &str,
+        prompts: &[String],
+    ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+        Ok(self
+            .read_tasks(
+                "agent.lifecycle.newest_turn_task",
+                "room_id=?1 AND agent_id=?2 AND prompt_id IN (SELECT value FROM json_each(?3))",
+                params![room, agent, encode(&prompts)?],
+            )?
+            .pop())
+    }
     /// The agent's task for one turn. Tasks are kept after they finish, so the reads made on
     /// every turn take it by index instead of decoding the agent's whole history.
     pub(crate) fn agent_turn_task(
