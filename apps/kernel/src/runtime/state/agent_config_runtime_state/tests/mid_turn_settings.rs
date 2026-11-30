@@ -1022,3 +1022,43 @@ async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
     );
     assert_applied_at_turn_end(&turn, NEXT_MODEL).await;
 }
+
+/// Row 814: a leased agent's turn runs on its worker, so a change for its turn end is refused at
+/// once, and the refusal names the command that does work.
+#[tokio::test]
+async fn an_at_turn_end_change_of_a_leased_agent_is_refused_with_what_to_do() {
+    let turn = running(failing_turn_on("claude").await).await;
+    let mut leased = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    leased.set_remote_execution(Some(crate::agent::RemoteAgentBinding {
+        worker_kernel_id: "worker-kernel".into(),
+        worker_machine_id: "worker-machine".into(),
+        execution_lease_id: "lease-1".into(),
+        leased_agent_id: "leased-agent".into(),
+        active_worker_provider_run_id: None,
+        relay_url: None,
+        relay_token: None,
+        relay_peer_protocol_version: None,
+        worker_worktree_id: None,
+    }));
+    turn.runtime.owned.agent_store.write().restore_agent(leased);
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("a leased agent keeps no change for its turn end");
+    let message = refusal.to_string();
+    assert!(message.contains("without --at-turn-end"), "{message}");
+    assert!(message.contains("once its turn has ended"), "{message}");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert!(agent.pending_profile().is_none());
+}

@@ -65,7 +65,8 @@ impl KernelRuntimeState {
         if original.remote_execution().is_some() {
             return Err(DaemonError::LocalTransport {
                 operation: "defer agent profile update",
-                message: "Use the ordinary profile update for an agent running on a leased kernel."
+                // The worker owns a leased agent's turn: the home cannot hold a change for its end.
+                message: "An agent running on a leased kernel cannot keep a change for its turn end. Run the command again without --at-turn-end to change it now, or once its turn has ended."
                     .to_string(),
             });
         }
