@@ -48,10 +48,10 @@ const idle = async agent => {
 const homeHistory = sql => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", `${a.dir}/chariox/history/operational.db`, sql]).toString() || "[]")
 // The exact prompt a marker was sent in, its replies, and its terminal events at home.
 const turnRecord = marker => {
-  const [prompt] = homeHistory(`SELECT turn_id FROM public_history WHERE kind='user_prompt' AND text LIKE '%${marker}%'`)
+  const [prompt] = homeHistory(`SELECT json_extract(document_json,'$.turn_id') AS turn_id FROM public_history WHERE kind='user_prompt' AND text LIKE '%${marker}%'`)
   if (!prompt) return { promptId: null, replies: 0, settlements: 0 }
   const promptId = prompt.turn_id
-  const [{ replies }] = homeHistory(`SELECT COUNT(*) AS replies FROM public_history WHERE kind='provider_output' AND turn_id='${promptId}' AND text LIKE '%${marker}%'`)
+  const [{ replies }] = homeHistory(`SELECT COUNT(*) AS replies FROM public_history WHERE kind='provider_output' AND json_extract(document_json,'$.turn_id')='${promptId}' AND text LIKE '%${marker}%'`)
   const [{ settlements }] = homeHistory(`SELECT COUNT(*) AS settlements FROM history_events WHERE prompt_id='${promptId}' AND metadata_text LIKE '%"prompt_settled_at_ms"%'`)
   return { promptId, replies, settlements }
 }
