@@ -2001,18 +2001,20 @@ impl PtyManager {
             );
         }
         // A restart is not the agent's end: the jobs its tools detached become the agent's
-        // before anything is signalled, and the frozen witnessed tree ends without them. An
-        // owner already gone for good (Room end, agent deleted) accepts nothing, so its whole
-        // witnessed tree ends.
+        // before anything is signalled, and leave the provider's witnesses unsignalled; only
+        // the rest of its tree ends. An owner already gone for good (Room end, agent deleted)
+        // accepts nothing, so its whole witnessed tree ends.
         process.hand_jobs_to_agent();
         #[cfg(unix)]
         if let Some(signals) = process.abort_owned_processes.as_mut() {
             if process.resources.is_released() {
-                signals.kill_owned_processes_keeping_detached()
-            } else {
-                signals.kill_owned_processes()
+                signals
+                    .release_detached_jobs()
+                    .map_err(|error| cleanup_error(error.to_string()))?;
             }
-            .map_err(|error| cleanup_error(error.to_string()))?;
+            signals
+                .kill_owned_processes()
+                .map_err(|error| cleanup_error(error.to_string()))?;
             #[cfg(test)]
             if let Some(hold) = &process.retirement_hold {
                 hold.attempts

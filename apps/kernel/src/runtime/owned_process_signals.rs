@@ -324,14 +324,7 @@ impl OwnedProcessSignals {
     }
 
     pub(crate) fn kill_owned_processes(&mut self) -> io::Result<()> {
-        self.kill_owned_with(snapshot, send_process_signal)
-    }
-
-    /// Ends the tree, except the jobs that left it on purpose once their agent accepted them
-    /// (see `release_detached_jobs`): they are told apart while the whole tree is frozen, so
-    /// nothing forks or reparents meanwhile, and resume before the rest ends.
-    pub(crate) fn kill_owned_processes_keeping_detached(&mut self) -> io::Result<()> {
-        self.kill_owned_keeping_with(snapshot, send_process_signal, true)
+        self.kill_owned_settled_with(snapshot, send_process_signal, tasks_stopped)
     }
 
     #[cfg(unix)]
@@ -358,50 +351,53 @@ impl OwnedProcessSignals {
         inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
         send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.kill_owned_keeping_with(inspect, send, false)
+        self.kill_owned_settled_with(inspect, send, |_| Ok(true))
     }
 
-    fn kill_owned_keeping_with(
+    /// A sent SIGSTOP is only queued: a member can still be finishing a fork. The tree counts
+    /// as frozen once every member has stopped and one more read finds no new member. A member
+    /// that does not stop within `STOP_SETTLE` is ended with the rest.
+    fn kill_owned_settled_with(
         &mut self,
         mut inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
         mut send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
-        keep_detached: bool,
+        mut stopped_now: impl FnMut(u32) -> io::Result<bool>,
     ) -> io::Result<()> {
+        const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + STOP_SETTLE;
         let mut stopped = std::collections::BTreeSet::new();
-        loop {
+        let mut settled = false;
+        let rows = loop {
             let rows = inspect()?;
             self.refresh_from(&rows);
-            // A member forked before its parent froze appears in the next snapshot.
-            let pending: Vec<_> = self
-                .parents_first(&rows)
-                .into_iter()
+            let members = self.parents_first(&rows);
+            let pending: Vec<_> = members
+                .iter()
+                .copied()
                 .filter(|pid| !stopped.contains(pid))
                 .collect();
-            if pending.is_empty() {
-                break;
-            }
-            for pid in pending {
-                self.signal_current(pid, Signal::Stop, &mut inspect, &mut send)?;
-                stopped.insert(pid);
-            }
-        }
-        let rows = inspect()?;
-        if keep_detached {
-            let frozen = self.owned.clone();
-            self.release_detached_from(&rows)?;
-            let current = inspect()?;
-            for (pid, start) in frozen {
-                if self.owned.contains_key(&pid) || !stopped.contains(&pid) {
-                    continue;
+            if !pending.is_empty() {
+                for pid in pending {
+                    self.signal_current(pid, Signal::Stop, &mut inspect, &mut send)?;
+                    stopped.insert(pid);
                 }
-                if let Some(row) = current
-                    .iter()
-                    .find(|row| row.pid == pid && !start.is_empty() && row.start == start)
-                {
-                    send(row, Signal::Continue)?;
+                settled = false;
+                continue;
+            }
+            if settled || std::time::Instant::now() >= deadline {
+                break rows;
+            }
+            settled = true;
+            for pid in members {
+                if !stopped_now(pid)? {
+                    settled = false;
+                    break;
                 }
             }
-        }
+            if !settled {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
         for pid in self.parents_first(&rows).into_iter().rev() {
             self.signal_current(pid, Signal::Kill, &mut inspect, &mut send)?;
         }
@@ -669,7 +665,6 @@ fn send_process_signal(row: &ProcessIdentity, signal: Signal) -> io::Result<()> 
             row,
             match signal {
                 Signal::Stop => libc::SIGSTOP,
-                Signal::Continue => libc::SIGCONT,
                 Signal::Kill => libc::SIGKILL,
             },
         )
@@ -816,7 +811,6 @@ fn procargs2_environment(buffer: &[u8]) -> io::Result<Vec<u8>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
     Stop,
-    Continue,
     Kill,
 }
 
@@ -824,7 +818,6 @@ enum Signal {
 fn send_signal(pid: i32, signal: Signal) -> io::Result<()> {
     let signal = match signal {
         Signal::Stop => libc::SIGSTOP,
-        Signal::Continue => libc::SIGCONT,
         Signal::Kill => libc::SIGKILL,
     };
     send_signal_with(pid, signal)
@@ -944,6 +937,38 @@ pub(crate) fn linux_ancestors() -> io::Result<std::collections::BTreeSet<u32>> {
     Ok(ancestors)
 }
 
+/// Whether every thread of `pid` is stopped or gone, so it cannot fork any more. A process
+/// that already exited counts as stopped.
+#[cfg(target_os = "linux")]
+fn tasks_stopped(pid: u32) -> io::Result<bool> {
+    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(tasks) => tasks,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    for task in tasks {
+        let stat = match std::fs::read(task?.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let state = stat
+            .iter()
+            .rposition(|byte| *byte == b')')
+            .and_then(|end| stat.get(end + 2));
+        if !matches!(state, Some(b'T' | b't' | b'Z' | b'X')) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Without /proc there is no thread state to wait for.
+#[cfg(not(target_os = "linux"))]
+fn tasks_stopped(_: u32) -> io::Result<bool> {
+    Ok(true)
+}
+
 /// A stopped process pinned to its recorded birth. Each orphan must carry its
 /// own launch witness, because a descendant can belong to another kernel.
 #[cfg(target_os = "linux")]
@@ -983,21 +1008,7 @@ impl FrozenLinuxProcess {
             if std::fs::read_link(root.join("ns/pid"))? != namespace {
                 return Err(io::Error::other("stopped process changed PID namespace"));
             }
-            for task in std::fs::read_dir(root.join("task"))? {
-                let stat = match std::fs::read(task?.path().join("stat")) {
-                    Ok(stat) => stat,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                };
-                let state = stat
-                    .iter()
-                    .rposition(|byte| *byte == b')')
-                    .and_then(|end| stat.get(end + 2));
-                if !matches!(state, Some(b'T' | b't' | b'Z' | b'X')) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            tasks_stopped(self.pid)
         })();
         // A process can exit while the namespace and threads are being read.
         if witnessed_exit(&self.start, witnessed_row(self.pid)?)? {
@@ -1192,36 +1203,27 @@ mod tests {
     }
 
     #[test]
-    fn keeping_detached_jobs_freezes_the_tree_resumes_them_and_ends_the_rest() {
-        let mut rows = vec![
-            row(42, 1, 42, "root"),
-            row(43, 42, 43, "attached-tool"),
-            row(44, 1, 44, "detached-job"),
-        ];
-        for entry in &mut rows {
-            entry.session = entry.group;
-        }
+    fn a_child_published_while_its_parent_stops_is_frozen_and_ended_too() {
+        let rows = vec![row(42, 1, 42, "root"), row(43, 42, 42, "tool")];
         let mut signals = OwnedProcessSignals {
             root: 42,
-            exclusive_session: Some(42),
+            exclusive_session: None,
             owned: rows
                 .iter()
                 .map(|row| (row.pid, row.start.clone()))
                 .collect(),
             claim: Claim::default(),
         };
-        // The attached tool forks a child of its own session while the tree is being frozen.
-        let mut forked = row(45, 43, 45, "forked-child");
-        forked.session = 45;
-        let mut reads = 0;
+        // The tool's SIGSTOP is queued while it finishes a fork: the child shows only once the
+        // tool has actually stopped, after every member was already signalled.
+        let stopped_checks = std::cell::Cell::new(0);
         let mut sent = Vec::new();
         signals
-            .kill_owned_keeping_with(
+            .kill_owned_settled_with(
                 || {
-                    reads += 1;
                     let mut current = rows.clone();
-                    if reads > 1 {
-                        current.push(forked.clone());
+                    if stopped_checks.get() >= 3 {
+                        current.push(row(44, 43, 42, "forked"));
                     }
                     Ok(current)
                 },
@@ -1229,19 +1231,20 @@ mod tests {
                     sent.push((row.pid, signal));
                     Ok(())
                 },
-                true,
+                |pid| {
+                    stopped_checks.set(stopped_checks.get() + 1);
+                    Ok(pid != 43 || stopped_checks.get() >= 3)
+                },
             )
             .unwrap();
-        use Signal::{Continue, Kill, Stop};
+        use Signal::{Kill, Stop};
         assert_eq!(
             sent,
             [
                 (42, Stop),
-                (44, Stop),
                 (43, Stop),
-                (45, Stop),
-                (44, Continue),
-                (45, Kill),
+                (44, Stop),
+                (44, Kill),
                 (43, Kill),
                 (42, Kill)
             ]
