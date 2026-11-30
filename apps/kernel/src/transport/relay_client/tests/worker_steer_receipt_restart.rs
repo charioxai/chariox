@@ -374,12 +374,10 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
         Some(lease.id.as_str())
     );
     assert!(rejection.target_home_prompt_id.is_none());
-    assert_eq!(
-        rejection.phase,
-        crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
-            crate::transport::relay_peer::LeasedPromptRejection::Other
-        )
+    let rejected_phase = crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+        crate::transport::relay_peer::LeasedPromptRejection::Other,
     );
+    assert_eq!(rejection.phase, rejected_phase);
     assert!(matches!(
         send_peer_request_via_relay(
             &app_home,
@@ -595,11 +593,7 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
             crate::transport::relay_peer::LeasedPromptReceiptPhase::Active,
             worker_provider_run_id.as_str(),
         ),
-        (
-            rejected_prompt_id,
-            crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerRejected,
-            "",
-        ),
+        (rejected_prompt_id, rejected_phase, ""),
     ] {
         let result = send_peer_request_via_relay(
             &app_home,

@@ -156,7 +156,20 @@ impl ClaudeRuntimeProcess {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         #[cfg(unix)]
-        child.signals.refresh()?;
+        {
+            let pid = child.child.id();
+            child.signals.refresh().inspect_err(|error| {
+                crate::logging::warn_with_fields(
+                    "daemon.provider.claude_process",
+                    "Claude ownership refresh failed before child status observation",
+                    serde_json::json!({
+                        "claude_pid": pid,
+                        "error_kind": format!("{:?}", error.kind()),
+                        "os_error": error.raw_os_error(),
+                    }),
+                );
+            })?;
+        }
         child.child.try_wait()
     }
 
@@ -447,6 +460,15 @@ pub(super) fn spawn_claude_child(
             message: format!("failed to start Claude Code for `{provider_run_id}`: {error}"),
         }
     })?;
+    crate::logging::info_with_fields(
+        "daemon.provider.claude_process",
+        "Claude process spawned",
+        serde_json::json!({
+            "provider_run_id": provider_run_id,
+            "claude_pid": child.id(),
+            "operation": operation,
+        }),
+    );
     let resources = match prepared.start(child.id()) {
         Ok(resources) => resources,
         Err(error) => {
