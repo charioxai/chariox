@@ -1607,12 +1607,15 @@ pub(crate) fn managed_isolated_utility_launch(
     isolated_launch(program, args, environment, working_directory, label, |_| {})
 }
 
-/// A job's launch. A job given a kernel credential runs `chariox` by name.
+/// A job's launch. A job given a kernel credential runs `chariox` by name, and an
+/// agent's job reaches the agent's local access endpoint (`local_access_socket`)
+/// exactly as the agent's own shell does: the same variables, the same binds.
 pub(crate) fn managed_isolated_job_launch(
     program: impl Into<String>,
     args: Vec<String>,
     environment: BTreeMap<String, String>,
     working_directory: PathBuf,
+    local_access_socket: Option<PathBuf>,
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let chariox_command = environment.contains_key("CHARIOX_AGENT_CLI_TOKEN");
     isolated_launch(
@@ -1623,6 +1626,7 @@ pub(crate) fn managed_isolated_job_launch(
         "agent-job",
         |request| {
             request.chariox_command = chariox_command;
+            request.local_access_socket = local_access_socket;
         },
     )
 }

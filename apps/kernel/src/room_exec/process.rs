@@ -70,11 +70,16 @@ pub(super) fn spawn_job(
     })
     .collect();
     environment.extend(kernel_access);
+    // The isolation binds the agent's access socket in and names it, as for the agent.
+    let local_access_socket = environment
+        .remove(super::LOCAL_ACCESS_SOCKET_ENV)
+        .map(std::path::PathBuf::from);
     let launch = crate::provider::managed_isolated_job_launch(
         argv[0].clone(),
         argv[1..].to_vec(),
         environment,
         cwd.to_path_buf(),
+        local_access_socket,
     )?;
     let mut command = vec![launch
         .pty_program
@@ -113,13 +118,19 @@ fn spawn_with_environment(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(environment) = environment {
-        command.env_clear().envs(environment);
+    match environment {
+        // A job's environment is its isolated launch's: the isolation already removed the
+        // kernel's control names, and names the agent's own `chariox` and access socket.
+        Some(environment) => {
+            command.env_clear().envs(environment);
+        }
+        None => {
+            for name in crate::provider::managed_provider_control_env_remove() {
+                command.env_remove(name);
+            }
+        }
     }
     for name in crate::room_terminal::KERNEL_SECRET_ENVIRONMENT {
-        command.env_remove(name);
-    }
-    for name in crate::provider::managed_provider_control_env_remove() {
         command.env_remove(name);
     }
     if let Some(project_environment) = project_environment {

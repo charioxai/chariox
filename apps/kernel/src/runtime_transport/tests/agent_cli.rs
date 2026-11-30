@@ -562,6 +562,63 @@ async fn a_job_that_starts_after_its_run_was_replaced_gets_no_credential() {
     kernel.stop().await;
 }
 
+/// Row 614: an agent's job has what the agent's shell has for `chariox`: besides the
+/// endpoint and credential, the command (`CHARIOX_CLI`) and the local access socket
+/// (`CHARIOX_DAEMON_SOCKET`) that `chariox access` uses, reachable inside the job.
+#[tokio::test]
+async fn an_agents_job_gets_the_command_and_access_socket_of_the_agents_shell() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _environment = crate::env_lock::lock();
+    let folder = std::env::temp_dir().join(format!("job-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let cli = folder.join("chariox");
+    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("CHARIOX_CLI_BIN");
+    std::env::set_var("CHARIOX_CLI_BIN", &cli);
+    let command = cli.canonicalize().unwrap();
+
+    let kernel = AgentCliKernel::start();
+    let socket = kernel.router.kernel_local_socket_path();
+    timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kernel serves its local access socket");
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; test -S \"$CHARIOX_DAEMON_SOCKET\" && echo SOCKET_REACHABLE=yes; echo JOB_ENV_END",
+    );
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    kernel.stop().await;
+    match previous {
+        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
+        None => std::env::remove_var("CHARIOX_CLI_BIN"),
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(environment.contains_key("CHARIOX_AGENT_CLI_TOKEN"));
+    assert_eq!(
+        environment.get("CHARIOX_CLI").map(PathBuf::from),
+        Some(command),
+        "the job names the agent's chariox command"
+    );
+    assert_eq!(
+        environment.get("CHARIOX_DAEMON_SOCKET").map(String::as_str),
+        Some(socket.display().to_string().as_str()),
+        "the job names the agent's local access socket"
+    );
+    assert_eq!(
+        environment.get("SOCKET_REACHABLE").map(String::as_str),
+        Some("yes"),
+        "the local access socket is reachable inside the job"
+    );
+}
+
 /// Row 614: every job is marked as one, so its CLI can say the job has no kernel
 /// credential instead of "start the kernel"; a job whose agent has no live run
 /// gets the mark and no credential.

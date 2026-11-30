@@ -38,6 +38,15 @@ impl KernelRuntimeState {
                     });
                 if let Some(run) = started_by {
                     run.add_agent_cli_credential(&mut environment);
+                    // Like the agent's shell, the job also reaches the local access socket,
+                    // which `chariox access` uses.
+                    if environment.contains_key("CHARIOX_AGENT_CLI_TOKEN") {
+                        let socket = self.owned.config_projection.snapshot().local_socket_path;
+                        environment.insert(
+                            crate::room_exec::LOCAL_ACCESS_SOCKET_ENV.into(),
+                            socket.display().to_string(),
+                        );
+                    }
                 }
             }
             None => {

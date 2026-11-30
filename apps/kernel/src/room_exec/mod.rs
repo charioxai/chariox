@@ -75,6 +75,10 @@ pub enum ExecState {
     Finished,
 }
 
+/// An agent's job reaches the agent's local access socket under the name the agent's
+/// own shell sees it by; the job's launch binds the socket in.
+pub(crate) const LOCAL_ACCESS_SOCKET_ENV: &str = "CHARIOX_DAEMON_SOCKET";
+
 /// Original intent only. Process state, credentials and inherited environment
 /// belong to execution and are never part of a queued launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
