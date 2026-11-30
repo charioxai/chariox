@@ -1067,6 +1067,75 @@ async fn a_dismissed_card_its_agent_held_acknowledges_once() {
     );
 }
 
+/// A card dismissed while an agent held it waits for the person in the Inbox; registered again
+/// after a restart it stays the person's and reopens no decision for that agent.
+#[tokio::test]
+async fn a_dismissed_card_stays_with_the_person_after_a_restart() {
+    use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+    let t = tree(
+        "d684-dismiss-restart",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    t.begin_task(&t.g);
+    t.begin_task(&t.p);
+    let task = t.working_task_of(&t.c);
+    let store = &t.runtime.owned.durable_state_store;
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which snapshot should I keep?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
+    };
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let id = Tree::blocked_card_id(&task);
+    assert_eq!(t.holder(&id), DecisionHolder::Agent(t.p.clone()));
+    t.runtime
+        .owned
+        .resolve_runtime_interaction(&t.room, &id, "cancel", None, Some("local"), false)
+        .unwrap();
+    let events = t.decision_events(&t.p);
+
+    // The kernel restarts: the decision is registered again from the blocked task.
+    t.runtime
+        .owned
+        .timeout_runtime_interaction(&t.room, &id)
+        .unwrap();
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(t.holder(&id), DecisionHolder::User);
+    assert_eq!(
+        t.decision_events(&t.p),
+        events,
+        "the restart opens no child decision for the former holder"
+    );
+    let crate::local::LocalDaemonResponse::PersonInbox { cards, .. } =
+        crate::runtime::person_inbox::execute_person_inbox_request(
+            &t.runtime,
+            &crate::runtime::command::KernelCaller::default(),
+        )
+        .unwrap()
+    else {
+        panic!("expected the person's Inbox");
+    };
+    assert!(
+        cards.iter().any(|card| card.card_id == id),
+        "the dismissed card stays in the person's Inbox"
+    );
+}
+
 /// D4: a child's question card that its parents passed up to the person (`agent pass`) is only
 /// set aside by the person's Cancel/Dismiss: the child's task keeps waiting and the decision
 /// stays answerable in the person's Inbox.
