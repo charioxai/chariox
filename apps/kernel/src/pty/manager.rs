@@ -555,6 +555,8 @@ struct PtyProcess {
     signal: Option<String>,
     reference_count: usize,
     retirement_requested: bool,
+    /// A Stop settlement fenced this process and owns its retirement until it ends the run.
+    stop_retiring: bool,
     #[cfg(test)]
     retirement_hold: Option<Arc<RetirementHoldState>>,
     #[cfg(unix)]
@@ -1216,6 +1218,7 @@ impl PtyManager {
                 signal: None,
                 reference_count: 1,
                 retirement_requested: false,
+                stop_retiring: false,
                 #[cfg(test)]
                 retirement_hold: None,
                 #[cfg(unix)]
@@ -1731,8 +1734,9 @@ impl PtyManager {
             return Ok(());
         };
         // Fenced before its first signal: no new run joins a tree that is being stopped, so a
-        // later attempt still finds it unshared.
+        // later attempt still finds it unshared. The Stop settlement owns this retirement.
         process.retirement_requested = true;
+        process.stop_retiring = true;
         #[cfg(unix)]
         if let Some(signals) = process.abort_owned_processes.as_mut() {
             let cleanup_error = |error: std::io::Error| DaemonError::PtyCleanup {
@@ -1910,12 +1914,22 @@ impl PtyManager {
         }
     }
 
-    /// The processes a single-attempt teardown left retiring (the GC sweep finishes them).
-    pub(crate) fn retiring_process_keys(&self) -> Vec<String> {
+    /// The runs bound to this process.
+    pub(crate) fn process_run_ids(&self, process_key: &str) -> Vec<String> {
+        self.process_aliases
+            .iter()
+            .filter(|(_, key)| *key == process_key)
+            .map(|(run, _)| run.clone())
+            .collect()
+    }
+
+    /// The processes a single-attempt teardown left retiring, each with whether a Stop
+    /// settlement owns its retirement (kernel maintenance finishes the others).
+    pub(crate) fn retiring_process_keys(&self) -> Vec<(String, bool)> {
         self.processes
             .iter()
             .filter(|(_, process)| process.retirement_requested)
-            .map(|(key, _)| key.clone())
+            .map(|(key, process)| (key.clone(), process.stop_retiring))
             .collect()
     }
 

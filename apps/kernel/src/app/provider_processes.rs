@@ -313,7 +313,7 @@ impl<'a> ProviderProcessTracker<'a> {
     /// cancel whose finisher moved on) get one more attempt each, through their runs so
     /// tracking and state directories go with the process. Kernel maintenance calls it.
     pub(crate) fn finish_pending_retirements(&mut self) {
-        for process_key in self.app.pty.retiring_process_keys() {
+        for (process_key, stop_retiring) in self.app.pty.retiring_process_keys() {
             let runs: Vec<_> = self
                 .app
                 .provider_process_tracking
@@ -323,6 +323,18 @@ impl<'a> ProviderProcessTracker<'a> {
                 .filter(|(_, key)| **key == process_key)
                 .map(|(run, _)| run.clone())
                 .collect();
+            // A Stop settlement keeps its retirement, and the run identity it ends, until the
+            // run is ended or is no longer its agent's latest run (the finisher moved on).
+            if stop_retiring
+                && self
+                    .app
+                    .pty
+                    .process_run_ids(&process_key)
+                    .iter()
+                    .any(|run| self.stop_settlement_owns(run))
+            {
+                continue;
+            }
             if runs.is_empty() {
                 let _ = self.app.pty.remove_process_by_key(&process_key, None);
             }
@@ -330,6 +342,19 @@ impl<'a> ProviderProcessTracker<'a> {
                 let _ = self.remove_run(&run);
             }
         }
+    }
+
+    fn stop_settlement_owns(&self, run_id: &str) -> bool {
+        let Ok(run) = self.app.providers.get_run(run_id) else {
+            return false;
+        };
+        run.state() != ProviderRunState::Ended
+            && run.agent_instance_id().is_some_and(|agent| {
+                self.app
+                    .providers
+                    .get_latest_run_for_agent(run.session_id(), agent)
+                    .is_some_and(|latest| latest.id() == run.id())
+            })
     }
 
     pub(crate) fn reap_idle_processes(

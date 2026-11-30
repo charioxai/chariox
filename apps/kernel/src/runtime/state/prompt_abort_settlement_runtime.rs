@@ -2,7 +2,7 @@
 use super::owned::OwnedPromptCancellation;
 use super::*;
 const PROMPT_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-/// Physical cleanup still pending this long is reported in the Room, once.
+/// Physical cleanup still pending this long is reported in the Room as slow, once.
 const CLEANUP_PENDING_NOTICE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 enum PromptAbortDispatchOutcome {
     Done,
@@ -314,6 +314,7 @@ impl KernelRuntimeState {
             // Interrupt admission is not physical settlement. The exact
             // finisher retains every owned native turn until cleanup completes.
             let mut reported_cleanup_failure = false;
+            let mut reported_slow_cleanup = false;
             let cleanup_started = std::time::Instant::now();
             loop {
                 match state
@@ -322,14 +323,18 @@ impl KernelRuntimeState {
                 {
                     Ok(()) => break,
                     Err(error) => {
-                        // A stop or reap still in progress retries quietly; a real failure, or
-                        // cleanup still pending after a while, is reported once.
-                        if !reported_cleanup_failure
-                            && (!crate::pty::cleanup_retained_for_retry(&error)
-                                || cleanup_started.elapsed() >= CLEANUP_PENDING_NOTICE_AFTER)
+                        // A stop or reap still in progress retries quietly and, once slow, says
+                        // so once; a real failure is reported once, whenever it comes.
+                        if !crate::pty::cleanup_retained_for_retry(&error) {
+                            if !reported_cleanup_failure {
+                                state.record_prompt_abort_failure(&dispatch, &error);
+                                reported_cleanup_failure = true;
+                            }
+                        } else if !reported_slow_cleanup
+                            && cleanup_started.elapsed() >= CLEANUP_PENDING_NOTICE_AFTER
                         {
-                            state.record_prompt_abort_failure(&dispatch, &error);
-                            reported_cleanup_failure = true;
+                            state.record_prompt_abort_slow_cleanup(&dispatch, &error);
+                            reported_slow_cleanup = true;
                         }
                         // A pending reap retains the turn and its workspace claim.
                         // Yield between attempts without repeating the same notice.
@@ -339,6 +344,26 @@ impl KernelRuntimeState {
             }
         });
     }
+    fn record_prompt_abort_slow_cleanup(
+        &self,
+        dispatch: &crate::app::KernelPromptAbortDispatch,
+        error: &DaemonError,
+    ) {
+        self.owned.record_notice(
+            &dispatch.session_id,
+            Some(&dispatch.provider_run_id),
+            self.owned
+                .attachment_store
+                .list_session_attachment_ids(&dispatch.session_id),
+            "Stopping the provider is taking longer than usual.",
+        );
+        crate::logging::info_with_fields(
+            "daemon.prompt_cancellation",
+            "provider cancellation cleanup is still pending",
+            serde_json::json!({"session_id":dispatch.session_id,"provider_run_id":dispatch.provider_run_id,"prompt_id":dispatch.prompt_id,"error":error.to_string()}),
+        );
+    }
+
     pub(super) fn record_prompt_abort_failure(
         &self,
         dispatch: &crate::app::KernelPromptAbortDispatch,
