@@ -739,6 +739,8 @@ impl KernelRuntimeState {
                     end
                 }
             };
+            let _waiting =
+                super::vault_unlock_requests::AgentVaultWait::begin(session_id, agent_id);
             let ended = end.wait_for(Option::is_some);
             let ended = match deadline {
                 None => ended.await,

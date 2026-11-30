@@ -94,27 +94,15 @@ fn wake_disposition(
     WakeDisposition::Deliver
 }
 impl KernelRuntimeState {
+    /// A delivery waits for the person only while the agent's start waits on the Vault unlock
+    /// card. Any open card of the agent held every delivery of it, also one whose attempt was
+    /// lost, which then sat `submitting` until a restart (row 746).
     pub(super) fn agent_inbox_waits_for_vault(&self, room: &str, agent: &str) -> bool {
-        if !self
-            .owned
+        self.owned
             .agent_store
             .get_agent(agent)
             .is_ok_and(|agent| agent.remote_execution().is_none())
-        {
-            return false;
-        }
-        self.owned
-            .session_store
-            .get_session(room)
-            .is_ok_and(|session| {
-                session.active_interactions().iter().any(|card| {
-                    card.agent_id() == Some(agent)
-                        && card
-                            .choices()
-                            .iter()
-                            .any(|choice| choice.vault_unlock().is_some())
-                })
-            })
+            && super::vault_unlock_requests::agent_waits_on_vault(room, agent)
     }
 
     /// The prompt carries these events' text, so they count as read: a turn
