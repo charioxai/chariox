@@ -57,21 +57,31 @@ pub(super) fn held_by(
 
 pub(super) fn initialize(db: &Connection) -> Result<(), DaemonError> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS peer_agent_followers(subscription_id TEXT PRIMARY KEY,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,generation INTEGER NOT NULL,live INTEGER NOT NULL);
+        "CREATE TABLE IF NOT EXISTS peer_agent_followers(subscription_id TEXT PRIMARY KEY,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,generation INTEGER NOT NULL,live INTEGER NOT NULL,creator INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS peer_agent_followers_target ON peer_agent_followers(target_room,target_agent);
         CREATE TABLE IF NOT EXISTS peer_agent_outbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,delivery_id TEXT NOT NULL UNIQUE,subscription_id TEXT NOT NULL,subscriber_kernel_id TEXT NOT NULL,owner TEXT NOT NULL,target_room TEXT NOT NULL,target_agent TEXT NOT NULL,occurrence_id TEXT NOT NULL,event TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt_at_ms INTEGER NOT NULL,expires_at_ms INTEGER NOT NULL,public_answer TEXT);",
     )
     .map_err(sql)?;
-    // Outboxes made before outcomes carried the followed agent's answer get its column.
-    let has_answer: bool = db
+    // Tables made before outcomes carried the followed agent's answer to its creator.
+    add_column(db, "peer_agent_outbox", "public_answer", "TEXT")?;
+    add_column(
+        db,
+        "peer_agent_followers",
+        "creator",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+}
+
+fn add_column(db: &Connection, table: &str, column: &str, kind: &str) -> Result<(), DaemonError> {
+    let has: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_agent_outbox') WHERE name='public_answer')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            params![table, column],
             |row| row.get(0),
         )
         .map_err(sql)?;
-    if !has_answer {
-        db.execute_batch("ALTER TABLE peer_agent_outbox ADD COLUMN public_answer TEXT")
+    if !has {
+        db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))
             .map_err(sql)?;
     }
     Ok(())
@@ -107,6 +117,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             room,
             agent,
             generation,
+            creator,
         } => {
             let stored: Option<(String, u64)> = tx
                 .query_row(
@@ -126,9 +137,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 _ => {}
             }
+            // A spawn's follow stays its creator's when the follower subscribes it again.
             tx.execute(
-                "INSERT INTO peer_agent_followers VALUES(?1,?2,?3,?4,?5,?6,1) ON CONFLICT(subscription_id) DO UPDATE SET target_room=excluded.target_room,target_agent=excluded.target_agent,generation=excluded.generation,live=1",
-                params![subscription, kernel, owner, room, agent, sql_integer(generation)?],
+                "INSERT INTO peer_agent_followers VALUES(?1,?2,?3,?4,?5,?6,1,?7) ON CONFLICT(subscription_id) DO UPDATE SET target_room=excluded.target_room,target_agent=excluded.target_agent,generation=excluded.generation,live=1,creator=MAX(creator,excluded.creator)",
+                params![subscription, kernel, owner, room, agent, sql_integer(generation)?, creator],
             )
             .map_err(sql)?;
             Ok(Outcome::PeerFollowed(PeerFollowed { generation }))
@@ -190,9 +202,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
     }
 }
 
-/// A followed agent's turn ended: one outcome per live follower, with the answer a follower on
-/// this kernel gets. The follow goes on; only the loss of the agent or the follower's unfollow
-/// ends it.
+/// A followed agent's turn ended: one outcome per live follower. The follow goes on; only the
+/// loss of the agent or the follower's unfollow ends it. The answer goes only to the kernels
+/// whose agent created this one: every outcome owed to such a kernel carries it, so the first of
+/// them to arrive there records the same end as the creator's own.
 pub(super) fn turn_ended(
     tx: &Transaction<'_>,
     room: &str,
@@ -210,10 +223,29 @@ pub(super) fn turn_ended(
     } else {
         crate::transport::relay_peer_agents::PeerEventKind::TurnFailed
     };
+    let creators = creator_kernels(tx, room, agent)?;
     for follower in live_followers(tx, room, agent)? {
-        owe(tx, &follower, occurrence, event, public_answer, now)?;
+        let answer = public_answer.filter(|_| creators.contains(&follower.kernel));
+        owe(tx, &follower, occurrence, event, answer, now)?;
     }
     Ok(())
+}
+
+/// The kernels that follow `agent` of `room` through the spawn that created it there.
+fn creator_kernels(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+) -> Result<std::collections::BTreeSet<String>, DaemonError> {
+    let mut q = tx
+        .prepare("SELECT DISTINCT subscriber_kernel_id FROM peer_agent_followers WHERE target_room=?1 AND target_agent=?2 AND live=1 AND creator=1")
+        .map_err(sql)?;
+    let kernels = q
+        .query_map(params![room, agent], |r| r.get::<_, String>(0))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    Ok(kernels)
 }
 
 struct Follower {

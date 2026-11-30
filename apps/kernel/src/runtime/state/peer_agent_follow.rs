@@ -89,6 +89,7 @@ impl KernelRuntimeState {
                         room: target.session_id().into(),
                         agent: target.id().into(),
                         generation,
+                        creator: false,
                     })?
                 else {
                     unreachable!()
@@ -361,6 +362,7 @@ impl KernelRuntimeState {
                 room: room.into(),
                 agent: agent.into(),
                 generation: follow.generation,
+                creator: true,
             })
             .map(|_| ())
     }

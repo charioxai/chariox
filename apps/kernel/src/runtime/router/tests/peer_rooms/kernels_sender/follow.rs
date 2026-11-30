@@ -375,6 +375,58 @@ fn a_creator_that_follows_its_peer_again_from_a_later_turn_hears_its_end_once_wi
     });
 }
 
+/// Review 1869: the answer goes only where the peer was created. A follower on a kernel outside
+/// that spawn is owed the turn end without the peer's text, in B's outbox and on the wire.
+#[test]
+fn a_follower_outside_the_spawn_is_owed_a_created_peers_end_without_its_answer() {
+    run_peer_test("peer-follow-answer-scope", || async {
+        let (a, b) = two_kernels(
+            "peer-follow-answer-scope",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        with_task(&a).await;
+        let spawned = a
+            .command(format!(
+                "agent spawn installer --room {} --kernel {}",
+                b.room, b.name
+            ))
+            .await
+            .expect("a followed peer spawns on the other kernel");
+        let peer = spawned["response"]["spawned"]["agent"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{spawned}"))
+            .to_owned();
+        let other = "peer-follow-answer-scope-c";
+        let mut subscribe = subscribe_request("follow-c", 1, &b.room);
+        if let RelayPeerRequest::SubscribePeerAgent { target, .. } = &mut subscribe {
+            target.agent = peer.clone();
+        }
+        let subscribed = b
+            .router
+            .relay_peer_agent(other, OWNER, subscribe)
+            .await
+            .expect("the other kernel follows the peer");
+        assert!(
+            matches!(subscribed, RelayPeerResponse::PeerAgentSubscribed { .. }),
+            "{subscribed:?}"
+        );
+
+        end_peer_turn_with_answer(&b, &peer).await;
+        let events = a.peer_events_after_delivery(1).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
+        let owed = b.outbox().await;
+        let ordinary: Vec<_> = owed
+            .iter()
+            .filter(|row| row.subscriber_kernel_id == other)
+            .collect();
+        assert_eq!(ordinary.len(), 1, "{owed:?}");
+        assert_eq!(ordinary[0].public_answer, None, "{:?}", ordinary[0]);
+        unlink(&[&a, &b]);
+    });
+}
+
 #[test]
 fn a_follow_on_another_kernel_reports_every_turn_of_the_peer() {
     run_peer_test("peer-follow-every-turn", || async {
