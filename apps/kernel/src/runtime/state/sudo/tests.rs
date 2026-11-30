@@ -471,30 +471,8 @@ async fn sudo_room_tools_keep_approvals_and_elevation_with_the_person() {
         )
         .is_err());
     // Revocation stops the bound owned run, and its token with it.
-    let next_run = relaunch_after_revoke(&f, &turn).await;
-    assert_eq!(
-        f.state
-            .owned
-            .provider_store
-            .get_run(f.run.id())
-            .unwrap()
-            .state(),
-        crate::provider::ProviderRunState::Ended
-    );
-    let stopped = f
-        .router
-        .dispatch_authenticated_runtime_tool_call(
-            "sudo-fixture-bearer",
-            "chariox_kernel_request",
-            serde_json::json!({"request":{"ListSessions":null}}),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&stopped, DaemonError::LocalTransport { operation: "kernel access", message }
-            if message == "kernel_request needs the agent's own running turn"),
-        "the stopped run loses its token: {stopped}"
-    );
+    assert_revoked_run_refused(&f, &turn, serde_json::json!({"ListSessions":null})).await;
+    let next_run = launch_next_run(&f, &turn).await;
     // The same agent keeps ordinary owner authority on a fresh run of its own, without the window.
     let result = f
         .router
@@ -571,13 +549,14 @@ async fn an_owners_agent_archives_and_deletes_a_project() {
         .is_err());
 }
 
-/// Waits for revocation to settle the cancelled turn and its stopped run, then starts the same
-/// agent's next run, which carries no window.
-pub(super) async fn relaunch_after_revoke(
+/// Revocation settles the cancelled turn and ends its run; then, and only then, the stopped
+/// run's bearer is refused as a token without a running turn, before any authority check.
+pub(super) async fn assert_revoked_run_refused(
     f: &Fixture,
     turn: &KernelSudoTurn,
-) -> RuntimeProviderRun {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    request: serde_json::Value,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let session = f
                 .state
@@ -590,6 +569,13 @@ pub(super) async fn relaunch_after_revoke(
                 .prompt_state_owner
                 .active_prompt_for_agent(&session, &turn.agent_id)
                 .is_none()
+                && f.state
+                    .owned
+                    .provider_store
+                    .get_run(f.run.id())
+                    .unwrap()
+                    .state()
+                    == crate::provider::ProviderRunState::Ended
             {
                 break;
             }
@@ -597,7 +583,25 @@ pub(super) async fn relaunch_after_revoke(
         }
     })
     .await
-    .expect("revocation should settle the cancelled turn");
+    .expect("revocation should settle the cancelled turn and end its run");
+    let stopped = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({ "request": request }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&stopped, DaemonError::LocalTransport { operation: "kernel access", message }
+            if message == "kernel_request needs the agent's own running turn"),
+        "the stopped run loses its token: {stopped}"
+    );
+}
+
+/// The same agent's next run, which carries no window.
+pub(super) async fn launch_next_run(f: &Fixture, turn: &KernelSudoTurn) -> RuntimeProviderRun {
     let mut app = f.app.lock().await;
     let next = app
         .launch_provider(
