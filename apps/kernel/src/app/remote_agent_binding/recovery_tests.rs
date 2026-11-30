@@ -996,7 +996,6 @@ async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_befo
                 crate::agent::CreateAgentRequest::new(&session_id, "codex")
                     .with_account_profile(&home_profile_id)
                     .with_model("worker-model")
-                    .with_effort("high")
                     .with_service_tier("priority")
                     .with_service_tier_inherited(true),
             )
@@ -1020,7 +1019,7 @@ async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_befo
             relay_url: None,
             relay_token: None,
             relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
-            worker_worktree_id: None,
+            worker_worktree_id: Some(fixture.workspace_root.join("a").display().to_string()),
         };
         home.agents()
             .bind_remote_execution(codex_agent.id(), stale_binding.clone())
@@ -1052,6 +1051,85 @@ async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_befo
                 &materialization.profile.profile_id,
             )
             .unwrap();
+        // Stage 1: worker catalog offers worker-model with default effort "high" and Fast tier.
+        let mut variants = std::collections::BTreeMap::new();
+        variants.insert("high".to_string(), serde_json::json!({}));
+        let mut models = std::collections::BTreeMap::new();
+        models.insert(
+            "worker-model".to_string(),
+            crate::provider::OpenCodeProviderModel {
+                id: "worker-model".to_string(),
+                name: "worker-model".to_string(),
+                status: "active".to_string(),
+                aliases: Vec::new(),
+                limit: None,
+                variants,
+                service_tiers: vec![crate::provider::ProviderModelServiceTier {
+                    id: "priority".to_string(),
+                    name: "Fast".to_string(),
+                    description: String::new(),
+                }],
+                default_service_tier: None,
+            },
+        );
+        let stage1_catalog = crate::provider::OpenCodeProviderCatalog {
+            all: vec![crate::provider::OpenCodeProviderInfo {
+                id: "codex".to_string(),
+                name: "codex".to_string(),
+                remote_machine_aliases: Vec::new(),
+                models,
+            }],
+            default: std::collections::BTreeMap::new(),
+            connected: vec!["codex".to_string()],
+        };
+        let cache_request = crate::local::GetProviderCatalogRequest {
+            provider: Some("codex".to_string()),
+            account_profiles: std::collections::BTreeMap::from([(
+                "codex".to_string(),
+                materialization.profile.profile_id.clone(),
+            )]),
+            ..Default::default()
+        };
+        worker.provider_catalog_projection_store().update_scoped(
+            &crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+                owner,
+                &cache_request,
+            ),
+            stage1_catalog,
+        );
+    }
+
+    // First refresh resolves effort None -> Some("high") while retaining inherited "priority".
+    // Home must keep service_tier_inherited = true so a later refresh can still drop Fast.
+    let plan1 = fixture
+        .home
+        .lock()
+        .await
+        .prepare_remote_agent_binding_refresh(codex_agent.id(), &stale_binding)
+        .unwrap();
+    let refresh1 = DaemonApp::execute_remote_agent_binding_refresh(plan1)
+        .await
+        .unwrap();
+    assert_eq!(refresh1.worker_model.as_deref(), Some("worker-model"));
+    assert_eq!(refresh1.worker_effort.as_deref(), Some("high"));
+    assert_eq!(refresh1.worker_service_tier.as_deref(), Some("priority"));
+    let (rebound1, committed1) = fixture
+        .home
+        .lock()
+        .await
+        .commit_remote_agent_binding_refresh(&refresh1);
+    assert!(committed1);
+    let rebound1 = rebound1.unwrap();
+    assert_eq!(rebound1.effort(), Some("high"));
+    assert_eq!(rebound1.service_tier(), Some("priority"));
+    assert!(
+        rebound1.service_tier_inherited(),
+        "retaining the same inherited tier while effort changes must preserve the inherited flag"
+    );
+
+    // Stage 2: worker's refreshed catalog no longer offers Fast, and the binding refreshes again.
+    {
+        let worker = fixture.workers[0].lock().await;
         crate::test_support::seed_account_models(
             &worker.provider_catalog_projection_store(),
             owner,
@@ -1060,12 +1138,12 @@ async fn stale_steer_binding_refresh_commits_dropped_inherited_service_tier_befo
             &["worker-model"],
         );
     }
-
+    let stage1_binding = rebound1.remote_execution().cloned().unwrap();
     let plan = fixture
         .home
         .lock()
         .await
-        .prepare_remote_agent_binding_refresh(codex_agent.id(), &stale_binding)
+        .prepare_remote_agent_binding_refresh(codex_agent.id(), &stage1_binding)
         .unwrap();
     let refresh = DaemonApp::execute_remote_agent_binding_refresh(plan)
         .await

@@ -1102,9 +1102,14 @@ impl AgentService {
             .ok_or_else(|| DaemonError::AgentNotFound {
                 agent_id: agent_id.to_string(),
             })?;
+        let keep_inherited_tier =
+            agent.service_tier_inherited() && agent.service_tier() == service_tier.as_deref();
         agent.set_model(model);
         agent.set_effort(effort);
         agent.set_service_tier(service_tier);
+        if keep_inherited_tier {
+            agent.set_service_tier_inherited(true);
+        }
         Ok(agent.clone())
     }
 
