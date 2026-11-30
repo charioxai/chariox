@@ -52,7 +52,7 @@ const turnRecord = marker => {
   if (!prompt) return { promptId: null, replies: 0, settlements: 0 }
   const promptId = prompt.turn_id
   const [{ replies }] = homeHistory(`SELECT COUNT(*) AS replies FROM public_history WHERE kind='provider_output' AND json_extract(document_json,'$.turn_id')='${promptId}' AND text LIKE '%${marker}%'`)
-  const [{ settlements }] = homeHistory(`SELECT COUNT(*) AS settlements FROM history_events WHERE prompt_id='${promptId}' AND metadata_text LIKE '%"prompt_settled_at_ms"%'`)
+  const [{ settlements }] = homeHistory(`SELECT COUNT(*) AS settlements FROM history_events WHERE prompt_id='${promptId}' AND json_extract(event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL`)
   return { promptId, replies, settlements }
 }
 const send = text => a.rpc(submitPromptRequest(room.id, room.attachment, placed.id, text, []))
@@ -69,7 +69,13 @@ async function endsOnce(label, marker, timeout) {
   const started = Date.now()
   await until(() => idle(placed.id), `${label} ends at home`, timeout)
   const ms = Date.now() - started
-  await until(() => turnRecord(marker).settlements >= 1, `${label} settles at home`, 30000)
+  try {
+    await until(() => turnRecord(marker).settlements >= 1, `${label} settles at home`, 30000)
+  } catch (error) {
+    const { promptId } = turnRecord(marker)
+    save(`${label}-history-events.json`, homeHistory(`SELECT kind, prompt_id, turn_id, json_extract(event_json,'$.metadata') AS metadata FROM history_events WHERE prompt_id='${promptId}' OR turn_id='${promptId}'`))
+    throw error
+  }
   await new Promise(r => setTimeout(r, 10000))
   const turn = turnRecord(marker)
   record(`${label}-ended`, { ms, ...turn })
