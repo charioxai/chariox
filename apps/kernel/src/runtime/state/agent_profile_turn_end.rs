@@ -1,5 +1,6 @@
 //! Persist the next provider profile while leaving the active turn's profile alone.
 
+use super::agent_model_resolution::CatalogWait;
 use super::agent_profile_owned_state::{AgentProfileSelections, ValidatedAgentProfile};
 use super::*;
 use crate::agent::{AgentInstance, PendingAgentProfile};
@@ -73,7 +74,13 @@ impl KernelRuntimeState {
         };
         let target = validate(selections.clone())?;
         let selections = self
-            .resolve_updated_agent_selection(caller_user_id, original, &target, selections)
+            .resolve_updated_agent_selection(
+                caller_user_id,
+                original,
+                &target,
+                selections,
+                CatalogWait::HeldOnly,
+            )
             .await?;
         let ValidatedAgentProfile {
             provider,

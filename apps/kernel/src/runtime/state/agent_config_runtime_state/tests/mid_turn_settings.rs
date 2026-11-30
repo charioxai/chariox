@@ -962,3 +962,63 @@ async fn an_at_turn_end_model_change_is_recorded_while_the_app_lock_is_held() {
 
     assert_applied_at_turn_end(&turn, NEXT_MODEL).await;
 }
+
+/// Row 814: discovering an account's model list can take many seconds. A change that waits for
+/// the turn end never waits for it: with no list held yet it is refused at once, the list loads
+/// meanwhile, and the same change is then recorded and applied when the turn ends.
+#[tokio::test]
+async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
+    let turn = running(failing_turn_on("claude").await).await;
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let account = turn
+        .runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", "default")
+        .expect("the default Claude account");
+    let request = crate::local::GetProviderCatalogRequest {
+        provider: Some("claude".into()),
+        account_profiles: std::collections::BTreeMap::from([(
+            "claude".to_string(),
+            account.profile_id.clone(),
+        )]),
+        ..Default::default()
+    };
+    // Another reader is discovering this account's models and does not finish.
+    let discovering = turn
+        .runtime
+        .owned
+        .provider_catalog_projection
+        .lock_load(
+            &crate::runtime::provider_catalog_control::provider_catalog_cache_key(owner, &request),
+        )
+        .await;
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("no model list is held yet");
+    assert!(
+        refusal.to_string().contains("is still loading"),
+        "{refusal}"
+    );
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert!(agent.pending_profile().is_none());
+
+    seed_claude_models(&turn, &["primary-model", NEXT_MODEL]);
+    drop(discovering);
+    let (agent, applies) = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect("the change is recorded");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(
+        agent.pending_profile().unwrap().model.as_deref(),
+        Some(NEXT_MODEL)
+    );
+    assert_applied_at_turn_end(&turn, NEXT_MODEL).await;
+}

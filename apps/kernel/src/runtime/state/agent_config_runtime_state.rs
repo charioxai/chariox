@@ -1369,8 +1369,14 @@ impl KernelRuntimeState {
                 selections.clone(),
             )?;
             let selections = if original.remote_execution().is_none() {
-                self.resolve_updated_agent_selection(caller_user_id, &original, &target, selections)
-                    .await?
+                self.resolve_updated_agent_selection(
+                    caller_user_id,
+                    &original,
+                    &target,
+                    selections,
+                    super::agent_model_resolution::CatalogWait::Discover,
+                )
+                .await?
             } else {
                 selections
             };

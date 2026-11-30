@@ -111,6 +111,37 @@ pub(super) async fn load_catalog(
     }
 }
 
+/// The catalog for a caller that must not wait for model discovery: the one held for `request`,
+/// or a stale one where `allow_stale`. Otherwise discovery starts in the background and `None`
+/// says the list is still loading.
+pub(super) fn held_catalog(
+    provider_catalog_projection: &ProviderCatalogProjectionStore,
+    config_projection: &DaemonConfigProjectionStore,
+    account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    request: crate::local::GetProviderCatalogRequest,
+    allow_stale: bool,
+) -> Option<crate::provider::OpenCodeProviderCatalog> {
+    let cache_key = provider_catalog_cache_key(owner_user_id, &request);
+    if let Some(catalog) =
+        provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
+    {
+        return Some(catalog);
+    }
+    let stale = provider_catalog_projection
+        .cached_scoped(&cache_key)
+        .filter(|_| allow_stale);
+    refresh_provider_catalog_in_background(
+        provider_catalog_projection.clone(),
+        config_projection.snapshot(),
+        account_profiles.clone(),
+        owner_user_id.to_string(),
+        request,
+        cache_key,
+    );
+    stale
+}
+
 // Model discovery can take many seconds and must never hold back the account,
 // command and revision sections of a snapshot the client could already render.
 pub(super) async fn read_catalog(
