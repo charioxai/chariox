@@ -984,6 +984,8 @@ fn the_sampler_reads_a_process_it_knows_no_more() {
     sampling::warm_up().unwrap();
     // The sampler reads the whole host table: what it re-reads every tick anyway (kernel
     // threads, zombies of other workloads) is measured first and is not this test's processes.
+    // Other workloads come and go, so each count is the quietest of a few windows: re-reading
+    // the started processes would show in every window.
     let ticks = || {
         let before = sampler_reads();
         for _ in 0..TICKS {
@@ -994,7 +996,7 @@ fn the_sampler_reads_a_process_it_knows_no_more() {
     };
     let _ = sampling::process_rows(std::process::id());
     std::thread::sleep(Duration::from_millis(500));
-    let host = ticks();
+    let host = (0..2).map(|_| ticks()).min().unwrap();
     let mut started = (0..STARTED)
         .map(|_| {
             std::process::Command::new("sleep")
@@ -1007,7 +1009,7 @@ fn the_sampler_reads_a_process_it_knows_no_more() {
     // processes once.
     let _ = sampling::process_rows(std::process::id());
     std::thread::sleep(Duration::from_millis(500));
-    let reads = ticks().saturating_sub(host);
+    let reads = (0..3).map(|_| ticks()).min().unwrap().saturating_sub(host);
     for child in &mut started {
         let _ = child.kill();
         let _ = child.wait();
