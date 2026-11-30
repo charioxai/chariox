@@ -467,7 +467,15 @@ impl InteractionPhase<'_> {
 }
 
 impl KernelRuntimeState {
-    pub(crate) async fn finish_outside_waits_on_shutdown(&self) {
+    /// The stop's first step, before anything it awaits: a provider launched
+    /// while the stop waits here, or in a later stage the shutdown deadline cuts
+    /// off, would never reach the cleanup that ends providers.
+    pub(crate) async fn begin_shutdown(&self) {
+        self.owned.provider_store.stop_launches_for_shutdown();
+        self.finish_outside_waits_on_shutdown().await;
+    }
+
+    async fn finish_outside_waits_on_shutdown(&self) {
         let ended = self.end_kernel_access_for_shutdown().unwrap_or_else(|_| {
             crate::logging::error_with_fields(
                 "kernel.events",
