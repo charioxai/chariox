@@ -700,6 +700,7 @@ impl ProviderProcessServiceStore {
     pub(crate) fn terminate_session_runs_provider_only(
         &self,
         session_id: &str,
+        ending: crate::provider::RunEnding,
     ) -> Result<ProviderSessionRunsTerminatedOutcome, DaemonError> {
         let _session = self.acquire_spawn_permit(&format!("session:{session_id}"))?;
         let mut ids = self
@@ -715,7 +716,7 @@ impl ProviderProcessServiceStore {
             .map(|id| self.acquire_spawn_permit(id))
             .collect::<Result<Vec<_>, _>>()?;
         self.write()
-            .terminate_session_runs_provider_only(session_id)
+            .terminate_session_runs_provider_only(session_id, ending)
     }
 
     pub fn initialize_runtime(&self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
@@ -1502,7 +1503,9 @@ mod spawn_lock_tests {
             )
         });
         waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-        store.terminate_session_runs_provider_only("s").unwrap();
+        store
+            .terminate_session_runs_provider_only("s", crate::provider::RunEnding::Ended)
+            .unwrap();
         release.send(()).unwrap();
         assert!(launch.join().unwrap().is_err());
         assert!(store.list_runs().is_empty());

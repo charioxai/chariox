@@ -118,9 +118,18 @@ impl DaemonApp {
         }
 
         let offered_ptys = self.offer_provider_ptys_for_hot_reload(session_id);
+        // Only a kernel handing over to its replacement passes running turns on.
+        #[cfg(unix)]
+        let ending = if crate::hot_reload::handing_over() {
+            crate::provider::RunEnding::HandedOverToReload
+        } else {
+            crate::provider::RunEnding::Ended
+        };
+        #[cfg(not(unix))]
+        let ending = crate::provider::RunEnding::Ended;
         let terminated_runs = self
             .providers
-            .terminate_session_runs_provider_only(session_id)?;
+            .terminate_session_runs_provider_only(session_id, ending)?;
         let terminated_run_ids = terminated_runs
             .runs()
             .iter()

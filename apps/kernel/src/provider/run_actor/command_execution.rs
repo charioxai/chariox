@@ -348,6 +348,7 @@ fn cancelled_metadata_utility(run: &RuntimeProviderRun) -> DaemonError {
 pub(super) fn execute_terminate_command(
     runtime_registry: &ProviderRunRuntimeRegistry,
     run: RuntimeProviderRun,
+    ending: super::RunEnding,
 ) -> Result<(), DaemonError> {
     let run_id = run.id().to_string();
     if run.adapter_key() == "codex" && runtime_registry.runtime_slot_missing_or_empty_codex(&run_id)
@@ -360,7 +361,7 @@ pub(super) fn execute_terminate_command(
         return Ok(());
     }
     #[cfg(unix)]
-    if run.adapter_key() == "claude" && crate::hot_reload::handing_over() {
+    if run.adapter_key() == "claude" && ending == super::RunEnding::HandedOverToReload {
         let (slot, state) = runtime_registry.take_claude_runtime(&run_id)?;
         match crate::provider::hand_over_claude_runtime(state) {
             Ok(handover) => {

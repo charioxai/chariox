@@ -564,7 +564,7 @@ fn provider_only_terminate_session_runs_returns_outcomes_without_session_mutatio
     );
 
     let outcome = providers
-        .terminate_session_runs_provider_only(session.id())
+        .terminate_session_runs_provider_only(session.id(), crate::provider::RunEnding::Ended)
         .expect("provider-only session termination should succeed");
 
     let terminated_run_ids = outcome

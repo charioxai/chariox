@@ -1406,11 +1406,10 @@ while IFS= read -r line; do :; done
         }
     }
 
-    #[test]
-    fn a_claude_turn_handed_over_to_a_hot_reload_outlives_the_runs_retirement() {
-        crate::test_support::isolated_env_test!();
+    /// A run whose real Claude child is in a long turn, and that child's pid.
+    fn claude_run_in_a_turn(run_id: &str) -> (RuntimeProviderRun, ProviderRunRuntimeRegistry, u32) {
         let run = RuntimeProviderRun::new(
-            "handed-over-turn",
+            run_id,
             &LaunchProviderRequest::new("s", "claude", "claude", "default", "default"),
             ProviderLaunchResult {
                 endpoint_mode: AgentEndpointMode::External,
@@ -1439,21 +1438,35 @@ while IFS= read -r line; do :; done
         let registry = ProviderRunRuntimeRegistry::default();
         registry.insert_claude_runtime(run.id().into(), binding.state);
         let pid = registry.claude_process_identities()[0].1.pid;
-        struct EndChild(u32);
-        impl Drop for EndChild {
-            fn drop(&mut self) {
-                unsafe {
-                    libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
-                    libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), 0);
-                }
+        (run, registry, pid)
+    }
+
+    /// Ends the test's Claude child by its exact pid, whatever the test left.
+    struct EndChild(u32);
+    impl Drop for EndChild {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+                libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), 0);
             }
         }
+    }
+
+    #[test]
+    fn a_claude_turn_handed_over_to_a_hot_reload_outlives_the_runs_retirement() {
+        crate::test_support::isolated_env_test!();
+        let (run, registry, pid) = claude_run_in_a_turn("handed-over-turn");
         let _end = EndChild(pid);
 
         // The kernel stops for a prepared hot reload: the run's termination hands the running
         // turn over, and the actor then clears the run as for any stop.
         let prepared = crate::hot_reload::PreparedForTests::new();
-        super::super::command_execution::execute_terminate_command(&registry, run.clone()).unwrap();
+        super::super::command_execution::execute_terminate_command(
+            &registry,
+            run.clone(),
+            super::super::RunEnding::HandedOverToReload,
+        )
+        .unwrap();
         registry.clear_runtime(run.id(), false);
 
         assert!(
@@ -1469,6 +1482,35 @@ while IFS= read -r line; do :; done
             0,
             "the handed-over Claude process keeps running for the next program"
         );
+        drop(prepared);
+    }
+
+    // Review P1 on #1873: a prepared reload still serves requests for a moment. Deleting an
+    // agent then is a stop, not a handover, so its Claude turn ends with it.
+    #[test]
+    fn an_agent_deleted_while_a_reload_is_prepared_ends_its_claude_turn() {
+        crate::test_support::isolated_env_test!();
+        let (run, registry, pid) = claude_run_in_a_turn("deleted-during-reload");
+        let _end = EndChild(pid);
+
+        let prepared = crate::hot_reload::PreparedForTests::new();
+        super::super::command_execution::execute_terminate_command(
+            &registry,
+            run.clone(),
+            super::super::RunEnding::Ended,
+        )
+        .unwrap();
+        registry.clear_runtime(run.id(), false);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut status = 0;
+        while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deleted agent's Claude process still runs during the prepared reload"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         drop(prepared);
     }
 }

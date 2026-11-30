@@ -801,7 +801,7 @@ impl<'a> KernelSessionService<'a> {
         let terminated_runs = self
             .app
             .providers
-            .terminate_session_runs_provider_only(session_id)?;
+            .terminate_session_runs_provider_only(session_id, crate::provider::RunEnding::Ended)?;
         let terminated_run_ids = terminated_runs
             .runs()
             .iter()

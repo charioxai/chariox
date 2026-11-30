@@ -492,7 +492,7 @@ impl KernelRuntimeOwnedState {
         let removed_attachments = self.attachment_store.remove_session_attachments(session_id);
         let terminated_runs = self
             .provider_store
-            .terminate_session_runs_provider_only(session_id)?;
+            .terminate_session_runs_provider_only(session_id, crate::provider::RunEnding::Ended)?;
         let terminated_run_ids = terminated_runs
             .runs()
             .iter()
