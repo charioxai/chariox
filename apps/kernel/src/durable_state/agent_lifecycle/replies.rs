@@ -1,4 +1,4 @@
-//! A turn can supply a requested reply only when the request started it.
+//! A turn bound to a reply request settles it once when the turn ends.
 use super::*;
 
 /// A named reply is committed with the ordinary outgoing message. A sequence
@@ -156,8 +156,8 @@ pub(super) fn forward_to_sender_room(
         _ => Ok(()),
     }
 }
-/// Remember when a request was read during other work so that turn's end can
-/// close the request without exposing the turn's answer.
+/// Bind a request read during other work to that turn, so the turn's end
+/// settles it without exposing the turn's answer.
 pub(super) fn read_in_turn(
     tx: &Transaction<'_>,
     room: &str,
@@ -178,8 +178,7 @@ pub(super) fn read_in_turn(
         .into_iter()
         .rfind(|task| task.state == ExecutionState::Working);
     if let Some(task) = receiver {
-        // While the request remains pending a later turn may be the one that
-        // handles it. After acknowledgement the handling turn is fixed.
+        // The latest read of a still pending request names the turn whose end settles it.
         tx.execute(
             "INSERT INTO agent_reply_turns VALUES(?1,?2,0) ON CONFLICT(sequence) DO UPDATE SET task_id=excluded.task_id,started_by_request=0",
             params![sql_integer(sequence)?, task.task_id],
@@ -211,35 +210,83 @@ pub(super) fn reconcile_source(
     }
     Ok(())
 }
+/// The end of the turn bound to a request settles it once. A request the turn
+/// only read, acknowledged or not, does not get a turn of its own afterwards.
 pub(super) fn reconcile_event(tx: &Transaction<'_>, event: &InboxEvent) -> Result<(), DaemonError> {
-    if !event.reply_requested
-        || !matches!(
-            event.state.as_str(),
-            "accepted" | "acknowledged" | "handled"
-        )
-    {
+    if !event.reply_requested {
         return Ok(());
     }
-    let proof: Option<(bool, bool, Option<String>)> = tx.query_row(
-        "SELECT l.started_by_request,o.success,o.public_answer FROM agent_reply_turns l JOIN agent_source_occurrences o ON o.source_id=l.task_id AND o.room_id=?2 WHERE l.sequence=?1 AND o.occurrence_id='task-terminal-'||l.task_id",
-        params![sql_integer(event.sequence)?,event.room_id],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional().map_err(sql)?;
-    if let Some((started_by_request, turn_succeeded, answer)) = proof {
-        let answer = match (started_by_request, turn_succeeded) {
-            (_, false) => Some(DelegateGoneReason::SourceLost.answer(&event.agent_id)),
-            (false, true) => Some(ReplyOutcome::no_answer(&event.agent_id)),
-            (true, true) => answer.map(|value| decode(&value)).transpose()?,
-        };
-        settle_request(
-            tx,
-            event,
-            crate::session::unix_epoch_ms(),
-            started_by_request && turn_succeeded,
-            answer,
-        )?;
+    let admitted = matches!(
+        event.state.as_str(),
+        "accepted" | "acknowledged" | "handled"
+    );
+    let read_while_pending = event.state == "pending"
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_inbox_shown WHERE sequence=?1)",
+                [sql_integer(event.sequence)?],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql)?;
+    if !admitted && !read_while_pending {
+        return Ok(());
     }
-    Ok(())
+    let proof: Option<(String, bool, bool, Option<String>)> = tx.query_row(
+        "SELECT l.task_id,l.started_by_request,o.success,o.public_answer FROM agent_reply_turns l JOIN agent_source_occurrences o ON o.source_id=l.task_id AND o.room_id=?2 WHERE l.sequence=?1 AND o.occurrence_id='task-terminal-'||l.task_id",
+        params![sql_integer(event.sequence)?,event.room_id],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    ).optional().map_err(sql)?;
+    let Some((task, started_by_request, turn_succeeded, answer)) = proof else {
+        return Ok(());
+    };
+    let (success, answer) = match (started_by_request, turn_succeeded) {
+        (_, false) => (
+            false,
+            Some(DelegateGoneReason::SourceLost.answer(&event.agent_id)),
+        ),
+        // The turn's final answer belongs to its own work; only a message it
+        // sent the asker answers the request.
+        (false, true) => match message_to_asker(tx, event, &task)? {
+            Some(answer) => (true, Some(answer)),
+            None => (false, Some(ReplyOutcome::no_answer(&event.agent_id))),
+        },
+        (true, true) => (true, answer.map(|value| decode(&value)).transpose()?),
+    };
+    settle_request(tx, event, crate::session::unix_epoch_ms(), success, answer)
+}
+
+/// The last message `task` sent the asker after the request, as its public answer.
+fn message_to_asker(
+    tx: &Transaction<'_>,
+    request: &InboxEvent,
+    task: &str,
+) -> Result<Option<serde_json::Value>, DaemonError> {
+    let asker_room = request.payload["sender_room_id"]
+        .as_str()
+        .unwrap_or(&request.room_id);
+    let text: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(i.payload,'$.payload.message') FROM agent_delegation_messages m JOIN agent_inbox i ON i.sequence=m.sequence
+             WHERE m.task_id=?1 AND i.sequence>?2 AND i.room_id=?3 AND i.agent_id=?4 AND i.source_id=?5
+             AND json_extract(i.payload,'$.kind')='message'
+             AND json_extract(i.payload,'$.payload.message') IS NOT NULL
+             ORDER BY i.sequence DESC LIMIT 1",
+            params![
+                task,
+                sql_integer(request.sequence)?,
+                asker_room,
+                request.source_id,
+                request.agent_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    Ok(text.map(|text| {
+        // Bound the public excerpt even when JSON escaping expands every character.
+        let excerpt: String = text.trim().chars().take(1_000).collect();
+        serde_json::json!({"agent_id": request.agent_id, "excerpt": excerpt})
+    }))
 }
 
 // Removal is terminal even when the recipient never admitted a receiving task.

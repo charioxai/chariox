@@ -344,16 +344,86 @@ fn a_recipient_deleted_after_reading_the_question_ends_the_askers_reply() {
     );
 }
 
+/// The asker's results for `question`, which must settle exactly once.
+fn reply_results(f: &Fixture, question: &InboxEvent) -> Vec<InboxEvent> {
+    let source = format!("agent-event-peer-{}", question.sequence);
+    f.store
+        .agent_inbox("room", "parent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.source_id == source)
+        .collect()
+}
+
 #[test]
-fn a_question_read_but_not_acknowledged_stays_deliverable_after_its_task_ends() {
+fn a_question_read_but_not_acknowledged_settles_with_no_answer_when_its_turn_ends() {
     let f = Fixture::new();
     let question = ask(&f);
     read(&f, &question);
     peer_task_ends(&f, true, Some(serde_json::json!({"excerpt": "unrelated"})));
+    peer_task_ends(&f, true, Some(serde_json::json!({"excerpt": "unrelated"})));
+    assert_ne!(reply_obligation(&f).status, "open");
+    let results = reply_results(&f, &question);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].kind, "source_lost");
     assert_eq!(
-        reply_obligation(&f).status,
-        "open",
-        "an unacknowledged question is still owed its own turn"
+        results[0].payload["public_answer"],
+        ReplyOutcome::no_answer("peer")
+    );
+    let (request, _) = f
+        .store
+        .agent_inbox_event(question.sequence)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        request.state, "expired",
+        "the request is not delivered again"
+    );
+}
+
+#[test]
+fn a_message_the_reading_turn_sent_the_asker_is_the_requests_answer() {
+    for ack in [None, Some(false), Some(true)] {
+        let f = Fixture::new();
+        let question = ask(&f);
+        read(&f, &question);
+        if let Some(handled) = ack {
+            ack_question(&f, &question, handled);
+        }
+        send_update(&f);
+        assert_eq!(reply_obligation(&f).status, "open", "ack {ack:?}");
+        peer_task_ends(&f, true, Some(serde_json::json!({"excerpt": "private"})));
+        peer_task_ends(&f, true, Some(serde_json::json!({"excerpt": "private"})));
+        assert_ne!(reply_obligation(&f).status, "open", "ack {ack:?}");
+        let results = reply_results(&f, &question);
+        assert_eq!(results.len(), 1, "ack {ack:?}: {results:?}");
+        assert_eq!(results[0].kind, "source_completed", "ack {ack:?}");
+        assert_eq!(
+            results[0].payload["public_answer"],
+            serde_json::json!({"agent_id": "peer", "excerpt": "Yes, both, with geometry samples."}),
+            "ack {ack:?}"
+        );
+    }
+}
+
+#[test]
+fn the_last_message_to_the_asker_answers_with_a_bounded_excerpt() {
+    let f = Fixture::new();
+    let question = ask(&f);
+    read(&f, &question);
+    send_update(&f);
+    let long = "x".repeat(1_500);
+    f.apply(Operation::Send {
+        task: "pt".into(),
+        prompt: "pt".into(),
+        event: message("peer", "parent", "long", &long, false),
+    });
+    peer_task_ends(&f, true, None);
+    let results = reply_results(&f, &question);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(
+        results[0].payload["public_answer"]["excerpt"],
+        "x".repeat(1_000)
     );
 }
 
