@@ -1,7 +1,10 @@
 use super::*;
+use base64::Engine as _;
 
 struct AgentRoom {
     session_id: String,
+    owner_user_id: String,
+    workspace: std::path::PathBuf,
     agent_id: String,
     attachment_id: String,
     credential: String,
@@ -9,6 +12,7 @@ struct AgentRoom {
 
 struct AgentCliKernel {
     app: Arc<Mutex<DaemonApp>>,
+    router: Arc<CommandRouter>,
     address: std::net::SocketAddr,
     shutdown: oneshot::Sender<()>,
     server: JoinHandle<Result<(), DaemonError>>,
@@ -61,6 +65,8 @@ impl AgentCliKernel {
             assert!(!serde_json::to_string(&run).unwrap().contains(&credential));
             rooms.push(AgentRoom {
                 session_id: session.id().to_string(),
+                owner_user_id: session.owner_user_id().to_string(),
+                workspace: session.worktree_id().into(),
                 agent_id: agent.id().to_string(),
                 attachment_id: attachment.id().to_string(),
                 credential,
@@ -73,11 +79,15 @@ impl AgentCliKernel {
         );
 
         let app = Arc::new(Mutex::new(app));
-        let (shutdown, shutdown_rx) = oneshot::channel();
-        let server = tokio::spawn(run_kernel_websocket_server_on_listeners_with_auth(
+        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
             app.clone(),
-            listener,
-            mcp_listener,
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ));
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(run_kernel_websocket_server_with_bound_listeners(
+            router.clone(),
+            adopt_std_listener(listener, "kernel websocket").unwrap(),
+            adopt_std_listener(mcp_listener, "runtime mcp").unwrap(),
             KernelLocalAuth::HostToken(Arc::from("synthetic-controller-auth")),
             async {
                 let _ = shutdown_rx.await;
@@ -85,6 +95,7 @@ impl AgentCliKernel {
         ));
         Self {
             app,
+            router,
             address,
             shutdown,
             server,
@@ -97,14 +108,102 @@ impl AgentCliKernel {
         &self,
         room: &AgentRoom,
     ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+        self.upgrade_with(&room.credential)
+    }
+
+    fn upgrade_with(
+        &self,
+        credential: &str,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
         let mut request = format!("ws://{}", self.address)
             .into_client_request()
             .unwrap();
         request.headers_mut().insert(
             AUTHORIZATION,
-            format!("Bearer {}", room.credential).parse().unwrap(),
+            format!("Bearer {credential}").parse().unwrap(),
         );
         request
+    }
+
+    /// A job running `script` in the Room, opened the way `chariox.jobs.run` opens
+    /// an agent's job (`agent`) and a target kernel opens a job another kernel
+    /// placed on it (no agent of this kernel).
+    fn open_job(&self, room: &AgentRoom, agent: Option<&str>, script: &str) -> String {
+        let state = self.router.runtime_state();
+        let execs = state.room_execs();
+        let argv = vec!["/bin/sh".to_string(), "-c".into(), script.into()];
+        let exec_id = execs
+            .open_job_as(
+                &room.session_id,
+                &room.owner_user_id,
+                &room.workspace,
+                &argv,
+                &crate::local::JobNeeds::default(),
+                Some(state.clone()),
+                agent.map(str::to_string),
+            )
+            .unwrap();
+        let input = serde_json::json!({"argv": argv, "env": {}, "job_id": "job-agent-cli"})
+            .to_string()
+            + "\n";
+        let next = execs
+            .write(
+                &room.session_id,
+                &exec_id,
+                0,
+                &base64::engine::general_purpose::STANDARD.encode(input),
+            )
+            .unwrap();
+        execs.close_stdin(&room.session_id, &exec_id, next).unwrap();
+        exec_id
+    }
+
+    /// What the job printed before `JOB_ENV_END`, read as `env` output, and the
+    /// output cursor to read on from.
+    async fn job_environment(
+        &self,
+        room: &AgentRoom,
+        exec_id: &str,
+    ) -> (std::collections::BTreeMap<String, String>, u64) {
+        let execs = self.router.runtime_state().room_execs().clone();
+        let (mut cursor, mut stdout, mut stderr) = (0, Vec::new(), Vec::new());
+        let printed = timeout(Duration::from_secs(30), async {
+            loop {
+                let page = execs
+                    .read(&room.session_id, exec_id, cursor, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                for chunk in page.chunks {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(chunk.data_base64)
+                        .unwrap();
+                    match chunk.stream {
+                        crate::room_exec::ExecStream::Stdout => stdout.extend(bytes),
+                        crate::room_exec::ExecStream::Stderr => stderr.extend(bytes),
+                    }
+                }
+                cursor = page.next_cursor;
+                let text = String::from_utf8_lossy(&stdout).into_owned();
+                if let Some((environment, _)) = text.split_once("JOB_ENV_END\n") {
+                    return (environment.to_string(), cursor);
+                }
+                if let Some(outcome) = page.outcome {
+                    panic!(
+                        "the job ended ({outcome:?}) before printing its environment: {}",
+                        String::from_utf8_lossy(&stderr)
+                    );
+                }
+            }
+        })
+        .await
+        .expect("the job printed its environment");
+        let (printed, cursor) = printed;
+        let environment = printed
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        (environment, cursor)
     }
 
     async fn stop(self) {
@@ -223,6 +322,57 @@ async fn agent_cli_credentials_expire_an_idle_subscription_when_the_run_ends() {
     })
     .await
     .expect("an ended run must lose its idle subscription without another request");
+    kernel.stop().await;
+}
+
+/// Row 614: a job the agent starts reaches its kernel exactly like the agent's
+/// own shell: the run's endpoint and credential are in the job's environment,
+/// the kernel admits them, and they stop working when the run ends.
+#[tokio::test]
+async fn a_job_the_agent_starts_reaches_the_kernel_with_its_runs_credential() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(room, Some(&room.agent_id), "env; echo JOB_ENV_END");
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_URL"),
+        Some(&format!("ws://{}", kernel.address))
+    );
+    let credential = environment
+        .get("CHARIOX_AGENT_CLI_TOKEN")
+        .expect("the job must receive its agent's CLI credential");
+    assert!(
+        *credential == room.credential,
+        "the job must speak with its agent run's own credential"
+    );
+    let (mut socket, _) = connect_async(kernel.upgrade_with(credential))
+        .await
+        .expect("the job's credential is admitted");
+    let own = request(
+        &mut socket,
+        serde_json::json!({"type": "request", "request": {
+            "GetSessionState": {"session_id": room.session_id},
+        }}),
+    )
+    .await;
+    assert!(
+        own["error"].is_null(),
+        "own Room request denied: {}",
+        own["error"]
+    );
+    socket.close(None).await.unwrap();
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    assert_unauthorized(
+        connect_async(kernel.upgrade_with(credential))
+            .await
+            .expect_err("the job's credential must end with its agent's run"),
+    );
     kernel.stop().await;
 }
 

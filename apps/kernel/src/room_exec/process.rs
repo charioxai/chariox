@@ -57,8 +57,9 @@ pub(super) fn spawn_job(
     argv: &[String],
     permit: &crate::runtime::process_resources::LaunchPermit,
     intent: &super::LaunchIntent,
+    kernel_access: std::collections::BTreeMap<String, String>,
 ) -> Result<Process, DaemonError> {
-    let environment = [
+    let mut environment: std::collections::BTreeMap<_, _> = [
         "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
     ]
     .into_iter()
@@ -68,6 +69,7 @@ pub(super) fn spawn_job(
             .map(|value| (key.to_string(), value))
     })
     .collect();
+    environment.extend(kernel_access);
     let launch = crate::provider::managed_isolated_utility_launch(
         argv[0].clone(),
         argv[1..].to_vec(),
