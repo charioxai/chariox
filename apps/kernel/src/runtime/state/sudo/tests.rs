@@ -584,15 +584,17 @@ pub(super) async fn assert_revoked_run_refused(
     })
     .await
     .expect("revocation should settle the cancelled turn and end its run");
-    let stopped = f
-        .router
-        .dispatch_authenticated_runtime_tool_call(
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.router.dispatch_authenticated_runtime_tool_call(
             "sudo-fixture-bearer",
             "chariox_kernel_request",
             serde_json::json!({ "request": request }),
-        )
-        .await
-        .unwrap_err();
+        ),
+    )
+    .await
+    .expect("the stopped run's bearer is refused at once")
+    .unwrap_err();
     assert!(
         matches!(&stopped, DaemonError::LocalTransport { operation: "kernel access", message }
             if message == "kernel_request needs the agent's own running turn"),
