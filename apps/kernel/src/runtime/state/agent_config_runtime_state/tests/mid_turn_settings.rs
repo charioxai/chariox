@@ -882,3 +882,83 @@ async fn a_model_switch_between_turns_keeps_the_process_that_runs_a_background_c
         "{notices:?}"
     );
 }
+
+/// Seeds `models` as the list of the local owner's default Claude account.
+fn seed_claude_models(turn: &FailingTurn, models: &[&str]) {
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let account = turn
+        .runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", "default")
+        .expect("the default Claude account");
+    crate::test_support::seed_account_models(
+        &turn.runtime.owned.provider_catalog_projection,
+        owner,
+        "claude",
+        &account.profile_id,
+        models,
+    );
+}
+
+async fn change_model_at_turn_end(
+    turn: &FailingTurn,
+    model: &str,
+) -> Result<(crate::agent::AgentInstance, crate::local::SettingsApplies), crate::error::DaemonError>
+{
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    // A hang is the failure under test: the bound only turns it into a clear test failure.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        turn.runtime.update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(model.into()),
+            None,
+            context,
+        ),
+    )
+    .await
+    .expect("an at-turn-end change answers at once")
+}
+
+async fn assert_applied_at_turn_end(turn: &FailingTurn, model: &str) {
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some(model));
+    assert!(agent.pending_profile().is_none());
+}
+
+/// Row 814: on a busy kernel provider launches and output keep the app lock. A change that waits
+/// for the turn end is a recorded intent and must not queue behind them.
+#[tokio::test]
+async fn an_at_turn_end_model_change_is_recorded_while_the_app_lock_is_held() {
+    let turn = running(failing_turn_on("claude").await).await;
+    seed_claude_models(&turn, &["primary-model", NEXT_MODEL]);
+
+    let held = turn.runtime.app.lock().await;
+    let (agent, applies) = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect("the change is recorded");
+    drop(held);
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert_eq!(
+        agent.pending_profile().unwrap().model.as_deref(),
+        Some(NEXT_MODEL)
+    );
+
+    assert_applied_at_turn_end(&turn, NEXT_MODEL).await;
+}

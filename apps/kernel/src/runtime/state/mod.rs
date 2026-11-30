@@ -381,6 +381,9 @@ struct KernelRuntimeOwnedState {
     provider_store: ProviderProcessServiceStore,
     agent_moves: crate::agent_move::AgentMoveStore,
     room_setup: crate::session::RoomSetupStore,
+    /// The model lists a settings change resolves against, held here so reading them never waits
+    /// for the app lock that provider launches and output hold.
+    provider_catalog_projection: crate::runtime::projection::ProviderCatalogProjectionStore,
     pending_provider_launch_credentials: Arc<
         std::sync::Mutex<
             BTreeMap<String, crate::provider::ProviderCredentialEnvironment>,
@@ -1056,6 +1059,7 @@ impl KernelRuntimeState {
             room_terminals,
             agent_moves,
             room_setup,
+            provider_catalog_projection,
         ) = {
             let started = Instant::now();
             loop {
@@ -1081,6 +1085,7 @@ impl KernelRuntimeState {
                         app.room_terminals(),
                         app.agent_moves.clone(),
                         app.room_setup.clone(),
+                        app.provider_catalog_projection_store(),
                     );
                 }
                 if started.elapsed() >= Duration::from_secs(5) {
@@ -1366,6 +1371,7 @@ impl KernelRuntimeState {
                 provider_store,
                 agent_moves,
                 room_setup,
+                provider_catalog_projection,
                 pending_provider_launch_credentials: Arc::new(std::sync::Mutex::new(
                     BTreeMap::new(),
                 )),

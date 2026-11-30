@@ -220,16 +220,13 @@ impl KernelRuntimeState {
         family: &str,
         profile_id: &str,
     ) -> Result<crate::provider::OpenCodeProviderCatalog, DaemonError> {
-        let projection = self
-            .with_app_side_effect(|app| app.provider_catalog_projection_store())
-            .await;
         let request = crate::local::GetProviderCatalogRequest {
             provider: Some(provider.to_string()),
             account_profiles: BTreeMap::from([(family.to_string(), profile_id.to_string())]),
             ..Default::default()
         };
         crate::runtime::provider_catalog_control::load_catalog(
-            &projection,
+            &self.owned.provider_catalog_projection,
             &self.owned.config_projection,
             &self.owned.provider_account_profiles,
             owner_user_id,
