@@ -453,7 +453,8 @@ impl DurableKernelStateStore {
     }
     /// Finished tasks that have not published their terminal outcome and wait on nothing the
     /// ledger holds: no live wake and no open obligation. Whether their agent is between turns is
-    /// the runtime's to say.
+    /// the runtime's to say. An obligation entry that is not an object cannot be read: its task
+    /// is not due (the sweep quarantines it), and the read goes on for every other task.
     pub(crate) fn agent_finished_tasks_due(&self) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.finished_due",
@@ -463,7 +464,8 @@ impl DurableKernelStateStore {
               AND json_extract(w.payload,'$.state') IN ('scheduled','starting','running','cancelling')) \
              AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(agent_tasks.payload) \
               THEN agent_tasks.payload ELSE '{}' END,'$.obligations') AS o \
-              WHERE json_extract(o.value,'$.status')='open'))",
+              WHERE CASE WHEN o.type='object' THEN json_extract(o.value,'$.status')='open' \
+               ELSE 1 END))",
             [],
         )
     }
