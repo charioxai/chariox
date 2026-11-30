@@ -963,38 +963,47 @@ async fn an_at_turn_end_model_change_is_recorded_while_the_app_lock_is_held() {
     assert_applied_at_turn_end(&turn, NEXT_MODEL).await;
 }
 
-/// Row 814: discovering an account's model list can take many seconds. A change that waits for
-/// the turn end never waits for it: with no list held yet it is refused at once, the list loads
-/// meanwhile, and the same change is then recorded and applied when the turn ends.
-#[tokio::test]
-async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
-    let turn = running(failing_turn_on("claude").await).await;
+/// The catalog scope a profile change of `turn`'s agent reads for the owner's default account.
+fn default_account_catalog_key(turn: &FailingTurn, provider: &str) -> String {
     let owner = crate::session::DEFAULT_LOCAL_USER_ID;
     let account = turn
         .runtime
         .owned
         .provider_account_profiles
-        .get(owner, "claude", "default")
-        .expect("the default Claude account");
-    let request = crate::local::GetProviderCatalogRequest {
-        provider: Some("claude".into()),
-        account_profiles: std::collections::BTreeMap::from([(
-            "claude".to_string(),
-            account.profile_id.clone(),
-        )]),
-        ..Default::default()
-    };
-    // Another reader is discovering this account's models and does not finish.
-    let discovering = turn
-        .runtime
-        .owned
-        .provider_catalog_projection
-        .lock_load(
-            &crate::runtime::provider_catalog_control::provider_catalog_cache_key(owner, &request),
-        )
-        .await;
+        .get(owner, provider, "default")
+        .expect("the default account");
+    let family = crate::provider::canonical_provider_family(provider).expect("a catalog");
+    crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+        owner,
+        &crate::local::GetProviderCatalogRequest {
+            provider: Some(provider.into()),
+            account_profiles: std::collections::BTreeMap::from([(
+                family.to_string(),
+                account.profile_id,
+            )]),
+            ..Default::default()
+        },
+    )
+}
 
-    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+/// A model of the offline Claude list discovery answers with when Claude lists no models.
+const OFFLINE_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
+
+/// Row 814: discovering an account's model list can take many seconds. A change that waits for
+/// the turn end never waits for it: with no list held yet it is refused at once, the discovery it
+/// started publishes the list, and the same change is then recorded and applied at turn end.
+#[tokio::test]
+async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
+    crate::test_support::isolated_env_test!();
+    // A Claude that returns no model metadata: discovery answers with the offline list.
+    let _claude = crate::test_support::TestClaudeExecutable::new();
+    let turn = running(failing_turn_on("claude").await).await;
+    let key = default_account_catalog_key(&turn, "claude");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+    // Discovery of this account cannot finish until the test releases it.
+    let discovering = projection.lock_load(&key).await;
+
+    let refusal = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
         .await
         .expect_err("no model list is held yet");
     assert!(
@@ -1010,17 +1019,28 @@ async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
     assert_eq!(agent.model(), Some("primary-model"));
     assert!(agent.pending_profile().is_none());
 
-    seed_claude_models(&turn, &["primary-model", NEXT_MODEL]);
     drop(discovering);
-    let (agent, applies) = change_model_at_turn_end(&turn, NEXT_MODEL)
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let seen = projection.change_sequence();
+            if projection.cached_scoped(&key).is_some() {
+                break;
+            }
+            projection.wait_for_change_after(seen).await;
+        }
+    })
+    .await
+    .expect("the discovery the refused change started publishes the list");
+
+    let (agent, applies) = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
         .await
         .expect("the change is recorded");
     assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
     assert_eq!(
         agent.pending_profile().unwrap().model.as_deref(),
-        Some(NEXT_MODEL)
+        Some(OFFLINE_CLAUDE_MODEL)
     );
-    assert_applied_at_turn_end(&turn, NEXT_MODEL).await;
+    assert_applied_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL).await;
 }
 
 /// Row 814: a leased agent's turn runs on its worker, so a change for its turn end is refused at
@@ -1062,3 +1082,4 @@ async fn an_at_turn_end_change_of_a_leased_agent_is_refused_with_what_to_do() {
     assert_eq!(agent.model(), Some("primary-model"));
     assert!(agent.pending_profile().is_none());
 }
+
