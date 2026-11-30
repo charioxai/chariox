@@ -201,13 +201,20 @@ async fn the_sweep_settles_a_placed_childs_finished_task_as_done_after_its_room_
             .await
             .unwrap();
     }
-    assert_eq!(placed.delegate_status(), "satisfied");
+    // A successful receipt settles once the parent reads it; a lost child would read "failed".
+    assert_eq!(placed.delegate_status(), "settling");
     let events = placed.delegate_events();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(
         events[0].occurrence_id,
         format!("task-terminal-{}", placed.child_task)
     );
+    // The receipt is the child's success with its answer, not a loss.
+    assert_eq!(events[0].kind, "source_completed");
+    let payload = &events[0].payload;
+    assert_eq!(payload["success"], true, "{payload}");
+    assert_eq!(payload["public_answer"]["task_id"], placed.child_task.as_str(), "{payload}");
+    assert_eq!(payload["public_answer"]["agent_id"], placed.child.as_str(), "{payload}");
     // Replaying the child's genuine result into the parent's Room agrees with the receipt.
     placed
         .runtime
@@ -222,6 +229,8 @@ async fn the_sweep_settles_a_placed_childs_finished_task_as_done_after_its_room_
             success: true,
         })
         .unwrap();
+    assert_eq!(placed.delegate_events().len(), 1);
+    assert_eq!(placed.delegate_status(), "settling");
 }
 
 #[tokio::test]
