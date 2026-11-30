@@ -2093,6 +2093,49 @@ async fn a_watched_process_lost_in_a_restart_is_reported_with_the_next_step() {
     );
 }
 
+/// Row 740: a restart of the home kernel ends its watch of a terminal on a worker machine, not
+/// the terminal. The agent is told to look at it there, never that it is gone and to start it again.
+#[tokio::test]
+async fn a_worker_terminal_whose_watch_a_restart_lost_is_not_reported_as_work_to_start_again() {
+    let f = fixture("worker-terminal-unsupervised", true).await;
+    let task = f.begin("worker-terminal-turn");
+    let mut wake = f.wake(&task, "worker-terminal-watch");
+    wake.kind = "terminal".into();
+    wake.detail = serde_json::json!({
+        "terminal_id": "build", "until": [{"kind": "finished"}], "host_agent": "worker-agent"
+    });
+    // Armed by the kernel that is gone.
+    wake.created_at_ms = 1;
+    f.store()
+        .agent_lifecycle(Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake),
+        })
+        .unwrap();
+    f.runtime
+        .recover_driver_wakes(crate::session::unix_epoch_ms())
+        .unwrap();
+    let outcome = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == "worker-terminal-watch")
+        .expect("the agent is told its watch ended")
+        .payload["public_answer"]
+        .clone();
+    assert_eq!(outcome["end"], "lost", "{outcome}");
+    let next = outcome["next"].as_str().unwrap_or_default();
+    assert!(
+        next.contains("may still be running") && !next.contains("start it again"),
+        "the inbox outcome says to look at the terminal, not to start it again: {outcome}"
+    );
+    assert!(outcome.to_string().contains("terminal_read"), "{outcome}");
+    let told = f.notices();
+    assert!(!told.contains("start it again"), "{told}");
+}
+
 #[tokio::test]
 async fn waitprior_adopts_two_retained_watches_and_keeps_one_receipt_each() {
     let f = fixture("waitprior-adoption", true).await;
