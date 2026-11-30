@@ -286,12 +286,11 @@ impl KernelRuntimeState {
                 {
                     // Accepted is persisted before transport starts. On restart no worker run can
                     // belong to this prompt, so finish its durable cancellation without replay.
-                    self.owned
-                        .finalize_remote_prompt_cancellation_after_worker_settled(
-                            session_id,
-                            agent_id,
-                            prompt.source_attachment_id(),
-                        )?;
+                    self.finalize_remote_prompt_cancellation_at_home(
+                        session_id,
+                        agent_id,
+                        prompt.source_attachment_id(),
+                    )?;
                     return Ok(true);
                 }
                 Some(crate::session::DurablePromptDeliveryPhase::Delivered) => {
