@@ -205,9 +205,9 @@ impl TerminalWakeDriver {
                         screen_text: waited.screen_text,
                     },
                 ),
-                Settled::Lost(reason) => {
+                Settled::Ended(ended) => {
                     let now = crate::session::unix_epoch_ms();
-                    if let Err(error) = state.report_lost_wake(&wake, now, &reason) {
+                    if let Err(error) = state.report_ended_wake(&wake, now, ended) {
                         crate::logging::error_with_fields(
                             "room_terminal.event",
                             "a lost terminal watch could not be reported",

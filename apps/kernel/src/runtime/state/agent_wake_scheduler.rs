@@ -778,17 +778,8 @@ impl KernelRuntimeState {
         now: u64,
         recovery: Recovery,
     ) -> Result<(), DaemonError> {
-        let (headline, reason, next) = match recovery {
-            Recovery::Reattached => return Ok(()),
-            Recovery::Lost(reason) => ("was lost", reason, LOST_NEXT_STEP),
-            Recovery::EndedUnwatched(reason) => (
-                "ended while the kernel was down",
-                reason,
-                ENDED_UNWATCHED_NEXT_STEP,
-            ),
-            Recovery::Unsupervised(reason) => {
-                ("is no longer watched", reason, UNSUPERVISED_NEXT_STEP)
-            }
+        let Some((headline, reason, next)) = ended_report(recovery) else {
+            return Ok(());
         };
         self.withdraw_owner_wait_card(wake);
         self.report_wake_end(
@@ -798,6 +789,19 @@ impl KernelRuntimeState {
             headline,
             next,
         )
+    }
+
+    /// A watch that ended without its source's answer, told to its agent with what to do next.
+    pub(super) fn report_ended_wake(
+        &self,
+        wake: &AgentWake,
+        now: u64,
+        ended: Recovery,
+    ) -> Result<(), DaemonError> {
+        let Some((headline, reason, next)) = ended_report(ended) else {
+            return Ok(());
+        };
+        self.report_wake_end(wake, now, &reason, headline, next)
     }
 
     pub(super) fn report_lost_wake(
@@ -917,6 +921,21 @@ impl KernelRuntimeState {
                 .notify_terminal_projection_change(room);
         }
     }
+}
+
+/// The headline, reason and next step of a watch that ended without its source's answer; none for
+/// one still watched.
+fn ended_report(ended: Recovery) -> Option<(&'static str, String, &'static str)> {
+    Some(match ended {
+        Recovery::Reattached => return None,
+        Recovery::Lost(reason) => ("was lost", reason, LOST_NEXT_STEP),
+        Recovery::EndedUnwatched(reason) => (
+            "ended while the kernel was down",
+            reason,
+            ENDED_UNWATCHED_NEXT_STEP,
+        ),
+        Recovery::Unsupervised(reason) => ("is no longer watched", reason, UNSUPERVISED_NEXT_STEP),
+    })
 }
 
 /// What a watch lost across a cold restart tells its owner: when the process

@@ -2136,6 +2136,59 @@ async fn a_worker_terminal_whose_watch_a_restart_lost_is_not_reported_as_work_to
     assert!(!told.contains("start it again"), "{told}");
 }
 
+/// Row 740: a worker kernel that stops answering says nothing about its terminal. The home's
+/// watch ends, and the agent is told to look at the terminal, never to start it again.
+#[tokio::test]
+async fn a_worker_terminal_whose_worker_stops_answering_is_not_reported_as_work_to_start_again() {
+    use crate::runtime::state::terminal_wake_worker::{supervise, Overlap, Settled, Step};
+    // The home asks the silent worker until it gives up; paused time skips the waits. It runs
+    // before the kernel starts, so no kernel timer fires in the skipped time.
+    tokio::time::pause();
+    let settled = supervise(None, Overlap::for_texts(0, std::iter::empty()), |_| {
+        std::future::ready(Step::Unreachable("relay down".into()))
+    })
+    .await;
+    tokio::time::resume();
+    let Settled::Ended(ended) = settled else {
+        panic!("the home's watch of a silent worker ends");
+    };
+    let f = fixture("worker-terminal-unanswered", true).await;
+    let task = f.begin("worker-terminal-unanswered-turn");
+    let mut wake = f.wake(&task, "worker-terminal-unanswered");
+    wake.kind = "terminal".into();
+    wake.detail = serde_json::json!({
+        "terminal_id": "build", "until": [{"kind": "finished"}], "host_agent": "worker-agent"
+    });
+    f.store()
+        .agent_lifecycle(Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake.clone()),
+        })
+        .unwrap();
+    f.runtime
+        .report_ended_wake(&wake, crate::session::unix_epoch_ms(), ended)
+        .unwrap();
+    let outcome = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == "worker-terminal-unanswered")
+        .expect("the agent is told its watch ended")
+        .payload["public_answer"]
+        .clone();
+    assert_eq!(outcome["end"], "lost", "{outcome}");
+    let next = outcome["next"].as_str().unwrap_or_default();
+    assert!(
+        next.contains("may still be running") && !next.contains("start it again"),
+        "the inbox outcome says to look at the terminal, not to start it again: {outcome}"
+    );
+    assert!(outcome.to_string().contains("terminal_read"), "{outcome}");
+    let told = f.notices();
+    assert!(!told.contains("start it again"), "{told}");
+}
+
 #[tokio::test]
 async fn waitprior_adopts_two_retained_watches_and_keeps_one_receipt_each() {
     let f = fixture("waitprior-adoption", true).await;
