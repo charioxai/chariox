@@ -384,7 +384,17 @@ async fn acknowledged_stop_cancels_the_task_with_its_open_work() {
         })
         .unwrap();
     runtime.reap_structured_prompt_jobs_and_dispatch();
-    let task = task_of(&runtime, &turn);
+    let task = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let task = task_of(&runtime, &turn);
+            if task.state == ExecutionState::Cancelled {
+                return task;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the acknowledged abort's real asynchronous finisher must settle the exact task");
     assert_eq!(task.state, ExecutionState::Cancelled, "{}", task.reason);
     assert!(task.wait.is_none());
 }

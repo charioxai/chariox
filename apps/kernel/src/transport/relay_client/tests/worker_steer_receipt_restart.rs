@@ -364,7 +364,9 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
     assert!(rejection.target_home_prompt_id.is_none());
     assert_eq!(
         rejection.phase,
-        crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerRejected
+        crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+            crate::transport::relay_peer::LeasedPromptRejection::Other
+        )
     );
     assert!(matches!(
         send_peer_request_via_relay(

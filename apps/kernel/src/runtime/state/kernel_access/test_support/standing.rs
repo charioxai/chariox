@@ -135,7 +135,10 @@ async fn a_listed_holder_is_admitted_without_a_popup_and_revoking_does_not_stop_
     assert_eq!(state.list_kernel_access(&grant.owner_user_id).len(), 1);
     assert_eq!(
         grant_events(&state),
-        [("granted".to_owned(), Some("standing_policy".to_owned()))]
+        [
+            ("granted".to_owned(), Some("standing_policy".to_owned())),
+            ("covered".to_owned(), Some("adopted".to_owned())),
+        ]
     );
     assert_eq!(
         state

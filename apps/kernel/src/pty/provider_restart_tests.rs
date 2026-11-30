@@ -101,9 +101,18 @@ while IFS= read -r line; do :; done"#,
         pid(&worktree, "detached.pid").unwrap(),
         pid(&worktree, "tool.pid").unwrap(),
     );
-    manager
-        .remove_process(run.id())
-        .expect("the provider process ends");
+    let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match manager.remove_process(run.id()) {
+            Ok(_) => break,
+            Err(crate::error::DaemonError::PtyCleanup { .. })
+                if Instant::now() < cleanup_deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => panic!("the provider process ends: {other:?}"),
+        }
+    }
     std::thread::sleep(Duration::from_millis(600));
     let (job_alive, command_alive) = (alive(job), alive(command));
     let (listed, stopped) = listed_then_stopped("pty-agent", job);

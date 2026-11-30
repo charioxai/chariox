@@ -944,7 +944,12 @@ fn vflag_popup_tool_tells_agents_to_use_wait_false_for_human_steps() {
         .into_iter()
         .find(|spec| spec.name == REQUEST_POPUP_TOOL)
         .expect("popup tool is advertised");
-    assert!(spec.description.contains("use wait:false and yield"));
+    assert!(spec
+        .description
+        .contains("Use wait:false when other work can continue, especially slow person steps"));
+    assert!(spec.description.contains(
+        "After you yield or end the turn, attributed answers arrive in your inbox and wake you."
+    ));
     assert!(spec.description.contains("about 5 minutes"));
 }
 
@@ -956,6 +961,6 @@ fn popup_tool_tells_agents_a_reply_line_wakes_nobody() {
         .expect("popup tool is advertised");
     assert!(spec
         .description
-        .contains("`FOR <name>:` in your reply wakes nobody"));
+        .contains("A `FOR <name>:` reply wakes nobody."));
     assert!(spec.input_schema["properties"]["idempotency_key"].is_object());
 }

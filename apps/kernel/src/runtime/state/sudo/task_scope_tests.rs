@@ -443,7 +443,7 @@ async fn sudo_task_creates_a_same_workspace_session_without_another_passkey() {
     .await
     .expect("revoked work must refuse immediately")
     .unwrap_err();
-    assert!(denied.to_string().contains("sudo"));
+    assert!(denied.to_string().contains("sudo"), "{denied}");
     assert!(f.state.passkey_prompts_for("local").is_empty());
 }
 

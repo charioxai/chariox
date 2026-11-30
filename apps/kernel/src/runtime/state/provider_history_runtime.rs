@@ -25,9 +25,25 @@ pub(super) struct ProviderHistoryWriteProbe {
     pub(super) released: std::sync::atomic::AtomicBool,
     pub(super) released_signal: tokio::sync::Notify,
     writer_job_id: StdMutex<Option<tokio::task::Id>>,
+    dependent_job_ids: StdMutex<Vec<tokio::task::Id>>,
+    selected_tail_job_id: StdMutex<Option<tokio::task::Id>>,
     pub(super) finisher_task_id: StdMutex<Option<tokio::task::Id>>,
     pub(super) flush_selected: tokio::sync::Notify,
     pub(super) selected_blocked_tail: std::sync::atomic::AtomicBool,
+}
+#[cfg(test)]
+impl ProviderHistoryWriteProbe {
+    pub(super) fn selected_history_tail(&self) -> Option<(tokio::task::Id, tokio::task::Id)> {
+        let writer = (*self
+            .writer_job_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        let selected = (*self
+            .selected_tail_job_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        Some((writer, selected))
+    }
 }
 #[cfg(test)]
 impl Drop for ProviderHistoryWriteProbe {
@@ -86,15 +102,20 @@ fn observe_selected_history_tail_for_test(job: &HistoryJob) {
             .finisher_task_id
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let writer_job = *probe
-            .writer_job_id
+        let waits_on_blocked_writer = probe
+            .dependent_job_ids
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&job.id());
         if expected_task == Some(task_id)
-            && writer_job == Some(job.id())
+            && waits_on_blocked_writer
             && probe.entered.load(std::sync::atomic::Ordering::Acquire)
             && !probe.released.load(std::sync::atomic::Ordering::Acquire)
         {
+            *probe
+                .selected_tail_job_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job.id());
             probe
                 .selected_blocked_tail
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -145,6 +166,8 @@ impl ProviderHistoryAppends {
         #[cfg(test)]
         let write_probe = history_write_probe_for_test(&owned, &entries);
         let previous = lease.tail.take();
+        #[cfg(test)]
+        let previous_job_id = previous.as_ref().map(|previous| previous.id());
         let permit = lease.permit;
         #[cfg(test)]
         let job_probe = write_probe.clone();
@@ -184,8 +207,17 @@ impl ProviderHistoryAppends {
                 .writer_job_id
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut dependent_jobs = probe
+                .dependent_job_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if writer_job.is_none() {
                 *writer_job = Some(job.id());
+                dependent_jobs.push(job.id());
+            } else if previous_job_id.is_some_and(|previous| dependent_jobs.contains(&previous)) {
+                // The selected tail may await an earlier gated append. Retain
+                // its actual enqueue dependency; never count an unrelated job.
+                dependent_jobs.push(job.id());
             }
         }
         *lease.tail = Some(job);
@@ -203,8 +235,6 @@ impl ProviderHistoryAppends {
             if let Some(job) = tail.as_mut() {
                 // Keep the handle in the gate across await: cancellation of a
                 // flush must not detach the write from its ordered successor.
-                #[cfg(test)]
-                observe_selected_history_tail_for_test(job);
                 let result = await_history_job(job).await;
                 tail.take();
                 result?;
@@ -235,6 +265,8 @@ impl ProviderHistoryAppends {
     }
 }
 async fn await_history_job(job: &mut HistoryJob) -> Result<(), DaemonError> {
+    #[cfg(test)]
+    observe_selected_history_tail_for_test(job);
     job.await.map_err(|e| history_task_error(e.to_string()))?
 }
 fn history_task_error(message: String) -> DaemonError {
@@ -262,6 +294,8 @@ impl KernelRuntimeState {
             released: std::sync::atomic::AtomicBool::new(false),
             released_signal: tokio::sync::Notify::new(),
             writer_job_id: StdMutex::new(None),
+            dependent_job_ids: StdMutex::new(Vec::new()),
+            selected_tail_job_id: StdMutex::new(None),
             finisher_task_id: StdMutex::new(None),
             flush_selected: tokio::sync::Notify::new(),
             selected_blocked_tail: std::sync::atomic::AtomicBool::new(false),

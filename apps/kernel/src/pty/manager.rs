@@ -1789,6 +1789,23 @@ impl PtyManager {
             provider_run_id: provider_run_id.unwrap_or(process_key).to_string(),
             message: error,
         };
+        // Capture this retained child and its live descendants before ending
+        // the leader can orphan tool commands outside the PTY process group.
+        #[cfg(unix)]
+        if process.abort_owned_processes.is_none()
+            && process.exit_code.is_none()
+            && process.signal.is_none()
+            && try_wait_pty_process(process)
+                .map_err(cleanup_error)?
+                .is_none()
+        {
+            process.abort_owned_processes = Some(
+                crate::runtime::owned_process_signals::OwnedProcessSignals::for_pty_child(
+                    process.child.as_ref(),
+                )
+                .map_err(|error| cleanup_error(error.to_string()))?,
+            );
+        }
         #[cfg(unix)]
         if let Some(signals) = process.abort_owned_processes.as_mut() {
             signals

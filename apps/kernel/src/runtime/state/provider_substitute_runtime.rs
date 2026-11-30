@@ -198,14 +198,23 @@ impl KernelRuntimeOwnedState {
             run,
         )
         .and_then(|owner| {
+            let now = crate::session::unix_epoch_ms();
+            // Preserve the exact run/model's fresh exhausted-window evidence
+            // before the refusal mark replaces older account readings.
+            let observed_reset = self
+                .provider_account_profiles
+                .get(&owner, provider, run.account_profile())?
+                .usage_limit_reset_at_ms(Some(run.model()), now);
+            let named_reset = crate::provider::usage_limit_reset_at_ms(&failure.reason, now);
+            let reset = match (observed_reset, named_reset) {
+                (Some(observed), Some(named)) => Some(observed.max(named)),
+                (observed, named) => observed.or(named),
+            };
             self.provider_account_profiles.mark_usage_refused(
                 &owner,
                 provider,
                 run.account_profile(),
-                crate::provider::usage_limit_reset_at_ms(
-                    &failure.reason,
-                    crate::session::unix_epoch_ms(),
-                ),
+                reset,
             )
         });
         if let Err(error) = marked {

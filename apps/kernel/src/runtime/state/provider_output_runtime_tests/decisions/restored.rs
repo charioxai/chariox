@@ -45,7 +45,17 @@ impl Tree {
         let store = &self.runtime.owned.durable_state_store;
         let now = crate::session::unix_epoch_ms();
         self.runtime
-            .arm_interaction_wake(&self.room, agent, permission(id, agent))
+            .arm_interaction_wake(
+                &self.room,
+                agent,
+                permission(id, agent).with_question_reply(RuntimeInteractionCustomChoice::new(
+                    "text",
+                    "Answer",
+                    None,
+                    Some(1),
+                    Some(2000),
+                )),
+            )
             .unwrap();
         let wake = store.agent_wake(id).unwrap().unwrap();
         store
