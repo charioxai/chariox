@@ -1723,11 +1723,8 @@ impl PtyManager {
                 provider_run_id: provider_run_id.into(),
                 message: error.to_string(),
             };
-            signals.kill_owned_processes().map_err(cleanup_error)?;
-            if signals
-                .has_running_owned_processes()
-                .map_err(cleanup_error)?
-            {
+            // Pending until every member is confirmed stopped or gone; the turn stays cancelling.
+            if !signals.retire_owned_processes().map_err(cleanup_error)? {
                 return Err(DaemonError::PtyCleanup {
                     provider_run_id: provider_run_id.into(),
                     message: "owned provider processes have not exited; retry cleanup".into(),
