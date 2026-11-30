@@ -4,19 +4,19 @@
 //     --evidence-dir <dir> --kernel-binary <kernel> --relay-binary <relay> \
 //     --codex-profile-path <codex home> [--cells D,A,B] [--back-to-back 6]
 // Cells:
-//   D  prompts sent the moment the previous turn ends (the 20A7/nelpx 11-29 pattern) all end.
+//   D  prompts sent the moment home shows the previous turn ended (the 20A7/nelpx 11-29 pattern)
+//      all end; after the burst, every turn has settled exactly once.
 //   A  the relay drops mid-turn; the worker finishes; the end arrives after the relay returns.
 //   B  Cloud answers 500, then 429 with a retry hint, while home looks the worker up; the end
 //      still arrives.
-//   C  the worker kernel restarts mid-turn, so its binding of the turn is rebuilt: the turn ends or
-//      settles with a reason, never left Running.
+//   C  the worker kernel restarts mid-turn (after it admitted the turn), so its binding of the turn
+//      is rebuilt: the turn ends or its own settlement carries the reason, never left Running.
 //   F  the relay dies holding the submit, so the worker never receives the turn: home
-//      settles it once with that reason, and the worker runs nothing of it after the relay returns.
+//      settles it once, its own settlement carries that reason, and the worker runs nothing of it.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { copyFileSync } from "node:fs"
 import { relative } from "node:path"
-import { getSessionHistoryOutlineRequest } from "../../packages/kernel-client/dist/ipc-recall-requests.js"
 import { submitPromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
 import { isKernelLookup } from "./local-owner-cloud.test-support.mjs"
 import { createDrill, until } from "./orchestration-acceptance-support.mjs"
@@ -45,7 +45,11 @@ const idle = async agent => {
   const state = await turnState(agent)
   return !state?.active_prompt && !state?.queued_prompts?.length
 }
-const homeHistory = sql => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", `${a.dir}/chariox/history/operational.db`, sql]).toString() || "[]")
+const historyOf = kernel => sql => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", `${kernel.dir}/chariox/history/operational.db`, sql]).toString() || "[]")
+const homeHistory = historyOf(a)
+const workerHistory = historyOf(b)
+// What of a marker's turn the worker holds in its own history.
+const workerSeen = marker => workerHistory(`SELECT kind FROM public_history WHERE text LIKE '%${marker}%'`)
 // The exact prompt a marker was sent in, its replies, and its terminal events at home.
 const turnRecord = marker => {
   const [prompt] = homeHistory(`SELECT json_extract(document_json,'$.turn_id') AS turn_id FROM public_history WHERE kind='user_prompt' AND text LIKE '%${marker}%'`)
@@ -55,6 +59,9 @@ const turnRecord = marker => {
   const [{ settlements }] = homeHistory(`SELECT COUNT(*) AS settlements FROM history_events WHERE prompt_id='${promptId}' AND json_extract(event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL`)
   return { promptId, replies, settlements }
 }
+// The reason on the exact prompt's settlement event, not on any other turn of the agent.
+const settlementReason = promptId => homeHistory(`SELECT json_extract(event_json,'$.metadata.turn_outcome.reason') AS reason FROM history_events WHERE prompt_id='${promptId}' AND json_extract(event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL`)
+  .map(row => row.reason ?? "").join("\n")
 const send = text => a.rpc(submitPromptRequest(room.id, room.attachment, placed.id, text, []))
 
 const placed = (await a.rpc({ SpawnAgent: {
@@ -64,11 +71,8 @@ const placed = (await a.rpc({ SpawnAgent: {
 } })).AgentSpawned.agent
 record("placed-agent", { id: placed.id, worker: b.status.daemon_id })
 
-// Waits for the turn to end at home, then counts again a little later so a second end shows.
-async function endsOnce(label, marker, timeout) {
-  const started = Date.now()
-  await until(() => idle(placed.id), `${label} ends at home`, timeout)
-  const ms = Date.now() - started
+const pause = ms => new Promise(r => setTimeout(r, ms))
+async function settles(label, marker) {
   try {
     await until(() => turnRecord(marker).settlements >= 1, `${label} settles at home`, 30000)
   } catch (error) {
@@ -76,7 +80,14 @@ async function endsOnce(label, marker, timeout) {
     save(`${label}-history-events.json`, homeHistory(`SELECT kind, prompt_id, turn_id, json_extract(event_json,'$.metadata') AS metadata FROM history_events WHERE prompt_id='${promptId}' OR turn_id='${promptId}'`))
     throw error
   }
-  await new Promise(r => setTimeout(r, 10000))
+}
+// Waits for the turn to end at home and settle, then counts again a little later so a second end shows.
+async function endsOnce(label, marker, timeout) {
+  const started = Date.now()
+  await until(() => idle(placed.id), `${label} ends at home`, timeout)
+  const ms = Date.now() - started
+  await settles(label, marker)
+  await pause(10000)
   const turn = turnRecord(marker)
   record(`${label}-ended`, { ms, ...turn })
   return { ms, ...turn }
@@ -85,12 +96,20 @@ const settledOnceWith = (turn, replies) => turn.settlements === 1 && turn.replie
 
 try {
   if (cells.includes("D")) {
+    // Each successor goes in the moment home is idle, the race that left turns Running.
     const turns = []
     for (let n = 1; n <= backToBack; n++) {
       const marker = `turn-end-d-${n}-${Date.now()}`
+      const started = Date.now()
       await send(`Reply with exactly ${marker} as your final answer. Do not use tools.`)
-      turns.push({ n, marker, ...(await endsOnce(`D${n}`, marker, 240000)) })
+      await until(() => idle(placed.id), `D${n} ends at home`, 240000)
+      turns.push({ n, marker, ms: Date.now() - started })
+      record(`D${n}-idle`, turns.at(-1))
     }
+    // After the burst every turn settled once, with one reply: no turn ended twice.
+    for (const turn of turns) await settles(`D${turn.n}`, turn.marker)
+    await pause(10000)
+    for (const turn of turns) Object.assign(turn, turnRecord(turn.marker))
     results.D = { pass: turns.length === backToBack && turns.every(t => settledOnceWith(t, 1)), turns }
     save("cell-D.json", results.D)
   }
@@ -98,10 +117,10 @@ try {
     const marker = `turn-end-a-${Date.now()}`
     await send(`Run the shell command \`sleep 40\`, then reply with exactly ${marker} as your final answer.`)
     await until(async () => (await turnState(placed.id))?.active_prompt, "cell A turn is running", 60000)
-    await new Promise(r => setTimeout(r, 10000))
+    await pause(10000)
     await relay.stop()
     // The worker's command and its turn finish while the kernels cannot reach each other.
-    await new Promise(r => setTimeout(r, 60000))
+    await pause(60000)
     const runningWhileCut = !(await idle(placed.id))
     relay.restart()
     record("relay-restarted")
@@ -114,7 +133,7 @@ try {
     await send(`Run the shell command \`sleep 20\`, then reply with exactly ${marker} as your final answer.`)
     await until(async () => (await turnState(placed.id))?.active_prompt, "cell B turn is running", 60000)
     // The worker has the turn before the cut, so this exercises the drain, not the submit.
-    await new Promise(r => setTimeout(r, 8000))
+    await pause(8000)
     // A relay restart makes home look the worker up again through Cloud, which fails first.
     await relay.stop()
     cloudFailures = [
@@ -130,16 +149,17 @@ try {
   if (cells.includes("C")) {
     const marker = `turn-end-c-${Date.now()}`
     await send(`Run the shell command \`sleep 30\`, then reply with exactly ${marker} as your final answer.`)
-    await until(async () => (await turnState(placed.id))?.active_prompt, "cell C turn is running", 60000)
-    await new Promise(r => setTimeout(r, 10000))
+    // The worker admitted the turn and its command runs before the restart.
+    await until(() => workerSeen(marker).some(row => row.kind === "user_prompt"), "cell C turn admitted on the worker", 60000)
+    await pause(5000)
+    const runningAtRestart = !(await idle(placed.id)) && workerSeen(marker).every(row => row.kind === "user_prompt")
+    record("C-worker-admitted", { runningAtRestart })
     await b.restart()
     const ended = await endsOnce("C", marker, 600000)
-    const outline = JSON.stringify(await a.rpc(getSessionHistoryOutlineRequest(room.id, [placed.id], 200, null, true)))
-    // Either the reply arrived, or the turn ended with a typed reason for the person.
-    const outcome = (outline.match(/lost this turn after accepting it[^"]{0,160}/) ?? [])[0] ?? null
-    results.C = { ...ended, outcome }
-    // The reply arrived once, or the turn ended once with the worker-lost reason.
-    results.C.pass = settledOnceWith(ended, 1) || (settledOnceWith(ended, 0) && outcome !== null)
+    const reason = settlementReason(ended.promptId)
+    results.C = { ...ended, runningAtRestart, reason }
+    // The reply arrived once, or the turn's own settlement carries the worker-lost reason.
+    results.C.pass = runningAtRestart && (settledOnceWith(ended, 1) || (settledOnceWith(ended, 0) && reason.includes("lost this turn after accepting it")))
     save("cell-C.json", results.C)
   }
   if (cells.includes("F")) {
@@ -147,21 +167,23 @@ try {
     // The submit goes into the frozen relay's socket and dies with it, never reaching the worker.
     relay.freeze()
     await send(`Reply with exactly ${marker} as your final answer. Do not use tools.`)
-    await new Promise(r => setTimeout(r, 3000))
+    await pause(3000)
+    // At the kill, home holds the turn and the worker has nothing of it.
+    const homeHolds = JSON.stringify((await turnState(placed.id))?.active_prompt ?? null).includes(marker)
+    const workerHadIt = workerSeen(marker).length > 0
+    record("F-before-kill", { homeHolds, workerHadIt })
     await relay.kill()
     relay.restart()
     record("relay-restarted")
     const ended = await endsOnce("F", marker, 300000)
-    const outline = JSON.stringify(await a.rpc(getSessionHistoryOutlineRequest(room.id, [placed.id], 200, null, true)))
-    const reason = outline.includes("never reached worker kernel")
+    const reason = settlementReason(ended.promptId)
     // Settled at home, the turn must not run on the worker afterwards either.
-    await new Promise(r => setTimeout(r, 30000))
-    const workerHistory = JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", `${b.dir}/chariox/history/operational.db`,
-      `SELECT kind,text FROM public_history WHERE text LIKE '%${marker}%'`]).toString() || "[]")
-    results.F = { ...ended, reason, workerRuns: workerHistory.length }
+    await pause(30000)
+    const workerRuns = workerSeen(marker).length
+    results.F = { ...ended, homeHolds, workerHadIt, reason, workerRuns }
     // If the worker did get the prompt, the cut came too late and the cell did not exercise the lost submit.
-    results.F.exercised = workerHistory.length === 0
-    results.F.pass = results.F.exercised && reason && settledOnceWith(ended, 0)
+    results.F.exercised = homeHolds && !workerHadIt && workerRuns === 0
+    results.F.pass = results.F.exercised && reason.includes("never reached worker kernel") && settledOnceWith(ended, 0)
     save("cell-F.json", results.F)
   }
   save("tasks-home.json", drill.query(`SELECT * FROM agent_tasks WHERE agent_id='${placed.id}'`))
