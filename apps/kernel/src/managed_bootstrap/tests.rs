@@ -2504,25 +2504,26 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
 {
     crate::test_support::isolated_env_test!();
     let _env = crate::env_lock::lock();
+    let fixture = Fixture::new("offload-vault-default");
     let _restore = EnvironmentRestoreGuard::capture([
+        "HOME",
+        "CHARIOX_HOME",
+        MANAGED_PROVIDER_TOPOLOGY_ENV,
         MANAGED_KERNEL_PURPOSE_ENV,
         "CHARIOX_MANAGED_BOOTSTRAP_RECEIPT",
         "CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT",
         "CHARIOX_SLICE_MACHINE_ID",
     ]);
+    std::env::set_var("HOME", &fixture.config.process_home);
+    std::env::set_var("CHARIOX_HOME", &fixture.config.chariox_home);
+    std::env::set_var(MANAGED_PROVIDER_TOPOLOGY_ENV, "shared_host");
     std::env::remove_var(MANAGED_KERNEL_PURPOSE_ENV);
     std::env::remove_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT");
     std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");
     std::env::remove_var("CHARIOX_SLICE_MACHINE_ID");
 
-    let root = std::env::temp_dir().join(format!(
-        "chariox-offload-vault-receipt-{}-{}",
-        std::process::id(),
-        crate::session::unix_epoch_ms()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    let user_receipt_path = root.join("user-receipt.json");
-    let offload_receipt_path = root.join("offload-receipt.json");
+    let user_receipt_path = fixture.root.join("user-receipt.json");
+    let offload_receipt_path = fixture.root.join("offload-receipt.json");
     let write_receipt = |path: &std::path::Path, purpose: Option<ManagedKernelPurpose>| {
         BootstrapReceipt {
             schema_version: 3,
@@ -2552,9 +2553,22 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
         "regular and rented user_machine kernels must keep CharioxEncrypted by default"
     );
 
+    // Explicit user_machine purpose marker keeps CharioxEncrypted.
+    std::env::set_var(MANAGED_KERNEL_PURPOSE_ENV, "user_machine");
+    std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &offload_receipt_path);
+    assert!(
+        !offload_worker_vault_default_enabled(),
+        "user_machine purpose marker must keep CharioxEncrypted"
+    );
+    assert_eq!(
+        crate::config::UserCredentialVaultConfig::default().backend,
+        crate::config::CredentialVaultBackend::CharioxEncrypted
+    );
+
     // Direct / local launch with an inherited CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job but NO
     // confirmed managed bootstrap receipt must keep CharioxEncrypted and reject ProcessMemory.
     std::env::set_var(MANAGED_KERNEL_PURPOSE_ENV, "offload_job");
+    std::env::remove_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT");
     assert!(
         !offload_worker_vault_default_enabled(),
         "direct local launch with inherited env var must not enable volatile ProcessMemory Vault"
@@ -2563,6 +2577,20 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
         crate::config::UserCredentialVaultConfig::default().backend,
         crate::config::CredentialVaultBackend::CharioxEncrypted
     );
+
+    // Direct local launch inheriting BOTH CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job AND a
+    // co-resident offload receipt path, but with CHARIOX_HOME unset, must stay CharioxEncrypted.
+    std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &offload_receipt_path);
+    std::env::remove_var("CHARIOX_HOME");
+    assert!(
+        !offload_worker_vault_default_enabled(),
+        "direct launch with both purpose and receipt inherited but no managed CHARIOX_HOME must stay encrypted"
+    );
+    assert_eq!(
+        crate::config::UserCredentialVaultConfig::default().backend,
+        crate::config::CredentialVaultBackend::CharioxEncrypted
+    );
+    std::env::set_var("CHARIOX_HOME", &fixture.config.chariox_home);
 
     // Managed user_machine confirmed receipt must stay CharioxEncrypted even if env is forced.
     std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &user_receipt_path);
@@ -2575,7 +2603,7 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
         crate::config::CredentialVaultBackend::CharioxEncrypted
     );
 
-    // Supervised offload_job confirmed receipt + env enables empty, unlocked ProcessMemory Vault.
+    // Supervised offload_job confirmed receipt + managed home + env enables empty, unlocked ProcessMemory Vault.
     std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &offload_receipt_path);
     assert!(offload_worker_vault_default_enabled());
     let offload_vault = crate::config::UserCredentialVaultConfig::default();
@@ -2595,6 +2623,10 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
     assert!(
         !status.awaiting_passphrase,
         "offload worker Vault must not wait for a passphrase"
+    );
+    assert!(
+        status.path.as_os_str().is_empty(),
+        "in-memory offload worker Vault reports no on-disk file path so clients hide Lock"
     );
 
     // LockCredentialVault must explicitly refuse on ProcessMemory rather than reporting locked
@@ -2625,5 +2657,4 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
         ),
         "unexpected lock error: {lock_err:?}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }

@@ -745,9 +745,9 @@ pub(crate) fn chariox_vault_held_for_another(
     }))
 }
 
-pub fn process_memory_vault_status(path: impl AsRef<Path>) -> CharioxVaultUnlockStatus {
+pub fn process_memory_vault_status(_path: impl AsRef<Path>) -> CharioxVaultUnlockStatus {
     CharioxVaultUnlockStatus {
-        path: normalize_vault_path(path.as_ref().to_path_buf()),
+        path: PathBuf::new(),
         unlocked: true,
         awaiting_passphrase: false,
         expires_at_ms: None,

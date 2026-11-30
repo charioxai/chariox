@@ -42,9 +42,10 @@ pub(crate) const MANAGED_KERNEL_PURPOSE_ENV: &str = "CHARIOX_MANAGED_KERNEL_PURP
 
 /// Row 804-v: offload worker machines (`purpose = offload_job`) carry no owner logins and start
 /// with an empty, unlocked process-memory Vault by default. Grounded in BOTH the supervisor's
-/// purpose marker AND a confirmed `offload_job` `BootstrapReceipt` at
-/// `CHARIOX_MANAGED_BOOTSTRAP_RECEIPT`, so a local or self-hosted kernel launched directly with an
-/// inherited `CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job` never silently drops its encrypted Vault.
+/// purpose marker AND the exact confirmed managed startup receipt check shared with
+/// `confirmed_managed_kernel_registration_from_env`, so a direct local launch inheriting
+/// `CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job` (even with a co-resident receipt path but no
+/// managed `CHARIOX_HOME`) never silently drops its encrypted Vault.
 pub(crate) fn offload_worker_vault_default_enabled() -> bool {
     if std::env::var(MANAGED_KERNEL_PURPOSE_ENV)
         .ok()
@@ -54,17 +55,9 @@ pub(crate) fn offload_worker_vault_default_enabled() -> bool {
     {
         return false;
     }
-    let Some(receipt_path) = std::env::var_os("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-    else {
-        return false;
-    };
     matches!(
-        BootstrapReceipt::read(&receipt_path),
-        Ok(Some(receipt))
-            if receipt.status == BootstrapReceiptStatus::Confirmed
-                && receipt.machine_purpose() == ManagedKernelPurpose::OffloadJob
+        confirmed_managed_bootstrap_receipt_with_fallback(default_managed_bootstrap_receipt_path()),
+        Ok(Some(receipt)) if receipt.machine_purpose() == ManagedKernelPurpose::OffloadJob
     )
 }
 pub(crate) const PATH1_SHARED_HOST_SELECTOR_ENVS: &[&str] = &[
@@ -225,9 +218,9 @@ pub(crate) fn confirmed_managed_kernel_registration_from_env(
     )
 }
 
-fn confirmed_managed_kernel_registration_with_receipt_fallback(
+fn confirmed_managed_bootstrap_receipt_with_fallback(
     default_receipt_path: std::path::PathBuf,
-) -> Result<Option<ConfirmedManagedKernelRegistration>, DaemonError> {
+) -> Result<Option<BootstrapReceipt>, DaemonError> {
     // MP-08: a co-resident managed receipt must not select an ordinary kernel.
     // Explicit managed configuration retains the fail-closed bootstrap checks.
     if std::env::var_os(MANAGED_PROVIDER_TOPOLOGY_ENV).is_none()
@@ -255,12 +248,22 @@ fn confirmed_managed_kernel_registration_with_receipt_fallback(
     if receipt.status != BootstrapReceiptStatus::Confirmed {
         return Ok(None);
     }
-    Ok(Some(ConfirmedManagedKernelRegistration {
-        environment_id: receipt.environment_id,
-        machine_id: receipt.machine_id,
-        kernel_id: receipt.kernel_id,
-        context_plan: receipt.context_plan,
-    }))
+    Ok(Some(receipt))
+}
+
+fn confirmed_managed_kernel_registration_with_receipt_fallback(
+    default_receipt_path: std::path::PathBuf,
+) -> Result<Option<ConfirmedManagedKernelRegistration>, DaemonError> {
+    Ok(
+        confirmed_managed_bootstrap_receipt_with_fallback(default_receipt_path)?.map(|receipt| {
+            ConfirmedManagedKernelRegistration {
+                environment_id: receipt.environment_id,
+                machine_id: receipt.machine_id,
+                kernel_id: receipt.kernel_id,
+                context_plan: receipt.context_plan,
+            }
+        }),
+    )
 }
 
 pub(crate) fn authoritative_managed_release_evidence_from_env(
