@@ -1274,9 +1274,36 @@ pub(crate) fn refused_for_reload(error: &crate::error::DaemonError) -> bool {
         if message.ends_with(ADMISSION_CLOSED_REASON))
 }
 
-/// The work waits for the reload's outcome instead of being refused.
+/// The work waits for the reload's outcome instead of being refused. Admission can open again
+/// between the refusal and this call: then the work starts at once instead of waiting for a
+/// reopen that already happened.
 pub(crate) fn hold_for_reload(held: HeldForReload) {
-    lock(&HELD_FOR_RELOAD).push(held);
+    if let Some(held) = hold_into(&ADMISSION_CLOSED, &HELD_FOR_RELOAD, held) {
+        start_held(vec![held]);
+    }
+}
+
+/// Registers under the gate's read lock: a reopen takes the write lock before it drains, so it
+/// drains every hold registered while the gate was closed. Returns the work when the gate is open.
+fn hold_into(
+    gate: &std::sync::RwLock<bool>,
+    held_list: &Mutex<Vec<HeldForReload>>,
+    held: HeldForReload,
+) -> Option<HeldForReload> {
+    // A thread holding an admission keeps the gate open, and a second read could deadlock
+    // behind a waiting close.
+    if ADMITTED_HERE.with(std::cell::Cell::get) > 0 {
+        return Some(held);
+    }
+    let closed = gate
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *closed {
+        lock(held_list).push(held);
+        None
+    } else {
+        Some(held)
+    }
 }
 
 fn admit_into(
@@ -1339,16 +1366,27 @@ fn admit_abort_into<'a>(
     guard
 }
 
+/// How the commit check ended.
+#[derive(Debug, PartialEq, Eq)]
+enum SafePointCommit {
+    Committed,
+    /// Admission is open again; the work it held is the caller's to start once the terminals
+    /// are released.
+    Spoiled(Vec<HeldForReload>),
+}
+
 /// The last step before the reload commits, with admission held shut by the write lock: no
 /// abort arrived since the safe point and nothing is busy. Otherwise the safe point was
-/// spoiled: admission opens again and the caller waits for the next one.
+/// spoiled: admission opens again and the caller waits for the next one. The held work is taken
+/// under the same lock, so a hold registered before the reopen is never left behind.
 fn commit_safe_point_into(
     gate: &std::sync::RwLock<bool>,
     late: &std::sync::atomic::AtomicUsize,
     committed: &std::sync::atomic::AtomicBool,
+    held: &Mutex<Vec<HeldForReload>>,
     busy: &(dyn Fn() -> Vec<String> + Sync),
     deadline: Option<Instant>,
-) -> bool {
+) -> SafePointCommit {
     let mut closed = gate
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1359,10 +1397,10 @@ fn commit_safe_point_into(
         || deadline.is_some_and(|deadline| Instant::now() >= deadline);
     if spoiled {
         *closed = false;
-        false
+        SafePointCommit::Spoiled(std::mem::take(&mut *lock(held)))
     } else {
         committed.store(true, std::sync::atomic::Ordering::SeqCst);
-        true
+        SafePointCommit::Committed
     }
 }
 
@@ -1593,23 +1631,26 @@ async fn prepare(
                 return Err(error.to_string());
             }
         };
-        let committed = match BUSY_TURNS.get() {
+        let commit = match BUSY_TURNS.get() {
             Some(busy) => commit_safe_point_into(
                 &ADMISSION_CLOSED,
                 &LATE_ABORTS,
                 &COMMITTED,
+                &HELD_FOR_RELOAD,
                 busy.as_ref(),
                 deadline,
             ),
-            None => true,
+            None => SafePointCommit::Committed,
         };
-        if committed {
+        let SafePointCommit::Spoiled(held) = commit else {
             return Ok(handed);
-        }
+        };
         // An abort (or other work) landed during terminal preparation: that safe point is
-        // spoiled. Nothing was committed; prepare again within the caller's deadline.
+        // spoiled. Nothing was committed; prepare again within the caller's deadline. What
+        // the closed admission held starts once the terminals run on here.
         terminals.release_handover();
         drop(handed);
+        start_held(held);
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("the reload's deadline passed before the kernel reached a safe point; nothing was changed and every agent keeps running".to_string());
         }
@@ -1927,17 +1968,15 @@ mod tests {
         let gate = std::sync::RwLock::new(true);
         let late = AtomicUsize::new(0);
         let committed = AtomicBool::new(false);
+        let no_holds = Mutex::new(Vec::new());
         let nothing_busy = || Vec::<String>::new();
         // An abort is never refused while the gate is closed, but it is counted.
         drop(admit_abort_into(&gate, &late, &committed));
         assert_eq!(late.load(Ordering::SeqCst), 1);
-        assert!(!commit_safe_point_into(
-            &gate,
-            &late,
-            &committed,
-            &nothing_busy,
-            None
-        ));
+        assert_eq!(
+            commit_safe_point_into(&gate, &late, &committed, &no_holds, &nothing_busy, None),
+            SafePointCommit::Spoiled(Vec::new())
+        );
         assert!(
             !*gate.read().unwrap(),
             "the spoiled safe point opens admission again"
@@ -1945,13 +1984,10 @@ mod tests {
         assert!(!committed.load(Ordering::SeqCst));
         // The next attempt, with no late abort and nothing busy, commits and stays closed.
         *gate.write().unwrap() = true;
-        assert!(commit_safe_point_into(
-            &gate,
-            &late,
-            &committed,
-            &nothing_busy,
-            None
-        ));
+        assert_eq!(
+            commit_safe_point_into(&gate, &late, &committed, &no_holds, &nothing_busy, None),
+            SafePointCommit::Committed
+        );
         assert!(*gate.read().unwrap());
         assert!(committed.load(Ordering::SeqCst));
         // After the commit an abort is the shutdown's own: not counted.
@@ -1965,26 +2001,35 @@ mod tests {
         let gate = std::sync::RwLock::new(true);
         let late = AtomicUsize::new(0);
         let committed = AtomicBool::new(false);
+        let no_holds = Mutex::new(Vec::new());
         let nothing_busy = || Vec::<String>::new();
         // Terminal preparation used the caller's time up: the last probe is empty, too late.
         let expired = Instant::now() - Duration::from_millis(1);
-        assert!(!commit_safe_point_into(
-            &gate,
-            &late,
-            &committed,
-            &nothing_busy,
-            Some(expired)
-        ));
+        assert_eq!(
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &no_holds,
+                &nothing_busy,
+                Some(expired)
+            ),
+            SafePointCommit::Spoiled(Vec::new())
+        );
         assert!(!*gate.read().unwrap(), "admission is open again");
         assert!(!committed.load(Ordering::SeqCst));
         *gate.write().unwrap() = true;
-        assert!(commit_safe_point_into(
-            &gate,
-            &late,
-            &committed,
-            &nothing_busy,
-            Some(Instant::now() + Duration::from_secs(30))
-        ));
+        assert_eq!(
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &no_holds,
+                &nothing_busy,
+                Some(Instant::now() + Duration::from_secs(30))
+            ),
+            SafePointCommit::Committed
+        );
     }
 
     #[test]
@@ -1993,11 +2038,81 @@ mod tests {
         let gate = std::sync::RwLock::new(true);
         let late = AtomicUsize::new(0);
         let committed = AtomicBool::new(false);
+        let no_holds = Mutex::new(Vec::new());
         let busy = || vec!["run-a".to_string()];
-        assert!(!commit_safe_point_into(
-            &gate, &late, &committed, &busy, None
-        ));
+        assert_eq!(
+            commit_safe_point_into(&gate, &late, &committed, &no_holds, &busy, None),
+            SafePointCommit::Spoiled(Vec::new())
+        );
         assert!(!*gate.read().unwrap());
+    }
+
+    fn held(agent: &str) -> HeldForReload {
+        HeldForReload {
+            session_id: "room-1".into(),
+            agent_id: agent.into(),
+            refused_prompt_id: Some(format!("prompt-{agent}")),
+        }
+    }
+
+    #[test]
+    fn a_spoiled_commit_hands_back_the_work_held_while_admission_was_closed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let gate = std::sync::RwLock::new(true);
+        let late = AtomicUsize::new(0);
+        let committed = AtomicBool::new(false);
+        let holds = Mutex::new(Vec::new());
+        let busy = || vec!["run-a".to_string()];
+        assert!(admit_into(&gate).is_err());
+        assert_eq!(hold_into(&gate, &holds, held("agent-a")), None);
+        assert_eq!(
+            commit_safe_point_into(&gate, &late, &committed, &holds, &busy, None),
+            SafePointCommit::Spoiled(vec![held("agent-a")]),
+            "the reopen takes what was held, for the caller to start"
+        );
+        assert!(!*gate.read().unwrap());
+        assert!(lock(&holds).is_empty());
+    }
+
+    #[test]
+    fn a_hold_registered_after_admission_reopened_starts_at_once() {
+        let gate = std::sync::RwLock::new(true);
+        let holds = Mutex::new(Vec::new());
+        // The refusal and the hold are not one step: the reload reopens admission between them,
+        // and its drain finds nothing yet.
+        assert!(admit_into(&gate).is_err());
+        *gate.write().unwrap() = false;
+        assert!(std::mem::take(&mut *lock(&holds)).is_empty());
+        assert_eq!(
+            hold_into(&gate, &holds, held("agent-a")),
+            Some(held("agent-a")),
+            "the hold is not parked behind a reopen that already happened"
+        );
+        assert!(lock(&holds).is_empty());
+    }
+
+    #[test]
+    fn a_hold_racing_a_reopen_is_either_drained_by_it_or_started_at_once() {
+        let gate = std::sync::Arc::new(std::sync::RwLock::new(true));
+        for _ in 0..200 {
+            *gate.write().unwrap() = true;
+            let holds = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let reopen = {
+                let (gate, holds) = (gate.clone(), holds.clone());
+                std::thread::spawn(move || {
+                    *gate.write().unwrap() = false;
+                    std::mem::take(&mut *lock(&holds))
+                })
+            };
+            let started = hold_into(&gate, &holds, held("agent-a"));
+            let drained = reopen.join().unwrap();
+            assert_eq!(
+                usize::from(started.is_some()) + drained.len(),
+                1,
+                "the held work is started exactly once"
+            );
+            assert!(lock(&holds).is_empty());
+        }
     }
 
     #[tokio::test]
