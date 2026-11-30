@@ -11,6 +11,9 @@ export type RuntimeProviderRun = {
   provider: string
   account_profile: string
   model: string
+  // Prompt-scoped accounting never selects the runtime model.
+  turn_accounting_model?: string | null
+  turn_accounting_pending?: string | null
   variant: string | null
   usage_tokens_total: number | null
   usage?: {
