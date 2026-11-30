@@ -368,7 +368,7 @@ async fn sudo_task_consent_covers_three_operations_and_another_session_without_a
 // MP-08 / MP-10 / MP-11: one sudo task can create an ordinary session in its workspace without a second passkey.
 #[tokio::test]
 async fn sudo_task_creates_a_same_workspace_session_without_another_passkey() {
-    let f = fixture_with_options(None, true);
+    let f = fixture_with_options(Some("exec /bin/cat"), true);
     let state = f.state.clone();
     let request = f.request.clone();
     let starting = tokio::spawn(async move {
@@ -440,22 +440,6 @@ async fn sudo_task_creates_a_same_workspace_session_without_another_passkey() {
     let after_revoke =
         crate::session::CreateSessionRequest::new(session.workspace_id(), session.worktree_id())
             .with_alias("after-task-revoke");
-    let denied = tokio::time::timeout(
-        Duration::from_secs(5),
-        f.router.dispatch_authenticated_runtime_tool_call(
-            "sudo-fixture-bearer",
-            "chariox_kernel_request",
-            serde_json::json!({"request":{"CreateSession": after_revoke}}),
-        ),
-    )
-    .await
-    .expect("revoked work must refuse immediately")
-    .unwrap_err();
-    assert!(
-        matches!(&denied, DaemonError::LocalTransport { operation: "kernel access", message }
-            if message == "kernel_request needs the agent's own running turn"),
-        "{denied}"
-    );
     // The revoked window itself admits the same request no more.
     assert!(f
         .state
@@ -464,9 +448,15 @@ async fn sudo_task_creates_a_same_workspace_session_without_another_passkey() {
             &LocalDaemonRequest::CreateSession(after_revoke.clone())
         )
         .is_err());
+    super::tests::assert_revoked_run_refused(
+        &f,
+        &window,
+        serde_json::json!({ "CreateSession": after_revoke }),
+    )
+    .await;
     // A fresh active run of the same agent, without the window, makes the same request with the
     // owner's authority (row 405): no passkey, and the new session is not elevated.
-    let next = super::tests::relaunch_after_revoke(&f, &window).await;
+    let next = super::tests::launch_next_run(&f, &window).await;
     let reply = tokio::time::timeout(
         Duration::from_secs(60),
         f.router.dispatch_authenticated_runtime_tool_call(
