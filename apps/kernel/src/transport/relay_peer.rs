@@ -1399,11 +1399,13 @@ pub enum RelayPeerRequest {
         home_prompt_id: String,
     },
     /// The home could not tell whether its submit arrived. The worker answers with its receipt
-    /// for the exact prompt, and when it has none it records `AdmissionRejected(NotReceived)`
-    /// under the admission lock, so the answer is final: a later submit is never admitted.
+    /// for the exact prompt under `execution_lease_id`, and when it has none it records
+    /// `AdmissionRejected(NotReceived)` under the admission lock, so the answer is final: a later
+    /// submit is never admitted. A worker that no longer holds the leased agent answers the same.
     ReconcileLeasedPromptReceipt {
         leased_agent_id: String,
         home_prompt_id: String,
+        execution_lease_id: String,
     },
     ReconcileLeasedPromptSteerReceipt {
         leased_agent_id: String,
@@ -2449,6 +2451,7 @@ mod tests {
         let fence = RelayPeerRequest::ReconcileLeasedPromptReceipt {
             leased_agent_id: "leased-agent-1".to_string(),
             home_prompt_id: "home-prompt-1".to_string(),
+            execution_lease_id: "lease-1".to_string(),
         };
         let fence_snapshot = serde_json::to_value(&fence).expect("fence request should serialize");
         assert_eq!(
@@ -2456,7 +2459,8 @@ mod tests {
             serde_json::json!({
                 "kind": "reconcile_leased_prompt_receipt",
                 "leased_agent_id": "leased-agent-1",
-                "home_prompt_id": "home-prompt-1"
+                "home_prompt_id": "home-prompt-1",
+                "execution_lease_id": "lease-1"
             })
         );
         assert_eq!(

@@ -196,6 +196,7 @@ async fn public_remote_completion_preserves_worker_termination_async(already_set
                 RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id,
                     home_prompt_id,
+                    ..
                 } => {
                     assert_eq!(leased_agent_id, "termination-leased-agent");
                     assert_eq!(home_prompt_id, active_prompt.id());

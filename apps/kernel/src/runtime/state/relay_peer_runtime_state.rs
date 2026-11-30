@@ -644,16 +644,23 @@ impl KernelRuntimeState {
         &self,
         leased_agent_id: &str,
         home_prompt_id: &str,
+        execution_lease_id: &str,
     ) -> Result<crate::transport::relay_peer::LeasedPromptReceipt, DaemonError> {
         let _operation = self.leased_agent_operations.lock(leased_agent_id).await;
         let leased_agent_id = leased_agent_id.to_string();
         let home_prompt_id = home_prompt_id.to_string();
-        let provider_run_id = self
+        let execution_lease_id = execution_lease_id.to_string();
+        // A leased agent this worker no longer holds runs nothing; its answer needs no provider lane.
+        let provider_run_id = match self
             .with_app_side_effect(|app| {
                 RemoteLeaseRuntime::new(app)
                     .leased_prompt_receipt_provider_run_id(&leased_agent_id, &home_prompt_id)
             })
-            .await?;
+            .await
+        {
+            Err(DaemonError::LeasedAgentNotFound { .. }) => None,
+            provider_run_id => provider_run_id?,
+        };
         let _provider_lane = match provider_run_id.as_deref() {
             Some(provider_run_id) => {
                 Some(self.provider_runtime_lanes.acquire(provider_run_id).await)
@@ -663,7 +670,11 @@ impl KernelRuntimeState {
         self.with_app_side_effect(move |app| {
             let mut runtime = RemoteLeaseRuntime::new(app);
             runtime.consume_leased_agent_authorization(&leased_agent_id)?;
-            runtime.reconcile_leased_prompt_receipt(&leased_agent_id, &home_prompt_id)
+            runtime.reconcile_leased_prompt_receipt(
+                &leased_agent_id,
+                &home_prompt_id,
+                &execution_lease_id,
+            )
         })
         .await
     }

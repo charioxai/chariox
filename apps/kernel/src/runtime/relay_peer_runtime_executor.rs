@@ -287,9 +287,10 @@ pub(crate) async fn reconcile_relay_leased_prompt_receipt(
     runtime_state: &KernelRuntimeState,
     leased_agent_id: &str,
     home_prompt_id: &str,
+    execution_lease_id: &str,
 ) -> Result<crate::transport::relay_peer::LeasedPromptReceipt, DaemonError> {
     runtime_state
-        .reconcile_relay_leased_prompt_receipt(leased_agent_id, home_prompt_id)
+        .reconcile_relay_leased_prompt_receipt(leased_agent_id, home_prompt_id, execution_lease_id)
         .await
 }
 

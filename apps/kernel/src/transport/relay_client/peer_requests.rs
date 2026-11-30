@@ -1496,8 +1496,13 @@ pub(super) async fn handle_daemon_peer_request(
         RelayPeerRequest::ReconcileLeasedPromptReceipt {
             leased_agent_id,
             home_prompt_id,
+            execution_lease_id,
         } => match router
-            .relay_reconcile_leased_prompt_receipt(&leased_agent_id, &home_prompt_id)
+            .relay_reconcile_leased_prompt_receipt(
+                &leased_agent_id,
+                &home_prompt_id,
+                &execution_lease_id,
+            )
             .await
         {
             Ok(receipt) => RelayPeerResponse::LeasedPromptReceiptQueried {

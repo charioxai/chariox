@@ -1004,6 +1004,7 @@ mod receipt_reconciliation {
                 RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id: requested_agent,
                     home_prompt_id: requested_prompt,
+                    ..
                 } if requested_agent == &leased_agent_id && requested_prompt == &prompt_id
             ));
             server_lifecycle_probe.record("receipt_response_send_started", None);
@@ -1481,6 +1482,7 @@ mod receipt_reconciliation {
                 RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id,
                     home_prompt_id,
+                    ..
                 } if leased_agent_id == &listener_leased_agent_id
                     && home_prompt_id == &listener_prompt_id
             ));
@@ -1639,6 +1641,7 @@ mod receipt_reconciliation {
                 RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id: queried_agent_id,
                     home_prompt_id,
+                    ..
                 } if queried_agent_id == &leased_agent_id && home_prompt_id == &prompt_id
             ));
             send_fake_worker_peer_response(
@@ -1699,19 +1702,11 @@ mod receipt_reconciliation {
         );
     }
 
-    /// How the worker answers the home's reconciliation of the original prompt.
-    enum WorkerReceiptAnswer {
-        Rejected(crate::transport::relay_peer::LeasedPromptRejection),
-        /// The worker no longer has the leased agent: a restart or a dropped lease.
-        LeasedAgentGone,
-    }
-
     #[tokio::test]
     async fn rejected_original_worker_receipt_settles_once_and_preserves_queued_successor() {
         rejected_original_worker_receipt_settles_once(
-            WorkerReceiptAnswer::Rejected(
-                crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
-            ),
+            None,
+            crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
             "Install it on that machine.",
         )
         .await;
@@ -1721,28 +1716,31 @@ mod receipt_reconciliation {
     #[tokio::test]
     async fn a_prompt_the_worker_never_received_settles_once_with_its_reason() {
         rejected_original_worker_receipt_settles_once(
-            WorkerReceiptAnswer::Rejected(
-                crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
-            ),
+            None,
+            crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
             "nothing ran. Send it again.",
         )
         .await;
     }
 
-    // Row 787 (live cell F after C): the lost submit went to a binding whose leased agent the
-    // worker no longer has, so no submit of it can ever be admitted. It settles once, like one
-    // the worker never received, instead of staying uncertain for good.
+    // Row 787 (live cell F after C): the worker restarted and lost the leased agent. A relay
+    // error reporting that is not authenticated by the worker, so the prompt stays in
+    // reconciliation; it settles once only on the worker's own encrypted answer.
     #[tokio::test]
-    async fn a_prompt_whose_leased_agent_the_worker_lost_settles_once_with_its_reason() {
+    async fn a_lost_leased_agent_settles_only_on_the_workers_authenticated_answer() {
         rejected_original_worker_receipt_settles_once(
-            WorkerReceiptAnswer::LeasedAgentGone,
+            Some("leased_agent_not_found"),
+            crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
             "nothing ran. Send it again.",
         )
         .await;
     }
 
+    /// `relay_error_first` is a relay error code the first query receives instead of the worker's
+    /// answer; reconciliation retries it and settles on the worker's encrypted rejection.
     async fn rejected_original_worker_receipt_settles_once(
-        answer: WorkerReceiptAnswer,
+        relay_error_first: Option<&'static str>,
+        rejection: crate::transport::relay_peer::LeasedPromptRejection,
         expected_reason: &str,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1765,6 +1763,24 @@ mod receipt_reconciliation {
         let leased_agent_id = fixture.leased_agent_id.clone();
         let prompt_id = fixture.dispatch.prompt_id.clone();
         let server = tokio::spawn(async move {
+            if let Some(code) = relay_error_first {
+                let request = receive_fake_worker_peer_request(
+                    &listener,
+                    &worker_id,
+                    &worker_machine_id,
+                    &worker_public_key,
+                    &worker_private_key,
+                    None,
+                )
+                .await;
+                send_fake_worker_peer_error(
+                    request,
+                    &worker_id,
+                    code,
+                    "leased agent was not found",
+                )
+                .await;
+            }
             let request = receive_fake_worker_peer_request(
                 &listener,
                 &worker_id,
@@ -1779,40 +1795,59 @@ mod receipt_reconciliation {
                 RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id: queried_agent_id,
                     home_prompt_id,
-                } if queried_agent_id == &leased_agent_id && home_prompt_id == &prompt_id
+                    execution_lease_id,
+                } if queried_agent_id == &leased_agent_id
+                    && home_prompt_id == &prompt_id
+                    && execution_lease_id == "lease-receipt-rejected"
             ));
-            match answer {
-                WorkerReceiptAnswer::Rejected(rejection) => {
-                    send_fake_worker_peer_response(
-                        request,
-                        &worker_id,
-                        &worker_private_key,
-                        &home_public_key,
-                        RelayPeerResponse::LeasedPromptReceiptQueried {
-                            receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
-                                home_prompt_id: prompt_id,
-                                worker_provider_run_id: String::new(),
-                                phase:
-                                    crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(rejection),
-                                target_home_prompt_id: None,
-                                execution_lease_id: Some("lease-receipt-rejected".to_string()),
-                            }),
-                        },
-                    )
-                    .await
-                }
-                WorkerReceiptAnswer::LeasedAgentGone => {
-                    send_fake_worker_peer_error(
-                        request,
-                        &worker_id,
-                        "leased_agent_not_found",
-                        "leased agent was not found",
-                    )
-                    .await
-                }
-            }
+            send_fake_worker_peer_response(
+                request,
+                &worker_id,
+                &worker_private_key,
+                &home_public_key,
+                RelayPeerResponse::LeasedPromptReceiptQueried {
+                    receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
+                        home_prompt_id: prompt_id,
+                        worker_provider_run_id: String::new(),
+                        phase:
+                            crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(rejection),
+                        target_home_prompt_id: None,
+                        execution_lease_id: Some("lease-receipt-rejected".to_string()),
+                    }),
+                },
+            )
+            .await;
         });
 
+        if relay_error_first.is_some() {
+            assert!(fixture
+                .runtime
+                .recover_remote_prompt_after_kernel_restart(
+                    &fixture.session_id,
+                    &fixture.agent_id,
+                    Some(crate::session::DurablePromptDeliveryPhase::Dispatching),
+                    None,
+                )
+                .await
+                .expect("a relay error keeps the prompt in reconciliation"));
+            let session = fixture
+                .runtime
+                .owned
+                .session_store
+                .get_session(&fixture.session_id)
+                .expect("home session should remain available");
+            let held = fixture
+                .runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &fixture.agent_id)
+                .expect("a relay error must not settle the uncertain prompt");
+            assert_eq!(held.id(), fixture.dispatch.prompt_id);
+            assert_eq!(
+                held.durable_delivery_phase(),
+                Some(crate::session::DurablePromptDeliveryPhase::Dispatching)
+            );
+        }
         assert!(fixture
             .runtime
             .recover_remote_prompt_after_kernel_restart(
@@ -1925,7 +1960,7 @@ mod receipt_reconciliation {
             .await;
             assert!(matches!(
                 &second.request,
-                RelayPeerRequest::ReconcileLeasedPromptReceipt { leased_agent_id, home_prompt_id }
+                RelayPeerRequest::ReconcileLeasedPromptReceipt { leased_agent_id, home_prompt_id, .. }
                     if leased_agent_id == &expected_leased_agent_id && home_prompt_id == &prompt_id
             ));
             send_fake_worker_peer_response(
@@ -2054,6 +2089,7 @@ mod receipt_reconciliation {
                 RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id,
                     home_prompt_id,
+                    ..
                 } if leased_agent_id == &listener_leased_agent_id
                     && home_prompt_id == &listener_prompt_id
             ));
@@ -2091,6 +2127,7 @@ mod receipt_reconciliation {
                 RelayPeerRequest::ReconcileLeasedPromptReceipt {
                     leased_agent_id,
                     home_prompt_id,
+                    ..
                 } if leased_agent_id == &listener_leased_agent_id
                     && home_prompt_id == &listener_prompt_id
             ));
@@ -2413,6 +2450,7 @@ mod receipt_reconciliation {
                     RelayPeerRequest::ReconcileLeasedPromptReceipt {
                         leased_agent_id,
                         home_prompt_id,
+                        ..
                     } if leased_agent_id == "leased-receipt-query"
                         && home_prompt_id == active_prompt_id
                 ));
