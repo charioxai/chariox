@@ -24,6 +24,31 @@ async fn set_deadline(team: &super::child_finished::Team, agent: &str, deadline_
         .unwrap();
 }
 
+async fn tick_deadline_through_local_cleanup(
+    team: &super::child_finished::Team,
+    run_id: &str,
+    now: u64,
+) {
+    let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match team.runtime.tick_agent_deadlines(now).await {
+            Ok(()) => return,
+            Err(crate::error::DaemonError::PtyCleanup {
+                provider_run_id,
+                message,
+            }) if provider_run_id == run_id
+                && message
+                    == "provider descendants have not exited; ownership retained for retry"
+                && tokio::time::Instant::now() < retry_until =>
+            {
+                // The ticker retains the same reached limit until its provider is reaped.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("deadline cleanup for {run_id} did not settle: {error}"),
+        }
+    }
+}
+
 fn kinds(team: &super::child_finished::Team, agent: &str) -> Vec<String> {
     team.runtime
         .owned
@@ -270,10 +295,12 @@ async fn an_ended_limit_tells_the_parent_without_an_incoming_message() {
         let team = team_with(label, settled, parent_running).await;
         set_deadline(&team, &team.child, crate::session::unix_epoch_ms() - 1).await;
         for _ in 0..2 {
-            team.runtime
-                .tick_agent_deadlines(crate::session::unix_epoch_ms())
-                .await
-                .unwrap();
+            tick_deadline_through_local_cleanup(
+                &team,
+                &team.child_run,
+                crate::session::unix_epoch_ms(),
+            )
+            .await;
         }
         assert_eq!(
             kinds(&team, &team.parent)
@@ -292,12 +319,18 @@ async fn an_ended_limit_tells_the_parent_without_an_incoming_message() {
 #[tokio::test]
 async fn an_ended_limit_without_a_parent_tells_no_agent_and_raises_no_card() {
     let team = team_with("deadline-orphan-notice", None, true).await;
+    let parent_run = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&team.room, &team.parent)
+        .expect("the running parent has its provider")
+        .id()
+        .to_string();
     set_deadline(&team, &team.parent, crate::session::unix_epoch_ms() - 1).await;
     for _ in 0..2 {
-        team.runtime
-            .tick_agent_deadlines(crate::session::unix_epoch_ms())
-            .await
-            .unwrap();
+        tick_deadline_through_local_cleanup(&team, &parent_run, crate::session::unix_epoch_ms())
+            .await;
     }
     let store = &team.runtime.owned.durable_state_store;
     assert!(
@@ -619,10 +652,8 @@ async fn taxonomy_actual_deadline_transition_is_a_tree_warning_and_pane_status_w
     let deadline = crate::session::unix_epoch_ms() + 30;
     set_deadline(&team, &team.child, deadline).await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-    team.runtime
-        .tick_agent_deadlines(crate::session::unix_epoch_ms())
-        .await
-        .unwrap();
+    tick_deadline_through_local_cleanup(&team, &team.child_run, crate::session::unix_epoch_ms())
+        .await;
     let session = team
         .runtime
         .owned

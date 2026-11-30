@@ -452,9 +452,13 @@ fn mp08_mp10_mp11_leased_reused_run_preserves_unmeasured_rejection() {
             "only the first turn is measured"
         );
     }
-    RemoteLeaseRuntime::new(&mut app)
-        .destroy_leased_agent(&leased.id)
-        .unwrap();
+    settle_exact_leased_fixture_cleanup(
+        &mut app,
+        &leased,
+        first_run
+            .as_deref()
+            .expect("the measured turn launched its worker run"),
+    );
 }
 
 #[test]
@@ -547,9 +551,7 @@ fn mp08_mp10_mp11_replay_accepted_receipt_binds_worker_prompt_usage() {
         Some(measured),
         "replay-accepted receipt keeps the measured worker turn"
     );
-    RemoteLeaseRuntime::new(&mut app)
-        .destroy_leased_agent(&leased.id)
-        .unwrap();
+    settle_exact_leased_fixture_cleanup(&mut app, &leased, &run_id);
 }
 
 #[test]
@@ -1516,7 +1518,5 @@ fn a_ready_later_settled_home_turn_repairs_while_the_earlier_turn_stays_unavaila
         home.agents.get_agent(agent.id()).unwrap().model(),
         Some(selected.model())
     );
-    RemoteLeaseRuntime::new(&mut worker)
-        .destroy_leased_agent(&leased.id)
-        .unwrap();
+    settle_exact_leased_fixture_cleanup(&mut worker, &leased, &run_id);
 }

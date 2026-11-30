@@ -2073,6 +2073,41 @@ fn unscoped_completion_matches_prompt(prompt: &PromptQueueItem) -> bool {
 }
 
 #[cfg(test)]
+fn settle_exact_leased_fixture_cleanup(
+    app: &mut crate::app::DaemonApp,
+    leased: &LeasedAgent,
+    provider_run_id: &str,
+) {
+    let run = app.providers.get_run(provider_run_id).unwrap();
+    assert_eq!(run.session_id(), leased.backing_session_id);
+    assert_eq!(
+        run.agent_instance_id(),
+        Some(leased.backing_agent_id.as_str())
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match RemoteLeaseRuntime::new(app).destroy_leased_agent(&leased.id) {
+            Ok(()) => break,
+            Err(DaemonError::AgentWorkerCleanup { agent_id, source })
+                if agent_id == leased.id
+                    && matches!(source.as_ref(), DaemonError::PtyCleanup {
+                        provider_run_id: pending_run, message
+                    } if pending_run == provider_run_id
+                        && message == "provider descendants have not exited; ownership retained for retry")
+                    && std::time::Instant::now() < deadline =>
+            {
+                // The same lease and its exact process witnesses remain owned until cleanup ends.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => panic!("the exact leased worker cleanup must complete: {result:?}"),
+        }
+    }
+    assert!(RemoteLeaseRuntime::new(app)
+        .leased_agent_snapshot_for_test(&leased.id)
+        .is_none());
+}
+
+#[cfg(test)]
 mod explicit_completion_tests {
     use super::*;
     use crate::config::DaemonConfig;
@@ -2365,9 +2400,7 @@ mod explicit_completion_tests {
                 "ordinary polling still deduplicates completion"
             );
         }
-        RemoteLeaseRuntime::new(&mut app)
-            .destroy_leased_agent(&leased.id)
-            .unwrap();
+        settle_exact_leased_fixture_cleanup(&mut app, &leased, &run_id);
     }
 
     #[test]
@@ -2536,9 +2569,7 @@ mod explicit_completion_tests {
             assert_eq!(recovery.turn_accounting_model(), None, "{receipt_case}");
             assert_eq!(recovery.usage().turn_accounting, None, "{receipt_case}");
             assert_eq!(recovery.usage().accounting, None, "{receipt_case}");
-            RemoteLeaseRuntime::new(&mut app)
-                .destroy_leased_agent(&leased.id)
-                .unwrap();
+            settle_exact_leased_fixture_cleanup(&mut app, &leased, &predecessor);
         }
     }
 
