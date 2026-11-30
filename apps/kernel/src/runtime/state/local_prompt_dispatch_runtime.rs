@@ -1079,8 +1079,7 @@ impl KernelRuntimeState {
             && !dispatch.steering
             && crate::hot_reload::refused_for_reload(&error)
         {
-            self.hold_prompt_refused_for_reload(&dispatch);
-            return Ok(());
+            return self.hold_prompt_refused_for_reload(&dispatch);
         }
         if dispatch_owns_active_prompt
             && matches!(&error, DaemonError::ProviderProtocol { message, .. }

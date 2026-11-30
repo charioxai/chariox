@@ -118,20 +118,60 @@ async fn a_turn_ending_while_a_reload_holds_admission_keeps_the_queued_prompt() 
     assert!(!crate::hot_reload::held_for_reload_for_tests().contains(&held));
 }
 
+/// A queued prompt promoted on the deferred path, whose submit a reload's closed admission
+/// refused: still the agent's active turn, held for the reload's outcome.
+struct RefusedByAReload {
+    _worktree: crate::test_support::TestWorktree,
+    config: crate::config::DaemonConfig,
+    runtime: super::KernelRuntimeState,
+    session_id: String,
+    agent_id: String,
+    provider_run_id: String,
+    queued: crate::session::PromptQueueItem,
+    reload: crate::hot_reload::ReloadAdmissionClosedForTests,
+}
+
+impl RefusedByAReload {
+    fn active_prompt(&self) -> Option<crate::session::PromptQueueItem> {
+        active_prompt(&self.runtime, &self.session_id, &self.agent_id)
+    }
+}
+
+fn active_prompt(
+    runtime: &super::KernelRuntimeState,
+    session_id: &str,
+    agent_id: &str,
+) -> Option<crate::session::PromptQueueItem> {
+    runtime.owned.prompt_state_owner.active_prompt_for_agent(
+        &runtime
+            .owned
+            .session_store
+            .get_session(session_id)
+            .expect("session state should exist"),
+        agent_id,
+    )
+}
+
 /// The deferred path: a queued prompt carrying inbox wakes is promoted on a structured run and
 /// submitted after the completion returns, without the admission it was promoted under. A reload
-/// that closes admission in between refuses the submit; the prompt stays the agent's active turn
-/// and is submitted when the reload opens admission again.
-#[tokio::test]
-async fn a_promoted_prompt_whose_submit_a_reload_refused_is_submitted_after_admission_reopens() {
+/// that closes admission in between refuses the submit, and the settlement fails the dispatch as
+/// it does after any deferred submit.
+async fn a_promoted_prompt_whose_submit_a_reload_refused(name: &str) -> RefusedByAReload {
     use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};
     use crate::session::{PromptQueueItem, PromptStatus, PromptSubmissionOutcome};
-    let worktree = crate::test_support::TestWorktree::new("prompt-reload-refused-submit");
-    let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
-        .expect("daemon bootstrap should succeed");
-    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+    let worktree = crate::test_support::TestWorktree::new(name);
+    let config = crate::config::DaemonConfig::for_tests();
+    let mut app =
+        crate::app::DaemonApp::bootstrap(config.clone()).expect("daemon bootstrap should succeed");
+    let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
         .expect("session should be created");
+    let agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                .with_worktree(worktree.path().to_string_lossy().as_ref()),
+        )
+        .expect("agent should be created");
     let attachment = crate::app::KernelSessionService::new(&mut app)
         .attach(crate::attachment::AttachRequest::new(
             session.id(),
@@ -223,47 +263,125 @@ async fn a_promoted_prompt_whose_submit_a_reload_refused_is_submitted_after_admi
     };
     assert_eq!(dispatch.prompt_id, queued.id());
 
-    // The reload closes admission between the promotion and the submit; the settlement then
-    // submits as it does after any completion.
+    // The reload closes admission between the promotion and the submit.
     let reload = crate::hot_reload::ReloadAdmissionClosedForTests::new();
     let refused = runtime
         .enqueue_prompt_dispatch_after_liveness(&dispatch, &runtime.owned)
         .await
         .expect_err("the closed admission refuses the submit");
     assert!(crate::hot_reload::refused_for_reload(&refused), "{refused}");
-    // As the settlement does after a deferred submit fails.
-    let _ = runtime
-        .fail_prompt_dispatch(dispatch.clone(), refused)
-        .await;
-    let active_prompt = || {
-        runtime.owned.prompt_state_owner.active_prompt_for_agent(
-            &runtime
-                .owned
-                .session_store
-                .get_session(session.id())
-                .expect("session state should exist"),
-            agent.id(),
-        )
-    };
-    let held_prompt = active_prompt().expect("the promoted prompt is not cancelled");
-    assert_eq!(held_prompt.id(), queued.id());
-    assert_eq!(
-        held_prompt.durable_delivery_phase(),
-        Some(crate::session::DurablePromptDeliveryPhase::Dispatching),
-        "a successor's restart recovery dispatches it"
-    );
-    let held = crate::hot_reload::HeldForReload {
+    runtime
+        .fail_prompt_dispatch(dispatch, refused)
+        .await
+        .expect("the refused prompt is held");
+    RefusedByAReload {
+        _worktree: worktree,
+        config,
+        runtime,
         session_id: session.id().to_string(),
         agent_id: agent.id().to_string(),
-        refused_prompt_id: Some(queued.id().to_string()),
+        provider_run_id: provider_run.id().to_string(),
+        queued,
+        reload,
+    }
+}
+
+/// The prompt stays the agent's active turn and is submitted when the reload opens admission
+/// again.
+#[tokio::test]
+async fn a_promoted_prompt_whose_submit_a_reload_refused_is_submitted_after_admission_reopens() {
+    let refused =
+        a_promoted_prompt_whose_submit_a_reload_refused("prompt-reload-refused-submit").await;
+    let queued_id = refused.queued.id().to_string();
+    let held_prompt = refused
+        .active_prompt()
+        .expect("the promoted prompt is not cancelled");
+    assert_eq!(held_prompt.id(), queued_id);
+    assert_eq!(
+        held_prompt.durable_delivery_phase(),
+        Some(crate::session::DurablePromptDeliveryPhase::Accepted),
+        "the provider never received it: a successor's restart recovery submits it"
+    );
+    let held = crate::hot_reload::HeldForReload {
+        session_id: refused.session_id.clone(),
+        agent_id: refused.agent_id.clone(),
+        refused_prompt_id: Some(queued_id.clone()),
     };
     assert!(crate::hot_reload::held_for_reload_for_tests().contains(&held));
 
     // The reload opens admission again: the held prompt reaches the provider.
-    drop(reload);
+    drop(refused.reload);
+    let runtime = &refused.runtime;
     let submitted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if let Some(job) = runtime
+                .owned
+                .provider_store
+                .drain_finished_structured_prompt_submit_jobs()
+                .into_iter()
+                .find(|job| job.prompt_id == queued_id)
+            {
+                break job;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the held prompt is submitted after admission reopens");
+    assert_eq!(submitted.provider_run_id, refused.provider_run_id);
+    assert!(submitted.result.is_ok());
+    assert_eq!(
+        active_prompt(runtime, &refused.session_id, &refused.agent_id)
+            .map(|prompt| prompt.id().to_string()),
+        Some(queued_id)
+    );
+}
+
+/// The reload commits instead: this kernel ends, the provider holds no turn to hand over, and the
+/// next kernel's restart recovery submits the person's message itself, not a continuation of a
+/// submit that never happened.
+#[tokio::test]
+async fn a_promoted_prompt_whose_submit_a_committed_reload_refused_reaches_the_next_kernel() {
+    let refused =
+        a_promoted_prompt_whose_submit_a_reload_refused("prompt-reload-committed-submit").await;
+    let RefusedByAReload {
+        _worktree,
+        config,
+        runtime,
+        session_id,
+        agent_id,
+        queued,
+        reload,
+        ..
+    } = refused;
+    reload.commit();
+    drop(runtime);
+    // The old kernel's tasks end before it lets go of the durable state.
+    let mut starts = 0;
+    let app = loop {
+        match crate::app::DaemonApp::bootstrap(config.clone()) {
+            Ok(app) => break app,
+            Err(error) if starts < 200 => {
+                starts += 1;
+                tracing::debug!(%error, "the old kernel still holds the durable state");
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!("the next kernel starts: {error:?}"),
+        }
+    };
+    let successor =
+        super::super::provider_launch_owned_state::owned_runtime_state(&Arc::new(Mutex::new(app)))
+            .await;
+
+    let summary = successor.recover_durable_runtime_after_restart().await;
+
+    assert_eq!(summary.accepted_local_redispatched, 1, "{summary:?}");
+    assert_eq!(summary.uncertain_original_redispatched, 0, "{summary:?}");
+    assert_eq!(summary.provider_continuations_dispatched, 0, "{summary:?}");
+    assert_eq!(summary.failed_reconciliations, 0, "{summary:?}");
+    let submitted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(job) = successor
                 .owned
                 .provider_store
                 .drain_finished_structured_prompt_submit_jobs()
@@ -276,11 +394,10 @@ async fn a_promoted_prompt_whose_submit_a_reload_refused_is_submitted_after_admi
         }
     })
     .await
-    .expect("the held prompt is submitted after admission reopens");
-    assert_eq!(submitted.provider_run_id, provider_run.id());
-    assert!(submitted.result.is_ok());
-    assert_eq!(
-        active_prompt().map(|prompt| prompt.id().to_string()),
-        Some(queued.id().to_string())
-    );
+    .expect("the next kernel submits the person's message");
+    assert!(submitted.result.is_ok(), "{:?}", submitted.result);
+    let turn = active_prompt(&successor, &session_id, &agent_id)
+        .expect("the person's message is the agent's turn");
+    assert_eq!(turn.id(), queued.id());
+    assert_eq!(turn.prompt(), "the message queued with a wake");
 }
