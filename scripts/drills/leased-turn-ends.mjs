@@ -45,9 +45,15 @@ const idle = async agent => {
   const state = await turnState(agent)
   return !state?.active_prompt && !state?.queued_prompts?.length
 }
-const outputsWith = async (agent, marker) => {
-  const outline = await a.rpc(getSessionHistoryOutlineRequest(room.id, [agent], 200, null, true))
-  return JSON.stringify(outline).split(marker).length - 1
+const homeHistory = sql => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", `${a.dir}/chariox/history/operational.db`, sql]).toString() || "[]")
+// The exact prompt a marker was sent in, its replies, and its terminal events at home.
+const turnRecord = marker => {
+  const [prompt] = homeHistory(`SELECT turn_id FROM public_history WHERE kind='user_prompt' AND text LIKE '%${marker}%'`)
+  if (!prompt) return { promptId: null, replies: 0, settlements: 0 }
+  const promptId = prompt.turn_id
+  const [{ replies }] = homeHistory(`SELECT COUNT(*) AS replies FROM public_history WHERE kind='provider_output' AND turn_id='${promptId}' AND text LIKE '%${marker}%'`)
+  const [{ settlements }] = homeHistory(`SELECT COUNT(*) AS settlements FROM history_events WHERE prompt_id='${promptId}' AND metadata_text LIKE '%"prompt_settled_at_ms"%'`)
+  return { promptId, replies, settlements }
 }
 const send = text => a.rpc(submitPromptRequest(room.id, room.attachment, placed.id, text, []))
 
@@ -58,14 +64,18 @@ const placed = (await a.rpc({ SpawnAgent: {
 } })).AgentSpawned.agent
 record("placed-agent", { id: placed.id, worker: b.status.daemon_id })
 
+// Waits for the turn to end at home, then counts again a little later so a second end shows.
 async function endsOnce(label, marker, timeout) {
   const started = Date.now()
   await until(() => idle(placed.id), `${label} ends at home`, timeout)
-  const ended = Date.now()
-  const outputs = await outputsWith(placed.id, marker)
-  record(`${label}-ended`, { ms: ended - started, outputs })
-  return { ms: ended - started, outputs }
+  const ms = Date.now() - started
+  await until(() => turnRecord(marker).settlements >= 1, `${label} settles at home`, 30000)
+  await new Promise(r => setTimeout(r, 10000))
+  const turn = turnRecord(marker)
+  record(`${label}-ended`, { ms, ...turn })
+  return { ms, ...turn }
 }
+const settledOnceWith = (turn, replies) => turn.settlements === 1 && turn.replies === replies
 
 try {
   if (cells.includes("D")) {
@@ -75,7 +85,7 @@ try {
       await send(`Reply with exactly ${marker} as your final answer. Do not use tools.`)
       turns.push({ n, marker, ...(await endsOnce(`D${n}`, marker, 240000)) })
     }
-    results.D = { pass: turns.every(t => t.outputs >= 1), turns }
+    results.D = { pass: turns.length === backToBack && turns.every(t => settledOnceWith(t, 1)), turns }
     save("cell-D.json", results.D)
   }
   if (cells.includes("A")) {
@@ -90,25 +100,25 @@ try {
     relay.restart()
     record("relay-restarted")
     results.A = { runningWhileCut, ...(await endsOnce("A", marker, 300000)) }
-    results.A.pass = results.A.outputs >= 1
+    results.A.pass = results.A.runningWhileCut && settledOnceWith(results.A, 1)
     save("cell-A.json", results.A)
   }
   if (cells.includes("B")) {
     const marker = `turn-end-b-${Date.now()}`
+    await send(`Run the shell command \`sleep 20\`, then reply with exactly ${marker} as your final answer.`)
+    await until(async () => (await turnState(placed.id))?.active_prompt, "cell B turn is running", 60000)
+    // The worker has the turn before the cut, so this exercises the drain, not the submit.
+    await new Promise(r => setTimeout(r, 8000))
+    // A relay restart makes home look the worker up again through Cloud, which fails first.
+    await relay.stop()
     cloudFailures = [
       { code: 500, body: { error: { code: "internal_error", message: "drill outage" } } },
       { code: 500, body: { error: { code: "internal_error", message: "drill outage" } } },
       { code: 429, body: { error: { code: "rate_limited", message: "Rate limit exceeded, retry in 3 seconds" } } },
     ]
-    await send(`Run the shell command \`sleep 20\`, then reply with exactly ${marker} as your final answer.`)
-    await until(async () => (await turnState(placed.id))?.active_prompt, "cell B turn is running", 60000)
-    // The worker has the turn before the cut, so this exercises the drain, not the submit.
-    await new Promise(r => setTimeout(r, 8000))
-    // A relay restart makes home look the worker up again through Cloud.
-    await relay.stop()
     relay.restart()
-    results.B = { cloudFailuresLeft: cloudFailures?.length ?? 0, ...(await endsOnce("B", marker, 300000)) }
-    results.B.pass = results.B.outputs >= 1
+    results.B = { ...(await endsOnce("B", marker, 300000)), cloudFailuresLeft: cloudFailures?.length ?? 0 }
+    results.B.pass = results.B.cloudFailuresLeft === 0 && settledOnceWith(results.B, 1)
     save("cell-B.json", results.B)
   }
   if (cells.includes("C")) {
@@ -120,9 +130,10 @@ try {
     const ended = await endsOnce("C", marker, 600000)
     const outline = JSON.stringify(await a.rpc(getSessionHistoryOutlineRequest(room.id, [placed.id], 200, null, true)))
     // Either the reply arrived, or the turn ended with a typed reason for the person.
-    const answered = outline.split(marker).length - 1 >= 2
-    results.C = { ...ended, answered, outcome: (outline.match(/"reason":"([^"]{0,200})/) ?? [])[1] ?? null }
-    results.C.pass = answered || results.C.outcome !== null
+    const outcome = (outline.match(/lost this turn after accepting it[^"]{0,160}/) ?? [])[0] ?? null
+    results.C = { ...ended, outcome }
+    // The reply arrived once, or the turn ended once with the worker-lost reason.
+    results.C.pass = settledOnceWith(ended, 1) || (settledOnceWith(ended, 0) && outcome !== null)
     save("cell-C.json", results.C)
   }
   if (cells.includes("F")) {
@@ -144,12 +155,12 @@ try {
     results.F = { ...ended, reason, workerRuns: workerHistory.length }
     // If the worker did get the prompt, the cut came too late and the cell did not exercise the lost submit.
     results.F.exercised = workerHistory.length === 0
-    results.F.pass = results.F.exercised ? reason && ended.outputs === 1 : null
+    results.F.pass = results.F.exercised && reason && settledOnceWith(ended, 0)
     save("cell-F.json", results.F)
   }
   save("tasks-home.json", drill.query(`SELECT * FROM agent_tasks WHERE agent_id='${placed.id}'`))
   save("results.json", results)
-  for (const [cell, result] of Object.entries(results)) assert(result.pass !== false, `cell ${cell} failed: ${JSON.stringify(result)}`)
+  for (const cell of cells) assert(results[cell]?.pass === true, `cell ${cell} failed: ${JSON.stringify(results[cell])}`)
   record("all-cells-pass", { cells })
 } finally {
   // The kernels' own logs go with their state; keep them as evidence.
