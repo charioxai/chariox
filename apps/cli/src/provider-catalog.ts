@@ -33,7 +33,7 @@ export type CatalogModelOption = {
   variants: string[]
 }
 
-export const BACKEND_PROVIDER_IDS = ["opencode", "codex", "claude-headless", "claude-p"] as const
+export const BACKEND_PROVIDER_IDS = ["opencode", "codex", "claude-headless", "claude-p", "antigravity"] as const
 
 export type BackendProviderId = typeof BACKEND_PROVIDER_IDS[number]
 
@@ -58,6 +58,8 @@ export function backendProviderLabel(providerId: BackendProviderId) {
       return "Claude -p"
     case "opencode":
       return "OpenCode"
+    case "antigravity":
+      return "Antigravity"
   }
 }
 
@@ -242,9 +244,13 @@ function providerBelongsToBackend(
   if (backendProviderId === "claude-p") {
     return providerId === "claude-p" || providerId === "claude"
   }
+  if (backendProviderId === "antigravity") {
+    return providerId === "antigravity"
+  }
   return providerId !== "codex"
     && providerId !== "claude"
     && providerId !== "claude-headless"
     && providerId !== "claude-p"
+    && providerId !== "antigravity"
     && providerId !== "dev-stub"
 }

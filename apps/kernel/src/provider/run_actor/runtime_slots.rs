@@ -3,14 +3,16 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::DaemonError;
 use crate::provider::opencode_runtime::OpenCodeRuntimeState;
-use crate::provider::{ClaudeRuntimeState, CodexRuntimeState};
+use crate::provider::{AntigravityRuntimeState, ClaudeRuntimeState, CodexRuntimeState};
 
+pub(super) type AntigravityRuntimeSlot = Arc<Mutex<Option<AntigravityRuntimeState>>>;
 pub(super) type ClaudeRuntimeSlot = Arc<Mutex<Option<ClaudeRuntimeState>>>;
 pub(super) type CodexRuntimeSlot = Arc<Mutex<Option<CodexRuntimeState>>>;
 pub(super) type OpenCodeRuntimeSlot = Arc<Mutex<Option<OpenCodeRuntimeState>>>;
 
 #[derive(Clone, Default)]
 pub(super) struct ProviderRunRuntimeRegistry {
+    antigravity_runs: Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
     claude_runs: Arc<Mutex<BTreeMap<String, ClaudeRuntimeSlot>>>,
     claude_processes:
         Arc<Mutex<BTreeMap<String, crate::runtime::kernel_access::process::ProcessIdentitySlot>>>,
@@ -75,7 +77,32 @@ impl ProviderRunRuntimeRegistry {
             .insert(run_id, Arc::new(Mutex::new(Some(state))));
     }
 
+    pub(super) fn insert_antigravity_runtime(
+        &self,
+        run_id: String,
+        state: AntigravityRuntimeState,
+    ) {
+        self.clear_tombstone(&run_id);
+        self.antigravity_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id, Arc::new(Mutex::new(Some(state))));
+    }
+
     pub(super) fn state_bound(&self, run_id: &str) -> bool {
+        if self
+            .antigravity_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .is_some_and(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+            })
+        {
+            return true;
+        }
         if self
             .claude_runs
             .lock()
@@ -147,6 +174,7 @@ impl ProviderRunRuntimeRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(run_id);
         clear_runtime_state(
+            &self.antigravity_runs,
             &self.claude_runs,
             &self.codex_runs,
             &self.opencode_runs,
@@ -195,6 +223,13 @@ impl ProviderRunRuntimeRegistry {
         take_opencode_runtime(&self.opencode_runs, run_id)
     }
 
+    pub(super) fn take_antigravity_runtime(
+        &self,
+        run_id: &str,
+    ) -> Result<(AntigravityRuntimeSlot, AntigravityRuntimeState), DaemonError> {
+        take_antigravity_runtime(&self.antigravity_runs, run_id)
+    }
+
     pub(super) fn opencode_slot(&self, run_id: &str) -> Result<OpenCodeRuntimeSlot, DaemonError> {
         opencode_slot(&self.opencode_runs, run_id)
     }
@@ -236,6 +271,10 @@ impl ProviderRunRuntimeRegistry {
         runtime_slot_missing_or_empty_opencode(&self.opencode_runs, run_id)
     }
 
+    pub(super) fn runtime_slot_missing_or_empty_antigravity(&self, run_id: &str) -> bool {
+        runtime_slot_missing_or_empty_antigravity(&self.antigravity_runs, run_id)
+    }
+
     pub(super) fn restore_claude_runtime_if_live(
         &self,
         run_id: &str,
@@ -269,12 +308,28 @@ impl ProviderRunRuntimeRegistry {
         );
     }
 
+    pub(super) fn restore_antigravity_runtime_if_live(
+        &self,
+        run_id: &str,
+        slot: &AntigravityRuntimeSlot,
+        state: AntigravityRuntimeState,
+    ) {
+        restore_antigravity_runtime_if_live(
+            &self.antigravity_runs,
+            &self.cleared_runs,
+            run_id,
+            slot,
+            state,
+        );
+    }
+
     /// Runs a command holds right now, so a hot reload cannot hand their turns
     /// over yet: a command takes the runtime out of its slot while it works and
     /// puts it back when done.
     pub(super) fn busy_runs(&self) -> Vec<String> {
         let mut runs = busy_slot_runs(&self.claude_runs);
         runs.extend(busy_slot_runs(&self.codex_runs));
+        runs.extend(busy_slot_runs(&self.antigravity_runs));
         runs
     }
 
@@ -492,6 +547,66 @@ pub(super) fn restore_opencode_runtime_if_live(
     }
 }
 
+fn antigravity_slot(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    run_id: &str,
+) -> Result<AntigravityRuntimeSlot, DaemonError> {
+    antigravity_runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(run_id)
+        .cloned()
+        .ok_or_else(|| DaemonError::ProviderProtocol {
+            provider_run_id: run_id.to_string(),
+            operation: "antigravity_session_missing",
+            message: "no Antigravity session is bound to this provider run".to_string(),
+        })
+}
+
+pub(super) fn take_antigravity_runtime(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    run_id: &str,
+) -> Result<(AntigravityRuntimeSlot, AntigravityRuntimeState), DaemonError> {
+    let slot = antigravity_slot(antigravity_runs, run_id)?;
+    let state = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .ok_or_else(|| DaemonError::ProviderProtocol {
+            provider_run_id: run_id.to_string(),
+            operation: "antigravity_session_missing",
+            message: "no Antigravity session is bound to this provider run".to_string(),
+        })?;
+    Ok((slot, state))
+}
+
+pub(super) fn runtime_slot_missing_or_empty_antigravity(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    run_id: &str,
+) -> bool {
+    match antigravity_slot(antigravity_runs, run_id) {
+        Ok(slot) => slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none(),
+        Err(_) => true,
+    }
+}
+
+pub(super) fn restore_antigravity_runtime_if_live(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    cleared_runs: &Arc<Mutex<BTreeSet<String>>>,
+    run_id: &str,
+    slot: &AntigravityRuntimeSlot,
+    state: AntigravityRuntimeState,
+) {
+    if runtime_should_restore(cleared_runs, antigravity_runs, run_id, slot) {
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+    }
+}
+
 #[allow(
     clippy::type_complexity,
     reason = "Keep the explicit runtime_should_restore state or return type at the existing boundary"
@@ -516,12 +631,23 @@ pub(super) fn runtime_should_restore<T>(
 }
 
 pub(super) fn clear_runtime_state(
+    antigravity_runs: &Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
     claude_runs: &Arc<Mutex<BTreeMap<String, ClaudeRuntimeSlot>>>,
     codex_runs: &Arc<Mutex<BTreeMap<String, CodexRuntimeSlot>>>,
     opencode_runs: &Arc<Mutex<BTreeMap<String, OpenCodeRuntimeSlot>>>,
     run_id: &str,
     stop_opencode: bool,
 ) {
+    if let Some(slot) = antigravity_runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(run_id)
+    {
+        let _ = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
     if let Some(slot) = claude_runs
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

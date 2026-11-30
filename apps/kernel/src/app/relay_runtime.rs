@@ -16,7 +16,7 @@ impl DaemonApp {
             .map(|account| {
                 let copyable = account.auth_state
                     == crate::account_profile::ProviderAccountAuthState::Authenticated
-                    && (matches!(account.provider.as_str(), "codex" | "opencode")
+                    && (matches!(account.provider.as_str(), "codex" | "opencode" | "antigravity")
                         || (account.provider == "claude"
                             && self
                                 .provider_account_profiles

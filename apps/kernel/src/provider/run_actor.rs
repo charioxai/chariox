@@ -190,6 +190,16 @@ impl ProviderRunActorMailbox {
         self.runtime_registry.insert_opencode_runtime(run_id, state);
     }
 
+    pub(crate) fn insert_antigravity_runtime(
+        &self,
+        run_id: String,
+        state: crate::provider::AntigravityRuntimeState,
+    ) {
+        state.bind_output_ready(run_id.clone(), self.output_ready_signal.clone());
+        self.runtime_registry
+            .insert_antigravity_runtime(run_id, state);
+    }
+
     /// Whether any run still has an output poll queued or running: its result
     /// is not yet there to apply.
     pub(crate) fn any_output_poll_in_flight(&self) -> bool {

@@ -422,6 +422,7 @@ pub(super) fn context_force_excluded_path(path: &str) -> bool {
             ".codex"
                 | ".opencode"
                 | ".claude"
+                | ".gemini"
                 | ".cursor"
                 | "node_modules"
                 | "target"

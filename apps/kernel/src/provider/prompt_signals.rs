@@ -125,7 +125,7 @@ pub(crate) fn classify_provider_terminal_failure_text(
     adapter_key: &str,
     text: &str,
 ) -> Option<String> {
-    if !matches!(adapter_key, "claude" | "codex" | "opencode") {
+    if !matches!(adapter_key, "claude" | "codex" | "opencode" | "antigravity") {
         return None;
     }
     if super::renewal_failure::renewal_failed(adapter_key, text) {
@@ -231,6 +231,7 @@ fn provider_normalized_text_has_error_frame(normalized: &str) -> bool {
             || line.starts_with("codex error")
             || line.starts_with("opencode error")
             || line.starts_with("claude error")
+            || line.starts_with("antigravity error")
             || (line.starts_with('{')
                 && (line.contains("\"error\"") || line.contains("\"type\":\"error\"")))
     })
@@ -292,7 +293,9 @@ pub(crate) fn classify_provider_substitutable_failure_text(
         .unwrap_or(detail);
     let normalized = detail.to_lowercase();
     let substitutable = match adapter_key {
-        "codex" | "opencode" => provider_normalized_text_reports_resource_limit(&normalized),
+        "codex" | "opencode" | "antigravity" => {
+            provider_normalized_text_reports_resource_limit(&normalized)
+        }
         "claude" => {
             claude_normalized_text_reports_resource_limit_dialog(&normalized)
                 || normalized.starts_with("claude stopfailure [rate_limit]: ")
@@ -317,7 +320,12 @@ pub(crate) fn provider_coded_failure_text(provider: &str, code: &str, message: &
 }
 
 pub(super) fn split_coded_failure(detail: &str) -> Option<(&str, &str, Option<bool>)> {
-    ["Codex error [", "Claude StopFailure [", "OpenCode error ["]
+    [
+        "Codex error [",
+        "Claude StopFailure [",
+        "OpenCode error [",
+        "Antigravity error [",
+    ]
         .into_iter()
         .find_map(|prefix| {
             let (info, message) = detail.strip_prefix(prefix)?.split_once("]: ")?;

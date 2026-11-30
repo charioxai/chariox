@@ -106,6 +106,8 @@ pub fn project_environment_protected_name(name: &str) -> bool {
                 | "CODEX_HOME"
                 | "CLAUDE_CONFIG_DIR"
                 | "OPENCODE_CONFIG_DIR"
+                | "CHARIOX_ANTIGRAVITY_GEMINI_DIR"
+                | "GEMINI_HOME"
                 | "XDG_CONFIG_HOME"
                 | "XDG_DATA_HOME"
                 | "XDG_STATE_HOME"

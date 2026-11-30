@@ -1,7 +1,7 @@
 //! MP-08/MP-10/MP-11: classify official provider failures, never assistant prose.
 
 pub(crate) fn renewal_failed(provider: &str, error: &str) -> bool {
-    if !matches!(provider, "codex" | "claude" | "opencode") {
+    if !matches!(provider, "codex" | "claude" | "opencode" | "antigravity") {
         return false;
     }
     let error = error.to_ascii_lowercase();

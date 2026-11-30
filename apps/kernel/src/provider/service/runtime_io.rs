@@ -7,6 +7,9 @@ use crate::provider::{
 };
 
 use super::super::{
+    antigravity_runtime::{
+        initialize_antigravity_runtime, AntigravityRunSelection, AntigravityRuntimeBinding,
+    },
     claude_runtime::{
         initialize_claude_runtime_with_credentials, ClaudeRunSelection, ClaudeRuntimeBinding,
     },
@@ -20,6 +23,7 @@ use super::ProviderProcessService;
     reason = "Preserve the existing ProviderRuntimeBinding typed actor payload layout"
 )]
 pub(crate) enum ProviderRuntimeBinding {
+    Antigravity(AntigravityRuntimeBinding),
     Claude(ClaudeRuntimeBinding),
     Codex(CodexRuntimeBinding),
     OpenCode(OpenCodeRuntimeBinding),
@@ -110,6 +114,11 @@ impl ProviderProcessService {
                 .map(ProviderRuntimeBinding::Codex)
                 .map(Some);
         }
+        if run.adapter_key() == "antigravity" {
+            return initialize_antigravity_runtime(run)
+                .map(ProviderRuntimeBinding::Antigravity)
+                .map(Some);
+        }
         if run.adapter_key() == "claude"
             && run.client_interface().is_chariox()
             && !crate::provider::provider_run_uses_claude_native_bridge(run)
@@ -132,6 +141,16 @@ impl ProviderProcessService {
         binding: ProviderRuntimeBinding,
     ) -> Result<(), DaemonError> {
         match binding {
+            ProviderRuntimeBinding::Antigravity(binding) => {
+                let session_id = binding.state.session_id().map(str::to_string);
+                self.run_actor_mailbox
+                    .insert_antigravity_runtime(run_id.to_string(), binding.state);
+                if let Some(session_id) = session_id {
+                    self.get_run_mut(run_id)?
+                        .set_provider_session_id(Some(session_id));
+                }
+                self.apply_antigravity_run_selection(run_id, binding.selection)?;
+            }
             ProviderRuntimeBinding::Claude(mut binding) => {
                 binding
                     .state
@@ -691,6 +710,29 @@ impl ProviderProcessService {
         let run = self.get_run_mut(provider_run_id)?;
         if let Some(model) = selection.model {
             let model = normalize_claude_selection_model(&model);
+            if run.model() != model {
+                run.set_model(model);
+            }
+        }
+        if let Some(variant) = selection.variant {
+            if run.variant() != Some(variant.as_str()) {
+                run.set_variant(Some(variant));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_antigravity_run_selection(
+        &mut self,
+        provider_run_id: &str,
+        selection: AntigravityRunSelection,
+    ) -> Result<(), DaemonError> {
+        let run = self.get_run_mut(provider_run_id)?;
+        if let Some(model) = selection.model {
+            let model = model
+                .strip_prefix("antigravity/")
+                .unwrap_or(model.as_str())
+                .to_string();
             if run.model() != model {
                 run.set_model(model);
             }

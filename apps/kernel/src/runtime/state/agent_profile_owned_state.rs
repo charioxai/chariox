@@ -151,7 +151,9 @@ impl KernelRuntimeOwnedState {
             agent.provider_account_profile()
         });
         let target_account_profile = if crate::provider::canonical_provider_family(&target_provider)
-            .is_some_and(|provider| matches!(provider, "codex" | "claude" | "opencode"))
+            .is_some_and(|provider| {
+                matches!(provider, "codex" | "claude" | "opencode" | "antigravity")
+            })
         {
             let account_owner_user_id =
                 crate::account_profile::provider_account_authority_owner_user_id(
@@ -518,7 +520,9 @@ impl KernelRuntimeOwnedState {
                     .map(str::trim)
                     .filter(|value| !value.is_empty());
                 let account_profile = if crate::provider::canonical_provider_family(&provider)
-                    .is_some_and(|family| matches!(family, "codex" | "claude" | "opencode"))
+                    .is_some_and(|family| {
+                        matches!(family, "codex" | "claude" | "opencode" | "antigravity")
+                    })
                 {
                     let requested = requested_account.unwrap_or("default");
                     let account_owner_user_id =

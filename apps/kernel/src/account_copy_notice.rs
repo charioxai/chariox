@@ -182,7 +182,8 @@ impl ProviderAccountProfileRegistry {
                 let _ = ambient_default;
                 remove_local_login_file(claude_config_dir, ".credentials.json")?;
             }
-            ProviderAccountLocator::Opencode { .. } => return Ok(false),
+            ProviderAccountLocator::Opencode { .. }
+            | ProviderAccountLocator::Antigravity { .. } => return Ok(false),
         }
         Ok(true)
     }
@@ -209,6 +210,7 @@ impl ProviderAccountProfileRegistry {
             "codex" => "Codex",
             "claude" => "Claude",
             "opencode" => "OpenCode",
+            "antigravity" => "Antigravity",
             other => other,
         };
         let message = format!("{provider} credentials on {machine} were copied from {}. The provider may invalidate one copy when another refreshes; you may need to log in on this machine later.", notice.source_machine);

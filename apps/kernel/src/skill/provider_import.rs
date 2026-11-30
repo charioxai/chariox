@@ -41,17 +41,18 @@ pub fn discover_provider_skill_import_candidates(
     let Some(canonical_provider) = crate::provider::canonical_provider_family(provider) else {
         return Err(DaemonError::InvalidConfig {
             field: "provider",
-            message: "only Codex, OpenCode, and Claude skill import are supported",
+            message: "only Codex, OpenCode, Claude, and Antigravity skill import are supported",
         });
     };
     let roots = match canonical_provider {
         "codex" => codex_skill_roots(workspace),
         "opencode" => opencode_skill_roots(workspace),
         "claude" => claude_skill_roots(workspace),
+        "antigravity" => antigravity_skill_roots(workspace),
         _ => {
             return Err(DaemonError::InvalidConfig {
                 field: "provider",
-                message: "only Codex, OpenCode, and Claude skill import are supported",
+                message: "only Codex, OpenCode, Claude, and Antigravity skill import are supported",
             });
         }
     };
@@ -161,6 +162,27 @@ fn claude_skill_roots(workspace: &Path) -> Vec<PathBuf> {
         roots.push(PathBuf::from(claude_home).join("skills"));
     } else if let Some(home) = home_dir() {
         roots.push(home.join(".claude").join("skills"));
+    }
+    roots
+}
+
+fn antigravity_skill_roots(workspace: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![
+        workspace.join(".agents").join("skills"),
+        workspace.join(".gemini").join("skills"),
+    ];
+    if let Some(gemini_dir) = std::env::var_os(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+        .or_else(|| std::env::var_os("GEMINI_HOME"))
+    {
+        let gemini_dir = PathBuf::from(gemini_dir);
+        roots.push(gemini_dir.join("antigravity").join("skills"));
+        roots.push(gemini_dir.join("skills"));
+    } else if let Some(home) = home_dir() {
+        roots.push(home.join(".gemini").join("antigravity").join("skills"));
+        roots.push(home.join(".gemini").join("skills"));
+    }
+    if let Some(home) = home_dir() {
+        roots.push(home.join(".agents").join("skills"));
     }
     roots
 }

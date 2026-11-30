@@ -320,7 +320,8 @@ pub(crate) fn hard_excluded(path: &str) -> bool {
     path.split('/').any(|part| {
         matches!(
             part,
-            ".git" | ".chariox" | ".codex" | ".claude" | ".opencode" | ".cursor" | ".ssh"
+            ".git" | ".chariox" | ".codex" | ".claude" | ".opencode" | ".gemini" | ".cursor"
+                | ".ssh"
         )
     }) || (crate::workspace_live_sync_ignore::workspace_live_sync_force_excluded_path(path)
         && !crate::workspace_live_sync_ignore::workspace_runtime_excluded_path(path))

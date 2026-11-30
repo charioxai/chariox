@@ -192,7 +192,7 @@ async fn start_terminal_provider_auth(
     let provider = crate::provider::canonical_provider_family(&provider)
         .ok_or_else(|| provider_login_error("unsupported provider"))?;
     if operation == crate::runtime::state::ProviderAuthProcessOperation::Login
-        && !matches!(provider, "claude" | "opencode")
+        && !matches!(provider, "claude" | "opencode" | "antigravity")
     {
         return Err(provider_login_error(format!(
             "provider `{provider}` does not expose a provider-native login command"

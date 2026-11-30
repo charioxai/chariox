@@ -644,6 +644,7 @@ pub(super) fn provider_label(provider: &str) -> &str {
         "codex" => "Codex",
         "claude" => "Claude",
         "opencode" => "OpenCode",
+        "antigravity" => "Antigravity",
         other => other,
     }
 }

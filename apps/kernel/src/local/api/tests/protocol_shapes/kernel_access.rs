@@ -495,7 +495,7 @@ fn access_requester_protocol_470_shape_and_hash() {
         closed: vec![],
         prompts: vec![grant, extension],
     };
-    let snapshot = serde_json::json!({"interaction":interaction,"event":event,"harnesses":[KernelAccessProviderHarness::Codex, KernelAccessProviderHarness::Claude, KernelAccessProviderHarness::Opencode]});
+    let snapshot = serde_json::json!({"interaction":interaction,"event":event,"harnesses":[KernelAccessProviderHarness::Codex, KernelAccessProviderHarness::Claude, KernelAccessProviderHarness::Opencode, KernelAccessProviderHarness::Antigravity]});
     assert_eq!(
         snapshot["event"]["prompts"][0]["requester"],
         snapshot["interaction"]["requester"]

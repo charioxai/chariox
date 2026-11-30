@@ -84,7 +84,49 @@ pub fn read_home_provider_auth(home_dir: &Path) -> Vec<SliceProviderAuthSummary>
             summaries.push(summary);
         }
     }
+    if let Some(summary) = read_antigravity_home_auth(home_dir) {
+        summaries.push(summary);
+    }
     merge_provider_auth_summaries(summaries)
+}
+
+fn read_antigravity_home_auth(home_dir: &Path) -> Option<SliceProviderAuthSummary> {
+    let gemini_dir = home_dir.join(".gemini");
+    let accounts_text = std::fs::read_to_string(gemini_dir.join("google_accounts.json")).ok();
+    let email = accounts_text
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|value| {
+            value
+                .get("active")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        });
+    let has_state = [
+        gemini_dir.join("antigravity").join("antigravity_state.pbtxt"),
+        gemini_dir
+            .join("antigravity-acp")
+            .join("antigravity_state.pbtxt"),
+    ]
+    .into_iter()
+    .any(|path| path.metadata().is_ok_and(|meta| meta.len() > 0));
+    if email.is_none() && !has_state {
+        return None;
+    }
+    Some(SliceProviderAuthSummary {
+        provider: "antigravity".to_string(),
+        account_profile: "default".to_string(),
+        state: SliceProviderAuthState::Authenticated,
+        auth_type: Some("google".to_string()),
+        account_id: email.clone(),
+        email,
+        organization_id: None,
+        organization_name: None,
+        subscription_type: None,
+        source: "antigravity".to_string(),
+    })
 }
 
 struct HomeProviderAuthCacheEntry {

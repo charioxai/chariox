@@ -124,6 +124,20 @@ pub(crate) fn load_provider_catalog_for(
         append_catalog_source("codex", &request, result, &mut catalogs, &mut source_errors)?;
     }
 
+    if let Some(antigravity_profile) = selected_profiles.get("antigravity") {
+        let antigravity_environment = registry.resolve_environment(
+            &antigravity_profile.owner_user_id,
+            "antigravity",
+            &antigravity_profile.profile_id,
+        )?;
+        let antigravity_catalog = crate::provider::antigravity_provider_catalog(
+            &antigravity_profile.owner_user_id,
+            &antigravity_profile.profile_id,
+            &antigravity_environment,
+        );
+        catalogs.push(antigravity_catalog);
+    }
+
     let remote_machines = if config.relay_url.is_some() && config.relay_token.is_some() {
         match block_on_relay_query(crate::transport::relay_discovery::list_live_machines(
             &config,
@@ -274,7 +288,7 @@ fn resolve_catalog_profiles_for(
     }
 
     let mut selected = BTreeMap::new();
-    for provider in ["codex", "claude", "opencode"] {
+    for provider in ["codex", "claude", "opencode", "antigravity"] {
         let profile = if let Some(profile_id) = overrides.get(provider) {
             let owner = crate::account_profile::provider_account_authority_owner_for_profile(
                 config,
@@ -390,6 +404,15 @@ pub(crate) fn observe_provider_auth_status(
             let status = opencode_auth_status(&profile.profile_id, &environment, &services)?;
             update_profile_auth_observation(registry, owner_user_id, &status)?;
             registry.update_services(owner_user_id, "opencode", &profile.profile_id, services)?;
+            Ok(status)
+        }
+        Some("antigravity") => {
+            let status = crate::provider::antigravity_auth_status(
+                owner_user_id,
+                &profile.profile_id,
+                &environment,
+            )?;
+            update_profile_auth_observation(registry, owner_user_id, &status)?;
             Ok(status)
         }
         _ => Err(unsupported_auth_provider(
@@ -552,6 +575,24 @@ fn refresh_provider_account_profile_observation(
                 status,
                 opencode_usage_snapshot(&profile.profile_id, &environment, go, observed_at_ms),
             )
+        }
+        Some("antigravity") => {
+            if reload_codex_endpoint {
+                crate::provider::invalidate_antigravity_account_catalog(
+                    owner_user_id,
+                    &profile.profile_id,
+                );
+            }
+            let status = crate::provider::antigravity_auth_status(
+                owner_user_id,
+                &profile.profile_id,
+                &environment,
+            )?;
+            let usage = crate::account_profile::ProviderAccountUsageSnapshot::unavailable(
+                &profile.profile_id,
+                "antigravity",
+            );
+            (status, usage)
         }
         _ => {
             return Err(unsupported_auth_provider(
@@ -1424,6 +1465,13 @@ pub(crate) fn logout_provider_response(
                 account_profile: profile.profile_id,
             })
         }
+        Some("antigravity") => {
+            crate::provider::logout_antigravity(owner_user_id, &profile.profile_id, &environment)?;
+            Ok(LocalDaemonResponse::ProviderLoggedOut {
+                provider: "antigravity".to_string(),
+                account_profile: profile.profile_id,
+            })
+        }
         _ => Err(DaemonError::LocalTransport {
             operation: "logout_provider",
             message: format!(
@@ -1613,6 +1661,7 @@ fn display_name_for_provider(provider_id: &str) -> String {
     match provider_id {
         "codex" => "Codex".to_string(),
         "opencode" => "OpenCode".to_string(),
+        "antigravity" => "Antigravity".to_string(),
         other => other.to_string(),
     }
 }

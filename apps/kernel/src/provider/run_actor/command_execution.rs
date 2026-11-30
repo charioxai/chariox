@@ -10,6 +10,10 @@ use crate::provider::{
 };
 
 use super::super::{
+    antigravity_runtime::{
+        abort_antigravity_turn, drain_antigravity_events, initialize_antigravity_runtime,
+        run_antigravity_utility_prompt, submit_antigravity_prompt,
+    },
     claude_runtime::{abort_claude_turn, drain_claude_events, submit_claude_prompt},
     codex_runtime::CodexPollResult,
     codex_runtime::{abort_codex_turn, drain_codex_events, submit_codex_prompt},
@@ -60,6 +64,24 @@ pub(super) fn execute_submit_command(
         return Ok(ProviderPromptSubmitAcknowledgement {
             resume_state: run.resume_state().clone(),
         });
+    }
+    if run.adapter_key() == "antigravity" {
+        let (slot, mut state) = runtime_registry
+            .take_antigravity_runtime(&run_id)
+            .map_err(|error| error.steer_not_submitted(envelope.steering))?;
+        if !envelope.steering {
+            state.native_approval_origin = Some(crate::session::NativeInteractionOrigin::Prompt {
+                provider_run_id: run_id.clone(),
+                prompt_id: prompt_id.into(),
+            });
+        }
+        let result = submit_antigravity_prompt(&run, &mut state, &envelope);
+        let mut resume_state = run.resume_state().clone();
+        if let Some(session_id) = state.session_id() {
+            resume_state.set_antigravity_session_id(session_id);
+        }
+        runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
+        return result.map(|_| ProviderPromptSubmitAcknowledgement { resume_state });
     }
     if run.adapter_key() == "codex" {
         let (slot, mut state) = runtime_registry
@@ -141,6 +163,12 @@ pub(super) fn execute_abort_command(
         thread::sleep(Duration::from_millis(750));
         return Ok(());
     }
+    if run.adapter_key() == "antigravity" {
+        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
+        let result = abort_antigravity_turn(&run, &mut state);
+        runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
+        return result;
+    }
     if run.adapter_key() == "codex" {
         let (slot, mut state) = runtime_registry.take_codex_runtime(&run_id)?;
         let result = abort_codex_turn(&run_id, &mut state);
@@ -194,6 +222,18 @@ pub(super) fn execute_utility_command(
                 run.adapter_key()
             ),
         });
+    }
+    if run.adapter_key() == "antigravity" {
+        if policy.is_metadata_only() {
+            let mut utility = initialize_antigravity_runtime(&run)?.state;
+            let result = run_antigravity_utility_prompt(&run, &mut utility, &envelope, timeout);
+            drop(utility);
+            return result;
+        }
+        let (slot, mut state) = runtime_registry.take_antigravity_runtime(&run_id)?;
+        let result = run_antigravity_utility_prompt(&run, &mut state, &envelope, timeout);
+        runtime_registry.restore_antigravity_runtime_if_live(&run_id, &slot, state);
+        return result;
     }
     let (slot, mut state) = runtime_registry.take_claude_runtime(&run_id)?;
     if policy.is_metadata_only() {
@@ -345,6 +385,11 @@ pub(super) fn execute_terminate_command(
     run: RuntimeProviderRun,
 ) -> Result<(), DaemonError> {
     let run_id = run.id().to_string();
+    if run.adapter_key() == "antigravity"
+        && runtime_registry.runtime_slot_missing_or_empty_antigravity(&run_id)
+    {
+        return Ok(());
+    }
     if run.adapter_key() == "codex" && runtime_registry.runtime_slot_missing_or_empty_codex(&run_id)
     {
         return Ok(());
@@ -449,6 +494,31 @@ pub(super) fn execute_output_poll_command(
     if run.adapter_key() == "dev-stub" && run.provider() == "slow-structured" {
         thread::sleep(Duration::from_millis(750));
         return Ok(None);
+    }
+    if run.adapter_key() == "antigravity" {
+        let (slot, mut state) = match runtime_registry.take_antigravity_runtime(run_id) {
+            Ok((slot, state)) => (slot, state),
+            Err(_) => return Ok(None),
+        };
+        if !output_poll_delay.is_zero() {
+            thread::sleep(output_poll_delay);
+        }
+        let bridge = native_interaction_bridge.read();
+        let drain = drain_antigravity_events(run, &mut state, bridge.as_ref());
+        runtime_registry.restore_antigravity_runtime_if_live(run_id, &slot, state);
+        let mut batch = drain?;
+        batch.skill_tool_delivery_acknowledgements = batch
+            .chunks
+            .iter()
+            .filter_map(|chunk| {
+                crate::provider::skill_ack::completed_tool_transcript(
+                    "antigravity",
+                    chunk.kind.clone(),
+                    &chunk.bytes,
+                )
+            })
+            .collect();
+        return Ok(Some(batch));
     }
     if run.adapter_key() == "codex" {
         // A hot reload hands the turn over with only the text history has:

@@ -37,16 +37,37 @@ pub(crate) fn home_provider_credential_sources(
             ),
         ]
     };
+    let antigravity = || {
+        vec![
+            (
+                "CHARIOX_SLICE_ANTIGRAVITY_ACCOUNTS",
+                home.join(".gemini/google_accounts.json"),
+                "antigravity-accounts.json",
+            ),
+            (
+                "CHARIOX_SLICE_ANTIGRAVITY_STATE",
+                home.join(".gemini/antigravity/antigravity_state.pbtxt"),
+                "antigravity-state.pbtxt",
+            ),
+            (
+                "CHARIOX_SLICE_ANTIGRAVITY_ACP_STATE",
+                home.join(".gemini/antigravity-acp/antigravity_state.pbtxt"),
+                "antigravity-acp-state.pbtxt",
+            ),
+        ]
+    };
     match provider {
         Some("codex") => codex(),
         Some("opencode") => opencode(),
         Some(value) if value.starts_with("opencode:") => opencode(),
         Some("claude") => claude(),
+        Some("antigravity") => antigravity(),
         Some("github") => Vec::new(),
         Some("all") | None => codex()
             .into_iter()
             .chain(opencode())
             .chain(claude())
+            .chain(antigravity())
             .collect(),
         Some(_) => Vec::new(),
     }
@@ -91,10 +112,18 @@ mod tests {
                 "CHARIOX_SLICE_CLAUDE_STATS",
             ]
         );
+        assert_eq!(
+            environments(home_provider_credential_sources(home, Some("antigravity"))),
+            vec![
+                "CHARIOX_SLICE_ANTIGRAVITY_ACCOUNTS",
+                "CHARIOX_SLICE_ANTIGRAVITY_STATE",
+                "CHARIOX_SLICE_ANTIGRAVITY_ACP_STATE",
+            ]
+        );
         assert!(home_provider_credential_sources(home, Some("github")).is_empty());
         assert_eq!(
             environments(home_provider_credential_sources(home, Some("all"))).len(),
-            5
+            8
         );
     }
 

@@ -353,6 +353,38 @@ pub fn run_local_docker_slice_action(
                     )?;
                 }
             }
+            if let Some(gemini_home) = account
+                .environment
+                .get("CHARIOX_ANTIGRAVITY_GEMINI_DIR")
+                .or_else(|| account.environment.get("GEMINI_HOME"))
+            {
+                let root = Path::new(gemini_home);
+                for (environment, source, name) in [
+                    (
+                        "CHARIOX_SLICE_ANTIGRAVITY_ACCOUNTS",
+                        root.join("google_accounts.json"),
+                        "antigravity-accounts.json",
+                    ),
+                    (
+                        "CHARIOX_SLICE_ANTIGRAVITY_STATE",
+                        root.join("antigravity").join("antigravity_state.pbtxt"),
+                        "antigravity-state.pbtxt",
+                    ),
+                    (
+                        "CHARIOX_SLICE_ANTIGRAVITY_ACP_STATE",
+                        root.join("antigravity-acp").join("antigravity_state.pbtxt"),
+                        "antigravity-acp-state.pbtxt",
+                    ),
+                ] {
+                    configure_provider_input(
+                        &mut command,
+                        &mut broker_inputs,
+                        environment,
+                        &source,
+                        name,
+                    )?;
+                }
+            }
         }
         if broker::configured() && matches!(provider, Some("all" | "github")) {
             let github_token =
@@ -763,7 +795,7 @@ pub fn start_local_docker_slice_provider_login(
 fn provider_auth_paths(
     account: Option<&LocalDockerProviderAccount>,
     protected: bool,
-) -> (String, String) {
+) -> (String, String, String) {
     let root = if protected {
         "/var/lib/chariox/slice-private/provider-accounts"
     } else {
@@ -779,11 +811,13 @@ fn provider_auth_paths(
         (
             format!("{root}/{owner}/codex/{profile}/codex/auth.json"),
             format!("{root}/{owner}/opencode/{profile}/data/opencode/auth.json"),
+            format!("{root}/{owner}/antigravity/{profile}/antigravity-acp/antigravity_state.pbtxt"),
         )
     } else {
         (
             "/home/slice/.codex/auth.json".to_string(),
             "/home/slice/.local/share/opencode/auth.json".to_string(),
+            "/home/slice/.gemini/antigravity/antigravity_state.pbtxt".to_string(),
         )
     }
 }
@@ -809,14 +843,17 @@ pub fn inspect_local_docker_slice_provider_auth(
             message: format!("failed to verify provider auth layout: {error}"),
         }
     })?;
-    let (codex_path, opencode_path) = provider_auth_paths(provider_account, protected);
+    let (codex_path, opencode_path, antigravity_path) =
+        provider_auth_paths(provider_account, protected);
     let checks = match provider {
         "all" => vec![
             ("codex", codex_path.as_str()),
             ("opencode", opencode_path.as_str()),
+            ("antigravity", antigravity_path.as_str()),
         ],
         "codex" => vec![("codex", codex_path.as_str())],
         "opencode" => vec![("opencode", opencode_path.as_str())],
+        "antigravity" => vec![("antigravity", antigravity_path.as_str())],
         // Claude setup tokens are launch-scoped vault values, not worker files.
         "claude" => Vec::new(),
         "github" => Vec::new(),

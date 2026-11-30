@@ -235,6 +235,14 @@ const EXTERNAL_PROVIDER_OBSERVATION_SPECS: &[ExternalProviderObservationSpec] = 
         passive_status_prefixes: &[],
         projects_token_usage: false,
     },
+    ExternalProviderObservationSpec {
+        provider: "antigravity",
+        requires_explicit_completion: false,
+        settling_status_prefixes: &["antigravity message completed"],
+        settling_status_fragments: &[],
+        passive_status_prefixes: &[],
+        projects_token_usage: false,
+    },
 ];
 
 impl<'a> ExternalProviderObservationPolicy<'a> {

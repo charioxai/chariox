@@ -66,7 +66,7 @@ export async function handleProviderSlashCommand(
 ): Promise<void> {
   const { value } = command
   if (!value) {
-    deps.flashFooter("usage: /provider <opencode|codex|claude-headless|claude-p|status|login|setup-token|login-status|login-input|login-cancel|logout|reauth|processes>", "error")
+    deps.flashFooter("usage: /provider <opencode|codex|claude-headless|claude-p|antigravity|status|login|setup-token|login-status|login-input|login-cancel|logout|reauth|processes>", "error")
     return
   }
 

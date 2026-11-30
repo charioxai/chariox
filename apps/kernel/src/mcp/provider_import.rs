@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::DaemonError;
 
 use super::provider_config::{
-    claude_mcp_config_paths, claude_mcp_server_sets, claude_mcp_to_chariox, codex_home_dir,
-    codex_mcp_to_chariox, opencode_config_paths, opencode_mcp_to_chariox,
-    remove_json_trailing_commas, strip_jsonc_comments,
+    antigravity_mcp_config_paths, claude_mcp_config_paths, claude_mcp_server_sets,
+    claude_mcp_to_chariox, codex_home_dir, codex_mcp_to_chariox, opencode_config_paths,
+    opencode_mcp_to_chariox, remove_json_trailing_commas, strip_jsonc_comments,
 };
 use super::{validate_registry_name, CharioxMcpRegistry, CharioxMcpServerConfig};
 
@@ -128,6 +128,46 @@ pub fn import_claude_mcp_servers(
     Ok(outcome)
 }
 
+pub fn import_antigravity_mcp_servers(
+    registry: &CharioxMcpRegistry,
+    workspace: &Path,
+    requested_name: Option<&str>,
+) -> Result<McpImportOutcome, DaemonError> {
+    if let Some(name) = requested_name {
+        validate_registry_name(name, "mcp name")?;
+    }
+    let mut outcome = McpImportOutcome::default();
+    let mut found_config = false;
+    for config_path in antigravity_mcp_config_paths(workspace) {
+        if !config_path.exists() {
+            continue;
+        }
+        found_config = true;
+        let partial = import_claude_mcp_servers_from_config_path(
+            registry,
+            &config_path,
+            workspace,
+            requested_name,
+        )?;
+        outcome.imported.extend(partial.imported);
+        outcome.skipped.extend(partial.skipped);
+    }
+    if !found_config {
+        return Ok(outcome);
+    }
+    if let Some(name) = requested_name {
+        let found = outcome.imported.iter().any(|mcp| mcp.name == name)
+            || outcome.skipped.iter().any(|skip| skip.name == name);
+        if !found {
+            outcome.skipped.push(McpImportSkip {
+                name: name.to_string(),
+                reason: "not found in Antigravity MCP config".to_string(),
+            });
+        }
+    }
+    Ok(outcome)
+}
+
 pub fn discover_provider_mcp_import_candidates(
     provider: &str,
     workspace: &Path,
@@ -139,7 +179,7 @@ pub fn discover_provider_mcp_import_candidates(
     let Some(provider) = crate::provider::canonical_provider_family(provider) else {
         return Err(DaemonError::InvalidConfig {
             field: "provider",
-            message: "only Codex, OpenCode, and Claude MCP import are supported",
+            message: "only Codex, OpenCode, Claude, and Antigravity MCP import are supported",
         });
     };
     match provider {
@@ -216,9 +256,46 @@ pub fn discover_provider_mcp_import_candidates(
             }
             Ok(discovery)
         }
+        "antigravity" => {
+            let mut discovery = ProviderMcpImportDiscovery::default();
+            let mut found_config = false;
+            for config_path in antigravity_mcp_config_paths(workspace) {
+                if !config_path.exists() {
+                    continue;
+                }
+                found_config = true;
+                let partial = discover_claude_mcp_candidates_from_config_path(
+                    &config_path,
+                    workspace,
+                    requested_name,
+                )?;
+                discovery
+                    .candidates
+                    .extend(partial.candidates.into_iter().map(|mut candidate| {
+                        candidate.provider = "antigravity".to_string();
+                        candidate
+                    }));
+                discovery.skipped.extend(partial.skipped);
+            }
+            if !found_config {
+                return Ok(missing_provider_mcp_discovery(
+                    requested_name,
+                    "not found in Antigravity MCP config",
+                ));
+            }
+            if let Some(name) = requested_name {
+                if !mcp_discovery_contains(&discovery, name) {
+                    discovery.skipped.push(McpImportSkip {
+                        name: name.to_string(),
+                        reason: "not found in Antigravity MCP config".to_string(),
+                    });
+                }
+            }
+            Ok(discovery)
+        }
         _ => Err(DaemonError::InvalidConfig {
             field: "provider",
-            message: "only Codex, OpenCode, and Claude MCP import are supported",
+            message: "only Codex, OpenCode, Claude, and Antigravity MCP import are supported",
         }),
     }
 }

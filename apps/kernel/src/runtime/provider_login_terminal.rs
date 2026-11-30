@@ -27,6 +27,10 @@ pub(super) fn launch(
             crate::provider::resolve_opencode_executable()?,
             super::provider_auth_control::terminal_provider_auth_args(provider, operation, None),
         ),
+        ("antigravity", crate::runtime::state::ProviderAuthProcessOperation::Login) => (
+            crate::provider::resolve_antigravity_executable()?,
+            super::provider_auth_control::terminal_provider_auth_args(provider, operation, method),
+        ),
         _ => unreachable!(),
     };
     let auth_label = match operation {
