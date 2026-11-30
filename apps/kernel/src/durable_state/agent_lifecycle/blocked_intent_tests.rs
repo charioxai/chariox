@@ -65,6 +65,7 @@ fn blocked_intent_refresh_after_handled_orphan_preserves_owner_control() {
         task: "p".into(),
         revision: blocked.blocked_revision,
         resume: true,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 7,
     });
     f.apply(Operation::Ack {

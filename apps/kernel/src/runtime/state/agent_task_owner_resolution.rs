@@ -1,10 +1,13 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: explicit owner disposition and visible failure.
 use super::*;
-use crate::durable_state::agent_lifecycle::{AgentTaskExecution, Operation, Outcome};
+use crate::durable_state::agent_lifecycle::{
+    AgentTaskExecution, CancelInitiator, Operation, Outcome,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum OwnerTaskAction {
-    Cancel,
+    /// Who cancels: the owner, or an agent above the task's agent.
+    Cancel(CancelInitiator),
     Resume,
     StartFreshAgent,
 }
@@ -72,6 +75,12 @@ impl KernelRuntimeState {
                 task: task.task_id.clone(),
                 revision: task.blocked_revision,
                 resume,
+                initiator: match action {
+                    OwnerTaskAction::Cancel(initiator) => initiator,
+                    OwnerTaskAction::Resume | OwnerTaskAction::StartFreshAgent => {
+                        CancelInitiator::Owner
+                    }
+                },
                 now: crate::session::unix_epoch_ms(),
             }) {
             Ok(Outcome::Task(next)) => next,

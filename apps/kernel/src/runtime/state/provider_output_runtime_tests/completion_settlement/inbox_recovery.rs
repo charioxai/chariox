@@ -276,6 +276,7 @@ async fn older_wait_after_newer_cancellation(deadline: bool) {
             task: blocked.task_id,
             revision: blocked.blocked_revision,
             resume: false,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now,
         })
         .unwrap()

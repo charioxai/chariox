@@ -483,6 +483,7 @@ async fn a02_owner_resume_failure_is_visible_and_cannot_leave_idle_working() {
                     task: task_id.clone(),
                     revision: blocked.blocked_revision,
                     resume: true,
+                    initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
                     now: 2,
                 })
                 .unwrap();

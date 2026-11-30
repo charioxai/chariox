@@ -36,6 +36,7 @@ pub(in crate::durable_state::agent_lifecycle) fn control(
                     task,
                     revision: t.blocked_revision,
                     resume: true,
+                    initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
                     now,
                 },
             )?

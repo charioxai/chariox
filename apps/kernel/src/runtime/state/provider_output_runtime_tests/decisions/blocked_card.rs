@@ -249,6 +249,89 @@ async fn the_parent_stopping_a_blocked_helper_ends_it_and_its_timer() {
     );
 }
 
+/// Row 212 (owner decision): a parent's stop of its blocked child is an agent cancel. It ends the
+/// task, not the child, so the parent's next message runs without waiting for the owner.
+#[tokio::test]
+async fn the_parents_stop_of_a_blocked_child_lets_its_next_message_run() {
+    use crate::durable_state::agent_lifecycle::{occurrence, Outcome};
+    let t = tree(
+        "blocked-card-parent-stop-message",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let task = t.blocked_task_of(&t.c, INVALID_TURN_END);
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+
+    let ended = settle(
+        &t,
+        &task,
+        Some(&t.p),
+        crate::local::UsageLimitStopAction::Cancel,
+    )
+    .await;
+
+    assert_eq!(ended.state, ExecutionState::Cancelled);
+    assert!(!ended.stopped_by_owner(), "{}", ended.reason);
+    // The stopped turn ends; the child is idle.
+    if t.session().active_prompt_for_agent(&t.c).is_some() {
+        t.runtime
+            .end_agent_turn_for_tests(&t.room, &t.c, true)
+            .await
+            .unwrap();
+    }
+    let store = &t.runtime.owned.durable_state_store;
+    let Outcome::Event(event) = store
+        .agent_lifecycle(Operation::Occur({
+            let mut message = occurrence(
+                &t.room,
+                &t.c,
+                &t.p,
+                "message-after-parent-stop",
+                "message",
+                serde_json::json!({"message":"Try the other branch"}),
+            );
+            message.urgent = true;
+            message
+        }))
+        .unwrap()
+    else {
+        panic!("message recorded")
+    };
+    t.runtime.deliver_agent_inbox(&t.room, &t.c).await.unwrap();
+    let prompt = format!("agent-event-{}-{}", t.c, event.sequence);
+    assert!(
+        store
+            .agent_event_for_prompt(&t.room, &t.c, &prompt)
+            .unwrap()
+            .is_some(),
+        "the parent's stop ended the task, not the child: its next message runs"
+    );
+}
+
+#[tokio::test]
+async fn the_owners_card_stop_of_a_blocked_child_holds_its_messages() {
+    let t = tree(
+        "blocked-card-owner-stop-holds",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let task = t.blocked_task_of(&t.c, INVALID_TURN_END);
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+
+    let ended = settle(&t, &task, None, crate::local::UsageLimitStopAction::Cancel).await;
+
+    assert_eq!(ended.state, ExecutionState::Cancelled);
+    assert!(ended.stopped_by_owner(), "{}", ended.reason);
+}
+
 #[tokio::test]
 async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
     let t = tree(

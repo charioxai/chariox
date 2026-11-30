@@ -550,6 +550,7 @@ fn a02_stale_owner_and_foreign_ack_are_denied() {
             task: "p".into(),
             revision: 0,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: 2
         })
         .is_err());
@@ -1235,6 +1236,7 @@ fn a02_corrupt_source_is_quarantined_without_poisoning_other_tasks() {
             task: "p".into(),
             revision: blocked.blocked_revision,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: 20,
         })
         .is_err());
@@ -1242,6 +1244,7 @@ fn a02_corrupt_source_is_quarantined_without_poisoning_other_tasks() {
         task: "p".into(),
         revision: blocked.blocked_revision,
         resume: false,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 20,
     });
     assert_eq!(

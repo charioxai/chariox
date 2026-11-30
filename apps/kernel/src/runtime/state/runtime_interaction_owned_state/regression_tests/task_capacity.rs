@@ -75,6 +75,7 @@ async fn a12_task_sweep_settles_ended_decisions() {
             task: task.task_id.clone(),
             revision: task.blocked_revision,
             resume: false,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: 2,
         })
         .unwrap();
@@ -98,6 +99,7 @@ async fn a12_reblocked_task_replaces_its_card_without_cancelling_the_new_revisio
             task: task.task_id.clone(),
             revision: task.blocked_revision,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: 2,
         })
         .unwrap()
