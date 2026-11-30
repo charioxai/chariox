@@ -6,7 +6,9 @@ import { mkdtempSync, readFileSync, existsSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as fixture from "./fixture-host.mjs"
-import { startAll } from "../fixtures/serve.mjs"
+import { startRevealCopyQr } from "../fixtures/reveal-copy-qr-page.mjs"
+import { writeState } from "../fixtures/common.mjs"
+import { createServer } from "node:net"
 import { fixtureCommand, fixtureSshArgs, restartFixtures, scanWithNeedle } from "./fixture-host.mjs"
 
 const settings = ["D3_FIXTURE_SSH_HOST", "D3_FIXTURE_SSH_KEY", "D3_FIXTURE_PUBLIC_HOST"]
@@ -52,13 +54,24 @@ test("a remote needle requires transport configuration before starting the scann
 })
 
 
+// A real, single loopback listener is reserved by the OS; failures reject before
+// ownership is returned, so there is no partially started multi-server fixture.
+async function bindLoopback() {
+  const server = createServer()
+  await new Promise((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", resolve)
+  })
+  return server
+}
+
 test("a non-default SSH home controls server entry, TLS, origins, needle reads and cleanup", async () => {
   const home = mkdtempSync(join(tmpdir(), "d3-other-account "))
   const expectedState = join(home, "fixture-state")
   const saved = Object.fromEntries(settings.map(name => [name, process.env[name]]))
   const commands = []
   const homeCommand = `printf '%s' "$HOME"`
-  let all
+  let reveal, occupied
   const ssh = mock.method(childProcess, "execFileSync", (program, argv) => {
     assert.equal(program, "ssh", "only the mocked SSH transport is used")
     assert.deepEqual(argv.slice(0, -1), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-i", explicit.D3_FIXTURE_SSH_KEY, explicit.D3_FIXTURE_SSH_HOST])
@@ -90,24 +103,35 @@ test("a non-default SSH home controls server entry, TLS, origins, needle reads a
     assert.equal(flag(start, "--alt-host"), "alt.fixture.example.invalid")
     for (const path of [expectedState, join(home, "d3"), join(home, "fixtures.pid"), join(home, "fixtures.log"), join(home, "qr", "node_modules")]) assert.ok(start.includes("'" + path + "'"), "startup paths share the resolved root and are shell quoted")
     assert.ok(commands.includes(`cat '${join(expectedState, "origins.json")}'`))
-    // Use the actual server entry with its constructed state path. Loopback and a
-    // test-owned port block replace the live fixture listener, and no SSH runs.
-    all = await startAll({ stateDir: flag(start, "--state-dir"), host: "127.0.0.1", basePort: 35000 + (process.pid % 1000) * 8 })
-    assert.ok(existsSync(join(expectedState, "origins.json")), "the real entry writes origins where restart reads them")
+    // Use the real reveal fixture and the same metadata writer as serve.mjs.
+    // Hold another ephemeral listener to prove the OS chooses an available port.
+    occupied = await bindLoopback()
+    reveal = await startRevealCopyQr({ stateDir: flag(start, "--state-dir"), net: { host: "127.0.0.1", port: 0 } })
+    const revealPort = Number(new URL(reveal.origin).port)
+    assert.ok(revealPort > 0, "the OS assigns a concrete loopback port")
+    assert.notEqual(revealPort, occupied.address().port, "the fixture does not reuse an occupied port")
+    const origins = { reveal: reveal.origin }
+    writeState(flag(start, "--state-dir"), "origins.json", origins)
+    assert.ok(existsSync(join(expectedState, "origins.json")), "the shared entry writer records origins where restart reads them")
+    assert.deepEqual(JSON.parse(readFileSync(join(expectedState, "origins.json"), "utf8")), origins, "the stored origin names the real ephemeral listener")
     const needlePath = join(expectedState, "f2-reveal.needle")
     assert.ok(existsSync(needlePath), "the real server creates the needle in that state directory")
     const received = fixture.readFixtureNeedle("f2-reveal.needle")
     assert.ok(received === readFileSync(needlePath, "utf8"), "the public needle reader uses the server-written file without printing its contents")
-    const state = await (await fetch(all.origins.reveal + "/state")).text()
+    const state = await (await fetch(reveal.origin + "/state")).text()
     assert.ok(!state.includes(received), "fixture state output retains hashes rather than the issued value")
-    await all.close(); all = null
+    await reveal.close(); reveal = null
+
     fixture.stopFixtures()
     const cleanup = commands.at(-1)
     assert.ok(cleanup.includes(`rm -rf '${expectedState}'`))
     assert.ok(cleanup.includes(`cat '${join(home, "fixtures.pid")}'`))
     assert.equal(commands.filter(command => command === homeCommand).length, 1, "resolve the SSH home only once for the fixture lifecycle")
   } finally {
-    if (all) await all.close()
+    if (reveal) await reveal.close()
+    for (const listener of [occupied]) {
+      if (listener?.listening) await new Promise(resolve => listener.close(resolve))
+    }
     ssh.mock.restore(); syncBuiltinESMExports()
     for (const name of settings) {
       if (saved[name] === undefined) delete process.env[name]
