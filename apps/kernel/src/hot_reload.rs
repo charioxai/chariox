@@ -1166,6 +1166,7 @@ pub(crate) fn watch_busy_turns(probe: impl Fn() -> Vec<String> + Send + Sync + '
 }
 
 const SAFE_POINT_POLL: Duration = Duration::from_millis(100);
+const SAFE_POINT_STAGE: &str = "wait for running turns to reach a safe point";
 
 /// Where the caller of a reload leaves its deadline, next to the handover.
 /// A request, not a handover: nothing reads it after the signal.
@@ -1283,12 +1284,17 @@ fn commit_safe_point_into(
 /// only with admission closed and a second probe empty, so work admitted
 /// between the first probe and the close is seen; an expired deadline is
 /// never accepted, even by an empty probe.
+///
+/// Each completed poll is progress on `progress`: a planned reload without a deadline (systemd's
+/// `ExecReload` sends SIGUSR2) may wait as long as turns stay busy and is never taken for a wedged
+/// kernel, while a poll that stops returning still ages.
 async fn wait_for_safe_point(
     busy: &(dyn Fn() -> Vec<String> + Sync),
     deadline: Option<Instant>,
     poll: Duration,
     close_admission: &(dyn Fn() + Sync),
     open_admission: &(dyn Fn() + Sync),
+    progress: &crate::runtime::stall_watchdog::Watch,
 ) -> Result<(), String> {
     loop {
         let mut expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
@@ -1316,6 +1322,7 @@ async fn wait_for_safe_point(
                 )
             });
         }
+        progress.stage(SAFE_POINT_STAGE, requested_reload_patience());
         tokio::time::sleep(poll).await;
     }
 }
@@ -1475,10 +1482,7 @@ async fn prepare(
     };
     verify(start).await?;
     loop {
-        progress.stage(
-            "wait for running turns to reach a safe point",
-            requested_reload_patience(),
-        );
+        progress.stage(SAFE_POINT_STAGE, requested_reload_patience());
         if let Some(busy) = BUSY_TURNS.get() {
             wait_for_safe_point(
                 busy.as_ref(),
@@ -1486,6 +1490,7 @@ async fn prepare(
                 SAFE_POINT_POLL,
                 &|| set_admission_closed(true),
                 &|| set_admission_closed(false),
+                &progress,
             )
             .await?;
         }
@@ -1749,7 +1754,60 @@ mod tests {
         deadline: Option<Instant>,
         poll: Duration,
     ) -> Result<(), String> {
-        wait_for_safe_point(busy, deadline, poll, &|| {}, &|| {}).await
+        wait_for_safe_point(busy, deadline, poll, &|| {}, &|| {}, &test_progress()).await
+    }
+
+    fn test_progress() -> crate::runtime::stall_watchdog::Watch {
+        crate::runtime::stall_watchdog::progress_watch(
+            "hot_reload_test",
+            "safe_point",
+            requested_reload_patience(),
+        )
+    }
+
+    /// Row 813 review: a planned reload without a deadline waits for busy turns as long as they
+    /// run. Each completed poll restarts the wait's age, so the wedge watchdog never counts it.
+    #[tokio::test]
+    async fn each_completed_safe_point_poll_restarts_the_age_of_the_reload_wait() {
+        let progress = crate::runtime::stall_watchdog::progress_watch(
+            "hot_reload_safe_point_age_test",
+            "safe_point",
+            requested_reload_patience(),
+        );
+        let started = Instant::now();
+        let ages = std::sync::Mutex::new(Vec::new());
+        let busy = || {
+            ages.lock().unwrap().push(
+                crate::runtime::stall_watchdog::open_operations()
+                    .into_iter()
+                    .find(|open| open.component == "hot_reload_safe_point_age_test")
+                    .map(|open| open.open),
+            );
+            if started.elapsed() < Duration::from_millis(600) {
+                vec!["run-a".to_string()]
+            } else {
+                Vec::new()
+            }
+        };
+        wait_for_safe_point(
+            &busy,
+            None,
+            Duration::from_millis(10),
+            &|| {},
+            &|| {},
+            &progress,
+        )
+        .await
+        .expect("the turn finished");
+        let age = ages
+            .into_inner()
+            .unwrap()
+            .last()
+            .copied()
+            .flatten()
+            .expect("the reload wait is a registered operation");
+        assert!(started.elapsed() >= Duration::from_millis(600));
+        assert!(age < Duration::from_millis(300), "{age:?}");
     }
 
     #[tokio::test]
@@ -1775,6 +1833,7 @@ mod tests {
                 closed.store(false, std::sync::atomic::Ordering::SeqCst);
                 reopened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
+            &test_progress(),
         )
         .await
         .expect("the work finished, the next probe pair is empty");
@@ -1799,6 +1858,7 @@ mod tests {
             Duration::from_millis(10),
             &|| closed.store(true, std::sync::atomic::Ordering::SeqCst),
             &|| {},
+            &test_progress(),
         )
         .await
         .expect_err("the caller has begun its own rollback: do not commit");
@@ -1822,6 +1882,7 @@ mod tests {
                 closed.store(true, std::sync::atomic::Ordering::SeqCst);
             },
             &|| closed.store(false, std::sync::atomic::Ordering::SeqCst),
+            &test_progress(),
         )
         .await
         .expect_err("the deadline passed before the safe point was accepted");
