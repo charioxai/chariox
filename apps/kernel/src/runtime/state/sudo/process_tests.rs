@@ -1361,3 +1361,66 @@ async fn an_owners_agent_cover_survives_the_exec_of_the_covered_launcher() {
     assert_eq!(kept.id, reach.id);
     assert!(f.state.reach_for_peer(&identity(sibling)).is_ok());
 }
+
+/// Row 776: an agent's covers end with its run, on either teardown of the run, so the covers
+/// of ended runs do not pile up for every later access lookup to carry.
+#[tokio::test]
+async fn an_owners_agent_covers_end_with_its_run() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sleep 120 & echo $! > {dir}/covered; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let covered: u32 = file(&scratch.path().join("covered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let identity = inspect(covered).unwrap().0;
+    let _cleanup = SiblingCleanup::new(vec![covered]);
+    let run_id = f.state.reach_for_peer(&identity).unwrap().run_id;
+    f.state
+        .cover_agent_process(
+            &run_id,
+            &crate::local::CoverKernelAccessProcessRequest {
+                pid: covered,
+                start: None,
+            },
+        )
+        .unwrap();
+    let covers = || {
+        f.state
+            .owned
+            .provider_process_tracking
+            .snapshot()
+            .agent_covered
+    };
+    assert!(covers().contains_key(&run_id));
+
+    crate::app::ProviderProcessTracker::new(&mut *f.app.lock().await)
+        .remove_run(&run_id)
+        .unwrap();
+    assert!(
+        !covers().contains_key(&run_id),
+        "the ended run's covers stay behind"
+    );
+    assert!(f.state.reach_for_peer(&identity).is_err());
+
+    // The runtime's teardown of a run takes them as well.
+    f.state
+        .owned
+        .provider_process_tracking
+        .write()
+        .agent_covered
+        .insert(run_id.clone(), vec![identity]);
+    f.state
+        .owned
+        .remove_provider_process_tracking_for_run(&run_id, None);
+    assert!(
+        !covers().contains_key(&run_id),
+        "the ended run's covers stay behind"
+    );
+}
