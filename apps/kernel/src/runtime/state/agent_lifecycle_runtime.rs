@@ -1979,44 +1979,57 @@ impl KernelRuntimeState {
                     })?;
                 continue;
             }
+            // The bound task is found by its id: a child placed in another Room keeps its task
+            // there.
+            let child_task = match obligation.completion_task_id.as_deref() {
+                Some(id) if obligation.kind == "delegate" => self
+                    .owned
+                    .durable_state_store
+                    .agent_task(id)?
+                    .filter(|t| &t.agent_id == source),
+                _ => None,
+            };
+            let terminal_task = child_task
+                .as_ref()
+                .filter(|t| matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled));
+            // The child's recorded terminal is its result: a receipt turn that finished an older
+            // wait recorded its own answer there, which the older prompt's history does not hold.
+            let recorded = terminal_task
+                .map(|t| {
+                    self.owned
+                        .durable_state_store
+                        .agent_task_terminal_outcome(t)
+                })
+                .transpose()?
+                .flatten();
             let outcome = match obligation.kind.as_str() {
                 "delegate" => {
-                    // The bound task is found by its id: a child placed in another Room keeps
-                    // its task there.
-                    let child_task = match &obligation.completion_task_id {
-                        Some(id) => self
-                            .owned
-                            .durable_state_store
-                            .agent_task(id)?
-                            .filter(|t| &t.agent_id == source),
-                        None => None,
-                    };
                     // Neither a provider failure nor a finished turn settles resources
                     // still owned by the exact child task: Stop must still reach them.
-                    match child_task {
-                        Some(ref child)
-                            if matches!(
-                                child.state,
-                                ExecutionState::Done | ExecutionState::Cancelled
-                            ) && self.owned.agent_task_resources_unsettled(child)? =>
-                        {
+                    match (&child_task, terminal_task) {
+                        (_, Some(child)) if self.owned.agent_task_resources_unsettled(child)? => {
                             None
                         }
                         // The exact recorded result wins over the child's liveness: its Room
                         // may end after the child finished and before this sweep.
-                        Some(ref child) if child.state == ExecutionState::Done => Some(true),
-                        Some(ref child) if child.state == ExecutionState::Cancelled => Some(false),
+                        (_, Some(child)) => Some(
+                            recorded
+                                .as_ref()
+                                .map_or(child.state == ExecutionState::Done, |(success, _)| {
+                                    *success
+                                }),
+                        ),
                         _ if !self.owned.agent_store.get_agent(source).is_ok_and(|agent| {
                             agent.state() != crate::agent::AgentState::Error
                         }) =>
                         {
                             Some(false)
                         }
-                        Some(_) => None,
+                        (Some(_), None) => None,
                         // The child's bound task is gone, so nothing will ever end it: the
                         // delegated work is lost.
-                        None if obligation.completion_task_id.is_some() => Some(false),
-                        None => None,
+                        (None, _) if obligation.completion_task_id.is_some() => Some(false),
+                        (None, _) => None,
                     }
                 }
                 _ if obligation.tracks_workflow_run()
@@ -2033,23 +2046,13 @@ impl KernelRuntimeState {
                 _ => None,
             };
             if let Some(success) = outcome {
-                let terminal_task = match obligation.completion_task_id.as_deref() {
-                    Some(id) if obligation.kind == "delegate" => {
-                        self.owned.durable_state_store.agent_task(id)?.filter(|t| {
-                            &t.agent_id == source
-                                && matches!(
-                                    t.state,
-                                    ExecutionState::Done | ExecutionState::Cancelled
-                                )
-                        })
-                    }
-                    _ => None,
+                let public_answer = match recorded {
+                    Some((_, Some(answer))) => Some(answer),
+                    _ => terminal_task
+                        .map(|t| self.owned.public_agent_task_answer(t))
+                        .transpose()?
+                        .flatten(),
                 };
-                let public_answer = terminal_task
-                    .as_ref()
-                    .map(|t| self.owned.public_agent_task_answer(t))
-                    .transpose()?
-                    .flatten();
                 let workflow_source = if obligation.tracks_workflow_run() {
                     self.owned.agent_workflow_source(&session, source)?
                 } else {
@@ -2074,7 +2077,6 @@ impl KernelRuntimeState {
                 };
                 let public_answer = public_answer.or(gate_answer);
                 let occurrence = terminal_task
-                    .as_ref()
                     .map(|t| format!("task-terminal-{}", t.task_id))
                     .unwrap_or_else(|| {
                         if let Some(run) = workflow_source.as_ref() {

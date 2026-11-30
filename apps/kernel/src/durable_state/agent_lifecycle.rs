@@ -640,6 +640,24 @@ impl DurableKernelStateStore {
         )
         .map_err(sql)
     }
+    /// The task's recorded terminal: whether it succeeded and the answer published with it.
+    pub(crate) fn agent_task_terminal_outcome(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Option<(bool, Option<serde_json::Value>)>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.terminal_outcome")?;
+        let stored: Option<(bool, Option<String>)> = db
+            .query_row(
+                "SELECT success,public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+                params![task.room_id, task.task_id, format!("task-terminal-{}", task.task_id)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sql)?;
+        stored
+            .map(|(success, answer)| Ok((success, answer.as_deref().map(decode).transpose()?)))
+            .transpose()
+    }
     /// Passive owner notices are delivered with the next ordinary task context,
     /// without creating a provider turn or displacing pending source receipts.
     pub(crate) fn agent_task_cancellation_notices(
