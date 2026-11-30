@@ -6,6 +6,233 @@ use crate::{
     usage_accounting::report::{self, TurnUsage},
 };
 impl RemoteLeaseRuntime<'_> {
+    /// Exact admitted-turn ledger query. It never drains output or changes prompt state.
+    pub(crate) fn leased_turn_accounting(
+        &mut self,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+        provider_run_id: &str,
+        acknowledged: u64,
+    ) -> Result<crate::transport::relay_peer::LeasedTurnAccounting, DaemonError> {
+        let unavailable = |message: &str| DaemonError::LocalTransport {
+            operation: "read leased turn accounting",
+            message: message.into(),
+        };
+        let leased = self
+            .app
+            .leased_agents
+            .get(leased_agent_id)
+            .cloned()
+            .ok_or_else(|| unavailable("leased agent is not present"))?;
+        if !self.app.execution_leases.contains_key(&leased.lease_id) {
+            return Err(unavailable("execution lease is not present"));
+        }
+        let receipt = self.app.worker_prompt_receipts.get(leased_agent_id, home_prompt_id).cloned()
+            .filter(|record| record.receipt.execution_lease_id == leased.lease_id
+                && record.receipt.phase == crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted)
+            .ok_or_else(|| unavailable("no matching admitted home prompt receipt"))?;
+        let owns_run = |id: &str| {
+            self.app.providers.get_run(id).ok().filter(|run| {
+                run.session_id() == leased.backing_session_id
+                    && run.agent_instance_id() == Some(leased.backing_agent_id.as_str())
+            })
+        };
+        let run = owns_run(provider_run_id)
+            .ok_or_else(|| unavailable("run is not owned by this leased agent"))?;
+        let admitted_run = receipt
+            .receipt
+            .worker_provider_run_id
+            .as_deref()
+            .ok_or_else(|| unavailable("receipt has no admitted run"))?;
+        if admitted_run != provider_run_id
+            && !owns_run(admitted_run)
+                .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
+        {
+            return Err(unavailable(
+                "receipt does not admit this run or its ended predecessor",
+            ));
+        }
+        let backing = receipt
+            .backing_prompt_id
+            .as_deref()
+            .ok_or_else(|| unavailable("receipt has no backing prompt"))?;
+        self.acknowledge_leased_runtime_projection(leased_agent_id, acknowledged);
+        let turn = report::latest(
+            &self.app.operational_history,
+            &leased.backing_session_id,
+            backing,
+            provider_run_id,
+        )?
+        .ok_or_else(|| unavailable("the admitted turn has no settled accounting record yet"))?;
+        if turn.agent_id != leased.backing_agent_id || turn.provider != run.provider() {
+            return Err(unavailable(
+                "ledger belongs to a different worker agent or provider",
+            ));
+        }
+        if !turn.completed {
+            return Err(unavailable(
+                "accounting for the admitted turn has not settled",
+            ));
+        }
+        Ok(crate::transport::relay_peer::LeasedTurnAccounting {
+            home_prompt_id: home_prompt_id.into(),
+            provider_run_id: provider_run_id.into(),
+            provider: run.provider().into(),
+            model: Some(turn.model),
+            usage: turn.usage,
+            provider_counters: turn.provider_counters,
+        })
+    }
+
+    /// A stable same-lease snapshot; one unavailable row must not hide later work.
+    pub(crate) fn pending_leased_accounting_targets(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<
+        Vec<(
+            crate::agent::RemoteAgentBinding,
+            crate::history::leased_projection::PendingLeasedAccounting,
+        )>,
+        DaemonError,
+    > {
+        let Ok(agent) = self.app.agents.get_agent(agent_id) else {
+            return Ok(Vec::new());
+        };
+        if agent.archived() || agent.session_id() != session_id {
+            return Ok(Vec::new());
+        }
+        let Some(binding) = agent.remote_execution().cloned() else {
+            return Ok(Vec::new());
+        };
+        let pending = self
+            .app
+            .operational_history
+            .pending_leased_accounting(session_id, agent_id, &binding)?;
+        Ok(pending
+            .into_iter()
+            .map(|pending| (binding.clone(), pending))
+            .collect())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_leased_accounting_target(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<
+        Option<(
+            crate::agent::RemoteAgentBinding,
+            crate::history::leased_projection::PendingLeasedAccounting,
+        )>,
+        DaemonError,
+    > {
+        Ok(self
+            .pending_leased_accounting_targets(session_id, agent_id)?
+            .into_iter()
+            .next())
+    }
+
+    /// Accounting-only acknowledgement: no output fanout, profile change or settlement.
+    pub(crate) fn apply_settled_leased_accounting(
+        &mut self,
+        authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
+        pending: &crate::history::leased_projection::PendingLeasedAccounting,
+        accounting: crate::transport::relay_peer::LeasedTurnAccounting,
+    ) -> Result<bool, DaemonError> {
+        let Ok(agent) = self.app.agents.get_agent(&pending.agent_id) else {
+            return Ok(false);
+        };
+        if agent.archived() || agent.session_id() != pending.session_id {
+            return Ok(false);
+        }
+        let Some(binding) = agent.remote_execution().cloned() else {
+            return Ok(false);
+        };
+        if !pending.matches(&pending.session_id, &pending.agent_id, &binding) {
+            return Ok(false);
+        }
+        let Some(current) = self
+            .app
+            .operational_history
+            .pending_leased_accounting_exact(pending)?
+        else {
+            return Ok(false);
+        };
+        if current != *pending
+            || authority
+                .peer
+                .authorize_worker(&binding.worker_kernel_id)
+                .is_err()
+            || authority
+                .expected_binding
+                .as_ref()
+                .is_some_and(|expected| expected != &binding)
+            || accounting.home_prompt_id != pending.home_prompt_id
+            || accounting.provider_run_id != pending.provider_run_id
+            || accounting.provider != pending.provider
+        {
+            return Ok(false);
+        }
+        if self
+            .app
+            .prompt_owner_active_prompt_for_agent(&pending.session_id, &pending.agent_id)?
+            .is_some_and(|prompt| prompt.id() == pending.home_prompt_id)
+        {
+            return Ok(false);
+        }
+        let projected_run = crate::provider::projected_leased_provider_run_id(
+            &pending.leased_agent_id,
+            &pending.provider_run_id,
+        );
+        let previous = report::latest(
+            &self.app.operational_history,
+            &pending.session_id,
+            &pending.home_prompt_id,
+            &projected_run,
+        )?;
+        if previous.as_ref().is_none_or(|turn| {
+            !turn.completed
+                || turn.agent_id != pending.agent_id
+                || turn.provider != pending.provider
+        }) {
+            return Ok(false);
+        }
+        let model = accounting.model.clone().unwrap_or_else(|| "unknown".into());
+        self.persist_home_turn_usage(
+            &pending.session_id,
+            &pending.agent_id,
+            &pending.home_prompt_id,
+            &projected_run,
+            Some((
+                crate::provider::ProviderRunTokenUsage {
+                    accounting: accounting.provider_counters,
+                    turn_accounting: accounting.usage,
+                    ..Default::default()
+                },
+                accounting.provider,
+                model.clone(),
+            )),
+        )?;
+        // A reused run may already display a later turn. Only repair the cached
+        // snapshot that explicitly names this pending prompt.
+        if let Some(mut run) = self.app.provider_run_projection.get(&projected_run) {
+            if run.pending_turn_accounting_prompt() == Some(pending.home_prompt_id.as_str()) {
+                run.set_pending_turn_accounting_prompt(None);
+                run.set_turn_accounting_model(Some(model));
+                let mut usage = run.usage();
+                usage.accounting = accounting.provider_counters;
+                usage.turn_accounting = accounting.usage;
+                run.set_usage(usage);
+                self.app.update_remote_provider_run_projection(run);
+            }
+        }
+        self.app
+            .operational_history
+            .remove_pending_leased_accounting(pending)?;
+        Ok(true)
+    }
+
     #[cfg(test)]
     pub(crate) fn bind_worker_turn_usage_for_test(
         &self,
@@ -68,6 +295,7 @@ impl RemoteLeaseRuntime<'_> {
             .filter(|turn| {
                 turn.agent_id == leased.backing_agent_id && turn.provider == run.provider()
             });
+        run.set_pending_turn_accounting_prompt(None);
         run.set_turn_accounting_model(turn.as_ref().map(|turn| turn.model.clone()));
         let mut counters = run.usage();
         counters.turn_accounting = turn.as_ref().and_then(|turn| turn.usage);

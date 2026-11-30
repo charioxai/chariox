@@ -1489,7 +1489,7 @@ impl KernelRuntimeState {
             .iter()
             .any(|chunk| crate::app::is_work_of_a_turn(&chunk.kind, &chunk.bytes));
         let outcome = self
-            .with_app_side_effect(move |app| {
+            .with_app_side_effect_blocking(move |app| {
                 RemoteLeaseRuntime::new(app).project_remote_runtime_projection(authority, event)
             })
             .await?;

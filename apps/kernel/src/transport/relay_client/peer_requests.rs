@@ -1572,6 +1572,34 @@ pub(super) async fn handle_daemon_peer_request(
                 }
             }
         }
+        RelayPeerRequest::GetLeasedTurnAccounting {
+            leased_agent_id,
+            home_prompt_id,
+            provider_run_id,
+            acknowledged_projection_sequence,
+        } => {
+            let accounting = router
+                .runtime_state()
+                .with_app_side_effect_blocking(move |app| {
+                    crate::app::RemoteLeaseRuntime::new(app).leased_turn_accounting(
+                        &leased_agent_id,
+                        &home_prompt_id,
+                        &provider_run_id,
+                        acknowledged_projection_sequence,
+                    )
+                })
+                .await;
+            match accounting {
+                Ok(accounting) => RelayPeerResponse::LeasedTurnAccountingRead { accounting },
+                Err(error) => {
+                    return RelayRequestOutcome {
+                        display_event: None,
+                        encrypted_response: None,
+                        error: Some(map_relay_error(&error)),
+                    }
+                }
+            }
+        }
         RelayPeerRequest::DrainLeasedRuntimeProjection {
             leased_agent_id,
             provider_run_id,
@@ -2709,6 +2737,9 @@ fn lease_resource(request: &RelayPeerRequest) -> Option<LeaseResource<'_>> {
             leased_agent_id, ..
         }
         | RelayPeerRequest::LeasedWatchedProcess {
+            leased_agent_id, ..
+        }
+        | RelayPeerRequest::GetLeasedTurnAccounting {
             leased_agent_id, ..
         }
         | RelayPeerRequest::GetLeasedPromptReceipt {

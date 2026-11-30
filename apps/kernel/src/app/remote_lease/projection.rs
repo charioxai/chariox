@@ -974,6 +974,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 // Output and completion cursors have already been committed.
                 // An unavailable accounting read must not discard their batch,
                 // nor let an unverified run snapshot donate earlier counters.
+                run.set_pending_turn_accounting_prompt(home_prompt_id.clone());
                 run.set_turn_accounting_model(None);
                 let mut usage = run.usage();
                 usage.turn_accounting = None;
@@ -1203,6 +1204,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
             notices,
             completions,
         } = event;
+        let accounting_pending = provider_run
+            .as_ref()
+            .and_then(|run| run.pending_turn_accounting_prompt())
+            .map(str::to_string);
+        let accounting_provider = provider_run.as_ref().map(|run| run.provider().to_string());
         let session_id = home_session_id.as_str();
         let agent_id = home_agent_id.as_str();
         let provider_run_id = provider_run_id.as_str();
@@ -1484,6 +1490,27 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 );
             if !saw_completion && !workflow_output_ready {
                 return Ok(outcome);
+            }
+            if accounting_pending.as_deref() == Some(active_prompt.id()) {
+                if let Some(binding) = remote_execution.as_ref() {
+                    self.app
+                        .operational_history
+                        .save_pending_leased_accounting(
+                            &crate::history::leased_projection::PendingLeasedAccounting {
+                                session_id: session_id.into(),
+                                agent_id: agent_id.into(),
+                                home_prompt_id: active_prompt.id().into(),
+                                worker_kernel_id: binding.worker_kernel_id.clone(),
+                                worker_machine_id: binding.worker_machine_id.clone(),
+                                execution_lease_id: binding.execution_lease_id.clone(),
+                                leased_agent_id: binding.leased_agent_id.clone(),
+                                provider_run_id: provider_run_id.into(),
+                                provider: accounting_provider
+                                    .clone()
+                                    .expect("pending accounting has a provider run"),
+                            },
+                        )?;
+                }
             }
             self.persist_home_turn_usage(
                 session_id,

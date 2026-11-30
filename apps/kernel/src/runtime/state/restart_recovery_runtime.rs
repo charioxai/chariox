@@ -731,6 +731,27 @@ impl KernelRuntimeState {
         if !self.owned.publication_activation.is_active() {
             return summary;
         }
+        match self
+            .with_app_side_effect_blocking(|app| {
+                app.operational_history_store()
+                    .pending_leased_accounting_agents()
+            })
+            .await
+        {
+            Ok(targets) => {
+                for (session, agent) in targets {
+                    self.spawn_remote_prompt_projection_drain(session, agent);
+                }
+            }
+            Err(error) => {
+                summary.failed_reconciliations += 1;
+                crate::logging::warn_with_fields(
+                    "durable_state.recovery",
+                    "could not resume settled accounting retries",
+                    serde_json::json!({"error":error.to_string()}),
+                );
+            }
+        }
         self.withdraw_interrupted_machine_approvals();
         summary.failed_reconciliations += self.recover_agent_moves_after_restart().await;
         let sessions = self.owned.session_store.list_all_sessions();

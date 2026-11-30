@@ -45,6 +45,9 @@ pub struct RuntimeProviderRun {
     /// Prompt-bound accounting identity; never used to select a runtime model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_accounting_model: Option<String>,
+    /// The exact turn ledger could not be read; Home must retry its settled receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_accounting_pending: Option<String>,
     state: ProviderRunState,
     endpoint_mode: AgentEndpointMode,
     #[serde(default, skip_serializing_if = "ProviderClientInterface::is_chariox")]
@@ -196,6 +199,7 @@ impl RuntimeProviderRun {
             usage_tokens_total: None,
             usage: ProviderRunTokenUsage::default(),
             turn_accounting_model: None,
+            turn_accounting_pending: None,
             state: ProviderRunState::Starting,
             endpoint_mode: launch_result.endpoint_mode,
             client_interface: request.client_interface,
@@ -286,6 +290,7 @@ impl RuntimeProviderRun {
             usage_tokens_total: None,
             usage: ProviderRunTokenUsage::default(),
             turn_accounting_model: None,
+            turn_accounting_pending: None,
             state: ProviderRunState::Starting,
             endpoint_mode: AgentEndpointMode::Managed,
             client_interface: ProviderClientInterface::Chariox,
@@ -416,6 +421,14 @@ impl RuntimeProviderRun {
 
     pub fn turn_accounting_model(&self) -> Option<&str> {
         self.turn_accounting_model.as_deref()
+    }
+
+    pub fn pending_turn_accounting_prompt(&self) -> Option<&str> {
+        self.turn_accounting_pending.as_deref()
+    }
+
+    pub(crate) fn set_pending_turn_accounting_prompt(&mut self, prompt: Option<String>) {
+        self.turn_accounting_pending = prompt;
     }
 
     pub(crate) fn set_turn_accounting_model(&mut self, model: Option<String>) {

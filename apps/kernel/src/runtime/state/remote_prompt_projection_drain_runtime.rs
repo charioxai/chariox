@@ -228,9 +228,9 @@ impl KernelRuntimeState {
                                 ),
                             }
                         }
-                        if state
-                            .remote_prompt_projection_drain_target(&session_id, &agent_id)
-                            .is_none()
+                        if !state
+                            .remote_projection_work_remains(&session_id, &agent_id)
+                            .await
                         {
                             if claim.release_or_restart() {
                                 continue;
@@ -256,7 +256,11 @@ impl KernelRuntimeState {
                         state
                             .end_held_tasks_after_drain_error(&session_id, &agent_id, &error)
                             .await;
-                        if state.awaits_held_run(&session_id, &agent_id) {
+                        if state.awaits_held_run(&session_id, &agent_id)
+                            || state
+                                .pending_remote_accounting_remains(&session_id, &agent_id)
+                                .await
+                        {
                             tokio::time::sleep(HELD_RUN_DRAIN_RETRY).await;
                             continue;
                         }
@@ -266,9 +270,9 @@ impl KernelRuntimeState {
                         return;
                     }
                 }
-                if state
-                    .remote_prompt_projection_drain_target(&session_id, &agent_id)
-                    .is_none()
+                if !state
+                    .remote_projection_work_remains(&session_id, &agent_id)
+                    .await
                 {
                     if claim.release_or_restart() {
                         continue;
@@ -278,6 +282,149 @@ impl KernelRuntimeState {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         });
+    }
+
+    async fn pending_remote_accounting_targets(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<
+        Vec<(
+            crate::agent::RemoteAgentBinding,
+            crate::history::leased_projection::PendingLeasedAccounting,
+        )>,
+        DaemonError,
+    > {
+        let session = session_id.to_string();
+        let agent = agent_id.to_string();
+        self.with_app_side_effect_blocking(move |app| {
+            crate::app::RemoteLeaseRuntime::new(app)
+                .pending_leased_accounting_targets(&session, &agent)
+        })
+        .await
+    }
+
+    async fn pending_remote_accounting_remains(&self, session_id: &str, agent_id: &str) -> bool {
+        match self
+            .pending_remote_accounting_targets(session_id, agent_id)
+            .await
+        {
+            Ok(targets) => !targets.is_empty(),
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "could not read durable accounting retry; retaining its drain",
+                    serde_json::json!({"session_id":session_id,"agent_id":agent_id,"error":error.to_string()}),
+                );
+                true
+            }
+        }
+    }
+
+    async fn remote_projection_work_remains(&self, session_id: &str, agent_id: &str) -> bool {
+        self.remote_prompt_projection_drain_target(session_id, agent_id)
+            .is_some()
+            || self
+                .pending_remote_accounting_remains(session_id, agent_id)
+                .await
+    }
+
+    async fn drain_settled_remote_accounting_once(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let targets = self
+            .pending_remote_accounting_targets(session_id, agent_id)
+            .await?;
+        let mut last_error = None;
+        for (binding, pending) in targets {
+            // A new active/held turn keeps priority over this finite accounting snapshot.
+            if self
+                .remote_prompt_projection_drain_target(session_id, agent_id)
+                .is_some()
+            {
+                return Ok(true);
+            }
+            match self
+                .drain_settled_remote_accounting_target(binding, &pending)
+                .await
+            {
+                Ok(()) => return Ok(true),
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "daemon.remote_prompt_dispatch",
+                        "settled turn accounting unavailable; trying the next exact pending identity",
+                        serde_json::json!({"session_id":pending.session_id,"agent_id":pending.agent_id,"prompt_id":pending.home_prompt_id,"provider_run_id":pending.provider_run_id,"error":error.to_string()}),
+                    );
+                    last_error = Some(error);
+                }
+            }
+        }
+        match last_error {
+            Some(error) => Err(error),
+            None => Ok(false),
+        }
+    }
+
+    async fn drain_settled_remote_accounting_target(
+        &self,
+        binding: crate::agent::RemoteAgentBinding,
+        pending: &crate::history::leased_projection::PendingLeasedAccounting,
+    ) -> Result<(), DaemonError> {
+        let pending = pending.clone();
+        let relay_binding = binding.clone();
+        let relay_config = self
+            .with_app_side_effect(move |app| app.relay_config_for_remote_execution(&relay_binding))
+            .await;
+        let delivery_key = remote_projection_delivery_key(&binding);
+        let acknowledged = self
+            .with_app_side_effect_blocking(move |app| {
+                app.operational_history_store()
+                    .load_remote_projection_acknowledgement(&delivery_key)
+            })
+            .await?;
+        let request = RelayPeerRequest::GetLeasedTurnAccounting {
+            leased_agent_id: binding.leased_agent_id.clone(),
+            home_prompt_id: pending.home_prompt_id.clone(),
+            provider_run_id: pending.provider_run_id.clone(),
+            acknowledged_projection_sequence: acknowledged,
+        };
+        let target = ClientTarget {
+            daemon_id: Some(binding.worker_kernel_id.clone()),
+            daemon_alias: None,
+        };
+        let (response,peer) = match self.connected_relay_state_for_config(&relay_config).await {
+            Some(relay) => crate::transport::relay_client::send_peer_request_via_connected_relay_authenticated(&relay_config,&relay,target,request,REMOTE_PROMPT_PROJECTION_RESPONSE_TIMEOUT).await,
+            None => crate::transport::relay_client::send_peer_request_via_temporary_connection_authenticated(&relay_config,target,request,REMOTE_PROMPT_PROJECTION_RESPONSE_TIMEOUT).await,
+        }?;
+        let RelayPeerResponse::LeasedTurnAccountingRead { accounting } = response else {
+            return Err(DaemonError::LocalTransport {
+                operation: "backfill leased turn accounting",
+                message: "worker returned an unrelated accounting response".into(),
+            });
+        };
+        let authority = crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
+            peer,
+            expected_binding: Some(binding),
+            expected_prompt_id: None,
+            held_provider_run_id: None,
+        };
+        let applied = self
+            .with_app_side_effect_blocking(move |app| {
+                crate::app::RemoteLeaseRuntime::new(app)
+                    .apply_settled_leased_accounting(authority, &pending, accounting)
+            })
+            .await?;
+        if !applied {
+            return Err(DaemonError::LocalTransport {
+                operation: "backfill leased turn accounting",
+                message:
+                    "accounting response no longer matches the admitted settled prompt and lease"
+                        .into(),
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn remote_prompt_projection_drain_target(
@@ -510,7 +657,23 @@ impl KernelRuntimeState {
         let Some((remote_execution, provider_run_id)) =
             self.remote_prompt_projection_drain_target(session_id, agent_id)
         else {
-            return Ok(false);
+            return match self
+                .drain_settled_remote_accounting_once(session_id, agent_id)
+                .await
+            {
+                Ok(work_remains) => Ok(work_remains),
+                Err(error) => {
+                    // Accounting repair has no authority to end a newly held task
+                    // or another turn's cancellation through the ordinary error arm.
+                    crate::logging::warn_with_fields(
+                        "daemon.remote_prompt_dispatch",
+                        "settled accounting remains unavailable; retaining the exact retry",
+                        serde_json::json!({"session_id":session_id,"agent_id":agent_id,"error":error.to_string()}),
+                    );
+                    tokio::time::sleep(HELD_RUN_DRAIN_RETRY).await;
+                    Ok(true)
+                }
+            };
         };
         let expected_prompt_id = self
             .owned
