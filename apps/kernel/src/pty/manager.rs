@@ -584,11 +584,9 @@ impl PtyProcess {
             .and_then(|pid| i32::try_from(pid).ok())
     }
 
-    fn hand_jobs_to_agent(&mut self, running: bool) {
-        if let Some(leader) = running.then(|| self.live_jobs_leader()).flatten() {
-            crate::runtime::process_resources::SessionSweep::capture(leader)
-                .stop_with_descendants();
-        }
+    /// Transfers the process's resources, with the jobs its tools detached, to its agent. It
+    /// signals nothing; an owner already gone for good accepts nothing.
+    fn hand_jobs_to_agent(&mut self) {
         let Some(agent) = self
             .agent
             .take()
@@ -644,7 +642,7 @@ impl PtyShutdownReaps {
         SessionSweep::stop_many_with_descendants(live_leaders);
         let mut first_error = None;
         for reap in &mut self.pending {
-            reap.process.hand_jobs_to_agent(false);
+            reap.process.hand_jobs_to_agent();
             if let Err(error) = reap.signal() {
                 first_error.get_or_insert(error);
             }
@@ -1948,9 +1946,9 @@ impl PtyManager {
         provider_run_id: &str,
         reaps: Option<&mut PtyShutdownReaps>,
     ) -> Result<bool, DaemonError> {
-        if reaps.is_none() {
+        let Some(reaps) = reaps else {
             return self.remove_process(provider_run_id);
-        }
+        };
         let Some(process_key) = self.process_aliases.remove(provider_run_id) else {
             return Ok(false);
         };
@@ -2003,22 +2001,18 @@ impl PtyManager {
             );
         }
         // A restart is not the agent's end: the jobs its tools detached become the agent's
-        // before anything is signalled, and only the rest of the tree ends. An owner already
-        // gone for good (Room end, agent deleted) accepts nothing, so its whole tree ends.
-        #[cfg(unix)]
-        if process.exit_code.is_none() && process.signal.is_none() {
-            process.hand_jobs_to_agent(true);
-        }
+        // before anything is signalled, and the frozen witnessed tree ends without them. An
+        // owner already gone for good (Room end, agent deleted) accepts nothing, so its whole
+        // witnessed tree ends.
+        process.hand_jobs_to_agent();
         #[cfg(unix)]
         if let Some(signals) = process.abort_owned_processes.as_mut() {
             if process.resources.is_released() {
-                signals
-                    .release_detached_jobs()
-                    .map_err(|error| cleanup_error(error.to_string()))?;
+                signals.kill_owned_processes_keeping_detached()
+            } else {
+                signals.kill_owned_processes()
             }
-            signals
-                .kill_owned_processes()
-                .map_err(|error| cleanup_error(error.to_string()))?;
+            .map_err(|error| cleanup_error(error.to_string()))?;
             #[cfg(test)]
             if let Some(hold) = &process.retirement_hold {
                 hold.attempts
@@ -2069,7 +2063,7 @@ impl PtyManager {
             .processes
             .remove(process_key)
             .expect("checked PTY process");
-        process.hand_jobs_to_agent(false);
+        process.hand_jobs_to_agent();
         if let Some(run) = provider_run_id {
             process.resources.unbind_key(run);
         }
@@ -2082,7 +2076,7 @@ impl PtyManager {
         &mut self,
         process_key: &str,
         provider_run_id: Option<&str>,
-        reaps: Option<&mut PtyShutdownReaps>,
+        reaps: &mut PtyShutdownReaps,
     ) -> Result<bool, DaemonError> {
         let Some(process) = self.processes.get_mut(process_key) else {
             return Ok(false);
@@ -2104,7 +2098,7 @@ impl PtyManager {
 
         let status = if process.exit_code.is_some() || process.signal.is_some() {
             // Already reaped by output drain or liveness polling.
-            process.hand_jobs_to_agent(false);
+            process.hand_jobs_to_agent();
             return Ok(true);
         } else {
             try_wait_pty_process(&mut process).map_err(|error| DaemonError::PtyCleanup {
@@ -2114,22 +2108,12 @@ impl PtyManager {
         };
 
         if status.is_some() {
-            process.hand_jobs_to_agent(false);
+            process.hand_jobs_to_agent();
         } else {
-            let mut reap = PendingReap {
+            reaps.pending.push(PendingReap {
                 provider_run_id: provider_run_id.unwrap_or(process_key).to_owned(),
                 process,
-            };
-            if let Some(reaps) = reaps {
-                reaps.pending.push(reap);
-            } else {
-                reap.process.hand_jobs_to_agent(true);
-                reap.signal()?;
-                reap.process
-                    .child
-                    .bounded_wait()
-                    .map_err(|error| reap.error(error))?;
-            }
+            });
         }
 
         Ok(true)
