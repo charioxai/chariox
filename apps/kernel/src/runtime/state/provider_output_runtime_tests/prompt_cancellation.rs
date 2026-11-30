@@ -1089,13 +1089,15 @@ async fn an_acknowledged_stop_leaves_a_queued_workflow_node_for_the_shared_promo
 // MP-08/MP-10/MP-11: a provider that never answers Stop cannot hold the next turn.
 #[tokio::test]
 async fn unresponsive_structured_abort_terminates_provider_and_settles_task() {
-    assert_unresponsive_abort_settles(false, false, AbortProviderExit::None, false).await;
+    assert_unresponsive_abort_settles(false, false, AbortProviderExit::None, WhilePending::Nothing)
+        .await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_cancellation_reaps_a_tool_in_its_own_process_group() {
-    assert_unresponsive_abort_settles(true, false, AbortProviderExit::None, false).await;
+    assert_unresponsive_abort_settles(true, false, AbortProviderExit::None, WhilePending::Nothing)
+        .await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1223,26 +1225,45 @@ async fn cancelling_one_shared_pty_alias_preserves_the_other_running_owner() {
 
 #[tokio::test]
 async fn pending_provider_reap_keeps_cancellation_owned_until_retry_succeeds() {
-    assert_unresponsive_abort_settles(false, true, AbortProviderExit::None, false).await;
+    assert_unresponsive_abort_settles(false, true, AbortProviderExit::None, WhilePending::Nothing)
+        .await;
 }
 
 /// A cancel whose physical cleanup stays pending polls between short attempts: another Room's
 /// app-backed work goes on meanwhile, and the cancelled turn stays cancelling.
 #[tokio::test]
 async fn another_room_is_served_while_a_cancels_cleanup_stays_pending() {
-    assert_unresponsive_abort_settles(false, true, AbortProviderExit::None, true).await;
+    assert_unresponsive_abort_settles(
+        false,
+        true,
+        AbortProviderExit::None,
+        WhilePending::AnotherRoom,
+    )
+    .await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancellation_retains_detached_tool_ownership_after_provider_exit_is_cached() {
-    assert_unresponsive_abort_settles(true, false, AbortProviderExit::Observed, false).await;
+    assert_unresponsive_abort_settles(
+        true,
+        false,
+        AbortProviderExit::Observed,
+        WhilePending::Nothing,
+    )
+    .await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancellation_retains_detached_tool_ownership_for_an_already_ended_provider() {
-    assert_unresponsive_abort_settles(true, false, AbortProviderExit::AlreadyEnded, false).await;
+    assert_unresponsive_abort_settles(
+        true,
+        false,
+        AbortProviderExit::AlreadyEnded,
+        WhilePending::Nothing,
+    )
+    .await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1275,11 +1296,37 @@ async fn unrelated_non_utf8_process_name_does_not_block_stop_before_interrupt() 
     })
     .await
     .expect("the foreign process must install its name before Stop");
-    assert_unresponsive_abort_settles(false, false, AbortProviderExit::None, false).await;
+    assert_unresponsive_abort_settles(false, false, AbortProviderExit::None, WhilePending::Nothing)
+        .await;
     assert!(
         child.0.try_wait().unwrap().is_none(),
         "Stop must leave the unrelated exact fixture process running"
     );
+}
+
+/// What happens while an acknowledged or hung Stop's cleanup stays pending.
+#[derive(PartialEq)]
+enum WhilePending {
+    Nothing,
+    /// Another Room's app-backed work goes on.
+    AnotherRoom,
+    /// The abort is acknowledged, a successor is queued, and kernel maintenance runs a tick
+    /// between two attempts of the Stop finisher.
+    MaintenanceTick,
+}
+
+/// An acknowledged Stop keeps its retirement through a maintenance tick between attempts: the
+/// old run ends Ended with the session pointer cleared, so the queued successor cannot bind
+/// to it.
+#[tokio::test]
+async fn a_maintenance_tick_between_stop_attempts_leaves_the_run_to_the_stop() {
+    assert_unresponsive_abort_settles(
+        false,
+        true,
+        AbortProviderExit::None,
+        WhilePending::MaintenanceTick,
+    )
+    .await;
 }
 
 enum AbortProviderExit {
@@ -1692,8 +1739,9 @@ async fn assert_unresponsive_abort_settles(
     detached_tool: bool,
     deferred_reap: bool,
     provider_exit: AbortProviderExit,
-    another_room: bool,
+    while_pending: WhilePending,
 ) {
+    let maintenance_tick = while_pending == WhilePending::MaintenanceTick;
     use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
     let worktree = crate::test_support::TestWorktree::new("unresponsive-stop");
     let mut config = crate::DaemonConfig::for_tests();
@@ -1776,6 +1824,23 @@ async fn assert_unresponsive_abort_settles(
     );
     app.prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
         .unwrap();
+    if maintenance_tick {
+        app.sessions
+            .set_active_provider_run(session.id(), Some(run.id().to_string()))
+            .unwrap();
+        let successor = crate::session::PromptQueueItem::new(
+            "unresponsive-stop-successor",
+            attachment.id(),
+            agent.id(),
+            "run after the stop",
+            crate::session::PromptStatus::Queued,
+        );
+        assert!(matches!(
+            app.prompt_owner_submit_prepared_prompt(session.id(), successor, false)
+                .unwrap(),
+            crate::session::PromptSubmissionOutcome::Queued { .. }
+        ));
+    }
     let app = Arc::new(Mutex::new(app));
     let _cleanup = InertPtyCleanup {
         app: app.clone(),
@@ -1810,7 +1875,12 @@ async fn assert_unresponsive_abort_settles(
         })
         .unwrap();
     // A hung provider call can hold this lane before the abort is even enqueued.
-    let _held_lane = runtime.provider_runtime_lanes.acquire(run.id()).await;
+    // An acknowledged Stop leaves the lane free.
+    let _held_lane = if maintenance_tick {
+        None
+    } else {
+        Some(runtime.provider_runtime_lanes.acquire(run.id()).await)
+    };
     runtime.spawn_prompt_abort(dispatch, runtime.provider_runtime_lanes.clone());
     if !matches!(provider_exit, AbortProviderExit::None) {
         // The provider lane stays occupied while another output pump observes
@@ -1880,28 +1950,48 @@ async fn assert_unresponsive_abort_settles(
         .await
         .expect("exit reconciliation must settle its retained descendants");
     }
-    if deferred_reap {
+    let notices = |text: &str| {
+        runtime
+            .owned
+            .operational_history_store
+            .query_events(crate::history::HistoryEventQuery {
+                session_id: Some(session.id().into()),
+                kind: Some("notice".into()),
+                text: Some(text.into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .len()
+    };
+    const SLOW: &str = "Stopping the provider is taking longer than usual";
+    const FAILED: &str = "Provider cancellation cleanup failed";
+    if maintenance_tick {
+        // The Stop fenced the PTY and its reap is pending; a maintenance tick runs between two
+        // finisher attempts, just as the reap becomes possible.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let failures = runtime
-                    .owned
-                    .operational_history_store
-                    .query_events(crate::history::HistoryEventQuery {
-                        session_id: Some(session.id().into()),
-                        kind: Some("notice".into()),
-                        text: Some("Provider cancellation cleanup failed".into()),
-                        ..Default::default()
-                    })
-                    .unwrap();
-                if !failures.is_empty() {
-                    break;
-                }
+            while app.lock().await.pty().retiring_process_keys().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("pending cleanup must report its reason");
-        if another_room {
+        .expect("the Stop must fence its PTY");
+        let mut shared = app.lock().await;
+        reap_ready.store(true, std::sync::atomic::Ordering::Release);
+        shared.finish_pending_provider_retirements();
+        assert!(
+            shared.pty().has_process(run.id()),
+            "maintenance took the retirement an active Stop owns"
+        );
+        drop(shared);
+    } else if deferred_reap {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while notices(SLOW) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pending cleanup must say it is slow");
+        if while_pending == WhilePending::AnotherRoom {
             let mut rooms = Vec::new();
             for n in 0..5 {
                 let other = crate::test_support::TestWorktree::new(&format!("stop-other-room-{n}"));
@@ -1939,21 +2029,12 @@ async fn assert_unresponsive_abort_settles(
                 .any(|record| record.kind == crate::terminal::TerminalOutputKind::ProviderTool),
             "tools must remain pending until physical cleanup succeeds"
         );
-        let failures = runtime
-            .owned
-            .operational_history_store
-            .query_events(crate::history::HistoryEventQuery {
-                session_id: Some(session.id().into()),
-                kind: Some("notice".into()),
-                text: Some("Provider cancellation cleanup failed".into()),
-                ..Default::default()
-            })
-            .unwrap();
         assert_eq!(
-            failures.len(),
+            notices(SLOW),
             1,
             "cleanup retries must not flood the transcript"
         );
+        assert_eq!(notices(FAILED), 0, "a pending reap is not a failure");
         reap_ready.store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -1964,7 +2045,7 @@ async fn assert_unresponsive_abort_settles(
                 .session_snapshot(session.id())
                 .unwrap()
                 .active_prompt_for_agent(agent.id())
-                .is_none()
+                .is_none_or(|prompt| prompt.id() != "unresponsive-stop-prompt")
             {
                 break;
             }
@@ -1973,24 +2054,46 @@ async fn assert_unresponsive_abort_settles(
     })
     .await
     .expect("Stop must settle within seconds even while the provider lane is hung");
-    let snapshot = runtime.owned.session_snapshot(session.id()).unwrap();
-    assert!(snapshot.active_prompt_for_agent(agent.id()).is_none());
-    if !detached_tool && !deferred_reap {
-        assert!(
-            runtime
-                .owned
-                .operational_history_store
-                .query_events(crate::history::HistoryEventQuery {
-                    session_id: Some(session.id().into()),
-                    kind: Some("notice".into()),
-                    text: Some("Provider cancellation cleanup failed".into()),
-                    ..Default::default()
-                })
-                .unwrap()
-                .is_empty(),
+    if !detached_tool {
+        assert_eq!(
+            notices(FAILED),
+            0,
             "a stop that settles on a later attempt is not a cleanup failure"
         );
     }
+    if maintenance_tick {
+        let ended = runtime.owned.provider_store.get_run(run.id()).unwrap();
+        assert_eq!(
+            ended.state(),
+            crate::provider::ProviderRunState::Ended,
+            "the Stop ends its run although maintenance ran between its attempts"
+        );
+        let session_now = runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap();
+        assert_ne!(
+            session_now.active_provider_run_id(),
+            Some(run.id()),
+            "the session still points at the stopped run"
+        );
+        let snapshot = runtime.owned.session_snapshot(session.id()).unwrap();
+        let successor_kept = snapshot
+            .active_prompt_for_agent(agent.id())
+            .is_some_and(|prompt| prompt.id() == "unresponsive-stop-successor")
+            || snapshot
+                .queued_prompts_for_agent(agent.id())
+                .is_some_and(|queued| {
+                    queued
+                        .iter()
+                        .any(|prompt| prompt.id() == "unresponsive-stop-successor")
+                });
+        assert!(successor_kept, "the queued successor was lost");
+        return;
+    }
+    let snapshot = runtime.owned.session_snapshot(session.id()).unwrap();
+    assert!(snapshot.active_prompt_for_agent(agent.id()).is_none());
     let tasks = runtime
         .owned
         .durable_state_store

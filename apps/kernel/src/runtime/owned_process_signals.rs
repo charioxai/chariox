@@ -400,9 +400,52 @@ impl OwnedProcessSignals {
     /// tree has ended or `deadline` passes, then ends what is left of the retained tree
     /// without the stop confirmation.
     pub(crate) fn end_for_teardown(&mut self, deadline: std::time::Instant) {
-        if !retry_until(|| self.retire_owned_processes(), deadline) {
-            let _ = self.kill_owned_processes();
+        if retry_until(|| self.retire_owned_processes(), deadline) {
+            return;
         }
+        let unresolved = self.end_retained_with(member_state, send_process_signal);
+        if !unresolved.is_empty() {
+            // They carry this kernel's owner marker: the next kernel's dead-kernel sweep ends them.
+            crate::logging::warn_with_fields(
+                "daemon.provider",
+                "retiring provider processes left for the dead-kernel leftovers sweep",
+                serde_json::json!({ "root": self.root, "pids": unresolved }),
+            );
+        }
+    }
+
+    /// The teardown deadline fallback, from the retained identities alone: each member is read
+    /// by its own birth, and only one confirmed stopped is killed. A member still running gets
+    /// SIGSTOP and, like one that cannot be read or signalled, is returned unresolved.
+    fn end_retained_with(
+        &self,
+        mut state: impl FnMut(u32, &str) -> io::Result<Option<bool>>,
+        mut send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
+    ) -> Vec<u32> {
+        let mut unresolved = Vec::new();
+        for (pid, start) in &self.owned {
+            let row = ProcessIdentity {
+                pid: *pid,
+                parent: 0,
+                group: 0,
+                session: 0,
+                start: start.clone(),
+                exited: false,
+            };
+            let ended = match state(*pid, start) {
+                Ok(None) => true,
+                Ok(Some(true)) => send(&row, Signal::Kill).is_ok(),
+                Ok(Some(false)) => {
+                    let _ = send(&row, Signal::Stop);
+                    false
+                }
+                Err(_) => false,
+            };
+            if !ended {
+                unresolved.push(*pid);
+            }
+        }
+        unresolved
     }
 
     /// Freezes every member, then kills nothing until each is confirmed stopped or gone by its
@@ -1029,30 +1072,35 @@ fn tasks_stopped(pid: u32) -> io::Result<bool> {
 
 /// Whether the member `row` read is stopped or gone, by its birth: a stopped member cannot
 /// fork, and a gone one never will.
-#[cfg(target_os = "linux")]
 fn member_settled(row: &ProcessIdentity) -> io::Result<bool> {
-    if witnessed_exit(&row.start, witnessed_row(row.pid)?)? {
-        return Ok(true);
-    }
-    let stopped = tasks_stopped(row.pid)?;
-    // The PID may have been reused while its threads were read.
-    Ok(stopped || witnessed_exit(&row.start, witnessed_row(row.pid)?)?)
+    Ok(member_state(row.pid, &row.start)?.unwrap_or(true))
 }
 
-/// Public Darwin proc.h process states.
-#[cfg(target_os = "macos")]
-const SSTOP: u32 = 4;
-#[cfg(target_os = "macos")]
-const SZOMB: u32 = 5;
+/// A retained member read by its own birth, without a full inventory: None when it is gone
+/// (exited, a zombie, or its PID reused), else whether every thread has stopped.
+#[cfg(target_os = "linux")]
+fn member_state(pid: u32, start: &str) -> io::Result<Option<bool>> {
+    if witnessed_exit(start, witnessed_row(pid)?)? {
+        return Ok(None);
+    }
+    let stopped = tasks_stopped(pid)?;
+    // The PID may have been reused while its threads were read.
+    if witnessed_exit(start, witnessed_row(pid)?)? {
+        return Ok(None);
+    }
+    Ok(Some(stopped))
+}
 
 #[cfg(target_os = "macos")]
-fn member_settled(row: &ProcessIdentity) -> io::Result<bool> {
+fn member_state(pid: u32, start: &str) -> io::Result<Option<bool>> {
+    // Public Darwin proc.h process states.
+    const SSTOP: u32 = 4;
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&info) as i32;
     // arg=1 includes zombie metadata.
     let read = unsafe {
         libc::proc_pidinfo(
-            row.pid as i32,
+            pid as i32,
             libc::PROC_PIDTBSDINFO,
             1,
             (&mut info as *mut libc::proc_bsdinfo).cast(),
@@ -1062,18 +1110,24 @@ fn member_settled(row: &ProcessIdentity) -> io::Result<bool> {
     if read != size {
         let error = io::Error::last_os_error();
         if read == 0 && error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(true);
+            return Ok(None);
         }
         return Err(io::Error::other("member state unavailable"));
     }
-    if format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec) != row.start {
-        return Ok(true);
+    if format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec) != start
+        || info.pbi_status == SZOMB
+    {
+        return Ok(None);
     }
-    Ok(matches!(info.pbi_status, SSTOP | SZOMB))
+    Ok(Some(info.pbi_status == SSTOP))
 }
 
+/// Public Darwin proc.h zombie state.
+#[cfg(target_os = "macos")]
+const SZOMB: u32 = 5;
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn member_settled(_: &ProcessIdentity) -> io::Result<bool> {
+fn member_state(_: u32, _: &str) -> io::Result<Option<bool>> {
     Err(io::Error::other("owned process inspection unsupported"))
 }
 
@@ -1485,7 +1539,8 @@ mod tests {
     }
 
     #[test]
-    fn teardown_retries_an_attempt_that_failed_after_its_stop() {
+    fn teardown_retries_an_attempt_that_failed_after_its_stop_and_its_deadline_ends_only_stopped_members(
+    ) {
         let rows = vec![row(42, 1, 42, "root"), row(43, 42, 42, "tool")];
         let mut signals = tree(&rows);
         let mut sent = Vec::new();
@@ -1524,6 +1579,26 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_millis(20),
         ));
         assert!(failing > 1, "a failed teardown attempt is retried");
+        // At the deadline only retained identities are used: the stopped member is killed, the
+        // one still running is stopped and left, as is one that cannot be read.
+        let mut signals = tree(&rows);
+        signals.owned.insert(44, "gone".into());
+        signals.owned.insert(45, "unreadable".into());
+        let mut sent = Vec::new();
+        let unresolved = signals.end_retained_with(
+            |pid, _| match pid {
+                42 => Ok(Some(true)),
+                43 => Ok(Some(false)),
+                44 => Ok(None),
+                _ => Err(io::Error::other("process unreadable")),
+            },
+            |row, signal| {
+                sent.push((row.pid, signal));
+                Ok(())
+            },
+        );
+        assert_eq!(sent, [(42, Kill), (43, Stop)]);
+        assert_eq!(unresolved, [43, 45]);
     }
 
     #[test]
