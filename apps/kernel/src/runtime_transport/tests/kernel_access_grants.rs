@@ -1805,12 +1805,17 @@ async fn a_grant_holder_moves_a_file_in_chunks_and_a_bad_request_says_what_to_do
     grant(&mut kernel, &mut holder).await;
     let target = kernel.root.join("moved.bin");
     let path = target.display().to_string();
-    let first = holder.request(serde_json::json!({"WriteKernelFile":{"path":path,"offset":0,"data_base64":"aGVsbG8g","total_size":11}}));
+    let upload_id = uuid::Uuid::new_v4();
+    let first = holder.request(serde_json::json!({"WriteKernelFile":{
+        "upload_id":upload_id,"path":path,"offset":0,"data_base64":"aGVsbG8g","total_size":11
+    }}));
     assert_eq!(
         first["response"]["KernelFileWritten"]["complete"], false,
         "{first}"
     );
-    let skipped = holder.request(serde_json::json!({"WriteKernelFile":{"path":path,"offset":3,"data_base64":"d29ybGQ=","total_size":11}}));
+    let skipped = holder.request(serde_json::json!({"WriteKernelFile":{
+        "upload_id":upload_id,"path":path,"offset":3,"data_base64":"d29ybGQ=","total_size":11
+    }}));
     assert_eq!(
         skipped["error"]["code"], "file_offset_mismatch",
         "{skipped}"
@@ -1822,7 +1827,9 @@ async fn a_grant_holder_moves_a_file_in_chunks_and_a_bad_request_says_what_to_do
             .contains("continue at offset 6"),
         "{skipped}"
     );
-    let last = holder.request(serde_json::json!({"WriteKernelFile":{"path":path,"offset":6,"data_base64":"d29ybGQ=","total_size":11}}));
+    let last = holder.request(serde_json::json!({"WriteKernelFile":{
+        "upload_id":upload_id,"path":path,"offset":6,"data_base64":"d29ybGQ=","total_size":11
+    }}));
     assert_eq!(
         last["response"]["KernelFileWritten"]["complete"], true,
         "{last}"
@@ -2003,7 +2010,17 @@ async fn a_malformed_request_explains_itself_to_the_grant_holder() {
     assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
     let message = refused["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("CreateSessoin") && message.contains("CreateSession"),
+        message.contains("unknown request type `CreateSessoin`")
+            && message.contains("update the Chariox client or kernel"),
+        "{message}"
+    );
+    assert_eq!(refused["error"]["retryable"], false);
+
+    let malformed = holder.request(serde_json::json!({"CreateSession": {}}));
+    assert_eq!(malformed["error"]["code"], "invalid_request", "{malformed}");
+    let message = malformed["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("CreateSession") && message.contains("missing field"),
         "{message}"
     );
 }

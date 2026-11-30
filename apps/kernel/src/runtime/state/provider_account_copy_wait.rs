@@ -18,6 +18,8 @@ pub(super) struct AccountCopyWaits {
     outgoing: Arc<SyncMutex<BTreeMap<String, Outgoing>>>,
     #[cfg(test)]
     settlement_observer: Arc<SyncMutex<Option<CopySettlementObserver>>>,
+    #[cfg(test)]
+    unlock_wait_override: Arc<SyncMutex<Option<Duration>>>,
 }
 
 #[cfg(test)]
@@ -76,6 +78,11 @@ fn retryable_failure(code: &str) -> bool {
 }
 
 impl KernelRuntimeState {
+    #[cfg(test)]
+    pub(crate) fn test_set_account_copy_unlock_wait(&self, wait: Duration) {
+        *self.account_copy_waits.unlock_wait_override.lock().unwrap() = Some(wait);
+    }
+
     #[cfg(test)]
     pub(crate) fn test_observe_account_copy_background_settlement(
         &self,
@@ -492,13 +499,21 @@ impl KernelRuntimeState {
         if !locked {
             return Ok(None);
         }
-        let deadline = Timer::now() + COPY_UNLOCK_WAIT;
-        let expires_at_ms = crate::session::unix_epoch_ms() + COPY_UNLOCK_WAIT.as_millis() as u64;
+        let wait = COPY_UNLOCK_WAIT;
+        #[cfg(test)]
+        let wait = self
+            .account_copy_waits
+            .unlock_wait_override
+            .lock()
+            .unwrap()
+            .unwrap_or(wait);
+        let deadline = Timer::now() + wait;
+        let expires_at_ms = crate::session::unix_epoch_ms() + wait.as_millis() as u64;
         let (claim, mut claims) = tokio::sync::mpsc::unbounded_channel();
         let super::runtime_interaction_owned_state::InteractionRequest(kind, interaction) =
             super::runtime_interaction_owned_state::InteractionRequest::account_copy_unlock(
                 &id,
-                COPY_UNLOCK_WAIT.as_secs(),
+                wait.as_secs(),
             );
         let answer = self
             .create_kernel_operation_interaction(kind, "", owner, interaction)

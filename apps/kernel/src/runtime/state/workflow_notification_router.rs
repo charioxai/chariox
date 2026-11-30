@@ -512,10 +512,16 @@ impl KernelRuntimeOwnedState {
                 {
                     return Ok(());
                 }
-                self.notify_traced(NotificationOperation::Accept {
+                let outcome = self.notify_traced(NotificationOperation::Accept {
                     subscription: sub.clone(),
                     envelope: env.clone(),
                 })?;
+                drop(sessions);
+                if matches!(outcome, NotificationOutcome::Ack(WorkflowNotificationAck::LoopDropped)) {
+                    if let Err(error) = self.project_notification_loop_stop(sub) {
+                        tracing::warn!(%error, "subscription status projection deferred to inventory reconciliation");
+                    }
+                }
                 self.durable_state_store
                     .notify(NotificationOperation::Acknowledge {
                         subscription_id: sub.subscription_id.clone(),

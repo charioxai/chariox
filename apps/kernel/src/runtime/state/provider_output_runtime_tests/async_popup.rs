@@ -1532,6 +1532,13 @@ async fn async_popup_reconciles_source_ended_during_card_registration() {
         None,
         None,
     )
+    .with_question_reply(crate::session::RuntimeInteractionCustomChoice::new(
+        "reply",
+        "Reply",
+        None,
+        Some(1),
+        None,
+    ))
     .closing_with_wake(source.id);
     f.runtime
         .arm_interaction_wake(&f.room, &f.agent, card)

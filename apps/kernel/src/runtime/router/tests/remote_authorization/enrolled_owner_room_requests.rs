@@ -88,8 +88,7 @@ fn the_enrolled_owner_lists_the_apps_of_a_room_made_before_enrollment() {
 fn linked_workflow_refusals_honor_mute_and_keep_read_state() {
     run_remote_authorization_large_stack_test("linked-workflow-refusal-notices", || async {
         use crate::local::{
-            GetPersonInboxRequest, InboxCardChange, PersonInboxCardBody, PersonInboxOrigin,
-            SetInboxCardStateRequest, SetInboxMuteRequest,
+            GetPersonInboxRequest, InboxCardChange, PersonInboxOrigin, SetInboxMuteRequest,
         };
 
         let root = crate::test_support::TestWorktree::new("linked-workflow-refusal-notices");
@@ -142,6 +141,7 @@ fn linked_workflow_refusals_honor_mute_and_keep_read_state() {
                 )
                 .unwrap();
         }
+        let durable = app.durable_state_store();
         let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
 
         let refuse = |endpoint_ref: &str| {
@@ -157,7 +157,22 @@ fn linked_workflow_refusals_honor_mute_and_keep_read_state() {
             router.dispatch(terminal_command(&request, Some(ENROLLED_OWNER)), request)
         };
 
-        let inbox = || async {
+        let notices = || {
+            durable
+                .person_inbox_state(ENROLLED_OWNER, crate::session::unix_epoch_ms())
+                .unwrap()
+                .notices
+                .into_iter()
+                .map(|notice| {
+                    assert_eq!(notice.owner_user_id, ENROLLED_OWNER);
+                    assert_eq!(notice.session_id, session_id);
+                    assert_eq!(notice.agent_id, agent_id);
+                    assert!(notice.is_workflow_start_refusal());
+                    (notice.card_id, notice.read, notice.folded)
+                })
+                .collect::<Vec<_>>()
+        };
+        let assert_no_cards = || async {
             let LocalDaemonResponse::PersonInbox { cards, .. } = as_user(
                 &router,
                 ENROLLED_OWNER,
@@ -167,47 +182,36 @@ fn linked_workflow_refusals_honor_mute_and_keep_read_state() {
             else {
                 panic!("expected the owner's Inbox");
             };
-            cards
-                .into_iter()
-                .map(|card| {
-                    assert_eq!(card.session_id, session_id);
-                    let PersonInboxCardBody::Notice(notice) = card.body else {
-                        panic!("expected a workflow refusal notice");
-                    };
-                    assert_eq!(notice.agent_id, agent_id);
-                    assert_eq!(notice.origin, crate::local::PersonInboxNoticeOrigin::Kernel);
-                    (card.card_id, notice.read, notice.body.unwrap())
-                })
-                .collect::<Vec<_>>()
+            assert!(cards.is_empty(), "a refused admission has no Inbox card");
         };
 
         assert!(matches!(
             refuse("unmuted").await,
             Err(DaemonError::WorkflowStartRefused { .. })
         ));
-        let first = inbox().await;
-        let [(card_id, false, body)] = first.as_slice() else {
+        assert_no_cards().await;
+        let first = notices();
+        let [(card_id, false, 0)] = first.as_slice() else {
             panic!("expected one unread refusal, got {first:?}");
         };
-        assert!(body.ends_with("Attempts: 1"));
-        as_user(
-            &router,
-            ENROLLED_OWNER,
-            LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
-                card_ids: vec![card_id.clone()],
-                change: InboxCardChange::Read { read: true },
-            }),
-        )
-        .await;
+        durable
+            .set_person_inbox_card_state(
+                ENROLLED_OWNER,
+                vec![card_id.clone()],
+                InboxCardChange::Read { read: true },
+                crate::session::unix_epoch_ms(),
+            )
+            .unwrap();
 
         assert!(matches!(
             refuse("unmuted").await,
             Err(DaemonError::WorkflowStartRefused { .. })
         ));
-        let repeated = inbox().await;
+        assert_no_cards().await;
+        let repeated = notices();
         assert_eq!(repeated.len(), 1);
         assert_eq!(repeated[0].0, *card_id);
-        assert!(repeated[0].2.ends_with("Attempts: 2"));
+        assert_eq!(repeated[0].2, 1);
 
         as_user(
             &router,
@@ -225,7 +229,8 @@ fn linked_workflow_refusals_honor_mute_and_keep_read_state() {
             refuse("muted").await,
             Err(DaemonError::WorkflowStartRefused { .. })
         ));
-        let muted = inbox().await;
+        assert_no_cards().await;
+        let muted = notices();
         assert_eq!(muted.len(), 2);
         assert!(
             muted.iter().any(|(id, read, _)| id != card_id && *read),

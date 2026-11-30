@@ -2725,7 +2725,7 @@ mod admission_substitute {
     use super::*;
 
     #[tokio::test]
-    async fn edited_template_profile_reaches_a_busy_runtime_copy() {
+    async fn edited_template_profile_reaches_the_next_runtime_copy() {
         let (runtime, session_id, workflow_id, endpoint_id, _test_root) =
             runtime_with_idle_workflow();
         let source = runtime
@@ -2739,7 +2739,7 @@ mod admission_substitute {
             .owned
             .session_store
             .write()
-            .set_workflow_endpoint_max_instances(&session_id, &workflow_id, &endpoint_id, 2)
+            .set_workflow_endpoint_max_instances(&session_id, &workflow_id, &endpoint_id, 3)
             .unwrap();
         let mut outcomes = Vec::new();
         for text in ["first run", "second run"] {
@@ -2797,8 +2797,45 @@ mod admission_substitute {
         let copy = runtime.owned.agent_store.get_agent(&copy_id).unwrap();
         assert_eq!(
             copy.model(),
+            source.model(),
+            "the running copy keeps its profile"
+        );
+
+        runtime
+            .owned
+            .workflow_enqueue_prompt_and_maybe_start(
+                &session_id,
+                &workflow_id,
+                &endpoint_id,
+                Some("third run".to_string()),
+                None,
+                None,
+            )
+            .expect("the next run can start on the updated template");
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        let old_instance = session
+            .workflow_runtime_instance(busy_copy.id())
+            .expect("the running copy still belongs to its original run");
+        assert_eq!(old_instance.active_run_id(), busy_copy.active_run_id());
+        let next = session
+            .workflow_runtime_instances()
+            .iter()
+            .find(|instance| {
+                !instance.primary()
+                    && instance.id() != busy_copy.id()
+                    && instance.active_run_id().is_some()
+            })
+            .expect("the third run takes a new copy");
+        let next_id = next.node_agent_ids().values().next().unwrap();
+        let next_agent = runtime.owned.agent_store.get_agent(next_id).unwrap();
+        assert_eq!(
+            next_agent.model(),
             Some("template-model-2"),
-            "the busy copy takes the edited profile for its next turn"
+            "the next run uses the new template profile"
         );
     }
 }

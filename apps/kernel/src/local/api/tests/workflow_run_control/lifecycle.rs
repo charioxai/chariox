@@ -306,6 +306,32 @@ fn local_request_api_invokes_lists_gets_and_cancels_workflow_runs_inner(provider
         LocalDaemonResponse::WorkflowRunInvoked { workflow_run, .. } => workflow_run,
         _ => panic!("unexpected local response"),
     };
+    // Stop can retire the bound provider before returning. Resolve the run from the
+    // exact second invocation's delivered prompt so the input check follows that run.
+    let provider_run_id = if provider == "slow-structured" {
+        None
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        Some(loop {
+            let delivered_run = harness.with_app(|app| {
+                app.sessions()
+                    .get_session(session.id())
+                    .expect("workflow session should resolve")
+                    .active_prompt_for_agent(agent.id())
+                    .filter(|prompt| prompt.workflow_run_id() == Some(second_run.id()))
+                    .and_then(|prompt| prompt.durable_delivery_provider_run_id())
+                    .map(str::to_owned)
+            });
+            if let Some(run_id) = delivered_run {
+                break run_id;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the second workflow invocation should reach its PTY before Stop",
+            );
+            thread::sleep(Duration::from_millis(10));
+        })
+    };
     let cancelled = match harness
         .dispatch(LocalDaemonRequest::CancelWorkflowRun(
             CancelWorkflowRunRequest {
@@ -365,13 +391,7 @@ fn local_request_api_invokes_lists_gets_and_cancels_workflow_runs_inner(provider
             thread::sleep(Duration::from_millis(10));
         }
     } else {
-        let provider_run_id = harness.with_app(|app| {
-            app.providers()
-                .get_run_for_agent(session.id(), agent.id())
-                .expect("workflow provider run should resolve")
-                .id()
-                .to_string()
-        });
+        let provider_run_id = provider_run_id.expect("the stopped PTY turn had a provider run");
         loop {
             let interrupted = harness.with_app(|app| {
                 app.terminal().input_records().iter().any(|record| {

@@ -445,6 +445,7 @@ async fn remote_user_cannot_control_other_users_agents_or_endpoint_inner() {
             .expect("user should join session");
     }
 
+    let durable = app.durable_state_store();
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
 
@@ -585,19 +586,24 @@ async fn remote_user_cannot_control_other_users_agents_or_endpoint_inner() {
         else {
             panic!("expected Inbox");
         };
-        let [card] = cards.as_slice() else {
-            panic!("expected one refusal notice, got {cards:?}");
+        assert!(
+            cards.is_empty(),
+            "an unregistered workflow refusal must not raise an Inbox card: {cards:?}",
+        );
+        let inbox = durable
+            .person_inbox_state(DEFAULT_LOCAL_USER_ID, crate::session::unix_epoch_ms())
+            .expect("the durable owner Inbox state should resolve");
+        let [notice] = inbox.notices.as_slice() else {
+            panic!(
+                "expected one durable refusal notice, got {:?}",
+                inbox.notices
+            );
         };
-        let crate::local::PersonInboxCardBody::Notice(notice) = &card.body else {
-            panic!("expected refusal notice, got {card:?}");
-        };
+        assert!(notice.is_workflow_start_refusal());
+        assert_eq!(notice.owner_user_id, DEFAULT_LOCAL_USER_ID);
+        assert_eq!(notice.session_id, session_id);
         assert_eq!(notice.agent_id, local_agent_id);
         assert_eq!(notice.read, muted);
-        assert_eq!(
-            notice.origin,
-            crate::local::PersonInboxNoticeOrigin::Kernel,
-            "a refused workflow start is the kernel's own notice, not a requested notification"
-        );
     }
 
     let spawn_user_two = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {

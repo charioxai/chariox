@@ -33,9 +33,14 @@ async fn leased_prompt_is_rejected_before_launch_when_the_account_needs_sign_in(
             None,
         )
         .unwrap();
-    let profile = crate::transport::relay_peer::RelayAgentExecutionProfile::from(
-        &app.agents().get_agent(&leased.backing_agent_id).unwrap(),
-    );
+    let backing_agent = app.agents().get_agent(&leased.backing_agent_id).unwrap();
+    let owner = app
+        .provider_account_authority_owner_for_agent(&backing_agent)
+        .unwrap();
+    app.provider_account_profile_registry()
+        .mark_logged_out(&owner, "codex", "default")
+        .unwrap();
+    let profile = crate::transport::relay_peer::RelayAgentExecutionProfile::from(&backing_agent);
     let context = RemoteGitTurnContext {
         home_session_id: lease.home_session_id.clone(),
         home_agent_id: lease.home_agent_id.clone(),
@@ -68,7 +73,13 @@ async fn leased_prompt_is_rejected_before_launch_when_the_account_needs_sign_in(
         .await
         .expect_err("an unauthenticated worker account must refuse the prompt");
     assert!(
-        error.to_string().contains("is not authenticated"),
+        matches!(
+            &error,
+            crate::error::DaemonError::LocalTransport {
+                operation: crate::transport::relay_peer::ADMIT_LEASED_PROMPT_ACCOUNT_OPERATION,
+                message,
+            } if message.contains("is not authenticated")
+        ),
         "{error}"
     );
     let app = app.lock().await;
@@ -97,20 +108,34 @@ async fn unobserved_claude_replica_is_admitted_but_a_signed_out_one_is_refused()
     let mut config = crate::config::DaemonConfig::for_tests();
     config.accept_remote_leases = true;
     let mut app = DaemonApp::bootstrap(config).unwrap();
-    let lease = RemoteLeaseRuntime::new(&mut app)
-        .create_execution_lease(
-            "home-kernel",
-            "home-session",
-            "home-agent",
-            false,
-            crate::session::DEFAULT_LOCAL_USER_ID,
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let registry = app.provider_account_profile_registry();
+    let profile = registry
+        .materialize_replica(
+            owner,
+            &crate::account_profile::ProviderAccountMaterialization {
+                profile: crate::account_profile::ProviderAccountReplicaMetadata {
+                    provider_account_id: None,
+                    owner_user_id: owner.into(),
+                    provider: "claude".into(),
+                    profile_id: "claude-home-replica".into(),
+                    label: "Home account".into(),
+                    origin: crate::account_profile::ProviderAccountProfileOrigin::CharioxCreated,
+                    is_default: false,
+                },
+                files: Vec::new(),
+                generated_at_ms: 1,
+            },
         )
+        .unwrap();
+    let lease = RemoteLeaseRuntime::new(&mut app)
+        .create_execution_lease("home-kernel", "home-session", "home-agent", false, owner)
         .unwrap();
     let leased = RemoteLeaseRuntime::new(&mut app)
         .create_leased_agent(
             &lease.id,
             "claude",
-            "default",
+            &profile.profile_id,
             Some("claude-haiku-5-5".to_string()),
             None,
             None,
@@ -123,14 +148,11 @@ async fn unobserved_claude_replica_is_admitted_but_a_signed_out_one_is_refused()
     RemoteLeaseRuntime::new(&mut app)
         .require_leased_prompt_account(&leased.id)
         .expect("an unobserved Claude replica waits for the home's launch credential");
-    app.provider_account_profile_registry()
-        .mark_logged_out(crate::session::DEFAULT_LOCAL_USER_ID, "claude", "default")
+    registry
+        .mark_logged_out(owner, "claude", &profile.profile_id)
         .unwrap();
     let error = RemoteLeaseRuntime::new(&mut app)
         .require_leased_prompt_account(&leased.id)
         .expect_err("a Claude replica that needs sign-in refuses the prompt");
-    assert!(
-        error.to_string().contains("is not authenticated"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("not authenticated"), "{error}");
 }

@@ -351,6 +351,12 @@ pub(super) fn remote_dispatch_failure_outcome(
         REMOTE_PROVIDER_ACCOUNT_UNUSABLE_CODE,
     };
     let cause = match error {
+        DaemonError::LocalTransport { operation, message }
+            if *operation
+                == super::remote_prompt_worker_submission_runtime::UNAVAILABLE_SLICE_OPERATION =>
+        {
+            return crate::provider::TurnOutcome::new(TurnOutcomeKind::Other, false, message);
+        }
         DaemonError::RemotePromptRejected { reason } => *reason,
         DaemonError::RelayTransport { code, .. } => match code.as_str() {
             REMOTE_PROVIDER_ACCOUNT_MISSING_CODE | "provider_profile_unavailable" => {

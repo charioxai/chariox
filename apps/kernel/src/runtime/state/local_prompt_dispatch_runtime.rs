@@ -5355,10 +5355,8 @@ pub(in crate::runtime::state) mod tests {
             cancellation.dispatch.unwrap(),
             runtime.provider_runtime_lanes.clone(),
         );
-        // Let the native dispatch retry while cancellation owns the prompt,
-        // before simulating Claude's delayed UserPromptSubmit acknowledgement.
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        std::fs::write(&marker, format!("accepted:{prompt_id}")).unwrap();
+        // Stop owns the native process and must settle even if Claude never
+        // acknowledges the exact prompt that was being dispatched.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let session = runtime
@@ -5378,10 +5376,17 @@ pub(in crate::runtime::state) mod tests {
             }
         })
         .await
-        .expect("the cancellation must settle after acknowledgement");
-        runtime
-            .retire_owned_provider_run_after_terminal_failure(&session_id, run.id())
-            .await;
+        .expect("the cancellation must settle without a provider acknowledgement");
+        assert_eq!(
+            runtime
+                .owned
+                .provider_store
+                .get_run(run.id())
+                .unwrap()
+                .state(),
+            crate::provider::ProviderRunState::Ended,
+            "the unacknowledged turn's owned run is retired before settlement",
+        );
         assert!(
             failed_requests(&runtime, &agent_id).is_empty(),
             "a cancelled native request must not be remembered as failed"

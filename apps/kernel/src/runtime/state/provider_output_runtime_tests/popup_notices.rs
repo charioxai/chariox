@@ -2,7 +2,7 @@
 use super::*;
 
 #[tokio::test]
-async fn popup_notice_accepts_one_acknowledgement_and_rejects_empty_choices() {
+async fn popup_accepts_acknowledgement_or_free_text_and_requires_a_browser_choice() {
     let workspace = crate::test_support::TestWorktree::new("popup-notice");
     let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
@@ -36,9 +36,11 @@ async fn popup_notice_accepts_one_acknowledgement_and_rejects_empty_choices() {
     app.providers_mut().insert_run_for_test(run);
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
-    for choice_count in [1, 2] {
-        let mut choices =
-            vec![serde_json::json!({"id":"ack", "label":"OK", "reply":"acknowledged"})];
+    for choice_count in [0, 1, 2] {
+        let mut choices = Vec::new();
+        if choice_count > 0 {
+            choices.push(serde_json::json!({"id":"ack", "label":"OK", "reply":"acknowledged"}));
+        }
         if choice_count == 2 {
             choices.push(serde_json::json!({"id":"cancel", "label":"Cancel", "reply":"cancelled"}));
         }
@@ -60,21 +62,28 @@ async fn popup_notice_accepts_one_acknowledgement_and_rejects_empty_choices() {
                 }
             }) => result.expect("notice must enter the shared interaction store"),
         };
-        // The card always carries Cancel, whether or not the agent sent its own.
-        assert_eq!(
-            interaction.choices().len(),
-            2,
-            "{choice_count} agent choice(s)"
-        );
+        let (choice_id, custom_reply, expected_reply) = if choice_count == 0 {
+            assert_eq!(interaction.card_type(), "Question");
+            assert!(interaction.choices().is_empty());
+            assert_eq!(interaction.custom_choice().unwrap().id(), "reply");
+            ("reply", Some("typed answer"), "typed answer")
+        } else {
+            assert_eq!(
+                interaction.choices().len(),
+                2,
+                "{choice_count} agent choice(s)"
+            );
+            ("ack", None, "acknowledged")
+        };
         runtime
-            .resolve_runtime_interaction(session.id(), interaction.id(), "ack", None)
+            .resolve_runtime_interaction(session.id(), interaction.id(), choice_id, custom_reply)
             .await
             .unwrap();
         let result = call.await.unwrap();
         assert!(result.ok);
         assert_eq!(result.payload["status"], "answered");
-        assert_eq!(result.payload["choice_id"], "ack");
-        assert_eq!(result.payload["reply"], "acknowledged");
+        assert_eq!(result.payload["choice_id"], choice_id);
+        assert_eq!(result.payload["reply"], expected_reply);
         assert!(runtime
             .owned
             .session_store
@@ -87,9 +96,15 @@ async fn popup_notice_accepts_one_acknowledgement_and_rejects_empty_choices() {
         .dispatch_authenticated_runtime_tool_call(
             "fixture-popup-token",
             crate::transport::runtime_tools::REQUEST_POPUP_TOOL,
-            serde_json::json!({"message": "Fixture notice", "choices": []}),
+            serde_json::json!({
+                "message": "Fixture notice",
+                "choices": [],
+                "view": {"browser_region": {"tab_id": "tab", "ref": "backend:42"}},
+            }),
         )
         .await
         .unwrap_err();
-    assert!(empty.to_string().contains("at least one choice"));
+    assert!(empty
+        .to_string()
+        .contains("projected browser card requires at least one choice"));
 }

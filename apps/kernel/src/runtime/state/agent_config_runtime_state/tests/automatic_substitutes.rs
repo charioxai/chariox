@@ -930,6 +930,29 @@ impl FailingTurn {
             .unwrap();
     }
 
+    async fn wait_for_primary_follow_up(&self, substitute: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !self
+            .active_prompt()
+            .and_then(|prompt| {
+                prompt
+                    .durable_delivery_provider_run_id()
+                    .map(str::to_string)
+            })
+            .filter(|run| run != substitute)
+            .is_some_and(|run| {
+                self.provider_inputs(&run)
+                    .contains("implement that solution")
+            })
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the follow-up is never dispatched"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// The queued follow-up runs on a fresh run of the configured profile,
     /// with the substitute's answer, and the substitute run is retired.
     fn assert_follow_up_on_the_primary(&self, substitute: &str) {
@@ -1094,6 +1117,7 @@ async fn a_follow_up_queued_behind_a_cancelled_structured_substitute_reaches_the
         .await
         .expect("the cancelled turn settles");
 
+    turn.wait_for_primary_follow_up(&substitute).await;
     turn.assert_follow_up_on_the_primary(&substitute);
 }
 
@@ -1138,26 +1162,7 @@ async fn a_follow_up_promoted_by_a_structured_abort_acknowledgement_reaches_the_
     // The acknowledgement settles the cancelled turn; no terminal event follows.
     turn.runtime.reap_structured_prompt_jobs_and_dispatch();
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !turn
-        .active_prompt()
-        .and_then(|prompt| {
-            prompt
-                .durable_delivery_provider_run_id()
-                .map(str::to_string)
-        })
-        .filter(|run| run != &substitute)
-        .is_some_and(|run| {
-            turn.provider_inputs(&run)
-                .contains("implement that solution")
-        })
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the follow-up is never dispatched"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    turn.wait_for_primary_follow_up(&substitute).await;
     turn.assert_follow_up_on_the_primary(&substitute);
 }
 

@@ -1134,7 +1134,13 @@ mod tests {
                     },
                 )),
                 usage: ProviderRunTokenUsage {
-                    accounting: None,
+                    accounting: Some(crate::usage_accounting::Usage {
+                        input: Some(40000),
+                        cached_input: Some(12000),
+                        output: Some(2100),
+                        reasoning: Some(800),
+                        ..Default::default()
+                    }),
                     turn_accounting: None,
                     total_tokens: Some(42100),
                     last_tokens: Some(8900),
