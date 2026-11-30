@@ -260,15 +260,21 @@ async fn worker_has_acknowledged_output(socket: &mut Socket, job: &str) {
             let session_id = &room["id"];
             let list = request(
                 socket,
-                json!({"RoomTerminal": {
-                    "session_id": session_id, "operation": {"operation": "exec_list"},
+                json!({"RunCommand": {
+                    "target": {"kind": "room_workspace", "session_id": session_id},
+                    "operation": {"operation": "exec_list"},
                 }}),
             )
             .await;
-            if let Some(exec_id) = list["RoomTerminal"]["result"]["execs"][0]["exec_id"].as_str() {
-                let read = request_result(socket, json!({"RoomTerminal": {
-                    "session_id": session_id, "operation": {"operation":"exec_read", "exec_id":exec_id, "after_cursor":0},
-                }})).await;
+            if let Some(exec_id) = list["RunCommand"]["result"]["execs"][0]["exec_id"].as_str() {
+                let read = request_result(
+                    socket,
+                    json!({"RunCommand": {
+                        "target": {"kind": "room_workspace", "session_id": session_id},
+                        "operation": {"operation":"exec_read", "exec_id":exec_id, "after_cursor":0},
+                    }}),
+                )
+                .await;
                 if read.is_err_and(|error| {
                     error["message"].as_str().is_some_and(|message| {
                         message.contains("resume from the last consumed cursor")

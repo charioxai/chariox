@@ -13,7 +13,7 @@
 //!
 //! It runs on its own thread: the runtime it watches may be what stopped advancing.
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::runtime::app_lock::AppLockHolder;
@@ -152,6 +152,7 @@ pub(crate) fn restarts_after_failed_exit(policy: &str) -> bool {
 
 pub(crate) fn start(router: Arc<CommandRouter>) {
     let runtime = tokio::runtime::Handle::try_current().ok();
+    let router = Arc::downgrade(&router);
     let spawned = std::thread::Builder::new()
         .name("chariox-wedge-watch".into())
         .spawn(move || watch(router, runtime));
@@ -164,11 +165,14 @@ pub(crate) fn start(router: Arc<CommandRouter>) {
     }
 }
 
-fn watch(router: Arc<CommandRouter>, runtime: Option<tokio::runtime::Handle>) {
+fn watch(router: Weak<CommandRouter>, runtime: Option<tokio::runtime::Handle>) {
     let tick = crate::runtime::stall_watchdog::STALL_THRESHOLD;
     let mut degraded = false;
     loop {
         std::thread::sleep(tick);
+        let Some(router) = router.upgrade() else {
+            return;
+        };
         let config = router.relay_config_snapshot();
         let verdict = judge(
             crate::runtime::app_lock::current_holder(),
@@ -397,6 +401,22 @@ fn record_owner_notice(router: &CommandRouter, title: &str, body: String) {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn a_watchdog_does_not_keep_a_stopped_kernel_and_its_state_owner_alive() {
+        let app = crate::app::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            8,
+        ));
+        let stopped = Arc::downgrade(&router);
+        start(router.clone());
+        drop(router);
+        assert!(
+            stopped.upgrade().is_none(),
+            "a stopped kernel releases its owner"
+        );
+    }
 
     fn token(claims: serde_json::Value) -> String {
         format!(

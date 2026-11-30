@@ -301,6 +301,18 @@ impl ProviderRunRuntimeRegistry {
         });
     }
 
+    /// The next program owns this child now. Ordinary clear must not retire it.
+    pub(super) fn release_handed_over_claude(&self, run_id: &str) {
+        self.claude_owned_processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id);
+        self.claude_processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id);
+    }
+
     pub(super) fn clear_runtime_state(&self, run_id: &str, stop_opencode: bool) {
         self.take_assessment_output(run_id);
         self.retire_claude_runtime(run_id);

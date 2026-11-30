@@ -248,6 +248,57 @@ impl OwnedProcessSignals {
         Ok(())
     }
 
+    /// After the resource domain transfers detached jobs to their agent, the
+    /// old provider must no longer signal those jobs through its saved witnesses.
+    pub(crate) fn release_detached_jobs(&mut self) -> io::Result<()> {
+        self.release_detached_from(&snapshot()?)
+    }
+
+    fn release_detached_from(&mut self, rows: &[ProcessIdentity]) -> io::Result<()> {
+        if self.claim.marker.is_some() {
+            return Err(io::Error::other(
+                "a claimed process tree cannot release its launch claim",
+            ));
+        }
+        self.refresh_from(rows);
+        let mut retained = std::collections::BTreeSet::from([self.root]);
+        for (pid, start) in &self.owned {
+            let readable = rows
+                .iter()
+                .find(|row| row.pid == *pid && !row.start.is_empty() && row.start == *start);
+            if readable.is_none_or(|row| {
+                row.group <= 1
+                    || row.session <= 1
+                    || row.parent == 0
+                    || self.exclusive_session == Some(row.session)
+                    || (row.parent > 1
+                        && !rows
+                            .iter()
+                            .any(|parent| parent.pid == row.parent && !parent.start.is_empty()))
+            }) {
+                // Missing or unreadable metadata never authorizes dropping a witness.
+                retained.insert(*pid);
+            }
+        }
+        loop {
+            let added: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    self.matches(row)
+                        && retained.contains(&row.parent)
+                        && !retained.contains(&row.pid)
+                })
+                .map(|row| row.pid)
+                .collect();
+            if added.is_empty() {
+                break;
+            }
+            retained.extend(added);
+        }
+        self.owned.retain(|pid, _| retained.contains(pid));
+        Ok(())
+    }
+
     fn group_with(
         &mut self,
         rows: &[ProcessIdentity],
@@ -1070,6 +1121,95 @@ mod tests {
             exited: false,
         }
     }
+    #[test]
+    fn releasing_detached_jobs_retains_the_provider_tree_and_session() {
+        let mut rows = vec![
+            row(42, 1, 42, "root"),
+            row(43, 42, 43, "attached-tool"),
+            row(44, 1, 44, "detached-job"),
+            row(45, 44, 44, "detached-child"),
+            row(46, 1, 46, "same-session"),
+        ];
+        for entry in &mut rows {
+            entry.session = entry.group;
+        }
+        rows[4].session = 42;
+        let mut signals = OwnedProcessSignals {
+            root: 42,
+            exclusive_session: Some(42),
+            owned: rows
+                .iter()
+                .map(|row| (row.pid, row.start.clone()))
+                .collect(),
+            claim: Claim::default(),
+        };
+        signals.release_detached_from(&rows).unwrap();
+        assert_eq!(
+            signals.owned.keys().copied().collect::<Vec<_>>(),
+            [42, 43, 46]
+        );
+        signals.refresh_from(&rows);
+        assert_eq!(
+            signals.owned.keys().copied().collect::<Vec<_>>(),
+            [42, 43, 46],
+            "the next cleanup must not recapture transferred jobs"
+        );
+    }
+
+    #[test]
+    fn releasing_detached_jobs_preserves_unknown_and_reused_birth_witnesses() {
+        let mut rows = vec![
+            row(42, 1, 42, "root"),
+            row(43, 1, 43, ""),
+            row(44, 43, 44, "unknown-parent-child"),
+            row(46, 1, 46, "new-birth"),
+            row(47, 46, 47, "reused-parent-child"),
+            row(48, 999, 48, "missing-parent"),
+            row(49, 1, 49, "detached-job"),
+            row(50, 1, 50, ""),
+            row(51, 0, 51, "unknown-parent-namespace"),
+        ];
+        for entry in &mut rows {
+            entry.session = entry.group;
+        }
+        let mut signals = OwnedProcessSignals {
+            root: 42,
+            exclusive_session: Some(42),
+            owned: rows
+                .iter()
+                .map(|row| (row.pid, row.start.clone()))
+                .collect(),
+            claim: Claim::default(),
+        };
+        signals.owned.insert(43, "unreadable-birth".into());
+        signals.owned.insert(45, "missing-row".into());
+        signals.owned.insert(46, "old-birth".into());
+        signals.release_detached_from(&rows).unwrap();
+        assert_eq!(
+            signals.owned.keys().copied().collect::<Vec<_>>(),
+            [42, 43, 44, 45, 46, 47, 48, 50, 51]
+        );
+        assert_eq!(signals.owned[&43], "unreadable-birth");
+        assert_eq!(signals.owned[&46], "old-birth");
+    }
+
+    #[test]
+    fn releasing_detached_jobs_never_discards_a_launch_claim() {
+        let mut signals = OwnedProcessSignals {
+            root: 42,
+            exclusive_session: Some(42),
+            owned: BTreeMap::from([(42, "root".into()), (43, "detached".into())]),
+            claim: Claim {
+                marker: Some(b"claim".to_vec()),
+                ..Default::default()
+            },
+        };
+        let before = signals.owned.clone();
+        assert!(signals.release_detached_from(&[]).is_err());
+        assert_eq!(signals.owned, before);
+        assert_eq!(signals.claim.marker.as_deref(), Some(b"claim".as_slice()));
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn witnessed_exit_distinguishes_zombies_reuse_and_unknown_identity() {
