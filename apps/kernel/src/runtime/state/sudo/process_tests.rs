@@ -1292,3 +1292,73 @@ async fn an_owners_agent_covers_its_background_process_past_the_shell_that_start
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     }
 }
+
+/// The pid of `pid`'s parent now, from the OS.
+fn parent_of(pid: u32) -> Option<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()?
+        .rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// Row 776: a command covered while it was still its launcher keeps the agent's access after
+/// it execs in the same process and after the shell that linked it to the agent exits.
+#[tokio::test]
+async fn an_owners_agent_cover_survives_the_exec_of_the_covered_launcher() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sh -c 'while [ ! -e {dir}/exec ]; do sleep 0.05; done; exec sleep 120' & \
+         echo $! > {dir}/launcher; sleep 120 & echo $! > {dir}/sibling; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let pid = |name: &str| {
+        let path = scratch.path().join(name);
+        async move { file(&path).await.trim().parse::<u32>().unwrap() }
+    };
+    let (launcher, sibling) = (pid("launcher").await, pid("sibling").await);
+    let identity = |pid: u32| inspect(pid).unwrap().0;
+    let cover = |pid: u32| {
+        let run_id = f.state.reach_for_peer(&identity(pid)).unwrap().run_id;
+        f.state.cover_agent_process(
+            &run_id,
+            &crate::local::CoverKernelAccessProcessRequest { pid, start: None },
+        )
+    };
+    let reach = f.state.reach_for_peer(&identity(launcher)).unwrap();
+    cover(launcher).expect("the agent covers its launcher before it execs");
+    let shell = parent_of(launcher).unwrap();
+
+    std::fs::write(scratch.path().join("exec"), b"1").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !identity(launcher).executable.ends_with("/sleep") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the launcher execs its command in the same process");
+    let _cleanup = SiblingCleanup::new(vec![launcher, sibling]);
+    // A later cover by the agent keeps the earlier one, which now runs another program.
+    cover(sibling).expect("the agent covers a second command");
+
+    std::fs::write(scratch.path().join("release"), b"1").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while parent_of(launcher) == Some(shell) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the shell that linked the command to the agent exits");
+    let kept = f
+        .state
+        .reach_for_peer(&identity(launcher))
+        .expect("the exec'd command keeps the agent's access after its shell exits");
+    assert_eq!(kept.id, reach.id);
+    assert!(f.state.reach_for_peer(&identity(sibling)).is_ok());
+}

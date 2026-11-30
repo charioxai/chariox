@@ -57,7 +57,8 @@ impl KernelRuntimeState {
             })
             .collect::<Vec<_>>();
         // A background process the agent covered stays in its run's tree after its parent
-        // exits; it was in that tree, verified by ancestry, when it was covered.
+        // exits; it was in that tree, verified by ancestry, when it was covered. It counts by
+        // birth identity in the verified chain, so it keeps counting after it execs.
         roots.extend(
             self.owned
                 .provider_process_tracking
@@ -67,7 +68,6 @@ impl KernelRuntimeState {
                 .flat_map(|(run_id, processes)| {
                     processes
                         .iter()
-                        .filter(|process| !process.gone())
                         .map(|process| (process.clone(), vec![run_id.clone()]))
                 })
                 .collect::<Vec<_>>(),
@@ -88,12 +88,8 @@ impl KernelRuntimeState {
             .find_map(|(index, identity)| {
                 roots
                     .iter()
-                    .find(|(launched, _)| {
-                        // Wrapper exec preserves the OS start identity, unlike PID reuse.
-                        launched.pid == identity.pid
-                            && launched.uid == identity.uid
-                            && launched.start == identity.start
-                    })
+                    // Wrapper exec preserves the OS start identity, unlike PID reuse.
+                    .find(|(launched, _)| launched.same_process(identity))
                     .map(|(_, owners)| (index, owners))
             })
             .ok_or_else(|| error("peer is outside a tracked provider process tree"))?;
@@ -144,8 +140,8 @@ impl KernelRuntimeState {
             .agent_covered
             .entry(run_id.to_string())
             .or_default();
-        covered.retain(|process| !process.gone());
-        if !covered.contains(&target) {
+        covered.retain(|process| !process.exited());
+        if !covered.iter().any(|process| process.same_process(&target)) {
             if covered.len() >= super::super::kernel_access::cover::MAX_COVERED {
                 return Err(Refusal::CoverLimit.error());
             }
