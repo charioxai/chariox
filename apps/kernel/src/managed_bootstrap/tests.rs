@@ -2506,12 +2506,43 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
     let _env = crate::env_lock::lock();
     let _restore = EnvironmentRestoreGuard::capture([
         MANAGED_KERNEL_PURPOSE_ENV,
+        "CHARIOX_MANAGED_BOOTSTRAP_RECEIPT",
         "CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT",
         "CHARIOX_SLICE_MACHINE_ID",
     ]);
     std::env::remove_var(MANAGED_KERNEL_PURPOSE_ENV);
+    std::env::remove_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT");
     std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");
     std::env::remove_var("CHARIOX_SLICE_MACHINE_ID");
+
+    let root = std::env::temp_dir().join(format!(
+        "chariox-offload-vault-receipt-{}-{}",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let user_receipt_path = root.join("user-receipt.json");
+    let offload_receipt_path = root.join("offload-receipt.json");
+    let write_receipt = |path: &std::path::Path, purpose: Option<ManagedKernelPurpose>| {
+        BootstrapReceipt {
+            schema_version: 3,
+            status: BootstrapReceiptStatus::Confirmed,
+            environment_id: "managed-env-vault".to_string(),
+            machine_id: "managed-machine-vault".to_string(),
+            kernel_id: "managed-kernel-vault".to_string(),
+            generation: 1,
+            relay_public_key: "managed-public-key".to_string(),
+            runtime_release_digest: format!("sha256:{}", "a".repeat(64)),
+            managed_repository_root: Some("/home/chariox".to_string()),
+            confirmed_at: Some("2026-09-20T20:00:00Z".to_string()),
+            context_plan: None,
+            purpose,
+        }
+        .persist(path)
+        .unwrap();
+    };
+    write_receipt(&user_receipt_path, None);
+    write_receipt(&offload_receipt_path, Some(ManagedKernelPurpose::OffloadJob));
 
     assert!(!offload_worker_vault_default_enabled());
     let user_vault = crate::config::UserCredentialVaultConfig::default();
@@ -2521,14 +2552,31 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
         "regular and rented user_machine kernels must keep CharioxEncrypted by default"
     );
 
-    std::env::set_var(MANAGED_KERNEL_PURPOSE_ENV, "user_machine");
-    assert!(!offload_worker_vault_default_enabled());
+    // Direct / local launch with an inherited CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job but NO
+    // confirmed managed bootstrap receipt must keep CharioxEncrypted and reject ProcessMemory.
+    std::env::set_var(MANAGED_KERNEL_PURPOSE_ENV, "offload_job");
+    assert!(
+        !offload_worker_vault_default_enabled(),
+        "direct local launch with inherited env var must not enable volatile ProcessMemory Vault"
+    );
     assert_eq!(
         crate::config::UserCredentialVaultConfig::default().backend,
         crate::config::CredentialVaultBackend::CharioxEncrypted
     );
 
-    std::env::set_var(MANAGED_KERNEL_PURPOSE_ENV, "offload_job");
+    // Managed user_machine confirmed receipt must stay CharioxEncrypted even if env is forced.
+    std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &user_receipt_path);
+    assert!(
+        !offload_worker_vault_default_enabled(),
+        "user_machine receipt must stay encrypted even if CHARIOX_MANAGED_KERNEL_PURPOSE is set"
+    );
+    assert_eq!(
+        crate::config::UserCredentialVaultConfig::default().backend,
+        crate::config::CredentialVaultBackend::CharioxEncrypted
+    );
+
+    // Supervised offload_job confirmed receipt + env enables empty, unlocked ProcessMemory Vault.
+    std::env::set_var("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT", &offload_receipt_path);
     assert!(offload_worker_vault_default_enabled());
     let offload_vault = crate::config::UserCredentialVaultConfig::default();
     assert_eq!(
@@ -2548,4 +2596,34 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
         !status.awaiting_passphrase,
         "offload worker Vault must not wait for a passphrase"
     );
+
+    // LockCredentialVault must explicitly refuse on ProcessMemory rather than reporting locked
+    // while leaving in-memory values usable.
+    let mut daemon_config = crate::config::DaemonConfig::for_tests();
+    daemon_config.user_config.credential_vault = offload_vault;
+    let projection = crate::runtime::projection::DaemonConfigProjectionStore::new(daemon_config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let lock_err = rt
+        .block_on(
+            crate::runtime::user_config_executor::execute_lock_credential_vault_request(
+                &projection,
+                crate::local::LockCredentialVaultRequest,
+            ),
+        )
+        .expect_err("locking an in-memory offload worker Vault must return an explicit refusal");
+    assert!(
+        matches!(
+            lock_err,
+            DaemonError::VaultUnlock {
+                code: "vault_lock_unsupported",
+                retryable: false,
+                ..
+            }
+        ),
+        "unexpected lock error: {lock_err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

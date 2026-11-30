@@ -41,10 +41,31 @@ pub(crate) const MANAGED_PROVIDER_TOPOLOGY_ENV: &str = "CHARIOX_MANAGED_PROVIDER
 pub(crate) const MANAGED_KERNEL_PURPOSE_ENV: &str = "CHARIOX_MANAGED_KERNEL_PURPOSE";
 
 /// Row 804-v: offload worker machines (`purpose = offload_job`) carry no owner logins and start
-/// with an empty, unlocked process-memory Vault by default.
+/// with an empty, unlocked process-memory Vault by default. Grounded in BOTH the supervisor's
+/// purpose marker AND a confirmed `offload_job` `BootstrapReceipt` at
+/// `CHARIOX_MANAGED_BOOTSTRAP_RECEIPT`, so a local or self-hosted kernel launched directly with an
+/// inherited `CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job` never silently drops its encrypted Vault.
 pub(crate) fn offload_worker_vault_default_enabled() -> bool {
-    std::env::var(MANAGED_KERNEL_PURPOSE_ENV).as_deref()
-        == Ok(ManagedKernelPurpose::OffloadJob.as_str())
+    if std::env::var(MANAGED_KERNEL_PURPOSE_ENV)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        != Some(ManagedKernelPurpose::OffloadJob.as_str())
+    {
+        return false;
+    }
+    let Some(receipt_path) = std::env::var_os("CHARIOX_MANAGED_BOOTSTRAP_RECEIPT")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+    else {
+        return false;
+    };
+    matches!(
+        BootstrapReceipt::read(&receipt_path),
+        Ok(Some(receipt))
+            if receipt.status == BootstrapReceiptStatus::Confirmed
+                && receipt.machine_purpose() == ManagedKernelPurpose::OffloadJob
+    )
 }
 pub(crate) const PATH1_SHARED_HOST_SELECTOR_ENVS: &[&str] = &[
     "CHARIOX_CAPABILITY_ISOLATION_ROOT",
