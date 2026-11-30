@@ -1,0 +1,235 @@
+//! Row 790: a delegate bound to its child's task ends with that task, wherever the child lives.
+//! A child that is gone or lost its task settles the delegation once; a running child stays open.
+use super::*;
+use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, Outcome};
+
+struct Placed {
+    runtime: KernelRuntimeState,
+    app: Arc<Mutex<DaemonApp>>,
+    child_task: String,
+    room: String,
+    destination: String,
+    parent: String,
+    child: String,
+    _worktree: crate::test_support::TestWorktree,
+}
+
+/// A parent whose task delegated to a child placed in another Room; the delegate is bound to the
+/// child's running turn there.
+async fn placed_child(label: &str) -> Placed {
+    let worktree = crate::test_support::TestWorktree::new(label);
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let (destination, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request().with_alias("destination"))
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, session.id(), parent.id());
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let parent_agent = runtime.owned.agent_store.get_agent(parent.id()).unwrap();
+    let child = runtime
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(destination.id(), "dev-stub")
+                .with_parent(&parent_agent),
+        )
+        .await
+        .unwrap();
+    let child_task = {
+        let mut app = app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, destination.id(), child.id());
+        app.prompt_owner_active_prompt_for_agent(destination.id(), child.id())
+            .unwrap()
+            .unwrap()
+            .id()
+            .to_owned()
+    };
+    let store = &runtime.owned.durable_state_store;
+    let owner = session.owner_user_id().to_string();
+    for (room, agent, prompt) in [
+        (session.id(), parent.id(), "parent-task"),
+        (destination.id(), child.id(), child_task.as_str()),
+    ] {
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: owner.clone(),
+                room: room.into(),
+                agent: agent.into(),
+                prompt: prompt.into(),
+                run: None,
+                now: 1,
+            })
+            .unwrap();
+    }
+    store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner,
+            room: session.id().into(),
+            agent: parent.id().into(),
+            prompt: "parent-task".into(),
+            run: None,
+            id: "delegate".into(),
+            kind: "delegate".into(),
+            resource: Some(child.id().into()),
+            now: 1,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::DispatchReceipt {
+            id: "delegate".into(),
+            accepted: true,
+            resource: Some(child.id().into()),
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::BindCrossRoomDelegate {
+            parent_task: "parent-task".into(),
+            child_task: child_task.clone(),
+        })
+        .unwrap();
+    Placed {
+        room: session.id().into(),
+        destination: destination.id().into(),
+        parent: parent.id().into(),
+        child: child.id().into(),
+        runtime,
+        app,
+        child_task,
+        _worktree: worktree,
+    }
+}
+
+impl Placed {
+    fn delegate_status(&self) -> String {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_task("parent-task")
+            .unwrap()
+            .unwrap()
+            .obligations
+            .iter()
+            .find(|o| o.id == "delegate")
+            .unwrap()
+            .status
+            .clone()
+    }
+
+    fn delegate_events(&self) -> Vec<crate::durable_state::agent_lifecycle::InboxEvent> {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_inbox(&self.room, &self.parent, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.source_id == self.child_task)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_settles_a_placed_childs_finished_task_and_leaves_a_running_one_open() {
+    let placed = placed_child("lost-delegate-placed-done").await;
+    placed
+        .runtime
+        .sweep_agent_lifecycle_for_test()
+        .await
+        .unwrap();
+    assert_eq!(
+        placed.delegate_status(),
+        "open",
+        "a running child keeps its delegation open"
+    );
+    // The child's turn ends.
+    let run = placed
+        .app
+        .lock()
+        .await
+        .providers()
+        .get_run_for_agent(&placed.destination, &placed.child)
+        .unwrap();
+    placed
+        .runtime
+        .owned
+        .complete_local_prompt_without_advance(&placed.destination, &placed.child, Some(run.id()))
+        .unwrap();
+    let Outcome::Settled { task, .. } = placed
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Settle {
+            room: placed.destination.clone(),
+            agent: placed.child.clone(),
+            prompt: placed.child_task.clone(),
+            run: run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now: 2,
+        })
+        .unwrap()
+    else {
+        panic!("settled")
+    };
+    assert_eq!(task.state, ExecutionState::Done);
+    // Its terminal is recorded in its own Room; the parent's Room never hears of it.
+    placed
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::SourceOutcome {
+            now: 3,
+            public_answer: None,
+            room: placed.destination.clone(),
+            source: placed.child_task.clone(),
+            occurrence: format!("task-terminal-{}", placed.child_task),
+            success: true,
+        })
+        .unwrap();
+    for _ in 0..2 {
+        placed
+            .runtime
+            .sweep_agent_lifecycle_for_test()
+            .await
+            .unwrap();
+    }
+    assert_ne!(placed.delegate_status(), "open");
+    assert_eq!(placed.delegate_events().len(), 1);
+}
+
+#[tokio::test]
+async fn a_delegate_whose_bound_task_is_gone_settles_once_as_lost() {
+    let placed = placed_child("lost-delegate-task-gone").await;
+    placed
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Withdraw {
+            task: placed.child_task.clone(),
+        })
+        .unwrap();
+    for _ in 0..2 {
+        placed
+            .runtime
+            .sweep_agent_lifecycle_for_test()
+            .await
+            .unwrap();
+    }
+    assert_eq!(placed.delegate_status(), "failed");
+    assert_eq!(placed.delegate_events().len(), 1);
+}
+
+#[tokio::test]
+async fn the_end_of_a_placed_childs_room_settles_its_bound_delegation_once() {
+    let placed = placed_child("lost-delegate-room-ended").await;
+    placed
+        .runtime
+        .end_session(&placed.destination)
+        .await
+        .unwrap();
+    assert_eq!(placed.delegate_status(), "failed");
+    let events = placed.delegate_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+}
