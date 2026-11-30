@@ -751,36 +751,9 @@ async fn kfinish_a_wait_closed_by_the_second_receipt_turn_publishes_that_turns_a
             .finish_agent_task_settlement(Some((task.clone(), correction)), &kid.child_prompt)
             .await
             .unwrap();
-        let receipt = store
-            .agent_inbox(&team.room, &team.parent, 0)
-            .unwrap()
-            .into_iter()
-            .find(|event| {
-                event.kind == "child_finished"
-                    && event.payload["child_task_id"] == task.task_id.as_str()
-            })
-            .expect("the child's end reaches its parent");
-        ack(&team, receipt.sequence, true).await;
-        let receipt_turn = store
-            .agent_tasks(Some(&team.room), Some(&team.parent))
-            .unwrap()
-            .into_iter()
-            .find(|t| t.task_id != parent_task.task_id && t.state == ExecutionState::Working)
-            .expect("each receipt is handled in its own turn");
-        let receipt_prompt = team
-            .runtime
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(
-                &team
-                    .runtime
-                    .owned
-                    .session_store
-                    .get_session(&team.room)
-                    .unwrap(),
-                &team.parent,
-            )
-            .unwrap();
+        let (receipt, receipt_turn, receipt_prompt) =
+            receipt_turn_of(&team, &task.task_id, &parent_task.task_id).await;
+        ack(&team, receipt, true).await;
         let crate::durable_state::agent_lifecycle::Outcome::Settled {
             task: settled,
             correction,
@@ -788,7 +761,7 @@ async fn kfinish_a_wait_closed_by_the_second_receipt_turn_publishes_that_turns_a
             .agent_lifecycle(Operation::Settle {
                 room: team.room.clone(),
                 agent: team.parent.clone(),
-                prompt: receipt_turn.prompt_id.clone(),
+                prompt: receipt_prompt.id().into(),
                 run: team.parent_run.clone(),
                 has_answer: true,
                 cancelled: false,
@@ -830,4 +803,77 @@ async fn kfinish_a_wait_closed_by_the_second_receipt_turn_publishes_that_turns_a
         published_answer(&team, &parent_task.task_id).unwrap()["task_id"],
         receipt_turns[1].as_str()
     );
+}
+
+/// The parent's turn that the child's `child_finished` receipt (of `child_task`) is delivered to.
+/// Delivery is driven through the kernel's own inbox delivery when the child's end did not
+/// already start that turn. Fails naming the inbox and tasks when no such turn exists.
+async fn receipt_turn_of(
+    team: &Family,
+    child_task: &str,
+    waiting_task: &str,
+) -> (
+    u64,
+    crate::durable_state::agent_lifecycle::AgentTaskExecution,
+    crate::session::PromptQueueItem,
+) {
+    let store = &team.runtime.owned.durable_state_store;
+    let receipt = || {
+        store
+            .agent_inbox(&team.room, &team.parent, 0)
+            .unwrap()
+            .into_iter()
+            .find(|event| {
+                event.kind == "child_finished" && event.payload["child_task_id"] == child_task
+            })
+            .expect("the child's end reaches its parent")
+    };
+    let active = || {
+        team.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(
+                &team
+                    .runtime
+                    .owned
+                    .session_store
+                    .get_session(&team.room)
+                    .unwrap(),
+                &team.parent,
+            )
+    };
+    if active().is_none() {
+        team.runtime
+            .deliver_agent_inbox_for_test(&team.room, &team.parent)
+            .await
+            .unwrap();
+    }
+    let event = receipt();
+    let diagnosis = || {
+        format!(
+            "receipt {:?} state {} prompt {:?}/{:?}; parent tasks {:?}",
+            event.sequence,
+            event.state,
+            event.prompt_id,
+            event.target_prompt_id,
+            store
+                .agent_tasks(Some(&team.room), Some(&team.parent))
+                .unwrap()
+                .iter()
+                .map(|t| (t.task_id.clone(), t.prompt_id.clone(), t.state.clone()))
+                .collect::<Vec<_>>()
+        )
+    };
+    let prompt = active().unwrap_or_else(|| panic!("the receipt starts no turn: {}", diagnosis()));
+    let turn = store
+        .agent_turn_task(&team.room, &team.parent, prompt.id())
+        .unwrap()
+        .unwrap_or_else(|| panic!("the receipt's turn has no task: {}", diagnosis()));
+    assert_ne!(
+        turn.task_id,
+        waiting_task,
+        "the receipt turn is its own task, not the waiting one: {}",
+        diagnosis()
+    );
+    (event.sequence, turn, prompt)
 }
