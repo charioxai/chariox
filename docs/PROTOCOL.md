@@ -904,8 +904,10 @@ Local daemon protocol 1000 replaces `spawned_by_agent_id` and the agent's
 absent for a root), and adds `spawn_key`, the parent's command id of the spawn
 that created the agent. A caller above an agent controls it, at any depth,
 whatever either agent's permission level or mode; any other agent of the same
-owner controls it as a peer when its own level and mode are at least the
-agent's (row 405). The owner changes the edge with
+owner, in any of the owner's Rooms, controls it as a peer when its own level
+and mode are at least the agent's (row 405). An agent below it is never its
+peer: it messages the agent, urgently too, and never controls it. The owner
+changes the edge with
 `SetAgentParent {session_id, agent_id, parent_agent_id}` (answered by
 `AgentParentChanged {agent}`), and so does an agent of the owner, with the
 owner's reach and no sudo window (`agent parent <agent> <parent|none>`). Both
