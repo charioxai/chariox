@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { LocalIpcClient } from '../../../packages/kernel-client/dist/ipc.js'
 import * as requests from '../../../packages/kernel-client/dist/ipc-requests.js'
 
@@ -613,13 +613,8 @@ async function main() {
             && String(interaction.id).startsWith('antigravity-permission-')
             && !approvedInteractionIds.has(interaction.id)
           ) {
-            const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-            const cardMessage = String(interaction.message ?? '')
-            const expectedWriteRe = new RegExp(
-              `echo\\s+["']?${escapeRegExp(permMarker)}["']?\\s*>\\s*["']?(?:${escapeRegExp(permTarget)}|[^\\s"']*perm-drill-created\\.txt)["']?`,
-            )
-            if (!expectedWriteRe.test(cardMessage)) {
-              throw new Error(`unexpected antigravity permission card message did not match intended shell write command (echo ${permMarker} > ${permTarget}): ${JSON.stringify({ title: interaction.title ?? null, message: cardMessage })}`)
+            if (!matchesIntendedPermissionWrite(interaction.message, permMarker, permTarget, worktree)) {
+              throw new Error(`unexpected antigravity permission card message did not match intended shell write command (echo ${permMarker} > ${permTarget}): ${JSON.stringify({ title: interaction.title ?? null, message: interaction.message ?? null })}`)
             }
             const choices = interaction.choices ?? []
             const approveOption = choices.find((opt) => opt.id === 'allow_once')
@@ -714,7 +709,71 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error?.stack ?? error)
-  process.exit(1)
-})
+function extractDecodedPermissionCommands(message) {
+  const text = String(message ?? '')
+  const newlineIdx = text.indexOf('\n')
+  const body = newlineIdx >= 0 ? text.slice(newlineIdx + 1).trim() : text.trim()
+  if (!body) return { commands: [], cwd: null }
+  try {
+    const parsed = JSON.parse(body)
+    if (typeof parsed === 'string') return { commands: [parsed], cwd: null }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rawCwd = parsed.Cwd ?? parsed.cwd
+      const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? rawCwd.trim() : null
+      const commands = []
+      for (const key of ['CommandLine', 'commandLine', 'command', 'cmd', 'script']) {
+        const value = parsed[key]
+        if (typeof value === 'string') {
+          commands.push(value)
+        } else if (Array.isArray(value)) {
+          for (const item of value) {
+            if (typeof item === 'string') commands.push(item)
+          }
+        }
+      }
+      return { commands, cwd }
+    }
+  } catch {
+    return { commands: [], cwd: null }
+  }
+  return { commands: [], cwd: null }
+}
+
+function unquoteShellToken(token) {
+  const trimmed = String(token ?? '').trim()
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)
+    || (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1)
+  }
+  return trimmed
+}
+
+export function matchesIntendedPermissionWrite(message, permMarker, permTarget, worktree) {
+  const { commands, cwd } = extractDecodedPermissionCommands(message)
+  const expectedTarget = path.resolve(permTarget)
+  const baseDir = path.resolve(cwd || worktree || path.dirname(expectedTarget))
+  const escapedMarker = String(permMarker).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const writeCommandRe = new RegExp(
+    `^\\s*echo\\s+(?:"${escapedMarker}"|'${escapedMarker}'|${escapedMarker})\\s*>\\s*("[^"]+"|'[^']+'|\\S+)\\s*$`,
+  )
+  for (const command of commands) {
+    const match = writeCommandRe.exec(command.trim())
+    if (!match) continue
+    const destination = unquoteShellToken(match[1])
+    if (!destination) continue
+    const resolved = path.isAbsolute(destination)
+      ? path.resolve(destination)
+      : path.resolve(baseDir, destination)
+    if (resolved === expectedTarget) return true
+  }
+  return false
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error(error?.stack ?? error)
+    process.exit(1)
+  })
+}
