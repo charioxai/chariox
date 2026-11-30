@@ -429,7 +429,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
         && (!["done", "cancelled"].includes(task.state)
           || task.obligations.some((obligation) => obligation.status === "open"))) ? agent ?? null : null
     },
-    onNothingToCancel: () => setStatusLine("No active prompt or unfinished task on the focused agent."),
+    onNothingToCancel: () => setStatusLine("Nothing to cancel: the focused agent is idle."),
     cancelActivePrompt: (sessionId, attachmentId, targetAgentId) => cancelActivePrompt(client, sessionId, attachmentId, targetAgentId),
     onCancellationRequested: (targetAgentId) => {
       appLogger?.info("requested active prompt cancellation")

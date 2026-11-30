@@ -29,7 +29,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "agent delete", brief: "Delete an agent and its sub-agents", flags: [KERNEL, SESSION, { name: "--dry-run" }, SOCKET], args: ["AGENT"], summary: "delete an agent of the owner's Room, as the owner's own Delete does: the agent and every agent below it, running or not. Prints the list of what goes (running ones marked) and the result; --dry-run prints the list and deletes nothing" },
   { name: "agent deadline", brief: "Change or clear an agent deadline", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "DURATION|none"], summary: "extend, shorten or clear an agent deadline; duration starts now (90s, 30m, 2h, 1d)" },
   { name: "agent parent", brief: "Move an agent under another parent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "PARENT|none"], summary: "move an agent of the owner's Room, with its sub-agents, history and context, under another agent of the Room, as the owner's own move in the agent tree; `none` makes it a Room agent. The agent keeps its id and moves from the old parent's tree to the new parent's; the owner's agents still control each other as peers, so this changes the tree, not who may steer it. A cycle and an agent of another Room are refused" },
-  { name: "agent resume", brief: "Resume an agent a usage limit or a blocked task stopped", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "go on with an agent paused by a usage limit or whose task is blocked (its row says which, and what unblocks it); `agent resume cancel AGENT` instead leaves it paused or cancels the blocked task" },
+  { name: "agent resume", brief: "Resume an agent paused by a usage limit or waiting blocked", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "go on with an agent paused by a usage limit or waiting blocked (its row says which, and what it waits for); `agent resume cancel AGENT` instead leaves it paused or cancels its wait" },
   { name: "exec", brief: "Run a command on this kernel, another kernel, or in a Room", flags: [KERNEL, SESSION, { name: "--workspace", value: "PATH" }, DIRECTORY, HOST_AGENT, TIMEOUT, { name: "--stdin-file", value: "KERNEL_PATH" }, { name: "--stdin" }, SOCKET],
     summary: "run argv after -- without a PTY, streaming binary stdin, stdout and stderr separately. With no --session or --workspace it runs directly on the kernel in no Room (--directory PATH, default the kernel user's home). --workspace PATH also runs directly on that kernel in PATH without creating a Room; --session ROOM uses its Room workspace. --timeout SECONDS is the command deadline. For a kernel command, stdin is yours up to 64 KiB when it is a regular file or a pipe with data at once; idle stdin is ignored, and --stdin waits for a slow pipe to end. --stdin-file KERNEL_PATH streams a regular file already on that kernel, without the inline limit. An argument is at most 4096 bytes. An admitted command resumes cursor reads after a brief connection loss within the remaining deadline and reader lease; an uncertain open is never repeated. Returns the command exit code" },
   {
@@ -141,7 +141,7 @@ const CLI_COMMANDS = [
   { name: "help", summary: "List commands (also --help or -h)" },
   { name: "--version", summary: "Print the installed version (also -V)" },
   { name: "context", summary: "Read the current agent and Room context" },
-  { name: "sudo", summary: "Ask the owner to approve a privileged task" },
+  { name: "sudo", summary: "Ask the owner to approve privileged work" },
   { name: "terminal", summary: "Attach to a terminal" },
   { name: "logs", summary: "Read Chariox logs" },
   { name: "app", summary: "Manage apps and app development" },
@@ -206,7 +206,7 @@ export const REQUEST_EXAMPLES: readonly { body: object; note: string }[] = [
   { body: endSessionRequest("SESSION_ID"), note: "SessionEnded" },
   {
     body: { RequestKernelSudo: { agent_id: "AGENT_ID", prompt: "TASK" } },
-    note: "elevates that agent's task on the kernel; waits while the user answers its popup there, so pass --timeout 660; KernelSudoRequested",
+    note: "elevates that agent's current work on the kernel; waits while the user answers its popup there, so pass --timeout 660; KernelSudoRequested",
   },
   { body: respondToInteractionRequest("SESSION_ID", "INTERACTION_ID", "CHOICE_ID"), note: "InteractionResponded; set custom_reply to the person's text when question.text_reply is present" },
 ]

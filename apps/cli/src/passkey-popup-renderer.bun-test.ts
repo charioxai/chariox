@@ -376,8 +376,8 @@ test("MP-08/MP-11 typed sudo request collapses technical facts and full task", a
   const surface = createPasskeyPopupRenderer(h.renderer, noActions)
   surface.assign(box)
   try {
-    const p = Object.assign({...prompt, kind: "sudo" as const, title: "Claude Code wants to run one sudo task",
-      message: "Sudo allows critical approvals until this task yields or is revoked."}, {sudo_request: {
+    const p = Object.assign({...prompt, kind: "sudo" as const, title: "Claude Code wants to run with sudo",
+      message: "Sudo allows critical approvals until this agent's work yields or is revoked."}, {sudo_request: {
         requester_name: "Claude Code", agent_name: "Reviewer", session_name: "Payments", task_summary: "Review the release",
         task: "Review the release\n" + "full task line\n".repeat(100), grant_id: "grant-handle", terminal_id: "terminal-handle",
       }})

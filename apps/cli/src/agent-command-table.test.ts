@@ -189,3 +189,8 @@ test("the guide teaches showing a pending question with the harness's own choose
   assert.ok(guide.includes(JSON.stringify(respondToInteractionRequest("SESSION_ID", "INTERACTION_ID", "CHOICE_ID"))))
   assert.ok(guide.split("\n").length <= 147)
 })
+
+test("row 816: command help names agent states, never the kernel's task ledger", () => {
+  const texts = [...COMMANDS.flatMap(spec => [spec.summary, spec.brief ?? "", spec.note ?? ""]), ...REQUEST_EXAMPLES.map(example => example.note)]
+  for (const text of texts) assert.doesNotMatch(text, /\btasks?\b/i, text)
+})

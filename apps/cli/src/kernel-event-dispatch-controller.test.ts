@@ -270,7 +270,7 @@ test("kernel event dispatch applies agent task updates and refuses malformed one
     "activity:kernel_agent_task_updated",
     "apply-agent-task:session-1:task-1:3",
     "activity:kernel_agent_task_updated",
-    "notice:Kernel sent malformed task update.:warning",
+    "notice:Kernel sent a malformed agent state update.:warning",
   ])
 })
 

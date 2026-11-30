@@ -28,7 +28,7 @@ function passkeyNoticeLabel(prompt: { readonly kind: string; readonly title: str
   const who = harness === "claude" ? "Claude Code" : harness === "codex" ? "Codex" : harness === "opencode" ? "OpenCode" : "An external agent"
   if (prompt.kind === "access_grant") return `${who} asks for access`
   if (prompt.kind === "access_extension") return `${who} asks to extend access`
-  if (prompt.kind === "sudo") return prompt.sudo_request?.requester_name === "You" ? "You requested one sudo task" : `${prompt.sudo_request?.requester_name ?? who} asks to run one sudo task`
+  if (prompt.kind === "sudo") return prompt.sudo_request?.requester_name === "You" ? "You requested sudo" : `${prompt.sudo_request?.requester_name ?? who} asks to run with sudo`
   return (prompt.title || "Critical approval").replace(/[\x00-\x1f\x7f]/g, " ").slice(0,120)
 }
 
@@ -198,7 +198,7 @@ export function createPasskeyPopupRenderer(renderer: CliRenderer, actions: {
         section(toggle)
         if (showDetails) {
           const details = new ScrollBoxRenderable(renderer, {height: Math.max(2, Math.min(7, dimensions.height - top - 23)), flexShrink: 0, scrollY: true, scrollX: false})
-          details.add(text(safe(`Requested task:\n${sudo.task}\nSession ID: ${prompt.session_id}\n${prompt.requester ? `PID: ${prompt.requester.pid}\nExecutable: ${prompt.requester.executable}\n` : ""}${sudo.grant_id ? `Grant ID: ${sudo.grant_id}\n` : ""}Terminal ID: ${sudo.terminal_id}`)))
+          details.add(text(safe(`Request:\n${sudo.task}\nSession ID: ${prompt.session_id}\n${prompt.requester ? `PID: ${prompt.requester.pid}\nExecutable: ${prompt.requester.executable}\n` : ""}${sudo.grant_id ? `Grant ID: ${sudo.grant_id}\n` : ""}Terminal ID: ${sudo.terminal_id}`)))
           panel.add(details)
           body = details // PageUp/PageDown scroll the expanded details.
         }
