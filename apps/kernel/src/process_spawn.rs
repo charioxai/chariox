@@ -102,14 +102,22 @@ pub(crate) const KILLABLE_SHELL_PREFIX: &str = concat!(
 );
 
 /// Replaces this program with `command`, keeping the PID, with `inherited`
-/// left open. On Linux it runs on the spawn owner thread: parent-death signals
-/// follow the spawning thread, and only the calling thread survives `exec`.
-/// Returns only when `exec` failed.
+/// left open, unless `stopped` says otherwise once the owner runs it. On Linux
+/// it runs on the spawn owner thread: parent-death signals follow the spawning
+/// thread, and only the calling thread survives `exec`. Returns why `exec`
+/// failed, or `None` when it was stopped.
 #[cfg(unix)]
-pub(crate) fn exec_in_place(mut command: Command, inherited: Vec<i32>) -> io::Error {
+pub(crate) fn exec_in_place(
+    mut command: Command,
+    inherited: Vec<i32>,
+    stopped: fn() -> bool,
+) -> Option<io::Error> {
     use std::os::unix::process::CommandExt;
     let result = on_owner(
         move || {
+            if stopped() {
+                return Ok(());
+            }
             for fd in &inherited {
                 crate::hot_reload::set_close_on_exec(*fd, false);
             }
@@ -121,9 +129,7 @@ pub(crate) fn exec_in_place(mut command: Command, inherited: Vec<i32>) -> io::Er
         },
         |()| {},
     );
-    result
-        .err()
-        .unwrap_or_else(|| io::Error::other("exec returned"))
+    result.err()
 }
 
 pub(crate) fn spawn_pty(

@@ -1882,17 +1882,6 @@ fn replace_program() -> Option<String> {
             "provider_runs": prepared.handover.providers.len(),
         }),
     );
-    if STOP_INSTEAD.load(std::sync::atomic::Ordering::SeqCst) {
-        // A stop arrived while the handover was written. The stop budget already runs, so what the
-        // handover holds ends here as on a stop, and what it released as after a failed exec.
-        let _ = std::fs::remove_file(&prepared.path);
-        if let Some(path) = &token_file {
-            let _ = std::fs::remove_file(path);
-        }
-        drop(prepared);
-        crate::runtime::process_resources::end_owner(None, None);
-        return None;
-    }
     let kept: Vec<u32> = prepared
         .handover
         .terminals
@@ -1934,11 +1923,22 @@ fn replace_program() -> Option<String> {
         .env_clear()
         .envs(start.env.iter().map(|(name, value)| (name, value)))
         .env(HANDOVER_ENV, &prepared.path);
-    let error = crate::process_spawn::exec_in_place(command, inherited);
+    // Decided where the exec runs, after the waits for the children and the process owner: a
+    // stop that arrived up to then must not be lost to the new program.
+    let error = crate::process_spawn::exec_in_place(command, inherited, || {
+        STOP_INSTEAD.load(std::sync::atomic::Ordering::SeqCst)
+    });
     let _ = std::fs::remove_file(&prepared.path);
     if let Some(path) = &token_file {
         let _ = std::fs::remove_file(path);
     }
+    let Some(error) = error else {
+        // A stop arrived during the handover. The stop budget already runs, so what the handover
+        // holds ends here as on a stop, and what it released as after a failed exec.
+        drop(prepared);
+        crate::runtime::process_resources::end_owner(None, None);
+        return None;
+    };
     Some(error.to_string())
 }
 
@@ -2680,6 +2680,67 @@ mod tests {
             reload_becomes_stop("SIGTERM");
             *lock(&PREPARED) = prepared;
             assert_eq!(replace_program(), None);
+            assert!(!path.exists(), "the dropped handover was left behind");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (output, diagnostic) = run_child(name, CHILD, temp.path());
+        assert!(output.status.success(), "{diagnostic}");
+        assert!(
+            !diagnostic.contains("the-program-was-replaced"),
+            "{diagnostic}"
+        );
+    }
+
+    /// Holds the process-spawn owner until released, as a slow spawn ahead of the exec does.
+    struct HeldSpawn {
+        held: std::sync::mpsc::Sender<()>,
+        released: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl portable_pty::SlavePty for HeldSpawn {
+        fn spawn_command(
+            &self,
+            _command: portable_pty::CommandBuilder,
+        ) -> anyhow::Result<Box<dyn portable_pty::Child + Send + Sync>> {
+            let _ = self.held.send(());
+            let _ = self.released.recv();
+            anyhow::bail!("the held spawn was released")
+        }
+    }
+
+    #[test]
+    fn a_stop_signal_while_the_exec_waits_for_the_process_owner_keeps_the_program() {
+        const CHILD: &str = "CHARIOX_RELOAD_STOP_WHILE_EXEC_WAITS_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_stop_signal_while_the_exec_waits_for_the_process_owner_keeps_the_program"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            start_a_program_that_reports_it_replaced_the_kernel();
+            let path = std::env::temp_dir().join("handover.json");
+            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path.clone()));
+            let (held, holding) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let spawn = std::thread::spawn(move || {
+                crate::process_spawn::spawn_pty(
+                    Box::new(HeldSpawn { held, released }),
+                    portable_pty::CommandBuilder::new("/bin/true"),
+                )
+            });
+            holding.recv().unwrap();
+            let replacing = std::thread::spawn(replace_program);
+            // The handover is written and the children are ended: the exec waits for the owner.
+            let written = Instant::now();
+            while !path.exists() {
+                assert!(written.elapsed() < Duration::from_secs(10), "no handover");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            reload_becomes_stop("SIGTERM");
+            release.send(()).unwrap();
+            assert!(spawn.join().unwrap().is_err());
+            assert_eq!(replacing.join().unwrap(), None);
             assert!(!path.exists(), "the dropped handover was left behind");
             return;
         }
