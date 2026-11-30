@@ -1080,10 +1080,12 @@ fn work_that_is_not_handed_over_stops_as_for_a_restart() {
             .to_string();
         // A Room exec has no PTY to hand over.
         let script = format!("echo $$ > {}; exec sleep 120", pid_file.display());
-        terminal(
+        request(
             &mut socket,
-            &session_id,
-            json!({"operation": "exec_open", "command": ["/bin/sh", "-c", script]}),
+            json!({"RunCommand": {
+                "target": {"kind": "room_workspace", "session_id": session_id},
+                "operation": {"operation": "exec_open", "command": ["/bin/sh", "-c", script]}
+            }}),
         )
         .await;
         let deadline = Instant::now() + Duration::from_secs(20);

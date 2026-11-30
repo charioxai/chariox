@@ -308,6 +308,36 @@ impl ClaudeRuntimeProcess {
         self.stop_until_exited(false);
     }
 
+    pub(super) fn release_detached_jobs(
+        &self,
+        resources: &crate::runtime::process_resources::ProcessDomain,
+    ) -> std::io::Result<()> {
+        if !resources.is_released() {
+            return Err(std::io::Error::other(
+                "the agent has not accepted the detached jobs",
+            ));
+        }
+        let ownership = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ownership.retiring
+            || ownership.abort_child.is_some()
+            || ownership.prompt_abort_context.is_some()
+        {
+            // Cancellation still owes physical settlement of its captured tree.
+            return Ok(());
+        }
+        #[cfg(unix)]
+        ownership
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .signals
+            .release_detached_jobs()?;
+        Ok(())
+    }
+
     pub(crate) fn begin_retirement(&self) {
         self.0
             .lock()

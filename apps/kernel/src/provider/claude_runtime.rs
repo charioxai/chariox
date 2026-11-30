@@ -713,11 +713,11 @@ fn release_detached_jobs(
     run: &RuntimeProviderRun,
     state: &mut ClaudeRuntimeState,
     identity: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
-) {
+) -> Option<crate::runtime::process_resources::ProcessDomain> {
     let (Some(mut resources), Some(agent_id), Some(identity)) =
         (state.resources.take(), run.agent_instance_id(), identity)
     else {
-        return;
+        return None;
     };
     // Claude leads its own session (setsid at spawn). Sweep it only while that
     // exact process still holds its PID, so no other process has the session id.
@@ -733,6 +733,7 @@ fn release_detached_jobs(
         crate::runtime::process_resources::SessionProcessOwner::Agent(agent_id.to_string()),
         None,
     );
+    resources.is_released().then_some(resources)
 }
 
 /// A restart ends the turn a compaction was running in: its row settles as failed under its own key.
@@ -771,7 +772,15 @@ fn restart_claude_runtime(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    release_detached_jobs(run, state, identity);
+    if let Some(resources) = release_detached_jobs(run, state, identity) {
+        state
+            .child
+            .release_detached_jobs(&resources)
+            .map_err(|error| DaemonError::LocalTransport {
+                operation,
+                message: format!("failed to transfer detached Claude jobs: {error}"),
+            })?;
+    }
     state.child.stop();
     state.runtime_tools_unavailable = None;
     state.turn_watchdog.record_process_spawn();
