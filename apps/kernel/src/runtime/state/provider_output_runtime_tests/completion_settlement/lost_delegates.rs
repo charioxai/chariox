@@ -131,7 +131,7 @@ impl Placed {
 }
 
 #[tokio::test]
-async fn the_sweep_settles_a_placed_childs_finished_task_and_leaves_a_running_one_open() {
+async fn the_sweep_settles_a_placed_childs_finished_task_as_done_after_its_room_ends() {
     let placed = placed_child("lost-delegate-placed-done").await;
     placed
         .runtime
@@ -188,6 +188,12 @@ async fn the_sweep_settles_a_placed_childs_finished_task_and_leaves_a_running_on
             success: true,
         })
         .unwrap();
+    // The child's Room ends before the parent's next sweep: the recorded result still wins.
+    placed
+        .runtime
+        .end_session(&placed.destination)
+        .await
+        .unwrap();
     for _ in 0..2 {
         placed
             .runtime
@@ -195,8 +201,27 @@ async fn the_sweep_settles_a_placed_childs_finished_task_and_leaves_a_running_on
             .await
             .unwrap();
     }
-    assert_ne!(placed.delegate_status(), "open");
-    assert_eq!(placed.delegate_events().len(), 1);
+    assert_eq!(placed.delegate_status(), "satisfied");
+    let events = placed.delegate_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0].occurrence_id,
+        format!("task-terminal-{}", placed.child_task)
+    );
+    // Replaying the child's genuine result into the parent's Room agrees with the receipt.
+    placed
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::SourceOutcome {
+            now: 4,
+            public_answer: None,
+            room: placed.room.clone(),
+            source: placed.child_task.clone(),
+            occurrence: format!("task-terminal-{}", placed.child_task),
+            success: true,
+        })
+        .unwrap();
 }
 
 #[tokio::test]

@@ -2002,17 +2002,19 @@ impl KernelRuntimeState {
                         {
                             None
                         }
+                        // The exact recorded result wins over the child's liveness: its Room
+                        // may end after the child finished and before this sweep.
+                        Some(ref child) if child.state == ExecutionState::Done => Some(true),
+                        Some(ref child) if child.state == ExecutionState::Cancelled => {
+                            Some(false)
+                        }
                         _ if !self.owned.agent_store.get_agent(source).is_ok_and(|agent| {
                             agent.state() != crate::agent::AgentState::Error
                         }) =>
                         {
                             Some(false)
                         }
-                        Some(child) => match child.state {
-                            ExecutionState::Done => Some(true),
-                            ExecutionState::Cancelled => Some(false),
-                            _ => None,
-                        },
+                        Some(_) => None,
                         // The child's bound task is gone, so nothing will ever end it: the
                         // delegated work is lost.
                         None if obligation.completion_task_id.is_some() => Some(false),
