@@ -232,6 +232,19 @@ impl ProviderRunRuntimeRegistry {
         processes
     }
 
+    /// A turn handed over to the next kernel program leaves this program's ownership: the run's
+    /// retirement as the kernel stops must not end the process the next program adopts.
+    pub(super) fn release_handed_over_claude(&self, run_id: &str) {
+        self.claude_owned_processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id);
+        self.claude_processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id);
+    }
+
     fn retire_claude_runtime(&self, run_id: &str) {
         let process = self
             .claude_owned_processes
@@ -1533,5 +1546,71 @@ while IFS= read -r line; do :; done
             );
             registry.clear_runtime(run.id(), false);
         }
+    }
+
+    #[test]
+    fn a_claude_turn_handed_over_to_a_hot_reload_outlives_the_runs_retirement() {
+        crate::test_support::isolated_env_test!();
+        let run = RuntimeProviderRun::new(
+            "handed-over-turn",
+            &LaunchProviderRequest::new("s", "claude", "claude", "default", "default"),
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::External,
+                process_label: "fixture-pipe".into(),
+                pty_target: None,
+                pty_program: Some("/bin/sh".into()),
+                pty_args: vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        let mut binding = crate::provider::initialize_claude_runtime(&run).unwrap();
+        crate::provider::claude_runtime::submit_claude_prompt(
+            &run,
+            &mut binding.state,
+            &crate::prompt_assembly::PromptEnvelope::new(
+                "a long turn",
+                "",
+                vec![],
+                crate::prompt_assembly::PromptManifest::current(),
+            ),
+        )
+        .unwrap();
+        let registry = ProviderRunRuntimeRegistry::default();
+        registry.insert_claude_runtime(run.id().into(), binding.state);
+        let pid = registry.claude_process_identities()[0].1.pid;
+        struct EndChild(u32);
+        impl Drop for EndChild {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+                    libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), 0);
+                }
+            }
+        }
+        let _end = EndChild(pid);
+
+        // The kernel stops for a prepared hot reload: the run's termination hands the running
+        // turn over, and the actor then clears the run as for any stop.
+        let prepared = crate::hot_reload::PreparedForTests::new();
+        super::super::command_execution::execute_terminate_command(&registry, run.clone()).unwrap();
+        registry.clear_runtime(run.id(), false);
+
+        assert!(
+            registry.claude_owned_processes(run.id()).is_empty(),
+            "the handed-over process is no longer this program's to retire"
+        );
+        assert!(registry.claude_process_identities().is_empty());
+        // A retirement signals within its first polls; the next program adopts this process.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) },
+            0,
+            "the handed-over Claude process keeps running for the next program"
+        );
+        drop(prepared);
     }
 }
