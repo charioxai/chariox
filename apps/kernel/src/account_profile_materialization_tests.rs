@@ -546,35 +546,31 @@ fn a_claude_export_never_reads_the_registry_twice_while_a_writer_waits() {
     .unwrap();
     let registry =
         Arc::new(ProviderAccountProfileRegistry::open(fixture.root.join("accounts.json")).unwrap());
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writer = {
-        let registry = Arc::clone(&registry);
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                drop(registry.write_document().unwrap());
-                std::thread::yield_now();
-            }
-        })
-    };
     let (done, finished) = std::sync::mpsc::channel();
     {
         let registry = Arc::clone(&registry);
         let profile_id = profile.profile_id.clone();
         std::thread::spawn(move || {
-            for _ in 0..2_000 {
-                registry
-                    .export_materialization("owner", "claude", &profile_id)
-                    .unwrap();
-            }
-            let _ = done.send(());
+            let held = Arc::clone(&registry);
+            // While the export holds its first read guard, a writer starts and this waits until
+            // it is queued: with a writer waiting, no new read guard is handed out.
+            WHILE_REGISTRY_READ_HELD.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    let writer = Arc::clone(&held);
+                    std::thread::spawn(move || drop(writer.write_document().unwrap()));
+                    while held.document.try_read().is_ok() {
+                        std::thread::yield_now();
+                    }
+                })))
+            });
+            let exported = registry
+                .export_materialization("owner", "claude", &profile_id)
+                .map(drop);
+            let _ = done.send(exported);
         });
     }
-    let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
-    stop.store(true, Ordering::Relaxed);
-    assert!(
-        outcome.is_ok(),
-        "a Claude export deadlocked against a queued registry writer"
-    );
-    writer.join().unwrap();
+    let exported = finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("a Claude export froze behind a writer queued during its registry read");
+    exported.unwrap();
 }
