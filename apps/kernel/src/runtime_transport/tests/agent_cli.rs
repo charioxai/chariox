@@ -172,9 +172,21 @@ impl AgentCliKernel {
         room: &AgentRoom,
         exec_id: &str,
     ) -> (std::collections::BTreeMap<String, String>, u64) {
+        let (printed, cursor) = self.job_printed(room, exec_id, 0).await;
+        let environment = printed
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        (environment, cursor)
+    }
+
+    /// What the job printed from `cursor` on, up to its next `JOB_ENV_END` line, and the
+    /// output cursor after that line's read.
+    async fn job_printed(&self, room: &AgentRoom, exec_id: &str, cursor: u64) -> (String, u64) {
         let execs = self.router.runtime_state().room_execs().clone();
-        let (mut cursor, mut stdout, mut stderr) = (0, Vec::new(), Vec::new());
-        let printed = timeout(Duration::from_secs(30), async {
+        let (mut cursor, mut stdout, mut stderr) = (cursor, Vec::new(), Vec::new());
+        timeout(Duration::from_secs(30), async {
             loop {
                 let page = execs
                     .read(&room.session_id, exec_id, cursor, Duration::from_secs(5))
@@ -191,26 +203,19 @@ impl AgentCliKernel {
                 }
                 cursor = page.next_cursor;
                 let text = String::from_utf8_lossy(&stdout).into_owned();
-                if let Some((environment, _)) = text.split_once("JOB_ENV_END\n") {
-                    return (environment.to_string(), cursor);
+                if let Some((printed, _)) = text.split_once("JOB_ENV_END\n") {
+                    return (printed.to_string(), cursor);
                 }
                 if let Some(outcome) = page.outcome {
                     panic!(
-                        "the job ended ({outcome:?}) before printing its environment: {}",
+                        "the job ended ({outcome:?}) before printing JOB_ENV_END: {}",
                         String::from_utf8_lossy(&stderr)
                     );
                 }
             }
         })
         .await
-        .expect("the job printed its environment");
-        let (printed, cursor) = printed;
-        let environment = printed
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect();
-        (environment, cursor)
+        .expect("the job printed up to JOB_ENV_END")
     }
 
     async fn stop(self) {
@@ -617,6 +622,134 @@ async fn an_agents_job_gets_the_command_and_access_socket_of_the_agents_shell() 
         Some("yes"),
         "the local access socket is reachable inside the job"
     );
+}
+
+/// What `chariox access status` sends, from inside a job: one `GetKernelAccessStatus`
+/// on the local access socket the job names, printed as `<label>=<response frame>`. The job
+/// asks once at start and once more after the test creates `run-ended` in its folder.
+const ASK_ACCESS_STATUS: &str = r#"
+import base64, json, os, socket, struct, time
+
+def ask():
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.environ["CHARIOX_DAEMON_SOCKET"])
+    key = base64.b64encode(os.urandom(16))
+    s.sendall(b"GET /kernel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+              b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + b"\r\n\r\n")
+    data = b""
+    while b"\r\n\r\n" not in data:
+        data += s.recv(4096)
+    data = data.split(b"\r\n\r\n", 1)[1]
+    body = json.dumps({"type": "request", "request_id": "status",
+                       "request": {"GetKernelAccessStatus": {}}}).encode()
+    mask = os.urandom(4)
+    length = bytes([0x80 | len(body)]) if len(body) < 126 else bytes([0x80 | 126]) + struct.pack(">H", len(body))
+    s.sendall(bytes([0x81]) + length + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(body)))
+    while True:
+        while len(data) < 2:
+            data += s.recv(4096)
+        size, start = data[1] & 0x7F, 2
+        if size == 126:
+            while len(data) < 4:
+                data += s.recv(4096)
+            size, start = struct.unpack(">H", data[2:4])[0], 4
+        elif size == 127:
+            while len(data) < 10:
+                data += s.recv(4096)
+            size, start = struct.unpack(">Q", data[2:10])[0], 10
+        while len(data) < start + size:
+            data += s.recv(4096)
+        opcode, payload, data = data[0] & 0x0F, data[start:start + size], data[start + size:]
+        if opcode == 1:
+            frame = json.loads(payload)
+            if frame.get("request_id") == "status":
+                s.close()
+                return frame
+
+print("LIVE=" + json.dumps(ask()), flush=True)
+print("JOB_ENV_END", flush=True)
+while not os.path.exists("run-ended"):
+    time.sleep(0.05)
+print("ENDED=" + json.dumps(ask()), flush=True)
+print("JOB_ENV_END", flush=True)
+"#;
+
+/// Row 614: an agent's job asks `chariox access status` as the run that started it. The
+/// kernel starts the job as its own child, outside the run's process tree, so only the
+/// kernel's record of the job ties the asking process to that run. Once the run ends,
+/// the job speaks for no agent run and is refused like any other kernel child.
+#[tokio::test]
+async fn an_agents_job_asks_for_its_kernel_access_as_the_run_that_started_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // The job names the access socket only beside an installed `chariox`, as the shell does.
+    let _environment = crate::env_lock::lock();
+    let folder = std::env::temp_dir().join(format!("job-access-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let cli = folder.join("chariox");
+    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("CHARIOX_CLI_BIN");
+    std::env::set_var("CHARIOX_CLI_BIN", &cli);
+
+    let kernel = AgentCliKernel::start();
+    let socket = kernel.router.kernel_local_socket_path();
+    timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kernel serves its local access socket");
+    let room = &kernel.rooms[0];
+    std::fs::write(room.workspace.join("ask-access.py"), ASK_ACCESS_STATUS).unwrap();
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "python3 ask-access.py",
+    );
+
+    let (printed, cursor) = kernel.job_printed(room, &exec_id, 0).await;
+    let live: Value = serde_json::from_str(printed.trim().strip_prefix("LIVE=").unwrap()).unwrap();
+    assert!(
+        live["error"].is_null(),
+        "a job of a live run is that run's process: {live}"
+    );
+    let status = &live["response"]["KernelAccessStatus"]["status"];
+    assert_eq!(status["state"], "not_requested", "{live}");
+    // The holder the kernel names is the job's own process.
+    let holder = status["holder_pid"].as_u64().unwrap() as u32;
+    let (holder, _) = crate::runtime::kernel_access::process::inspect(holder).unwrap();
+    assert_eq!(
+        kernel
+            .router
+            .runtime_state()
+            .room_execs()
+            .running_job_rooted_at(&holder)
+            .map(|job| job.exec_id),
+        Some(exec_id.clone())
+    );
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    std::fs::write(room.workspace.join("run-ended"), "").unwrap();
+    let (printed, _) = kernel.job_printed(room, &exec_id, cursor).await;
+    let ended: Value =
+        serde_json::from_str(printed.trim().strip_prefix("ENDED=").unwrap()).unwrap();
+    assert_eq!(
+        ended["error"]["code"], "kernel_access_agent_unavailable",
+        "a job whose run ended speaks for no agent: {ended}"
+    );
+    kernel.stop().await;
+    match previous {
+        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
+        None => std::env::remove_var("CHARIOX_CLI_BIN"),
+    }
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// Row 614: every job is marked as one, so its CLI can say the job has no kernel

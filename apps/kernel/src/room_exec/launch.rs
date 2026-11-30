@@ -187,6 +187,9 @@ pub(super) fn start(
                     .await;
                     match spawned {
                         Ok(Ok(Some((child, permit)))) => {
+                            if record.job {
+                                record.hold_root(child.child.id());
+                            }
                             *record.state.lock().expect("exec state poisoned") = ExecState::Running;
                             record.changed.notify_waiters();
                             #[cfg(unix)]

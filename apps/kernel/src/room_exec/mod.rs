@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, watch, Notify};
 
 use crate::error::DaemonError;
 use crate::room_terminal::managed_work::ManagedWork;
+use crate::runtime::kernel_access::process::ProcessIdentity;
 use crate::runtime::process_resources::{LaunchAdmission, LaunchWait};
 use crate::runtime::state::ManagedKernelQuiescenceGate;
 #[cfg(unix)]
@@ -155,6 +156,9 @@ pub(super) struct Record {
     job: bool,
     minimum_memory: u64,
     state: Mutex<ExecState>,
+    /// A job's own process, the kernel's child: the kernel tells the job's calls on its
+    /// local socket by it.
+    root: Mutex<Option<ProcessIdentity>>,
     force: watch::Sender<bool>,
     place: watch::Sender<Option<Arc<placement::Placed>>>,
     created_at: tokio::time::Instant,
@@ -183,6 +187,14 @@ impl Record {
             timeout_ms,
             exit: CommandExit::NotStarted,
         })
+    }
+
+    /// Remembers the OS identity of a job's own process, which the kernel just started or adopted.
+    fn hold_root(&self, pid: Option<u32>) {
+        let identity = pid
+            .and_then(|pid| crate::runtime::kernel_access::process::inspect(pid).ok())
+            .map(|(identity, _)| identity);
+        *self.root.lock().expect("job root poisoned") = identity;
     }
 
     fn renew_reader(&self) {
@@ -440,6 +452,7 @@ impl RoomExecService {
                 timeout_ms,
             },
             state: Mutex::new(ExecState::Starting),
+            root: Mutex::new(None),
             force,
             place,
             created_at,
@@ -657,6 +670,29 @@ impl RoomExecService {
             ExecState::Starting | ExecState::Running
         );
         running.then(|| record.intent.clone())
+    }
+
+    /// The job that `root`, a child of this kernel, is the own process of, while it runs.
+    pub(crate) fn running_job_rooted_at(&self, root: &ProcessIdentity) -> Option<LaunchIntent> {
+        let exec_id = self
+            .inner
+            .records
+            .lock()
+            .expect("exec records poisoned")
+            .values()
+            .filter(|record| record.job)
+            .find(|record| {
+                record
+                    .root
+                    .lock()
+                    .expect("job root poisoned")
+                    .as_ref()
+                    .is_some_and(|known| {
+                        known.pid == root.pid && known.uid == root.uid && known.start == root.start
+                    })
+            })
+            .map(|record| record.intent.exec_id.clone())?;
+        self.running_job(&exec_id)
     }
 
     pub fn start_now(&self, session_id: &str, exec_id: &str) -> Result<(), DaemonError> {
