@@ -263,7 +263,7 @@ impl KernelRuntimeState {
         let idle_ttl_ms = config.provider_process_idle_ttl_ms;
         self.owned.end_runs_whose_idle_process_exited(None);
         let summary = self
-            .with_app_side_effect_blocking(move |app| {
+            .retry_process_retirement(move |app| {
                 app.reap_idle_provider_processes(now_ms, idle_ttl_ms)
             })
             .await?;

@@ -157,9 +157,7 @@ impl KernelRuntimeState {
         let ended = outcome.into_run();
         owned.provider_run_projection.update(ended.clone());
         let (_, process_key) = self
-            .with_app_side_effect(|app| {
-                crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(ended.id())
-            })
+            .finish_provider_process_retirement(ended.id())
             .await
             .unwrap_or((false, None));
         owned.remove_provider_process_tracking_for_run(ended.id(), process_key);

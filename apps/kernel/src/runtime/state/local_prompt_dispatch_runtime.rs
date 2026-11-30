@@ -1160,9 +1160,7 @@ impl KernelRuntimeState {
             }
             let provider_run_id = dispatch.provider_run_id.clone();
             let (_, process_key) = self
-                .with_app_side_effect_blocking(move |app| {
-                    crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&provider_run_id)
-                })
+                .finish_provider_process_retirement(&provider_run_id)
                 .await
                 .unwrap_or((false, None));
             self.owned
@@ -1521,28 +1519,43 @@ impl KernelRuntimeState {
         &self,
         provider_run_id: &str,
     ) -> Result<(bool, Option<String>), DaemonError> {
+        let id = provider_run_id.to_owned();
+        self.retry_process_retirement(move |app| {
+            crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&id)
+        })
+        .await
+    }
+
+    /// Runs a teardown again while it fails only on a process the PTY manager
+    /// keeps for a pending reap, bounded so a stuck reap still reports its error.
+    pub(super) async fn retry_process_retirement<R: Send + 'static>(
+        &self,
+        attempt: impl Fn(&mut DaemonApp) -> Result<R, DaemonError> + Clone + Send + 'static,
+    ) -> Result<R, DaemonError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut reported_pending = false;
         loop {
-            let cleanup_id = provider_run_id.to_owned();
-            let error = match self
-                .with_app_side_effect_blocking(move |app| {
-                    crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&cleanup_id)
-                })
+            let next = attempt.clone();
+            match self
+                .with_app_side_effect_blocking(move |app| next(app))
                 .await
             {
-                Ok(removed) => return Ok(removed),
-                Err(error) if crate::pty::cleanup_retained_for_retry(&error) => error,
-                Err(error) => return Err(error),
-            };
-            if !reported_pending {
-                crate::logging::warn_with_fields(
-                    "daemon.provider",
-                    "provider process retirement retained for retry",
-                    serde_json::json!({ "provider_run_id": provider_run_id, "error": error.to_string() }),
-                );
-                reported_pending = true;
+                Err(error)
+                    if crate::pty::cleanup_retained_for_retry(&error)
+                        && Instant::now() < deadline =>
+                {
+                    if !reported_pending {
+                        crate::logging::warn_with_fields(
+                            "daemon.provider",
+                            "provider process retirement retained for retry",
+                            serde_json::json!({ "error": error.to_string() }),
+                        );
+                        reported_pending = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => return result,
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
