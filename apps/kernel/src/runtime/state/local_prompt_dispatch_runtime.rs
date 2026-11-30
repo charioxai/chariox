@@ -1532,31 +1532,35 @@ impl KernelRuntimeState {
         &self,
         attempt: impl Fn(&mut DaemonApp) -> Result<R, DaemonError> + Clone + Send + 'static,
     ) -> Result<R, DaemonError> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut reported_pending = false;
-        loop {
-            let next = attempt.clone();
-            match self
-                .with_app_side_effect_blocking(move |app| next(app))
-                .await
-            {
-                Err(error)
-                    if crate::pty::cleanup_retained_for_retry(&error)
-                        && Instant::now() < deadline =>
+        // Boxed: many teardown paths await this, so it must not grow their futures.
+        Box::pin(async move {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut reported_pending = false;
+            loop {
+                let next = attempt.clone();
+                match self
+                    .with_app_side_effect_blocking(move |app| next(app))
+                    .await
                 {
-                    if !reported_pending {
-                        crate::logging::warn_with_fields(
-                            "daemon.provider",
-                            "provider process retirement retained for retry",
-                            serde_json::json!({ "error": error.to_string() }),
-                        );
-                        reported_pending = true;
+                    Err(error)
+                        if crate::pty::cleanup_retained_for_retry(&error)
+                            && Instant::now() < deadline =>
+                    {
+                        if !reported_pending {
+                            crate::logging::warn_with_fields(
+                                "daemon.provider",
+                                "provider process retirement retained for retry",
+                                serde_json::json!({ "error": error.to_string() }),
+                            );
+                            reported_pending = true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    result => return result,
                 }
-                result => return result,
             }
-        }
+        })
+        .await
     }
 
     fn spawn_detached_workflow_provider_launch_after_retiring(
