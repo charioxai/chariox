@@ -1171,7 +1171,8 @@ async fn run_daemon_relay_connector_inner(
                                 payload_tasks.shutdown().await;
                                 abort_subscription_tasks(&router, &subscription_tasks).await;
                                 writer_task.abort();
-                                // Cloud is told which stop this is: a restart comes back by itself.
+                                // The kernel log names which stop this is: a restart comes back by itself.
+                                // Cloud's presence request carries only online and the registration.
                                 let reason = if crate::hot_reload::handing_over() {
                                     "kernel restarting (hot reload)"
                                 } else {
