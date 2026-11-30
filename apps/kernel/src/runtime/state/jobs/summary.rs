@@ -12,6 +12,8 @@ pub(super) struct Summary {
     workspace: PathBuf,
     cwd: PathBuf,
     command_hash: String,
+    /// The launch that runs the job while it is queued or running.
+    exec_id: Option<String>,
     record_bytes: u64,
     record_modified_ns: String,
 }
@@ -84,9 +86,19 @@ impl Summary {
             workspace: record.workspace.clone(),
             cwd: record.cwd.clone(),
             command_hash: command_hash(&record.request.command),
+            exec_id: record.exec_id.clone(),
             record_bytes,
             record_modified_ns,
         }
+    }
+
+    /// The launch that runs this job while it is queued or running, from the header alone; a
+    /// finished job, or one whose saved result cannot be read, holds none.
+    pub(super) fn live_exec(&self) -> Option<&str> {
+        let view = &self.view;
+        (view.result.is_none() && view.state != "finished" && view.read_error.is_none())
+            .then_some(self.exec_id.as_deref())
+            .flatten()
     }
 
     pub(super) fn matches(&self, record: &Record, command_hash: &str) -> bool {
@@ -206,6 +218,7 @@ fn unreadable(id: &str, agent: &str) -> Summary {
         workspace: PathBuf::new(),
         cwd: PathBuf::new(),
         command_hash: String::new(),
+        exec_id: None,
         record_bytes: 0,
         record_modified_ns: String::new(),
     }

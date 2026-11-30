@@ -309,6 +309,22 @@ async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it(
     assert!(stale.result.is_some());
     stale.exec_id = driver.read(&own).unwrap().exec_id;
     driver.save(&stale).unwrap();
+    // The running job finishes while a lookup runs: its body is rewritten after
+    // its header was read, so the body no longer says what the header did. Naming
+    // reservations reads only the header and never opens that body.
+    let body = driver.path(&own).unwrap();
+    let saved = std::fs::read(&body).unwrap();
+    let stamp = std::fs::metadata(&body).unwrap().modified().unwrap();
+    let rewrite = |bytes: &[u8]| {
+        std::fs::write(&body, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&body)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    };
+    rewrite(&vec![b'x'; saved.len()]);
     // Another agent's started command reserving more than any host has.
     let other = 1u64 << 50;
     let busy = crate::runtime::process_resources::LaunchAdmission::default()
@@ -339,6 +355,7 @@ async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it(
         .await
         .unwrap();
     drop(busy);
+    rewrite(&saved);
     for id in [&held, &own] {
         state
             .dispatch_job_tool(
