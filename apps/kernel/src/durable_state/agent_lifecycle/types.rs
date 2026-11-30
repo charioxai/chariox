@@ -696,6 +696,14 @@ pub(crate) enum Operation {
         handled: bool,
         now: u64,
     },
+    /// Acknowledge each event in one transaction, so a batch waits for the writer once.
+    AckEach {
+        room: String,
+        agent: String,
+        sequences: Vec<u64>,
+        handled: bool,
+        now: u64,
+    },
     Progress {
         task: String,
         prompt: String,
@@ -932,6 +940,11 @@ pub(crate) enum Outcome {
     /// Whether the link was new, or an earlier attempt of the same spawn had written it.
     CreatedPeerRecorded {
         inserted: bool,
+    },
+    /// The events acknowledged, and those whose delivery was still unsettled.
+    AckedEach {
+        acknowledged: Vec<u64>,
+        unsettled: Vec<u64>,
     },
     Saved,
 }

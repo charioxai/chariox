@@ -469,6 +469,47 @@ async fn read_then_ack_through_settles_a_pending_row() {
     assert_eq!(all[1].state, "pending");
 }
 
+// A batch waits behind other durable work once, not once per event.
+#[tokio::test]
+async fn ack_through_settles_its_batch_in_one_durable_write() {
+    let f = fixture_with_options(None, true);
+    let (room, agent) = ids(&f);
+    let events: Vec<_> = (0..5)
+        .map(|n| {
+            occur(
+                &f,
+                &format!("m{n}"),
+                "message",
+                serde_json::json!({"message": n}),
+            )
+        })
+        .collect();
+    let read = f
+        .state
+        .read_agent_inbox(&room, &agent, &serde_json::json!({}))
+        .unwrap();
+    assert_eq!(sequences(&read).len(), events.len());
+    let store = &f.state.owned.durable_state_store;
+    let before = store.writer_requests_received();
+    let acked = f
+        .state
+        .ack_agent_inbox(
+            &room,
+            &agent,
+            &serde_json::json!({"through": events.last().unwrap().sequence}),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.writer_requests_received() - before, 1);
+    assert_eq!(
+        acked["acknowledged"],
+        serde_json::json!(events.iter().map(|e| e.sequence).collect::<Vec<_>>())
+    );
+    assert_eq!(acked["skipped"], serde_json::json!([]));
+    assert!(rows(&f).iter().all(|e| e.state == "acknowledged"));
+}
+
 #[test]
 fn a_payload_is_read_in_windows_that_join_into_its_json_text() {
     use super::super::tool_dispatch::agent_inbox_read::payload_window;
