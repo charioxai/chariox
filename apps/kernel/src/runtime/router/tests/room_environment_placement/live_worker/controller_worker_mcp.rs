@@ -746,6 +746,8 @@ fn room_browser_on_environment_worker_serves_remote_agent_and_web_view() {
 }
 
 async fn check_room_browser_on_environment_worker_serves_remote_agent_and_web_view() {
+    // Real kernels always serve Room event tools; verification cards answer asynchronously.
+    let _tools = ScopedEnvironment::set([("CHARIOX_ROOM_AGENT_TOOLS", "1".into())]);
     let mut fixture = LiveWorker::start_configured(false, true).await;
     let (_screen_environment, screen_log) =
         install_room_pointer_screen_tool(&fixture._worker_state.root);
