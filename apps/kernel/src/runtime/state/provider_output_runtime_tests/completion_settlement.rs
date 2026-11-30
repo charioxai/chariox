@@ -3542,7 +3542,8 @@ async fn a02_r6_interrupted_delivery_retries_without_an_owner_interaction() {
             prompt: "late-prompt".into(),
             target: Some("old-turn".into()),
             run: Some("old-run".into()),
-            now: crate::session::unix_epoch_ms() - DELIVERY_TIMEOUT_MS,
+            // Strictly older than one delivery window, even when the sweep runs in the same millisecond.
+            now: crate::session::unix_epoch_ms() - DELIVERY_TIMEOUT_MS - 1,
             work: None,
             through: 0,
         })

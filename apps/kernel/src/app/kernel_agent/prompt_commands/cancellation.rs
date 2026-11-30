@@ -295,10 +295,20 @@ mod tests {
         app.cancel_active_prompt(session.id(), attachment.id())
             .expect("cancellation should be acknowledged");
 
-        assert!(
-            !app.pty.has_process(run.id()),
-            "Claude must be terminated when cancellation precedes UserPromptSubmit acknowledgement"
-        );
+        // Removal never blocks on the reap: the killed process may still await it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.pty.has_process(run.id())
+            && !app
+                .pty
+                .poll_process_state(run.id())
+                .is_ok_and(|state| state.is_exited())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Claude must be terminated when cancellation precedes UserPromptSubmit acknowledgement"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(
             app.prompt_owner_active_prompt_for_agent(session.id(), agent.id())
                 .expect("prompt owner should remain available")
@@ -306,6 +316,7 @@ mod tests {
             Some(PromptStatus::Cancelling),
             "process-exit reconciliation owns final cancellation settlement"
         );
+        app.pty.remove_process_retrying(run.id()).unwrap();
     }
 
     #[test]
