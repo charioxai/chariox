@@ -69,9 +69,22 @@ fn leased_projection_emits_source_proof_output_once() {
         thread::sleep(Duration::from_millis(25));
     }
 
-    RemoteLeaseRuntime::new(&mut app)
-        .destroy_leased_agent(&leased_agent.id)
-        .expect("leased agent should be destroyed");
+    // Destroying is one removal attempt under the app lock; its pending retirement is retried.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match RemoteLeaseRuntime::new(&mut app).destroy_leased_agent(&leased_agent.id) {
+            Err(error)
+                if crate::pty::cleanup_retained_for_retry(&error)
+                    && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => {
+                result.expect("leased agent should be destroyed");
+                break;
+            }
+        }
+    }
     assert!(completed, "leased source-proof prompt did not complete");
     assert_eq!(
         projected_output.matches(marker).count(),
