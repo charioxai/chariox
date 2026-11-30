@@ -431,7 +431,9 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
         .find(|event| event.prompt_id.as_deref() == Some(prompt.id()))
         .expect("prompt history event should exist")
         .timestamp_ms;
-    let completed_at_ms = started_at_ms.saturating_add(9_000);
+    // A turn never completes before its last visible output, which the projection records now:
+    // the worker's completion time is after it, however long the host took to get here.
+    let completed_at_ms = crate::session::unix_epoch_ms().saturating_add(9_000);
     let projected_completion = RelayProjectedCompletion {
         model_usage: Vec::new(),
         background_notifications: Vec::new(),
