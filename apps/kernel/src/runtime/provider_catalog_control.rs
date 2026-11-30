@@ -111,9 +111,19 @@ pub(super) async fn load_catalog(
     }
 }
 
+/// What a caller that must not wait for model discovery can use now.
+pub(super) enum HeldCatalog {
+    /// The list held for the scope, or a stale one where allowed.
+    Held(crate::provider::OpenCodeProviderCatalog),
+    /// No list yet; discovery runs in the background.
+    Loading,
+    /// The last completed discovery failed with this error; another one runs in the background.
+    Failed(String),
+}
+
 /// The catalog for a caller that must not wait for model discovery: the one held for `request`,
-/// or a stale one where `allow_stale`. Otherwise discovery starts in the background and `None`
-/// says the list is still loading.
+/// or a stale one where `allow_stale`. Otherwise discovery starts in the background and the
+/// answer says whether the last one failed.
 pub(super) fn held_catalog(
     provider_catalog_projection: &ProviderCatalogProjectionStore,
     config_projection: &DaemonConfigProjectionStore,
@@ -121,16 +131,17 @@ pub(super) fn held_catalog(
     owner_user_id: &str,
     request: crate::local::GetProviderCatalogRequest,
     allow_stale: bool,
-) -> Option<crate::provider::OpenCodeProviderCatalog> {
+) -> HeldCatalog {
     let cache_key = provider_catalog_cache_key(owner_user_id, &request);
     if let Some(catalog) =
         provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
     {
-        return Some(catalog);
+        return HeldCatalog::Held(catalog);
     }
     let stale = provider_catalog_projection
         .cached_scoped(&cache_key)
         .filter(|_| allow_stale);
+    let failure = provider_catalog_projection.load_failure(&cache_key);
     refresh_provider_catalog_in_background(
         provider_catalog_projection.clone(),
         config_projection.snapshot(),
@@ -139,7 +150,11 @@ pub(super) fn held_catalog(
         request,
         cache_key,
     );
-    stale
+    match (stale, failure) {
+        (Some(catalog), _) => HeldCatalog::Held(catalog),
+        (None, Some(error)) => HeldCatalog::Failed(error),
+        (None, None) => HeldCatalog::Loading,
+    }
 }
 
 // Model discovery can take many seconds and must never hold back the account,
@@ -217,7 +232,11 @@ pub(super) async fn read_catalog(
     .map_err(|error| DaemonError::LocalTransport {
         operation: "load provider catalog",
         message: error.to_string(),
-    })??;
+    })
+    .and_then(|loaded| loaded);
+    provider_catalog_projection
+        .record_load_outcome(&cache_key, catalog.as_ref().err().map(ToString::to_string));
+    let catalog = catalog?;
     crate::logging::info_with_fields(
         "daemon.startup",
         "provider catalog loaded",
@@ -305,6 +324,14 @@ fn refresh_provider_catalog_in_background(
                 load_provider_catalog(config, registry, owner_user_id, request)
             })
             .await;
+        provider_catalog_projection.record_load_outcome(
+            &cache_key,
+            match &result {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(error.to_string()),
+            },
+        );
         match result {
             Ok(Ok(catalog)) => {
                 crate::logging::info_with_fields(

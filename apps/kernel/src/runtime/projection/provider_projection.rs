@@ -506,6 +506,9 @@ pub(crate) struct ProviderCatalogProjectionStore {
     revision: Arc<std::sync::atomic::AtomicU64>,
     refresh_in_progress: Arc<StdMutex<BTreeSet<String>>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
+    /// How the last completed discovery of a scope failed, until one succeeds: a caller that
+    /// never waits for discovery is told why instead of being told to wait again.
+    load_failures: Arc<StdMutex<BTreeMap<String, String>>>,
 }
 
 #[derive(Clone)]
@@ -624,6 +627,27 @@ impl ProviderCatalogProjectionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(cache_key)
             .map(|cached| cached.catalog.clone())
+    }
+
+    /// Records how a completed discovery of `cache_key` ended: a failure replaces the last one,
+    /// a list clears it.
+    pub(crate) fn record_load_outcome(&self, cache_key: &str, failure: Option<String>) {
+        let mut failures = self
+            .load_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match failure {
+            Some(error) => failures.insert(cache_key.to_string(), error),
+            None => failures.remove(cache_key),
+        };
+    }
+
+    pub(crate) fn load_failure(&self, cache_key: &str) -> Option<String> {
+        self.load_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cache_key)
+            .cloned()
     }
 
     pub(crate) fn begin_refresh(&self, cache_key: &str) -> Option<u64> {

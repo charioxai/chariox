@@ -246,20 +246,29 @@ impl KernelRuntimeState {
         // OpenCode can replace its bundled list after the native catalog refresh.
         let allow_stale = family != "opencode";
         if wait == CatalogWait::HeldOnly {
-            return crate::runtime::provider_catalog_control::held_catalog(
+            use crate::runtime::provider_catalog_control::{held_catalog, HeldCatalog};
+            return match held_catalog(
                 &self.owned.provider_catalog_projection,
                 &self.owned.config_projection,
                 &self.owned.provider_account_profiles,
                 owner_user_id,
                 request,
                 allow_stale,
-            )
-            .ok_or_else(|| DaemonError::LocalTransport {
-                operation: "resolve agent model",
-                message: format!(
-                    "the model list of {provider} account `{profile_id}` is still loading; run the command again in a moment"
-                ),
-            });
+            ) {
+                HeldCatalog::Held(catalog) => Ok(catalog),
+                HeldCatalog::Loading => Err(DaemonError::LocalTransport {
+                    operation: "resolve agent model",
+                    message: format!(
+                        "the model list of {provider} account `{profile_id}` is still loading; run the command again in a moment"
+                    ),
+                }),
+                HeldCatalog::Failed(error) => Err(DaemonError::LocalTransport {
+                    operation: "resolve agent model",
+                    message: format!(
+                        "the model list of {provider} account `{profile_id}` could not be read: {error}. Check the account and retry"
+                    ),
+                }),
+            };
         }
         crate::runtime::provider_catalog_control::load_catalog(
             &self.owned.provider_catalog_projection,

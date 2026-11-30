@@ -1083,3 +1083,48 @@ async fn an_at_turn_end_change_of_a_leased_agent_is_refused_with_what_to_do() {
     assert!(agent.pending_profile().is_none());
 }
 
+/// Row 814 review: discovery that fails ends; a change for the turn end retried after that is
+/// told why, not to wait for a list that is not coming.
+#[tokio::test]
+async fn an_at_turn_end_change_shows_why_model_discovery_failed() {
+    crate::test_support::isolated_env_test!();
+    // No Codex is installed, so every discovery of the Codex list fails.
+    std::env::set_var(
+        "CHARIOX_CODEX_BIN",
+        std::env::temp_dir().join("chariox-no-codex-814"),
+    );
+    let turn = running(failing_turn_on("codex").await).await;
+    let key = default_account_catalog_key(&turn, "codex");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("no model list is held yet");
+    assert!(
+        refusal.to_string().contains("is still loading"),
+        "{refusal}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while projection.load_failure(&key).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the discovery the refused change started ends");
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("the Codex list cannot be read");
+    let message = refusal.to_string();
+    assert!(!message.contains("is still loading"), "{message}");
+    assert!(message.contains("could not be read"), "{message}");
+    let failure = projection.load_failure(&key).expect("the failure is kept");
+    assert!(message.contains(&failure), "{message} lacks {failure}");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert!(agent.pending_profile().is_none());
+}
