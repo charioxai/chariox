@@ -381,6 +381,8 @@ pub(crate) enum ManagedContextImportedProviderAccounts {
     None,
     Selected {
         accounts: Vec<ManagedContextProviderAccountReceipt>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        created_vault_from_seed: bool,
     },
 }
 
@@ -1197,6 +1199,12 @@ pub(crate) fn apply_managed_context_package(
             return Err(error);
         }
     };
+    if let Some(target) = request.provider_account_target.as_ref() {
+        super::target_vault::finish_seed_created_target_vault(
+            &target.config,
+            &request.expected_binding.plan.context_id,
+        );
+    }
     Ok(ManagedContextPackageImportReceipt {
         destination: request.expected_binding.plan.destination.clone(),
         schema_version: PACKAGE_SCHEMA_VERSION,
@@ -1236,14 +1244,17 @@ fn import_provider_accounts(
             let target = request.provider_account_target.as_ref().ok_or_else(|| {
                 package_error("managed context provider-account target is unavailable")
             })?;
-            if let Some(seed) = vault_seed {
+            let created_vault_from_seed = if let Some(seed) = vault_seed {
                 super::target_vault::create_target_vault_from_seed(
                     &target.config,
                     seed,
                     &request.expected_binding.target_kernel_id,
                     &request.target_private_key,
-                )?;
-            }
+                    &request.expected_binding.plan.context_id,
+                )?
+            } else {
+                false
+            };
             let mut accounts = Vec::with_capacity(materializations.len() + vault_logins.len());
             for materialization in materializations {
                 match target
@@ -1271,8 +1282,10 @@ fn import_provider_accounts(
                     }) {
                     Ok(()) => {}
                     Err(error) => {
-                        let imported =
-                            ManagedContextImportedProviderAccounts::Selected { accounts };
+                        let imported = ManagedContextImportedProviderAccounts::Selected {
+                            accounts,
+                            created_vault_from_seed,
+                        };
                         if let Err(rollback_error) =
                             rollback_imported_provider_accounts(Some(target), &imported)
                         {
@@ -1312,8 +1325,10 @@ fn import_provider_accounts(
                     }) {
                     Ok(()) => {}
                     Err(error) => {
-                        let imported =
-                            ManagedContextImportedProviderAccounts::Selected { accounts };
+                        let imported = ManagedContextImportedProviderAccounts::Selected {
+                            accounts,
+                            created_vault_from_seed,
+                        };
                         if let Err(rollback_error) =
                             rollback_imported_provider_accounts(Some(target), &imported)
                         {
@@ -1325,7 +1340,10 @@ fn import_provider_accounts(
                     }
                 }
             }
-            Ok(ManagedContextImportedProviderAccounts::Selected { accounts })
+            Ok(ManagedContextImportedProviderAccounts::Selected {
+                accounts,
+                created_vault_from_seed,
+            })
         }
         _ => Err(package_error(
             "managed context provider-account component does not match the launch plan",
@@ -1337,7 +1355,10 @@ fn rollback_imported_provider_accounts(
     target: Option<&ManagedContextProviderAccountImportTarget>,
     provider_accounts: &ManagedContextImportedProviderAccounts,
 ) -> Result<(), DaemonError> {
-    let ManagedContextImportedProviderAccounts::Selected { accounts, .. } = provider_accounts
+    let ManagedContextImportedProviderAccounts::Selected {
+        accounts,
+        created_vault_from_seed,
+    } = provider_accounts
     else {
         return Ok(());
     };
@@ -1351,6 +1372,11 @@ fn rollback_imported_provider_accounts(
             &target.owner_user_id,
             receipt,
         ) {
+            failures.push(error);
+        }
+    }
+    if *created_vault_from_seed {
+        if let Err(error) = super::target_vault::rollback_created_target_vault(&target.config) {
             failures.push(error);
         }
     }
@@ -1588,6 +1614,7 @@ pub(crate) fn rollback_persisted_managed_context_publication(
         selected @ ManagedContextPackageProviderAccounts::Selected { .. } => {
             ManagedContextImportedProviderAccounts::Selected {
                 accounts: provider_account_receipts(&context_id, &package_sha256, selected)?,
+                created_vault_from_seed: false,
             }
         }
     };
@@ -1614,6 +1641,14 @@ pub(crate) fn rollback_persisted_managed_context_publication(
         rollback_imported_provider_accounts(provider_account_target, &provider_accounts)
     {
         failures.push(error);
+    }
+    if let Some(target) = provider_account_target {
+        if let Err(error) = super::target_vault::rollback_seed_created_target_vault_for_context(
+            &target.config,
+            &context_id,
+        ) {
+            failures.push(error);
+        }
     }
     if let ManagedContextPackageKernel::FromKernel(snapshot) = &extracted.kernel_context {
         match context_import_paths(&plan, development_destination_root) {
@@ -1739,6 +1774,7 @@ fn preflight_import_receipt_capacity(
                     &request.expected_package_sha256,
                     selected,
                 )?,
+                created_vault_from_seed: false,
             }
         }
     };

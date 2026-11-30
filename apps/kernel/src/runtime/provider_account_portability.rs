@@ -21,7 +21,24 @@ pub(crate) async fn execute_preflight(
     command: &KernelCommand,
     request: &PreflightProviderAccountPortabilityRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    if check_preflight(config, profiles, command, request)? {
+    if !crate::runtime::cloud_relay_authorization::kernel_cloud_owner(config, command) {
+        return Err(error(
+            "only this kernel's owner can preflight provider accounts",
+        ));
+    }
+    execute_authorized_preflight(runtime_state, config, profiles, command, request).await
+}
+
+/// Runs portability preflight and holds the owner's Vault unlock for a caller that has already been
+/// authorized (e.g. an approved `machines.acquire` from a Room).
+pub(crate) async fn execute_authorized_preflight(
+    runtime_state: &crate::runtime::state::KernelRuntimeState,
+    config: &DaemonConfig,
+    profiles: &ProviderAccountProfileRegistry,
+    command: &KernelCommand,
+    request: &PreflightProviderAccountPortabilityRequest,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    if check_preflight_selection(config, profiles, request)? {
         // A locked Vault shows its unlock card in the launching session and the launch goes on
         // when it opens. A caller without a session gets the typed `vault_locked` refusal.
         // The unlock stays open for the export that follows the machine's creation.
@@ -41,6 +58,7 @@ pub(crate) async fn execute_preflight(
 /// The owner's check of the selection; `true` when the export reads the Vault, which must be
 /// found unlocked before the launch goes on: a selected Vault login, or a copy of this kernel,
 /// whose Vault travels sealed to the new machine.
+#[cfg(test)]
 fn check_preflight(
     config: &DaemonConfig,
     profiles: &ProviderAccountProfileRegistry,
@@ -52,6 +70,14 @@ fn check_preflight(
             "only this kernel's owner can preflight provider accounts",
         ));
     }
+    check_preflight_selection(config, profiles, request)
+}
+
+fn check_preflight_selection(
+    config: &DaemonConfig,
+    profiles: &ProviderAccountProfileRegistry,
+    request: &PreflightProviderAccountPortabilityRequest,
+) -> Result<bool, DaemonError> {
     let owner = config
         .cloud_relay
         .as_ref()

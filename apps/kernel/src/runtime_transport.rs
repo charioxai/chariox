@@ -821,12 +821,18 @@ where
     let claim_state = router.runtime_state();
     let contended_claim_task =
         tokio::spawn(async move { claim_state.run_contended_claim_retries().await });
-    let install_router = Arc::clone(&router);
-    router
-        .runtime_state()
-        .set_agent_install_starter(Arc::new(move |ticket| {
-            install_router.start_agent_machine_install(ticket)
-        }));
+    let install_start_router = Arc::clone(&router);
+    let install_status_router = Arc::clone(&router);
+    router.runtime_state().set_agent_install_driver(
+        crate::runtime::agent_machine_install::AgentInstallDriver {
+            start: Arc::new(move |ticket, context| {
+                install_start_router.start_agent_machine_install(ticket, context)
+            }),
+            status: Arc::new(move |context_id| {
+                install_status_router.agent_machine_install_status(context_id)
+            }),
+        },
+    );
     let created_peer_router = Arc::clone(&router);
     let created_peer_release_task =
         tokio::spawn(async move { created_peer_router.run_created_peer_release().await });

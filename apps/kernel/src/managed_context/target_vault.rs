@@ -70,27 +70,113 @@ pub(crate) fn target_vault_exists(config: &DaemonConfig) -> Result<bool, DaemonE
     }
 }
 
+fn seed_vault_marker_path(vault_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = vault_path.as_os_str().to_os_string();
+    os.push(".chariox-seed-import");
+    std::path::PathBuf::from(os)
+}
+
 /// Row 582: creates the receiving kernel's own Vault from the key the source sealed for it, as a
 /// client-created Vault would be (`CreateCredentialVault` with a seed), and leaves it open the way
 /// the owner's unlock policy leaves a client-created one; after a restart it opens with the
 /// owner's passphrase. A Vault that already exists is never replaced: it only has to be open.
+/// Returns `Ok(true)` only when this call created a brand-new Vault file (so rollback removes it
+/// without touching any pre-existing Vault).
 pub(crate) fn create_target_vault_from_seed(
     config: &DaemonConfig,
     seed: &crate::secret::VaultKeySeed,
     target_kernel_id: &str,
     target_private_key: &str,
-) -> Result<(), DaemonError> {
+    context_id: &str,
+) -> Result<bool, DaemonError> {
     if target_vault_exists(config)? {
-        return require_open_target_vault(config);
+        require_open_target_vault(config)?;
+        return Ok(false);
     }
     let vault = &config.user_config.credential_vault;
-    crate::secret::create_vault_from_key_seed(
-        std::path::Path::new(&vault.path),
+    let vault_path = crate::secret::normalize_vault_path(std::path::PathBuf::from(&vault.path));
+    let marker = seed_vault_marker_path(&vault_path);
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| DaemonError::ManagedContext {
+            code: "managed_context_vault_seed_marker_failed",
+            operation: "import managed context",
+            message: format!("prepare target Vault directory: {error}"),
+            retryable: true,
+        })?;
+    }
+    std::fs::write(&marker, context_id.as_bytes()).map_err(|error| DaemonError::ManagedContext {
+        code: "managed_context_vault_seed_marker_failed",
+        operation: "import managed context",
+        message: format!("record target Vault seed marker: {error}"),
+        retryable: true,
+    })?;
+    if let Err(error) = crate::secret::create_vault_from_key_seed(
+        &vault_path,
         seed,
         target_kernel_id,
         target_private_key,
         crate::runtime::state::vault_unlock_request::owner_client_lease(vault),
-    )?;
+    ) {
+        let _ = crate::secret::lock_chariox_encrypted_vault(&vault_path);
+        let _ = std::fs::remove_file(&vault_path);
+        let _ = std::fs::remove_file(&marker);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// Clears the transient seed-creation marker once the full import has committed.
+pub(crate) fn finish_seed_created_target_vault(config: &DaemonConfig, context_id: &str) {
+    let vault = &config.user_config.credential_vault;
+    if vault.backend != CredentialVaultBackend::CharioxEncrypted {
+        return;
+    }
+    let vault_path = crate::secret::normalize_vault_path(std::path::PathBuf::from(&vault.path));
+    let marker = seed_vault_marker_path(&vault_path);
+    if std::fs::read_to_string(&marker).ok().as_deref() == Some(context_id) {
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
+/// Rolls back a target Vault created from a package seed during a failed import.
+pub(crate) fn rollback_created_target_vault(config: &DaemonConfig) -> Result<(), DaemonError> {
+    let vault = &config.user_config.credential_vault;
+    if vault.backend != CredentialVaultBackend::CharioxEncrypted {
+        return Ok(());
+    }
+    let vault_path = crate::secret::normalize_vault_path(std::path::PathBuf::from(&vault.path));
+    crate::secret::lock_chariox_encrypted_vault(&vault_path)?;
+    crate::secret::clear_vault_secret_process_cache()?;
+    if vault_path.exists() {
+        std::fs::remove_file(&vault_path).map_err(|error| DaemonError::ManagedContext {
+            code: "managed_context_vault_rollback_failed",
+            operation: "rollback managed context",
+            message: format!("remove seed-created target Vault: {error}"),
+            retryable: true,
+        })?;
+    }
+    let marker = seed_vault_marker_path(&vault_path);
+    if marker.exists() {
+        let _ = std::fs::remove_file(&marker);
+    }
+    Ok(())
+}
+
+/// Crash-recovery rollback: removes the target Vault only if the marker proves this exact context
+/// import created it (never touching a pre-existing owner Vault).
+pub(crate) fn rollback_seed_created_target_vault_for_context(
+    config: &DaemonConfig,
+    context_id: &str,
+) -> Result<(), DaemonError> {
+    let vault = &config.user_config.credential_vault;
+    if vault.backend != CredentialVaultBackend::CharioxEncrypted {
+        return Ok(());
+    }
+    let vault_path = crate::secret::normalize_vault_path(std::path::PathBuf::from(&vault.path));
+    let marker = seed_vault_marker_path(&vault_path);
+    if std::fs::read_to_string(&marker).ok().as_deref() == Some(context_id) {
+        rollback_created_target_vault(config)?;
+    }
     Ok(())
 }
 

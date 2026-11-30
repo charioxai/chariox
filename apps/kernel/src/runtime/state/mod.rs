@@ -360,11 +360,13 @@ struct KernelRuntimeOwnedState {
     acquire_purposes: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
     /// Row 582: machines this kernel acquired that it already asked about while they await their context.
     agent_install_attempts: Arc<crate::runtime::agent_machine_install::InstallAttempts>,
-    /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to reach `awaiting_context`.
+    /// Row 582: active per-allocation watchers waiting for newly acquired managed machines to finish installing logins.
     agent_install_watchers: Arc<crate::runtime::agent_machine_install::InstallWatchers>,
-    /// Row 582: how this kernel starts the transfer of its owner's logins to such a machine; set once at spawn.
-    agent_install_starter:
-        Arc<std::sync::OnceLock<crate::runtime::agent_machine_install::InstallStarter>>,
+    /// Row 582: acquiring Room session and preflight launch_id per managed allocation.
+    agent_install_contexts: Arc<crate::runtime::agent_machine_install::AgentInstallContexts>,
+    /// Row 582: how this kernel starts and observes the transfer of its owner's logins to such a machine; set once at spawn.
+    agent_install_driver:
+        Arc<std::sync::OnceLock<crate::runtime::agent_machine_install::AgentInstallDriver>>,
     sudo_timer_changes: Arc<RuntimeChangeSignal>,
     sudo_end_wakes: Arc<std::sync::Mutex<BTreeMap<String, (crate::local::KernelSudoTurn, String)>>>,
     /// What agents are told in their inbox about their commands that wait for room.
@@ -1332,7 +1334,8 @@ impl KernelRuntimeState {
                 acquire_purposes: Default::default(),
                 agent_install_attempts: Default::default(),
                 agent_install_watchers: Default::default(),
-                agent_install_starter: Default::default(),
+                agent_install_contexts: Default::default(),
+                agent_install_driver: Default::default(),
                 sudo_timer_changes: Default::default(),
                 sudo_verified_at: Default::default(),
                 sudo_end_wakes: Default::default(),

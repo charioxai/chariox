@@ -206,6 +206,32 @@ pub(crate) async fn execute(
             acquisition_hold = Some(hold);
         }
         still_allowed?;
+        // Row 582: bind portability preflight and any Vault unlock interaction to this acquisition
+        // BEFORE paying for the machine, so non-portable logins or a closed Vault refuse up front
+        // and carry the exact acquiring Room + launch_id into the automatic login transfer.
+        if let ControlPlaneRequest::Acquire { request_id, .. } = request {
+            let launch_id = format!("agent-acquire:{request_id}");
+            let preflight =
+                crate::runtime::provider_account_portability::execute_authorized_preflight(
+                    state,
+                    config,
+                    &state.provider_account_profile_registry(),
+                    command,
+                    &crate::local::PreflightProviderAccountPortabilityRequest {
+                        provider_accounts: crate::local::ProviderAccountTransferSelection::All,
+                        kernel_context:
+                            crate::managed_context::package::ManagedContextKernelSelection::Empty,
+                        launch_id: Some(launch_id),
+                    },
+                )
+                .await;
+            if let Err(error) = preflight {
+                if let Some(hold) = acquisition_hold.take() {
+                    state.withdraw_acquisition(hold);
+                }
+                return Err(error);
+            }
+        }
     }
     if let Some(guard) = approval_guard.as_mut() {
         guard.posting();
@@ -286,8 +312,15 @@ pub(crate) async fn execute(
                 purpose,
                 ..
             },
-            ControlPlaneRequest::Acquire { .. },
+            ControlPlaneRequest::Acquire { request_id, .. },
         ) if purpose.as_deref() != Some("offload_job") => {
+            state.record_agent_install_context(
+                allocation_ref,
+                crate::runtime::agent_machine_install::AgentInstallContext {
+                    session_id: command.session_id.clone(),
+                    launch_id: Some(format!("agent-acquire:{request_id}")),
+                },
+            );
             state.spawn_acquired_machine_install_watcher(
                 allocation_ref.clone(),
                 machine_state.clone(),
@@ -305,28 +338,21 @@ pub(crate) async fn execute(
             },
             ControlPlaneRequest::Get { .. },
         ) if purpose.as_deref() != Some("offload_job") && machine_state == "awaiting_context" => {
-            let install_state = state.clone();
-            let allocation = allocation_ref.clone();
-            let api_url = profile.api_url.clone();
-            let account_id = profile.account_id.clone();
-            let cred = credential.to_string();
-            tokio::spawn(async move {
-                let _ = install_state
-                    .install_awaiting_allocation(&allocation, &api_url, &account_id, &cred)
-                    .await;
-            });
+            state.spawn_acquired_machine_install_watcher(
+                allocation_ref.clone(),
+                machine_state.clone(),
+                profile.api_url.clone(),
+                profile.account_id.clone(),
+                credential.to_string(),
+            );
         }
         (ControlPlaneResponse::Machines { machines, .. }, ControlPlaneRequest::List {}) => {
-            let install_state = state.clone();
-            let rows = machines.clone();
-            let api_url = profile.api_url.clone();
-            let account_id = profile.account_id.clone();
-            let cred = credential.to_string();
-            tokio::spawn(async move {
-                install_state
-                    .install_awaiting_machines(&rows, &api_url, &account_id, &cred)
-                    .await;
-            });
+            state.watch_awaiting_machines(
+                machines,
+                &profile.api_url,
+                &profile.account_id,
+                credential,
+            );
         }
         _ => {}
     }

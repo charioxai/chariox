@@ -1175,3 +1175,90 @@ fn a_vault_seed_finds_an_existing_vault_addressed_with_a_home_relative_path() {
         Some(FIRST_TOKEN)
     );
 }
+
+#[test]
+fn a_failed_import_rolls_back_a_seed_created_vault_so_retry_succeeds() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::with_unopened_target("vault-seed-rollback-retry");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let target_vault = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    assert!(!target_vault.exists(), "target starts with no Vault");
+
+    // 1. Export a package with a Vault seed AND a broken development archive so import fails after the seed creates target_vault.
+    let failing_context_id = "context-seed-rollback";
+    transfer.source.enter();
+    let vault_logins = vec![transfer
+        .source
+        .registry
+        .export_vault_login(
+            &transfer.source.config,
+            OWNER,
+            "claude",
+            &profile_id,
+            &transfer.seal(failing_context_id),
+        )
+        .expect("export Vault login")];
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let mut failing_request = transfer
+        .fixture
+        .export_request(ManagedContextPackageKernel::Empty);
+    failing_request.plan.context_id = failing_context_id.to_string();
+    failing_request.plan.provider_accounts = ManagedContextProviderAccountSelection::Selected {
+        accounts: vec![ManagedContextProviderAccount {
+            provider: "claude".to_string(),
+            account_profile: profile_id.clone(),
+        }],
+    };
+    failing_request.provider_accounts = ManagedContextPackageProviderAccounts::Selected {
+        materializations: Vec::new(),
+        vault_logins,
+        vault_seed: Some(Box::new(seed)),
+    };
+    failing_request.package_path = transfer
+        .fixture
+        .root
+        .join(format!("{failing_context_id}.chariox"));
+    let failing_exported =
+        export_managed_context_package(failing_request).expect("export failing package");
+
+    transfer
+        .apply(&failing_exported)
+        .expect_err("broken development archive fails after seed-created Vault");
+    assert!(
+        !target_vault.exists(),
+        "rollback removes the seed-created target Vault file so a restart never sees a partial locked Vault"
+    );
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&target_vault)
+            .expect("vault status")
+            .unlocked,
+        "rollback also clears the in-memory unlock for the removed Vault"
+    );
+    assert!(
+        transfer
+            .target
+            .registry
+            .get(OWNER, "claude", &profile_id)
+            .is_err(),
+        "imported profile was rolled back"
+    );
+
+    // 2. Retrying with a valid package starting from the rolled-back state succeeds cleanly without asking to unlock a stale Vault.
+    let retry_seed = transfer.vault_seed_for(&transfer.target);
+    let valid_exported = transfer.export_with_kernel_and_seed(
+        "context-seed-retry-ok",
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(retry_seed)),
+    );
+    transfer
+        .apply(&valid_exported)
+        .expect("retry after rollback creates target Vault and installs login");
+    assert!(target_vault.exists());
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+}
