@@ -168,17 +168,26 @@ pub(crate) struct RoomPeerSpawned {
 
 /// Another kernel of the owner that a reference named.
 pub(crate) enum PeerKernel {
-    /// A kernel the relay lists live, as it registered there.
-    Live(chariox_relay::protocol::RelayKernelPresence),
+    /// A kernel the relay lists live, with the local protocol it registered there with.
+    Live {
+        kernel_id: String,
+        local_protocol: Option<u32>,
+    },
     /// This slice's provisioned home, which the slice reaches without discovery.
     SliceHome(String),
 }
 
 impl PeerKernel {
+    fn live(presence: chariox_relay::protocol::RelayKernelPresence) -> Self {
+        Self::Live {
+            kernel_id: presence.kernel_id,
+            local_protocol: presence.local_protocol,
+        }
+    }
+
     pub(crate) fn kernel_id(&self) -> &str {
         match self {
-            Self::Live(presence) => &presence.kernel_id,
-            Self::SliceHome(kernel_id) => kernel_id,
+            Self::Live { kernel_id, .. } | Self::SliceHome(kernel_id) => kernel_id,
         }
     }
 }
@@ -221,14 +230,14 @@ impl KernelRuntimeState {
             [] => {}
             [presence] => {
                 return Ok((presence.kernel_id != config.daemon_id)
-                    .then(|| PeerKernel::Live(presence.clone())))
+                    .then(|| PeerKernel::live(presence.clone())))
             }
             _ => return Err(ambiguous_machine(kernel_ref)),
         }
         if let Ok(presence) =
             crate::transport::relay_discovery::get_live_kernel(&config, kernel_ref).await
         {
-            return Ok(Some(PeerKernel::Live(presence)));
+            return Ok(Some(PeerKernel::live(presence)));
         }
         // A machine of the owner names the one kernel it runs.
         let kernels =
@@ -238,7 +247,7 @@ impl KernelRuntimeState {
         match kernels.as_slice() {
             [] => Err(kernel_unreachable(kernel_ref)),
             [kernel] if kernel.kernel_id == config.daemon_id => Ok(None),
-            [kernel] => Ok(Some(PeerKernel::Live(kernel.clone()))),
+            [kernel] => Ok(Some(PeerKernel::live(kernel.clone()))),
             _ => Err(ambiguous_machine(kernel_ref)),
         }
     }

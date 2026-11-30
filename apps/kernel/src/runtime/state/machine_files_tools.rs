@@ -284,13 +284,15 @@ impl KernelRuntimeState {
         self.peer_owner_of_agent(agent, &kernel)
             .map_err(super::machine_files_runtime::error_text)?;
         match &peer {
-            PeerKernel::Live(presence) if !exchanges_files_with_this_kernel(presence) => {
+            PeerKernel::Live { local_protocol, .. }
+                if !exchanges_files_with_this_kernel(*local_protocol) =>
+            {
                 return Err(format!(
                     "the machine `{reference}` runs an older Chariox release that cannot exchange files with this kernel; update it, then try again"
                 ));
             }
             // A slice runs the release its home provisioned it from, so its home reads its file wire.
-            PeerKernel::Live(_) | PeerKernel::SliceHome(_) => {}
+            PeerKernel::Live { .. } | PeerKernel::SliceHome(_) => {}
         }
         Ok(Target::There {
             kernel,
@@ -657,12 +659,8 @@ fn transfer_result(destination: &Target, job: &FileTransferJob) -> RuntimeToolRe
 /// the file wire: protocol 1014 already advertised `framed_plaintext_v1`.
 const FILE_BYTES_LOCAL_PROTOCOL: u32 = 1015;
 
-fn exchanges_files_with_this_kernel(
-    presence: &chariox_relay::protocol::RelayKernelPresence,
-) -> bool {
-    presence
-        .local_protocol
-        .is_some_and(|version| version >= FILE_BYTES_LOCAL_PROTOCOL)
+fn exchanges_files_with_this_kernel(local_protocol: Option<u32>) -> bool {
+    local_protocol.is_some_and(|version| version >= FILE_BYTES_LOCAL_PROTOCOL)
 }
 
 #[cfg(test)]
@@ -679,10 +677,16 @@ mod release_tests {
                 "local_protocol": 1014,
             }))
             .unwrap();
-        assert!(!super::exchanges_files_with_this_kernel(&presence));
+        assert!(!super::exchanges_files_with_this_kernel(
+            presence.local_protocol
+        ));
         presence.local_protocol = None;
-        assert!(!super::exchanges_files_with_this_kernel(&presence));
+        assert!(!super::exchanges_files_with_this_kernel(
+            presence.local_protocol
+        ));
         presence.local_protocol = Some(super::FILE_BYTES_LOCAL_PROTOCOL);
-        assert!(super::exchanges_files_with_this_kernel(&presence));
+        assert!(super::exchanges_files_with_this_kernel(
+            presence.local_protocol
+        ));
     }
 }
