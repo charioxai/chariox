@@ -2079,17 +2079,18 @@ async fn assert_unresponsive_abort_settles(
             "the session still points at the stopped run"
         );
         let snapshot = runtime.owned.session_snapshot(session.id()).unwrap();
-        let successor_kept = snapshot
-            .active_prompt_for_agent(agent.id())
-            .is_some_and(|prompt| prompt.id() == "unresponsive-stop-successor")
-            || snapshot
+        // The queue moved on with the run Ended and the pointer cleared, so promotion could not
+        // bind the successor to the stopped run (this fixture has no provider to launch).
+        assert!(
+            !snapshot
                 .queued_prompts_for_agent(agent.id())
                 .is_some_and(|queued| {
                     queued
                         .iter()
                         .any(|prompt| prompt.id() == "unresponsive-stop-successor")
-                });
-        assert!(successor_kept, "the queued successor was lost");
+                }),
+            "the successor stayed queued behind the stopped turn"
+        );
         return;
     }
     let snapshot = runtime.owned.session_snapshot(session.id()).unwrap();
