@@ -1241,7 +1241,7 @@ mod tests {
     fn the_claude_permission_hook_outwaits_every_card_the_kernel_holds() {
         let handler = include_str!("../provider/claude/native_tui_hook.mjs");
         let wait_ms = crate::provider::CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS * 1000;
-        assert!(handler.contains(&format!("const deadline = Date.now() + {wait_ms}")));
+        assert!(handler.contains(&format!(r#"const deadline = input.tool_name === "AskUserQuestion" ? Infinity : Date.now() + {wait_ms}"#)));
         assert!(
             Duration::from_millis(wait_ms)
                 > PROVIDER_TERMINAL_HOLD_LIMIT

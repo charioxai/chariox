@@ -668,7 +668,17 @@ async fn refused_vault_wake_start() {
         None,
     );
     f.runtime
-        .arm_interaction_wake(&f.room, &f.agent, question)
+        .arm_interaction_wake(
+            &f.room,
+            &f.agent,
+            question.with_question_reply(crate::session::RuntimeInteractionCustomChoice::new(
+                "text",
+                "Answer",
+                None,
+                Some(1),
+                Some(2000),
+            )),
+        )
         .unwrap();
     let wake = f
         .store()

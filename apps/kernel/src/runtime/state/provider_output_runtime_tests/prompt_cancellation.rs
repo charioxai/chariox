@@ -2328,7 +2328,10 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                         .expect("the retry finisher must start after its task binding");
                     loop {
                         match state.finish_owned_prompt_abort(&dispatch, false).await {
-                            Err(DaemonError::PtyCleanup { .. }) => {
+                            Err(error @ DaemonError::PtyCleanup { .. }) => {
+                                eprintln!(
+                                    "C bound retry finisher still owns cancellation: {error}"
+                                );
                                 tokio::time::sleep(std::time::Duration::from_millis(5)).await
                             }
                             other => return other,
@@ -2355,6 +2358,14 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                 if paused_after_flush { "resumed" } else { "retry" },
                 write_probe.selected_blocked_tail.load(std::sync::atomic::Ordering::Acquire),
                 early.is_some());
+            if early.is_none() {
+                let (writer, selected_tail) = write_probe.selected_history_tail().expect(
+                    "the exact finisher selected a real tail depending on the gated append",
+                );
+                eprintln!(
+                    "C typed history receipt: writer={writer:?}, selected_tail={selected_tail:?}"
+                );
+            }
             let before_commit = runtime
                 .owned
                 .prompt_state_owner
