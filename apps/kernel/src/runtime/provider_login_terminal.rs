@@ -122,7 +122,10 @@ pub(super) async fn reconcile_failed_claude_login(
             .contains("Login failed: Request failed with status code 400");
     let store = runtime.provider_login_process_store();
     runtime
-        .with_app_side_effect(|app| app.pty_mut().remove_process(&record.login_id))
+        .retry_process_retirement({
+            let login_id = record.login_id.clone();
+            move |app| app.pty_mut().remove_process(&login_id)
+        })
         .await?;
     if rejected_code {
         let retry =

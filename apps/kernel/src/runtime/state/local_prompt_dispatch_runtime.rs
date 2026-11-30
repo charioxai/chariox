@@ -1528,7 +1528,7 @@ impl KernelRuntimeState {
 
     /// Runs a teardown again while it fails only on a process the PTY manager
     /// keeps for a pending reap, bounded so a stuck reap still reports its error.
-    pub(super) async fn retry_process_retirement<R: Send + 'static>(
+    pub(crate) async fn retry_process_retirement<R: Send + 'static>(
         &self,
         attempt: impl Fn(&mut DaemonApp) -> Result<R, DaemonError> + Clone + Send + 'static,
     ) -> Result<R, DaemonError> {
