@@ -309,14 +309,10 @@ impl<'a> ProviderProcessTracker<'a> {
         Ok(safe_processes)
     }
 
-    pub(crate) fn reap_idle_processes(
-        &mut self,
-        now_ms: u64,
-        idle_ttl_ms: u64,
-    ) -> Result<ProviderProcessReapSummary, DaemonError> {
-        let mut summary = ProviderProcessReapSummary::default();
-        // Retirements a single-attempt teardown left pending finish here, through their runs
-        // so tracking and state directories go with the process.
+    /// Retirements a single-attempt teardown left pending (Room end, a manual teardown, a
+    /// cancel whose finisher moved on) get one more attempt each, through their runs so
+    /// tracking and state directories go with the process. Kernel maintenance calls it.
+    pub(crate) fn finish_pending_retirements(&mut self) {
         for process_key in self.app.pty.retiring_process_keys() {
             let runs: Vec<_> = self
                 .app
@@ -334,6 +330,15 @@ impl<'a> ProviderProcessTracker<'a> {
                 let _ = self.remove_run(&run);
             }
         }
+    }
+
+    pub(crate) fn reap_idle_processes(
+        &mut self,
+        now_ms: u64,
+        idle_ttl_ms: u64,
+    ) -> Result<ProviderProcessReapSummary, DaemonError> {
+        let mut summary = ProviderProcessReapSummary::default();
+        self.finish_pending_retirements();
         let safe_processes = Self::snapshot(self.app)
             .into_iter()
             .filter(|process| process.teardown_safe)
@@ -656,6 +661,10 @@ impl DaemonApp {
         force: bool,
     ) -> Result<Vec<ProviderProcessInfo>, DaemonError> {
         ProviderProcessTracker::new(self).teardown_safe_processes(provider, force)
+    }
+
+    pub(crate) fn finish_pending_provider_retirements(&mut self) {
+        ProviderProcessTracker::new(self).finish_pending_retirements();
     }
 
     pub(crate) fn reap_idle_provider_processes(

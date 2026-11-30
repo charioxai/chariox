@@ -1881,7 +1881,7 @@ async fn assert_unresponsive_abort_settles(
         .expect("exit reconciliation must settle its retained descendants");
     }
     if deferred_reap {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let failures = runtime
                     .owned

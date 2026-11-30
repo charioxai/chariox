@@ -146,6 +146,8 @@ impl KernelRuntimeState {
         )
         .await;
         progress.stage("provider process maintenance", MAINTENANCE_STALL_THRESHOLD);
+        // A retirement left pending gets its next attempt here; a busy app lock waits a tick.
+        let _ = self.try_with_app_side_effect(|app| app.finish_pending_provider_retirements());
         self.schedule_due_provider_launch_failure_retries(now_ms);
         if self.claim_provider_process_gc(now_ms) {
             if let Err(error) = self.reap_idle_provider_processes(now_ms).await {
