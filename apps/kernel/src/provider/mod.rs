@@ -66,6 +66,7 @@ mod registry;
 pub(crate) mod renewal_failure;
 mod reported_transcript_file;
 mod run_actor;
+pub(crate) use run_actor::RunEnding;
 mod runtime_run;
 mod turn_outcome;
 mod usage_limit_reset;

@@ -23,6 +23,15 @@ mod runtime_slots;
 mod safe_point_tests;
 mod worker;
 pub(crate) use command_execution::run_room_commands_on_fresh_claude;
+
+/// Why a run's provider is being stopped. Only the cleanup of a kernel that is handing over to
+/// its replacement may pass a running turn on; every other stop, an agent deletion during a
+/// prepared reload included, ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunEnding {
+    Ended,
+    HandedOverToReload,
+}
 use finished_jobs::push_finished_output_poll;
 use finished_jobs::{
     drain_finished_aborts, drain_finished_output_polls, drain_finished_selection_syncs,
