@@ -818,7 +818,8 @@ impl KernelRuntimeState {
                 id: wake.id.clone(),
                 occurrence: format!("{}-lost", wake.id),
                 kind: "source_lost_reported".into(),
-                payload: serde_json::json!({"reason": reason}),
+                // The agent reads its inbox when woken: the next step travels with the outcome.
+                payload: serde_json::json!({"reason": reason, "next": next}),
                 summary: Some(format!("{headline}: {reason}")),
                 end: Some(WakeEnd::Lost),
                 now,
