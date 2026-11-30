@@ -479,6 +479,7 @@ struct RetirementHoldState {
     attempts: std::sync::atomic::AtomicUsize,
     refused_reuses: std::sync::atomic::AtomicUsize,
     released: std::sync::atomic::AtomicBool,
+    fails: std::sync::atomic::AtomicBool,
     notification: tokio::sync::Notify,
 }
 
@@ -515,6 +516,13 @@ impl PtyRetirementHold {
         self.0
             .released
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Each removal attempt fails as a process-table read that keeps failing would.
+    pub(crate) fn fail(&self, fails: bool) {
+        self.0
+            .fails
+            .store(fails, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1866,7 +1874,8 @@ impl PtyManager {
 
     /// A new run never joins a process that is retiring: finish that retirement first. Its
     /// child was already killed, so the reap is brief; the wait is bounded and a target
-    /// still retiring after it is refused for the caller to retry.
+    /// still retiring after it is refused for the caller to retry. A cleanup that cannot
+    /// succeed reports its own error.
     fn finish_retiring_target(
         &mut self,
         process_key: &str,
@@ -1879,10 +1888,8 @@ impl PtyManager {
             }
             match self.remove_process_by_key(process_key, None) {
                 Ok(_) => break,
-                Err(error)
-                    if cleanup_retained_for_retry(&error)
-                        && std::time::Instant::now() < deadline =>
-                {
+                Err(error) if !cleanup_retained_for_retry(&error) => return Err(error),
+                Err(_) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(_) => {
@@ -1995,8 +2002,20 @@ impl PtyManager {
                 .map_err(|error| cleanup_error(error.to_string()))?,
             );
         }
+        // A restart is not the agent's end: the jobs its tools detached become the agent's
+        // before anything is signalled, and only the rest of the tree ends. An owner already
+        // gone for good (Room end, agent deleted) accepts nothing, so its whole tree ends.
+        #[cfg(unix)]
+        if process.exit_code.is_none() && process.signal.is_none() {
+            process.hand_jobs_to_agent(true);
+        }
         #[cfg(unix)]
         if let Some(signals) = process.abort_owned_processes.as_mut() {
+            if process.resources.is_released() {
+                signals
+                    .release_detached_jobs()
+                    .map_err(|error| cleanup_error(error.to_string()))?;
+            }
             signals
                 .kill_owned_processes()
                 .map_err(|error| cleanup_error(error.to_string()))?;
@@ -2007,6 +2026,9 @@ impl PtyManager {
                 hold.entered
                     .store(true, std::sync::atomic::Ordering::Release);
                 hold.notification.notify_one();
+                if hold.fails.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(cleanup_error("process table unreadable".into()));
+                }
                 if !hold.released.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(cleanup_error(
                         "provider reap has not completed; ownership retained for retry".into(),
