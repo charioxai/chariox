@@ -141,7 +141,7 @@ impl KernelRuntimeState {
         let receipt = match query_remote_prompt_worker_receipt(self, dispatch).await {
             Ok(receipt) => receipt,
             Err(error) => {
-                let detail = format!("read-only worker receipt query failed: {error}");
+                let detail = format!("worker receipt reconciliation failed: {error}");
                 return Err(self.hold_remote_prompt_receipt_reconciliation(dispatch, detail));
             }
         };
