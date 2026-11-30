@@ -1271,15 +1271,8 @@ async fn an_owners_agent_covers_its_background_process_past_the_shell_that_start
         .is_err());
 
     std::fs::write(scratch.path().join("release"), b"1").unwrap();
-    let shell_gone = |pid: u32| {
-        let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                stat.rsplit_once(") ")
-                    .and_then(|(_, rest)| rest.split_whitespace().nth(1).map(str::to_owned))
-            });
-        f.state.reach_for_peer(&identity(pid)).is_err() || parent.as_deref() == Some("1")
-    };
+    let shell_gone =
+        |pid: u32| f.state.reach_for_peer(&identity(pid)).is_err() || parent_of(pid) == Some(1);
     tokio::time::timeout(Duration::from_secs(15), async {
         while !shell_gone(uncovered) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1302,16 +1295,9 @@ async fn an_owners_agent_covers_its_background_process_past_the_shell_that_start
     }
 }
 
-/// The pid of `pid`'s parent now, from the OS.
+/// The pid of `pid`'s parent now, from the OS, as the kernel reads it on every platform.
 fn parent_of(pid: u32) -> Option<u32> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()?
-        .rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
+    inspect(pid).ok().map(|(_, parent)| parent)
 }
 
 /// Row 776: a command covered while it was still its launcher keeps the agent's access after
