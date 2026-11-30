@@ -1211,7 +1211,7 @@ impl AgentService {
         self.store.get_by_session(session_id)
     }
 
-    /// The user-only edge change; the caller has refused every agent.
+    /// The edge change of `SetAgentParent`; the caller has checked who may place the agent.
     pub(crate) fn set_parent_agent(
         &mut self,
         agent_id: &str,

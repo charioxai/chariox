@@ -503,8 +503,8 @@ impl AgentInstance {
         self.peer_spawn_limit = limit;
     }
 
-    /// Only spawning and the user-only `SetAgentParent` call this; no agent
-    /// request reaches it.
+    /// Only spawning and `SetAgentParent` (the owner, or an agent with the owner's reach) call
+    /// this.
     pub(crate) fn set_parent_agent(&mut self, parent: Option<AgentRef>) {
         self.parent_agent_id = parent;
     }
