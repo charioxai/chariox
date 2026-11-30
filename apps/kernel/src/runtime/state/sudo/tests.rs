@@ -1487,6 +1487,19 @@ async fn external_sudo_popup_names_os_requester_target_session_and_full_prompt()
     assert!(legacy
         .message
         .contains(&format!("Session: {}", presentation.session_name)));
+    // Before approval the card states what sudo covers and until when.
+    assert!(
+        prompt.title.ends_with("run one request with sudo"),
+        "{}",
+        prompt.title
+    );
+    for said in [
+        "this request and its continuations",
+        "the window expires",
+        "Unrelated prompts",
+    ] {
+        assert!(prompt.message.contains(said), "{said}: {}", prompt.message);
+    }
     assert!(f.state.passkey_prompts_for("guest").is_empty());
     let mut answer = RespondToInteractionRequest {
         session_id: prompt.session_id.clone(),

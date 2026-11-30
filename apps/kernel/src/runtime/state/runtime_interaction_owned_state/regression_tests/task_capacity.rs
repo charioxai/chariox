@@ -215,7 +215,7 @@ async fn a12_many_pending_decisions_never_block_a_new_one() {
                 RuntimeInteraction::for_kernel_operation(
                     &elevation,
                     &elevation,
-                    "Run with sudo",
+                    "Run one request with sudo",
                     "Owner elevation",
                     vec![
                         RuntimeInteractionChoice::new("refuse", "Refuse", "refuse", None),

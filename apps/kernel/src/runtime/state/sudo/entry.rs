@@ -315,12 +315,12 @@ impl KernelRuntimeState {
             terminal_id: entry.terminal_id.clone(),
         };
         let title = if entry.requester.is_none() {
-            "Run with sudo".into()
+            "Run one request with sudo".into()
         } else {
-            format!("{requester_name} wants to run with sudo")
+            format!("{requester_name} wants to run one request with sudo")
         };
         let message = format!(
-            "Agent: {}\nSession: {}\nRequest: {}{}\n\nSudo allows critical approvals across this kernel until this agent's work yields or is revoked.",
+            "Agent: {}\nSession: {}\nRequest: {}{}\n\nSudo allows critical approvals across this kernel for this request and its continuations after waits, until the work ends, the window expires or the owner revokes it. Unrelated prompts stay outside it.",
             presentation.agent_name,
             presentation.session_name,
             task_description,

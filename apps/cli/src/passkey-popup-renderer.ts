@@ -28,7 +28,7 @@ function passkeyNoticeLabel(prompt: { readonly kind: string; readonly title: str
   const who = harness === "claude" ? "Claude Code" : harness === "codex" ? "Codex" : harness === "opencode" ? "OpenCode" : "An external agent"
   if (prompt.kind === "access_grant") return `${who} asks for access`
   if (prompt.kind === "access_extension") return `${who} asks to extend access`
-  if (prompt.kind === "sudo") return prompt.sudo_request?.requester_name === "You" ? "You requested sudo" : `${prompt.sudo_request?.requester_name ?? who} asks to run with sudo`
+  if (prompt.kind === "sudo") return prompt.sudo_request?.requester_name === "You" ? "You requested sudo for one request" : `${prompt.sudo_request?.requester_name ?? who} asks to run one request with sudo`
   return (prompt.title || "Critical approval").replace(/[\x00-\x1f\x7f]/g, " ").slice(0,120)
 }
 
