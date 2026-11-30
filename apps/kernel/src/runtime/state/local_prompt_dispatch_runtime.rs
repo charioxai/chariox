@@ -488,31 +488,37 @@ impl KernelRuntimeState {
         owned: &KernelRuntimeOwnedState,
         receipt_policy: SteerReceipt,
     ) -> Result<PromptDispatchAcceptance, DaemonError> {
-        self.authorize_current_external_command()?;
-        if !owned.ensure_prompt_dispatch_matches_active_prompt(dispatch)? {
-            return Ok(PromptDispatchAcceptance::Dropped);
-        }
-        if !dispatch.steering {
-            // A run whose process died while idle cannot take the prompt: end it
-            // now, so the dispatch below moves to a fresh run and prepares its
-            // handoff once, for that run.
-            owned.end_runs_whose_idle_process_exited(Some(&dispatch.provider_run_id));
-        }
-        let rerouted = match self.dispatch_off_finished_turn_substitute(dispatch).await? {
-            Some(rerouted) => Some(rerouted),
-            None => match self.dispatch_off_refused_run(dispatch).await? {
+        // A fresh run whose provider dies before it takes the prompt is replaced a bounded
+        // number of times; then the dispatch goes to that run and fails there, once.
+        const MAX_REROUTES: usize = 3;
+        let mut current = dispatch.clone();
+        for reroutes in 0.. {
+            self.authorize_current_external_command()?;
+            if !owned.ensure_prompt_dispatch_matches_active_prompt(&current)? {
+                return Ok(PromptDispatchAcceptance::Dropped);
+            }
+            if !current.steering {
+                // A run whose process died while idle cannot take the prompt: end it
+                // now, so the dispatch below moves to a fresh run and prepares its
+                // handoff once, for that run.
+                owned.end_runs_whose_idle_process_exited(Some(&current.provider_run_id));
+            }
+            if reroutes == MAX_REROUTES {
+                break;
+            }
+            let rerouted = match self.dispatch_off_finished_turn_substitute(&current).await? {
                 Some(rerouted) => Some(rerouted),
-                None => self.dispatch_off_ended_run(dispatch).await?,
-            },
-        };
-        if let Some(rerouted) = rerouted {
-            return Box::pin(self.enqueue_prompt_dispatch_after_liveness_with_receipt(
-                &rerouted,
-                owned,
-                receipt_policy,
-            ))
-            .await;
+                None => match self.dispatch_off_refused_run(&current).await? {
+                    Some(rerouted) => Some(rerouted),
+                    None => self.dispatch_off_ended_run(&current).await?,
+                },
+            };
+            match rerouted {
+                Some(rerouted) => current = rerouted,
+                None => break,
+            }
         }
+        let dispatch = &current;
         if !dispatch.steering {
             let provider_run = owned
                 .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
