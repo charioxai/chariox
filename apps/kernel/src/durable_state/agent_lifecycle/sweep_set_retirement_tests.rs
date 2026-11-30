@@ -220,6 +220,14 @@ fn a_malformed_obligation_entry_is_still_quarantined_not_retired() {
             "status-not-text",
             serde_json::json!({"id":"x","kind":"job","status":5,"dispatch_state":"accepted"}),
         ),
+        (
+            "resource-not-text",
+            serde_json::json!({"id":"x","kind":"job","resource_id":7,"status":"satisfied","dispatch_state":"accepted"}),
+        ),
+        (
+            "completion-task-not-text",
+            serde_json::json!({"id":"x","kind":"delegate","completion_task_id":{"task":"t"},"status":"satisfied","dispatch_state":"accepted"}),
+        ),
     ] {
         let mut payload = well_formed.clone();
         payload["task_id"] = id.into();
@@ -239,6 +247,8 @@ fn a_malformed_obligation_entry_is_still_quarantined_not_retired() {
         "null-entry",
         "no-dispatch-state",
         "status-not-text",
+        "resource-not-text",
+        "completion-task-not-text",
     ] {
         let task = selected
             .iter()
