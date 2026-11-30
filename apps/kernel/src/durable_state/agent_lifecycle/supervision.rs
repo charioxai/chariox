@@ -157,12 +157,9 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             Ok(Outcome::Saved)
         }
-        Operation::ReleaseMovedDelegate {
-            room,
-            parent,
-            delegate,
-        } => {
-            for t in room_tasks(tx, &room, Some(&parent))? {
+        Operation::ReleaseMovedDelegate { parent, delegate } => {
+            for t in obligated_agent_tasks(tx, &parent)? {
+                let room = t.room_id.clone();
                 release_delegates(tx, &room, t, &delegate, "delegate-moved", |o| {
                     o.resource_id.as_deref() == Some(delegate.as_str())
                 })?;

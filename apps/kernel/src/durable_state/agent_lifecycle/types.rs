@@ -704,10 +704,9 @@ pub(crate) enum Operation {
         room: String,
         source: String,
     },
-    /// The owner moved a delegate under another parent: the old parent's tasks give up their
-    /// claim on its work, which now belongs to the new parent.
+    /// The owner moved a delegate under another parent: the old parent's tasks, in whichever
+    /// room they are, give up their claim on its work, which now belongs to the new parent.
     ReleaseMovedDelegate {
-        room: String,
         parent: String,
         delegate: String,
     },

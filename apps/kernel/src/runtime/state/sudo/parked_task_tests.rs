@@ -1420,16 +1420,20 @@ async fn stop_of_an_idle_agent_cancels_independent_parked_tasks_the_fold_leaves_
 
 /// An orchestrator that delegated work to a lane and ended its turn, retaining that work; with
 /// `waiting`, it waits on the lane instead. The lane's task runs, and a successor stands ready.
+/// With `other_room`, the lane was spawned into another Room (`agent spawn --room`) and keeps
+/// the orchestrator as its parent there; it moves to that Room's root instead.
 struct DelegatedLane {
     f: Fixture,
+    _other_worktree: Option<crate::test_support::TestWorktree>,
     orchestrator: String,
     lane: String,
-    successor: String,
+    lane_room: String,
+    successor: Option<String>,
     orchestrator_task: AgentTaskExecution,
     lane_task: AgentTaskExecution,
 }
 
-async fn delegated_lane(waiting: bool) -> DelegatedLane {
+async fn delegated_lane(waiting: bool, other_room: bool) -> DelegatedLane {
     let f = super::tests::fixture_with_run_profile(None, true, "claude", "claude");
     let room = f.request.session_id.clone();
     let orchestrator = f.request.target_agent_id.clone().unwrap();
@@ -1441,11 +1445,26 @@ async fn delegated_lane(waiting: bool) -> DelegatedLane {
         .unwrap()
         .owner_user_id()
         .to_owned();
-    let (lane, successor, turn) = {
+    let other_worktree =
+        other_room.then(|| crate::test_support::TestWorktree::new("delegated-lane-room"));
+    let (lane, lane_room, successor, turn) = {
         let mut app = f.app.lock().await;
-        let successor = crate::app::KernelSessionService::new(&mut app)
-            .spawn_agent(crate::agent::CreateAgentRequest::new(&room, "dev-stub"))
-            .unwrap();
+        let successor = (!other_room).then(|| {
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(crate::agent::CreateAgentRequest::new(&room, "dev-stub"))
+                .unwrap()
+                .id()
+                .to_owned()
+        });
+        let lane_room = match &other_worktree {
+            Some(worktree) => crate::app::KernelSessionService::new(&mut app)
+                .create_session(worktree.session_request())
+                .unwrap()
+                .0
+                .id()
+                .to_owned(),
+            None => room.clone(),
+        };
         crate::test_support::admit_room_test_turn(&mut app, &room, &orchestrator);
         let turn = app
             .sessions()
@@ -1455,13 +1474,17 @@ async fn delegated_lane(waiting: bool) -> DelegatedLane {
             .unwrap()
             .id()
             .to_owned();
-        let lane = crate::app::KernelSessionService::new(&mut app)
-            .spawn_agent(
-                crate::agent::CreateAgentRequest::new(&room, "dev-stub")
-                    .with_parent_agent_id(&orchestrator),
-            )
-            .unwrap();
-        (lane.id().to_owned(), successor.id().to_owned(), turn)
+        let request = crate::agent::CreateAgentRequest::new(&lane_room, "dev-stub")
+            .with_parent_agent_id(&orchestrator);
+        let lane = if other_room {
+            drop(app);
+            f.state.owned.spawn_agent(request).unwrap()
+        } else {
+            crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(request)
+                .unwrap()
+        };
+        (lane.id().to_owned(), lane_room, successor, turn)
     };
     let store = &f.state.owned.durable_state_store;
     let delegated = store
@@ -1473,7 +1496,7 @@ async fn delegated_lane(waiting: bool) -> DelegatedLane {
     let Outcome::Task(lane_task) = store
         .agent_lifecycle(Operation::Begin {
             owner,
-            room: room.clone(),
+            room: lane_room.clone(),
             agent: lane.clone(),
             prompt: "lane-work".into(),
             run: Some(f.run.id().into()),
@@ -1483,10 +1506,18 @@ async fn delegated_lane(waiting: bool) -> DelegatedLane {
     else {
         panic!("lane task missing")
     };
+    let (parent_task, child_task) = (delegated.task_id.clone(), lane_task.task_id.clone());
     store
-        .agent_lifecycle(Operation::BindDelegate {
-            parent_task: delegated.task_id.clone(),
-            child_task: lane_task.task_id.clone(),
+        .agent_lifecycle(if other_room {
+            Operation::BindCrossRoomDelegate {
+                parent_task,
+                child_task,
+            }
+        } else {
+            Operation::BindDelegate {
+                parent_task,
+                child_task,
+            }
         })
         .unwrap();
     if waiting {
@@ -1564,8 +1595,10 @@ async fn delegated_lane(waiting: bool) -> DelegatedLane {
     );
     DelegatedLane {
         f,
+        _other_worktree: other_worktree,
         orchestrator,
         lane,
+        lane_room,
         successor,
         orchestrator_task,
         lane_task,
@@ -1573,7 +1606,8 @@ async fn delegated_lane(waiting: bool) -> DelegatedLane {
 }
 
 impl DelegatedLane {
-    /// The owner moves the lane under the successor, as when an orchestrator retires.
+    /// The owner moves the lane under the successor, as when an orchestrator retires, or to the
+    /// root of the lane's Room when it was spawned into another Room.
     async fn move_lane(&self) {
         self.f
             .state
@@ -1581,9 +1615,9 @@ impl DelegatedLane {
                 crate::session::DEFAULT_LOCAL_USER_ID,
                 None,
                 crate::local::SetAgentParentRequest {
-                    session_id: self.f.request.session_id.clone(),
+                    session_id: self.lane_room.clone(),
                     agent_id: self.lane.clone(),
-                    parent_agent_id: Some(self.successor.clone()),
+                    parent_agent_id: self.successor.clone(),
                 },
             )
             .await
@@ -1605,7 +1639,7 @@ impl DelegatedLane {
                 .get_agent(&self.lane)
                 .unwrap()
                 .parent_agent_id(),
-            Some(self.successor.as_str())
+            self.successor.as_deref()
         );
     }
 }
@@ -1615,8 +1649,8 @@ impl DelegatedLane {
 /// controls, and a wait on the lane ends then too.
 #[tokio::test]
 async fn moving_a_delegate_ends_its_old_parents_claim_on_it() {
-    for waiting in [false, true] {
-        let t = delegated_lane(waiting).await;
+    for (waiting, other_room) in [(false, false), (true, false), (false, true)] {
+        let t = delegated_lane(waiting, other_room).await;
         t.move_lane().await;
         let store = &t.f.state.owned.durable_state_store;
         let after = store
@@ -1625,7 +1659,7 @@ async fn moving_a_delegate_ends_its_old_parents_claim_on_it() {
             .unwrap();
         assert!(
             after.obligations.iter().all(|o| o.status != "open"),
-            "waiting={waiting}: the old parent keeps no claim on the moved lane: {:?}",
+            "waiting={waiting} other_room={other_room}: the old parent keeps no claim on the moved lane: {:?}",
             after.obligations
         );
         assert!(
@@ -1633,7 +1667,7 @@ async fn moving_a_delegate_ends_its_old_parents_claim_on_it() {
                 .owned
                 .agent_task_resources_unsettled(&after)
                 .unwrap(),
-            "waiting={waiting}: nothing keeps the old parent from being idle"
+            "waiting={waiting} other_room={other_room}: nothing keeps the old parent from being idle"
         );
         if waiting {
             assert!(!store.agent_registration("reg-lane").unwrap().unwrap().live);
@@ -1655,7 +1689,7 @@ async fn moving_a_delegate_ends_its_old_parents_claim_on_it() {
 /// new parent.
 #[tokio::test]
 async fn stop_ends_the_task_of_an_agent_whose_delegate_moved_to_another_parent() {
-    let t = delegated_lane(false).await;
+    let t = delegated_lane(false, false).await;
     t.move_lane().await;
     let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
         session_id: t.f.request.session_id.clone(),

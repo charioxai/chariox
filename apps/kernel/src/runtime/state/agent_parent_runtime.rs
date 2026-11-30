@@ -90,6 +90,10 @@ impl KernelRuntimeOwnedState {
                 })
         };
         let agent = find(&request.agent_id)?;
+        let left_parent = agent
+            .parent_agent_id()
+            .filter(|old| request.parent_agent_id.as_deref() != Some(*old))
+            .map(str::to_owned);
         if let Some(parent_id) = request.parent_agent_id.as_deref() {
             let parent = find(parent_id)?;
             // A parent answers its children's decisions with its own authority, so the caller
@@ -109,16 +113,13 @@ impl KernelRuntimeOwnedState {
         }
         // The old parent no longer controls the moved agent, so its claim on the agent's work
         // ends with the move: nothing of it stays open or waits on an agent it gave up.
-        if let Some(old) = agent.parent_agent_id() {
-            if request.parent_agent_id.as_deref() != Some(old) {
-                self.durable_state_store.agent_lifecycle(
-                    crate::durable_state::agent_lifecycle::Operation::ReleaseMovedDelegate {
-                        room: request.session_id.clone(),
-                        parent: old.to_owned(),
-                        delegate: request.agent_id.clone(),
-                    },
-                )?;
-            }
+        if let Some(old) = left_parent {
+            self.durable_state_store.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::ReleaseMovedDelegate {
+                    parent: old,
+                    delegate: request.agent_id.clone(),
+                },
+            )?;
         }
         let agent = self.agent_store.set_parent_agent(
             &request.agent_id,

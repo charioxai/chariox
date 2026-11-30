@@ -1558,6 +1558,14 @@ fn source_tasks(
 ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
     tasks_where(tx, SOURCE_TASKS, params![room, source])
 }
+/// An agent's tasks that hold obligations, in every room, in ledger order: a delegate spawned
+/// into another room keeps its parent there.
+fn obligated_agent_tasks(
+    tx: &Transaction<'_>,
+    agent: &str,
+) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+    tasks_where(tx, "obligated=1 AND agent_id=?1", params![agent])
+}
 /// A room's tasks (one agent's when given), in ledger order.
 fn room_tasks(
     tx: &Transaction<'_>,
