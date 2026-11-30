@@ -445,6 +445,9 @@ impl PtyProcessState {
     }
 }
 
+pub(crate) const PTY_TARGET_RETIRING: &str =
+    "provider target is retiring; ownership retained for retry";
+
 #[cfg(test)]
 #[derive(Default)]
 struct RetirementHoldState {
@@ -512,6 +515,7 @@ struct PtyProcess {
     exit_code: Option<u32>,
     signal: Option<String>,
     reference_count: usize,
+    retirement_requested: bool,
     #[cfg(test)]
     retirement_hold: Option<Arc<RetirementHoldState>>,
     #[cfg(unix)]
@@ -519,6 +523,21 @@ struct PtyProcess {
 }
 
 impl PtyProcess {
+    fn check_retirement(&self, provider_run_id: &str) -> Result<(), DaemonError> {
+        if !self.retirement_requested {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(hold) = &self.retirement_hold {
+            hold.refused_reuses
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Err(DaemonError::PtyCleanup {
+            provider_run_id: provider_run_id.to_owned(),
+            message: PTY_TARGET_RETIRING.into(),
+        })
+    }
+
     /// The process ends for a restart, not with its agent: jobs its tools
     /// detached stay the agent's, under the same limit. A process that still
     /// runs takes the commands it is running with it. Stopping or deleting
@@ -774,12 +793,16 @@ impl PtyManager {
         credentials: &crate::provider::ProviderCredentialEnvironment,
     ) -> Result<(), DaemonError> {
         if let Some(process_key) = self.process_aliases.get(run.id()) {
+            if let Some(process) = self.processes.get(process_key) {
+                process.check_retirement(run.id())?;
+            }
             self.output_signal.prefer_alias(process_key, run.id());
             return Ok(());
         }
 
         let process_key = run.pty_target().unwrap_or(run.id()).to_string();
         if let Some(process) = self.processes.get_mut(&process_key) {
+            process.check_retirement(run.id())?;
             process.reference_count += 1;
             process.resources.bind_key(run.id());
             self.process_aliases
@@ -916,11 +939,15 @@ impl PtyManager {
         keep_input_echo: bool,
     ) -> Result<(), DaemonError> {
         if let Some(process_key) = self.process_aliases.get(&request.provider_run_id) {
+            if let Some(process) = self.processes.get(process_key) {
+                process.check_retirement(&request.provider_run_id)?;
+            }
             self.output_signal
                 .prefer_alias(process_key, &request.provider_run_id);
             return Ok(());
         }
         if let Some(process) = self.processes.get_mut(&request.process_key) {
+            process.check_retirement(&request.provider_run_id)?;
             process.reference_count += 1;
             process.resources.bind_key(&request.provider_run_id);
             self.process_aliases
@@ -1151,6 +1178,7 @@ impl PtyManager {
                 exit_code: None,
                 signal: None,
                 reference_count: 1,
+                retirement_requested: false,
                 #[cfg(test)]
                 retirement_hold: None,
                 #[cfg(unix)]
@@ -1856,6 +1884,7 @@ impl PtyManager {
             }
             return Ok(true);
         }
+        process.retirement_requested = true;
         let cleanup_error = |error: String| DaemonError::PtyCleanup {
             provider_run_id: provider_run_id.unwrap_or(process_key).to_string(),
             message: error,
