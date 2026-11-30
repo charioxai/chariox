@@ -462,30 +462,16 @@ async fn sudo_room_tools_keep_approvals_and_elevation_with_the_person() {
         1
     );
     assert!(f.state.list_sudo_turns("local").is_empty());
-
-    // Revocation stops the bound owned run. The same agent keeps ordinary
-    // owner authority when it launches again with its own current run token.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let session = f
-                .state
-                .owned
-                .session_store
-                .get_session(&turn.session_id)
-                .unwrap();
-            if f.state
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, &turn.agent_id)
-                .is_none()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("revocation should settle the cancelled turn");
+    // The revoked window admits nothing more.
+    assert!(f
+        .state
+        .authorize_sudo_request(
+            &turn.entry_id,
+            &LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest)
+        )
+        .is_err());
+    // Revocation stops the bound owned run, and its token with it.
+    let next_run = relaunch_after_revoke(&f, &turn).await;
     assert_eq!(
         f.state
             .owned
@@ -495,36 +481,21 @@ async fn sudo_room_tools_keep_approvals_and_elevation_with_the_person() {
             .state(),
         crate::provider::ProviderRunState::Ended
     );
+    let stopped = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request":{"ListSessions":null}}),
+        )
+        .await
+        .unwrap_err();
     assert!(
-        f.router
-            .dispatch_authenticated_runtime_tool_call(
-                "sudo-fixture-bearer",
-                "chariox_kernel_request",
-                serde_json::json!({"request":{"ListSessions":null}}),
-            )
-            .await
-            .is_err(),
-        "the stopped run loses its token"
+        matches!(&stopped, DaemonError::LocalTransport { operation: "kernel access", message }
+            if message == "kernel_request needs the agent's own running turn"),
+        "the stopped run loses its token: {stopped}"
     );
-
-    let next_run = {
-        let mut app = f.app.lock().await;
-        let next = app
-            .launch_provider(
-                LaunchProviderRequest::new(
-                    &turn.session_id,
-                    "dev-stub",
-                    "dev-stub",
-                    "default",
-                    "default",
-                )
-                .with_agent_id(&turn.agent_id),
-            )
-            .unwrap();
-        app.update_provider_run_projection(next.clone());
-        next
-    };
-    assert_ne!(next_run.id(), f.run.id());
+    // The same agent keeps ordinary owner authority on a fresh run of its own, without the window.
     let result = f
         .router
         .dispatch_authenticated_runtime_tool_call(
@@ -598,6 +569,51 @@ async fn an_owners_agent_archives_and_deletes_a_project() {
         .session_store
         .get_project(&project_id)
         .is_err());
+}
+
+/// Waits for revocation to settle the cancelled turn and its stopped run, then starts the same
+/// agent's next run, which carries no window.
+pub(super) async fn relaunch_after_revoke(
+    f: &Fixture,
+    turn: &KernelSudoTurn,
+) -> RuntimeProviderRun {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let session = f
+                .state
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            if f.state
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &turn.agent_id)
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("revocation should settle the cancelled turn");
+    let mut app = f.app.lock().await;
+    let next = app
+        .launch_provider(
+            LaunchProviderRequest::new(
+                &turn.session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(&turn.agent_id),
+        )
+        .unwrap();
+    app.update_provider_run_projection(next.clone());
+    assert_ne!(next.id(), f.run.id());
+    next
 }
 
 pub(super) fn running(f: &Fixture) -> KernelSudoTurn {

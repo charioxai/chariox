@@ -456,7 +456,41 @@ async fn sudo_task_creates_a_same_workspace_session_without_another_passkey() {
             if message == "kernel_request needs the agent's own running turn"),
         "{denied}"
     );
-    eprintln!("the revoked turn's bearer was refused: {denied}");
+    // The revoked window itself admits the same request no more.
+    assert!(f
+        .state
+        .authorize_sudo_request(
+            &window.entry_id,
+            &LocalDaemonRequest::CreateSession(after_revoke.clone())
+        )
+        .is_err());
+    // A fresh active run of the same agent, without the window, makes the same request with the
+    // owner's authority (row 405): no passkey, and the new session is not elevated.
+    let next = super::tests::relaunch_after_revoke(&f, &window).await;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(60),
+        f.router.dispatch_authenticated_runtime_tool_call(
+            next.runtime_mcp_auth_token().unwrap(),
+            "chariox_kernel_request",
+            serde_json::json!({"request":{"CreateSession": after_revoke}}),
+        ),
+    )
+    .await
+    .expect("the fresh run's request finishes")
+    .unwrap();
+    let created = reply.payload["SessionCreated"]["session"]["id"]
+        .as_str()
+        .expect("created session");
+    assert_eq!(
+        f.state
+            .owned
+            .session_store
+            .get_session(created)
+            .unwrap()
+            .workspace_id(),
+        session.workspace_id()
+    );
+    assert!(f.state.list_sudo_turns("local").is_empty());
     assert!(f.state.passkey_prompts_for("local").is_empty());
 }
 
