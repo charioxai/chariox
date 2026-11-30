@@ -95,15 +95,22 @@ impl Live {
 
     /// Whether the request reaches outside a job's Room. A job's credential names its
     /// Room, so whatever Rooms the request addresses must be that one, whatever the
-    /// Room agent tools setting. An agent run's Room fences stay those of its agent.
+    /// Room agent tools setting, and it reads no list of every Room. An agent run's
+    /// Room fences stay those of its agent.
     pub(super) async fn outside_job_room(
         &self,
         router: &CommandRouter,
         request: &LocalDaemonRequest,
     ) -> bool {
+        use crate::runtime::session_membership::scope::{
+            request_session_scope, SessionMembershipScope,
+        };
         let Self::Job { job, .. } = self else {
             return false;
         };
+        if request_session_scope(request) == Some(SessionMembershipScope::AllSessions) {
+            return true;
+        }
         router
             .runtime_state()
             .rooms_addressed(request)

@@ -466,6 +466,16 @@ async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_ru
             by_reference["error"]["code"], "kernel_access_denied",
             "room agent tools {room_agent_tools}: another Room by reference: {by_reference}"
         );
+        // The Room list would show the owner's other Rooms too.
+        let listing = request(
+            &mut socket,
+            serde_json::json!({"type": "request", "request": {"ListSessions": null}}),
+        )
+        .await;
+        assert_eq!(
+            listing["error"]["code"], "kernel_access_denied",
+            "room agent tools {room_agent_tools}: the list of every Room: {listing}"
+        );
 
         let mut forged = credential.clone();
         forged.push('x');
