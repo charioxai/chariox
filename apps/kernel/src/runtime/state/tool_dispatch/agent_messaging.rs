@@ -734,7 +734,9 @@ fn newest_jobs_page(
     before: Option<&str>,
     budget: usize,
 ) -> Result<JobPage, String> {
-    jobs.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+    // The job store lists jobs in no fixed order and start times can tie, so the job id breaks
+    // ties: each read pages the same order and `before` resumes exactly after its job.
+    jobs.sort_by(|a, b| (b.started_at_ms, &b.job_id).cmp(&(a.started_at_ms, &a.job_id)));
     if let Some(before) = before {
         let Some(at) = jobs.iter().position(|job| job.job_id == before) else {
             return Err(format!(
@@ -819,5 +821,38 @@ mod job_page_tests {
         assert_eq!(seen, 1_000, "every job is listed exactly once");
         assert_eq!(page.jobs.last().unwrap().job_id, "job-0000");
         assert!(super::newest_jobs_page(jobs, Some("job-nope"), 100).is_err());
+    }
+
+    // Jobs can share a start time (unreadable summaries all read as zero) and the job store
+    // lists them in no fixed order, so each read may hand the tied rows over differently.
+    #[test]
+    fn tied_start_times_across_a_page_boundary_list_every_job_once_in_any_source_order() {
+        let tied = |n: u64| {
+            let mut job = job(n);
+            job.started_at_ms = 5_000;
+            job
+        };
+        let jobs: Vec<_> = (0..300).map(tied).collect();
+        let mut reversed = jobs.clone();
+        reversed.reverse();
+        let first = super::newest_jobs_page(jobs.clone(), None, super::JOB_PAGE_BYTES).unwrap();
+        assert!(
+            first.jobs.len() < 300,
+            "the tied rows straddle a page boundary"
+        );
+        let mut listed: Vec<_> = first.jobs.iter().map(|job| job.job_id.clone()).collect();
+        let mut page = first;
+        let mut sources = [reversed, jobs].into_iter().cycle();
+        while let Some(line) = page.older_jobs.clone() {
+            let before = line.split('"').nth(1).unwrap().to_owned();
+            let source = sources.next().unwrap();
+            page = super::newest_jobs_page(source, Some(&before), super::JOB_PAGE_BYTES).unwrap();
+            listed.extend(page.jobs.iter().map(|job| job.job_id.clone()));
+        }
+        let mut unique = listed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), listed.len(), "no job is listed twice");
+        assert_eq!(listed.len(), 300, "every job is listed");
     }
 }

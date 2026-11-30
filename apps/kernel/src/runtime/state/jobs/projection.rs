@@ -6,7 +6,7 @@ impl KernelRuntimeState {
             .into_iter()
             .map(|summary| summary.view)
             .collect();
-        jobs.sort_by_key(|job| job.started_at_ms);
+        jobs.sort_by(|a, b| (a.started_at_ms, &a.job_id).cmp(&(b.started_at_ms, &b.job_id)));
         jobs
     }
 
