@@ -812,8 +812,8 @@ impl PtyManager {
         }
 
         let process_key = run.pty_target().unwrap_or(run.id()).to_string();
+        self.finish_retiring_target(&process_key, run.id())?;
         if let Some(process) = self.processes.get_mut(&process_key) {
-            process.check_retirement(run.id())?;
             process.reference_count += 1;
             process.resources.bind_key(run.id());
             self.process_aliases
@@ -957,8 +957,8 @@ impl PtyManager {
                 .prefer_alias(process_key, &request.provider_run_id);
             return Ok(());
         }
+        self.finish_retiring_target(&request.process_key, &request.provider_run_id)?;
         if let Some(process) = self.processes.get_mut(&request.process_key) {
-            process.check_retirement(&request.provider_run_id)?;
             process.reference_count += 1;
             process.resources.bind_key(&request.provider_run_id);
             self.process_aliases
@@ -1848,6 +1848,58 @@ impl PtyManager {
             .filter(|process| process.exit_code.is_some() || process.signal.is_some())
         {
             process.resources.release(session_id, owner, opened_by);
+        }
+    }
+
+    /// A new run never joins a process that is retiring: finish that retirement first. Its
+    /// child was already killed, so the reap is brief; the wait is bounded and a target
+    /// still retiring after it is refused for the caller to retry.
+    fn finish_retiring_target(
+        &mut self,
+        process_key: &str,
+        provider_run_id: &str,
+    ) -> Result<(), DaemonError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while let Some(process) = self.processes.get(process_key) {
+            if !process.retirement_requested {
+                break;
+            }
+            match self.remove_process_by_key(process_key, None) {
+                Ok(_) => break,
+                Err(error)
+                    if cleanup_retained_for_retry(&error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => {
+                    return self
+                        .processes
+                        .get(process_key)
+                        .map_or(Ok(()), |process| process.check_retirement(provider_run_id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removal never blocks on a reap; tests that tear a process down retry it.
+    #[cfg(test)]
+    pub(crate) fn remove_process_retrying(
+        &mut self,
+        provider_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match self.remove_process(provider_run_id) {
+                Err(error)
+                    if cleanup_retained_for_retry(&error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
         }
     }
 
@@ -3238,18 +3290,7 @@ mod tests {
         manager: &mut PtyManager,
         provider_run_id: &str,
     ) -> Result<bool, crate::error::DaemonError> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match manager.remove_process(provider_run_id) {
-                Err(error)
-                    if super::cleanup_retained_for_retry(&error)
-                        && std::time::Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                result => return result,
-            }
-        }
+        manager.remove_process_retrying(provider_run_id)
     }
 
     fn wait_for_output(

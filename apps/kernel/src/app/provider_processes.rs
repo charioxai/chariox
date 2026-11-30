@@ -402,6 +402,10 @@ impl<'a> ProviderProcessTracker<'a> {
         }
 
         let removed_by_key = self.app.pty.remove_process_by_key(&process_key, None)?;
+        // A run whose first removal waited on the reap drops its tracking with the process.
+        for run_id in &run_ids {
+            let _ = self.remove_run(run_id);
+        }
         if !removed_by_key {
             if let Some(pid) = pid {
                 let _ = crate::runtime::process_health::terminate_process_tree(pid);
