@@ -4,6 +4,9 @@
 import http from "node:http"
 import { randomBytes } from "node:crypto"
 
+// A kernel asking Cloud for a token to look another kernel up (not for its own relay login).
+export const isKernelLookup = (pathname, ask) => pathname === "/relay/token" && !!ask.allowedActions?.includes("client.metadata.read")
+
 // `fault(pathname, ask)` may return { code, body } to answer a request as a failing Cloud would.
 export async function startOwnerCloud({ token, note, realm, relayPort, onServer, onPresence, onPresenceReport, listTargets = targets => targets, fault = () => null }) {
   const kernels = new Map()

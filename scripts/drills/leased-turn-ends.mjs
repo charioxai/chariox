@@ -16,6 +16,7 @@ import { copyFileSync } from "node:fs"
 import { relative } from "node:path"
 import { getSessionHistoryOutlineRequest } from "../../packages/kernel-client/dist/ipc-recall-requests.js"
 import { submitPromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
+import { isKernelLookup } from "./local-owner-cloud.test-support.mjs"
 import { createDrill, until } from "./orchestration-acceptance-support.mjs"
 
 const flags = new Map()
@@ -28,7 +29,7 @@ const drill = await createDrill(flags, {
   kernelEnvironment: { CHARIOX_ROOM_AGENT_TOOLS: "1" },
   // Cell B fails only the lookups of another kernel, never a kernel's own relay login.
   cloudFault: (path, ask) => {
-    if (!cloudFailures || path !== "/relay/token" || !ask.allowedActions?.includes("client.metadata.read")) return null
+    if (!cloudFailures || !isKernelLookup(path, ask)) return null
     const failure = cloudFailures.shift()
     if (!cloudFailures.length) cloudFailures = null
     return failure
