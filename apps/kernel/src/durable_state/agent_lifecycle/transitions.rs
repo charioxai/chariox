@@ -725,6 +725,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
             Ok(Outcome::Task(t))
         }
+        Operation::EndHeldTurn { task, prompt } => {
+            let t = load(tx, &task)?;
+            if t.prompt_id != prompt || t.state != ExecutionState::Working {
+                return Err(error("stale held-turn end"));
+            }
+            super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, true)?;
+            Ok(Outcome::Task(t))
+        }
         Operation::Settle {
             room,
             agent,

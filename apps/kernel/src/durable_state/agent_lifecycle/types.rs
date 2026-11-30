@@ -539,6 +539,12 @@ pub(crate) enum Operation {
         prompt: String,
         reason: String,
     },
+    /// A child's provider turn ended while a background call runs: its task stays Working for
+    /// the provider's notification turn, and what the ended turn read settles now.
+    EndHeldTurn {
+        task: String,
+        prompt: String,
+    },
     Settle {
         room: String,
         agent: String,
