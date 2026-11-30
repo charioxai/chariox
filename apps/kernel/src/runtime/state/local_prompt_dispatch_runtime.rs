@@ -1160,7 +1160,7 @@ impl KernelRuntimeState {
             }
             let provider_run_id = dispatch.provider_run_id.clone();
             let (_, process_key) = self
-                .with_app_side_effect(move |app| {
+                .with_app_side_effect_blocking(move |app| {
                     crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&provider_run_id)
                 })
                 .await

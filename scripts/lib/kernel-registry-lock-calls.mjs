@@ -36,7 +36,8 @@ export const registryLockCalls = [
   { call: 'observe', form: 'method', receiver: 'permit', defined: launch, via: 'samples_for_key(' },
   { call: 'release_exited_process_jobs', form: 'method', defined: ptyManager, via: 'release(' },
   { call: 'remove_process_with_reaps', form: 'method', defined: ptyManager, via: 'unbind_key(' },
-  { call: 'remove_process', form: 'method', defined: ptyManager, via: 'remove_process_with_reaps(' },
+  { call: 'remove_process', form: 'method', defined: ptyManager, via: 'remove_process_by_key(' },
+  { call: 'remove_process_by_key', form: 'method', defined: ptyManager, via: 'unbind_key(' },
   { call: 'remove_provider_pty_process', form: 'function', defined: providerProcesses, via: 'remove_process_with_reaps(' },
   { call: 'remove_run_with_reaps', form: 'method', defined: providerProcesses, via: 'remove_provider_pty_process(' },
   // Two types define `remove_run`: the adapter reaches the helper directly, the tracker through `remove_run_with_reaps`; every definition must take one of them.
