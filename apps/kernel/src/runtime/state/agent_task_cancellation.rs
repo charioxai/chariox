@@ -57,27 +57,36 @@ impl KernelRuntimeOwnedState {
         agent: &str,
         prompt: &str,
     ) -> Result<(), DaemonError> {
-        if !self.config_projection.snapshot().room_agent_tools {
-            return Ok(());
-        }
         let owner = self
             .session_store
             .get_session(room)?
             .owner_user_id()
             .to_string();
-        let task = self
-            .durable_state_store
-            .agent_tasks(Some(room), Some(agent))?
-            .into_iter()
-            .find(|task| {
-                task.prompt_id == prompt || task.pending_prompt_id.as_deref() == Some(prompt)
-            });
-        if let Some(task) = task {
+        if let Some(task) = self.remote_prompt_task(room, agent, prompt)? {
             let initiator = task.recorded_cancel_initiator();
             self.durable_state_store
                 .agent_lifecycle(initiator.cancel_task(task.task_id, owner, task.revision))?;
         }
         Ok(())
+    }
+
+    /// The task a leased prompt runs or continues.
+    pub(super) fn remote_prompt_task(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+    ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+        if !self.config_projection.snapshot().room_agent_tools {
+            return Ok(None);
+        }
+        Ok(self
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?
+            .into_iter()
+            .find(|task| {
+                task.prompt_id == prompt || task.pending_prompt_id.as_deref() == Some(prompt)
+            }))
     }
 
     /// Read current resource state: task cancellation is intent, not physical
