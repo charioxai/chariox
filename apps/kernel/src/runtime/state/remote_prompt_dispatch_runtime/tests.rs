@@ -1736,6 +1736,18 @@ mod receipt_reconciliation {
         .await;
     }
 
+    // The worker restarted after its durable Dispatching receipt, once the provider run was
+    // bound: the turn may have started. It settles once and says so, not "nothing ran".
+    #[tokio::test]
+    async fn an_interrupted_worker_admission_settles_once_with_its_reason() {
+        rejected_original_worker_receipt_settles_once(
+            None,
+            crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+            "may have partly run. Check the agent's work before sending it again.",
+        )
+        .await;
+    }
+
     /// `relay_error_first` is a relay error code the first query receives instead of the worker's
     /// answer; reconciliation retries it and settles on the worker's encrypted rejection.
     async fn rejected_original_worker_receipt_settles_once(

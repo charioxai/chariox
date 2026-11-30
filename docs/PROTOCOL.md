@@ -4977,7 +4977,9 @@ under the home binding's execution lease, and when it has none it records `Admis
 under the admission lock, so a submit that arrives later is refused and the home settles the turn once
 with that reason (no automatic replay). A worker that no longer holds the leased agent (a restart, a
 dropped lease) and kept no receipt of the prompt answers `not_received` for that lease too, once the
-caller's retained binding authorizes it. The home settles only on this encrypted answer after its usual
+caller's retained binding authorizes it. Its admission of a prompt the restart interrupted, left
+`Dispatching` or waiting for memory, it settles durably too: `not_received` before the prompt's provider
+run was bound, `interrupted` after, when the turn may have started. The home settles only on this encrypted answer after its usual
 receipt checks; a relay error, which the relay reports before the worker's key is checked, keeps the
 prompt in reconciliation.
 `GetLeasedPromptReceipt` stays read-only; the lease probe relies on it changing nothing. A leased turn's completion

@@ -476,3 +476,81 @@ async fn a_restarted_worker_that_lost_the_leased_agent_answers_its_prompt_not_re
 
     world.stop().await;
 }
+
+// The worker restarted after it durably recorded a prompt's admission as Dispatching and before
+// it recorded the outcome. No admission can finish it any more, so the worker settles it, once
+// and durably, by what its receipt shows: before the provider run was bound the prompt never
+// reached the provider; after it, the turn may have started and was interrupted.
+#[test]
+fn a_worker_restarted_at_the_dispatching_boundary_settles_its_interrupted_admission() {
+    run_async_with_large_test_stack(
+        "prompt-admission-interrupted",
+        a_worker_restarted_at_the_dispatching_boundary_settles_its_interrupted_admission_async,
+    );
+}
+
+async fn a_worker_restarted_at_the_dispatching_boundary_settles_its_interrupted_admission_async() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _test_home = RelayTestHome::new();
+    let mut world = NotReceivedWorld::start("prompt-admission-interrupted").await;
+    let before_provider = "home-prompt-dispatching-before-provider";
+    let maybe_started = "home-prompt-dispatching-maybe-started";
+    {
+        let worker = world
+            .worker_kernel
+            .as_ref()
+            .expect("the worker kernel is running");
+        let mut app = worker.app.lock().await;
+        let mut lease_runtime = crate::app::RemoteLeaseRuntime::new(&mut app);
+        // The admission's own durable writes, up to where the worker stopped.
+        for home_prompt_id in [before_provider, maybe_started] {
+            lease_runtime
+                .begin_leased_prompt_receipt(&world.leased_agent.id, home_prompt_id)
+                .expect("the Dispatching receipt is durable");
+        }
+        lease_runtime
+            .update_leased_prompt_receipt(
+                &world.leased_agent.id,
+                maybe_started,
+                crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Dispatching,
+                Some("worker-run-maybe-started"),
+            )
+            .expect("the bound provider run is durable");
+    }
+    world.restart_worker().await;
+
+    let interrupted = crate::transport::relay_peer::LeasedPromptReceipt {
+        phase: crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+            crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+        ),
+        ..not_received_receipt(maybe_started, &world.lease.id)
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            receipt_of(
+                world
+                    .send(world.reconcile(before_provider))
+                    .await
+                    .expect("the worker settles an admission that never reached the provider"),
+            ),
+            not_received_receipt(before_provider, &world.lease.id)
+        );
+        assert_eq!(
+            receipt_of(
+                world
+                    .send(world.reconcile(maybe_started))
+                    .await
+                    .expect("the worker settles an admission that may have started"),
+            ),
+            interrupted
+        );
+        assert!(world
+            .send(world.reconcile_under(maybe_started, "another-execution-lease"))
+            .await
+            .is_err());
+        // The settlement is durable: the next restart answers the same.
+        world.restart_worker().await;
+    }
+
+    world.stop().await;
+}

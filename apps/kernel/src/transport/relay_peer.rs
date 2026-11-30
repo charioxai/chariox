@@ -828,8 +828,12 @@ pub enum LeasedPromptRejection {
     AccountUnusable,
     ExecutableMissing,
     VaultLocked,
-    /// The home reconciled the prompt before its submit reached the worker.
+    /// The prompt never reached the provider: the home reconciled it before its submit reached
+    /// the worker, or the worker lost the leased agent before the prompt's provider run was bound.
     NotReceived,
+    /// The worker lost the leased agent after the prompt's provider run was bound: the turn may
+    /// have started and nothing will finish it.
+    Interrupted,
     Other,
 }
 
@@ -2474,6 +2478,13 @@ mod tests {
             ))
             .expect("not-received phase should serialize"),
             serde_json::json!({"admission_rejected": "not_received"})
+        );
+        assert_eq!(
+            serde_json::to_value(LeasedPromptReceiptPhase::AdmissionRejected(
+                LeasedPromptRejection::Interrupted
+            ))
+            .expect("interrupted phase should serialize"),
+            serde_json::json!({"admission_rejected": "interrupted"})
         );
         let reconcile = RelayPeerRequest::ReconcileLeasedPromptSteerReceipt {
             leased_agent_id: "leased-agent-1".to_string(),

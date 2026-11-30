@@ -399,7 +399,14 @@ pub(super) fn remote_dispatch_failure_outcome(
             return crate::provider::TurnOutcome::new(
                 TurnOutcomeKind::Network,
                 true,
-                &format!("This turn never reached worker kernel {worker_kernel_id}, so nothing ran. Send it again."),
+                &format!("This turn never started on worker kernel {worker_kernel_id}, so nothing ran. Send it again."),
+            );
+        }
+        LeasedPromptRejection::Interrupted => {
+            return crate::provider::TurnOutcome::new(
+                TurnOutcomeKind::InterruptedByRestart,
+                false,
+                &format!("Worker kernel {worker_kernel_id} restarted while starting this turn, so it may have partly run. Check the agent's work before sending it again."),
             );
         }
         LeasedPromptRejection::Other => (

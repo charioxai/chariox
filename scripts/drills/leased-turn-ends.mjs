@@ -183,7 +183,7 @@ try {
     results.F = { ...ended, homeHolds, workerHadIt, reason, workerRuns }
     // If the worker did get the prompt, the cut came too late and the cell did not exercise the lost submit.
     results.F.exercised = homeHolds && !workerHadIt && workerRuns === 0
-    results.F.pass = results.F.exercised && reason.includes("never reached worker kernel") && settledOnceWith(ended, 0)
+    results.F.pass = results.F.exercised && reason.includes("never started on worker kernel") && settledOnceWith(ended, 0)
     save("cell-F.json", results.F)
   }
   save("tasks-home.json", drill.query(`SELECT * FROM agent_tasks WHERE agent_id='${placed.id}'`))
