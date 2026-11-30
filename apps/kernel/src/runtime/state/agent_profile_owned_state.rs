@@ -124,7 +124,7 @@ impl KernelRuntimeOwnedState {
         let service_tier = service_tier.map(|value| {
             value
                 .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty() && value != "standard" && value != "default")
+                .filter(|value| !value.is_empty() && value != "default")
         });
         let agent = self.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {

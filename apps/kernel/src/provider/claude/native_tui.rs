@@ -233,10 +233,9 @@ pub(super) fn prepare_claude_native_tui_files(
             })
         })
         .collect::<Vec<_>>();
-    let settings = serde_json::json!({
+    let mut settings = serde_json::json!({
         "skipDangerousModePermissionPrompt": request.permission_level.unwrap_or_default()
             == AgentPermissionLevel::Yolo,
-        "fastMode": request.service_tier.as_deref() == Some("fast"),
         "hooks": {
             "SessionStart": [{ "hooks": [{ "type": "command", "command": hook_command }] }],
             "UserPromptSubmit": [{ "hooks": prompt_hooks }],
@@ -259,6 +258,15 @@ pub(super) fn prepare_claude_native_tui_files(
             "BASH_MAX_TIMEOUT_MS": "7200000"
         }
     });
+    match request.service_tier.as_deref() {
+        Some("fast") => {
+            settings["fastMode"] = serde_json::json!(true);
+        }
+        Some("standard") => {
+            settings["fastMode"] = serde_json::json!(false);
+        }
+        _ => {}
+    }
     let settings =
         serde_json::to_string_pretty(&settings).map_err(|error| DaemonError::LocalTransport {
             operation: "prepare claude native settings",
@@ -1394,17 +1402,30 @@ mod tests {
             "claude-headless",
             "default",
             "claude-opus-5-5",
+        )
+        .with_service_tier(Some("standard".to_string()));
+        let inherited = LaunchProviderRequest::new(
+            "session-3",
+            "claude",
+            "claude-headless",
+            "default",
+            "claude-opus-5-5",
         );
 
         let fast_files = prepare_claude_native_tui_files(&fast).unwrap();
         let standard_files = prepare_claude_native_tui_files(&standard).unwrap();
+        let inherited_files = prepare_claude_native_tui_files(&inherited).unwrap();
         let fast_settings: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(fast_files.settings_file).unwrap()).unwrap();
         let standard_settings: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(standard_files.settings_file).unwrap())
                 .unwrap();
+        let inherited_settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(inherited_files.settings_file).unwrap())
+                .unwrap();
 
         assert_eq!(fast_settings["fastMode"], true);
         assert_eq!(standard_settings["fastMode"], false);
+        assert!(inherited_settings.get("fastMode").is_none());
     }
 }

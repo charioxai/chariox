@@ -137,7 +137,7 @@ impl CodexClient {
     pub fn with_service_tier(mut self, service_tier: Option<&str>) -> Self {
         self.service_tier = service_tier
             .map(str::trim)
-            .filter(|value| !value.is_empty() && *value != "standard" && *value != "default")
+            .filter(|value| !value.is_empty() && *value != "default")
             .map(str::to_string);
         self
     }
@@ -1735,36 +1735,130 @@ mod metadata_discovery_tests {
     }
 
     #[test]
-    fn thread_start_params_include_service_tier_only_when_configured() {
+    fn thread_and_turn_params_distinguish_inherited_standard_and_explicit_service_tiers() {
+        let write_mode = crate::provider::ProviderWriteAccessMode::WorkspaceLiveSyncTracked;
+        let exec_mode = crate::provider::AgentExecutionMode::Build;
+        let perm = crate::provider::AgentPermissionLevel::Yolo;
+
+        // 1. None (inherited profile default): omit serviceTier on start, resume, and turn/start
+        let inherited = CodexClient::new("inherit-run", "ws://127.0.0.1:1")
+            .unwrap()
+            .with_service_tier(None);
+        let start = inherited
+            .thread_start_params(
+                Some("/tmp"),
+                Some("gpt-6.2-sol"),
+                write_mode,
+                exec_mode,
+                perm,
+                None,
+            )
+            .unwrap();
+        let resume = inherited
+            .thread_resume_params(
+                "thread-1",
+                Some("/tmp"),
+                Some("gpt-6.2-sol"),
+                write_mode,
+                exec_mode,
+                perm,
+                None,
+            )
+            .unwrap();
+        let turn = inherited.turn_start_params_for_run(
+            "thread-1",
+            vec![],
+            Some("/tmp"),
+            Some("gpt-6.2-sol"),
+            Some("high"),
+            write_mode,
+            exec_mode,
+            perm,
+            None,
+        );
+        assert!(start.get("serviceTier").is_none());
+        assert!(resume.get("serviceTier").is_none());
+        assert!(turn.get("serviceTier").is_none());
+
+        // 2. Explicit "standard": send JSON null to clear any configured/prior tier
+        let standard = CodexClient::new("std-run", "ws://127.0.0.1:1")
+            .unwrap()
+            .with_service_tier(Some("standard"));
+        let start = standard
+            .thread_start_params(
+                Some("/tmp"),
+                Some("gpt-6.2-sol"),
+                write_mode,
+                exec_mode,
+                perm,
+                None,
+            )
+            .unwrap();
+        let resume = standard
+            .thread_resume_params(
+                "thread-1",
+                Some("/tmp"),
+                Some("gpt-6.2-sol"),
+                write_mode,
+                exec_mode,
+                perm,
+                None,
+            )
+            .unwrap();
+        let turn = standard.turn_start_params_for_run(
+            "thread-1",
+            vec![],
+            Some("/tmp"),
+            Some("gpt-6.2-sol"),
+            Some("high"),
+            write_mode,
+            exec_mode,
+            perm,
+            None,
+        );
+        assert_eq!(start.get("serviceTier"), Some(&serde_json::Value::Null));
+        assert_eq!(resume.get("serviceTier"), Some(&serde_json::Value::Null));
+        assert_eq!(turn.get("serviceTier"), Some(&serde_json::Value::Null));
+
+        // 3. Explicit tier ("priority"): send tier id on start, resume, and turn/start
         let fast = CodexClient::new("fast-run", "ws://127.0.0.1:1")
             .unwrap()
             .with_service_tier(Some("priority"));
-        let fast_params = fast
+        let start = fast
             .thread_start_params(
                 Some("/tmp"),
                 Some("gpt-6.2-sol"),
-                crate::provider::ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
-                crate::provider::AgentExecutionMode::Build,
-                crate::provider::AgentPermissionLevel::Yolo,
+                write_mode,
+                exec_mode,
+                perm,
                 None,
             )
             .unwrap();
-        assert_eq!(fast_params["serviceTier"], "priority");
-
-        let standard = CodexClient::new("std-run", "ws://127.0.0.1:1")
-            .unwrap()
-            .with_service_tier(None);
-        let standard_params = standard
-            .thread_start_params(
+        let resume = fast
+            .thread_resume_params(
+                "thread-1",
                 Some("/tmp"),
                 Some("gpt-6.2-sol"),
-                crate::provider::ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
-                crate::provider::AgentExecutionMode::Build,
-                crate::provider::AgentPermissionLevel::Yolo,
+                write_mode,
+                exec_mode,
+                perm,
                 None,
             )
             .unwrap();
-        assert!(standard_params.get("serviceTier").is_none());
+        let turn = fast.turn_start_params_for_run(
+            "thread-1",
+            vec![],
+            Some("/tmp"),
+            Some("gpt-6.2-sol"),
+            Some("high"),
+            write_mode,
+            exec_mode,
+            perm,
+            None,
+        );
+        assert_eq!(start["serviceTier"], "priority");
+        assert_eq!(resume["serviceTier"], "priority");
+        assert_eq!(turn["serviceTier"], "priority");
     }
 }
 

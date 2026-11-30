@@ -143,8 +143,21 @@ fn catalog_from_native_models(value: &serde_json::Value) -> Option<OpenCodeProvi
             model.service_tiers.clear();
         }
         // The picker names a model by the value `--model` takes (`sonnet`) and by the id it
-        // resolves to; two picker rows can resolve to one id, and keep both names.
-        let known: &mut OpenCodeProviderModel = models.entry(id.to_string()).or_insert(model);
+        // resolves to; two picker rows can resolve to one id, and keep both names and capabilities.
+        let known: &mut OpenCodeProviderModel = models
+            .entry(id.to_string())
+            .and_modify(|existing: &mut OpenCodeProviderModel| {
+                for tier in &model.service_tiers {
+                    if !existing
+                        .service_tiers
+                        .iter()
+                        .any(|known_tier| known_tier.id == tier.id)
+                    {
+                        existing.service_tiers.push(tier.clone());
+                    }
+                }
+            })
+            .or_insert(model);
         if native_value != id && !known.aliases.iter().any(|alias| alias == native_value) {
             known.aliases.push(native_value.to_string());
         }
@@ -401,6 +414,27 @@ mod tests {
                 .get("claude-haiku-5-5")
                 .expect("real Claude Haiku 5.5 must remain available after a model switch");
             assert_eq!(model.name, "Haiku 5.5");
+        }
+    }
+
+    #[test]
+    fn native_picker_merges_fast_mode_across_alias_orderings() {
+        let fast_second = serde_json::json!([
+            {"value":"opus", "resolvedModel":"claude-opus-5-5", "displayName":"Opus", "supportedEffortLevels":["high"]},
+            {"value":"claude-opus-5-5", "resolvedModel":"claude-opus-5-5", "displayName":"Opus 5.5", "supportedEffortLevels":["high"], "supportsFastMode": true}
+        ]);
+        let fast_first = serde_json::json!([
+            {"value":"claude-opus-5-5", "resolvedModel":"claude-opus-5-5", "displayName":"Opus 5.5", "supportedEffortLevels":["high"], "supportsFastMode": true},
+            {"value":"opus", "resolvedModel":"claude-opus-5-5", "displayName":"Opus", "supportedEffortLevels":["high"]}
+        ]);
+        for payload in [fast_second, fast_first] {
+            let catalog = catalog_from_native_models(&payload).unwrap();
+            for provider in catalog.all {
+                let opus = &provider.models["claude-opus-5-5"];
+                assert_eq!(opus.service_tiers.len(), 1);
+                assert_eq!(opus.service_tiers[0].id, "fast");
+                assert!(opus.aliases.iter().any(|alias| alias == "opus"));
+            }
         }
     }
 

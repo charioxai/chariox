@@ -30,11 +30,15 @@ impl KernelRuntimeState {
                     agent.model().map(str::to_string),
                     super::agent_model_choice::Source::Kept,
                     agent.effort().map(str::to_string),
+                    agent.service_tier().map(str::to_string),
+                    super::agent_model_choice::Source::Kept,
                 )
                 .await;
             let result = match resolved {
-                Ok((model, effort))
-                    if model.as_deref() == agent.model() && effort.as_deref() == agent.effort() =>
+                Ok((model, effort, service_tier))
+                    if model.as_deref() == agent.model()
+                        && effort.as_deref() == agent.effort()
+                        && service_tier.as_deref() == agent.service_tier() =>
                 {
                     continue;
                 }

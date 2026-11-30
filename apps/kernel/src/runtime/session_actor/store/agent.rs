@@ -349,6 +349,11 @@ impl SessionRuntimeStore {
         let effort = request
             .effort
             .or_else(|| same_provider.then(|| defaults.effort.clone()).flatten());
+        let service_tier_source = if request.service_tier.is_some() {
+            crate::runtime::state::ModelSource::Named
+        } else {
+            crate::runtime::state::ModelSource::Inherited
+        };
         let service_tier = request.service_tier.or_else(|| {
             same_provider
                 .then(|| defaults.service_tier.clone())
@@ -434,7 +439,7 @@ impl SessionRuntimeStore {
         let owner_user_id = self
             .state
             .room_member_user_id(&request.session_id, &caller_user_id);
-        let (model, effort) = if request.kernel_ref.is_none()
+        let (model, effort, service_tier) = if request.kernel_ref.is_none()
             && slice_admission.slice_ids.iter().all(Option::is_none)
         {
             match self
@@ -446,6 +451,8 @@ impl SessionRuntimeStore {
                     model,
                     model_source,
                     effort,
+                    service_tier,
+                    service_tier_source,
                 )
                 .await
             {
@@ -453,7 +460,7 @@ impl SessionRuntimeStore {
                 Err(error) => return self.with_session_projection_action_result(Err(error)).await,
             }
         } else {
-            (model, effort)
+            (model, effort, service_tier)
         };
         let mut create_request = CreateAgentRequest::new(&request.session_id, spawn_provider)
             .with_owner_user_id(owner_user_id);
@@ -755,6 +762,11 @@ impl SessionRuntimeStore {
             let effort = item
                 .effort
                 .or_else(|| same_provider.then(|| default_effort.clone()).flatten());
+            let service_tier_source = if item.service_tier.is_some() {
+                crate::runtime::state::ModelSource::Named
+            } else {
+                crate::runtime::state::ModelSource::Inherited
+            };
             let service_tier = item.service_tier.or_else(|| {
                 same_provider
                     .then(|| default_service_tier.clone())
@@ -816,27 +828,30 @@ impl SessionRuntimeStore {
                     .then(|| default_account_profile.clone())
                     .flatten()
             });
-            let (model, effort) = if slice_kernel_ref.is_none() && item.kernel_ref.is_none() {
-                match self
-                    .state
-                    .resolve_new_agent_selection(
-                        &member_user_id,
-                        &item_provider,
-                        item_account_profile.as_deref(),
-                        model,
-                        model_source,
-                        effort,
-                    )
-                    .await
-                {
-                    Ok(selection) => selection,
-                    Err(error) => {
-                        return self.with_session_projection_action_result(Err(error)).await;
+            let (model, effort, service_tier) =
+                if slice_kernel_ref.is_none() && item.kernel_ref.is_none() {
+                    match self
+                        .state
+                        .resolve_new_agent_selection(
+                            &member_user_id,
+                            &item_provider,
+                            item_account_profile.as_deref(),
+                            model,
+                            model_source,
+                            effort,
+                            service_tier,
+                            service_tier_source,
+                        )
+                        .await
+                    {
+                        Ok(selection) => selection,
+                        Err(error) => {
+                            return self.with_session_projection_action_result(Err(error)).await;
+                        }
                     }
-                }
-            } else {
-                (model, effort)
-            };
+                } else {
+                    (model, effort, service_tier)
+                };
             if let Err(error) = crate::agent::ensure_spawn_max_context(
                 &item_provider,
                 item.max_context_tokens,

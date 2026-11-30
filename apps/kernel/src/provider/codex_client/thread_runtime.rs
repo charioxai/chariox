@@ -110,8 +110,8 @@ impl CodexClient {
         if let Some(model) = model {
             params["model"] = json!(model);
         }
-        if let Some(service_tier) = self.service_tier.as_deref() {
-            params["serviceTier"] = json!(service_tier);
+        if let Some(service_tier) = codex_service_tier_param(self.service_tier.as_deref()) {
+            params["serviceTier"] = service_tier;
         }
         if let Some(developer_instructions) = developer_instructions
             .map(str::trim)
@@ -139,6 +139,38 @@ impl CodexClient {
         developer_instructions: Option<&str>,
         buffered_notifications: &mut Vec<CodexNotification>,
     ) -> Result<CodexThreadStartResponse, DaemonError> {
+        let params = self.thread_resume_params(
+            thread_id,
+            cwd,
+            model,
+            write_access_mode,
+            execution_mode,
+            permission_level,
+            developer_instructions,
+        )?;
+        self.send_request_buffering_notifications(
+            socket,
+            next_request_id,
+            "thread/resume",
+            params,
+            buffered_notifications,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing thread_resume parameter list"
+    )]
+    pub(super) fn thread_resume_params(
+        &self,
+        thread_id: &str,
+        cwd: Option<&str>,
+        model: Option<&str>,
+        write_access_mode: ProviderWriteAccessMode,
+        execution_mode: AgentExecutionMode,
+        permission_level: AgentPermissionLevel,
+        developer_instructions: Option<&str>,
+    ) -> Result<Value, DaemonError> {
         let policy = managed_codex_permission_policy(
             write_access_mode,
             execution_mode,
@@ -183,20 +215,13 @@ impl CodexClient {
         if let Some(model) = model {
             params["model"] = json!(model);
         }
-        params["serviceTier"] = match self.service_tier.as_deref() {
-            Some(service_tier) => json!(service_tier),
-            None => Value::Null,
-        };
+        if let Some(service_tier) = codex_service_tier_param(self.service_tier.as_deref()) {
+            params["serviceTier"] = service_tier;
+        }
         if let Some(developer_instructions) = developer_instructions.map(str::trim) {
             params["developerInstructions"] = json!(developer_instructions);
         }
-        self.send_request_buffering_notifications(
-            socket,
-            next_request_id,
-            "thread/resume",
-            params,
-            buffered_notifications,
-        )
+        Ok(params)
     }
 
     #[allow(
@@ -218,6 +243,39 @@ impl CodexClient {
         input: Vec<Value>,
         buffered_notifications: &mut Vec<CodexNotification>,
     ) -> Result<Value, DaemonError> {
+        let params = self.turn_start_params_for_run(
+            thread_id,
+            input,
+            cwd,
+            model,
+            effort,
+            write_access_mode,
+            execution_mode,
+            permission_level,
+            developer_instructions,
+        );
+        self.send_request_buffering_notifications(
+            socket,
+            next_request_id,
+            "turn/start",
+            params,
+            buffered_notifications,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn turn_start_params_for_run(
+        &self,
+        thread_id: &str,
+        input: Vec<Value>,
+        cwd: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        write_access_mode: ProviderWriteAccessMode,
+        execution_mode: AgentExecutionMode,
+        permission_level: AgentPermissionLevel,
+        developer_instructions: Option<&str>,
+    ) -> Value {
         let mut params = Self::turn_start_params(
             thread_id,
             input,
@@ -229,17 +287,10 @@ impl CodexClient {
             permission_level,
             developer_instructions,
         );
-        params["serviceTier"] = match self.service_tier.as_deref() {
-            Some(service_tier) => json!(service_tier),
-            None => Value::Null,
-        };
-        self.send_request_buffering_notifications(
-            socket,
-            next_request_id,
-            "turn/start",
-            params,
-            buffered_notifications,
-        )
+        if let Some(service_tier) = codex_service_tier_param(self.service_tier.as_deref()) {
+            params["serviceTier"] = service_tier;
+        }
+        params
     }
 
     pub fn turn_steer(
@@ -479,6 +530,19 @@ impl CodexClient {
                 "config_override_keys": overrides.keys().cloned().collect::<Vec<_>>(),
             }),
         );
+    }
+}
+
+fn codex_service_tier_param(service_tier: Option<&str>) -> Option<Value> {
+    // None inherits the Codex profile's configured service_tier (omitting the key);
+    // "standard" explicitly clears any profile or prior thread tier via JSON null.
+    match service_tier
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None | Some("default") => None,
+        Some("standard") => Some(Value::Null),
+        Some(tier) => Some(json!(tier)),
     }
 }
 

@@ -227,7 +227,12 @@ impl KernelRuntimeState {
                 move |app| RemoteLeaseRuntime::new(app).execution_lease_owner(&lease_id)
             })
             .await?;
-        let (model, effort) = self
+        let service_tier_source = if service_tier.is_some() {
+            super::ModelSource::Named
+        } else {
+            super::ModelSource::Inherited
+        };
+        let (model, effort, service_tier) = self
             .resolve_new_agent_selection(
                 &lease_owner,
                 &provider,
@@ -235,6 +240,8 @@ impl KernelRuntimeState {
                 model,
                 super::ModelSource::Named,
                 effort,
+                service_tier,
+                service_tier_source,
             )
             .await?;
         self.with_app_side_effect(move |app| {

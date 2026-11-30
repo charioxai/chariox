@@ -775,10 +775,11 @@ export interface AgentTreeNode {
   alias: string | null
   provider: string
   model: string | null
-  /** The mode, permission level and variant the node really runs with; absent when not reported. */
+  /** The mode, permission level, variant and speed tier the node really runs with; absent when not reported. */
   execution_mode?: 'build' | 'plan'
   permission_level?: 'required' | 'yolo'
   effort?: string
+  service_tier?: string | null
   /** What the prompt footer shows of the node besides these; each is absent when the node has none. */
   account_profile?: string
   workspace_id?: string

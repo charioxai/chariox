@@ -1,15 +1,17 @@
 //! Reads the account catalog an agent's model and variant are chosen from (see
 //! `agent_model_choice`) for the places that create or reconfigure an agent.
 
-use super::agent_model_choice::{choose, ModelRefusal, Requested, Source};
+use super::agent_model_choice::{choose_with_service_tier, ModelRefusal, Requested, Source};
 use super::agent_profile_owned_state::{AgentProfileSelections, ValidatedAgentProfile};
 use super::*;
 
 impl KernelRuntimeState {
-    /// The model and variant a new agent runs. Providers without a catalog (the dev stub) keep what
-    /// the caller sent. A model the caller names now (`Source::Named`) must be one the account
-    /// offers, and a model list that cannot be read refuses it; a model already in use
-    /// (`Source::Kept`) needs no catalog when the variant is named too.
+    /// The model, variant, and service tier a new agent runs. Providers without a catalog (the dev
+    /// stub) keep what the caller sent. A model or explicit service tier the caller names now
+    /// (`Source::Named`) must be one the account offers, and a model list that cannot be read
+    /// refuses it; a model already in use (`Source::Kept`) needs no catalog when the variant is
+    /// named too and no non-standard service tier needs catalog validation.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve_new_agent_selection(
         &self,
         owner_user_id: &str,
@@ -18,9 +20,14 @@ impl KernelRuntimeState {
         model: Option<String>,
         model_source: Source,
         effort: Option<String>,
-    ) -> Result<(Option<String>, Option<String>), DaemonError> {
+        service_tier: Option<String>,
+        service_tier_source: Source,
+    ) -> Result<(Option<String>, Option<String>, Option<String>), DaemonError> {
+        let normalized_tier = service_tier
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && value != "default");
         let Some(family) = crate::provider::canonical_provider_family(provider) else {
-            return Ok((model, effort));
+            return Ok((model, effort, normalized_tier));
         };
         let registry = self.provider_account_profile_registry();
         let account_selection = account_profile.unwrap_or("default");
@@ -37,13 +44,20 @@ impl KernelRuntimeState {
             self.verify_opencode_go_account(&account_owner, account_selection)
                 .await?;
         }
-        if model.is_some() && effort.is_some() && model_source != Source::Named {
-            return Ok((model, effort));
+        let tier_needs_catalog = normalized_tier
+            .as_deref()
+            .is_some_and(|tier| tier != "standard");
+        if model.is_some()
+            && effort.is_some()
+            && model_source != Source::Named
+            && !tier_needs_catalog
+        {
+            return Ok((model, effort, normalized_tier));
         }
         // An account the owner does not have is refused by the launch admission that follows, with
         // the action to take; this step only chooses among the models of an account that exists.
         let Ok(profile) = registry.get(&account_owner, provider, account_selection) else {
-            return Ok((model, effort));
+            return Ok((model, effort, normalized_tier));
         };
         let profile = profile.profile_id;
         let model_source = if model.is_some() {
@@ -57,10 +71,12 @@ impl KernelRuntimeState {
         {
             Ok(catalog) => catalog,
             // A model already in use stays; its variant can wait for a readable catalog.
-            Err(_) if model_source == Source::Kept => return Ok((model, effort)),
+            Err(_) if model_source == Source::Kept && !tier_needs_catalog => {
+                return Ok((model, effort, normalized_tier))
+            }
             Err(error) => return Err(error),
         };
-        let choice = choose(
+        let choice = choose_with_service_tier(
             &catalog,
             provider,
             Requested {
@@ -75,6 +91,10 @@ impl KernelRuntimeState {
                     Source::Inherited
                 },
             },
+            Requested {
+                value: normalized_tier.as_deref(),
+                source: service_tier_source,
+            },
         )
         .map_err(|refusal| model_refused(provider, &profile, refusal))?;
         if !is_explicit_go
@@ -84,7 +104,7 @@ impl KernelRuntimeState {
             self.verify_opencode_go_account(&account_owner, &profile)
                 .await?;
         }
-        Ok((Some(choice.model), choice.effort))
+        Ok((Some(choice.model), choice.effort, choice.service_tier))
     }
 
     /// The defaults a new Room's first agent starts from, with the model and variant explicit.
@@ -100,7 +120,12 @@ impl KernelRuntimeState {
             owner_user_id,
             &defaults.provider,
         );
-        let (model, effort) = self
+        let tier_source = if defaults.service_tier.is_some() {
+            Source::Named
+        } else {
+            Source::Inherited
+        };
+        let (model, effort, service_tier) = self
             .resolve_new_agent_selection(
                 owner_user_id,
                 &defaults.provider,
@@ -108,16 +133,20 @@ impl KernelRuntimeState {
                 defaults.model.take(),
                 Source::Named,
                 defaults.effort.take(),
+                defaults.service_tier.take(),
+                tier_source,
             )
             .await?;
         defaults.model = model;
         defaults.effort = effort;
+        defaults.service_tier = service_tier;
         Ok(Some(defaults))
     }
 
-    /// The selections of a profile update with the model and variant made explicit. A model the
-    /// agent keeps stays when the target account offers it; otherwise it becomes that account's
-    /// default.
+    /// The selections of a profile update with the model, variant, and service tier validated. A
+    /// model the agent keeps stays when the target account offers it; otherwise it becomes that
+    /// account's default. An explicit non-standard service tier must be offered by the resolved
+    /// model.
     pub(super) async fn resolve_updated_agent_selection(
         &self,
         caller_user_id: &str,
@@ -130,6 +159,13 @@ impl KernelRuntimeState {
         };
         let model_named = selections.model.is_some();
         let effort_named = matches!(selections.effort, Some(Some(_)));
+        let service_tier_named = matches!(
+            selections.service_tier,
+            Some(Some(ref value))
+                if !value.trim().is_empty()
+                    && value.trim() != "default"
+                    && value.trim() != "standard"
+        );
         let family_changed = family
             != crate::provider::canonical_provider_family(original.provider()).unwrap_or_default();
         // The stored selector may be the alias `default`; compare the account it stands for.
@@ -150,9 +186,16 @@ impl KernelRuntimeState {
         let keeps_model = !account_changed && target.model.is_some();
         // Naming the model the agent already runs on its account asks for nothing new.
         let model_requested = model_named && (model_changed || account_changed);
+        let tier_needs_validation = service_tier_named
+            || (account_changed
+                && target
+                    .service_tier
+                    .as_deref()
+                    .is_some_and(|tier| tier != "standard"));
         let settled = target.model.is_some() && target.effort.is_some();
-        if (model_named && effort_named && !model_requested)
-            || (settled && !account_changed && !model_changed && !model_named)
+        if !tier_needs_validation
+            && ((model_named && effort_named && !model_requested)
+                || (settled && !account_changed && !model_changed && !model_named))
         {
             return Ok(selections);
         }
@@ -167,7 +210,7 @@ impl KernelRuntimeState {
         {
             Ok(catalog) => catalog,
             // The agent keeps a model it already runs; only its variant waits for a readable catalog.
-            Err(error) if keeps_model && !model_requested => {
+            Err(error) if keeps_model && !model_requested && !service_tier_named => {
                 crate::logging::warn_with_fields(
                     "agent.model",
                     "the model list could not be read; the agent keeps what it has",
@@ -177,7 +220,7 @@ impl KernelRuntimeState {
             }
             Err(error) => return Err(error),
         };
-        let choice = choose(
+        let choice = choose_with_service_tier(
             &catalog,
             &target.provider,
             Requested {
@@ -200,6 +243,16 @@ impl KernelRuntimeState {
                     Source::Inherited
                 },
             },
+            Requested {
+                value: target.service_tier.as_deref(),
+                source: if service_tier_named {
+                    Source::Named
+                } else if keeps_model && !account_changed && !model_changed {
+                    Source::Kept
+                } else {
+                    Source::Inherited
+                },
+            },
         )
         .map_err(|refusal| model_refused(&target.provider, &target.account_profile, refusal))?;
         // Selections that already match the validated target stay as they are, so a true
@@ -209,6 +262,9 @@ impl KernelRuntimeState {
         }
         if target.effort != choice.effort {
             selections.effort = Some(choice.effort);
+        }
+        if target.service_tier != choice.service_tier {
+            selections.service_tier = Some(choice.service_tier);
         }
         Ok(selections)
     }
@@ -272,6 +328,22 @@ fn model_refused(provider: &str, profile_id: &str, refusal: ModelRefusal) -> Dae
                 ""
             },
         ),
+        ModelRefusal::ServiceTierUnsupported {
+            model,
+            wanted,
+            available,
+        } => {
+            if available.is_empty() {
+                format!(
+                    "unsupported service tier \"{wanted}\" for model \"{model}\" ({provider}); use \"standard\" or omit service_tier"
+                )
+            } else {
+                format!(
+                    "unsupported service tier \"{wanted}\" for model \"{model}\" ({provider}); use \"standard\" or one of: {}",
+                    available.join(", ")
+                )
+            }
+        }
     };
     let message = if crate::provider::canonical_provider_family(provider) == Some("opencode") {
         format!("{message}. If this model needs an account, sign in to its provider in Provider Accounts")
