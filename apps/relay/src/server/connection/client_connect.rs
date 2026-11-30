@@ -97,7 +97,7 @@ pub(super) async fn admit(
         .await;
         send_close(
             outgoing_tx,
-            "target daemon is not connected to relay".into(),
+            crate::protocol::TARGET_NOT_CONNECTED_REASON.into(),
         );
         return Ok(false);
     };

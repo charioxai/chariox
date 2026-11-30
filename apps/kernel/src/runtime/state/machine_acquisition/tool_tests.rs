@@ -104,6 +104,37 @@ pub(super) async fn service(
             }
             let body: serde_json::Value =
                 serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+            // Before it connects to a machine's kernel, the gateway registers with Cloud and gets
+            // a relay token bound to its key, as from Cloud.
+            let path = std::str::from_utf8(&bytes[..header_end])
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .to_owned();
+            match path.as_str() {
+                "/kernels/gateway-client" => {
+                    respond(socket, "200 OK", serde_json::json!({})).await;
+                    continue;
+                }
+                "/relay/token" => {
+                    let claims = serde_json::json!({
+                        "public_key_thumbprint": body["publicKeyThumbprint"],
+                        "exp": 4_102_444_800_u64,
+                    });
+                    let claims = base64::Engine::encode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        claims.to_string(),
+                    );
+                    let token = serde_json::json!({
+                        "token": format!("header.{claims}.signature"),
+                        "expiresAt": "2100-01-01T00:00:00Z",
+                    });
+                    respond(socket, "200 OK", token).await;
+                    continue;
+                }
+                _ => {}
+            }
             let request = &body["request"];
             let error = |code: &str| serde_json::json!({"error":{"code":code,"message":code}});
             let sold_out_closed = serde_json::json!({"error":{"code":"capacity_exceeded","message":"sold out","details":{"request_id":"closed"}}});
@@ -237,6 +268,8 @@ pub(super) async fn service(
                         }
                     }
                 }
+                // Asked about a kernel the relay says is not connected: none was released here.
+                "released_kernel" => ("200 OK", serde_json::json!({"released": false})),
                 "get" | "release" if request["allocation_ref"] == "unknown-machine" => {
                     ("404 Not Found", error("not_found"))
                 }
@@ -314,6 +347,157 @@ async fn respond(mut socket: tokio::net::TcpStream, status: &str, response: serd
         )
         .await
         .unwrap();
+}
+
+/// A relay that carries clients only to the kernels in `connected` (kernel id to the private key
+/// that kernel answers with), as the relay does: a connect to any other kernel is closed as not
+/// connected, and a request to a kernel that left since is answered `target_not_connected`.
+/// A connected kernel answers every request with `{"answered_by": <its id>}`.
+pub(super) struct Relay {
+    pub(super) url: String,
+    pub(super) connected: Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+}
+
+pub(super) async fn relay() -> Relay {
+    use crate::transport::relay_crypto;
+    use chariox_relay::protocol::{RelayEnvelope, RelayError, TARGET_NOT_CONNECTED_REASON};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    fn text(envelope: &RelayEnvelope) -> Message {
+        Message::Text(serde_json::to_string(envelope).unwrap().into())
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let connected = Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
+    let kernels = connected.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let kernels = kernels.clone();
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Some(Ok(Message::Text(connect))) = socket.next().await else {
+                    return;
+                };
+                let Ok(RelayEnvelope::ClientConnect { target, .. }) =
+                    serde_json::from_str(&connect)
+                else {
+                    return;
+                };
+                let kernel_id = target.daemon_id.clone().unwrap();
+                let private_key = kernels.lock().unwrap().get(&kernel_id).cloned();
+                let Some(private_key) = private_key else {
+                    let close = RelayEnvelope::Close {
+                        reason: TARGET_NOT_CONNECTED_REASON.into(),
+                        kernel_reload: false,
+                    };
+                    let _ = socket.send(text(&close)).await;
+                    return;
+                };
+                let daemon_public_key =
+                    relay_crypto::public_key_from_private_key_base64(&private_key).unwrap();
+                let connected = RelayEnvelope::ClientConnected {
+                    target,
+                    daemon_public_key,
+                };
+                socket.send(text(&connected)).await.unwrap();
+                while let Some(Ok(Message::Text(request))) = socket.next().await {
+                    let Ok(RelayEnvelope::ClientRequest {
+                        request_id,
+                        encrypted_request,
+                        ..
+                    }) = serde_json::from_str(&request)
+                    else {
+                        continue;
+                    };
+                    let still_connected = kernels.lock().unwrap().contains_key(&kernel_id);
+                    let response = if still_connected {
+                        let client = relay_crypto::decrypt_payload_for_private_key(
+                            &private_key,
+                            &encrypted_request,
+                        )
+                        .unwrap()
+                        .sender_public_key;
+                        let answer = serde_json::json!({"answered_by": kernel_id}).to_string();
+                        RelayEnvelope::ClientResponse {
+                            request_id,
+                            encrypted_response: Some(
+                                relay_crypto::encrypt_payload_for_peer(
+                                    &private_key,
+                                    &client,
+                                    answer.as_bytes(),
+                                )
+                                .unwrap(),
+                            ),
+                            error: None,
+                        }
+                    } else {
+                        RelayEnvelope::ClientResponse {
+                            request_id,
+                            encrypted_response: None,
+                            error: Some(RelayError {
+                                code: "target_not_connected".into(),
+                                message: TARGET_NOT_CONNECTED_REASON.into(),
+                                retryable: true,
+                            }),
+                        }
+                    };
+                    if socket.send(text(&response)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Relay { url, connected }
+}
+
+/// Cloud hands out `relay` as the kernel's relay.
+fn use_relay(state: &KernelRuntimeState, relay: &Relay) {
+    let mut config = state.owned.config_projection.snapshot();
+    config.relay_url = Some(relay.url.clone());
+    config.cloud_relay.as_mut().unwrap().relay_url = relay.url.clone();
+    state.owned.config_projection.update(config);
+}
+
+/// The kernel of an allocated machine as the relay lists it, with the private key it answers with.
+fn machine_kernel(kernel_id: &str) -> (chariox_relay::protocol::RelayKernelPresence, String) {
+    let private_key = crate::transport::relay_crypto::generate_private_key_base64();
+    let presence = chariox_relay::protocol::RelayKernelPresence {
+        kernel_id: kernel_id.into(),
+        machine_id: format!("{kernel_id}-machine"),
+        public_key: crate::transport::relay_crypto::public_key_from_private_key_base64(
+            &private_key,
+        )
+        .unwrap(),
+        machine_alias: None,
+        relay_alias: None,
+        kernel_alias: None,
+        capabilities: vec!["kernel_gateway_v1".into()],
+        available_providers: vec![],
+        provider_accounts: vec![],
+        accepting_remote_leases: false,
+        leased_agent_count: 0,
+        local_session_count: 0,
+        local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+    };
+    (presence, private_key)
+}
+
+/// The enrollment the connected service gives for `kernel`'s machine.
+fn machine_target(
+    kernel: &chariox_relay::protocol::RelayKernelPresence,
+) -> ControlPlaneMachineTarget {
+    ControlPlaneMachineTarget {
+        kernel_id: kernel.kernel_id.clone(),
+        machine_id: kernel.machine_id.clone(),
+        relay_realm_id: "realm".into(),
+        key_thumbprint: crate::runtime::terminal_pairings::public_key_thumbprint(
+            &kernel.public_key,
+        ),
+        presence: None,
+    }
 }
 
 /// A kernel whose owner allows automatic allocation, one running agent, and its tool token.
@@ -404,6 +588,8 @@ fn option(class_id: &str, region: &str, available: bool) -> MachineOption {
 async fn an_unverified_ready_machine_reports_reconnecting_and_can_be_released() {
     let service = service(vec![option("small", "north", true)], &[]).await;
     let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    // The relay has no connection to the machine's kernel.
+    use_relay(&state, &relay().await);
     let acquired = state
         .machine_tool(
             &token,
@@ -426,32 +612,13 @@ async fn an_unverified_ready_machine_reports_reconnecting_and_can_be_released() 
         serde_json::json!(["stop", "release"])
     );
 
-    let presence = chariox_relay::protocol::RelayKernelPresence {
-        kernel_id: "rental-kernel".into(),
-        machine_id: "rental-machine".into(),
-        public_key: "rental-key".into(),
-        machine_alias: None,
-        relay_alias: None,
-        kernel_alias: None,
-        capabilities: vec![],
-        available_providers: vec![],
-        provider_accounts: vec![],
-        accepting_remote_leases: false,
-        leased_agent_count: 0,
-        local_session_count: 0,
-        local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
-    };
-    *service.ready_target.lock().unwrap() = Some(ControlPlaneMachineTarget {
-        kernel_id: presence.kernel_id.clone(),
-        machine_id: presence.machine_id.clone(),
-        relay_realm_id: "realm".into(),
-        key_thumbprint: "a".repeat(64),
-        presence: None,
-    });
+    let (presence, _) = machine_kernel("rental-kernel");
+    *service.ready_target.lock().unwrap() = Some(machine_target(&presence));
     let inventory = &state.owned.notification_inventory_projection;
     inventory.update(Default::default(), vec![presence]);
     let gateway = state.job_router.as_ref().unwrap().kernel_gateway();
     assert_eq!(gateway.kernels().await.unwrap().len(), 1);
+    // It leaves the list; the relay, asked, says it is not connected.
     inventory.update(Default::default(), vec![]);
     let status = state
         .machine_tool(&token, "chariox.machines.status", args.clone())
@@ -471,6 +638,87 @@ async fn an_unverified_ready_machine_reports_reconnecting_and_can_be_released() 
         .await
         .unwrap();
     assert_eq!(status.payload["state"], "deleted");
+}
+
+/// Row 785: the kernel list (relay presence and Cloud status, sampled) can lag the relay. A
+/// machine's kernel the list no longer shows is still asked through the relay: it answers while
+/// the relay carries it, and only the relay's own "not connected" makes it offline.
+#[tokio::test]
+async fn a_kernel_the_list_shows_offline_is_asked_through_the_relay() {
+    let service = service(vec![option("small", "north", true)], &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let relay = relay().await;
+    use_relay(&state, &relay);
+    let acquired = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id":"lagging-list"}),
+        )
+        .await
+        .unwrap();
+    let args =
+        serde_json::json!({"allocation_ref":acquired.payload["allocation"]["allocation_ref"]});
+    let (kernel, private_key) = machine_kernel("lagging-list-kernel");
+    *service.ready_target.lock().unwrap() = Some(machine_target(&kernel));
+    relay
+        .connected
+        .lock()
+        .unwrap()
+        .insert(kernel.kernel_id.clone(), private_key);
+    let inventory = &state.owned.notification_inventory_projection;
+    inventory.update(Default::default(), vec![kernel.clone()]);
+    let router = state.job_router.as_ref().unwrap();
+    assert_eq!(router.kernel_gateway().kernels().await.unwrap().len(), 1);
+    // The list drops the kernel while the relay still carries it.
+    inventory.update(Default::default(), vec![]);
+    let owner = state
+        .owned
+        .config_projection
+        .snapshot()
+        .cloud_relay
+        .unwrap()
+        .user_id;
+    let origin = state
+        .gateway_origin(&format!(
+            "{}{owner}",
+            crate::runtime::state::reach::OWNER_GRANT_PREFIX
+        ))
+        .unwrap();
+    let request = crate::local::LocalDaemonRequest::GetKernelResourceTelemetry(
+        crate::local::GetKernelResourceTelemetryRequest,
+    );
+    let telemetry = |command_id: &'static str| {
+        crate::runtime::kernel_gateway::forward_audited(
+            router,
+            &origin,
+            &origin,
+            command_id,
+            "lagging-list-kernel",
+            &request,
+        )
+    };
+    assert_eq!(
+        telemetry("telemetry-listed-offline").await.unwrap(),
+        serde_json::json!({"answered_by": "lagging-list-kernel"})
+    );
+    let status = state
+        .machine_tool(&token, "chariox.machines.status", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(status.payload["state"], "ready", "{}", status.payload);
+    assert_eq!(status.payload["access_state"], "available");
+
+    // The relay loses the kernel: now it is offline, by the relay's word.
+    relay.connected.lock().unwrap().clear();
+    let offline = telemetry("telemetry-not-connected").await.unwrap_err();
+    assert_eq!(offline.code(), "kernel_offline", "{}", offline.message());
+    let status = state
+        .machine_tool(&token, "chariox.machines.status", args)
+        .await
+        .unwrap();
+    assert_eq!(status.payload["state"], "reconnecting");
+    assert_eq!(status.payload["access_reason"], "kernel_offline");
 }
 
 #[tokio::test]

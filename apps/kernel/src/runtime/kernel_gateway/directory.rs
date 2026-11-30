@@ -84,7 +84,7 @@ impl Directory {
         ))
     }
 
-    /// The one live kernel `name` means; unknown, ambiguous and offline are errors.
+    /// The one kernel `name` means; unknown and ambiguous are errors. Offline is the relay's answer.
     pub(super) async fn resolve(&self, name: &str) -> Result<RelayKernelPresence, GatewayError> {
         // A request is never held for the kernel list: a kernel any earlier list showed live
         // is used at once and the list is renewed behind the request, however old that list
@@ -97,10 +97,20 @@ impl Directory {
             return Ok(kernel);
         }
         self.refresh().await?;
-        self.lookup(name).map_err(|error| match error {
+        // A known kernel the list shows offline is still asked through the relay: the list
+        // (relay presence and Cloud status, sampled) can lag a kernel that answers, and only
+        // the relay's `not_connected` says it is offline now.
+        self.lookup_known(name).map_err(|error| match error {
             GatewayError::Unknown { .. } => self.refused_refusal(name).unwrap_or(error),
             other => other,
         })
+    }
+
+    /// The one kernel `name` means, live or not; unknown and ambiguous are errors.
+    fn lookup_known(&self, name: &str) -> Result<RelayKernelPresence, GatewayError> {
+        let seen = self.seen.lock().expect("directory poisoned");
+        let known: Vec<&RelayKernelPresence> = seen.values().map(|seen| &seen.kernel).collect();
+        names::find(&known, name).cloned()
     }
 
     /// A name that only a kernel the relay refused for its age carries: say why it cannot be used,
@@ -141,11 +151,7 @@ impl Directory {
     }
 
     pub(super) fn known_kernel_id(&self, name: &str) -> Option<String> {
-        let seen = self.seen.lock().expect("directory poisoned");
-        let known: Vec<&RelayKernelPresence> = seen.values().map(|seen| &seen.kernel).collect();
-        names::find(&known, name)
-            .ok()
-            .map(|kernel| kernel.kernel_id.clone())
+        self.lookup_known(name).ok().map(|kernel| kernel.kernel_id)
     }
 
     fn refresh_behind(&self) {
@@ -819,11 +825,9 @@ mod tests {
         );
         assert_eq!(directory.resolve("k-z").await.unwrap().kernel_id, "k-z");
         // The kernel disappears from the live list: it stays known, offline, with its last-seen time.
+        // A request still goes to it through the relay, which alone says whether it is connected.
         source.0.lock().unwrap().remove(0);
-        assert_eq!(
-            directory.resolve("b3").await.unwrap_err().code(),
-            "kernel_offline"
-        );
+        assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-b3");
         let listed = directory.kernels().await.unwrap();
         let b3 = listed.iter().find(|m| m.name == "b3").unwrap();
         assert_eq!(b3.status, GatewayKernelStatus::Offline);
