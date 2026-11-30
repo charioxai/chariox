@@ -555,3 +555,81 @@ async fn kfinish_an_unrelated_turn_publishes_an_older_task_with_its_own_answer()
         "an unrelated native turn cannot supply the older task's public answer"
     );
 }
+
+/// Row 816 review: the publisher may run after the receipt turn's prompt is cleared and before
+/// that turn's settlement. The wait the receipt resolved still publishes the receipt turn's
+/// answer, as the settlement would: the first recorded answer is the one kept.
+#[tokio::test]
+async fn kfinish_the_publisher_between_prompt_and_settlement_keeps_the_receipt_answer() {
+    let team = family_of("kfinish-publisher-gap", 1, None, true, true).await;
+    let (parent_task, receipt) = parent_waits_and_child_finishes(&team).await;
+    ack(&team, receipt, true).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let event_task = store
+        .agent_tasks(Some(&team.room), Some(&team.parent))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id != parent_task && task.state == ExecutionState::Working)
+        .expect("the receipt has its own event turn");
+    let event_prompt = team
+        .runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(
+            &team
+                .runtime
+                .owned
+                .session_store
+                .get_session(&team.room)
+                .unwrap(),
+            &team.parent,
+        )
+        .unwrap();
+    let crate::durable_state::agent_lifecycle::Outcome::Settled {
+        task: event_settled,
+        correction,
+    } = store
+        .agent_lifecycle(Operation::Settle {
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            prompt: event_task.prompt_id.clone(),
+            run: team.parent_run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("event turn settled")
+    };
+    team.runtime
+        .owned
+        .complete_local_prompt_without_advance(&team.room, &team.parent, Some(&team.parent_run))
+        .unwrap();
+    // The publisher runs in the gap.
+    let publisher = {
+        let runtime = team.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    publisher.abort();
+    team.runtime.task_work_settled().await;
+    team.runtime
+        .finish_agent_task_settlement(Some((event_settled, correction)), &event_prompt)
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    let answer: Option<String> = db
+        .query_row(
+            "SELECT public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+            rusqlite::params![team.room, parent_task, format!("task-terminal-{parent_task}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&answer.expect("published")).unwrap();
+    assert_eq!(
+        answer["task_id"],
+        event_task.task_id.as_str(),
+        "the resolved wait keeps the receipt turn's answer: {answer}"
+    );
+}

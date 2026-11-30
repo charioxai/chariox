@@ -43,7 +43,7 @@ impl KernelRuntimeState {
                 Ok(true) => self.spawn_child_task_work(
                     format!("publish:{}", task.task_id),
                     move |state| async move {
-                        let answer = state.owned.public_agent_task_answer(&task)?;
+                        let answer = state.finished_task_answer(&task)?;
                         state
                             .publish_agent_task_completion(&task, None, answer)
                             .await
@@ -88,10 +88,55 @@ impl KernelRuntimeState {
         if !self.finished_task_ready(task, session)? {
             return Ok(false);
         }
-        let answer = self.owned.public_agent_task_answer(task)?;
+        let answer = self.finished_task_answer(task)?;
         self.publish_agent_task_completion(task, None, answer)
             .await?;
         Ok(true)
+    }
+
+    /// The answer a finished task publishes, the same whoever publishes it first. A wait that a
+    /// receipt turn resolved takes that turn's answer once the turn is done with nothing left
+    /// running, as the end of that turn gives it: the first recorded answer is kept, so the
+    /// publisher, running between the turn's prompt and its settlement, must not pick another.
+    /// Any other task answers from its own history.
+    fn finished_task_answer(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Option<serde_json::Value>, DaemonError> {
+        if task.goal.is_none()
+            && task.reason == crate::durable_state::agent_lifecycle::RESOLVED_WAIT_REASON
+        {
+            let store = &self.owned.durable_state_store;
+            let sources: Vec<String> = store
+                .agent_registrations(&task.task_id)?
+                .into_iter()
+                .map(|registration| registration.source_id)
+                .collect();
+            for event in
+                store.agent_handled_events_reporting(&task.room_id, &task.agent_id, &sources)?
+            {
+                for prompt in [
+                    event.prompt_id.as_deref(),
+                    event.target_prompt_id.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let Some(receipt_turn) =
+                        store.agent_turn_task(&task.room_id, &task.agent_id, prompt)?
+                    else {
+                        continue;
+                    };
+                    if receipt_turn.task_id != task.task_id
+                        && receipt_turn.state == ExecutionState::Done
+                        && !self.owned.agent_task_resources_unsettled(&receipt_turn)?
+                    {
+                        return self.owned.public_agent_task_answer(&receipt_turn);
+                    }
+                }
+            }
+        }
+        self.owned.public_agent_task_answer(task)
     }
 
     pub(super) async fn publish_agent_task_completion(

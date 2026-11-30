@@ -959,6 +959,32 @@ impl DurableKernelStateStore {
         })
         .collect()
     }
+    /// The handled source events of `agent` that report one of `sources` (by source, or by the
+    /// child task a `child_finished` names), whichever turn handled them.
+    pub(crate) fn agent_handled_events_reporting(
+        &self,
+        room: &str,
+        agent: &str,
+        sources: &[String],
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.handled_reporting")?;
+        let mut query = db.prepare("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state')='handled' AND json_extract(payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event') AND (source_id IN (SELECT value FROM json_each(?3)) OR (json_extract(payload,'$.kind')='child_finished' AND json_extract(payload,'$.payload.child_task_id') IN (SELECT value FROM json_each(?3)))) ELSE 0 END ORDER BY sequence").map_err(sql)?;
+        let rows = query
+            .query_map(params![room, agent, encode(&sources)?], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql)?;
+        rows.map(|row| {
+            let (sequence, source, occurrence, payload) = row.map_err(sql)?;
+            decode_inbox(sequence, room, agent, &source, &occurrence, &payload)
+        })
+        .collect()
+    }
     /// Pending rows after `lead` that one wake may carry with it, in order,
     /// up to the first reply request (answered by a turn of its own) or the
     /// first row that wakes a second task (a prompt resumes one task).
