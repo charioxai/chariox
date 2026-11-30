@@ -8,6 +8,8 @@
 //   A  the relay drops mid-turn; the worker finishes; the end arrives after the relay returns.
 //   B  Cloud answers 500, then 429 with a retry hint, while home looks the worker up; the end
 //      still arrives.
+//   C  the worker kernel restarts mid-turn, so its binding of the turn is rebuilt: the turn ends or
+//      settles with a reason, never left Running.
 //   F  the relay dies holding the submit, so the worker never receives the turn: home
 //      settles it once with that reason, and the worker runs nothing of it after the relay returns.
 import assert from "node:assert/strict"
@@ -108,6 +110,20 @@ try {
     results.B = { cloudFailuresLeft: cloudFailures?.length ?? 0, ...(await endsOnce("B", marker, 300000)) }
     results.B.pass = results.B.outputs >= 1
     save("cell-B.json", results.B)
+  }
+  if (cells.includes("C")) {
+    const marker = `turn-end-c-${Date.now()}`
+    await send(`Run the shell command \`sleep 30\`, then reply with exactly ${marker} as your final answer.`)
+    await until(async () => (await turnState(placed.id))?.active_prompt, "cell C turn is running", 60000)
+    await new Promise(r => setTimeout(r, 10000))
+    await b.restart()
+    const ended = await endsOnce("C", marker, 600000)
+    const outline = JSON.stringify(await a.rpc(getSessionHistoryOutlineRequest(room.id, [placed.id], 200, null, true)))
+    // Either the reply arrived, or the turn ended with a typed reason for the person.
+    const answered = outline.split(marker).length - 1 >= 2
+    results.C = { ...ended, answered, outcome: (outline.match(/"reason":"([^"]{0,200})/) ?? [])[1] ?? null }
+    results.C.pass = answered || results.C.outcome !== null
+    save("cell-C.json", results.C)
   }
   if (cells.includes("F")) {
     const marker = `turn-end-f-${Date.now()}`
