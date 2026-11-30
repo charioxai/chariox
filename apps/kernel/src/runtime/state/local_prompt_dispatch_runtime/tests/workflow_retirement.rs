@@ -440,3 +440,77 @@ async fn shared_pty_holder_is_not_retired_with_one_workflow_alias() {
     fixture.remove(&fixture.replacement).await;
     fixture.remove(holder).await;
 }
+
+impl Fixture {
+    /// A newer generation launches while the cancelled replacement's predecessor still retires.
+    async fn newer_launch_over_retiring_target(&self) -> String {
+        self.launch();
+        tokio::time::timeout(Duration::from_secs(3), self.hold.entered())
+            .await
+            .unwrap();
+        self.runtime
+            .owned
+            .provider_store
+            .terminate_run_provider_only(&self.session, &self.replacement)
+            .unwrap();
+        let (newer, _) = self
+            .runtime
+            .owned
+            .workflow_ensure_provider_run(&self.session, &self.agent, true, Some("newer-node"))
+            .unwrap();
+        self.runtime
+            .spawn_detached_workflow_provider_launch(newer.clone());
+        newer
+    }
+
+    /// The launch settled as failed with `cause`, and the old process stays fenced.
+    async fn assert_failed_while_fenced(&self, newer: &str, cause: &str, within: Duration) {
+        tokio::time::timeout(within, async {
+            while !self.launch_finished(newer) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the launch settles");
+        let mut app = self.app.lock().await;
+        let run = app.providers().get_run(newer).unwrap();
+        assert_ne!(run.state(), crate::provider::ProviderRunState::Starting);
+        assert!(
+            run.terminal_diagnostic()
+                .is_some_and(|text| text.contains(cause)),
+            "the launch reports its cause: {:?}",
+            run.terminal_diagnostic()
+        );
+        assert!(!app.pty().has_process(newer));
+        assert!(app.pty().has_process(&self.predecessor));
+        let old = app.providers().get_run(&self.predecessor).unwrap();
+        assert!(
+            app.pty_mut().spawn_for_run(&old).is_err(),
+            "the old process stays fenced"
+        );
+    }
+}
+
+#[tokio::test]
+async fn launch_over_a_target_that_cannot_retire_fails_with_its_cause() {
+    let fixture = Fixture::new(false).await;
+    let newer = fixture.newer_launch_over_retiring_target().await;
+    fixture.hold.fail(true);
+    fixture
+        .assert_failed_while_fenced(&newer, "process table unreadable", Duration::from_secs(10))
+        .await;
+    fixture.hold.fail(false);
+    fixture.hold.release();
+    fixture.remove(&fixture.predecessor).await;
+}
+
+#[tokio::test]
+async fn launch_over_a_reap_that_stays_pending_fails_after_its_bound() {
+    let fixture = Fixture::new(false).await;
+    let newer = fixture.newer_launch_over_retiring_target().await;
+    fixture
+        .assert_failed_while_fenced(&newer, "retiring", Duration::from_secs(45))
+        .await;
+    fixture.hold.release();
+    fixture.remove(&fixture.predecessor).await;
+}

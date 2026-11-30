@@ -1682,38 +1682,27 @@ impl KernelRuntimeState {
                 previous_active_run_id: None,
                 provider_credential_env,
             };
-            let mut reported_target_retirement = false;
-            let spawn_result = loop {
-                if current_starting_workflow_provider_run(
-                    &state.owned.provider_store,
-                    &provider_run_id,
-                )
-                .is_none_or(|current| current.started_at_ms() != launch_run.started_at_ms())
-                {
-                    return;
-                }
-                let spawn_run = run.clone();
-                let spawn_credentials = started.provider_credential_env.clone();
-                let result = state
-                    .with_app_side_effect_blocking(move |app| {
-                        crate::app::ProviderLaunchProcessRuntime::new(app)
-                            .spawn_for_launch_with_credentials(&spawn_run, &spawn_credentials)
-                    })
-                    .await;
-                if !matches!(&result, Err(DaemonError::PtyCleanup { provider_run_id: pending, message })
-                    if pending == &provider_run_id && message == crate::pty::PTY_TARGET_RETIRING)
-                {
-                    break result;
-                }
-                if !reported_target_retirement {
-                    crate::logging::warn_with_fields(
-                        "daemon.provider",
-                        "workflow replacement waits for its retiring PTY target",
-                        serde_json::json!({ "provider_run_id": provider_run_id }),
-                    );
-                    reported_target_retirement = true;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            // A target still retiring is waited for, bounded; a launch it outlasts fails while
+            // the old process stays fenced.
+            let spawn_run = run.clone();
+            let spawn_credentials = started.provider_credential_env.clone();
+            let store = state.owned.provider_store.clone();
+            let generation = launch_run.started_at_ms();
+            let spawn_result = match state
+                .retry_process_retirement(move |app| {
+                    if current_starting_workflow_provider_run(&store, spawn_run.id())
+                        .is_none_or(|current| current.started_at_ms() != generation)
+                    {
+                        return Ok(None);
+                    }
+                    crate::app::ProviderLaunchProcessRuntime::new(app)
+                        .spawn_for_launch_with_credentials(&spawn_run, &spawn_credentials)
+                        .map(Some)
+                })
+                .await
+            {
+                Ok(None) => return,
+                result => result,
             };
             if let Err(error) = spawn_result {
                 state.fail_provider_launch(&started, &error).await;
