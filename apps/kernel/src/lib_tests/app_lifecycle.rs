@@ -261,3 +261,52 @@ fn a_provider_launch_after_shutdown_began_starts_no_process() {
         .processes
         .is_empty());
 }
+
+#[test]
+fn shutdown_ends_the_provider_of_a_hidden_room() {
+    let worktree = crate::test_support::TestWorktree::new("shutdown_ends_hidden_room_provider");
+    let mut app =
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
+    let session = app
+        .sessions_mut()
+        .create_ephemeral_session(worktree.session_request().with_hidden(true))
+        .expect("hidden room should be created");
+    let run = app
+        .launch_provider(LaunchProviderRequest::new(
+            session.id(),
+            "dev-stub",
+            "claude-code",
+            "default",
+            "sonnet",
+        ))
+        .expect("provider run should launch in the hidden room");
+    assert!(!app
+        .provider_process_tracking
+        .snapshot()
+        .processes
+        .is_empty());
+
+    app.shutdown_cleanup()
+        .expect("shutdown cleanup should succeed");
+
+    let still_running = !app
+        .provider_process_tracking
+        .snapshot()
+        .processes
+        .is_empty();
+    if still_running {
+        // End the exact process this test started before failing.
+        let _ = crate::app::ProviderProcessTracker::new(&mut app).remove_run(run.id());
+    }
+    assert!(
+        !still_running,
+        "the stop must end the provider process of a hidden room"
+    );
+    assert_eq!(
+        app.providers()
+            .get_run(run.id())
+            .expect("run should remain recorded")
+            .state(),
+        crate::provider::ProviderRunState::Ended
+    );
+}
