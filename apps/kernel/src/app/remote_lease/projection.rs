@@ -2210,7 +2210,7 @@ mod explicit_completion_tests {
                 Some(&leased.backing_agent_id),
                 TerminalOutputKind::ProviderOutput,
                 Some("accounting-retry-output".into()),
-                "output survives an unavailable accounting read".into(),
+                "output survives an unavailable accounting read",
             ),
         );
         let measured = crate::usage_accounting::codex_usage(&serde_json::json!({
