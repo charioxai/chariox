@@ -817,6 +817,8 @@ impl<'a> KernelSessionService<'a> {
                     .set_active_provider_run(session_id, None)?;
             }
             let run = outcome.into_run();
+            // This synchronous teardown has no runtime to finish a pending reap later.
+            self.app.pty.remove_process_retrying(run.id())?;
             crate::app::provider_runtime::ProviderProcessTracker::new(self.app)
                 .remove_run(run.id())?;
         }
