@@ -2561,6 +2561,93 @@ async fn urgent_message_to_an_owner_stopped_agent_waits_for_the_owner() {
     );
 }
 
+/// Row 363: the owner hands a stopped agent to a successor with `SetAgentParent`. The message held
+/// for the stopped agent is delivered then, as after the owner's next prompt, in the new tree.
+#[tokio::test]
+async fn a_message_held_for_a_stopped_agent_runs_once_it_gets_a_new_parent() {
+    let f = fixture("row363-held-reparent", false).await;
+    let stopped = f.begin("stopped-turn");
+    f.store()
+        .agent_lifecycle(Operation::CancelTask {
+            task: stopped.task_id.clone(),
+            owner: "local".into(),
+            revision: stopped.revision,
+        })
+        .unwrap();
+    let successor = {
+        let mut app = f.app.lock().await;
+        crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&f.room, "dev-stub").with_alias("successor"),
+            )
+            .unwrap()
+            .id()
+            .to_owned()
+    };
+    // One queued message and one urgent message: the Stop holds both kinds.
+    let held: Vec<u64> = [("held-queued", false), ("held-urgent", true)]
+        .into_iter()
+        .map(|(id, urgent)| {
+            let mut message = crate::durable_state::agent_lifecycle::occurrence(
+                &f.room,
+                &f.agent,
+                "old-parent",
+                id,
+                "message",
+                serde_json::json!({"message": "carry on"}),
+            );
+            message.urgent = urgent;
+            let Outcome::Event(message) = f
+                .store()
+                .agent_lifecycle(Operation::Occur(message))
+                .unwrap()
+            else {
+                panic!("event")
+            };
+            message.sequence
+        })
+        .collect();
+    let inbox_states = |f: &Fixture| {
+        f.store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| held.contains(&e.sequence))
+            .collect::<Vec<_>>()
+    };
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    assert!(
+        inbox_states(&f).iter().all(|e| e.prompt_id.is_none()),
+        "held while stopped: {:?}",
+        inbox_states(&f)
+    );
+
+    f.runtime
+        .set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                parent_agent_id: Some(successor.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let delivered = inbox_states(&f);
+    assert_eq!(delivered.len(), 2);
+    assert!(
+        delivered.iter().all(|e| e.prompt_id.is_some()),
+        "the new parent takes the agent up: {delivered:?}"
+    );
+    let moved = f.runtime.owned.agent_store.get_agent(&f.agent).unwrap();
+    assert_eq!(moved.parent_agent_id(), Some(successor.as_str()));
+}
+
 /// amsudo r1: a sweep that stalls on its sources commits a `now` older than a
 /// newer sweep's. That is not a clock rollback and must not wake a live wait
 /// whose deadline has not passed.
@@ -2642,7 +2729,11 @@ async fn a_blocked_durable_wake_read_reports_degradation_before_the_worker_exits
     })
     .await
     .unwrap();
-    assert_eq!(while_blocked, (true, true), "the blocked physical worker keeps admission while its independent supervisor reports degradation");
+    assert_eq!(
+        while_blocked,
+        (true, true),
+        "the blocked physical worker keeps admission while its independent supervisor reports degradation"
+    );
     assert!(
         still_owned && reported,
         "no new worker is admitted before the blocked one exits"

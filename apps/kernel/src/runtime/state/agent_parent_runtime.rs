@@ -48,6 +48,17 @@ impl KernelRuntimeState {
             "place the agent again to retry",
         )
         .await?;
+        // The owner's Stop holds an agent's messages until someone takes it up again. A new
+        // parent does, so what waited for the agent runs now, within the new parent's tree.
+        if request.parent_agent_id.is_some() {
+            self.owned.durable_state_store.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::LiftOwnerStop {
+                    room: request.session_id.clone(),
+                    agent: placement.agent.id().to_owned(),
+                },
+            )?;
+            Box::pin(self.deliver_agent_inbox(&request.session_id, placement.agent.id())).await?;
+        }
         Ok(LocalDaemonResponse::AgentParentChanged {
             agent: placement.agent,
         })

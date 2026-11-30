@@ -652,6 +652,16 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             owner,
             revision,
         } => cancel_task(tx, &task, &owner, revision, true),
+        Operation::LiftOwnerStop { room, agent } => {
+            let newest =
+                super::tasks_where(tx, "room_id=?1 AND agent_id=?2", params![room, agent])?.pop();
+            if let Some(mut newest) = newest.filter(AgentTaskExecution::stopped_by_owner) {
+                newest.reason = HANDED_OVER_REASON.into();
+                newest.revision += 1;
+                save(tx, &newest)?;
+            }
+            Ok(Outcome::Saved)
+        }
         Operation::NoteTurnCancel { task, initiator } => {
             let mut t = load(tx, &task)?;
             let noted = match initiator {
@@ -899,6 +909,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
 pub(super) const OWNER_CANCELLED_REASON: &str = "Stopped by you";
 /// An agent's cancel ends the turn; the agent stays reachable, so this is not `stopped_by_owner`.
 pub(super) const AGENT_CANCELLED_REASON: &str = "Stopped by an agent";
+/// The owner's Stop ended this task, and the agent then got a new parent: it is reachable again.
+pub(super) const HANDED_OVER_REASON: &str = "Stopped by you, then given a new parent";
 fn cancel_task(
     tx: &Transaction<'_>,
     task: &str,
