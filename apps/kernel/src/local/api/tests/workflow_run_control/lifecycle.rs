@@ -75,6 +75,59 @@ fn run_workflow_run_lifecycle_large_stack_test(name: &str, test: impl FnOnce() +
     }
 }
 
+fn log_second_workflow_pty_timeout(
+    app: &crate::DaemonApp,
+    session: &crate::session::RuntimeSession,
+    second_run: &crate::session::WorkflowRun,
+    agent_id: &str,
+) {
+    let live_run = session
+        .workflow_runs()
+        .iter()
+        .find(|run| run.id() == second_run.id());
+    eprintln!(
+        "Second workflow PTY timeout: session={}, workflow={}, run={}, entry={}, fixture_agent={}, invocation_status={:?}, live_status={:?}",
+        session.id(),
+        second_run.workflow_id(),
+        second_run.id(),
+        second_run.entry_node_id(),
+        agent_id,
+        second_run.status(),
+        live_run.map(|run| run.status()),
+    );
+    if let Some(run) = live_run {
+        for node in run
+            .node_runs()
+            .iter()
+            .filter(|node| node.node_id() == run.entry_node_id())
+        {
+            eprintln!(
+                "Second workflow entry: node_run={}, node={}, agent={}, status={:?}, waiting={:?}, summary={:?}",
+                node.id(), node.node_id(), node.agent_id(), node.status(), node.waiting_reason(), node.summary(),
+            );
+        }
+        eprintln!("Second workflow failures: {:?}", run.failure_events());
+    }
+
+    let describe = |prompt: &crate::session::PromptQueueItem| {
+        format!(
+            "workflow_run={:?}, node_run={:?}, prompt={}, status={:?}, phase={:?}, provider_run={:?}",
+            prompt.workflow_run_id(),
+            prompt.workflow_node_run_id(),
+            prompt.id(),
+            prompt.status(),
+            prompt.durable_delivery_phase(),
+            prompt.durable_delivery_provider_run_id(),
+        )
+    };
+    let owned = app.prompt_owner_active_prompt_for_agent_snapshot(session.id(), agent_id);
+    eprintln!(
+        "Second workflow prompt: owner={:?}, mirror={:?}",
+        owned.map(|prompt| prompt.as_ref().map(describe)),
+        session.active_prompt_for_agent(agent_id).map(describe),
+    );
+}
+
 fn local_request_api_invokes_lists_gets_and_cancels_workflow_runs_inner(provider: &str) {
     let worktree = crate::test_support::TestWorktree::new(
         "local_request_api_invokes_lists_gets_and_cancels_workflow_runs_inner",
@@ -314,21 +367,24 @@ fn local_request_api_invokes_lists_gets_and_cancels_workflow_runs_inner(provider
         let deadline = Instant::now() + Duration::from_secs(3);
         Some(loop {
             let delivered_run = harness.with_app(|app| {
-                app.sessions()
+                let session = app
+                    .sessions()
                     .get_session(session.id())
-                    .expect("workflow session should resolve")
-                    .active_prompt_for_agent(agent.id())
+                    .expect("workflow session should resolve");
+                let mirrored = session.active_prompt_for_agent(agent.id());
+                let delivered_run = mirrored
                     .filter(|prompt| prompt.workflow_run_id() == Some(second_run.id()))
                     .and_then(|prompt| prompt.durable_delivery_provider_run_id())
-                    .map(str::to_owned)
+                    .map(str::to_owned);
+                if delivered_run.is_none() && Instant::now() >= deadline {
+                    log_second_workflow_pty_timeout(app, &session, &second_run, agent.id());
+                    panic!("the second workflow invocation should reach its PTY before Stop");
+                }
+                delivered_run
             });
             if let Some(run_id) = delivered_run {
                 break run_id;
             }
-            assert!(
-                Instant::now() < deadline,
-                "the second workflow invocation should reach its PTY before Stop",
-            );
             thread::sleep(Duration::from_millis(10));
         })
     };

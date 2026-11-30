@@ -1173,7 +1173,7 @@ async fn check_room_browser_on_environment_worker_serves_remote_agent_and_web_vi
                 .is_err(),
             "the leased worker cannot create a second Room authority",
         );
-        check_bound_room_popup_gates(&fixture, &agent_worker, &room, &token, &environment_id).await;
+        check_bound_room_popup_gates(&fixture, &agent_worker, &room, &home_agent_id, &token, &environment_id).await;
         let current = fixture.home.runtime_state.room_environment_snapshot(&room).unwrap();
         let final_tab = current.tabs.iter().find(|tab| tab.app.is_none()).expect("remaining Room browser Tab").tab_id.clone();
         check_bound_room_popup(&fixture, &agent_worker, &agent_worker_state, &room,
@@ -2994,6 +2994,7 @@ async fn check_bound_room_popup_gates(
     fixture: &LiveWorker,
     worker: &Arc<CommandRouter>,
     room: &str,
+    home_agent: &str,
     token: &str,
     environment: &str,
 ) {
@@ -3040,8 +3041,24 @@ async fn check_bound_room_popup_gates(
                 .ascii_serialization();
             region["verification"] = json!({"challenge_id":"room-popup-proof","url":format!("{url}/verify"),"accepted_json_pointer":"/accepted"});
         }
-        let args = json!({"message":message,"choices":[{"id":"cancel","label":"Cancel","reply":"cancel"}],
+        let verification = gate == "verification";
+        let mut args = json!({"message":message,"choices":[{"id":"cancel","label":"Cancel","reply":"cancel"}],
             "view":{"room_environment_id":environment,"browser_region":region},"timeout_sec":30});
+        if verification {
+            args["wait"] = json!(false);
+        }
+        let recorded_answers = |id: &str| {
+            fixture
+                .home
+                .runtime_state
+                .durable_state_store()
+                .agent_inbox(room, home_agent, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.source_id == id)
+                .map(|event| event.payload["public_answer"].clone())
+                .collect::<Vec<_>>()
+        };
         let completed = Arc::new(AtomicBool::new(false));
         let completed_call = completed.clone();
         let call = async {
@@ -3146,7 +3163,11 @@ async fn check_bound_room_popup_gates(
                         }
                     }
                     assert!(
-                        !completed.load(Ordering::SeqCst),
+                        if verification {
+                            recorded_answers(original.id()).is_empty()
+                        } else {
+                            !completed.load(Ordering::SeqCst)
+                        },
                         "navigation must not send a successful answer for {gate}"
                     );
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3185,25 +3206,41 @@ async fn check_bound_room_popup_gates(
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(
-                !completed.load(Ordering::SeqCst),
+                if verification {
+                    recorded_answers(original.id()).is_empty()
+                } else {
+                    !completed.load(Ordering::SeqCst)
+                },
                 "the gate remains pending without its text or accepted proof"
             );
             dispatch_json(
-            &fixture.home,
-            json!({"RespondToInteraction":{"session_id":room,"interaction_id":original.id(),"choice_id":"cancel"}}),
-        )
-        .await
-        .unwrap();
+                &fixture.home,
+                json!({"RespondToInteraction":{"session_id":room,"interaction_id":original.id(),"choice_id":"cancel"}}),
+            )
+            .await
+            .unwrap();
+            original.id().to_owned()
         };
-        let (result, ()) = timeout(Duration::from_secs(12), async {
-            tokio::join!(call, answer)
+        timeout(Duration::from_secs(12), async {
+            if verification {
+                let registration = call.await.unwrap().payload;
+                let id = answer.await;
+                assert_eq!(registration["interaction_id"], id);
+                assert_eq!(registration["registration_id"], format!("completion-{id}"));
+                let answers = recorded_answers(&id);
+                assert_eq!(answers.len(), 1);
+                assert_eq!(answers[0]["status"], "cancelled");
+                assert_eq!(answers[0]["choice_id"], "cancel");
+            } else {
+                let (result, _) = tokio::join!(call, answer);
+                let result = result.unwrap();
+                assert!(result.ok);
+                assert_eq!(result.payload["status"], "cancelled");
+                assert_eq!(result.payload["choice_id"], "cancel");
+            }
         })
         .await
         .unwrap();
-        let result = result.unwrap();
-        assert!(result.ok);
-        assert_eq!(result.payload["status"], "cancelled");
-        assert_eq!(result.payload["choice_id"], "cancel");
     }
 }
 
