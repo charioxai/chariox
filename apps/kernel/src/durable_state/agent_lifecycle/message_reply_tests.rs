@@ -487,3 +487,82 @@ fn only_the_sender_can_withdraw_a_reply_request_and_retries_leave_it_settled() {
         1
     );
 }
+
+/// The peer's turn `pt` parks on a running worker: the provider ends the turn and the task waits.
+fn peer_turn_parks(f: &Fixture) {
+    f.apply(Operation::RegisterObligation {
+        owner: "owner".into(),
+        room: "room".into(),
+        agent: "peer".into(),
+        prompt: "pt".into(),
+        run: None,
+        id: "peer-worker".into(),
+        kind: "delegate".into(),
+        resource: Some("worker".into()),
+        now: 2,
+    });
+    f.apply(Operation::Subscribe {
+        task: "pt".into(),
+        prompt: "pt".into(),
+        registration: Registration {
+            id: "peer-worker-reg".into(),
+            task_id: "pt".into(),
+            source_id: "worker".into(),
+            obligation_id: Some("peer-worker".into()),
+            source_cursor: 0,
+            live: true,
+            peer: false,
+        },
+    });
+    f.apply(Operation::Yield {
+        task: "pt".into(),
+        prompt: "pt".into(),
+        registrations: vec!["peer-worker-reg".into()],
+        cursor: 0,
+        deadline: Some(60_000),
+        reason: "worker result".into(),
+        now: 3,
+    });
+    f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "peer".into(),
+        prompt: "pt".into(),
+        run: "peer-run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 4,
+    });
+    let peer = f
+        .store
+        .agent_tasks(Some("room"), Some("peer"))
+        .unwrap()
+        .remove(0);
+    assert_eq!(peer.state, ExecutionState::Waiting, "{peer:?}");
+}
+
+/// A turn that read the request and then parked its task has ended: the asker gets the message
+/// that turn sent it, or no answer, while the recipient's task still waits.
+#[test]
+fn a_request_read_in_a_turn_that_parks_settles_when_that_turn_ends() {
+    for answered in [true, false] {
+        let f = Fixture::new();
+        let question = ask(&f);
+        read(&f, &question);
+        if answered {
+            send_update(&f);
+        }
+        peer_turn_parks(&f);
+        assert_ne!(reply_obligation(&f).status, "open", "answered {answered}");
+        let results = reply_results(&f, &question);
+        assert_eq!(results.len(), 1, "answered {answered}: {results:?}");
+        let expected = if answered {
+            serde_json::json!({"agent_id": "peer", "excerpt": "Yes, both, with geometry samples."})
+        } else {
+            ReplyOutcome::no_answer("peer")
+        };
+        assert_eq!(
+            results[0].payload["public_answer"], expected,
+            "answered {answered}"
+        );
+    }
+}

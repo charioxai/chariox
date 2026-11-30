@@ -714,6 +714,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             t.revision += 1;
             save(tx, &t)?;
             super::supervision::record_block_cause(tx, &t, true)?;
+            super::replies::turn_ended(tx, &t.room_id, &t.task_id, false)?;
             Ok(Outcome::Task(t))
         }
         Operation::Settle {
@@ -745,6 +746,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 return Err(error("stale provider settlement"));
             }
             super::unread_steers::revert_for_prompt(tx, &t.room_id, &t.agent_id, &prompt)?;
+            // The turn ended here, whether its task now finishes, parks or corrects.
+            super::replies::turn_ended(tx, &t.room_id, &t.task_id, !cancelled)?;
             if matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled)
                 || (!cancelled && t.pending_prompt_id.is_some())
             {
