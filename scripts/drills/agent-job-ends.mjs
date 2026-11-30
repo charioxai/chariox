@@ -6,7 +6,7 @@
 // (jobs::refused_submission_tests).
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createDrill, until } from "./orchestration-acceptance-support.mjs"
 
@@ -14,7 +14,7 @@ const flags = new Map()
 for (let i = 2; i < process.argv.length; i += 2) flags.set(process.argv[i], process.argv[i + 1])
 flags.set("--provider", "codex")
 const drill = await createDrill(flags, { kernelEnvironment: { CHARIOX_ROOM_AGENT_TOOLS: "1" } })
-const { a, room, record, save, query } = drill
+const { a, room, work, record, save, query } = drill
 const history = join(a.dir, "chariox/history/operational.db")
 // Each turn of the room agent, in order, with what the agent said in it.
 const turns = () => {
@@ -37,7 +37,10 @@ const jobs = () => execFileSync("find", [a.dir, "-path", "*/jobs/job-*.json"]).t
   .map(({ job_id, wake_id, state, result }) => ({ job_id, wake_id, state, exit_code: result?.exit_code ?? null }))
 const completions = () => query(`SELECT payload FROM agent_inbox WHERE agent_id = '${room.agent}' ORDER BY sequence`)
   .map(row => JSON.parse(row.payload)).filter(event => event.kind === "source_completed")
-const PROMPT = `Call chariox.jobs.run once with {"command":["/bin/sh","-c","sleep 20; echo job-234-done"],"wait_s":0}. Then end your turn with the reply JOB-STARTED. When Chariox wakes you because that job finished, call chariox.jobs.status for it once and reply with JOB-FINISHED followed by its exit code, nothing else.`
+// The job runs until the harness has seen its turn end with it still running, then is released;
+// the timeout only bounds cleanup when an assertion fails first.
+const release = join(work, "release-job-234")
+const PROMPT = `Call chariox.jobs.run once with {"command":["timeout","600","/bin/sh","-c","until [ -e ${release} ]; do sleep 0.2; done; echo job-234-done"],"wait_s":0}. Then end your turn with the reply JOB-STARTED. When Chariox wakes you because that job finished, call chariox.jobs.status for it once and reply with JOB-FINISHED followed by its exit code, nothing else.`
 
 try {
   await drill.submit(PROMPT)
@@ -50,6 +53,8 @@ try {
   const [job] = started
   assert.equal(job.state, "running", `the job is active when its turn ends: ${JSON.stringify(job)}`)
   assert(!submitting().replies.some(text => text.includes("JOB-FINISHED")), "the submitting turn did not report the finish")
+  writeFileSync(release, "")
+  record("job-released", { job: job.job_id })
 
   // Its completion arrives once, as its own later turn, and that turn is the only one after.
   await until(async () => completions().some(event => event.state === "handled") && await idle(), "the job's completion wakes the agent", 300000)
