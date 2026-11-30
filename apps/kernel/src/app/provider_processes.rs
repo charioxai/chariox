@@ -315,6 +315,7 @@ impl<'a> ProviderProcessTracker<'a> {
         idle_ttl_ms: u64,
     ) -> Result<ProviderProcessReapSummary, DaemonError> {
         let mut summary = ProviderProcessReapSummary::default();
+        self.app.pty.finish_retirements();
         let safe_processes = Self::snapshot(self.app)
             .into_iter()
             .filter(|process| process.teardown_safe)

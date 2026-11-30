@@ -389,6 +389,19 @@ pub struct PtyManager {
     output_signal: PtyOutputSignal,
 }
 
+impl Drop for PtyManager {
+    fn drop(&mut self) {
+        // A retiring child was already killed: reap it so it never outlives its owner as a zombie.
+        for process in self
+            .processes
+            .values_mut()
+            .filter(|process| process.retirement_requested)
+        {
+            let _ = process.child.bounded_wait();
+        }
+    }
+}
+
 pub struct PtySpawnRequest {
     pub process_key: String,
     pub provider_run_id: String,
@@ -1881,6 +1894,19 @@ impl PtyManager {
             }
         }
         Ok(())
+    }
+
+    /// Retries every retirement a single-attempt teardown left pending (the GC sweep calls it).
+    pub(crate) fn finish_retirements(&mut self) {
+        let retiring = self
+            .processes
+            .iter()
+            .filter(|(_, process)| process.retirement_requested)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in retiring {
+            let _ = self.remove_process_by_key(&key, None);
+        }
     }
 
     /// Removal never blocks on a reap; tests that tear a process down retry it.
