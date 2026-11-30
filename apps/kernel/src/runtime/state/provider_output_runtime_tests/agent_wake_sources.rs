@@ -2499,9 +2499,10 @@ async fn placing_a_stopped_agent_under_its_own_parent_keeps_it_stopped() {
     );
 }
 
-/// Row 363: the move is committed before the held messages start, so a provider that refuses
-/// that start (here an account that is not signed in) leaves the inbox to record the refusal;
-/// the caller is told the agent moved, because it did.
+/// Row 363: the move is committed before the held messages start. The start is tried, and when
+/// the provider refuses it (here an account this kernel has no login for, which may still be
+/// added), the inbox schedules the retry as for any message; the caller is told the agent
+/// moved, because it did.
 #[tokio::test]
 async fn a_refused_start_of_the_held_messages_does_not_fail_the_move() {
     let worktree = crate::test_support::TestWorktree::new("row363-refused-start");
@@ -2555,7 +2556,9 @@ async fn a_refused_start_of_the_held_messages_does_not_fail_the_move() {
         serde_json::json!({"message": "carry on"}),
     );
     message.urgent = true;
-    store.agent_lifecycle(Operation::Occur(message)).unwrap();
+    let Outcome::Event(held) = store.agent_lifecycle(Operation::Occur(message)).unwrap() else {
+        panic!("event");
+    };
 
     let moved = runtime
         .set_agent_parent(
@@ -2573,6 +2576,24 @@ async fn a_refused_start_of_the_held_messages_does_not_fail_the_move() {
         panic!("the committed move is the answer: {moved:?}");
     };
     assert_eq!(moved.parent_agent_id(), Some(successor.as_str()));
+    let refused = store
+        .agent_start_failure(held.sequence)
+        .unwrap()
+        .expect("the held message's start was tried and refused");
+    assert_eq!(refused.attempts, 1);
+    assert!(
+        refused.retry_at_ms > 0 && !refused.error.is_empty(),
+        "the refusal is recorded with its retry: {}",
+        refused.error
+    );
+    let front = store
+        .agent_delivery_front(session.id(), agent.id())
+        .unwrap()
+        .expect("the message waits for its retry");
+    assert_eq!(
+        (front.sequence, front.state.as_str()),
+        (held.sequence, "pending")
+    );
 }
 
 async fn row363_spawn(f: &Fixture, alias: &str) -> String {
