@@ -377,3 +377,60 @@ while IFS= read -r line; do :; done"#,
         "commands the tool started during retirement survived it: {survivors:?}"
     );
 }
+
+/// Cancelling a turn ends the commands a tool keeps starting while the tree is being stopped,
+/// and reports the cancellation settled only once none of them runs.
+#[test]
+fn a_cancel_ends_commands_a_tool_starts_while_it_stops_and_settles_after() {
+    let worktree = crate::test_support::TestWorktree::new("pty-cancel-racing-child");
+    let run = agent_run(
+        &worktree,
+        "pty-cancel-racing-run",
+        "pty-cancel-racing-agent",
+        r#"(while :; do setsid sh -c 'echo "$$ $(cut -d" " -f22 /proc/$$/stat)" >> "$TOOL"; exec sleep 8893' </dev/null >/dev/null 2>&1 & sleep 0.02; done) &
+while IFS= read -r line; do :; done"#,
+    );
+    let mut manager = PtyManager::new();
+    manager
+        .spawn_for_run(&run)
+        .expect("the provider process starts");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while started_commands(&worktree).len() < 3 {
+        assert!(Instant::now() < deadline, "the tool started no commands");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let running = || {
+        started_commands(&worktree)
+            .into_iter()
+            .filter(|(pid, start)| birth(*pid).as_deref() == Some(start.as_str()))
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let settled_with = loop {
+        match manager.terminate_owned_processes(run.id()) {
+            Ok(()) => break running(),
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the cancel never settled: {error}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let survivors = running();
+    for (pid, _) in survivors.iter().chain(&settled_with) {
+        // SAFETY: a positive PID this test's tool started, its birth checked just now.
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    let _ = manager.remove_process_retrying(run.id());
+    assert!(
+        settled_with.is_empty(),
+        "the cancel settled while commands still ran: {settled_with:?}"
+    );
+    assert!(
+        survivors.is_empty(),
+        "commands the tool started during the cancel survived it: {survivors:?}"
+    );
+}

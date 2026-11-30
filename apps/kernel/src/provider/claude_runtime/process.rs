@@ -45,15 +45,16 @@ impl ClaudeOwnedChild {
     }
 
     fn poll_stop(&mut self) -> std::io::Result<bool> {
+        // Nothing is killed until the tree is confirmed stopped; pending until it has exited.
         #[cfg(unix)]
-        self.signals.kill_owned_processes()?;
+        let ended = self.signals.retire_owned_processes()?;
         #[cfg(not(unix))]
         if self.child.try_wait()?.is_none() {
             self.child.kill_and_wait();
         }
         let exited = self.child.try_wait()?.is_some();
         #[cfg(unix)]
-        return Ok(exited && !self.signals.has_running_owned_processes()?);
+        return Ok(exited && ended);
         #[cfg(not(unix))]
         Ok(exited)
     }
