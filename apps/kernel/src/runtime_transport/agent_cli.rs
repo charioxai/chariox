@@ -108,7 +108,15 @@ impl Live {
         let Self::Job { job, .. } = self else {
             return false;
         };
-        if request_session_scope(request) == Some(SessionMembershipScope::AllSessions) {
+        // Every form of the Room list (the plain list, its pages and its first inventory)
+        // shows the owner's other Rooms.
+        if request_session_scope(request) == Some(SessionMembershipScope::AllSessions)
+            || matches!(
+                request,
+                LocalDaemonRequest::ListRoomListSessions(_)
+                    | LocalDaemonRequest::GetRoomListSnapshot(_)
+            )
+        {
             return true;
         }
         router
