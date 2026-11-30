@@ -263,7 +263,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// credential; a worker launches a leased Claude agent from its own tracked copy of the account. A request that
 /// still carries the field is refused as an unknown field.
 /// Peer 454 carries the recipient's urgent Room message delivery disposition.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 458;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 459;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -2257,6 +2257,11 @@ mod tests {
             turn_accounting: Some(usage),
             ..Default::default()
         });
+        let mut pending_run = run.clone();
+        pending_run.set_pending_turn_accounting_prompt(Some("home-prompt-1".into()));
+        pending_run.set_turn_accounting_model(None);
+        pending_run.set_usage(crate::provider::ProviderRunTokenUsage::default());
+        let mut pending = serde_json::to_value(pending_run).unwrap();
         let mut projection = serde_json::to_value(RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id: "home-session".into(),
             home_agent_id: "home-agent".into(),
@@ -2268,11 +2273,13 @@ mod tests {
             completions: vec![completion],
         })
         .unwrap();
-        // Only timestamps vary in this otherwise real populated runtime wire.
-        for field in ["started_at_ms", "last_activity_at_ms"] {
-            *projection["provider_run"]
-                .get_mut(field)
-                .expect("runtime timestamp is serialized") = serde_json::json!(1234);
+        // Only timestamps vary in these otherwise real populated runtime wires.
+        for run_snapshot in [&mut projection["provider_run"], &mut pending] {
+            for field in ["started_at_ms", "last_activity_at_ms"] {
+                *run_snapshot
+                    .get_mut(field)
+                    .expect("runtime timestamp is serialized") = serde_json::json!(1234);
+            }
         }
         assert_eq!(projection["provider_run"]["model"], "codex/gpt-6.1-sol");
         assert_eq!(
@@ -2285,8 +2292,43 @@ mod tests {
         );
         let restored: RelayPeerEvent = serde_json::from_value(projection.clone()).unwrap();
         assert_eq!(serde_json::to_value(restored).unwrap(), projection);
+        assert_eq!(pending["turn_accounting_pending"], "home-prompt-1");
+        assert!(pending["usage"]["turn_accounting"].is_null());
+        let accounting_request = serde_json::to_value(RelayPeerRequest::GetLeasedTurnAccounting {
+            leased_agent_id: "leased-agent".into(),
+            home_prompt_id: "home-prompt-1".into(),
+            provider_run_id: "worker-run".into(),
+            acknowledged_projection_sequence: 1,
+        })
+        .unwrap();
+        let restored_request: RelayPeerRequest =
+            serde_json::from_value(accounting_request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored_request).unwrap(),
+            accounting_request
+        );
+        let accounting_response =
+            serde_json::to_value(RelayPeerResponse::LeasedTurnAccountingRead {
+                accounting: LeasedTurnAccounting {
+                    home_prompt_id: "home-prompt-1".into(),
+                    provider_run_id: "worker-run".into(),
+                    provider: "codex".into(),
+                    model: Some("gpt-6.1-sol".into()),
+                    usage: Some(usage),
+                    provider_counters: Some(usage),
+                },
+            })
+            .unwrap();
+        let restored_response: RelayPeerResponse =
+            serde_json::from_value(accounting_response.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored_response).unwrap(),
+            accounting_response
+        );
         let wire = serde_json::json!({"relay_peer_protocol_version": RELAY_PEER_PROTOCOL_VERSION,
-            "completion": snapshot, "populated_projection": projection});
+            "completion": snapshot, "populated_projection": projection,
+            "pending_provider_run": pending, "accounting_read_request": accounting_request,
+            "accounting_read_response": accounting_response});
         let serialized = serde_json::to_string(&wire)
             .expect("completion and populated projection should encode");
         let hash = Sha256::digest(serialized.as_bytes());

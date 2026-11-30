@@ -1,6 +1,6 @@
 {
-  "local": 1021,
-  "relayPeer": 458,
+  "local": 1022,
+  "relayPeer": 459,
   "tools": [
     "chariox.mandate.record_resource",
     "chariox.mandate.set_resource_revoke",

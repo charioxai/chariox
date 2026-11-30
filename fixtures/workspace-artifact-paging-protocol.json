@@ -1,6 +1,6 @@
 {
-  "local": 1021,
-  "relayPeer": 458,
+  "local": 1022,
+  "relayPeer": 459,
   "tool": "chariox.read_artifact",
   "arguments": {
     "path": "asset.bin",
