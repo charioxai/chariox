@@ -1,6 +1,7 @@
 //! Agent tools for the files of the owner's machines: list a folder, read a page, copy or move
 //! a file or folder from one machine to another. A copy is a kernel transfer job like the one a
 //! client starts; the bytes go from machine to machine and the model sees only the outcome.
+use super::peer_agent_outbound::PeerKernel;
 use super::*;
 use crate::local::{
     FileTransferConflict, FileTransferEndpoint, FileTransferJob, KernelDirectoryEntry,
@@ -272,25 +273,24 @@ impl KernelRuntimeState {
         let Some(reference) = reference.map(str::trim).filter(|name| !name.is_empty()) else {
             return Ok(Target::Here);
         };
-        let kernel = self
-            .resolve_peer_kernel(reference)
+        let peer = self
+            .resolve_peer(reference)
             .await
             .map_err(super::machine_files_runtime::error_text)?;
-        let Some(kernel) = kernel else {
+        let Some(peer) = peer else {
             return Ok(Target::Here);
         };
+        let kernel = peer.kernel_id().to_owned();
         self.peer_owner_of_agent(agent, &kernel)
             .map_err(super::machine_files_runtime::error_text)?;
-        // An unreachable presence is reported by the request itself.
-        let config = self.owned.config_projection.snapshot();
-        if let Ok(presence) =
-            crate::transport::relay_discovery::get_live_kernel(&config, &kernel).await
-        {
-            if !exchanges_files_with_this_kernel(&presence) {
+        match &peer {
+            PeerKernel::Live(presence) if !exchanges_files_with_this_kernel(presence) => {
                 return Err(format!(
                     "the machine `{reference}` runs an older Chariox release that cannot exchange files with this kernel; update it, then try again"
                 ));
             }
+            // A slice runs the release its home provisioned it from, so its home reads its file wire.
+            PeerKernel::Live(_) | PeerKernel::SliceHome(_) => {}
         }
         Ok(Target::There {
             kernel,
