@@ -88,6 +88,9 @@ use incoming_envelopes::{IncomingEnvelopeContext, RelayReconnectGate};
 use incoming_tasks::IncomingEnvelopeTasks;
 use local_browser::LocalBrowserDirect;
 pub(crate) use metadata_client::MainConnection;
+pub(crate) use peer_client::peer_reply_unreadable;
+#[cfg(test)]
+pub(crate) use peer_client::relay_peer_response_timed_out;
 #[cfg(test)]
 pub use peer_client::send_peer_request_via_relay;
 pub(crate) use peer_client::send_peer_request_via_temporary_connection_with_optional_timeout;
@@ -102,9 +105,6 @@ pub(crate) use peer_client::{
     send_peer_request_via_temporary_connection_authorized, RelayPeerResponseWaiter,
     RELAY_PEER_RESPONSE_TIMED_OUT,
 };
-pub(crate) use peer_client::peer_reply_unreadable;
-#[cfg(test)]
-pub(crate) use peer_client::relay_peer_response_timed_out;
 use peer_client::{resolve_pending_peer_response, RelayPeerResponseEnvelope};
 pub use peer_client::{
     send_peer_request_via_connected_relay, send_peer_request_via_connected_relay_with_timeout,
