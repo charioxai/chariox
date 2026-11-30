@@ -5,15 +5,18 @@
 //     --evidence-dir <dir> --kernel-binary <kernel> --relay-binary <relay> --cells S|Q \
 //     [--stop-at text|tool]
 // Cells:
-//   S  Stop the agent's turn (the TUI's CancelActivePrompt) and at once send a prompt running a
-//      720 s command, then `echo SLEPT-OK`. That turn stays active and waits on the Bash tool for
-//      the whole wait, no provider-stall card is raised, and it settles once, after the command,
-//      with SLEPT-OK. --stop-at text (default) stops the first turn while Claude writes text, so
+//   S  Stop the agent's turn by its prompt id (the TUI's CancelActivePrompt) once it has written
+//      output, and at once send a prompt running a 720 s command, then `echo SLEPT-OK`. The first
+//      turn settles once, cancelled. The second stays active and waits on the Bash tool for the
+//      whole wait, no provider-stall card is raised, and it settles once, completed, after the
+//      command, with SLEPT-OK. --stop-at text (default) stops the first turn while Claude writes text, so
 //      the kernel interrupts and keeps the same Claude run; --stop-at tool stops it while its
 //      Bash tool runs, which replaces the run. Claude's Bash tool refuses a plain `sleep`, so
 //      waits are `timeout N tail -f /dev/null`.
 //   Q  (alone) the agent's Claude process is SIGSTOPped mid-turn before any tool: the
-//      provider-stall card still appears; after SIGCONT the turn ends and the card closes. The
+//      provider-stall card still appears; the still-stopped process and its still-active,
+//      unsettled turn get SIGCONT, and that turn writes more, settles once, completed, with
+//      QUIET-OK, and the card closes. The
 //      kernel's own Claude turn watchdog (60 s) would retry the silent turn first, so this cell
 //      raises it past the card's 10 minutes with CHARIOX_CLAUDE_TURN_STALL_TIMEOUT_MS.
 import assert from "node:assert/strict"
@@ -39,6 +42,8 @@ const results = {}
 const history = sql => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", join(a.dir, "chariox/history/operational.db"), sql]).toString() || "[]")
 const promptOf = nonce => history(`SELECT json_extract(document_json,'$.turn_id') AS id FROM public_history WHERE kind='user_prompt' AND text LIKE '%${nonce}%'`)[0]?.id ?? null
 const settlements = id => history(`SELECT COUNT(*) AS n FROM history_events WHERE prompt_id='${id}' AND json_extract(event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL`)[0].n
+// How each settlement of the turn ended: completed, cancelled or failed.
+const settledAs = id => history(`SELECT json_extract(event_json,'$.metadata.prompt_settlement_status') AS status FROM history_events WHERE prompt_id='${id}' AND json_extract(event_json,'$.metadata.prompt_settled_at_ms') IS NOT NULL ORDER BY sequence`).map(r => r.status)
 const replies = id => history(`SELECT text FROM public_history WHERE kind='provider_output' AND json_extract(document_json,'$.turn_id')='${id}'`).map(r => r.text)
 const stallTraces = () => history(`SELECT COUNT(*) AS n FROM history_events WHERE event_json LIKE '%provider-stall-%'`)[0].n
 // One look at the agent as the kernel projects it: its exact turn, what it waits on, its stall cards.
@@ -66,17 +71,18 @@ async function cellS() {
     ? `${first}: run exactly this command with your Bash tool, in the foreground, with timeout 900000 ms: timeout 600 tail -f /dev/null . Then reply DONE1. Run nothing else.`
     : `${first}: without using any tools, write a 3000-word story about a lighthouse keeper, then end with DONE1.`)
   const start1 = Date.now()
-  // Stop while Claude writes: a few seconds into the turn, on its provider with no tool.
-  const ready = s => stopAt === "tool" ? bashOf(s) : s.turn && s.waiting?.startsWith("provider:") && s.t >= 4
-  let running
-  try { await until(async () => { running = await sample(start1); return ready(running) }, `the first turn reaches its ${stopAt}`, 180000) }
+  // Stop the first prompt's own turn while Claude writes its answer (on its provider, with
+  // output already streamed) or while its Bash tool runs.
+  const ready = (s, id) => id && s.prompt === id && s.turn === id && (stopAt === "tool" ? bashOf(s) : s.waiting?.startsWith("provider:") && replies(id).length > 0)
+  let running, firstPrompt
+  try { await until(async () => { running = await sample(start1); firstPrompt ??= promptOf(first); return ready(running, firstPrompt) }, `the first turn reaches its ${stopAt}`, 180000) }
   catch (error) { record("S-first-last-sample", running); throw error }
-  const firstPrompt = running.prompt
-  record("S-first-running", running)
-  const stop = await a.rpc(cancelActivePromptRequest(room.id, room.attachment, room.agent))
+  record("S-first-running", { ...running, replies: replies(firstPrompt).length })
+  const stop = await a.rpc(cancelActivePromptRequest(room.id, room.attachment, room.agent, firstPrompt))
   await d.submit(`${second}: run exactly this command with your Bash tool, in the foreground (never in the background), with timeout 900000 ms: timeout 720 tail -f /dev/null; echo SLEPT-OK . Your final answer is the command's output, SLEPT-OK. Run nothing else.`)
   const start = Date.now()
-  record("S-stopped-and-resent", { stopAt, firstPrompt, stop: Object.keys(stop)[0] })
+  record("S-stopped-and-resent", { stopAt, firstPrompt, stop: Object.keys(stop)[0], cancelled: stop.PromptCancelled?.cancellation?.prompt?.id ?? null })
+  assert.equal(stop.PromptCancelled?.cancellation?.prompt?.id, firstPrompt, `Stop cancels the first turn: ${JSON.stringify(stop).slice(0, 400)}`)
   const timeline = []
   let promptId = null, settledAt = null
   while (Date.now() - start < (720 + 360) * 1000) {
@@ -93,8 +99,8 @@ async function cellS() {
   const kinds = {}
   for (const s of during) kinds[s.waiting ?? "none"] = (kinds[s.waiting ?? "none"] ?? 0) + 1
   const result = {
-    firstPrompt, firstSettlements: settlements(firstPrompt), promptId, settledAfterS: settledAt,
-    settlements: promptId ? settlements(promptId) : null,
+    firstPrompt, firstSettledAs: settledAs(firstPrompt), firstReply: replies(firstPrompt).join("\n").slice(-200),
+    promptId, settledAfterS: settledAt, settledAs: promptId ? settledAs(promptId) : null,
     reply: promptId ? replies(promptId).join("\n").slice(-400) : null,
     stallCardSamples: timeline.filter(s => s.cards.length).length,
     stalledSamples: timeline.filter(s => s.stalled).length,
@@ -104,12 +110,14 @@ async function cellS() {
     samples: timeline.length,
   }
   results.S = result; save("S-result.json", result); record("S-observed", result)
+  assert.deepEqual(result.firstSettledAs, ["cancelled"], "the stopped first turn settles once, as cancelled")
+  assert(!result.firstReply.includes("DONE1"), "the first turn was stopped before it finished")
   assert(promptId, "the second prompt reached the kernel")
   assert.equal(result.inactiveDuringSleep, 0, "the second turn stays active for the whole sleep")
   assert(settledAt !== null && settledAt >= 720, `the second turn settles after the command (settled at ${settledAt}s)`)
   assert(during.length > 0 && during.every(bashOf), "the agent waits on its Bash tool for the whole sleep")
   assert.equal(result.stallCardSamples + result.stalledSamples + result.stallHistoryEvents, 0, "no provider-stall card for the agent")
-  assert.equal(result.settlements, 1, "the second turn settles exactly once")
+  assert.deepEqual(result.settledAs, ["completed"], "the second turn settles exactly once, completed")
   assert(/SLEPT-OK/.test(result.reply ?? ""), "its reply is SLEPT-OK")
 }
 
@@ -135,7 +143,6 @@ function claudeProcess() {
 
 // The process state letter (T = stopped), or "gone".
 const processState = pid => { try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1][0] } catch { return "gone" } }
-const resume = pid => { try { process.kill(pid, "SIGCONT") } catch (error) { if (error.code !== "ESRCH") throw error } }
 
 async function cellQ() {
   await until(idle, "the agent is idle before Q", 600000)
@@ -155,24 +162,40 @@ async function cellQ() {
   const stoppedAt = Date.now()
   record("Q-sigstop", { ...target, at: now })
   const timeline = []
-  let cardAt = null, card = null, resumedAt = null, settledAt = null, closedAt = null, promptId = null
+  let cardAt = null, card = null, resumedAt = null, settledAt = null, closedAt = null, promptId = null, replyCharsAtResume = null
   try {
     while (Date.now() - start < 30 * 60000) {
       now = { ...await sample(start), provider: processState(target.pid) }; timeline.push(now)
       promptId ??= promptOf(nonce)
       if (cardAt === null && now.cards.length) { cardAt = now.t; card = now.cards[0] }
-      if (cardAt !== null && resumedAt === null) { resume(target.pid); resumedAt = now.t; record("Q-sigcont", { card, cardAt }) }
+      if (cardAt !== null && resumedAt === null) {
+        // Resume only the paused turn: the same stopped process, its turn still active and unsettled.
+        const before = { provider: now.provider, turn: now.turn, prompt: now.prompt, settledAs: settledAs(promptId), replyChars: replies(promptId).join("").length }
+        record("Q-before-sigcont", { card, cardAt, ...before })
+        assert.equal(before.provider, "T", `the Claude process ${target.pid} is still stopped`)
+        assert(now.turn === promptId && now.prompt === promptId, `the Q turn is still active: ${JSON.stringify(now)}`)
+        assert.deepEqual(before.settledAs, [], "the Q turn is unsettled before SIGCONT")
+        process.kill(target.pid, "SIGCONT")
+        resumedAt = now.t; replyCharsAtResume = before.replyChars
+      }
       if (resumedAt === null && Date.now() - stoppedAt > 14 * 60000) break
       if (resumedAt !== null && settledAt === null && promptId && settlements(promptId) > 0) settledAt = now.t
       if (settledAt !== null && closedAt === null && !now.cards.includes(card)) closedAt = now.t
       if (closedAt !== null) break
       await delay(2000)
     }
-  } finally { if (resumedAt === null) resume(target.pid); save("Q-timeline.json", timeline) }
-  const result = { promptId, pid: target.pid, stoppedAtS: Math.round((stoppedAt - start) / 1000), cardAtS: cardAt, card, resumedAtS: resumedAt, settledAtS: settledAt, cardClosedAtS: closedAt, settlements: promptId ? settlements(promptId) : null, reply: promptId ? replies(promptId).join("\n").slice(-200) : null }
+  } finally {
+    if (resumedAt === null && processState(target.pid) === "T") process.kill(target.pid, "SIGCONT")
+    save("Q-timeline.json", timeline)
+  }
+  const reply = promptId ? replies(promptId).join("\n") : ""
+  const result = { promptId, pid: target.pid, stoppedAtS: Math.round((stoppedAt - start) / 1000), cardAtS: cardAt, card, resumedAtS: resumedAt, settledAtS: settledAt, cardClosedAtS: closedAt, settledAs: promptId ? settledAs(promptId) : null, replyCharsAtResume, replyChars: reply.length, reply: reply.slice(-200) }
   results.Q = result; save("Q-result.json", result); record("Q-observed", result)
   assert(cardAt !== null, "a provider-stall card appears for the silent provider")
   assert(settledAt !== null, "the turn ends after the provider resumes")
+  assert.deepEqual(result.settledAs, ["completed"], "the resumed turn settles exactly once, completed")
+  assert(result.replyChars > replyCharsAtResume, "the resumed turn wrote more of its answer")
+  assert(reply.includes("QUIET-OK"), "its final reply ends the essay with QUIET-OK")
   assert(closedAt !== null, "the stall card closes")
 }
 
@@ -185,6 +208,6 @@ try {
   record(cells.every(cell => results[cell].pass) ? "PASS" : "FAIL", results)
   process.exitCode = cells.every(cell => results[cell].pass) ? 0 : 1
 } finally {
-  execFileSync("cp", ["-r", join(a.dir, "logs"), join(evidence, "kernel-a-logs")])
-  await d.cleanup()
+  try { execFileSync("cp", ["-r", join(a.dir, "logs"), join(evidence, "kernel-a-logs")]) }
+  finally { await d.cleanup() }
 }
