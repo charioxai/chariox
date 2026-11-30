@@ -16,6 +16,70 @@ fn cloud_request_body(
     serde_json::json!({"accountId": account_id, "kernelCredential": credential, "request": request})
 }
 
+/// Decoded Cloud `/control-plane` response plus internal agent `request_id` correlation fields
+/// stripped before the response crosses the local daemon protocol (`LocalDaemonResponse`).
+pub(crate) struct CloudControlPlaneReply {
+    pub(crate) response: ControlPlaneResponse,
+    pub(crate) machine_request_id: Option<String>,
+    pub(crate) machine_row_request_ids: std::collections::HashMap<String, String>,
+}
+
+pub(crate) async fn post_cloud_control_plane(
+    api_url: String,
+    body: serde_json::Value,
+) -> Result<CloudControlPlaneReply, DaemonError> {
+    let mut raw = crate::runtime::cloud_api_client::post_cloud_json::<serde_json::Value>(
+        api_url,
+        "/control-plane",
+        body,
+    )
+    .await?;
+    let mut machine_request_id = None;
+    let mut machine_row_request_ids = std::collections::HashMap::new();
+    if let Some(obj) = raw.as_object_mut() {
+        match obj.get("kind").and_then(|value| value.as_str()) {
+            Some("machine") => {
+                machine_request_id = obj
+                    .remove("request_id")
+                    .and_then(|value| value.as_str().map(str::to_string));
+            }
+            Some("machines") => {
+                if let Some(rows) = obj.get_mut("machines").and_then(|v| v.as_array_mut()) {
+                    for row in rows {
+                        if let Some(row_obj) = row.as_object_mut() {
+                            if let (Some(alloc), Some(req_id)) = (
+                                row_obj
+                                    .get("allocation_ref")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                                row_obj
+                                    .remove("request_id")
+                                    .and_then(|v| v.as_str().map(str::to_string)),
+                            ) {
+                                machine_row_request_ids.insert(alloc, req_id);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let response: ControlPlaneResponse = serde_json::from_value(raw).map_err(|error| {
+        DaemonError::RelayTransport {
+            operation: "connected control plane",
+            code: "control_plane_invalid_response".into(),
+            retryable: false,
+            message: format!("The connected service returned an unreadable response: {error}"),
+        }
+    })?;
+    Ok(CloudControlPlaneReply {
+        response,
+        machine_request_id,
+        machine_row_request_ids,
+    })
+}
+
 pub(crate) async fn kernel_was_released(config: &DaemonConfig, kernel_id: &str) -> bool {
     #[derive(serde::Deserialize)]
     struct ReleaseStatus {
@@ -81,10 +145,6 @@ impl<'a> PendingAcquisitionHold<'a> {
         self.hold = Some(hold);
     }
 
-    fn is_replay(&self) -> bool {
-        self.hold.as_ref().is_some_and(|hold| hold.is_replay())
-    }
-
     fn take(&mut self) -> Option<crate::runtime::state::AcquisitionHold> {
         self.hold.take()
     }
@@ -142,8 +202,6 @@ pub(crate) async fn execute(
     };
     let mut acquisition_hold = PendingAcquisitionHold::new(state);
     let mut approval_guard = None;
-    let mut prior_acquire: Option<crate::runtime::state::agent_install::PriorAgentAcquireAttempt> =
-        None;
     let check_still_allowed = |req: &ControlPlaneRequest| -> Result<(), DaemonError> {
         if let Some(grant) = &grant {
             state.authorize_external_request(grant, &request_shape)?;
@@ -176,24 +234,22 @@ pub(crate) async fn execute(
         // apply. Only machines accepted before the list is sent are settled by it.
         let expected = state.acquired_machines_to_reconcile();
         if !expected.is_empty() {
-            if let ControlPlaneResponse::Machines { machines, .. } =
-                crate::runtime::cloud_api_client::post_cloud_json::<ControlPlaneResponse>(
-                    profile.api_url.clone(),
-                    "/control-plane",
-                    cloud_request_body(
-                        &profile.account_id,
-                        credential,
-                        &ControlPlaneRequest::List {},
-                    ),
-                )
-                .await?
+            if let ControlPlaneResponse::Machines { machines, .. } = post_cloud_control_plane(
+                profile.api_url.clone(),
+                cloud_request_body(
+                    &profile.account_id,
+                    credential,
+                    &ControlPlaneRequest::List {},
+                ),
+            )
+            .await?
+            .response
             {
                 state.reconcile_acquired_machines(&expected, &machines);
             }
         }
-        let offered = crate::runtime::cloud_api_client::post_cloud_json::<ControlPlaneResponse>(
+        let offered = post_cloud_control_plane(
             profile.api_url.clone(),
-            "/control-plane",
             cloud_request_body(
                 &profile.account_id,
                 credential,
@@ -211,7 +267,8 @@ pub(crate) async fn execute(
             message: format!(
                 "The connected service did not return its machine offer, so this try was not sent; retry it: {error}"
             ),
-        })?;
+        })?
+        .response;
         let ControlPlaneResponse::Capabilities { machine_allocation } = offered else {
             return Err(unavailable(
                 "control_plane_binding_invalid",
@@ -224,7 +281,6 @@ pub(crate) async fn execute(
         approval_guard = state.machine_approval_guard(command, request);
         // The approved request goes again as the approved one, and the service refuses it unless
         // it holds that request.
-        let is_approval_replay = matches!(&approval, crate::runtime::state::Approval::Replay { .. });
         if let crate::runtime::state::Approval::Replay {
             capability_revision,
         } = &approval
@@ -239,9 +295,9 @@ pub(crate) async fn execute(
         // Row 582: bind portability preflight and any Vault unlock interaction to a NEW acquisition
         // BEFORE paying for the machine, so non-portable logins or a closed Vault refuse up front
         // and carry the exact acquiring Room + launch_id into the automatic login transfer.
-        // Already-sent/accepted `request_id` replays bypass new-rental portability preflight so a
-        // lost response followed by locking the Vault or adding a non-portable profile still
-        // returns the billing machine.
+        // Only skip new-rental preflight when Cloud has already accepted `request_id` (proven by a
+        // prior accepted record or read-only `List` lookup); never skip preflight on concurrent
+        // without-asking attempts or requests that failed before reaching Cloud.
         if let ControlPlaneRequest::Acquire {
             request_id,
             class_id,
@@ -249,14 +305,35 @@ pub(crate) async fn execute(
             ..
         } = request
         {
-            prior_acquire = state.prior_agent_acquire_attempt(request_id);
-            let is_replay =
-                is_approval_replay || acquisition_hold.is_replay() || prior_acquire.is_some();
+            let prior_acquire = state.prior_agent_acquire_attempt(request_id);
             let launch_id = prior_acquire
                 .as_ref()
                 .map(|attempt| attempt.launch_id.clone())
                 .unwrap_or_else(|| format!("agent-acquire:{request_id}"));
-            if !is_replay {
+            let cloud_already_accepted = match prior_acquire.as_ref() {
+                Some(attempt)
+                    if attempt.state == "accepted" && attempt.allocation_ref.is_some() =>
+                {
+                    true
+                }
+                Some(_) => {
+                    let listed = post_cloud_control_plane(
+                        profile.api_url.clone(),
+                        cloud_request_body(
+                            &profile.account_id,
+                            credential,
+                            &ControlPlaneRequest::List {},
+                        ),
+                    )
+                    .await?;
+                    listed
+                        .machine_row_request_ids
+                        .values()
+                        .any(|id| id == request_id)
+                }
+                None => false,
+            };
+            if !cloud_already_accepted {
                 crate::runtime::provider_account_portability::execute_authorized_preflight(
                     state,
                     config,
@@ -273,8 +350,6 @@ pub(crate) async fn execute(
                 // Recheck grant / Reach authorization immediately before posting the billable
                 // Cloud request in case authority was revoked while the Vault unlock card waited.
                 check_still_allowed(request)?;
-            }
-            if prior_acquire.is_none() {
                 state.record_agent_acquire_posting(
                     request_id,
                     command.session_id.as_deref(),
@@ -288,40 +363,62 @@ pub(crate) async fn execute(
     if let Some(guard) = approval_guard.as_mut() {
         guard.posting();
     }
-    let send = crate::runtime::cloud_api_client::post_cloud_json::<ControlPlaneResponse>(
+    let send = post_cloud_control_plane(
         profile.api_url.clone(),
-        "/control-plane",
         cloud_request_body(&profile.account_id, credential, request),
     );
-    let sent = match acquisition_hold.take() {
+    let sent_reply = match acquisition_hold.take() {
         // The service's answer settles the admitted request even when its caller is cancelled.
         Some(hold) => {
             let state = state.clone();
-            tokio::spawn(async move { state.settle_acquisition(hold, send.await) })
-                .await
-                .map_err(|error| DaemonError::LocalTransport {
-                    operation: "control_plane.acquire",
-                    message: error.to_string(),
-                })?
+            tokio::spawn(async move {
+                match send.await {
+                    Ok(reply) => {
+                        let settled = state.settle_acquisition(hold, Ok(reply.response))?;
+                        Ok(CloudControlPlaneReply {
+                            response: settled,
+                            machine_request_id: reply.machine_request_id,
+                            machine_row_request_ids: reply.machine_row_request_ids,
+                        })
+                    }
+                    Err(error) => {
+                        let settled = state.settle_acquisition(hold, Err(error))?;
+                        Ok(CloudControlPlaneReply {
+                            response: settled,
+                            machine_request_id: None,
+                            machine_row_request_ids: std::collections::HashMap::new(),
+                        })
+                    }
+                }
+            })
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "control_plane.acquire",
+                message: error.to_string(),
+            })?
         }
         None => send.await,
     };
-    if let (ControlPlaneRequest::Acquire { request_id, .. }, Err(error)) = (request, &sent) {
+    if let (ControlPlaneRequest::Acquire { request_id, .. }, Err(error)) = (request, &sent_reply) {
         if crate::runtime::cloud_api_client::cloud_error_is_refusal(error) {
             state.record_agent_acquire_refused(request_id);
         }
     }
     // The owner's approved request has reached the service, whatever it answered.
     state.machine_approval_sent(command, request);
-    if let Ok(ControlPlaneResponse::Machine {
-        allocation_ref,
-        state: machine,
+    if let Ok(CloudControlPlaneReply {
+        response:
+            ControlPlaneResponse::Machine {
+                allocation_ref,
+                state: machine,
+                ..
+            },
         ..
-    }) = &sent
+    }) = &sent_reply
     {
         state.observe_acquired_machine(allocation_ref, machine, crate::session::unix_epoch_ms());
     }
-    let mut result = sent.map_err(
+    let reply = sent_reply.map_err(
         |error| match crate::runtime::cloud_api_client::cloud_error_code(&error) {
             Some(
                 "authorization_denied" | "session_invalid" | "client_revoked" | "identity_revoked",
@@ -332,6 +429,9 @@ pub(crate) async fn execute(
             _ => error,
         },
     )?;
+    let machine_request_id = reply.machine_request_id;
+    let machine_row_request_ids = reply.machine_row_request_ids;
+    let mut result = reply.response;
     let response_matches = matches!(
         (&result, request),
         (
@@ -371,21 +471,10 @@ pub(crate) async fn execute(
             },
             ControlPlaneRequest::Acquire { request_id, .. },
         ) if purpose.as_deref() != Some("offload_job") => {
-            state.record_agent_acquire_accepted(request_id, allocation_ref);
-            let session_id = command
-                .session_id
-                .clone()
-                .or_else(|| prior_acquire.as_ref().and_then(|item| item.session_id.clone()));
-            let launch_id = prior_acquire
-                .as_ref()
-                .map(|item| item.launch_id.clone())
-                .unwrap_or_else(|| format!("agent-acquire:{request_id}"));
-            state.record_agent_install_context(
+            state.recover_agent_install_context(
                 allocation_ref,
-                crate::runtime::agent_machine_install::AgentInstallContext {
-                    session_id,
-                    launch_id: Some(launch_id),
-                },
+                Some(request_id),
+                command.session_id.as_deref(),
             );
             state.spawn_acquired_machine_install_watcher(
                 allocation_ref.clone(),
@@ -403,22 +492,25 @@ pub(crate) async fn execute(
                 ..
             },
             ControlPlaneRequest::Get { .. },
-        ) if purpose.as_deref() != Some("offload_job")
-            && (machine_state == "awaiting_context"
+        ) if purpose.as_deref() != Some("offload_job") => {
+            state.recover_agent_install_context(allocation_ref, machine_request_id.as_deref(), None);
+            if machine_state == "awaiting_context"
                 || (machine_state == "ready"
-                    && state.pending_agent_install_ticket(allocation_ref).is_some())) =>
-        {
-            state.spawn_acquired_machine_install_watcher(
-                allocation_ref.clone(),
-                machine_state.clone(),
-                profile.api_url.clone(),
-                profile.account_id.clone(),
-                credential.to_string(),
-            );
+                    && state.pending_agent_install_ticket(allocation_ref).is_some())
+            {
+                state.spawn_acquired_machine_install_watcher(
+                    allocation_ref.clone(),
+                    machine_state.clone(),
+                    profile.api_url.clone(),
+                    profile.account_id.clone(),
+                    credential.to_string(),
+                );
+            }
         }
         (ControlPlaneResponse::Machines { machines, .. }, ControlPlaneRequest::List {}) => {
             state.watch_awaiting_machines(
                 machines,
+                &machine_row_request_ids,
                 &profile.api_url,
                 &profile.account_id,
                 credential,

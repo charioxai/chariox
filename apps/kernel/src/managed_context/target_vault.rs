@@ -80,9 +80,7 @@ pub(crate) fn seed_vault_owned_by_context(config: &DaemonConfig, context_id: &st
     }
     let vault_path = crate::secret::normalize_vault_path(std::path::PathBuf::from(&vault.path));
     let marker = seed_vault_marker_path(&vault_path);
-    std::fs::read_to_string(&marker)
-        .map(|stored| stored.trim() == context_id)
-        .unwrap_or(false)
+    crate::secret::vault_owned_by_seed(&vault_path, &marker, context_id)
 }
 
 fn seed_vault_marker_path(vault_path: &std::path::Path) -> std::path::PathBuf {

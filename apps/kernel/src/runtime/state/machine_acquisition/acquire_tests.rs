@@ -615,3 +615,296 @@ async fn acquire_from_room_drives_vault_unlock_card_and_exports_with_room_carry_
     assert!(guard.still_unlocked());
     crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
 }
+
+#[tokio::test]
+async fn concurrent_without_asking_acquire_with_same_request_id_never_bypasses_locked_vault_preflight()
+{
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = Some(true);
+    config.user_config.agents.offload_max_machines = Some(2);
+    state.owned.config_projection.update(config);
+
+    let (vault_path, _vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let session_id = runs[0].session_id().to_string();
+    let agent_id = runs[0].agent_instance_id().unwrap().to_string();
+    let grant = state.insert_access_grant_for_test(&session_id);
+
+    let request = rent("req-concurrent-locked", Some("small"), Some("south"));
+    let mut first_cmd = rental_command(&request, Some(&grant));
+    first_cmd.session_id = Some(session_id.clone());
+    first_cmd.agent_id = Some(agent_id.clone());
+
+    let asking = state.clone();
+    let first_req = request.clone();
+    let first_task = tokio::spawn(async move {
+        let router = asking.job_router.as_ref().unwrap();
+        crate::runtime::control_plane::execute_acquire(
+            &asking.owned.config_projection.snapshot(),
+            &asking,
+            &first_cmd,
+            router.kernel_gateway(),
+            &first_req,
+        )
+        .await
+    });
+
+    let _card = wait_for_vault_unlock_card(&state, &session_id, &agent_id).await;
+    assert!(service.acquires.lock().unwrap().is_empty());
+
+    // A concurrent acquire carrying the same request_id while the first attempt is still waiting on
+    // Vault unlock must NOT treat the without-asking ledger hit as an accepted Cloud replay.
+    let second_error = acquisition(&state, request, Some(&grant))
+        .await
+        .expect_err("concurrent acquire with locked Vault must fail preflight instead of posting");
+    assert!(
+        second_error.to_string().contains("Vault") || second_error.to_string().contains("vault"),
+        "expected Vault refusal, got: {second_error}"
+    );
+    assert!(
+        service.acquires.lock().unwrap().is_empty(),
+        "concurrent without-asking retry must never post a billable Cloud acquire while Vault is locked"
+    );
+
+    first_task.abort();
+    let _ = first_task.await;
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
+}
+
+#[tokio::test]
+async fn prior_posting_lost_before_cloud_receives_it_still_runs_locked_vault_preflight() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, _vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let session_id = runs[0].session_id().to_string();
+    let grant = state.insert_access_grant_for_test(&session_id);
+
+    // Derive the exact owner-scoped Cloud request_id the kernel uses for "req-never-reached-cloud"
+    // and record a durable `posting` attempt whose HTTP request never reached Cloud (`List` is empty).
+    let derived_request_id = super::choice::service_request_id(
+        &state.owned.config_projection.snapshot().daemon_id,
+        &format!("owner:{}", state.kernel_owner_user_id()),
+        "req-never-reached-cloud",
+    );
+    state.record_agent_acquire_posting(
+        &derived_request_id,
+        Some(&session_id),
+        &format!("agent-acquire:{derived_request_id}"),
+        Some("small"),
+        Some("south"),
+    );
+
+    let request = rent("req-never-reached-cloud", Some("small"), Some("south"));
+    acquisition(&state, request, Some(&grant))
+        .await
+        .expect_err("a posting attempt absent from Cloud inventory must still pass Vault preflight");
+    assert!(
+        service.acquires.lock().unwrap().is_empty(),
+        "must not post a create-capable Cloud acquire when Cloud has no accepted allocation and Vault is locked"
+    );
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
+}
+
+#[tokio::test]
+async fn inventory_discovery_after_lost_response_and_restart_recovers_original_room_and_launch_id() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    service
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(super::tool_tests::Answer::LoseResponse);
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("unlock vault for initial attempt");
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let session_id = runs[0].session_id().to_string();
+    let grant = state.insert_access_grant_for_test(&session_id);
+
+    let request = rent("req-lost-room-recovery", Some("small"), Some("south"));
+    let mut command = rental_command(&request, Some(&grant));
+    command.session_id = Some(session_id.clone());
+    let router = state.job_router.as_ref().unwrap();
+    crate::runtime::control_plane::execute_acquire(
+        &state.owned.config_projection.snapshot(),
+        &state,
+        &command,
+        router.kernel_gateway(),
+        &request,
+    )
+    .await
+    .expect_err("lost HTTP response returns an error after Cloud commits allocation-1");
+    let derived_request_id = service.acquires.lock().unwrap()[0]["request_id"]
+        .as_str()
+        .expect("derived request_id")
+        .to_string();
+    assert!(
+        state.agent_install_binding("allocation-1").is_none(),
+        "allocation_ref was never received before the simulated restart"
+    );
+
+    // Lock the Vault and discover the allocation first via read-only `List {}` (carrying `request_id`)
+    // AND via read-only `Status` (`Get`), before any Acquire replay.
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("lock vault");
+    crate::secret::clear_vault_secret_process_cache().expect("clear cache");
+    let list_req = crate::local::ControlPlaneRequest::List {};
+    let list_cmd = KernelCommand::from_local_request_with_caller(
+        "list",
+        KernelCommandSource::LocalIpc,
+        KernelCaller {
+            caller_id: grant.clone(),
+            caller_kind: KernelCallerKind::LocalClient,
+            connection_class: Some(KernelConnectionClass::ExternalAgent),
+            ..KernelCaller::default()
+        },
+        None,
+        None,
+        &LocalDaemonRequest::ControlPlane(list_req.clone()),
+    );
+    let listed = crate::runtime::control_plane::execute(
+        &state.owned.config_projection.snapshot(),
+        &state,
+        &list_cmd,
+        router.kernel_gateway(),
+        &list_req,
+    )
+    .await
+    .expect("read-only List discovery succeeds when Cloud includes request_id");
+    assert!(
+        !serde_json::to_string(&listed)
+            .expect("serialize LocalDaemonResponse")
+            .contains(&derived_request_id),
+        "internal Cloud request_id must be stripped before LocalDaemonResponse"
+    );
+    let list_binding = state
+        .agent_install_binding("allocation-1")
+        .expect("List discovery must recover the acquiring Room and launch_id from durable acquire history");
+    assert_eq!(
+        list_binding.context.session_id.as_deref(),
+        Some(session_id.as_str())
+    );
+    assert_eq!(
+        list_binding.context.launch_id.as_deref(),
+        Some(format!("agent-acquire:{derived_request_id}").as_str())
+    );
+
+    // Clear the binding again and verify read-only Status (`Get`) also recovers the exact Room + launch_id.
+    state.forget_agent_install("allocation-1");
+    assert!(state.agent_install_binding("allocation-1").is_none());
+    let status = acquisition(
+        &state,
+        MachineAcquisitionRequest::Status {
+            allocation_ref: "allocation-1".into(),
+        },
+        Some(&grant),
+    )
+    .await
+    .expect("read-only status discovery succeeds with locked Vault");
+    assert_eq!(allocation_ref(&status), "allocation-1");
+
+    let binding = state
+        .agent_install_binding("allocation-1")
+        .expect("Get discovery must recover the acquiring Room and launch_id from durable acquire history");
+    assert_eq!(
+        binding.context.session_id.as_deref(),
+        Some(session_id.as_str())
+    );
+    assert_eq!(
+        binding.context.launch_id.as_deref(),
+        Some(format!("agent-acquire:{derived_request_id}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn acquire_replay_from_different_room_preserves_original_acquiring_room() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("unlock vault");
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let room_1 = runs[0].session_id().to_string();
+    let grant = state.insert_access_grant_for_test(&room_1);
+    let (session_2, _agent_2) = state
+        .with_app_side_effect({
+            let req = workspace.session_request();
+            move |app| crate::app::KernelSessionService::new(app).create_session(req)
+        })
+        .await
+        .expect("create second room");
+    let room_2 = session_2.id().to_string();
+    assert_ne!(room_1, room_2);
+
+    let request = rent("req-preserve-room", Some("small"), Some("south"));
+    let mut cmd_room_1 = rental_command(&request, Some(&grant));
+    cmd_room_1.session_id = Some(room_1.clone());
+    let router = state.job_router.as_ref().unwrap();
+    let LocalDaemonResponse::MachineAcquisition { result: first } =
+        crate::runtime::control_plane::execute_acquire(
+            &state.owned.config_projection.snapshot(),
+            &state,
+            &cmd_room_1,
+            router.kernel_gateway(),
+            &request,
+        )
+        .await
+        .expect("initial acquire in room 1")
+    else {
+        panic!("expected machine acquisition");
+    };
+    assert_eq!(allocation_ref(&first), "allocation-1");
+
+    // Lock Vault and replay the accepted request_id from a different real Room.
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("lock vault");
+    crate::secret::clear_vault_secret_process_cache().expect("clear cache");
+    let mut cmd_room_2 = rental_command(&request, Some(&grant));
+    cmd_room_2.session_id = Some(room_2);
+    let LocalDaemonResponse::MachineAcquisition { result: second } =
+        crate::runtime::control_plane::execute_acquire(
+            &state.owned.config_projection.snapshot(),
+            &state,
+            &cmd_room_2,
+            router.kernel_gateway(),
+            &request,
+        )
+        .await
+        .expect("accepted replay from another room succeeds with locked Vault")
+    else {
+        panic!("expected machine acquisition");
+    };
+    assert_eq!(allocation_ref(&second), "allocation-1");
+
+    let binding = state
+        .agent_install_binding("allocation-1")
+        .expect("install binding retained");
+    assert_eq!(
+        binding.context.session_id.as_deref(),
+        Some(room_1.as_str()),
+        "replay from another Room must not overwrite the original acquiring Room"
+    );
+}

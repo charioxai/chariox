@@ -38,7 +38,7 @@ pub use vault::{
     chariox_vault_single_use_unlocked, clear_all_chariox_encrypted_vault_unlocks,
     create_or_reopen_vault_from_key_seed_marked, create_vault_from_key_seed,
     export_transferred_vault_snapshot, export_vault_key_seed, finish_seed_vault_ownership,
-    rollback_seed_owned_vault, SeedVaultImportOutcome,
+    rollback_seed_owned_vault, vault_owned_by_seed, SeedVaultImportOutcome,
     extend_chariox_encrypted_vault, install_transferred_vault_snapshot,
     is_chariox_vault_locked_error, lock_chariox_encrypted_vault, restore_transferred_vault_unlock,
     sync_chariox_encrypted_vault, unlock_chariox_encrypted_vault,

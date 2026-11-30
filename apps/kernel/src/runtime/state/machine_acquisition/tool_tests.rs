@@ -183,6 +183,7 @@ pub(super) async fn service(
                         }
                         (Some(Answer::AcceptLater { arrived, release }), _) => {
                             let (_, _, allocation_ref) = commit(&mut accepted);
+                            let req_id = id.clone();
                             tokio::spawn(async move {
                                 arrived.notify_one();
                                 release.notified().await;
@@ -190,7 +191,7 @@ pub(super) async fn service(
                                     socket,
                                     "200 OK",
                                     serde_json::json!({"kind":"machine","revision":1,"available_actions":[],
-                                        "allocation_ref":allocation_ref,"state":"creating","kernel_target":null,
+                                        "allocation_ref":allocation_ref,"request_id":req_id,"state":"creating","kernel_target":null,
                                         "access_state":"pending","access_reason":null}),
                                 )
                                 .await;
@@ -224,7 +225,7 @@ pub(super) async fn service(
                             (
                                 "200 OK",
                                 serde_json::json!({"kind":"machine","revision":1,"available_actions":[],
-                                    "allocation_ref":allocation_ref,"state":"creating","kernel_target":null,
+                                    "allocation_ref":allocation_ref,"request_id":id,"state":"creating","kernel_target":null,
                                     "access_state":"pending","access_reason":null}),
                             )
                         }
@@ -237,17 +238,20 @@ pub(super) async fn service(
                 "list" => (
                     "200 OK",
                     serde_json::json!({"kind":"machines","saved_states":[],
-                        "machines": accepted.values()
-                            .filter(|(_, _, id)| !released.contains(id))
-                            .map(|(_, _, id)| serde_json::json!({
-                                "allocation_ref":id,"name":id,"state":"ready","revision":1,
+                        "machines": accepted.iter()
+                            .filter(|(_, (_, _, id))| !released.contains(id))
+                            .map(|(req_id, (_, _, id))| serde_json::json!({
+                                "allocation_ref":id,"request_id":req_id,"name":id,"state":"ready","revision":1,
                                 "since":"2026-11-19T00:00:00Z","kernel_id":null,"machine_id":null,
                                 "available_actions":["stop","release"]}))
                             .collect::<Vec<_>>()}),
                 ),
                 "get" | "release" => {
                     let allocation_ref = request["allocation_ref"].as_str().unwrap();
-                    assert!(accepted.values().any(|(_, _, id)| id == allocation_ref));
+                    let req_id = accepted
+                        .iter()
+                        .find_map(|(req_id, (_, _, id))| (id == allocation_ref).then(|| req_id.clone()))
+                        .expect("known allocation_ref");
                     if request["action"] == "release" {
                         assert_eq!(request["expected_revision"], 1);
                         released.insert(allocation_ref.to_owned());
@@ -265,7 +269,7 @@ pub(super) async fn service(
                     (
                         "200 OK",
                         serde_json::json!({"kind":"machine","revision":revision,"available_actions":actions,
-                            "allocation_ref":allocation_ref,"state":state,"kernel_target":target,
+                            "allocation_ref":allocation_ref,"request_id":req_id,"state":state,"kernel_target":target,
                             "access_state":"pending","access_reason":null}),
                     )
                 }

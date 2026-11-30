@@ -173,6 +173,47 @@ impl KernelRuntimeState {
         self.persist_install_binding(allocation_ref, Some(&context), existing_ticket.as_ref());
     }
 
+    /// Binds an allocation to its acquiring Room and launch_id while preserving any existing
+    /// allocation binding or original `request_id` posting record so neither a Get/List discovery
+    /// after a lost response nor a replay from another Room loses the original acquiring Room.
+    pub(crate) fn recover_agent_install_context(
+        &self,
+        allocation_ref: &str,
+        request_id: Option<&str>,
+        fallback_session_id: Option<&str>,
+    ) {
+        let prior_acquire = request_id.and_then(|id| self.prior_agent_acquire_attempt(id));
+        if let Some(req_id) = request_id.filter(|_| prior_acquire.is_some()) {
+            self.record_agent_acquire_accepted(req_id, allocation_ref);
+        }
+        let existing = self
+            .agent_install_binding(allocation_ref)
+            .map(|binding| binding.context);
+        let session_id = existing
+            .as_ref()
+            .and_then(|ctx| ctx.session_id.clone())
+            .or_else(|| prior_acquire.as_ref().and_then(|item| item.session_id.clone()))
+            .or_else(|| fallback_session_id.map(str::to_string));
+        let launch_id = existing
+            .as_ref()
+            .and_then(|ctx| ctx.launch_id.clone())
+            .or_else(|| prior_acquire.as_ref().map(|item| item.launch_id.clone()))
+            .or_else(|| {
+                fallback_session_id
+                    .and(request_id)
+                    .map(|id| format!("agent-acquire:{id}"))
+            });
+        if session_id.is_some() || launch_id.is_some() {
+            self.record_agent_install_context(
+                allocation_ref,
+                AgentInstallContext {
+                    session_id,
+                    launch_id,
+                },
+            );
+        }
+    }
+
     pub(crate) fn record_agent_install_ticket(
         &self,
         allocation_ref: &str,

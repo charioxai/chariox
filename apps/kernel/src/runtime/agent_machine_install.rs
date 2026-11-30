@@ -189,11 +189,15 @@ impl KernelRuntimeState {
     pub(crate) fn watch_awaiting_machines(
         &self,
         machines: &[ControlPlaneMachineRow],
+        request_ids: &std::collections::HashMap<String, String>,
         api_url: &str,
         account_id: &str,
         credential: &str,
     ) {
         for row in machines {
+            if let Some(req_id) = request_ids.get(&row.allocation_ref) {
+                self.recover_agent_install_context(&row.allocation_ref, Some(req_id.as_str()), None);
+            }
             let needs_ready_recovery = row.state == READY_STATE
                 && self
                     .pending_agent_install_ticket(&row.allocation_ref)
@@ -484,16 +488,16 @@ async fn fetch_machine_state(
     credential: &str,
     allocation_ref: &str,
 ) -> Result<Option<(String, Option<String>)>, DaemonError> {
-    let fetched = crate::runtime::cloud_api_client::post_cloud_json::<ControlPlaneResponse>(
+    let fetched = crate::runtime::control_plane::post_cloud_control_plane(
         api_url.to_string(),
-        "/control-plane",
         serde_json::json!({
             "accountId": account_id,
             "kernelCredential": credential,
             "request": ControlPlaneRequest::Get { allocation_ref: allocation_ref.to_string() },
         }),
     )
-    .await?;
+    .await?
+    .response;
     match fetched {
         ControlPlaneResponse::Machine { state, purpose, .. } => Ok(Some((state, purpose))),
         _ => Ok(None),

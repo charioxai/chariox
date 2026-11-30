@@ -195,9 +195,100 @@ pub enum SeedVaultImportOutcome {
     PreExisting,
 }
 
-/// Atomically checks Vault absence, records seed ownership (`owner_id`) in `marker_path`,
-/// publishes the new empty Vault under `seed`, and unlocks it — all while holding the Vault write
-/// lock. Never overwrites or deletes a Vault whose publication `owner_id` does not own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SeedVaultOwnershipMarker {
+    owner_id: String,
+    kdf: VaultKdfConfig,
+}
+
+fn read_seed_ownership_marker(marker_path: &Path) -> Option<SeedVaultOwnershipMarker> {
+    let raw = fs::read_to_string(marker_path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_seed_ownership_marker(
+    marker_path: &Path,
+    marker: &SeedVaultOwnershipMarker,
+) -> Result<(), DaemonError> {
+    if let Some(parent) = marker_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            secret_error(format!(
+                "failed to prepare Chariox vault marker directory `{}`: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    let bytes = serde_json::to_vec(marker).map_err(|error| {
+        secret_error(format!(
+            "failed to serialize Chariox vault seed ownership marker: {error}"
+        ))
+    })?;
+    let tmp_path = marker_path.with_extension(format!(
+        "tmp-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|error| {
+            secret_error(format!(
+                "failed to create Chariox vault seed ownership marker `{}`: {error}",
+                tmp_path.display()
+            ))
+        })?;
+    std::io::Write::write_all(&mut file, &bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| {
+            let _ = fs::remove_file(&tmp_path);
+            secret_error(format!(
+                "failed to write Chariox vault seed ownership marker `{}`: {error}",
+                marker_path.display()
+            ))
+        })?;
+    drop(file);
+    fs::rename(&tmp_path, marker_path).map_err(|error| {
+        let _ = fs::remove_file(&tmp_path);
+        secret_error(format!(
+            "failed to publish Chariox vault seed ownership marker `{}`: {error}",
+            marker_path.display()
+        ))
+    })?;
+    if let Some(parent) = marker_path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn vault_matches_kdf(path: &Path, expected_kdf: &VaultKdfConfig) -> bool {
+    read_vault_file(path)
+        .ok()
+        .is_some_and(|existing| existing.kdf == *expected_kdf)
+}
+
+/// Returns true ONLY when the durable ownership marker names `owner_id` AND the on-disk Vault
+/// file's KDF metadata (including its unique random salt) matches the seed published by that
+/// exact import. A stale marker left by a pre-rename crash never matches an owner-created Vault.
+pub fn vault_owned_by_seed(
+    path: impl AsRef<Path>,
+    marker_path: impl AsRef<Path>,
+    owner_id: &str,
+) -> bool {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
+    let Some(marker) = read_seed_ownership_marker(marker_path.as_ref()) else {
+        return false;
+    };
+    marker.owner_id == owner_id && vault_matches_kdf(&path, &marker.kdf)
+}
+
+/// Atomically checks Vault absence, records seed ownership (`owner_id` + `seed.kdf`) in
+/// `marker_path`, publishes the new empty Vault under `seed`, and unlocks it — all while holding
+/// the Vault write lock. Never overwrites or deletes a Vault whose publication `owner_id` does
+/// not own.
 pub fn create_or_reopen_vault_from_key_seed_marked(
     path: impl AsRef<Path>,
     marker_path: impl AsRef<Path>,
@@ -255,51 +346,50 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
             path.display()
         ))
     })? {
-        if fs::read_to_string(marker_path).ok().as_deref() == Some(owner_id) {
+        if read_seed_ownership_marker(marker_path)
+            .is_some_and(|marker| marker.owner_id == owner_id && marker.kdf == seed.kdf)
+        {
             let existing = read_vault_file(&path)?;
             validate_vault_file(&existing)?;
-            decrypt_vault_payload(&existing, key.as_ref())?;
-            let expires_at_ms = unlock_expiry_ms(lease, crate::session::unix_epoch_ms());
-            unlocked_vaults()
-                .lock()
-                .map_err(|error| {
-                    secret_error(format!("Chariox vault unlock state poisoned: {error}"))
-                })?
-                .insert(
-                    path,
-                    UnlockedVault {
-                        key,
-                        expires_at_ms,
-                        single_use: lease == VaultUnlockLease::SingleUse,
-                        held_by: None,
-                    },
-                );
-            return Ok(SeedVaultImportOutcome::ReusedOwnSeed);
+            if existing.kdf == seed.kdf && decrypt_vault_payload(&existing, key.as_ref()).is_ok() {
+                let expires_at_ms = unlock_expiry_ms(lease, crate::session::unix_epoch_ms());
+                unlocked_vaults()
+                    .lock()
+                    .map_err(|error| {
+                        secret_error(format!("Chariox vault unlock state poisoned: {error}"))
+                    })?
+                    .insert(
+                        path,
+                        UnlockedVault {
+                            key,
+                            expires_at_ms,
+                            single_use: lease == VaultUnlockLease::SingleUse,
+                            held_by: None,
+                        },
+                    );
+                return Ok(SeedVaultImportOutcome::ReusedOwnSeed);
+            }
         }
         return Ok(SeedVaultImportOutcome::PreExisting);
     }
 
-    if let Some(parent) = marker_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            secret_error(format!(
-                "failed to prepare Chariox vault marker directory `{}`: {error}",
-                parent.display()
-            ))
-        })?;
-    }
-    fs::write(marker_path, owner_id.as_bytes()).map_err(|error| {
-        secret_error(format!(
-            "failed to write Chariox vault seed ownership marker `{}`: {error}",
-            marker_path.display()
-        ))
-    })?;
+    let marker = SeedVaultOwnershipMarker {
+        owner_id: owner_id.to_string(),
+        kdf: seed.kdf.clone(),
+    };
+    write_seed_ownership_marker(marker_path, &marker)?;
     if let Err(error) = write_vault_file(
         &path,
         key.as_ref(),
         &VaultPlaintext::default(),
         seed.kdf.clone(),
     ) {
-        let _ = fs::remove_file(marker_path);
+        // Only drop the ownership marker if the Vault file was NOT published into place. If
+        // `write_vault_file` returned an error after `rename` (e.g. parent dir sync failure),
+        // keeping the marker preserves ownership so replay can reopen or rollback can remove it.
+        if !vault_matches_kdf(&path, &seed.kdf) {
+            let _ = fs::remove_file(marker_path);
+        }
         return Err(error);
     }
     let expires_at_ms = unlock_expiry_ms(lease, crate::session::unix_epoch_ms());
@@ -324,13 +414,15 @@ pub fn finish_seed_vault_ownership(marker_path: impl AsRef<Path>, owner_id: &str
         return;
     };
     let marker_path = marker_path.as_ref();
-    if fs::read_to_string(marker_path).ok().as_deref() == Some(owner_id) {
+    if read_seed_ownership_marker(marker_path).is_some_and(|marker| marker.owner_id == owner_id) {
         let _ = fs::remove_file(marker_path);
     }
 }
 
-/// Rolls back a seed-created Vault under the Vault write lock ONLY when `marker_path` proves
-/// `owner_id` owns its publication. Never touches an owner-created or other-import Vault.
+/// Rolls back a seed-created Vault under the Vault write lock ONLY when `marker_path` names
+/// `owner_id` AND the on-disk Vault file's KDF metadata matches the seed this import published.
+/// Never touches an owner-created or other-import Vault (even if an earlier crash left a stale
+/// marker before rename).
 pub fn rollback_seed_owned_vault(
     path: impl AsRef<Path>,
     marker_path: impl AsRef<Path>,
@@ -339,7 +431,25 @@ pub fn rollback_seed_owned_vault(
     let path = normalize_vault_path(path.as_ref().to_path_buf());
     let marker_path = marker_path.as_ref();
     let _write = vault_write_lock()?;
-    if fs::read_to_string(marker_path).ok().as_deref() != Some(owner_id) {
+    let Some(marker) = read_seed_ownership_marker(marker_path) else {
+        return Ok(false);
+    };
+    if marker.owner_id != owner_id {
+        return Ok(false);
+    }
+    if !path.try_exists().map_err(|error| {
+        secret_error(format!(
+            "failed to inspect Chariox vault `{}` during rollback: {error}",
+            path.display()
+        ))
+    })? {
+        let _ = fs::remove_file(marker_path);
+        return Ok(false);
+    }
+    if !vault_matches_kdf(&path, &marker.kdf) {
+        // Stale pre-rename marker: the Vault file on disk was created independently (different
+        // random KDF salt). Clean only the stale marker and leave the owner's Vault intact.
+        let _ = fs::remove_file(marker_path);
         return Ok(false);
     }
     unlocked_vaults()
@@ -347,19 +457,12 @@ pub fn rollback_seed_owned_vault(
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
         .remove(&path);
     crate::secret::clear_vault_secret_process_cache()?;
-    if path.try_exists().map_err(|error| {
+    fs::remove_file(&path).map_err(|error| {
         secret_error(format!(
-            "failed to inspect Chariox vault `{}` during rollback: {error}",
+            "failed to remove seed-created Chariox vault `{}`: {error}",
             path.display()
         ))
-    })? {
-        fs::remove_file(&path).map_err(|error| {
-            secret_error(format!(
-                "failed to remove seed-created Chariox vault `{}`: {error}",
-                path.display()
-            ))
-        })?;
-    }
+    })?;
     if marker_path.exists() {
         let _ = fs::remove_file(marker_path);
     }
@@ -511,6 +614,117 @@ mod tests {
         )
         .expect_err("refused");
         assert_eq!(fs::read(&target).unwrap(), before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn interruption_before_rename_never_deletes_owner_created_vault_during_rollback() {
+        let dir = scratch("pre-rename-crash");
+        let (source, target, marker) = (
+            dir.join("source.json"),
+            dir.join("target.json"),
+            dir.join("target.json.chariox-seed-import"),
+        );
+        light_vault(&source, "correct horse");
+        let source_private = relay_crypto::generate_private_key_base64();
+        let target_private = relay_crypto::generate_private_key_base64();
+        let target_public =
+            relay_crypto::public_key_from_private_key_base64(&target_private).unwrap();
+        let seed =
+            export_vault_key_seed(&source, "source", &source_private, "target", &target_public)
+                .expect("seal");
+
+        // Simulate crash right after writing the ownership marker and BEFORE Vault rename.
+        write_seed_ownership_marker(
+            &marker,
+            &SeedVaultOwnershipMarker {
+                owner_id: "ctx-interrupted".to_string(),
+                kdf: seed.kdf.clone(),
+            },
+        )
+        .unwrap();
+        assert!(!target.exists());
+
+        // Owner later creates their own Vault with the exact same passphrase (new random salt).
+        create_chariox_encrypted_vault_for_test(&target, "correct horse").unwrap();
+        let owner_bytes = fs::read(&target).unwrap();
+
+        assert!(
+            !vault_owned_by_seed(&target, &marker, "ctx-interrupted"),
+            "owner-created Vault with a fresh salt must not match stale seed marker"
+        );
+        let deleted = rollback_seed_owned_vault(&target, &marker, "ctx-interrupted").unwrap();
+        assert!(!deleted, "rollback must not delete owner-created Vault");
+        assert_eq!(fs::read(&target).unwrap(), owner_bytes);
+        assert!(!marker.exists(), "stale pre-rename marker is cleaned up");
+
+        // Re-running import must see PreExisting, never ReusedOwnSeed.
+        let outcome = create_or_reopen_vault_from_key_seed_marked(
+            &target,
+            &marker,
+            "ctx-interrupted",
+            &seed,
+            "target",
+            &target_private,
+            VaultUnlockLease::Operation,
+        )
+        .unwrap();
+        assert_eq!(outcome, SeedVaultImportOutcome::PreExisting);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn post_rename_published_vault_keeps_marker_for_reopen_and_rollback() {
+        let dir = scratch("post-rename-failure");
+        let (source, target, marker) = (
+            dir.join("source.json"),
+            dir.join("target.json"),
+            dir.join("target.json.chariox-seed-import"),
+        );
+        light_vault(&source, "correct horse");
+        let source_private = relay_crypto::generate_private_key_base64();
+        let target_private = relay_crypto::generate_private_key_base64();
+        let target_public =
+            relay_crypto::public_key_from_private_key_base64(&target_private).unwrap();
+        let seed =
+            export_vault_key_seed(&source, "source", &source_private, "target", &target_public)
+                .expect("seal");
+
+        // Publish marker and seed Vault file, then simulate a post-rename error + restart (locked).
+        let outcome = create_or_reopen_vault_from_key_seed_marked(
+            &target,
+            &marker,
+            "ctx-post-rename",
+            &seed,
+            "target",
+            &target_private,
+            VaultUnlockLease::Operation,
+        )
+        .unwrap();
+        assert_eq!(outcome, SeedVaultImportOutcome::CreatedByThisImport);
+        lock_chariox_encrypted_vault(&target).unwrap();
+
+        assert!(
+            vault_owned_by_seed(&target, &marker, "ctx-post-rename"),
+            "published seed Vault matches its marker across restart"
+        );
+        let reopened = create_or_reopen_vault_from_key_seed_marked(
+            &target,
+            &marker,
+            "ctx-post-rename",
+            &seed,
+            "target",
+            &target_private,
+            VaultUnlockLease::Operation,
+        )
+        .unwrap();
+        assert_eq!(reopened, SeedVaultImportOutcome::ReusedOwnSeed);
+
+        lock_chariox_encrypted_vault(&target).unwrap();
+        let deleted = rollback_seed_owned_vault(&target, &marker, "ctx-post-rename").unwrap();
+        assert!(deleted, "rollback deletes verified seed-published Vault");
+        assert!(!target.exists());
+        assert!(!marker.exists());
         let _ = fs::remove_dir_all(dir);
     }
 }
