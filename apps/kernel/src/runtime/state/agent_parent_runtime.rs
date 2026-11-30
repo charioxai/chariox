@@ -125,32 +125,39 @@ impl KernelRuntimeOwnedState {
             )
             .map_err(crate::runtime::room_tool_admission::denied)?;
         }
-        // Placing an agent under the parent it already has takes nobody new up: the Stop stays,
-        // unless a move there saved the handover and failed before finishing it.
-        let stopped = match request.parent_agent_id.as_deref() {
-            Some(parent) => self
-                .durable_state_store
-                .agent_tasks(Some(&request.session_id), Some(&request.agent_id))?
-                .pop()
-                .filter(|task| {
-                    task.stopped_by_owner()
-                        && (agent.parent_agent_id() != Some(parent) || task.handing_over())
-                }),
-            None => None,
-        };
-        let handed_over = match stopped {
-            Some(task) => match self.durable_state_store.agent_lifecycle(
-                crate::durable_state::agent_lifecycle::Operation::HandOverOwnerStop {
-                    task: task.task_id,
-                    revision: task.revision,
-                },
-            )? {
-                crate::durable_state::agent_lifecycle::Outcome::Task(task) => {
-                    Some((task.task_id, task.revision))
+        use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+        let newest = self
+            .durable_state_store
+            .agent_tasks(Some(&request.session_id), Some(&request.agent_id))?
+            .pop();
+        let handed_over = match (newest, request.parent_agent_id.as_deref()) {
+            // Placing an agent under the parent it already has takes nobody new up: the Stop
+            // stays, unless a move there saved the handover and failed before finishing it.
+            (Some(task), Some(parent))
+                if task.stopped_by_owner()
+                    && (agent.parent_agent_id() != Some(parent) || task.handing_over()) =>
+            {
+                match self
+                    .durable_state_store
+                    .agent_lifecycle(Operation::HandOverOwnerStop {
+                        task: task.task_id,
+                        revision: task.revision,
+                    })? {
+                    Outcome::Task(task) => Some((task.task_id, task.revision)),
+                    _ => None,
                 }
-                _ => None,
-            },
-            None => None,
+            }
+            // A root has no parent to take it up: the handover a move began ends here, and the
+            // Stop stays when that move finishes.
+            (Some(task), None) if task.handing_over() => {
+                self.durable_state_store
+                    .agent_lifecycle(Operation::KeepOwnerStop {
+                        task: task.task_id,
+                        revision: task.revision,
+                    })?;
+                None
+            }
+            _ => None,
         };
         let agent = self.agent_store.set_parent_agent(
             &request.agent_id,

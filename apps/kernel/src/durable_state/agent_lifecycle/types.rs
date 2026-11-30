@@ -754,6 +754,12 @@ pub(crate) enum Operation {
         task: String,
         revision: u64,
     },
+    /// The agent handed over became a root before the move finished: nobody takes it up, so
+    /// the handover ends and the owner's Stop stays. Only at the revision the placement saw.
+    KeepOwnerStop {
+        task: String,
+        revision: u64,
+    },
     /// The agent handed over got the new parent's limits; the parent takes it up as the owner's
     /// next prompt would: its messages run again. Only the handover the move saved, at the
     /// revision it saved: a later Stop stands.
