@@ -35,6 +35,17 @@ pub(crate) struct ProcessWitness {
 }
 
 impl ProcessWitness {
+    /// A child launched by a successful setsid, known only by its birth.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn session_leader(pid: u32, start: String) -> Self {
+        Self {
+            root: pid,
+            exclusive_session: Some(pid),
+            owned: BTreeMap::from([(pid, start)]),
+            marker: None,
+        }
+    }
+
     pub(crate) fn pid(&self) -> u32 {
         self.root
     }

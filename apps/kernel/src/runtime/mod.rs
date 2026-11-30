@@ -142,6 +142,8 @@ pub(crate) mod provider_account_portability;
 pub(crate) mod provider_auth_control;
 pub(crate) mod provider_capability_import;
 pub(crate) mod provider_catalog_control;
+#[cfg(target_os = "linux")]
+pub(crate) mod provider_exit_groups;
 pub mod provider_launch_executor;
 mod provider_login_input;
 mod provider_login_terminal;
