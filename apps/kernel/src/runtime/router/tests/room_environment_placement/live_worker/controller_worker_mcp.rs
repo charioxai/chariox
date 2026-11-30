@@ -3397,7 +3397,7 @@ async fn check_bound_room_popup_custom_replay(
         *retained.lock().unwrap() = Some((context, admitted));
         dispatch_json(
             &fixture.home,
-            json!({"RespondToInteraction":{"session_id":room,"interaction_id":card.id(),"choice_id":"reply","reply":"Route Ω"}}),
+            json!({"RespondToInteraction":{"session_id":room,"interaction_id":card.id(),"choice_id":"reply","custom_reply":"Route Ω"}}),
         )
         .await
         .unwrap();
