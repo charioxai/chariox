@@ -13,6 +13,6 @@ pub use handover::PtyHandover;
 pub(crate) use handover::ReaderGate;
 #[cfg(test)]
 pub(crate) use manager::PtyRetirementHold;
-pub(crate) use manager::{cleanup_retained_for_retry, PTY_TARGET_RETIRING};
+pub(crate) use manager::cleanup_retained_for_retry;
 pub use manager::{PtyAgent, PtyManager, PtyOutputChunk, PtyProcessState, PtySpawnRequest};
 pub(crate) use manager::{PtyInputWriter, PtyOutputSignal, PtyShutdownReaps};
