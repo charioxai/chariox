@@ -180,6 +180,7 @@ async fn native_cancel_composer_fixture(settles_before_abort: bool, successor_be
         }
         {
             let mut app = app.lock().await;
+            app.pty_mut().remove_process_retrying(run.id()).unwrap();
             crate::app::ProviderProcessTracker::new(&mut app)
                 .remove_run(run.id())
                 .unwrap();

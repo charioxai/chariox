@@ -99,7 +99,7 @@ fn native_output_pump_does_not_skip_context_preparation() {
         &run,
     );
     let marker = claude_native_marker(context);
-    app.pty.remove_process(run.id()).unwrap();
+    app.pty.remove_process_retrying(run.id()).unwrap();
     result.unwrap();
     retry.unwrap();
     assert!(

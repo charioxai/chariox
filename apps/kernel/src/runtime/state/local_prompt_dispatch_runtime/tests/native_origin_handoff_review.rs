@@ -211,7 +211,7 @@ async fn native_hook_context_case(steering: bool) {
         );
         let context = std::fs::read_to_string(response).unwrap();
         runtime
-            .with_app_side_effect(|app| app.pty_mut().remove_process(run.id()))
+            .with_app_side_effect(|app| app.pty_mut().remove_process_retrying(run.id()))
             .await
             .unwrap();
         assert!(
@@ -315,7 +315,7 @@ async fn native_hook_context_case(steering: bool) {
     let next = std::fs::read_to_string(root.path().join("hook-context-responses/native-next.txt"))
         .unwrap();
     runtime
-        .with_app_side_effect(|app| app.pty_mut().remove_process(run.id()))
+        .with_app_side_effect(|app| app.pty_mut().remove_process_retrying(run.id()))
         .await
         .unwrap();
     outcome.unwrap();

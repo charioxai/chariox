@@ -275,7 +275,11 @@ async fn kernel_access_terminal_input_rechecks_local_app_wait() {
         .dispatch_session_command(command, request)
         .await;
     let control_inputs = app.lock().await.terminal().input_records().len();
-    app.lock().await.pty_mut().remove_process(run.id()).unwrap();
+    app.lock()
+        .await
+        .pty_mut()
+        .remove_process_retrying(run.id())
+        .unwrap();
     assert_eq!(inputs, 0, "revoked input was recorded/enqueued");
     assert!(result
         .unwrap_err()

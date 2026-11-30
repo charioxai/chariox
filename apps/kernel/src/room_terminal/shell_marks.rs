@@ -347,7 +347,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            pty.remove_process("hooks").unwrap();
+            pty.remove_process_retrying("hooks").unwrap();
             std::fs::remove_dir_all(&root).unwrap();
             assert!(
                 String::from_utf8_lossy(&output).contains("profile-loaded"),
