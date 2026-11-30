@@ -67,6 +67,7 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     let watched = parts(&mut document, "watched", &mut unreadable, watched_part);
     let local_jobs = parts(&mut document, "local_jobs", &mut unreadable, local_job_part);
     let admission = parts(&mut document, "admission", &mut unreadable, no_part);
+    let agent_covered = covers(&mut document, &mut unreadable);
     // What is left is the document's own: descriptors and listeners.
     let mut handover: Handover = serde_json::from_value(document).map_err(|e| e.to_string())?;
     handover.user_domain = user_domain;
@@ -77,6 +78,7 @@ pub(super) fn read_handover(body: &[u8]) -> Result<ReadHandover, String> {
     handover.watched = watched;
     handover.local_jobs = local_jobs;
     handover.admission = admission;
+    handover.agent_covered = agent_covered;
     Ok(ReadHandover {
         handover,
         unreadable,
@@ -113,6 +115,49 @@ fn parts<T: DeserializeOwned>(
                 });
                 None
             }
+        })
+        .collect()
+}
+
+/// The covers of the owner's agents' background commands, each read on its own: a cover that
+/// cannot be read leaves its command without the agent's access, the safe side, and nothing else
+/// of the handover. A covered command is no child of the kernel's, so it names nothing to end.
+fn covers(document: &mut Value, unreadable: &mut Vec<Unreadable>) -> super::AgentCovered {
+    let mut unread = |name: &str, reason: String| {
+        unreadable.push(Unreadable {
+            part: "agent_covered",
+            name: name.to_string(),
+            reason,
+            pids: Vec::new(),
+            fds: Vec::new(),
+        })
+    };
+    let runs = match document
+        .as_object_mut()
+        .and_then(|fields| fields.remove("agent_covered"))
+    {
+        None => return super::AgentCovered::new(),
+        Some(Value::Object(runs)) => runs,
+        Some(other) => {
+            unread("", format!("covers that are no map: {other}"));
+            return super::AgentCovered::new();
+        }
+    };
+    runs.into_iter()
+        .filter_map(|(run_id, processes)| {
+            let Value::Array(processes) = processes else {
+                unread(&run_id, format!("covers that are no list: {processes}"));
+                return None;
+            };
+            let processes: Vec<_> = processes
+                .into_iter()
+                .filter_map(|process| {
+                    serde_json::from_value(process)
+                        .map_err(|error| unread(&run_id, error.to_string()))
+                        .ok()
+                })
+                .collect();
+            (!processes.is_empty()).then_some((run_id, processes))
         })
         .collect()
 }
@@ -591,5 +636,37 @@ mod tests {
         let _ = running.kill();
         let _ = running.wait();
         assert_eq!(restored, BTreeMap::from([(adopted, vec![live])]));
+    }
+
+    /// Row 776: a cover the next program cannot read is left out on its own; the agent turns,
+    /// terminals and jobs of the handover, and the run's other covers, are still taken over.
+    #[test]
+    fn an_unreadable_cover_leaves_the_rest_of_the_handover_readable() {
+        let (_, body) = previous_release_documents().remove(0);
+        let mut document = json(&body);
+        let providers = document["providers"].as_array().unwrap().len();
+        let run_id = document["providers"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let readable = crate::runtime::kernel_access::process::inspect(std::process::id())
+            .unwrap()
+            .0;
+        document["agent_covered"] = serde_json::json!({
+            run_id.clone(): [{"pid": "not a pid"}, serde_json::to_value(&readable).unwrap()],
+        });
+
+        let read = read_handover(&serde_json::to_vec(&document).unwrap())
+            .expect("an unreadable cover fails the whole handover");
+
+        assert_eq!(read.handover.providers.len(), providers);
+        assert_eq!(
+            read.handover.agent_covered,
+            std::collections::BTreeMap::from([(run_id.clone(), vec![readable])])
+        );
+        assert!(read
+            .unreadable
+            .iter()
+            .any(|part| part.part == "agent_covered" && part.name == run_id));
     }
 }
