@@ -219,6 +219,48 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
     });
 }
 
+/// Runs a turn of `peer` on `b` that answers, and ends it as a provider settlement does.
+async fn end_peer_turn_with_answer(b: &Kernel, peer: &str) {
+    let (_, prompt_id) = running_turn(&mut *b.app.lock().await, &b.room, peer);
+    let run = b
+        .router
+        .runtime_state
+        .agent_turn_run_for_tests(&b.room, peer)
+        .unwrap();
+    let mut prompt = crate::history::SessionHistoryEntry::user_prompt(
+        &b.room,
+        &prompt_id,
+        peer,
+        "install Chrome",
+    );
+    prompt.merge_key = Some(format!("prompt:{prompt_id}"));
+    let output = crate::history::SessionHistoryEntry::provider_output(
+        &b.room,
+        &run,
+        Some(peer),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        None,
+        "Installed google-chrome-stable 158; the installer exited 0.",
+    );
+    for entry in [prompt, output] {
+        b.router
+            .operational_history_store
+            .append_transcript(&entry, Default::default())
+            .unwrap();
+    }
+    b.router
+        .runtime_state
+        .end_agent_turn_for_tests(&b.room, peer, false)
+        .await
+        .unwrap();
+}
+
+fn carries_the_answer(event: &InboxEvent) -> bool {
+    event.payload["public_answer"]["excerpt"]
+        .as_str()
+        .is_some_and(|excerpt| excerpt.contains("the installer exited 0"))
+}
+
 /// Row 812: an agent that created a peer on another kernel hears its turn end with the peer's
 /// final answer, the same one the peer's kernel records, as a parent hears its child's.
 #[test]
@@ -241,49 +283,11 @@ fn a_peer_created_on_another_kernel_ends_with_its_answer_for_its_creator() {
             .as_str()
             .unwrap_or_else(|| panic!("{spawned}"))
             .to_owned();
-        let (_, prompt_id) = running_turn(&mut *b.app.lock().await, &b.room, &peer);
-        let run = b
-            .router
-            .runtime_state
-            .agent_turn_run_for_tests(&b.room, &peer)
-            .unwrap();
-        let mut prompt = crate::history::SessionHistoryEntry::user_prompt(
-            &b.room,
-            &prompt_id,
-            &peer,
-            "install Chrome",
-        );
-        prompt.merge_key = Some(format!("prompt:{prompt_id}"));
-        let output = crate::history::SessionHistoryEntry::provider_output(
-            &b.room,
-            &run,
-            Some(&peer),
-            crate::terminal::TerminalOutputKind::ProviderOutput,
-            None,
-            "Installed google-chrome-stable 158; the installer exited 0.",
-        );
-        for entry in [prompt, output] {
-            b.router
-                .operational_history_store
-                .append_transcript(&entry, Default::default())
-                .unwrap();
-        }
-
-        b.router
-            .runtime_state
-            .end_agent_turn_for_tests(&b.room, &peer, false)
-            .await
-            .unwrap();
+        end_peer_turn_with_answer(&b, &peer).await;
         let events = a.peer_events_after_delivery(1).await;
         assert_eq!(events.len(), 1, "{events:?}");
         let answer = &events[0].payload["public_answer"];
-        assert!(
-            answer["excerpt"]
-                .as_str()
-                .is_some_and(|excerpt| excerpt.contains("the installer exited 0")),
-            "{:?}",
-            events[0]
-        );
+        assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
         let store = b.app.lock().await;
         let task = store
             .durable_state_store()
@@ -301,6 +305,72 @@ fn a_peer_created_on_another_kernel_ends_with_its_answer_for_its_creator() {
             .unwrap();
         assert_eq!(Some(answer), own.as_ref(), "the same answer as on B");
         drop(store);
+        unlink(&[&a, &b]);
+    });
+}
+
+/// Review 1869: the creator follows its peer again from a later turn while the spawn's follow
+/// still holds. Both of its tasks hear the same end in one receipt, with the answer.
+#[test]
+fn a_creator_that_follows_its_peer_again_from_a_later_turn_hears_its_end_once_with_the_answer() {
+    run_peer_test("peer-follow-creator-again", || async {
+        let (mut a, b) = two_kernels(
+            "peer-follow-creator-again",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        let first_task = with_task(&a).await;
+        let spawned = a
+            .command(format!(
+                "agent spawn installer --room {} --kernel {}",
+                b.room, b.name
+            ))
+            .await
+            .expect("a followed peer spawns on the other kernel");
+        let spawn_follow = spawned["follow_registration_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{spawned}"))
+            .to_owned();
+        let peer = spawned["response"]["spawned"]["agent"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        a.end_turn(false).await;
+
+        (a.token, a.prompt) = running_turn(&mut *a.app.lock().await, &a.room, a.agent.id());
+        let later_task = with_task(&a).await;
+        a.subscribe(
+            &later_task,
+            serde_json::json!({"source_id": peer, "room": b.room, "kernel": b.name}),
+        )
+        .await
+        .expect("the later turn follows the same peer");
+        let held = a
+            .app
+            .lock()
+            .await
+            .durable_state_store()
+            .agent_registration(&spawn_follow)
+            .unwrap()
+            .unwrap();
+        assert!(held.live, "the spawn's follow still holds: {held:?}");
+
+        end_peer_turn_with_answer(&b, &peer).await;
+        let events = a.peer_events_after_delivery(1).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
+        let tasks = events[0].payload["task_ids"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for task in [&first_task, &later_task] {
+            assert!(
+                tasks.iter().any(|id| id == task.as_str()),
+                "{task} heard it: {:?}",
+                events[0]
+            );
+        }
+        assert!(b.outbox_drained().await, "A took both deliveries");
         unlink(&[&a, &b]);
     });
 }

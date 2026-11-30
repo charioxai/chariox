@@ -34,24 +34,41 @@ pub(crate) fn spawn_follow_id(request_id: &str, task: &str) -> String {
     format!("follow-{hex}")
 }
 
-/// Whether `registration` is the follow `task`'s agent took when it created that peer on another
+/// Whether `agent` of `room` hears the ends of `source` as the agent that created that peer on
+/// another kernel: one of its live follows of it is the one its spawn took. All its tasks then
+/// hear the same end alike, so they share one receipt.
+pub(super) fn hears_as_creator(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+    source: &str,
+) -> Result<bool, DaemonError> {
+    for registration in super::peer_follows::held_by(tx, room, agent)? {
+        if registration.source_id == source && is_creator_follow(tx, agent, &registration)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `registration` is the follow `agent` took when it created that peer on another
 /// kernel: such a peer reports its end with its answer, as a child does.
 pub(super) fn is_creator_follow(
     tx: &Transaction<'_>,
-    task: &AgentTaskExecution,
+    agent: &str,
     registration: &Registration,
 ) -> Result<bool, DaemonError> {
     let mut q = tx
         .prepare("SELECT peer FROM created_peers WHERE creator_agent=?1 AND kernel<>''")
         .map_err(sql)?;
     let requests = q
-        .query_map(params![task.agent_id], |r| r.get::<_, String>(0))
+        .query_map(params![agent], |r| r.get::<_, String>(0))
         .map_err(sql)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql)?;
     Ok(requests
         .iter()
-        .any(|request| spawn_follow_id(request, &task.task_id) == registration.id))
+        .any(|request| spawn_follow_id(request, &registration.task_id) == registration.id))
 }
 
 pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {

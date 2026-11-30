@@ -192,7 +192,16 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 .1
                 .map(|v| decode::<serde_json::Value>(&v))
                 .transpose()?;
-            for mut t in source_tasks(tx, &room, &source)? {
+            let tasks = source_tasks(tx, &room, &source)?;
+            // One receipt per recipient: how an agent hears this end is chosen before any of its
+            // tasks' follows change below, so all of them write the same receipt.
+            let mut creators = std::collections::BTreeSet::new();
+            for t in &tasks {
+                if super::created_peers::hears_as_creator(tx, &t.room_id, &t.agent_id, &source)? {
+                    creators.insert((t.room_id.clone(), t.agent_id.clone()));
+                }
+            }
+            for mut t in tasks {
                 let held = registrations(tx, &t.task_id);
                 // A finished task is done with its sources, unless it still follows this peer or
                 // ended while this source was running.
@@ -252,16 +261,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 let obligations_changed = changed;
                 let mut peers_ended = false;
-                let mut creator_ended = false;
                 for mut reg in registrations {
                     if reg.source_id == source
                         && reg.live
                         && !(success && super::delegation::unbound(&t, &reg))
                     {
                         peers_ended |= reg.peer;
-                        creator_ended |= reg.peer
-                            && super::transitions::heard_by(tx, &t, &reg)?
-                                == super::transitions::EndHeardBy::Creator;
                         if !super::peer_follows::outlives(tx, &reg, &id)? {
                             reg.live = false;
                             tx.execute(
@@ -289,10 +294,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         &id,
                         success,
                         &public_answer,
-                        match (peers_ended && !obligations_changed, creator_ended) {
-                            (false, _) => super::transitions::EndHeardBy::Waiter,
-                            (true, false) => super::transitions::EndHeardBy::Follower,
-                            (true, true) => super::transitions::EndHeardBy::Creator,
+                        if !peers_ended || obligations_changed {
+                            super::transitions::EndHeardBy::Waiter
+                        } else if creators.contains(&(t.room_id.clone(), t.agent_id.clone())) {
+                            super::transitions::EndHeardBy::Creator
+                        } else {
+                            super::transitions::EndHeardBy::Follower
                         },
                     );
                     let told = event(tx, e)?;

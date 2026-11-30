@@ -1075,8 +1075,9 @@ fn retain_question_wait(
     Ok(false)
 }
 
-/// How `task` hears the end of the source `registration` follows or waits on.
-pub(super) fn heard_by(
+/// How `task` hears the end of the source `registration` follows or waits on. A follow of a peer
+/// its agent created is heard as its creator hears it, whichever of its follows reports it.
+fn heard_by(
     tx: &Transaction<'_>,
     task: &AgentTaskExecution,
     registration: &Registration,
@@ -1085,7 +1086,14 @@ pub(super) fn heard_by(
         return Ok(EndHeardBy::Waiter);
     }
     Ok(
-        if super::created_peers::is_creator_follow(tx, task, registration)? {
+        if super::created_peers::is_creator_follow(tx, &task.agent_id, registration)?
+            || super::created_peers::hears_as_creator(
+                tx,
+                &task.room_id,
+                &task.agent_id,
+                &registration.source_id,
+            )?
+        {
             EndHeardBy::Creator
         } else {
             EndHeardBy::Follower
