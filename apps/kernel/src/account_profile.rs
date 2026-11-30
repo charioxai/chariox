@@ -76,6 +76,10 @@ thread_local! {
     static FAIL_ACCOUNT_PROFILE_REGISTRY_PARENT_SYNC_ONCE: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
+    /// Runs once on this thread while its next registry read guard is held, so a test can queue
+    /// a writer at exactly the point where a second read on the same thread would freeze.
+    static WHILE_REGISTRY_READ_HELD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Provider accounts belong to the person operating the home kernel. Local
@@ -4159,9 +4163,15 @@ impl ProviderAccountProfileRegistry {
     fn read_document(
         &self,
     ) -> Result<std::sync::RwLockReadGuard<'_, RegistryDocument>, DaemonError> {
-        self.document
+        let document = self
+            .document
             .read()
-            .map_err(|error| registry_error("read account profile registry", error.to_string()))
+            .map_err(|error| registry_error("read account profile registry", error.to_string()))?;
+        #[cfg(test)]
+        if let Some(while_held) = WHILE_REGISTRY_READ_HELD.with(|hook| hook.take()) {
+            while_held();
+        }
+        Ok(document)
     }
 
     fn write_document(
