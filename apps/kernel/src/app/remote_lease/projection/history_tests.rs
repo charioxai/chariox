@@ -984,9 +984,28 @@ fn acknowledged_accounting_failure_repairs_settled_home_usage_without_output_or_
         )
         .unwrap()
         .is_none());
-    RemoteLeaseRuntime::new(&mut worker)
-        .destroy_leased_agent(&leased.id)
-        .unwrap();
+    // Physical descendant settlement is nonblocking and retains this exact lease for retry.
+    // Use the same cleanup bound/cadence as the PTY provider-restart fixture.
+    let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match RemoteLeaseRuntime::new(&mut worker).destroy_leased_agent(&leased.id) {
+            Ok(()) => break,
+            Err(crate::error::DaemonError::AgentWorkerCleanup { agent_id, source })
+                if agent_id == leased.id
+                    && matches!(source.as_ref(), crate::error::DaemonError::PtyCleanup {
+                        provider_run_id, message
+                    } if provider_run_id == &run_id
+                        && message == "provider descendants have not exited; ownership retained for retry")
+                    && std::time::Instant::now() < cleanup_deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => panic!("the exact leased worker cleanup must complete: {result:?}"),
+        }
+    }
+    assert!(RemoteLeaseRuntime::new(&mut worker)
+        .leased_agent_snapshot_for_test(&leased.id)
+        .is_none());
 }
 
 #[test]

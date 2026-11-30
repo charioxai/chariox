@@ -298,7 +298,7 @@ async fn a_worker_that_times_out_is_told_again_and_does_not_hold_back_the_others
     let started = std::time::Instant::now();
     let state = &home.state;
     let sweep = async {
-        state.sweep_agent_wakes(now).await?;
+        state.spawn_wake_deadman_check(now);
         tokio::time::timeout(std::time::Duration::from_secs(9), async {
             while state
                 .owned
@@ -313,7 +313,6 @@ async fn a_worker_that_times_out_is_told_again_and_does_not_hold_back_the_others
         })
         .await
         .expect("deadline upkeep should record the healthy worker's acknowledgement");
-        Ok::<(), DaemonError>(())
     };
     let answer_healthy = |request: &RelayPeerRequest| match request {
         RelayPeerRequest::SetLeasedAgentDeadline {
@@ -323,7 +322,7 @@ async fn a_worker_that_times_out_is_told_again_and_does_not_hold_back_the_others
         }),
         _ => None,
     };
-    home.rig.answer_while(sweep, answer_healthy).await.unwrap();
+    home.rig.answer_while(sweep, answer_healthy).await;
     assert!(
         started.elapsed() < std::time::Duration::from_secs(9),
         "one request timeout bounds the pass: {:?}",

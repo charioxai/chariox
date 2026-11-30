@@ -3049,6 +3049,10 @@ async fn check_bound_room_popup_gates(
                 .runtime_state
                 .dispatch_authenticated_runtime_tool_call(token, REQUEST_POPUP_TOOL, args)
                 .await;
+            assert!(
+                result.as_ref().is_ok_and(|reply| reply.ok),
+                "{gate}/{change} gated factory returned: {result:?}"
+            );
             completed_call.store(true, Ordering::SeqCst);
             result
         };
@@ -3069,7 +3073,9 @@ async fn check_bound_room_popup_gates(
                 }
             })
             .await
-            .expect("gated factory card admitted at home");
+            .unwrap_or_else(|_| {
+                panic!("{gate}/{change} gated factory card was not admitted at home")
+            });
             let original_view = original.view().unwrap();
             assert_eq!(original.card_type(), "popup_browser_region");
             assert_eq!(

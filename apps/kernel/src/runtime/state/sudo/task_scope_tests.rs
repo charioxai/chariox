@@ -429,21 +429,34 @@ async fn sudo_task_creates_a_same_workspace_session_without_another_passkey() {
         "new session must not inherit elevation"
     );
 
-    f.state
-        .revoke_sudo(Some("local"), Some(&window.entry_id), "explicit_revoke")
-        .unwrap();
+    assert_eq!(
+        f.state
+            .revoke_sudo(Some("local"), Some(&window.entry_id), "explicit_revoke")
+            .unwrap(),
+        1
+    );
+    assert!(f.state.sudo_window_bound(&window.entry_id).is_err());
+    // Use a fresh alias so a name conflict cannot satisfy the authority check.
+    let after_revoke =
+        crate::session::CreateSessionRequest::new(session.workspace_id(), session.worktree_id())
+            .with_alias("after-task-revoke");
     let denied = tokio::time::timeout(
         Duration::from_secs(5),
         f.router.dispatch_authenticated_runtime_tool_call(
             "sudo-fixture-bearer",
             "chariox_kernel_request",
-            serde_json::json!({"request":{"CreateSession": request}}),
+            serde_json::json!({"request":{"CreateSession": after_revoke}}),
         ),
     )
     .await
     .expect("revoked work must refuse immediately")
     .unwrap_err();
-    assert!(denied.to_string().contains("sudo"), "{denied}");
+    assert!(
+        matches!(&denied, DaemonError::LocalTransport { operation: "kernel access", message }
+            if message == "kernel_request needs the agent's own running turn"),
+        "{denied}"
+    );
+    eprintln!("the revoked turn's bearer was refused: {denied}");
     assert!(f.state.passkey_prompts_for("local").is_empty());
 }
 

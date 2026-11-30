@@ -8,9 +8,9 @@ const root = process.argv[2], modules = process.argv[3];
 const { KernelBrowserHost } = await import(pathToFileURL(path.join(modules, 'kernel-browser-host.mjs')).href);
 const { BrowserControllerStdioServer } = await import(pathToFileURL(path.join(modules, 'browser-controller.mjs')).href);
 appendFileSync(path.join(root, 'factory-pids.log'), `${process.pid} node-factory-fixture\n`);
-const host = new KernelBrowserHost(root), document = {};
+const host = new KernelBrowserHost(root), document = { elementFromPoint: () => node };
 const state = { document_id: 'doc', width: 800, height: 600, box: { left: 80, top: 90, right: 180, bottom: 140 } };
-const node = { isConnected: true, ownerDocument: document, innerText: '', getBoundingClientRect: () => state.box };
+const node = { isConnected: true, ownerDocument: document, localName: 'div', innerText: '', getBoundingClientRect: () => state.box };
 const tab = { tab_id: 'one', target_id: 'target', document_id: 'doc', url: 'https://example.com/card' };
 const connection = { subscribe: () => () => {}, async send(method, params) {
   if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame', loaderId: state.document_id } } };
