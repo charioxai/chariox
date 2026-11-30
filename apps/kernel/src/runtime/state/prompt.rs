@@ -518,9 +518,10 @@ impl KernelRuntimeOwnedState {
         // Held from the promotion through the submit (row 741): a planned reload that closed
         // admission would refuse the submit and the queued prompt would be cancelled. The prompt
         // waits for the reload's outcome instead: the next kernel starts it, or this one does when
-        // the reload opens admission again.
+        // the reload opens admission again. A reservation, so no gate lock is held across the
+        // provider calls below.
         #[cfg(unix)]
-        let _reload_admission = match crate::hot_reload::admit_provider_work() {
+        let _reload_admission = match self.provider_store.reserve_provider_work(&provider_run_id) {
             Ok(admission) => admission,
             Err(_) => {
                 let completion = self.finalize_local_completion_without_queued_advance(

@@ -590,6 +590,15 @@ impl ProviderProcessServiceStore {
         self.read().structured_prompt_io_in_flight(provider_run_id)
     }
 
+    /// Admission for provider work on `provider_run_id` that the caller registers next, after
+    /// provider calls of its own: see `ProviderRunActorMailbox::reserve_provider_work`.
+    pub(crate) fn reserve_provider_work(
+        &self,
+        provider_run_id: &str,
+    ) -> Result<crate::provider::run_actor::ReservedProviderWork, &'static str> {
+        self.read().reserve_provider_work(provider_run_id)
+    }
+
     pub fn record_run_activity(&self, run_id: &str) -> Result<(), DaemonError> {
         self.write().record_run_activity(run_id)
     }

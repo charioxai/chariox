@@ -8,6 +8,9 @@ pub(super) struct ProviderRunInFlightState {
     prompt_submissions: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
     output_polls: Arc<Mutex<BTreeSet<String>>>,
     plan_publications: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
+    // Per-run count of admitted work on its way to this mailbox (row 741): busy for a planned
+    // reload only, so readers of the prompt count above see nothing until it is queued.
+    reservations: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
 }
 
 impl ProviderRunInFlightState {
@@ -128,6 +131,37 @@ impl ProviderRunInFlightState {
             .lock()
             .expect("structured output poll set poisoned")
             .remove(run_id);
+    }
+
+    pub(super) fn mark_reserved(&self, run_id: String) {
+        *self
+            .reservations
+            .lock()
+            .expect("provider work reservation map poisoned")
+            .entry(run_id)
+            .or_default() += 1;
+    }
+
+    pub(super) fn clear_reserved(&self, run_id: &str) {
+        let mut runs = self
+            .reservations
+            .lock()
+            .expect("provider work reservation map poisoned");
+        if let Some(count) = runs.get_mut(run_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                runs.remove(run_id);
+            }
+        }
+    }
+
+    pub(super) fn reserved_runs(&self) -> Vec<String> {
+        self.reservations
+            .lock()
+            .expect("provider work reservation map poisoned")
+            .keys()
+            .cloned()
+            .collect()
     }
 }
 

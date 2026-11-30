@@ -451,3 +451,41 @@ async fn a_reload_committing_while_a_promoted_prompt_prepares_its_submit_leaves_
     );
     assert_the_next_kernel_submits_the_message(promoted).await;
 }
+
+/// A promotion and its submit hold reload admission, and an output poll takes it inside the
+/// provider service lock. Neither may take the provider service lock while holding admission:
+/// with a reload's close waiting between them each would wait for the other and the kernel
+/// would stall. The test-mode lock order fails such an acquisition at once, whatever the timing.
+#[tokio::test]
+async fn a_queued_prompt_reaches_the_provider_without_taking_its_lock_inside_reload_admission() {
+    let promoted = a_promoted_prompt_with_its_submit_due("prompt-reload-lock-order").await;
+    let runtime = &promoted.runtime;
+    runtime
+        .enqueue_prompt_dispatch_after_liveness(&promoted.dispatch, &runtime.owned)
+        .await
+        .expect("the promoted prompt is submitted");
+    let submitted = submitted_job(runtime, promoted.queued.id())
+        .await
+        .expect("the provider receives the person's message");
+    assert!(submitted.result.is_ok(), "{:?}", submitted.result);
+    // A poll's order: the provider service lock, then admission.
+    let service = runtime.owned.provider_store.read();
+    drop(crate::hot_reload::admit_provider_work().expect("admission is open"));
+    drop(service);
+}
+
+#[test]
+fn reload_admission_ranks_after_the_provider_service_lock() {
+    let service = crate::runtime::checked_lock::CheckedMutex::new("provider_service", ());
+    let admission = crate::hot_reload::admit_provider_work().expect("admission is open");
+    let inversion = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _service = service.lock().unwrap();
+    }));
+    assert!(
+        inversion.is_err(),
+        "the provider service lock inside admission"
+    );
+    drop(admission);
+    let _service = service.lock().unwrap();
+    drop(crate::hot_reload::admit_provider_work().expect("admission is open"));
+}

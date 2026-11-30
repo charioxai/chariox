@@ -143,14 +143,16 @@ impl KernelRuntimeState {
         // (row 741): a planned reload either refuses both, and the prompt stays Accepted for
         // the next kernel to submit, or sees the run busy until the submit settles. Marked
         // before the awaited preparation, a reload committing meanwhile would leave a
-        // Dispatching prompt that never reached the provider.
+        // Dispatching prompt that never reached the provider. The reservation holds no lock
+        // across the provider calls below.
         #[cfg(unix)]
-        let reload_admission = crate::hot_reload::admit_provider_work().map_err(|reason| {
-            DaemonError::LocalTransport {
+        let reservation = owned
+            .provider_store
+            .reserve_provider_work(&dispatch.provider_run_id)
+            .map_err(|reason| DaemonError::LocalTransport {
                 operation: "submit structured prompt",
                 message: reason.to_string(),
-            }
-        })?;
+            })?;
         if marks_dispatching {
             owned.mark_active_prompt_delivery(
                 &dispatch.session_id,
@@ -183,9 +185,9 @@ impl KernelRuntimeState {
                 .filter(|handoff| handoff.derived)
                 .map(|_| &render_handoff as &crate::provider::switch_turn::RenderHandoff<'_>),
         );
-        // A read lock the reload's close waits for: never held across the receipt's await.
+        // The submit is queued (or refused): never held across the receipt's await.
         #[cfg(unix)]
-        drop(reload_admission);
+        drop(reservation);
         let receipt = result?;
         // MP-08/MP-09/MP-10: a trigger's queued steer is recoverable until the
         // structured provider accepts it, even after mailbox admission. Only a
