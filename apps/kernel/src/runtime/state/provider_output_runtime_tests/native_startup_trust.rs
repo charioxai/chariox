@@ -225,7 +225,7 @@ fn claude_workspace_trust_rejection_settles_only_own_prompt_with_reason() {
     let _ = executor
         .block_on(app.lock())
         .pty_mut()
-        .remove_process(run.id());
+        .remove_process_retrying(run.id());
     let _ = fs::remove_dir_all(root);
 }
 

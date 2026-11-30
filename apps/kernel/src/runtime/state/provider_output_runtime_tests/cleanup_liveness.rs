@@ -593,6 +593,9 @@ async fn unexpected_owned_provider_exit_without_active_prompt_preserves_agent_st
         )
         .expect("provider should launch");
     let state_before = agent.state();
+    app.pty_mut()
+        .remove_process_retrying(run.id())
+        .expect("idle provider process should stop");
     crate::app::ProviderLaunchProcessRuntime::new(&mut app)
         .remove_run(run.id())
         .expect("idle provider process should stop");

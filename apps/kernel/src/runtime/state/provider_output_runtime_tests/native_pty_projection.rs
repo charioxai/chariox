@@ -187,7 +187,7 @@ async fn raw_provider_output_does_not_promote_framed_reviewer_prose_to_a_termina
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     runtime
-        .with_app_side_effect(|app| app.pty_mut().remove_process(run.id()))
+        .with_app_side_effect(|app| app.pty_mut().remove_process_retrying(run.id()))
         .await
         .expect("test provider PTY should stop");
     let output = String::from_utf8_lossy(&output);
@@ -284,7 +284,7 @@ async fn idle_claude_native_tui_projects_startup_terminal_output() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     };
     runtime
-        .with_app_side_effect(|app| app.pty_mut().remove_process(run.id()))
+        .with_app_side_effect(|app| app.pty_mut().remove_process_retrying(run.id()))
         .await
         .expect("test provider PTY should stop");
 

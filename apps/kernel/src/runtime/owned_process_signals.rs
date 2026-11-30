@@ -386,37 +386,31 @@ impl OwnedProcessSignals {
         Ok(())
     }
 
-    /// One bounded attempt to end a retiring provider's tree. Ok(true): every member has
-    /// exited (a zombie has). Ok(false): not yet; every witness stays, members already frozen
-    /// stay frozen, and the caller tries again.
+    /// One attempt to end a retiring provider's tree that never waits: callers hold the
+    /// kernel's app lock and poll again. Ok(true): every member has exited (a zombie has).
+    /// Ok(false): not yet; every witness stays, and members already frozen stay frozen.
     pub(crate) fn retire_owned_processes(&mut self) -> io::Result<bool> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        if !self.retire_with(snapshot, send_process_signal, member_settled, deadline)? {
-            return Ok(false);
-        }
-        // SIGKILL is delivered asynchronously.
-        while self.has_running_owned_processes()? {
-            if std::time::Instant::now() >= deadline {
-                return Ok(false);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        Ok(true)
+        Ok(
+            self.retire_with(snapshot, send_process_signal, member_settled)?
+                && !self.has_running_owned_processes()?,
+        )
     }
 
-    /// Nothing is killed until every member is confirmed stopped or gone by its birth and a
-    /// following read admits no new member: a stopped tree cannot fork, so no child is missed.
-    /// Ok(false): the deadline passed first, and nothing was killed.
+    /// Freezes every member, then kills nothing until each is confirmed stopped or gone by its
+    /// birth and a following read admits no new member: a stopped tree cannot fork, so no child
+    /// is missed. Stops just sent are read back once; Ok(false) when that read still finds a
+    /// member running, and nothing was killed.
     fn retire_with(
         &mut self,
         mut inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
         mut send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
         mut settled: impl FnMut(&ProcessIdentity) -> io::Result<bool>,
-        deadline: std::time::Instant,
     ) -> io::Result<bool> {
         self.retiring = true;
+        let mut stopped_now = false;
         let mut confirmed = None;
-        let members = loop {
+        // A frozen tree only shrinks, so the reads are few.
+        for _ in 0..8 {
             let rows = inspect()?;
             self.refresh_from(&rows);
             let members = self.parents_first(&rows);
@@ -431,21 +425,21 @@ impl OwnedProcessSignals {
                 }
             }
             if !all_settled {
-                confirmed = None;
-                if std::time::Instant::now() >= deadline {
+                if stopped_now {
                     return Ok(false);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                stopped_now = true;
+                confirmed = None;
             } else if confirmed.as_ref() == Some(&members) {
-                break members;
+                for pid in members.into_iter().rev() {
+                    self.signal_current(pid, Signal::Kill, &mut inspect, &mut send)?;
+                }
+                return Ok(true);
             } else {
                 confirmed = Some(members);
             }
-        };
-        for pid in members.into_iter().rev() {
-            self.signal_current(pid, Signal::Kill, &mut inspect, &mut send)?;
         }
-        Ok(true)
+        Ok(false)
     }
 
     #[cfg(target_os = "linux")]
@@ -1306,10 +1300,6 @@ mod tests {
         }
     }
 
-    fn far() -> std::time::Instant {
-        std::time::Instant::now() + std::time::Duration::from_secs(60)
-    }
-
     #[test]
     fn a_child_published_while_its_parent_stops_is_frozen_and_ended_too() {
         let rows = vec![row(42, 1, 42, "root"), row(43, 42, 42, "tool")];
@@ -1318,33 +1308,40 @@ mod tests {
         // tool has actually stopped.
         let checks = std::cell::RefCell::new(BTreeMap::<u32, u32>::new());
         let mut sent = Vec::new();
-        let ended = signals
-            .retire_with(
-                || {
-                    let mut current = rows.clone();
-                    if checks.borrow().get(&43).is_some_and(|n| *n >= 3) {
-                        current.push(row(44, 43, 42, "forked"));
-                    }
-                    Ok(current)
-                },
-                |row, signal| {
-                    sent.push((row.pid, signal));
-                    Ok(())
-                },
-                |row| {
-                    let mut checks = checks.borrow_mut();
-                    let n = checks.entry(row.pid).or_default();
-                    *n += 1;
-                    Ok(match row.pid {
-                        43 => *n > 2,
-                        44 => *n > 1,
-                        _ => true,
-                    })
-                },
-                far(),
-            )
-            .unwrap();
-        assert!(ended);
+        let mut attempts = Vec::new();
+        for _ in 0..3 {
+            let ended = signals
+                .retire_with(
+                    || {
+                        let mut current = rows.clone();
+                        if checks.borrow().get(&43).is_some_and(|n| *n >= 3) {
+                            current.push(row(44, 43, 42, "forked"));
+                        }
+                        Ok(current)
+                    },
+                    |row, signal| {
+                        sent.push((row.pid, signal));
+                        Ok(())
+                    },
+                    |row| {
+                        let mut checks = checks.borrow_mut();
+                        let n = checks.entry(row.pid).or_default();
+                        *n += 1;
+                        Ok(match row.pid {
+                            43 => *n > 2,
+                            44 => *n > 1,
+                            _ => true,
+                        })
+                    },
+                )
+                .unwrap();
+            attempts.push(ended);
+            if ended {
+                break;
+            }
+        }
+        // The tool is read back once after its stop, still running: pending, nothing killed.
+        assert_eq!(attempts, [false, true]);
         use Signal::{Kill, Stop};
         assert_eq!(
             sent,
@@ -1364,21 +1361,26 @@ mod tests {
         let rows = vec![row(42, 1, 42, "root"), row(43, 42, 42, "tool")];
         let mut signals = tree(&rows);
         let mut sent = Vec::new();
+        let reads = std::cell::Cell::new(0);
         let ended = signals
             .retire_with(
-                || Ok(rows.clone()),
+                || {
+                    reads.set(reads.get() + 1);
+                    Ok(rows.clone())
+                },
                 |row, signal| {
                     sent.push((row.pid, signal));
                     Ok(())
                 },
                 |row| Ok(row.pid != 43),
-                std::time::Instant::now() + std::time::Duration::from_millis(5),
             )
             .unwrap();
         assert!(!ended);
+        // One attempt freezes and reads back once; it never waits for the member.
+        assert_eq!(reads.get(), 2);
         assert!(sent.iter().all(|(_, signal)| *signal == Signal::Stop));
         assert_eq!(signals.owned.keys().copied().collect::<Vec<_>>(), [42, 43]);
-        // The tool finished a fork after the wait expired; the next attempt freezes the
+        // The tool finished a fork after that attempt; the next one freezes the
         // child before anything is killed.
         let mut later = rows.clone();
         later.push(row(44, 43, 42, "late"));
@@ -1395,7 +1397,6 @@ mod tests {
                     checks.set(checks.get() + 1);
                     Ok(row.pid != 44 || checks.get() > 3)
                 },
-                far(),
             )
             .unwrap();
         assert!(ended);
@@ -1437,7 +1438,6 @@ mod tests {
                 Ok(())
             },
             |row| Ok(row.pid != 44),
-            far(),
         );
         assert!(failed.is_err());
         assert_eq!(sent, [(44, Signal::Stop)]);
@@ -1454,7 +1454,6 @@ mod tests {
                     Ok(())
                 },
                 |_| Ok(true),
-                far(),
             )
             .unwrap());
         assert_eq!(sent, [(44, Signal::Kill), (42, Signal::Kill)]);

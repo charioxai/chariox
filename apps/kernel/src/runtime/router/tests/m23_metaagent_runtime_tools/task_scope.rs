@@ -836,7 +836,11 @@ async fn local_metaagent_task_pause_and_abort_cancel_active_prompt_inner() {
         );
     }
     drop(cancellation_lane);
-    let _ = app.lock().await.pty_mut().remove_process(provider_run.id());
+    let _ = app
+        .lock()
+        .await
+        .pty_mut()
+        .remove_process_retrying(provider_run.id());
 }
 
 #[test]

@@ -1089,13 +1089,13 @@ async fn an_acknowledged_stop_leaves_a_queued_workflow_node_for_the_shared_promo
 // MP-08/MP-10/MP-11: a provider that never answers Stop cannot hold the next turn.
 #[tokio::test]
 async fn unresponsive_structured_abort_terminates_provider_and_settles_task() {
-    assert_unresponsive_abort_settles(false, false, AbortProviderExit::None).await;
+    assert_unresponsive_abort_settles(false, false, AbortProviderExit::None, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_cancellation_reaps_a_tool_in_its_own_process_group() {
-    assert_unresponsive_abort_settles(true, false, AbortProviderExit::None).await;
+    assert_unresponsive_abort_settles(true, false, AbortProviderExit::None, false).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1223,19 +1223,26 @@ async fn cancelling_one_shared_pty_alias_preserves_the_other_running_owner() {
 
 #[tokio::test]
 async fn pending_provider_reap_keeps_cancellation_owned_until_retry_succeeds() {
-    assert_unresponsive_abort_settles(false, true, AbortProviderExit::None).await;
+    assert_unresponsive_abort_settles(false, true, AbortProviderExit::None, false).await;
+}
+
+/// A cancel whose physical cleanup stays pending polls between short attempts: another Room's
+/// app-backed work goes on meanwhile, and the cancelled turn stays cancelling.
+#[tokio::test]
+async fn another_room_is_served_while_a_cancels_cleanup_stays_pending() {
+    assert_unresponsive_abort_settles(false, true, AbortProviderExit::None, true).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancellation_retains_detached_tool_ownership_after_provider_exit_is_cached() {
-    assert_unresponsive_abort_settles(true, false, AbortProviderExit::Observed).await;
+    assert_unresponsive_abort_settles(true, false, AbortProviderExit::Observed, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cancellation_retains_detached_tool_ownership_for_an_already_ended_provider() {
-    assert_unresponsive_abort_settles(true, false, AbortProviderExit::AlreadyEnded).await;
+    assert_unresponsive_abort_settles(true, false, AbortProviderExit::AlreadyEnded, false).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1268,7 +1275,7 @@ async fn unrelated_non_utf8_process_name_does_not_block_stop_before_interrupt() 
     })
     .await
     .expect("the foreign process must install its name before Stop");
-    assert_unresponsive_abort_settles(false, false, AbortProviderExit::None).await;
+    assert_unresponsive_abort_settles(false, false, AbortProviderExit::None, false).await;
     assert!(
         child.0.try_wait().unwrap().is_none(),
         "Stop must leave the unrelated exact fixture process running"
@@ -1685,6 +1692,7 @@ async fn assert_unresponsive_abort_settles(
     detached_tool: bool,
     deferred_reap: bool,
     provider_exit: AbortProviderExit,
+    another_room: bool,
 ) {
     use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
     let worktree = crate::test_support::TestWorktree::new("unresponsive-stop");
@@ -1893,6 +1901,25 @@ async fn assert_unresponsive_abort_settles(
         })
         .await
         .expect("pending cleanup must report its reason");
+        if another_room {
+            let mut rooms = Vec::new();
+            for n in 0..5 {
+                let other = crate::test_support::TestWorktree::new(&format!("stop-other-room-{n}"));
+                let asked = std::time::Instant::now();
+                let mut shared = app.lock().await;
+                let waited = asked.elapsed();
+                crate::app::KernelSessionService::new(&mut shared)
+                    .create_session(other.session_request())
+                    .unwrap();
+                drop(shared);
+                rooms.push(other);
+                assert!(
+                    waited < std::time::Duration::from_millis(500),
+                    "another Room waited {waited:?} behind the pending cancel"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        }
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let active = runtime.owned.session_snapshot(session.id()).unwrap();
         assert_eq!(

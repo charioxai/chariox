@@ -332,6 +332,36 @@ fn started_commands(worktree: &crate::test_support::TestWorktree) -> Vec<(i32, S
         .collect()
 }
 
+/// Ends the fixture's recorded commands that still run, however the test ends. Each one is
+/// pinned by a pidfd before its birth is checked, so a reused PID is never signalled.
+struct FixtureCommands<'a>(&'a crate::test_support::TestWorktree);
+
+impl Drop for FixtureCommands<'_> {
+    fn drop(&mut self) {
+        for (pid, start) in started_commands(self.0) {
+            // SAFETY: opens a handle to a positive PID; it pins that exact process.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            if fd < 0 {
+                continue;
+            }
+            if birth(pid).as_deref() == Some(start.as_str()) {
+                // SAFETY: signals the pinned process whose birth matched the fixture's record.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd,
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+            }
+            // SAFETY: closes the handle opened above.
+            unsafe { libc::close(fd as i32) };
+        }
+    }
+}
+
 /// A tool keeps starting commands of their own sessions while the provider retires: the frozen
 /// tree takes every one of them, however late it forked.
 #[test]
@@ -344,6 +374,7 @@ fn commands_a_tool_starts_while_its_provider_retires_end_with_it() {
         r#"(while :; do setsid sh -c 'echo "$$ $(cut -d" " -f22 /proc/$$/stat)" >> "$TOOL"; exec sleep 8892' </dev/null >/dev/null 2>&1 & sleep 0.02; done) &
 while IFS= read -r line; do :; done"#,
     );
+    let _commands = FixtureCommands(&worktree);
     let mut manager = PtyManager::new();
     manager
         .spawn_for_run(&run)
@@ -367,10 +398,6 @@ while IFS= read -r line; do :; done"#,
         .into_iter()
         .filter(|(pid, start)| birth(*pid).as_deref() == Some(start.as_str()))
         .collect();
-    for (pid, _) in &survivors {
-        // SAFETY: a positive PID this test's tool started, its birth checked just now.
-        unsafe { libc::kill(*pid, libc::SIGKILL) };
-    }
     assert!(provider_exited, "the provider survived its retirement");
     assert!(
         survivors.is_empty(),
@@ -390,6 +417,7 @@ fn a_cancel_ends_commands_a_tool_starts_while_it_stops_and_settles_after() {
         r#"(while :; do setsid sh -c 'echo "$$ $(cut -d" " -f22 /proc/$$/stat)" >> "$TOOL"; exec sleep 8893' </dev/null >/dev/null 2>&1 & sleep 0.02; done) &
 while IFS= read -r line; do :; done"#,
     );
+    let _commands = FixtureCommands(&worktree);
     let mut manager = PtyManager::new();
     manager
         .spawn_for_run(&run)
@@ -420,10 +448,6 @@ while IFS= read -r line; do :; done"#,
     };
     std::thread::sleep(Duration::from_millis(300));
     let survivors = running();
-    for (pid, _) in survivors.iter().chain(&settled_with) {
-        // SAFETY: a positive PID this test's tool started, its birth checked just now.
-        unsafe { libc::kill(*pid, libc::SIGKILL) };
-    }
     let _ = manager.remove_process_retrying(run.id());
     assert!(
         settled_with.is_empty(),

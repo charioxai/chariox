@@ -391,12 +391,22 @@ pub struct PtyManager {
 
 impl Drop for PtyManager {
     fn drop(&mut self) {
-        // A retiring child was already killed: reap it so it never outlives its owner as a zombie.
+        // A retiring tree may still be frozen and pending its kill: end it, then reap the child
+        // so it never outlives its owner as a zombie.
         for process in self
             .processes
             .values_mut()
             .filter(|process| process.retirement_requested)
         {
+            #[cfg(unix)]
+            if let Some(signals) = process.abort_owned_processes.as_mut() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                while !signals.retire_owned_processes().unwrap_or(true)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
             let _ = process.child.bounded_wait();
         }
     }
@@ -1723,7 +1733,8 @@ impl PtyManager {
                 provider_run_id: provider_run_id.into(),
                 message: error.to_string(),
             };
-            // Pending until every member is confirmed stopped or gone; the turn stays cancelling.
+            // One attempt that never waits under the app lock: pending until every member is
+            // confirmed stopped, then gone; the finisher polls again and the turn stays cancelling.
             if !signals.retire_owned_processes().map_err(cleanup_error)? {
                 return Err(DaemonError::PtyCleanup {
                     provider_run_id: provider_run_id.into(),
@@ -2009,7 +2020,8 @@ impl PtyManager {
                     .release_detached_jobs()
                     .map_err(|error| cleanup_error(error.to_string()))?;
             }
-            // Pending until every member is confirmed stopped or gone; nothing is killed sooner.
+            // One attempt that never waits under the app lock: pending until every member is
+            // confirmed stopped, then gone; nothing is killed sooner.
             let ended = signals
                 .retire_owned_processes()
                 .map_err(|error| cleanup_error(error.to_string()))?;

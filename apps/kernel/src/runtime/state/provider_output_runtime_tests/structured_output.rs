@@ -1717,7 +1717,7 @@ async fn pty_output_pump_batches_chunks_with_one_terminal_notification() {
     );
 
     let mut app = app.lock().await;
-    let _ = app.pty_mut().remove_process(run.id());
+    let _ = app.pty_mut().remove_process_retrying(run.id());
 }
 
 #[tokio::test]
@@ -1826,7 +1826,7 @@ async fn idle_claude_native_tui_projects_startup_terminal_without_history() {
         history_count,
         "transient terminal paint must stay out of semantic history"
     );
-    let _ = app.pty_mut().remove_process(run.id());
+    let _ = app.pty_mut().remove_process_retrying(run.id());
 }
 
 // MP-08 / MP-10 / MP-11: observed account usage is advisory, so a leased run's

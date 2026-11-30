@@ -2642,7 +2642,7 @@ fn claude_headless_early_exit_before_ack_has_bounded_diagnostic() {
     assert!(fs::read_to_string(&context_file)
         .expect("context file should remain readable")
         .is_empty());
-    let _ = app.pty.remove_process(run.id());
+    let _ = app.pty.remove_process_retrying(run.id());
     let _ = fs::remove_dir_all(root);
 }
 

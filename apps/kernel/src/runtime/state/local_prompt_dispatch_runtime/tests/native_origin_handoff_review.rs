@@ -8,7 +8,7 @@ struct OwnNativePty {
 impl Drop for OwnNativePty {
     fn drop(&mut self) {
         if let Ok(mut app) = self.app.try_lock() {
-            let _ = app.pty_mut().remove_process(&self.run_id);
+            let _ = app.pty_mut().remove_process_retrying(&self.run_id);
         }
     }
 }

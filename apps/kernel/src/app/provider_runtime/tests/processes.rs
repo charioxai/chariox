@@ -138,6 +138,9 @@ fn removing_claude_native_process_cleans_hook_files() {
         .spawn_for_launch(&run)
         .expect("Claude native process should start");
 
+    app.pty_mut()
+        .remove_process_retrying(run.id())
+        .expect("Claude native process should stop");
     crate::app::ProviderLaunchProcessRuntime::new(&mut app)
         .remove_run(run.id())
         .expect("Claude native process should stop");

@@ -678,6 +678,7 @@ pub(super) fn running(f: &Fixture) -> KernelSudoTurn {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Ok(mut app) = self.app.try_lock() {
+            let _ = app.pty_mut().remove_process_retrying(self.run.id());
             let _ = crate::app::ProviderProcessTracker::new(&mut app).remove_run(self.run.id());
         }
     }

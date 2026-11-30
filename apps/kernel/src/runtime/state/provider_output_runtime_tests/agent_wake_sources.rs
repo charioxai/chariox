@@ -690,7 +690,7 @@ async fn refused_vault_wake_start() {
         let mut app = f.app.lock().await;
         app.prompt_owner_complete_active_prompt_only(&f.room, &f.agent)
             .unwrap();
-        app.pty_mut().remove_process(&f.run).unwrap();
+        app.pty_mut().remove_process_retrying(&f.run).unwrap();
         app.providers_mut()
             .terminate_run_provider_only(&f.room, &f.run)
             .unwrap();
@@ -883,7 +883,12 @@ async fn failed_wake_dispatch_settles_the_admitted_prompt_and_keeps_the_receipt(
     let wake = f.arm(&task, "wake-a").unwrap();
     f.wait_on(&task, &wake.registration_id);
     // The provider process is gone before the wake turn can reach it.
-    f.app.lock().await.pty_mut().remove_process(&f.run).unwrap();
+    f.app
+        .lock()
+        .await
+        .pty_mut()
+        .remove_process_retrying(&f.run)
+        .unwrap();
 
     f.runtime
         .wake_sink(KIND)
@@ -987,7 +992,12 @@ async fn refused_wake_after_dispatch_admission_is_retried_by_the_sweep() {
         .unwrap();
     // A real transport can disappear after liveness and before obtaining its
     // writer. Enter the shared post-liveness dispatcher at that exact seam.
-    f.app.lock().await.pty_mut().remove_process(&f.run).unwrap();
+    f.app
+        .lock()
+        .await
+        .pty_mut()
+        .remove_process_retrying(&f.run)
+        .unwrap();
     let result = f
         .runtime
         .enqueue_prompt_dispatch_after_liveness_with_acceptance(&dispatch, &f.runtime.owned)
@@ -3318,7 +3328,7 @@ async fn a_rejected_terminal_occurrence_is_retried_until_the_ledger_commits() {
     let received = f._worktree.path().join("provider-input");
     {
         let mut app = f.app.lock().await;
-        app.pty_mut().remove_process(&f.run).unwrap();
+        app.pty_mut().remove_process_retrying(&f.run).unwrap();
         app.pty_mut()
             .spawn(crate::pty::PtySpawnRequest {
                 agent: None,
