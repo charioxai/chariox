@@ -73,6 +73,8 @@ impl ProviderProcessService {
             });
         }
         #[cfg(test)]
+        crate::provider::wait_out_provider_initialization_hold_for_test(run);
+        #[cfg(test)]
         if crate::provider::record_provider_credential_delivery_for_test(
             run.id(),
             "runtime_binding",

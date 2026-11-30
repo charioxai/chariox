@@ -507,9 +507,25 @@ impl DaemonApp {
 
     fn launch_provider_detached_with_options(
         &mut self,
-        mut request: LaunchProviderRequest,
+        request: LaunchProviderRequest,
         workflow_tools_enabled: bool,
     ) -> Result<RuntimeProviderRun, DaemonError> {
+        let started = self.start_detached_provider_launch(request, workflow_tools_enabled)?;
+        let binding = ProviderProcessService::initialize_runtime_binding_with_credentials(
+            &started.run,
+            &started.provider_credential_env,
+        );
+        self.finish_detached_provider_launch(&started, binding)
+    }
+
+    /// Starts the run and its process; the provider handshake is still to come. A caller that
+    /// must not hold the app through a slow handshake runs it, then
+    /// [`Self::finish_detached_provider_launch`].
+    pub(crate) fn start_detached_provider_launch(
+        &mut self,
+        mut request: LaunchProviderRequest,
+        workflow_tools_enabled: bool,
+    ) -> Result<StartedProviderLaunch, DaemonError> {
         request = self.prepare_app_provider_launch_request(request, "launch provider run")?;
         let session = self.sessions.get_session(&request.session_id)?;
         let agent = request
@@ -536,8 +552,7 @@ impl DaemonApp {
         }
         let provider_credential_env = std::mem::take(&mut request.provider_credential_env);
         let initial_run = self.providers.start_run_provider_only(request)?.into_run();
-        let run_id = initial_run.id().to_string();
-        let launch_result = (|| {
+        let spawned = (|| {
             let mut run = initial_run.clone();
             if workflow_tools_enabled {
                 run = self.providers.enable_workflow_tools(run.id())?;
@@ -547,11 +562,46 @@ impl DaemonApp {
                 ProviderLaunchProcessRuntime::new(self)
                     .spawn_for_launch_with_credentials(&run, &provider_credential_env)?;
             }
-            self.providers
-                .initialize_runtime_with_credentials(&run, &provider_credential_env)?;
+            Ok(run)
+        })();
+        match spawned {
+            Ok(run) => Ok(StartedProviderLaunch {
+                run,
+                previous_active_run_id: None,
+                provider_credential_env,
+            }),
+            Err(error) => {
+                self.fail_detached_provider_launch(initial_run, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Applies the provider handshake of a detached launch: the run goes live for its agent, or
+    /// it ends with the handshake's error.
+    pub(crate) fn finish_detached_provider_launch(
+        &mut self,
+        started: &StartedProviderLaunch,
+        binding: Result<Option<ProviderRuntimeBinding>, DaemonError>,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        // A handshake run without the app can end after its run did (its agent was stopped):
+        // that end stands, and the handshake's result is dropped.
+        let current = self.providers.get_run(started.run.id())?;
+        if current.state() != crate::provider::ProviderRunState::Starting {
+            return Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: current.id().to_string(),
+                state: current.state(),
+                operation: "finish launch",
+            });
+        }
+        let launch_result = binding.and_then(|binding| {
+            if let Some(binding) = binding {
+                self.providers
+                    .apply_runtime_binding(started.run.id(), binding)?;
+            }
             // A native checkpoint is imported by runtime initialization.
             // Keep admission in Starting until that binding has been applied.
-            let run = self.providers.mark_run_running(run.id())?;
+            let run = self.providers.mark_run_running(started.run.id())?;
             self.sessions
                 .set_active_provider_run(run.session_id(), Some(run.id().to_string()))?;
             let _ = self.providers.record_run_activity(run.id());
@@ -577,19 +627,20 @@ impl DaemonApp {
             }
             self.update_provider_run_projection(run.clone());
             Ok(run)
-        })();
+        });
         if let Err(error) = &launch_result {
-            let started = StartedProviderLaunch {
-                run: self
-                    .providers
-                    .get_run(&run_id)
-                    .unwrap_or_else(|_| initial_run.clone()),
-                previous_active_run_id: None,
-                provider_credential_env: Default::default(),
-            };
-            self.fail_provider_launch(&started, error);
+            self.fail_detached_provider_launch(started.run.clone(), error);
         }
         launch_result
+    }
+
+    fn fail_detached_provider_launch(&mut self, run: RuntimeProviderRun, error: &DaemonError) {
+        let started = StartedProviderLaunch {
+            run: self.providers.get_run(run.id()).unwrap_or(run),
+            previous_active_run_id: None,
+            provider_credential_env: Default::default(),
+        };
+        self.fail_provider_launch(&started, error);
     }
 }
 

@@ -59,9 +59,38 @@ impl DaemonApp {
         session_id: &str,
         agent_id: &str,
     ) -> Result<String, DaemonError> {
+        let run = self.start_prompt_provider_run_for_agent(session_id, agent_id)?;
+        self.initialize_prompt_provider_run(run)
+    }
+
+    /// The run a turn goes to, without its provider handshake: a caller that must not hold the
+    /// app through a slow handshake runs it, then [`Self::finish_detached_provider_launch`].
+    pub(crate) fn start_prompt_provider_run_for_agent(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<PromptProviderRun, DaemonError> {
         self.with_admission_substitute(session_id, agent_id, None, |app| {
             app.launch_prompt_provider_run_for_agent(session_id, agent_id)
         })
+    }
+
+    fn initialize_prompt_provider_run(
+        &mut self,
+        run: PromptProviderRun,
+    ) -> Result<String, DaemonError> {
+        match run {
+            PromptProviderRun::Ready(provider_run_id) => Ok(provider_run_id),
+            PromptProviderRun::Started(started) => {
+                let binding =
+                    crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
+                        &started.run,
+                        &started.provider_credential_env,
+                    );
+                self.finish_detached_provider_launch(&started, binding)
+                    .map(|run| run.id().to_string())
+            }
+        }
     }
 
     /// The launch of a turn not yet active: the substitute an exhausted
@@ -72,22 +101,23 @@ impl DaemonApp {
         agent_id: &str,
         prompt_id: &str,
     ) -> Result<String, DaemonError> {
-        self.with_admission_substitute(session_id, agent_id, Some(prompt_id), |app| {
+        let run = self.with_admission_substitute(session_id, agent_id, Some(prompt_id), |app| {
             app.launch_prompt_provider_run_for_agent(session_id, agent_id)
-        })
+        })?;
+        self.initialize_prompt_provider_run(run)
     }
 
     fn launch_prompt_provider_run_for_agent(
         &mut self,
         session_id: &str,
         agent_id: &str,
-    ) -> Result<String, DaemonError> {
+    ) -> Result<PromptProviderRun, DaemonError> {
         self.retire_finished_turn_substitute_run(session_id, agent_id)?;
         let (agent, turn_substitute) = self.agent_launch_profile(self.agents.get_agent(agent_id)?);
         // A leased live process already holds the home's launch credential.
         // Worker-local login and Project changes must not replace that authority.
         if let Some(run) = self.reusable_leased_claude_run_for_agent(session_id, &agent)? {
-            return Ok(run.id().to_string());
+            return Ok(PromptProviderRun::Ready(run.id().to_string()));
         }
         let account_owner = self.provider_account_authority_owner_for_agent(&agent)?;
         self.provider_account_profiles.require_agent_authenticated(
@@ -189,18 +219,18 @@ impl DaemonApp {
                     at_limit = true;
                 } else if self.provider_run_has_active_prompt(session_id, &agent_run)? {
                     // The process keeps its settings until the turn it runs ends.
-                    return Ok(agent_run.id().to_string());
+                    return Ok(PromptProviderRun::Ready(agent_run.id().to_string()));
                 }
             }
             if same_environment && at_limit {
                 match agent_run.state() {
                     ProviderRunState::Running | ProviderRunState::Starting => {
-                        return Ok(agent_run.id().to_string());
+                        return Ok(PromptProviderRun::Ready(agent_run.id().to_string()));
                     }
                     ProviderRunState::Parked => {
                         let resumed = self.providers.resume_run_detached(agent_run.id())?;
                         self.update_provider_run_projection(resumed.clone());
-                        return Ok(resumed.id().to_string());
+                        return Ok(PromptProviderRun::Ready(resumed.id().to_string()));
                     }
                     ProviderRunState::Ended => {}
                 }
@@ -226,13 +256,22 @@ impl DaemonApp {
         }
 
         // Replacement uses normal activation after settling the previous process.
-        let provider_run = if replace_environment {
-            self.launch_provider(request)?
-        } else {
-            self.launch_provider_detached(request)?
-        };
-        Ok(provider_run.id().to_string())
+        if replace_environment {
+            return Ok(PromptProviderRun::Ready(
+                self.launch_provider(request)?.id().to_string(),
+            ));
+        }
+        self.start_detached_provider_launch(request, false)
+            .map(PromptProviderRun::Started)
     }
+}
+
+/// The provider run a turn goes to.
+pub(crate) enum PromptProviderRun {
+    /// A run that takes the turn now.
+    Ready(String),
+    /// A new process whose provider handshake has yet to run.
+    Started(crate::app::StartedProviderLaunch),
 }
 
 #[cfg(test)]

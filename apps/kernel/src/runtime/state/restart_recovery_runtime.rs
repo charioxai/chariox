@@ -1426,38 +1426,72 @@ impl KernelRuntimeState {
         agent_id: &str,
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<String, DaemonError> {
-        if prompt.workflow_run_id().is_none() {
+        let Some(workflow_run_id) = prompt.workflow_run_id() else {
             if let Some(provider_run_id) = self
                 .relaunch_leased_turn_provider(session_id, agent_id)
                 .await?
             {
                 return Ok(provider_run_id);
             }
-        }
-        let session_id = session_id.to_string();
-        let agent_id = agent_id.to_string();
-        let prompt = prompt.clone();
-        self.with_app_side_effect(move |app| {
-            if let Some(workflow_run_id) = prompt.workflow_run_id() {
-                let node_run_id =
-                    prompt
-                        .workflow_node_run_id()
-                        .ok_or_else(|| DaemonError::LocalTransport {
-                            operation: "recover workflow provider",
-                            message: "workflow prompt has no node binding".into(),
-                        })?;
-                crate::app::workflow_runtime::ensure_workflow_provider_run_for_node_from_runtime(
-                    app,
-                    &session_id,
-                    &agent_id,
-                    workflow_run_id,
-                    node_run_id,
-                )
-            } else {
-                app.ensure_prompt_provider_run_for_agent(&session_id, &agent_id)
-            }
+            return self
+                .launch_recovered_prompt_provider(session_id, agent_id)
+                .await;
+        };
+        let node_run_id =
+            prompt
+                .workflow_node_run_id()
+                .ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "recover workflow provider",
+                    message: "workflow prompt has no node binding".into(),
+                })?;
+        self.with_app_side_effect(|app| {
+            crate::app::workflow_runtime::ensure_workflow_provider_run_for_node_from_runtime(
+                app,
+                session_id,
+                agent_id,
+                workflow_run_id,
+                node_run_id,
+            )
         })
         .await
+    }
+
+    /// Every agent's recovery shares the app: a new process's provider handshake (a Codex
+    /// app-server can take long to answer) runs without it, so one agent's slow launch holds
+    /// back only its own turn.
+    async fn launch_recovered_prompt_provider(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<String, DaemonError> {
+        let started = match self
+            .with_app_side_effect(|app| {
+                app.start_prompt_provider_run_for_agent(session_id, agent_id)
+            })
+            .await?
+        {
+            crate::app::PromptProviderRun::Ready(provider_run_id) => return Ok(provider_run_id),
+            crate::app::PromptProviderRun::Started(started) => started,
+        };
+        let _initialization_permit = self.provider_runtime_lanes.acquire(started.run.id()).await;
+        let run = started.run.clone();
+        let credentials = started.provider_credential_env.clone();
+        let binding = tokio::task::spawn_blocking(move || {
+            crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
+                &run,
+                &credentials,
+            )
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err(DaemonError::LocalTransport {
+                operation: "initialize recovered provider runtime",
+                message: error.to_string(),
+            })
+        });
+        self.with_app_side_effect(|app| app.finish_detached_provider_launch(&started, binding))
+            .await
+            .map(|run| run.id().to_string())
     }
 
     /// A leased agent's turn goes on in a new process launched from the worker's own tracked
@@ -5371,6 +5405,134 @@ mod tests {
             "the last turn continued {:?} after the first",
             *last - *first
         );
+    }
+
+    /// Row 361: after a restart one agent's new provider process does not answer its handshake
+    /// (a Codex app-server that hangs). Another agent's turn still reaches its provider while
+    /// that launch is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_provider_launch_does_not_hold_back_another_agents_recovery() {
+        let worktree = std::env::current_dir().expect("test workspace should resolve");
+        let worktree = worktree.to_string_lossy().into_owned();
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let mut turns = Vec::new();
+        for index in 0..2 {
+            let (session, _default_agent) = KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    format!("workspace-stalled-launch-{index}"),
+                    worktree.as_str(),
+                ))
+                .expect("session should create");
+            let agent = KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(session.id(), "dev-stub")
+                        .with_worktree(worktree.as_str()),
+                )
+                .expect("agent should create");
+            let attachment = KernelSessionService::new(&mut app)
+                .attach(AttachRequest::new(
+                    session.id(),
+                    format!("attachment-stalled-launch-{index}"),
+                    ClientCapabilityLevel::FullTerminal,
+                ))
+                .expect("attachment should attach");
+            let prompt = PromptQueueItem::new(
+                format!("prompt-stalled-launch-{index}"),
+                attachment.id(),
+                agent.id(),
+                "continue after restart",
+                PromptStatus::Queued,
+            )
+            .with_durable_operation(
+                format!("command-stalled-launch-{index}"),
+                format!("fingerprint-stalled-launch-{index}"),
+            );
+            let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+                .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+                .expect("prompt should be accepted")
+            else {
+                panic!("prompt should start");
+            };
+            // Admitted, never sent: no provider process holds the turn after the restart.
+            app.mark_active_prompt_delivery(
+                session.id(),
+                agent.id(),
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Accepted,
+                None,
+                None,
+            )
+            .expect("delivery phase should persist");
+            app.attachments().remove_session_attachments(session.id());
+            let mut restored = app
+                .sessions()
+                .get_session(session.id())
+                .expect("session should load before simulated restart");
+            restored.reconcile_after_kernel_restart();
+            app.sessions_mut().restore_session(restored);
+            turns.push((session.id().to_string(), agent.id().to_string()));
+        }
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        );
+        let runtime = router.runtime_state();
+        // Recovery takes the turns in session order: the first one's launch stalls.
+        let first_session = runtime
+            .owned
+            .session_store
+            .list_all_sessions()
+            .into_iter()
+            .find(|session| {
+                turns
+                    .iter()
+                    .any(|(session_id, _)| session.id() == session_id)
+            })
+            .expect("the sessions should restore");
+        turns.sort_by_key(|(session_id, _)| session_id != first_session.id());
+        let (_, stalled_agent_id) = &turns[0];
+        let (session_id, agent_id) = &turns[1];
+        let hold = crate::provider::ProviderInitializationHold::install(
+            stalled_agent_id,
+            std::time::Duration::from_secs(10),
+        );
+        let recovery = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.recover_durable_runtime_after_restart().await })
+        };
+        let delivered = || {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(session_id)
+                .expect("session should restore");
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_some_and(|prompt| {
+                    prompt.durable_delivery_phase()
+                        == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                })
+        };
+        let mut delivered_while_held = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            if hold.entered() && delivered() {
+                delivered_while_held = hold.holding();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        hold.release();
+        let summary = recovery.await.expect("recovery should finish");
+
+        assert!(
+            delivered_while_held,
+            "the other agent's turn should reach its provider while the stalled launch is held"
+        );
+        assert_eq!(summary.accepted_local_redispatched, 2, "{summary:?}");
+        assert_eq!(summary.failed_reconciliations, 0, "{summary:?}");
     }
 
     #[tokio::test]
