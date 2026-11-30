@@ -254,7 +254,6 @@ mod tests {
     mod app_tools;
     mod browser_import;
     mod credential_enrollment;
-    mod idle_agent_load;
     mod interactive_command_admission;
     mod kernel_browser;
     #[cfg(unix)]

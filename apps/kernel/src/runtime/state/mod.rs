@@ -1937,6 +1937,8 @@ mod leased_task_connectivity;
 mod leased_worker_stop_obligation;
 mod lifecycle_sweep_flight;
 #[cfg(test)]
+mod idle_agent_load_tests;
+#[cfg(test)]
 mod lifecycle_sweep_load_tests;
 #[cfg(test)]
 mod peer_gone_tests;

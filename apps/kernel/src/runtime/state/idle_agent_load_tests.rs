@@ -1,12 +1,17 @@
 //! Row 816: an idle agent costs the kernel nothing. With 30 working agents and 300 idle ones, a
 //! supervision pass reads only the working agents' tasks, and a steer, a cancel and an agent
 //! settings change each complete in a few seconds while that pass runs.
-use super::*;
 use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+use crate::local::LocalDaemonRequest;
+use crate::runtime::command::KernelCommand;
+use std::sync::Arc;
 
 const WORKING: usize = 30;
 const IDLE: usize = 300;
 const ROUND_TRIP: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Working agents whose task holds the pass: each one keeps it in its task walk for the task wait.
+const HELD: std::ops::Range<usize> = 10..14;
 
 fn terminal_command(id: &str, request: &LocalDaemonRequest) -> KernelCommand {
     let mut command = KernelCommand::from_local_request(id, None, None, request);
@@ -19,9 +24,9 @@ fn terminal_command(id: &str, request: &LocalDaemonRequest) -> KernelCommand {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_the_sweep_small() {
     let worktree = crate::test_support::TestWorktree::new("idle-agent-load");
-    let mut config = DaemonConfig::for_tests();
+    let mut config = crate::config::DaemonConfig::for_tests();
     config.room_agent_tools = true;
-    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
     let (session, lead) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
         .unwrap();
@@ -31,7 +36,7 @@ async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_th
         .attach(crate::attachment::AttachRequest::new(
             &room,
             "client-idle-agent-load",
-            ClientCapabilityLevel::FullTerminal,
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
         ))
         .unwrap()
         .id()
@@ -73,8 +78,25 @@ async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_th
             (agent.clone(), prompt, run)
         })
         .collect();
-    let app = Arc::new(Mutex::new(app));
-    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+    // The steered agent's turn runs in a provider that takes input.
+    let steered_run = active[1].2.clone();
+    app.pty_mut()
+        .spawn(crate::pty::PtySpawnRequest {
+            agent: None,
+            process_key: steered_run.clone(),
+            provider_run_id: steered_run.clone(),
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "exec sleep 300".to_string()],
+            env: Default::default(),
+            env_remove: Vec::new(),
+            working_directory: None,
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap();
+    let app = Arc::new(tokio::sync::Mutex::new(app));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let runtime = router.runtime_state().clone();
     let publisher = {
         let runtime = runtime.clone();
@@ -150,10 +172,34 @@ async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_th
     );
     assert_eq!(store.agent_tasks_to_sweep().unwrap().len(), WORKING);
 
+    // A pass is held in its task walk while the commands run: four working tasks do not settle.
+    let temp = crate::test_support::TestTempDir::new("idle-agent-load");
+    let fault = temp.path().join("task-stall");
+    std::fs::write(&fault, working[HELD].join("\n")).unwrap();
+    runtime
+        .owned
+        .agent_wakes
+        .set_task_stall_fault(fault.clone());
     let sweep = {
         let runtime = runtime.clone();
         tokio::spawn(async move { runtime.sweep_agent_lifecycle_for_test().await })
     };
+    let in_task_walk = || {
+        !sweep.is_finished()
+            && runtime
+                .owned
+                .agent_wakes
+                .sweep_step
+                .current()
+                .is_some_and(|(step, _)| step.starts_with("task "))
+    };
+    let entered = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !in_task_walk() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(entered.is_ok(), "the sweep pass reached its task walk");
     // A steer into a working agent's turn.
     let (steered, steered_prompt, _) = &active[1];
     let started = std::time::Instant::now();
@@ -170,9 +216,11 @@ async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_th
         .await;
     let steer_took = started.elapsed();
     assert!(
-        steer_took < ROUND_TRIP,
-        "steer took {steer_took:?}: {steer:?}"
+        matches!(steer, Ok(Some(_))),
+        "the steer is accepted into the running turn: {steer:?}"
     );
+    assert!(steer_took < ROUND_TRIP, "steer took {steer_took:?}");
+    assert!(in_task_walk(), "the steer completed during the pass");
     // An agent settings change of an idle agent.
     let request = LocalDaemonRequest::UpdateAgentConfig(crate::local::UpdateAgentConfigRequest {
         session_id: room.clone(),
@@ -200,6 +248,10 @@ async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_th
         settings_took < ROUND_TRIP,
         "settings took {settings_took:?}"
     );
+    assert!(
+        in_task_walk(),
+        "the settings change completed during the pass"
+    );
     // The owner cancels a working agent's task.
     let cancelled = &working_tasks[2];
     let request = LocalDaemonRequest::CancelAgentTask(crate::local::CancelAgentTaskRequest {
@@ -215,10 +267,14 @@ async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_th
     let cancel_took = started.elapsed();
     assert!(cancel.is_ok(), "{cancel:?}");
     assert!(cancel_took < ROUND_TRIP, "cancel took {cancel_took:?}");
+    assert!(in_task_walk(), "the cancel completed during the pass");
     assert_eq!(
         store.agent_task(&cancelled.task_id).unwrap().unwrap().state,
         ExecutionState::Cancelled
     );
+    std::fs::remove_file(&fault).unwrap();
     sweep.await.unwrap().unwrap();
     publisher.abort();
+    runtime.task_work_settled().await;
+    let _ = app.lock().await.pty_mut().remove_process(&steered_run);
 }
