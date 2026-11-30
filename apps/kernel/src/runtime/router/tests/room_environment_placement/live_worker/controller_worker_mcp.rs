@@ -3115,6 +3115,7 @@ async fn check_bound_room_popup_gates(
                 .room_environment_snapshot(room)
                 .unwrap()
                 .runtime_generation;
+            let mut killed_pid = 0;
             if change == "navigation" {
                 std::fs::write(
                     fixture
@@ -3141,6 +3142,7 @@ async fn check_bound_room_popup_gates(
                 assert!(crate::runtime::process_health::process_running(pid));
                 #[cfg(unix)]
                 assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+                killed_pid = pid;
             }
             let rebound = timeout(Duration::from_secs(5), async {
                 loop {
@@ -3178,15 +3180,20 @@ async fn check_bound_room_popup_gates(
             .await
             .expect("actual watcher rebinds the pending gated card");
             if change == "restart" {
-                assert!(
+                // A controller restart keeps the Room runtime; only its references are renewed.
+                assert_eq!(
                     fixture
                         .home
                         .runtime_state
                         .room_environment_snapshot(room)
                         .unwrap()
-                        .runtime_generation
-                        > before_runtime
+                        .runtime_generation,
+                    before_runtime
                 );
+                let restarted =
+                    std::fs::read_to_string(fixture._worker_state.root.join("controller.pid"))
+                        .unwrap();
+                assert_ne!(restarted.trim(), killed_pid.to_string());
             }
             assert_eq!(
                 rebound.view().unwrap().room_browser,
