@@ -2672,6 +2672,82 @@ async fn placing_a_stopped_agent_under_its_own_parent_keeps_it_stopped() {
     );
 }
 
+/// Row 363: the move is committed before the held messages start, so a provider that refuses
+/// that start (here an account that is not signed in) leaves the inbox to record the refusal;
+/// the caller is told the agent moved, because it did.
+#[tokio::test]
+async fn a_refused_start_of_the_held_messages_does_not_fail_the_move() {
+    let worktree = crate::test_support::TestWorktree::new("row363-refused-start");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            worktree.session_request().with_agent_defaults(
+                crate::session::SessionAgentDefaults::new("codex")
+                    .with_account_profile("row363-unlinked"),
+            ),
+        )
+        .unwrap();
+    let successor = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("successor"),
+        )
+        .unwrap()
+        .id()
+        .to_owned();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = &runtime.owned.durable_state_store;
+    let Outcome::Task(stopped) = store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: session.id().into(),
+            agent: agent.id().into(),
+            prompt: "stopped-turn".into(),
+            run: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("begin returns the task");
+    };
+    store
+        .agent_lifecycle(Operation::CancelTask {
+            task: stopped.task_id.clone(),
+            owner: "local".into(),
+            revision: stopped.revision,
+        })
+        .unwrap();
+    let mut message = crate::durable_state::agent_lifecycle::occurrence(
+        session.id(),
+        agent.id(),
+        "old-parent",
+        "held-urgent",
+        "message",
+        serde_json::json!({"message": "carry on"}),
+    );
+    message.urgent = true;
+    store.agent_lifecycle(Operation::Occur(message)).unwrap();
+
+    let moved = runtime
+        .set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: session.id().into(),
+                agent_id: agent.id().into(),
+                parent_agent_id: Some(successor.clone()),
+            },
+        )
+        .await;
+
+    let Ok(crate::local::LocalDaemonResponse::AgentParentChanged { agent: moved }) = moved else {
+        panic!("the committed move is the answer: {moved:?}");
+    };
+    assert_eq!(moved.parent_agent_id(), Some(successor.as_str()));
+}
+
 async fn row363_spawn(f: &Fixture, alias: &str) -> String {
     let mut app = f.app.lock().await;
     crate::app::KernelSessionService::new(&mut app)

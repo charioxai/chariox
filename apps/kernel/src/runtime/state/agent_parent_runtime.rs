@@ -54,7 +54,14 @@ impl KernelRuntimeState {
             self.owned.durable_state_store.agent_lifecycle(
                 crate::durable_state::agent_lifecycle::Operation::LiftOwnerStop { task, revision },
             )?;
-            Box::pin(self.deliver_agent_inbox(&request.session_id, placement.agent.id())).await?;
+            // The move is committed by now. A start the provider refuses is the inbox's to
+            // record and retry, as for any message; it does not make the move a failure.
+            if let Err(error) =
+                Box::pin(self.deliver_agent_inbox(&request.session_id, placement.agent.id())).await
+            {
+                tracing::warn!(%error, agent_id = %placement.agent.id(),
+                    "the moved agent's held messages wait for their next start");
+            }
         }
         Ok(LocalDaemonResponse::AgentParentChanged {
             agent: placement.agent,
