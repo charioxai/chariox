@@ -132,11 +132,15 @@ impl KernelRuntimeOwnedState {
             .pop();
         let handed_over = match (newest, request.parent_agent_id.as_deref()) {
             // Placing an agent under the parent it already has takes nobody new up: the Stop
-            // stays, unless a move there saved the handover and failed before finishing it.
-            (Some(task), Some(parent))
-                if task.stopped_by_owner()
-                    && (agent.parent_agent_id() != Some(parent) || task.handing_over()) =>
-            {
+            // stays. A move there that saved the handover and has not finished it is the same
+            // placement: this request shares that handover, so whichever of them gets the new
+            // limits to the worker takes the agent up.
+            (Some(task), Some(parent)) if agent.parent_agent_id() == Some(parent) => {
+                task.handing_over().then(|| (task.task_id, task.revision))
+            }
+            // A move to another parent hands the owner-stopped agent over, anew if a move
+            // elsewhere had begun one: that move no longer takes it up.
+            (Some(task), Some(_)) if task.stopped_by_owner() => {
                 match self
                     .durable_state_store
                     .agent_lifecycle(Operation::HandOverOwnerStop {

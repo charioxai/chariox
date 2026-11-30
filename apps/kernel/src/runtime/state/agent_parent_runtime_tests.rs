@@ -1327,3 +1327,29 @@ async fn detaching_an_agent_whose_move_waits_on_the_worker_keeps_the_owners_stop
         "the detached agent keeps the owner's Stop and its message stays held"
     );
 }
+
+/// Row 363: the same move is placed again while the first request waits on the worker. The
+/// retry's worker update fails, the first one's succeeds: that request finishes the handover
+/// both share, and the held message runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_that_reaches_the_worker_finishes_the_handover_a_failed_concurrent_retry_shares() {
+    let mut tree = leased_tree(Mode::Build, Level::Yolo).await;
+    let (high, low) = (tree.high.clone(), tree.low.clone());
+    let state = stop_with_held_message(&tree, &high);
+    let first = tree.spawn_placement(&high, Some(&low));
+    let waiting = tree.next_request().await;
+
+    let retry = tree.spawn_placement(&high, Some(&low));
+    let (retry_request, ..) = tree.next_request().await;
+    tree.worker_unreachable(retry_request).await;
+    assert!(retry.await.unwrap().is_err(), "the retry's update failed");
+    tree.worker_back().await;
+    tree.answer(waiting).await;
+    tree.answer_worker(first).await;
+
+    assert_eq!(
+        state(),
+        (false, true),
+        "the move the worker applied takes the agent up: the held message runs"
+    );
+}
