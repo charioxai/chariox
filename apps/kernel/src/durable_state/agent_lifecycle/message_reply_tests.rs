@@ -566,3 +566,59 @@ fn a_request_read_in_a_turn_that_parks_settles_when_that_turn_ends() {
         );
     }
 }
+
+/// A request steered into the running turn is shown and answered there while its delivery is still
+/// unresolved; the turn parks. The accepted receipt then settles the request with that turn's
+/// answer, once, and the recipient's task keeps waiting.
+#[test]
+fn an_accepted_late_steer_settles_with_the_parked_turns_answer() {
+    for state in ["submitting", "uncertain"] {
+        let f = Fixture::new();
+        let question = ask(&f);
+        f.apply(Operation::Attempt {
+            room: "room".into(),
+            agent: "peer".into(),
+            sequence: question.sequence,
+            prompt: "pt".into(),
+            target: Some("pt".into()),
+            run: None,
+            now: 2,
+            work: None,
+            through: 0,
+        });
+        if state == "uncertain" {
+            f.apply(Operation::Receipt {
+                room: "room".into(),
+                agent: "peer".into(),
+                sequence: question.sequence,
+                state: "uncertain".into(),
+                now: 2,
+            });
+        }
+        read(&f, &question);
+        send_update(&f);
+        peer_turn_parks(&f);
+        assert!(reply_results(&f, &question).is_empty(), "delivery {state}");
+        f.apply(Operation::Receipt {
+            room: "room".into(),
+            agent: "peer".into(),
+            sequence: question.sequence,
+            state: "accepted".into(),
+            now: 5,
+        });
+        let results = reply_results(&f, &question);
+        assert_eq!(results.len(), 1, "delivery {state}: {results:?}");
+        assert_eq!(
+            results[0].payload["public_answer"],
+            serde_json::json!({"agent_id": "peer", "excerpt": "Yes, both, with geometry samples."}),
+            "delivery {state}"
+        );
+        assert_ne!(reply_obligation(&f).status, "open", "delivery {state}");
+        let peer = f
+            .store
+            .agent_tasks(Some("room"), Some("peer"))
+            .unwrap()
+            .remove(0);
+        assert_eq!(peer.state, ExecutionState::Waiting, "delivery {state}");
+    }
+}
