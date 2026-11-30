@@ -606,30 +606,54 @@ async fn kfinish_the_publisher_between_prompt_and_settlement_keeps_the_receipt_a
         .owned
         .complete_local_prompt_without_advance(&team.room, &team.parent, Some(&team.parent_run))
         .unwrap();
-    // The publisher runs in the gap.
-    let publisher = {
-        let runtime = team.runtime.clone();
-        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
-    };
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    publisher.abort();
-    team.runtime.task_work_settled().await;
+    // The publisher runs in the gap and records the answer before the settlement can.
+    let gap_answer = publish_in_the_gap(&team, &parent_task).await;
+    assert_eq!(
+        gap_answer["task_id"],
+        event_task.task_id.as_str(),
+        "{gap_answer}"
+    );
     team.runtime
         .finish_agent_task_settlement(Some((event_settled, correction)), &event_prompt)
         .await
         .unwrap();
-    let db = rusqlite::Connection::open(store.path()).unwrap();
-    let answer: Option<String> = db
-        .query_row(
-            "SELECT public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
-            rusqlite::params![team.room, parent_task, format!("task-terminal-{parent_task}")],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let answer: serde_json::Value = serde_json::from_str(&answer.expect("published")).unwrap();
+    let answer = published_answer(&team, &parent_task).expect("published");
     assert_eq!(
         answer["task_id"],
         event_task.task_id.as_str(),
         "the resolved wait keeps the receipt turn's answer: {answer}"
     );
+}
+
+/// The answer recorded for `task`'s end, if any.
+fn published_answer(team: &Family, task: &str) -> Option<serde_json::Value> {
+    let db = rusqlite::Connection::open(team.runtime.owned.durable_state_store.path()).unwrap();
+    db.query_row(
+        "SELECT public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+        rusqlite::params![team.room, task, format!("task-terminal-{task}")],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .map(|answer| serde_json::from_str(&answer).unwrap())
+}
+
+/// Runs the publisher until it recorded `task`'s end, between a turn's prompt and its settlement.
+async fn publish_in_the_gap(team: &Family, task: &str) -> serde_json::Value {
+    let publisher = {
+        let runtime = team.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(answer) = published_answer(team, task) {
+                return answer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    team.runtime.task_work_settled().await;
+    answer.expect("the publisher records the end in the gap")
 }
