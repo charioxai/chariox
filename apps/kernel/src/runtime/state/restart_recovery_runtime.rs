@@ -1463,7 +1463,7 @@ impl KernelRuntimeState {
     /// A leased agent's turn goes on in a new process launched from the worker's own tracked
     /// copy of the account (row 577), with no help from the home. `None` for an agent that is
     /// not a leased agent's backing agent.
-    async fn relaunch_leased_turn_provider(
+    pub(super) async fn relaunch_leased_turn_provider(
         &self,
         session_id: &str,
         agent_id: &str,

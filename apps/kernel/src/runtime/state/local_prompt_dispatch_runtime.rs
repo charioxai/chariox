@@ -437,7 +437,21 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
-        let rerouted = self.redispatch_on_fresh_run(dispatch, &prompt).await?;
+        // A leased agent's process carries the lease's MCP servers and tools: its replacement
+        // is launched from the lease, never as an ordinary local run that has neither.
+        let leased = if prompt.workflow_run_id().is_none() {
+            self.relaunch_leased_turn_provider(&dispatch.session_id, &dispatch.agent_id)
+                .await?
+        } else {
+            None
+        };
+        let rerouted = match leased {
+            Some(provider_run_id) => crate::app::KernelPromptDispatch {
+                provider_run_id,
+                ..dispatch.clone()
+            },
+            None => self.redispatch_on_fresh_run(dispatch, &prompt).await?,
+        };
         Ok((rerouted.provider_run_id != run.id()).then_some(rerouted))
     }
 
