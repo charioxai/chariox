@@ -1607,11 +1607,11 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                         .as_deref()
                         .and_then(|id| router.session_id_for_attachment_access(id))
                 });
-                if targeted_session.is_some_and(|session| session != live.session_id())
+                let outside = targeted_session.is_some_and(|session| session != live.session_id())
                     && !live
                         .run()
-                        .is_some_and(|run| agent_cli::permits_peer_request(router, run, &request))
-                {
+                        .is_some_and(|run| agent_cli::permits_peer_request(router, run, &request));
+                if outside || live.outside_job_room(router, &request).await {
                     let _ = try_send_outgoing_frame(
                         outgoing_tx,
                         close_tx,

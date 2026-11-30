@@ -93,6 +93,25 @@ impl Live {
         }
     }
 
+    /// Whether the request reaches outside a job's Room. A job's credential names its
+    /// Room, so whatever Rooms the request addresses must be that one, whatever the
+    /// Room agent tools setting. An agent run's Room fences stay those of its agent.
+    pub(super) async fn outside_job_room(
+        &self,
+        router: &CommandRouter,
+        request: &LocalDaemonRequest,
+    ) -> bool {
+        let Self::Job { job, .. } = self else {
+            return false;
+        };
+        router
+            .runtime_state()
+            .rooms_addressed(request)
+            .await
+            .iter()
+            .any(|room| *room != job.session_id)
+    }
+
     pub(super) fn run(&self) -> Option<&RuntimeProviderRun> {
         match self {
             Self::Run(run) => Some(run),
