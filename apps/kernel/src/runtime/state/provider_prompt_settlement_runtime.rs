@@ -917,13 +917,25 @@ impl KernelRuntimeState {
                         &retired_provider_run_id,
                     );
                     owned.provider_run_projection.update(outcome.into_run());
-                    let (_, process_key) = self
+                    let removal = self
                         .with_app_side_effect(|app| {
                             crate::app::ProviderLaunchProcessRuntime::new(app)
                                 .remove_run(&retired_provider_run_id)
                         })
-                        .await
-                        .unwrap_or((false, None));
+                        .await;
+                    if removal
+                        .as_ref()
+                        .is_err_and(crate::pty::cleanup_retained_for_retry)
+                    {
+                        // A pending reap keeps the shared PTY target retiring; finish it so the
+                        // next workflow turn launches a fresh process instead of waiting on it.
+                        let state = self.clone();
+                        let retired = retired_provider_run_id.clone();
+                        tokio::spawn(async move {
+                            let _ = state.finish_provider_process_retirement(&retired).await;
+                        });
+                    }
+                    let (_, process_key) = removal.unwrap_or((false, None));
                     owned.remove_provider_process_tracking_for_run(
                         &retired_provider_run_id,
                         process_key,

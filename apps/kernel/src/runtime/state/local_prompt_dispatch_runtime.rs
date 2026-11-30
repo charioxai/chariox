@@ -1501,31 +1501,26 @@ impl KernelRuntimeState {
         let state = self.clone();
         tokio::spawn(async move {
             for retired_provider_run_id in retired_provider_run_ids {
-                let cleanup_run_id = retired_provider_run_id.clone();
                 if let Err(error) = state
-                    .with_app_side_effect(move |app| {
-                        crate::app::ProviderLaunchProcessRuntime::new(app)
-                            .remove_run(&cleanup_run_id)
-                    })
+                    .finish_provider_process_retirement(&retired_provider_run_id)
                     .await
                 {
                     crate::logging::warn_with_fields(
                         "daemon.provider",
                         "failed to retire workflow provider process",
-                        serde_json::json!({
-                            "provider_run_id": retired_provider_run_id,
-                            "error": error.to_string(),
-                        }),
+                        serde_json::json!({ "provider_run_id": retired_provider_run_id, "error": error.to_string() }),
                     );
                 }
             }
         });
     }
 
-    async fn finish_retired_workflow_provider_cleanup(
+    /// Removes a retired run's process, retrying while the PTY manager keeps it
+    /// for a pending reap. A retiring target refuses new aliases until this ends.
+    pub(super) async fn finish_provider_process_retirement(
         &self,
         provider_run_id: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<(bool, Option<String>), DaemonError> {
         let mut reported_pending = false;
         loop {
             let cleanup_id = provider_run_id.to_owned();
@@ -1535,26 +1530,18 @@ impl KernelRuntimeState {
                 })
                 .await
             {
-                Ok(_) => return Ok(()),
-                Err(error) => error,
+                Ok(removed) => return Ok(removed),
+                Err(error) if crate::pty::cleanup_retained_for_retry(&error) => error,
+                Err(error) => return Err(error),
             };
-            if !matches!(&error, DaemonError::PtyCleanup { provider_run_id: pending, message }
-                if pending == provider_run_id && matches!(message.as_str(),
-                    "provider descendants have not exited; ownership retained for retry"
-                    | "provider reap has not completed; ownership retained for retry"))
-            {
-                return Err(error);
-            }
             if !reported_pending {
                 crate::logging::warn_with_fields(
                     "daemon.provider",
-                    "workflow provider cleanup retained before replacement launch",
+                    "provider process retirement retained for retry",
                     serde_json::json!({ "provider_run_id": provider_run_id, "error": error.to_string() }),
                 );
                 reported_pending = true;
             }
-            // The same cadence as the owned prompt-abort finisher. Keep the
-            // exact predecessor's witnesses until the normal remover succeeds.
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -1589,7 +1576,7 @@ impl KernelRuntimeState {
             );
             for retired_provider_run_id in retired_provider_run_ids {
                 if let Err(error) = state
-                    .finish_retired_workflow_provider_cleanup(&retired_provider_run_id)
+                    .finish_provider_process_retirement(&retired_provider_run_id)
                     .await
                 {
                     crate::logging::warn_with_fields(
@@ -1724,11 +1711,8 @@ impl KernelRuntimeState {
                 .is_none_or(|current| current.started_at_ms() != started.run.started_at_ms())
             {
                 drop(initialization_permit);
-                let cleanup_id = provider_run_id.clone();
                 let _ = state
-                    .with_app_side_effect(move |app| {
-                        crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&cleanup_id)
-                    })
+                    .finish_provider_process_retirement(&provider_run_id)
                     .await;
                 return;
             }
