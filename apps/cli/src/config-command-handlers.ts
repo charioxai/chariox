@@ -1,3 +1,8 @@
+import {
+  agentsOffloadUsage,
+  formatAgentsOffloadSummary,
+  parseAgentsOffloadChange,
+} from "@chariox/kernel-client"
 import { visibleUserConfigEntries, workspaceLiveSyncUiEnabled } from "@chariox/kernel-client/workspace-live-sync-mode"
 import type {
   CharioxUserConfigPayload,
@@ -26,17 +31,28 @@ export async function handleConfigSlashCommand(
 ): Promise<void> {
   const [subcommand, keyPath, ...rest] = command.args
   if (subcommand === "agents-offload") {
-    if (rest.length || (keyPath && keyPath !== "on" && keyPath !== "off")) {
-      deps.flashFooter("usage: /config agents-offload [on|off]", "error")
+    const change = parseAgentsOffloadChange(keyPath, rest)
+    if (change === "usage") {
+      deps.flashFooter(agentsOffloadUsage.replace("config ", "/config "), "error")
       return
     }
-    if (!deps.getUserConfig || (keyPath && !deps.setUserConfigValue)) {
+    if (
+      !deps.getUserConfig
+      || (change && change.value !== null && !deps.setUserConfigValue)
+      || (change && change.value === null && !deps.unsetUserConfigValue)
+    ) {
       deps.flashFooter("user config is unavailable in this build", "error")
       return
     }
-    if (keyPath) await deps.setUserConfigValue!("agents.offload_without_asking", keyPath === "on" ? "true" : "false")
+    if (change) {
+      if (change.value === null) {
+        await deps.unsetUserConfigValue!(change.path)
+      } else {
+        await deps.setUserConfigValue!(change.path, change.value)
+      }
+    }
     const payload = await deps.getUserConfig()
-    deps.appendNotice(`Agents may offload and acquire machines without asking: ${payload.config.agents?.offload_without_asking === true ? "On" : "Off"}`)
+    deps.appendNotice(formatAgentsOffloadSummary(payload.config.agents))
     return
   }
   if (!subcommand || subcommand === "show") {

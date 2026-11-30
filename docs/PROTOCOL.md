@@ -7831,25 +7831,29 @@ card names the chosen option, and its title names the requesting agent and the o
 
 - relay peer 453 (local 1016): `CaptureForHomeVault` `Prepare` carries `env_uses`, the existing Vault entries the worker's `chariox.vault.capture_command` runs with (`origin` and `env`). The home checks each against its origin before it asks for an unlock, so an unknown entry or a wrong origin is refused at once.
 
-### Machines without asking — local 1015 (relay peer 452)
+### No-ask offload and rental budget — local 1015 (relay peer 452)
 
-One owner setting decides whether an agent's machine acquisition (`chariox.machines.acquire`, and the
-machine `chariox.jobs.run` offloads to) waits for the owner's card: `agents.offload_without_asking`, with
-its limits in the same user config:
+An owner's per-kernel no-ask budget decides when an agent's machine acquisition (`chariox.machines.acquire`, and the
+machine `chariox.jobs.run` offloads to) proceeds without an approval card instead of asking every time:
+`agents.offload_without_asking`, together with its budget limits in the same user config:
 
 | key | value | unset |
 |---|---|---|
-| `agents.offload_without_asking` | `true` / `false` | off: every acquisition asks the owner |
+| `agents.offload_without_asking` | `true` (`Within budget`) / `false` (`Ask every time`) | `Ask every time`: every acquisition asks the owner |
 | `agents.offload_classes` | class ids from the machine options, comma-separated | only the smallest class offered |
 | `agents.offload_max_machines` | positive integer | 4 |
 | `agents.offload_daily_cap_micros` | millionths of the account's currency per UTC day | no cap |
 
-Settings (web) shows them as rows under the "without asking" switch of Machines & kernels; the CLI uses
-`config agents-offload [on|off | classes <class,...>|smallest | max <n>|default | cap <amount>|none]`.
-Only the owner changes them: every `agents.*` key is human-only for Room agents, access grants and
-`/sudo`.
+Settings (web) > Machines & kernels shows them as the **Offload and rent without asking** budget (`Ask every time` vs
+`Within budget`, with **Allowed sizes**, **At the same time**, and **Spending cap** rows when `Within budget` is
+chosen). Both the CLI (`chariox config agents-offload`) and TUI (`/config agents-offload`) use the same
+`[budget|ask|on|off | classes <class,...>|smallest | max <n>|default | cap <amount>|none]` syntax and report the full
+budget. Only the owner changes `agents.*` keys: every `agents.*` key is human-only for Room agents, access grants and
+`/sudo`. Account-level machine limits (`machinesAtOnce` and `spendPerDayMicros`, enforced by Cloud across all machines
+in the account) use a separate dedicated limits path: agents may read and lower those account limits, while raising them
+requires the owner (via an approval card showing old → new values or their `/sudo`).
 
-The kernel decides in one place (`machine_acquisition/without_asking.rs`). With the setting on, a request
+The kernel decides in one place (`machine_acquisition/without_asking.rs`). When the budget is active (`Within budget`), a request
 for an allowed class, while fewer than the maximum machines acquired without asking are running and
 today's cost of those machines is below the cap, goes ahead with no card. Each one is recorded in the
 kernel's ledger (class, rate per minute, start, end) and the agent's Room gets a notice when it starts
