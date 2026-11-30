@@ -50,12 +50,9 @@ impl KernelRuntimeState {
         .await?;
         // The owner's Stop holds an agent's messages until someone takes it up again. A new
         // parent does, so what waited for the agent runs now, within the new parent's tree.
-        if request.parent_agent_id.is_some() {
+        if let Some((task, revision)) = placement.handed_over {
             self.owned.durable_state_store.agent_lifecycle(
-                crate::durable_state::agent_lifecycle::Operation::LiftOwnerStop {
-                    room: request.session_id.clone(),
-                    agent: placement.agent.id().to_owned(),
-                },
+                crate::durable_state::agent_lifecycle::Operation::LiftOwnerStop { task, revision },
             )?;
             Box::pin(self.deliver_agent_inbox(&request.session_id, placement.agent.id())).await?;
         }
@@ -72,6 +69,8 @@ struct AgentPlacement {
     leased: Vec<String>,
     /// The local agents of the moved team.
     local: Vec<String>,
+    /// The owner-stopped task (id, revision) a move to a different parent takes up.
+    handed_over: Option<(String, u64)>,
 }
 
 impl KernelRuntimeOwnedState {
@@ -118,6 +117,16 @@ impl KernelRuntimeOwnedState {
             )
             .map_err(crate::runtime::room_tool_admission::denied)?;
         }
+        // Placing an agent under the parent it already has takes nobody new up: the Stop stays.
+        let handed_over = match request.parent_agent_id.as_deref() {
+            Some(parent) if agent.parent_agent_id() != Some(parent) => self
+                .durable_state_store
+                .agent_tasks(Some(&request.session_id), Some(&request.agent_id))?
+                .pop()
+                .filter(crate::durable_state::agent_lifecycle::AgentTaskExecution::stopped_by_owner)
+                .map(|task| (task.task_id, task.revision)),
+            _ => None,
+        };
         let agent = self.agent_store.set_parent_agent(
             &request.agent_id,
             request.parent_agent_id.clone().map(AgentRef::local),
@@ -130,6 +139,7 @@ impl KernelRuntimeOwnedState {
             moved,
             leased,
             local,
+            handed_over,
         })
     }
 }

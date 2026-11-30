@@ -652,13 +652,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             owner,
             revision,
         } => cancel_task(tx, &task, &owner, revision, true),
-        Operation::LiftOwnerStop { room, agent } => {
-            let newest =
-                super::tasks_where(tx, "room_id=?1 AND agent_id=?2", params![room, agent])?.pop();
-            if let Some(mut newest) = newest.filter(AgentTaskExecution::stopped_by_owner) {
-                newest.reason = HANDED_OVER_REASON.into();
-                newest.revision += 1;
-                save(tx, &newest)?;
+        Operation::LiftOwnerStop { task, revision } => {
+            let mut stopped = load(tx, &task)?;
+            if stopped.revision == revision && stopped.stopped_by_owner() {
+                stopped.reason = HANDED_OVER_REASON.into();
+                stopped.revision += 1;
+                save(tx, &stopped)?;
             }
             Ok(Outcome::Saved)
         }
