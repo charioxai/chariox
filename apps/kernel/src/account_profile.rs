@@ -2957,13 +2957,40 @@ impl ProviderAccountProfileRegistry {
         profile_id: &str,
     ) -> Result<ProviderAccountMaterialization, DaemonError> {
         let provider = normalize_provider(provider)?;
-        let document = self.read_document()?;
-        let stored = resolve_stored_profile(&document, owner_user_id, provider, profile_id)?;
-        let mut files = materialization_files(&stored.locator)?;
+        // One read of the registry: a second read_document() while this guard is held deadlocks
+        // the kernel as soon as a writer queues between the two (std's RwLock prefers writers).
+        let (profile, mut files, credential_source) = {
+            let document = self.read_document()?;
+            let stored = resolve_stored_profile(&document, owner_user_id, provider, profile_id)?;
+            let credential_source = (provider == "claude")
+                .then(|| {
+                    account_copy::credential_source_in_document(
+                        &document,
+                        owner_user_id,
+                        provider,
+                        profile_id,
+                    )
+                    .map(|source| source.public.profile_id.clone())
+                })
+                .transpose()?;
+            let profile = ProviderAccountReplicaMetadata {
+                provider_account_id: stored.provider_account_id.clone(),
+                owner_user_id: stored.public.owner_user_id.clone(),
+                provider: stored.public.provider.clone(),
+                profile_id: stored.public.profile_id.clone(),
+                label: stored.public.label.clone(),
+                origin: stored.public.origin,
+                is_default: stored.public.is_default,
+            };
+            (
+                profile,
+                materialization_files(&stored.locator)?,
+                credential_source,
+            )
+        };
         // Row 274: a Claude login held as a Vault setup token is the one that crosses to another
         // machine (the launch carries it). The native refresh credential beside it never does.
-        if provider == "claude" {
-            let source = self.credential_source_profile_id(owner_user_id, provider, profile_id)?;
+        if let Some(source) = credential_source {
             if crate::provider::provider_account_credential_uses_vault(
                 owner_user_id,
                 provider,
@@ -2973,15 +3000,7 @@ impl ProviderAccountProfileRegistry {
             }
         }
         Ok(ProviderAccountMaterialization {
-            profile: ProviderAccountReplicaMetadata {
-                provider_account_id: stored.provider_account_id.clone(),
-                owner_user_id: stored.public.owner_user_id.clone(),
-                provider: stored.public.provider.clone(),
-                profile_id: stored.public.profile_id.clone(),
-                label: stored.public.label.clone(),
-                origin: stored.public.origin,
-                is_default: stored.public.is_default,
-            },
+            profile,
             files,
             generated_at_ms: crate::session::unix_epoch_ms(),
         })

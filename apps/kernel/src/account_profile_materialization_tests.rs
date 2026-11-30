@@ -524,3 +524,57 @@ fn opencode_auth_store_without_services_counts_as_signed_out() {
             .unwrap());
     }
 }
+
+#[test]
+fn a_claude_export_never_reads_the_registry_twice_while_a_writer_waits() {
+    // Row 813: the export held its read guard and read the registry again. Once a writer queued
+    // between the two reads, std's writer-preferring RwLock parked the export, the writer and
+    // every later reader for good, and the kernel froze.
+    let fixture = ProfileFixture::new();
+    let profile = fixture
+        .registry
+        .create_managed("owner", "claude", "Work")
+        .unwrap();
+    let environment = fixture
+        .registry
+        .resolve_environment("owner", "claude", &profile.profile_id)
+        .unwrap();
+    fs::write(
+        Path::new(&environment["CLAUDE_CONFIG_DIR"]).join(".credentials.json"),
+        br#"{"claudeAiOauth":{"refreshToken":"fixture-refresh"}}"#,
+    )
+    .unwrap();
+    let registry =
+        Arc::new(ProviderAccountProfileRegistry::open(fixture.root.join("accounts.json")).unwrap());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let registry = Arc::clone(&registry);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                drop(registry.write_document().unwrap());
+                std::thread::yield_now();
+            }
+        })
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    {
+        let registry = Arc::clone(&registry);
+        let profile_id = profile.profile_id.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2_000 {
+                registry
+                    .export_materialization("owner", "claude", &profile_id)
+                    .unwrap();
+            }
+            let _ = done.send(());
+        });
+    }
+    let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
+    stop.store(true, Ordering::Relaxed);
+    assert!(
+        outcome.is_ok(),
+        "a Claude export deadlocked against a queued registry writer"
+    );
+    writer.join().unwrap();
+}
