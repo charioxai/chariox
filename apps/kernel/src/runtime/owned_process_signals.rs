@@ -327,6 +327,13 @@ impl OwnedProcessSignals {
         self.kill_owned_with(snapshot, send_process_signal)
     }
 
+    /// Ends the tree, except the jobs that left it on purpose once their agent accepted them
+    /// (see `release_detached_jobs`): they are told apart while the whole tree is frozen, so
+    /// nothing forks or reparents meanwhile, and resume before the rest ends.
+    pub(crate) fn kill_owned_processes_keeping_detached(&mut self) -> io::Result<()> {
+        self.kill_owned_keeping_with(snapshot, send_process_signal, true)
+    }
+
     #[cfg(unix)]
     pub(crate) fn signal_owned_processes(&mut self, signal: i32) -> io::Result<()> {
         let rows = snapshot()?;
@@ -348,8 +355,17 @@ impl OwnedProcessSignals {
     /// waits for, ends last.
     fn kill_owned_with(
         &mut self,
+        inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
+        send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.kill_owned_keeping_with(inspect, send, false)
+    }
+
+    fn kill_owned_keeping_with(
+        &mut self,
         mut inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
         mut send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
+        keep_detached: bool,
     ) -> io::Result<()> {
         let mut stopped = std::collections::BTreeSet::new();
         loop {
@@ -370,6 +386,22 @@ impl OwnedProcessSignals {
             }
         }
         let rows = inspect()?;
+        if keep_detached {
+            let frozen = self.owned.clone();
+            self.release_detached_from(&rows)?;
+            let current = inspect()?;
+            for (pid, start) in frozen {
+                if self.owned.contains_key(&pid) || !stopped.contains(&pid) {
+                    continue;
+                }
+                if let Some(row) = current
+                    .iter()
+                    .find(|row| row.pid == pid && !start.is_empty() && row.start == start)
+                {
+                    send(row, Signal::Continue)?;
+                }
+            }
+        }
         for pid in self.parents_first(&rows).into_iter().rev() {
             self.signal_current(pid, Signal::Kill, &mut inspect, &mut send)?;
         }
@@ -637,6 +669,7 @@ fn send_process_signal(row: &ProcessIdentity, signal: Signal) -> io::Result<()> 
             row,
             match signal {
                 Signal::Stop => libc::SIGSTOP,
+                Signal::Continue => libc::SIGCONT,
                 Signal::Kill => libc::SIGKILL,
             },
         )
@@ -783,6 +816,7 @@ fn procargs2_environment(buffer: &[u8]) -> io::Result<Vec<u8>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
     Stop,
+    Continue,
     Kill,
 }
 
@@ -790,6 +824,7 @@ enum Signal {
 fn send_signal(pid: i32, signal: Signal) -> io::Result<()> {
     let signal = match signal {
         Signal::Stop => libc::SIGSTOP,
+        Signal::Continue => libc::SIGCONT,
         Signal::Kill => libc::SIGKILL,
     };
     send_signal_with(pid, signal)
@@ -1153,6 +1188,63 @@ mod tests {
             signals.owned.keys().copied().collect::<Vec<_>>(),
             [42, 43, 46],
             "the next cleanup must not recapture transferred jobs"
+        );
+    }
+
+    #[test]
+    fn keeping_detached_jobs_freezes_the_tree_resumes_them_and_ends_the_rest() {
+        let mut rows = vec![
+            row(42, 1, 42, "root"),
+            row(43, 42, 43, "attached-tool"),
+            row(44, 1, 44, "detached-job"),
+        ];
+        for entry in &mut rows {
+            entry.session = entry.group;
+        }
+        let mut signals = OwnedProcessSignals {
+            root: 42,
+            exclusive_session: Some(42),
+            owned: rows
+                .iter()
+                .map(|row| (row.pid, row.start.clone()))
+                .collect(),
+            claim: Claim::default(),
+        };
+        // The attached tool forks a child of its own session while the tree is being frozen.
+        let mut forked = row(45, 43, 45, "forked-child");
+        forked.session = 45;
+        let mut reads = 0;
+        let mut sent = Vec::new();
+        signals
+            .kill_owned_keeping_with(
+                || {
+                    reads += 1;
+                    let mut current = rows.clone();
+                    if reads > 1 {
+                        current.push(forked.clone());
+                    }
+                    Ok(current)
+                },
+                |row, signal| {
+                    sent.push((row.pid, signal));
+                    Ok(())
+                },
+                true,
+            )
+            .unwrap();
+        use Signal::{Continue, Kill, Stop};
+        assert_eq!(
+            sent,
+            [
+                (42, Stop),
+                (44, Stop),
+                (43, Stop),
+                (45, Stop),
+                (44, Continue),
+                (45, Kill),
+                (43, Kill),
+                (42, Kill)
+            ]
         );
     }
 

@@ -253,3 +253,96 @@ while IFS= read -r line; do :; done"#,
         "stopping the agent's released processes left the job running"
     );
 }
+
+/// The leader exited, and nothing polled it before the retirement reaps it: the agent still
+/// takes the detached job, and nothing is signalled by the reaped PID.
+#[test]
+fn a_leader_that_exited_unpolled_retires_and_its_detached_job_stays_the_agents() {
+    let worktree = crate::test_support::TestWorktree::new("pty-exited-leader");
+    let run = agent_run(
+        &worktree,
+        "pty-exited-run",
+        "pty-exited-agent",
+        &format!(
+            r#"(nohup {} </dev/null >/dev/null 2>&1 &)
+sleep 1; exit 3"#,
+            crate::test_support::detached_job("\"$DETACHED\"", 8893),
+        ),
+    );
+    let mut manager = PtyManager::new();
+    manager
+        .spawn_for_run(&run)
+        .expect("the provider process starts");
+    wait_for_pids(&worktree, &["detached.pid"]);
+    let job = pid(&worktree, "detached.pid").unwrap();
+    let leader = manager
+        .process_id(run.id())
+        .ok()
+        .flatten()
+        .expect("the provider process has a PID") as i32;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(leader) {
+        assert!(
+            Instant::now() < deadline,
+            "the provider process did not end"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    manager
+        .remove_process_retrying(run.id())
+        .expect("the exited provider retires");
+    std::thread::sleep(Duration::from_millis(600));
+    let job_alive = alive(job);
+    let (listed, stopped) = listed_then_stopped("pty-exited-agent", job);
+    // SAFETY: the positive PID of the job this test started; never a group.
+    unsafe { libc::kill(job, libc::SIGKILL) };
+    assert!(
+        job_alive,
+        "a job the agent detached ended with its exited provider"
+    );
+    assert!(listed, "the detached job is not listed under its agent");
+    assert!(
+        stopped,
+        "stopping the agent's released processes left the job running"
+    );
+}
+
+/// A tool keeps starting commands of their own sessions while the provider retires: the frozen
+/// tree takes every one of them, however late it forked.
+#[test]
+fn commands_a_tool_starts_while_its_provider_retires_end_with_it() {
+    let worktree = crate::test_support::TestWorktree::new("pty-racing-child");
+    let run = agent_run(
+        &worktree,
+        "pty-racing-run",
+        "pty-racing-agent",
+        r#"(while :; do setsid sleep 8892 </dev/null >/dev/null 2>&1 & echo $! > "$TOOL"; sleep 0.02; done) &
+while IFS= read -r line; do :; done"#,
+    );
+    let mut manager = PtyManager::new();
+    manager
+        .spawn_for_run(&run)
+        .expect("the provider process starts");
+    wait_for_pids(&worktree, &["tool.pid"]);
+    let leader = manager
+        .process_id(run.id())
+        .ok()
+        .flatten()
+        .expect("the provider process has a PID") as i32;
+    manager
+        .remove_process_retrying(run.id())
+        .expect("the provider retires");
+    let provider_exited = !alive(leader);
+    std::thread::sleep(Duration::from_millis(300));
+    let survivor = crate::test_support::detached_sleeper_running(8892);
+    if survivor {
+        let _ = std::process::Command::new("pkill")
+            .args(["-x", "-f", "sleep 8892"])
+            .status();
+    }
+    assert!(provider_exited, "the provider survived its retirement");
+    assert!(
+        !survivor,
+        "a command the tool started during retirement survived it"
+    );
+}
