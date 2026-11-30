@@ -119,6 +119,14 @@ impl ProviderProcessService {
         &mut self,
         mut outcome: ProviderRunStartedOutcome,
     ) -> Result<ProviderRunStartedOutcome, DaemonError> {
+        if self.kernel_stopping {
+            return Err(DaemonError::LocalTransport {
+                operation: "commit_provider_launch",
+                message:
+                    "the kernel is stopping, so it starts no provider; retry after it starts again"
+                        .into(),
+            });
+        }
         if self.runs.contains_key(outcome.run().id()) {
             return Err(DaemonError::LocalTransport {
                 operation: "commit_provider_launch",

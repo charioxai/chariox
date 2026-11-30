@@ -697,6 +697,12 @@ impl ProviderProcessServiceStore {
             .reconcile_run_liveness_provider_only(session_id, run_id, process_running)
     }
 
+    /// From here on no provider run starts, so the stop's own termination of
+    /// the committed runs ends every provider process this kernel launched.
+    pub(crate) fn stop_launches_for_shutdown(&self) {
+        self.write().kernel_stopping = true;
+    }
+
     pub(crate) fn terminate_session_runs_provider_only(
         &self,
         session_id: &str,
