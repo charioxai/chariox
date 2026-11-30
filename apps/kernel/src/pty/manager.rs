@@ -2012,8 +2012,9 @@ impl PtyManager {
                     .release_detached_jobs()
                     .map_err(|error| cleanup_error(error.to_string()))?;
             }
-            signals
-                .kill_owned_processes()
+            // Pending until every member is confirmed stopped or gone; nothing is killed sooner.
+            let ended = signals
+                .retire_owned_processes()
                 .map_err(|error| cleanup_error(error.to_string()))?;
             #[cfg(test)]
             if let Some(hold) = &process.retirement_hold {
@@ -2031,10 +2032,7 @@ impl PtyManager {
                     ));
                 }
             }
-            if signals
-                .has_running_owned_processes()
-                .map_err(|error| cleanup_error(error.to_string()))?
-            {
+            if !ended {
                 return Err(cleanup_error(
                     "provider descendants have not exited; ownership retained for retry".into(),
                 ));
