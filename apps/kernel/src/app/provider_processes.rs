@@ -226,6 +226,12 @@ impl<'a> ProviderProcessTracker<'a> {
             .get(provider_run_id)
             .cloned();
         let (removed, process_key) = remove_provider_pty_process(self.app, provider_run_id, reaps)?;
+        // What the run's agent covered ends with the run, whether or not the run had a PTY.
+        self.app
+            .provider_process_tracking
+            .write()
+            .agent_covered
+            .remove(provider_run_id);
         let process_key = tracked_process_key.or(process_key);
         let Some(process_key) = process_key else {
             return Ok(removed);

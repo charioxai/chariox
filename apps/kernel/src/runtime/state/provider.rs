@@ -484,6 +484,11 @@ impl KernelRuntimeOwnedState {
     ) {
         self.workspace_identity_monitor
             .remove_provider_run(provider_run_id);
+        // What the run's agent covered ends with the run, whether or not the run had a PTY.
+        self.provider_process_tracking
+            .write()
+            .agent_covered
+            .remove(provider_run_id);
         let process_key = self
             .provider_process_tracking
             .read()

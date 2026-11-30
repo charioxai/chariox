@@ -135,12 +135,23 @@ impl KernelRuntimeState {
         {
             return Err(Refusal::CoverOutside.error());
         }
+        // The run's covers that exited are checked with the tracking lock released: every
+        // kernel access lookup waits on it.
+        let covers = self
+            .owned
+            .provider_process_tracking
+            .read()
+            .agent_covered
+            .get(run_id)
+            .cloned()
+            .unwrap_or_default();
+        let exited: Vec<_> = covers.into_iter().filter(ProcessIdentity::exited).collect();
         let mut tracking = self.owned.provider_process_tracking.write();
         let covered = tracking
             .agent_covered
             .entry(run_id.to_string())
             .or_default();
-        covered.retain(|process| !process.exited());
+        covered.retain(|process| !exited.contains(process));
         if !covered.iter().any(|process| process.same_process(&target)) {
             if covered.len() >= super::super::kernel_access::cover::MAX_COVERED {
                 return Err(Refusal::CoverLimit.error());
