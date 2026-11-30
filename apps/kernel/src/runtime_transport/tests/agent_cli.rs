@@ -475,6 +475,37 @@ async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_ru
     kernel.stop().await;
 }
 
+/// Row 614: every job is marked as one, so its CLI can say the job has no kernel
+/// credential instead of "start the kernel"; a job whose agent has no live run
+/// gets the mark and no credential.
+#[tokio::test]
+async fn a_job_is_marked_and_one_without_a_live_run_has_no_credential() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(room, Some(&room.agent_id), "env; echo JOB_ENV_END");
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_JOB").map(String::as_str),
+        Some("1")
+    );
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    let exec_id = kernel.open_job(room, Some(&room.agent_id), "env; echo JOB_ENV_END");
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_JOB").map(String::as_str),
+        Some("1")
+    );
+    assert!(!environment.contains_key("CHARIOX_AGENT_CLI_TOKEN"));
+    assert!(!environment.contains_key("CHARIOX_KERNEL_URL"));
+    kernel.stop().await;
+}
+
 /// Row 614: every agent run, on every provider, gets the credential of its own
 /// kernel in its process environment, which the tools of its shell read.
 #[test]

@@ -10,6 +10,8 @@ use crate::runtime_transport::agent_cli;
 /// hot reload, so a job that keeps running across one keeps its credential.
 const JOB_CLI_KEY_FILE: &str = "job-cli-key";
 
+const JOB_MARKER_ENV: &str = "CHARIOX_KERNEL_JOB";
+
 impl KernelRuntimeState {
     /// The kernel endpoint and credential a job's process gets. A job of an agent
     /// with a live run on this kernel uses that run's own credential, so it stops
@@ -20,7 +22,8 @@ impl KernelRuntimeState {
         &self,
         intent: &crate::room_exec::LaunchIntent,
     ) -> BTreeMap<String, String> {
-        let mut environment = BTreeMap::new();
+        // Marks the job, so its CLI says it has no credential instead of "start the kernel".
+        let mut environment = BTreeMap::from([(JOB_MARKER_ENV.to_string(), "1".to_string())]);
         match intent.acting_agent.as_deref() {
             Some(agent) => {
                 if let Some(run) = self
