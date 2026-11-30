@@ -1587,7 +1587,10 @@ async fn an_acquire_without_a_request_id_waits_names_its_id_and_the_retry_uses_t
         }
     }
     let acquired = acquired.expect("the retry with the same id acquires");
-    assert!(acquired["allocation_ref"].is_string(), "{acquired}");
+    assert_eq!(
+        acquired["allocation"]["allocation_ref"], "allocation-1",
+        "{acquired}"
+    );
     assert_eq!(service.acquires.lock().unwrap().len(), 1);
     assert!(state
         .list_owner_interactions(&owner)

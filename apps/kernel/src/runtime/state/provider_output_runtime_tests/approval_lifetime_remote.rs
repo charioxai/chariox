@@ -662,10 +662,11 @@ async fn approval_lifetime_remote_retried_forward_joins_the_same_decision() {
         provider_run_id: f.run.clone(),
         prompt_id: "home-A".into(),
     };
+    let admitted = native_approval(&f, Some(origin));
     let forward = |f: &Fixture| {
         let runtime = f.runtime.clone();
         let context = context(f, true);
-        let interaction = native_approval(f, Some(origin.clone()));
+        let interaction = admitted.clone();
         tokio::spawn(async move {
             crate::runtime::native_interaction_bridge::forward_relay_native_interaction(
                 &runtime,

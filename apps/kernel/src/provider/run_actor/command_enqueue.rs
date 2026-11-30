@@ -706,6 +706,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let mailbox = ProviderRunActorMailbox::default();
+        mailbox.wait_for_terminate_like_production_in_tests();
         mailbox.insert_claude_runtime(run.id().to_string(), binding.state);
 
         mailbox.spawn_terminate(run.id().to_string(), run.clone());

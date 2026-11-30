@@ -1118,6 +1118,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
             "target_kernel_id":target.daemon_id, "target_key_thumbprint":crate::runtime::terminal_pairings::public_key_thumbprint(&target.relay_public_key),"replace":false
         }});
         if scenario == CopyScenario::SourceExpiredReceipt {
+            target_router
+                .runtime_state()
+                .test_set_account_copy_unlock_wait(Duration::from_secs(8));
             request["CopyProviderAccountToKernel"]["operation_id"] = "review-source-retry".into();
             crate::secret::lock_chariox_encrypted_vault(&target_vault).unwrap();
             let waiting = source_request(&source_router, request.clone())
@@ -1263,9 +1266,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
                     .unwrap(),
             );
             let remaining = expires.saturating_sub(crate::session::unix_epoch_ms());
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_millis(remaining) + Duration::from_secs(1)).await;
-            tokio::time::resume();
+            // Expire the copy while the live relay continues to service peer heartbeats.
+            sleep(Duration::from_millis(remaining) + Duration::from_millis(100)).await;
             assert_eq!(
                 review_wait_copy_status(&source_router, "review-source-unserved", "failed").await
                     ["code"],

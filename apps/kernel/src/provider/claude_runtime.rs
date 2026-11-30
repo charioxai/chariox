@@ -352,6 +352,7 @@ pub(crate) fn drain_claude_events(
     }
     let mut batch = ProviderPromptSignalBatch::default();
     batch.chunks.append(&mut state.unsent_chunks);
+    let mut output_drained = false;
     for _ in 0..CLAUDE_EVENT_DRAIN_MAX_MESSAGES {
         match state.output.receiver.try_recv() {
             Ok(ClaudeRuntimeMessage::Stdout(value)) => {
@@ -380,7 +381,10 @@ pub(crate) fn drain_claude_events(
                 apply_claude_stderr(run, state, &line, &mut batch);
             }
             Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Disconnected) => {
+                output_drained = true;
+                break;
+            }
         }
     }
     apply_claude_usage_capture(run, state, &mut batch);
@@ -413,7 +417,9 @@ pub(crate) fn drain_claude_events(
         state.exit_reported = true;
         clear_active_claude_turn(state);
     }
-    if !batch.prompt_completed && !state.exit_reported {
+    // The child can exit while its readers still have its last answer and result.
+    // Let both readers finish and consume their buffered events before settling that exit.
+    if output_drained && !batch.prompt_completed && !state.exit_reported {
         match state.child.try_wait() {
             Ok(Some(status)) => {
                 state.exit_reported = true;

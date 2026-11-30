@@ -145,9 +145,11 @@ fn the_owners_agents_control_each_other_but_not_upward() {
 }
 
 async fn command_table() {
-    let world = world("subtree-command-table").await;
+    let main_world = world("subtree-command-table").await;
     assert_eq!(
-        room_command(&world, "a", "agent children").await.payload["response"]["children"]
+        room_command(&main_world, "a", "agent children")
+            .await
+            .payload["response"]["children"]
             .as_array()
             .unwrap()
             .len(),
@@ -155,7 +157,6 @@ async fn command_table() {
         "a sees b, s and the grandchild d"
     );
     let verbs = [
-        "agent cancel {}",
         "agent deadline {} 30m",
         "agent deadline get {}",
         "agent children {}",
@@ -174,21 +175,41 @@ async fn command_table() {
     let refused = [("b", "a"), ("q", "b")];
     for verb in verbs {
         for (caller, target) in allowed {
-            let result = room_command(&world, caller, &verb.replace("{}", target)).await;
+            let result = room_command(&main_world, caller, &verb.replace("{}", target)).await;
             assert!(
                 !refused_by_policy(&result),
                 "{caller} -> {target}: {verb}: {result:?}"
             );
         }
         for (caller, target) in refused {
-            let result = room_command(&world, caller, &verb.replace("{}", target)).await;
+            let result = room_command(&main_world, caller, &verb.replace("{}", target)).await;
             assert!(
                 refused_by_policy(&result),
                 "{caller} -> {target}: {verb}: {result:?}"
             );
         }
     }
-    let deadline = room_command(&world, "a", "agent deadline get d").await;
+    // Stop retires a target's live run. Each row needs a fresh tree so a
+    // previously stopped target can exercise its own authority as a caller.
+    for (caller, target, denied) in allowed
+        .into_iter()
+        .map(|(caller, target)| (caller, target, false))
+        .chain(
+            refused
+                .into_iter()
+                .map(|(caller, target)| (caller, target, true)),
+        )
+    {
+        let world = world(&format!("subtree-cancel-{caller}-{target}")).await;
+        let result = room_command(&world, caller, &format!("agent cancel {target}")).await;
+        assert_eq!(result.ok, !denied, "{caller} -> {target}: {result:?}");
+        assert_eq!(
+            refused_by_policy(&result),
+            denied,
+            "{caller} -> {target}: {result:?}"
+        );
+    }
+    let deadline = room_command(&main_world, "a", "agent deadline get d").await;
     assert!(deadline.ok, "{deadline:?}");
     assert!(
         deadline.payload["response"]["deadline"]["deadline_ms"]
@@ -197,7 +218,7 @@ async fn command_table() {
         "the grandchild's deadline was armed by its grandparent"
     );
     // A caller that is not a Room agent has no tools at all.
-    assert!(world
+    assert!(main_world
         .router
         .dispatch_authenticated_runtime_tool_call(
             "not-an-agent-token",
@@ -209,11 +230,11 @@ async fn command_table() {
     // Room-wide reads are open to every room agent.
     for who in ["a", "peer", "b"] {
         for command in ["agent usage", "agent profiles"] {
-            let result = room_command(&world, who, command).await;
+            let result = room_command(&main_world, who, command).await;
             assert!(result.ok, "{who}: {command}: {result:?}");
         }
     }
-    let _ = (&world.app, &world.other_room);
+    let _ = (&main_world.app, &main_world.other_room);
 }
 
 #[test]

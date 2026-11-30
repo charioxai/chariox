@@ -215,6 +215,11 @@ impl KernelRuntimeOwnedState {
         self.provider_process_projection.invalidate();
         let _ = self.session_snapshot(session_id)?;
         let current_session = self.session_store.get_session(session_id)?;
+        let agent = if self.apply_agent_profile_after_turn(&current_session, agent_id)? {
+            self.agent_store.get_agent(agent_id)?
+        } else {
+            agent
+        };
         let hold_queued_prompts = current_session
             .metaagent_task(agent_id)
             .is_some_and(|task| task.status() == crate::session::MetaagentTaskStatus::Paused)

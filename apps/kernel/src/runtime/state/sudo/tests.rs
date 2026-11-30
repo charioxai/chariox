@@ -351,7 +351,7 @@ pub(super) fn fixture_for_owner(
 // MP-08 / MP-11, P2: exercise the actual MCP router with room tools enabled.
 #[tokio::test]
 async fn sudo_room_tools_keep_approvals_and_elevation_with_the_person() {
-    let f = fixture_with_options(None, true);
+    let f = fixture_with_options(Some("exec /bin/cat"), true);
     assert!(
         f.router
             .dispatch_authenticated_runtime_tool_call(
@@ -455,9 +455,46 @@ async fn sudo_room_tools_keep_approvals_and_elevation_with_the_person() {
             .await
             .is_err());
     }
-    f.state
-        .revoke_sudo(Some("local"), Some(&turn.entry_id), "explicit_revoke")
-        .unwrap();
+    assert_eq!(
+        f.state
+            .revoke_sudo(Some("local"), Some(&turn.entry_id), "explicit_revoke")
+            .unwrap(),
+        1
+    );
+    assert!(f.state.list_sudo_turns("local").is_empty());
+
+    // Revocation stops the bound owned run. The same agent keeps ordinary
+    // owner authority when it launches again with its own current run token.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let session = f
+                .state
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            if f.state
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &turn.agent_id)
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("revocation should settle the cancelled turn");
+    assert_eq!(
+        f.state
+            .owned
+            .provider_store
+            .get_run(f.run.id())
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Ended
+    );
     assert!(
         f.router
             .dispatch_authenticated_runtime_tool_call(
@@ -466,8 +503,39 @@ async fn sudo_room_tools_keep_approvals_and_elevation_with_the_person() {
                 serde_json::json!({"request":{"ListSessions":null}}),
             )
             .await
-            .is_ok_and(|result| result.ok),
-        "row 405: revoking a window leaves the owner's authority"
+            .is_err(),
+        "the stopped run loses its token"
+    );
+
+    let next_run = {
+        let mut app = f.app.lock().await;
+        let next = app
+            .launch_provider(
+                LaunchProviderRequest::new(
+                    &turn.session_id,
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "default",
+                )
+                .with_agent_id(&turn.agent_id),
+            )
+            .unwrap();
+        app.update_provider_run_projection(next.clone());
+        next
+    };
+    assert_ne!(next_run.id(), f.run.id());
+    let result = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            next_run.runtime_mcp_auth_token().unwrap(),
+            "chariox_kernel_request",
+            serde_json::json!({"request":{"ListSessions":null}}),
+        )
+        .await;
+    assert!(
+        result.as_ref().is_ok_and(|result| result.ok),
+        "row 405: revoking a window leaves the owner's authority: {result:?}"
     );
 }
 

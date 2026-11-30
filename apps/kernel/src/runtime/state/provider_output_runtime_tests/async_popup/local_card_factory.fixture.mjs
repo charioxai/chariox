@@ -31,7 +31,19 @@ host.tabs.set(tab.tab_id, tab);
 host.target = async command => ({ ...tab, tab_id: command.tab_id });
 host.displayTarget = async command => ({ ...tab, tab_id: command.tab_id, document_id: state.document_id });
 host.browser = { close: async () => {}, reconcile: async () => ({ tabs: [{ ...tab }], active_target_id: tab.target_id }), ensureConnection: async () => connection, ensureTargetSession: async () => 'session', ensureFocusWorld: async () => ({ contextId: 7 }),
-  snapshot: async () => ({ document_id: state.document_id, dom_nodes: [{ node_ref: 'backend:42', document_index: 0 }], dom_documents: [] }) };
+  snapshot: async () => ({
+    browser_generation: host.generation,
+    target_id: tab.target_id,
+    document_id: state.document_id,
+    snapshot_revision: 1,
+    accessibility_nodes: [],
+    dom_documents: [{ document_index: 0, url: tab.url, owner_node_ref: null }],
+    dom_nodes: [{
+      node_ref: 'backend:42', parent_ref: null, document_index: 0, node_type: 1,
+      node_name: 'DIV', text: '', attributes: {}, bounds: null,
+    }],
+  }),
+};
 
 const record = label => appendFileSync(path.join(root, 'factory-operations.log'), `${label}\n`);
 const send = connection.send.bind(connection);

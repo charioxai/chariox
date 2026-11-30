@@ -202,8 +202,14 @@ impl KernelRuntimeState {
         interaction: crate::session::RuntimeInteraction,
         forwarding: Option<&crate::transport::relay_peer::RemoteNativeInteractionContext>,
     ) -> Result<oneshot::Receiver<PendingInteractionResolution>, DaemonError> {
-        self.create_agent_interaction(kind, session_id, interaction, forwarding, None)
-            .await
+        let watch_browser = forwarding.is_some() && interaction.view().is_some();
+        let receiver = self
+            .create_agent_interaction(kind, session_id, interaction, forwarding, None)
+            .await?;
+        if watch_browser {
+            self.resume_browser_region_cards();
+        }
+        Ok(receiver)
     }
 
     pub(in crate::runtime) async fn create_codex_workspace_approval(
