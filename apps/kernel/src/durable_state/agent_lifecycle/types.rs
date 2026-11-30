@@ -805,10 +805,14 @@ pub(crate) enum Operation {
         reply: Option<String>,
         now: u64,
     },
+    /// Resumes or cancels a blocked task. `initiator` says who cancels: an agent's cancel (a
+    /// parent stopping its blocked child) ends the task, not the agent, so its later messages
+    /// run; the owner's ends both until the owner prompts it again.
     OwnerResponse {
         task: String,
         revision: u64,
         resume: bool,
+        initiator: CancelInitiator,
         now: u64,
     },
     /// A kernel timer or watched process: the ledger sets its first state.

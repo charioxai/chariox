@@ -3312,6 +3312,7 @@ mod tests {
                     .expect("task exists")
                     .blocked_revision,
                 resume: true,
+                initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
                 now,
             })
             .expect("the owner resumes the task")
@@ -3404,6 +3405,7 @@ mod tests {
                         .expect("task exists")
                         .blocked_revision,
                     resume: true,
+                    initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
                     now,
                 })
                 .expect("the owner resumes the task")

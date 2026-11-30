@@ -372,6 +372,7 @@ fn a03_owner_resume_delivery_cannot_create_a_second_task_before_continuation() {
         task: "p".into(),
         revision,
         resume: true,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 1_001,
     });
     let resumed = f.task();
@@ -1851,6 +1852,7 @@ fn a10_owner_resume_reconciles_already_handled_source_loss_once() {
         task: "p".into(),
         revision: blocked.blocked_revision,
         resume: true,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 60,
     });
     let resumed = f.task();
@@ -2146,6 +2148,7 @@ mod driver_sources {
             task: "p".into(),
             revision,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: 1_001,
         });
         let resumed = f.task();

@@ -94,6 +94,7 @@ pub(super) fn start_continuation(f: &Fixture, window: &KernelSudoTurn) -> String
             task: task.clone(),
             revision: blocked.blocked_revision,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: crate::session::unix_epoch_ms(),
         })
         .unwrap()

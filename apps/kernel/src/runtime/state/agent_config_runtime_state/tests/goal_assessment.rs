@@ -1975,6 +1975,7 @@ async fn assessment_keeps_recorded_work_across_continuations_and_fences_edits() 
         task: task.task_id.clone(),
         revision: task.blocked_revision,
         resume: true,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 2,
     });
     let resumed = task.pending_prompt_id.clone().unwrap();
@@ -2094,6 +2095,7 @@ async fn assessment_keeps_recorded_work_across_continuations_and_fences_edits() 
         task: task.task_id.clone(),
         revision: task.blocked_revision,
         resume: true,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 9,
     });
     let next = task.pending_prompt_id.clone().unwrap();
@@ -2217,6 +2219,7 @@ async fn assessment_preserves_initial_blocked_work_after_owner_resume() {
         task: task.task_id.clone(),
         revision: task.blocked_revision,
         resume: true,
+        initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
         now: 2,
     });
     let resumed = task.pending_prompt_id.clone().unwrap();

@@ -757,6 +757,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         task,
                         revision,
                         resume: false,
+                        initiator: CancelInitiator::Owner,
                         now,
                     },
                 );
@@ -823,6 +824,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             task,
             revision,
             resume,
+            initiator,
             now,
         } => {
             let mut t = load(tx, &task)?;
@@ -877,7 +879,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 ExecutionState::Cancelled
             };
             if !resume {
-                cancel_intent(tx, &mut t, false)?;
+                cancel_intent(tx, &mut t, initiator == CancelInitiator::Agent)?;
             }
             t.owner_action = None;
             if !retry_wake {

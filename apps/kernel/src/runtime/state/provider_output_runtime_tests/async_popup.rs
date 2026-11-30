@@ -1106,6 +1106,7 @@ async fn async_popup_review_failed_turn_stays_blocked_with_question_pending() {
             task: task.task_id.clone(),
             revision: blocked.blocked_revision,
             resume: true,
+            initiator: crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
             now: crate::session::unix_epoch_ms(),
         })
         .unwrap();

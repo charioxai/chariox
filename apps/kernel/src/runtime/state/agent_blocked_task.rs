@@ -7,7 +7,8 @@
 use super::agent_task_owner_resolution::OwnerTaskAction;
 use super::*;
 use crate::durable_state::agent_lifecycle::{
-    self as ledger, AgentTaskExecution, ExecutionState, Operation, TaskOwnerAction, TaskUnblock,
+    self as ledger, AgentTaskExecution, CancelInitiator, ExecutionState, Operation,
+    TaskOwnerAction, TaskUnblock,
 };
 use crate::local::UsageLimitStopAction;
 
@@ -146,7 +147,12 @@ impl KernelRuntimeState {
         ) {
             (true, true) => OwnerTaskAction::StartFreshAgent,
             (true, false) => OwnerTaskAction::Resume,
-            (false, _) => OwnerTaskAction::Cancel,
+            // Row 212: an agent's stop of a blocked task is an agent cancel, as #1314 made it
+            // for a running one; the person's stays the owner's.
+            (false, _) => OwnerTaskAction::Cancel(match caller_agent_id {
+                Some(_) => CancelInitiator::Agent,
+                None => CancelInitiator::Owner,
+            }),
         };
         self.try_resolve_agent_task_owner_action(&task, action)
             .await?;
