@@ -8,7 +8,7 @@
 //   A  the relay drops mid-turn; the worker finishes; the end arrives after the relay returns.
 //   B  Cloud answers 500, then 429 with a retry hint, while home looks the worker up; the end
 //      still arrives.
-//   F  the relay drops while the submit is on its way, so the worker never receives the turn: home
+//   F  the relay dies holding the submit, so the worker never receives the turn: home
 //      settles it once with that reason, and the worker runs nothing of it after the relay returns.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -110,9 +110,11 @@ try {
   }
   if (cells.includes("F")) {
     const marker = `turn-end-f-${Date.now()}`
+    // The submit goes into the frozen relay's socket and dies with it, never reaching the worker.
+    relay.freeze()
     await send(`Reply with exactly ${marker} as your final answer. Do not use tools.`)
-    await relay.stop()
     await new Promise(r => setTimeout(r, 3000))
+    await relay.kill()
     relay.restart()
     record("relay-restarted")
     const ended = await endsOnce("F", marker, 300000)

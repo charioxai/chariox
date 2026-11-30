@@ -89,6 +89,13 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
         record("relay-stopped", { pid: relayProcess.pid })
       },
       restart: () => { relayProcess = startRelay() },
+      // Frozen, the relay reads nothing: what a kernel sends it waits in the socket until it dies.
+      freeze: () => { relayProcess.kill("SIGSTOP"); record("relay-frozen", { pid: relayProcess.pid }) },
+      kill: async () => {
+        relayProcess.kill("SIGKILL")
+        await until(() => relayProcess.exitCode !== null || relayProcess.signalCode !== null, "relay killed", 15000)
+        record("relay-killed", { pid: relayProcess.pid })
+      },
     }
     const enrolled = new Map()
     const cloudEnv = await startOwnerCloud({ token, note: record, realm, relayPort, onServer: s => { cloud = s }, onPresence: peer => enrolled.set(peer.kernelId, peer), fault: cloudFault })
