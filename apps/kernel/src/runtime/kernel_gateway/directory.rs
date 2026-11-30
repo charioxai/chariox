@@ -1,6 +1,6 @@
 //! Kernel names to live kernels, kept current from the inventory source.
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +31,11 @@ pub(super) struct Directory {
     refused: Mutex<BTreeMap<String, Seen>>,
     /// A refresh behind a request is running; one at a time.
     refreshing: Arc<AtomicBool>,
+    /// Renewals asked for a name only a departed kernel carried: one runs at a time, and a
+    /// request that waited for one uses its list instead of asking the relay again.
+    renewal: tokio::sync::Mutex<()>,
+    /// Renewals of that kind finished so far.
+    renewals: AtomicU64,
 }
 
 impl Directory {
@@ -40,6 +45,8 @@ impl Directory {
             seen: Mutex::new(BTreeMap::new()),
             refused: Mutex::new(BTreeMap::new()),
             refreshing: Arc::new(AtomicBool::new(false)),
+            renewal: tokio::sync::Mutex::new(()),
+            renewals: AtomicU64::new(0),
         }
     }
 
@@ -102,11 +109,7 @@ impl Directory {
             // only a kernel that left the list carries may now belong to another one: a fresh
             // list decides, even one taken a moment ago: the name may have moved since. When the
             // list cannot be renewed, the kernel it named is still asked.
-            Ok(_) => {
-                if self.refresh_now().await.is_ok() {
-                    self.merge();
-                }
-            }
+            Ok(_) => self.renew_for_departed_name().await,
             Err(_) => self.refresh().await?,
         }
         self.lookup_known(name).map_err(|error| match error {
@@ -166,6 +169,18 @@ impl Directory {
             let _ = tokio::time::timeout(REFRESH_TIMEOUT, source.refresh()).await;
             refreshing.store(false, Ordering::Release);
         });
+    }
+
+    /// One renewal for every request that asked while it ran. A failed renewal keeps the last
+    /// list, so the kernel it named is still asked.
+    async fn renew_for_departed_name(&self) {
+        let finished = self.renewals.load(Ordering::Acquire);
+        let _turn = self.renewal.lock().await;
+        if self.renewals.load(Ordering::Acquire) == finished {
+            let _ = self.refresh_now().await;
+            self.renewals.fetch_add(1, Ordering::AcqRel);
+        }
+        self.merge();
     }
 
     async fn refresh(&self) -> Result<(), GatewayError> {
@@ -647,6 +662,75 @@ mod tests {
                 directory.resolve("k-first").await.unwrap().kernel_id,
                 "k-first"
             );
+        }
+    }
+
+    /// A renewal that waits until the test lets it finish.
+    struct HeldRenewal {
+        listed: Mutex<Vec<RelayKernelPresence>>,
+        renewed: Mutex<Vec<RelayKernelPresence>>,
+        refreshes: std::sync::atomic::AtomicU32,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl InventorySource for HeldRenewal {
+        fn via(&self) -> GatewayKernelVia {
+            GatewayKernelVia::Hosted
+        }
+        fn kernels(&self) -> Vec<RelayKernelPresence> {
+            self.listed.lock().unwrap().clone()
+        }
+        fn is_fresh(&self) -> bool {
+            true
+        }
+        fn refreshed_within(&self, _max_age_ms: u64) -> bool {
+            true
+        }
+        fn refresh(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), crate::error::DaemonError>> + Send + '_>>
+        {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let _released = self.release.acquire().await.unwrap();
+                *self.listed.lock().unwrap() = self.renewed.lock().unwrap().clone();
+                Ok(())
+            })
+        }
+    }
+
+    // Review P2 on #1853: a burst of requests for a name only a departed kernel carried shares
+    // one renewal instead of each asking the relay for the whole list.
+    #[tokio::test]
+    async fn requests_for_a_departed_kernels_name_share_one_renewal() {
+        let (first, second) = (
+            kernel("k-first", Some("b3"), "ovh-b3", true),
+            kernel("k-second", Some("b3-2"), "ovh-b3", true),
+        );
+        let source = Arc::new(HeldRenewal {
+            listed: Mutex::new(vec![first.clone(), second.clone()]),
+            renewed: Mutex::new(vec![kernel("k-second", Some("b3"), "ovh-b3", true)]),
+            refreshes: std::sync::atomic::AtomicU32::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let directory = Directory::new(source.clone());
+        assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-first");
+        *source.listed.lock().unwrap() = vec![second];
+        let release = async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            source.release.add_permits(8);
+        };
+        let (one, two, ()) =
+            tokio::join!(directory.resolve("b3"), directory.resolve("b3"), release);
+        assert_eq!(
+            source.refreshes.load(Ordering::SeqCst),
+            1,
+            "one renewal for both"
+        );
+        for answer in [one, two] {
+            assert_eq!(answer.unwrap_err().code(), "kernel_ambiguous");
         }
     }
 
