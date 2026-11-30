@@ -102,8 +102,9 @@ pub(crate) use peer_client::{
     send_peer_request_via_temporary_connection_authorized, RelayPeerResponseWaiter,
     RELAY_PEER_RESPONSE_TIMED_OUT,
 };
+pub(crate) use peer_client::peer_reply_unreadable;
 #[cfg(test)]
-pub(crate) use peer_client::{peer_reply_unreadable, relay_peer_response_timed_out};
+pub(crate) use peer_client::relay_peer_response_timed_out;
 use peer_client::{resolve_pending_peer_response, RelayPeerResponseEnvelope};
 pub use peer_client::{
     send_peer_request_via_connected_relay, send_peer_request_via_connected_relay_with_timeout,
