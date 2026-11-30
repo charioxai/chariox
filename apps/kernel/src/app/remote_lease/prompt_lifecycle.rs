@@ -320,9 +320,17 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .leased_agents
             .get(leased_agent_id)
             .map(|leased_agent| leased_agent.lease_id.as_str());
-        // A leased agent has one lease; its retained receipts still name it once the agent is gone.
+        // A leased agent has one lease. Once the agent is gone, the lease retained with its caller
+        // binding and its retained receipts still name it.
+        let retained_lease = match held_lease {
+            Some(_) => None,
+            None => self
+                .retained_leased_agent_caller(leased_agent_id)?
+                .map(|retained| retained.execution_lease_id),
+        };
         if held_lease
             .into_iter()
+            .chain(retained_lease.as_deref())
             .chain(
                 self.app
                     .worker_prompt_receipts
@@ -345,7 +353,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
         {
             // The worker no longer holds the leased agent (a restart or a dropped lease) and kept
             // no receipt of this prompt. Leased agent ids are never reused, so no submit of it can
-            // be admitted here any more: it was not received.
+            // be admitted here any more: it was not received, under the lease the worker retained.
+            if retained_lease.is_none() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "reconcile leased prompt receipt",
+                    message: "the worker retained no execution lease of the leased agent it lost"
+                        .to_string(),
+                });
+            }
             return Ok(LeasedPromptReceipt {
                 home_prompt_id: home_prompt_id.to_string(),
                 worker_provider_run_id: String::new(),

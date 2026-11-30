@@ -554,3 +554,37 @@ async fn a_worker_restarted_at_the_dispatching_boundary_settles_its_interrupted_
 
     world.stop().await;
 }
+
+// An idle leased agent has no prompt receipt; after a restart only the lease retained with its
+// caller binding says which lease it belonged to.
+#[test]
+fn a_restarted_worker_answers_an_idle_lost_agent_only_for_its_retained_lease() {
+    run_async_with_large_test_stack(
+        "prompt-not-received-idle-lease",
+        a_restarted_worker_answers_an_idle_lost_agent_only_for_its_retained_lease_async,
+    );
+}
+
+async fn a_restarted_worker_answers_an_idle_lost_agent_only_for_its_retained_lease_async() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _test_home = RelayTestHome::new();
+    let mut world = NotReceivedWorld::start("prompt-idle-lease").await;
+    world.restart_worker().await;
+
+    let prompt = "home-prompt-of-an-idle-agent";
+    assert!(world
+        .send(world.reconcile_under(prompt, "another-execution-lease"))
+        .await
+        .is_err());
+    assert_eq!(
+        receipt_of(
+            world
+                .send(world.reconcile(prompt))
+                .await
+                .expect("the worker answers for the lease it retained"),
+        ),
+        not_received_receipt(prompt, &world.lease.id)
+    );
+
+    world.stop().await;
+}
