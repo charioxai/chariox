@@ -2351,9 +2351,7 @@ mod tests {
         let combined = String::from_utf8_lossy(&combined);
         assert!(combined.contains("hello from pty"));
 
-        manager
-            .remove_process(run.id())
-            .expect("pty process cleanup should succeed");
+        retire_process(&mut manager, run.id()).expect("pty process cleanup should succeed");
         assert!(!manager.has_process(run.id()));
     }
 
@@ -2399,11 +2397,9 @@ mod tests {
             "read-only discovery must not inherit Git/SSH controls",
         );
 
-        ordinary_manager
-            .remove_process(ordinary_run.id())
+        retire_process(&mut ordinary_manager, ordinary_run.id())
             .expect("ordinary managed PTY should clean up");
-        discovery_manager
-            .remove_process(discovery_run.id())
+        retire_process(&mut discovery_manager, discovery_run.id())
             .expect("discovery managed PTY should clean up");
 
         match previous_git_ssh_command {
@@ -2710,10 +2706,7 @@ mod tests {
             fixture.0.process_id(RUN).unwrap().unwrap() as libc::pid_t,
             "probe must belong to the managed PTY process group"
         );
-        fixture
-            .0
-            .remove_process(RUN)
-            .expect("PTY process tree cleanup should succeed");
+        retire_process(&mut fixture.0, RUN).expect("PTY process tree cleanup should succeed");
 
         // SIGKILL delivery and descendant reaping are asynchronous. Observe the
         // owned child's connection closing rather than requiring instant PID
@@ -2892,9 +2885,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(String::from_utf8_lossy(&output).contains("detached writer"));
-        manager
-            .remove_process(run.id())
-            .expect("PTY process should stop");
+        retire_process(&mut manager, run.id()).expect("PTY process should stop");
     }
 
     #[cfg(unix)]
@@ -2996,9 +2987,7 @@ mod tests {
             .collect::<Vec<u8>>();
         assert!(String::from_utf8_lossy(&combined).contains("wake from pty"));
 
-        manager
-            .remove_process(run.id())
-            .expect("pty process cleanup should succeed");
+        retire_process(&mut manager, run.id()).expect("pty process cleanup should succeed");
     }
 
     #[cfg(unix)]
@@ -3150,12 +3139,8 @@ mod tests {
             [first_run.id().to_string()].into_iter().collect()
         );
 
-        manager
-            .remove_process(first_run.id())
-            .expect("first alias cleanup should succeed");
-        manager
-            .remove_process(second_run.id())
-            .expect("second alias cleanup should succeed");
+        retire_process(&mut manager, first_run.id()).expect("first alias cleanup should succeed");
+        retire_process(&mut manager, second_run.id()).expect("second alias cleanup should succeed");
     }
 
     #[test]
@@ -3243,6 +3228,25 @@ mod tests {
         assert!(crate::runtime::process_resources::stop_for_key(second_run.id(), None).is_err());
     }
 
+    /// Removal never blocks on a reap; retry the way production retirement does.
+    fn retire_process(
+        manager: &mut PtyManager,
+        provider_run_id: &str,
+    ) -> Result<bool, crate::error::DaemonError> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match manager.remove_process(provider_run_id) {
+                Err(error)
+                    if super::cleanup_retained_for_retry(&error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+
     fn wait_for_output(
         manager: &mut PtyManager,
         provider_run_id: &str,
@@ -3326,8 +3330,8 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         let sibling = pty.poll_process_state("memory-sibling").unwrap();
-        pty.remove_process("memory-regression").unwrap();
-        pty.remove_process("memory-sibling").unwrap();
+        retire_process(&mut pty, "memory-regression").unwrap();
+        retire_process(&mut pty, "memory-sibling").unwrap();
         match previous {
             Some(value) => std::env::set_var("CHARIOX_PROCESS_MEMORY_LIMIT_MIB", value),
             None => std::env::remove_var("CHARIOX_PROCESS_MEMORY_LIMIT_MIB"),
@@ -3403,7 +3407,7 @@ mod tests {
             }) {
                 Ok(()) => {
                     // Keep the descriptors the new terminal holds out of the next round.
-                    manager.remove_process(&id).unwrap();
+                    retire_process(&mut manager, &id).unwrap();
                 }
                 Err(crate::error::DaemonError::TooManyOpenFiles) => refused += 1,
                 Err(error) => {
