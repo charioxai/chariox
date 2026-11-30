@@ -779,14 +779,25 @@ async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
     let exec_id = kernel.open_job(
         room,
         Some((room.agent_id.as_str(), room.run_id.as_str())),
-        "echo JOB_ENV_END; exec sleep 60",
+        // `true` keeps the shell from replacing itself with `sleep`, so the job's process
+        // keeps one executable once its wrapper has started the command.
+        "echo JOB_ENV_END; sleep 60; true",
     );
     kernel.job_printed(room, &exec_id, 0).await;
     let state = kernel.router.runtime_state();
-    let job = state
+    let root = state
         .room_execs()
         .job_root(&exec_id)
         .expect("the kernel knows the job's own process");
+    // The root was recorded before the wrapper replaced itself with the job's shell; a
+    // connection's peer is the process as it is now, so the test reads it after the marker.
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
+    assert_eq!(
+        (job.pid, job.uid, job.start),
+        (root.pid, root.uid, root.start),
+        "the same process the kernel recorded as the job's root"
+    );
     let grant = state.insert_access_grant_held_by_for_test(job.clone());
     let bound = std::sync::Mutex::new(Some(grant));
     assert!(
