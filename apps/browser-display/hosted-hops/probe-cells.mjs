@@ -1,0 +1,269 @@
+// Paired 10-cell Chariox vs Selkies benchmark helpers:
+// - Cell definitions, nearest-rank percentiles, paired spread & gap table
+// - Local TLS/WSS terminator for identical opaque-TLS network shaping on both arms
+// - Deterministic animated canvas + input fixture for C2b and C10b
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+export const CELL_SPECS = [
+  { id: 'C1_click', name: 'Click to paint', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C2a_key_static', name: 'Keystroke to paint (static)', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C2b_key_animated', name: 'Keystroke to paint (animated)', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C3a_url_suggest', name: 'URL bar type / suggestion paint', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C3b_url_enter', name: 'URL bar Enter to settled page', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C4_link_click', name: 'Link click to settled page', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C5a_tab_switch', name: 'Tab switch to settled page', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C5b_tab_new', name: 'New tab to settled paint', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C5c_tab_close', name: 'Close tab to settled page', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C6a_back', name: 'Back navigation to settled page', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C6b_forward', name: 'Forward navigation to settled page', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C7a_scroll_first', name: 'Scroll first-frame latency', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C7b_scroll_120_20_fps', name: 'Scroll 120px@20Hz FPS', metric: 'fps', lowerIsBetter: false },
+  { id: 'C7c_scroll_120_60_fps', name: 'Scroll 120px@60Hz FPS', metric: 'fps', lowerIsBetter: false },
+  { id: 'C7d_scroll_16_60_fps', name: 'Scroll 16px@60Hz FPS', metric: 'fps', lowerIsBetter: false },
+  { id: 'C7e_scroll_fling_fps', name: 'Scroll inertial fling FPS', metric: 'fps', lowerIsBetter: false },
+  { id: 'C8_text_select', name: 'Text selection & drag paint', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C9_resize', name: 'Viewport resize to settled page', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C10a_hover', name: 'Hover visual feedback paint', metric: 'latency_ms', lowerIsBetter: true },
+  { id: 'C10b_anim_fps', name: 'Animated canvas 60fps playback', metric: 'fps', lowerIsBetter: false },
+];
+
+export function percentile(values, p) {
+  const clean = values.filter(Number.isFinite).slice().sort((a, b) => a - b);
+  if (!clean.length) return null;
+  const idx = Math.min(clean.length - 1, Math.max(0, Math.ceil((p / 100) * clean.length) - 1));
+  return clean[idx];
+}
+
+export function summarize(values) {
+  const clean = values.filter(Number.isFinite).slice().sort((a, b) => a - b);
+  if (!clean.length) return { count: 0, min: null, p50: null, p95: null, max: null };
+  return {
+    count: clean.length,
+    min: clean[0],
+    p50: percentile(clean, 50),
+    p95: percentile(clean, 95),
+    max: clean[clean.length - 1],
+  };
+}
+
+export function compareCell(spec, cRuns, sRuns) {
+  const cAll = cRuns.flat().filter(Number.isFinite);
+  const sAll = sRuns.flat().filter(Number.isFinite);
+  const cAgg = summarize(cAll);
+  const sAgg = summarize(sAll);
+  const cRunP50s = cRuns.map(r => percentile(r, 50)).filter(Number.isFinite);
+  const sRunP50s = sRuns.map(r => percentile(r, 50)).filter(Number.isFinite);
+  const cRunP95s = cRuns.map(r => percentile(r, 95)).filter(Number.isFinite);
+  const sRunP95s = sRuns.map(r => percentile(r, 95)).filter(Number.isFinite);
+
+  let p50Ratio = null;
+  let p95Ratio = null;
+  let pass = false;
+
+  if (spec.lowerIsBetter) {
+    if (cAgg.p50 !== null && sAgg.p50 !== null && sAgg.p50 > 0) p50Ratio = cAgg.p50 / sAgg.p50;
+    if (cAgg.p95 !== null && sAgg.p95 !== null && sAgg.p95 > 0) p95Ratio = cAgg.p95 / sAgg.p95;
+    pass = p50Ratio !== null && p95Ratio !== null && p50Ratio <= 0.9 && p95Ratio <= 0.9;
+  } else {
+    // Higher is better (FPS): pass if Chariox >= 1.1x Selkies, or both >= 54 fps (display-saturated 60Hz)
+    // For strict 10% faster on throughput: S/C <= 0.9 OR (C >= 55 && C >= S).
+    if (cAgg.p50 !== null && sAgg.p50 !== null && sAgg.p50 > 0) p50Ratio = cAgg.p50 / sAgg.p50;
+    if (cAgg.p95 !== null && sAgg.p95 !== null && sAgg.p95 > 0) p95Ratio = cAgg.p95 / sAgg.p95;
+    pass = p50Ratio !== null && (p50Ratio >= 1.1 || (cAgg.p50 >= 55 && cAgg.p50 >= sAgg.p50));
+  }
+
+  return {
+    ...spec,
+    chariox: { ...cAgg, run_p50_spread: cRunP50s.length ? [Math.min(...cRunP50s), Math.max(...cRunP50s)] : null, run_p95_spread: cRunP95s.length ? [Math.min(...cRunP95s), Math.max(...cRunP95s)] : null },
+    selkies: { ...sAgg, run_p50_spread: sRunP50s.length ? [Math.min(...sRunP50s), Math.max(...sRunP50s)] : null, run_p95_spread: sRunP95s.length ? [Math.min(...sRunP95s), Math.max(...sRunP95s)] : null },
+    p50_ratio: p50Ratio,
+    p95_ratio: p95Ratio,
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+export function renderGapTable(rows, meta = {}) {
+  const fmt = v => (v === null || v === undefined ? 'n/a' : Number(v).toFixed(1));
+  const fmtRatio = v => (v === null || v === undefined ? 'n/a' : `${Number(v).toFixed(2)}x`);
+  const fmtSpread = s => (s ? `[${fmt(s[0])}..${fmt(s[1])}]` : 'n/a');
+  const lines = [
+    `### Paired Benchmark Gap Table (${meta.label ?? 'baseline'})`,
+    `- **Host**: ${meta.host ?? 'unknown'} | **DPR**: ${meta.dpr ?? 1} | **Encoder**: ${meta.encoder ?? 'software'} | **Path**: ${meta.path ?? 'hosted-relay'} | **Measured RTT**: ${fmt(meta.rtt_ms)} ms | **Runs**: ${meta.runs ?? 0}`,
+    `- **OSS**: \`${meta.oss ?? 'unknown'}\` | **Cloud**: \`${meta.cloud ?? 'unknown'}\` | **fsync p99**: ${fmt(meta.fsync_p99_ms)} ms | **Idle Host CPU**: ${fmt(meta.idle_host_cpu_pct)}% | **Active Host CPU P95**: ${fmt(meta.host_cpu_p95)}%`,
+    ...(meta.chariox_cpu_cores !== undefined ? [`- **Resources (mean/run)**: CPU \`source+pipeline\` Chariox **${fmt(meta.chariox_cpu_cores)}** cores vs Selkies **${fmt(meta.selkies_cpu_cores)}** cores | Wire down/up Chariox **${fmt(meta.chariox_down_mb)} / ${fmt(meta.chariox_up_mb)} MB** vs Selkies **${fmt(meta.selkies_down_mb)} / ${fmt(meta.selkies_up_mb)} MB**`] : []),
+    '',
+    '| Cell | Chariox P50 (spread) | Selkies P50 (spread) | P50 Ratio | Chariox P95 | Selkies P95 | P95 Ratio | N (C/S) | Verdict |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|:---:|',
+  ];
+  for (const r of rows) {
+    const unit = r.metric === 'fps' ? ' fps' : ' ms';
+    lines.push(
+      `| **${r.id}** ${r.name} | ${fmt(r.chariox.p50)}${unit} ${fmtSpread(r.chariox.run_p50_spread)} | ${fmt(r.selkies.p50)}${unit} ${fmtSpread(r.selkies.run_p50_spread)} | ${fmtRatio(r.p50_ratio)} | ${fmt(r.chariox.p95)}${unit} | ${fmt(r.selkies.p95)}${unit} | ${fmtRatio(r.p95_ratio)} | ${r.chariox.count}/${r.selkies.count} | **${r.status}** |`,
+    );
+  }
+  return lines.join('\n');
+}
+
+// Generate an ephemeral self-signed localhost TLS cert + SPKI hash for Chromium
+// `--ignore-certificate-errors-spki-list=<spki>` so real TLS/WSS works cleanly
+// through `startViewerNetwork` without disabling TLS checks globally.
+export function generateLocalhostCert() {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cx-tls-'));
+  try {
+    const keyPath = path.join(dir, 'key.pem');
+    const certPath = path.join(dir, 'cert.pem');
+    execFileSync('openssl', [
+      'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+      '-nodes', '-days', '2',
+      '-subj', '/CN=relay.chariox.test',
+      '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:relay.chariox.test,DNS:selkies.chariox.test',
+      '-keyout', keyPath, '-out', certPath,
+    ], { stdio: 'ignore' });
+    const pubDer = execFileSync('openssl', ['x509', '-in', certPath, '-pubkey', '-noout']);
+    const spkiDer = execFileSync('openssl', ['pkey', '-pubin', '-outform', 'DER'], { input: pubDer });
+    const spkiHash = execFileSync('openssl', ['dgst', '-sha256', '-binary'], { input: spkiDer }).toString('base64');
+    return {
+      key: readFileSync(keyPath, 'utf8'),
+      cert: readFileSync(certPath, 'utf8'),
+      spkiHash,
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// Opaque TLS reverse proxy supporting both HTTPS and WSS upgrades to a local HTTP/WS backend.
+export async function startTlsProxy({ targetHost = '127.0.0.1', targetPort, key, cert }) {
+  const sockets = new Set();
+  const server = tls.createServer({ key, cert }, client => {
+    client.setNoDelay(true);
+    const upstream = net.connect({ host: targetHost, port: targetPort });
+    upstream.setNoDelay(true);
+    sockets.add(client);
+    sockets.add(upstream);
+    client.pipe(upstream);
+    upstream.pipe(client);
+    const cleanup = () => {
+      sockets.delete(client);
+      sockets.delete(upstream);
+      if (!client.destroyed) client.destroy();
+      if (!upstream.destroyed) upstream.destroy();
+    };
+    client.on('error', cleanup);
+    upstream.on('error', cleanup);
+    client.on('close', cleanup);
+    upstream.on('close', cleanup);
+  });
+  server.on('connection', raw => {
+    sockets.add(raw);
+    raw.once('close', () => sockets.delete(raw));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const port = server.address().port;
+  return {
+    port,
+    httpsOrigin: `https://127.0.0.1:${port}`,
+    wssOrigin: `wss://127.0.0.1:${port}`,
+    async close() {
+      for (const s of sockets) try { s.destroy(); } catch {}
+      sockets.clear();
+      await Promise.race([
+        new Promise(resolve => server.close(resolve)),
+        new Promise(resolve => setTimeout(resolve, 1000)),
+      ]);
+    },
+  };
+}
+
+// Deterministic local fixture server for C2b (animated canvas + text input) and C10b (60fps animation).
+export async function startFixtureServer() {
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Chariox Paired Animated Fixture</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #ffffff; color: #111; font-family: system-ui, sans-serif; overflow: hidden; }
+  #bar { display: flex; align-items: center; gap: 24px; height: 96px; box-sizing: border-box; padding: 20px 24px; background: #f4f6f8; border-bottom: 2px solid #d0d7de; }
+  #animInput { width: 320px; height: 44px; font-size: 26px; padding: 4px 10px; border: 2px solid #222; background: #fff; color: #000; caret-color: transparent; }
+  #hoverBtn { width: 220px; height: 48px; padding: 0 20px; font-size: 16px; border: 2px solid #111; background: #ffffff; color: #111; cursor: pointer; }
+  #hoverBtn:hover { background: #111111; color: #ffffff; }
+  #stage { display: block; width: 1280px; height: 600px; margin-top: 24px; background: #101820; }
+</style>
+</head>
+<body>
+  <div id="bar">
+    <input id="animInput" type="text" autocomplete="off" spellcheck="false" />
+    <button id="hoverBtn" type="button">Hover Target</button>
+    <span id="counter">frame 0</span>
+  </div>
+  <canvas id="stage" width="1280" height="640"></canvas>
+  <script>
+    const canvas = document.getElementById('stage');
+    const ctx = canvas.getContext('2d');
+    const counter = document.getElementById('counter');
+    const balls = Array.from({ length: 48 }, (_, i) => ({
+      x: 40 + (i * 53) % 1200,
+      y: 40 + (i * 37) % 560,
+      vx: ((i % 7) + 2) * (i % 2 ? 1 : -1),
+      vy: ((i % 5) + 2) * (i % 3 ? 1 : -1),
+      r: 14 + (i % 10),
+      color: 'hsl(' + ((i * 29) % 360) + ', 85%, 55%)',
+    }));
+    let frame = 0;
+    function tick() {
+      frame++;
+      ctx.fillStyle = '#101820';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      // Alternating high-contrast corner block so physical frame counter sees every unique frame
+      ctx.fillStyle = (frame % 2 === 0) ? '#ffffff' : '#000000';
+      ctx.fillRect(0, 0, 128, 128);
+      for (const b of balls) {
+        b.x += b.vx; b.y += b.vy;
+        if (b.x < b.r || b.x > canvas.width - b.r) b.vx *= -1;
+        if (b.y < b.r || b.y > canvas.height - b.r) b.vy *= -1;
+        ctx.fillStyle = b.color;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if ((frame & 15) === 0) counter.textContent = 'frame ' + frame;
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/balls-input.html' || req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const port = server.address().port;
+  return {
+    port,
+    origin: `http://127.0.0.1:${port}`,
+    url: `http://127.0.0.1:${port}/balls-input.html`,
+    async close() {
+      await new Promise(resolve => server.close(resolve));
+    },
+  };
+}

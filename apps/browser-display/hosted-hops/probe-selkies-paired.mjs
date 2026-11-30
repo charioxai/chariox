@@ -1,0 +1,884 @@
+// Selkies-arm 10-cell probe paired symmetrically with probe-chariox.mjs.
+// Uses pinned Selkies 2.1.0 + pixelflux actual web viewer + PhysicalPixels X11 observer.
+// Source CDP is strictly read-only oracle for element bounds and echo verification.
+import { createRequire } from 'node:module';
+import { readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { PhysicalPixels } from './native-observer.mjs';
+import { OwnedDisplay } from './viewer-display.mjs';
+import { startViewerNetwork } from './viewer-network.mjs';
+import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
+import { visibleSourcePage } from './probe-config.mjs';
+import { summarize } from './probe-cells.mjs';
+
+const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
+const { chromium } = require('playwright-core');
+const { default: WebSocket } = await import(new URL('node_modules/ws/wrapper.mjs', 'file://' + (process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json')).href);
+
+const [,, configPath, evidenceDir] = process.argv;
+if (!configPath || !evidenceDir) {
+  console.error('Usage: node probe-selkies-paired.mjs <config.json> <evidenceDir>');
+  process.exit(2);
+}
+
+const cfg = JSON.parse(await readFile(configPath, 'utf8'));
+await mkdir(evidenceDir, { recursive: true });
+const viewerRoot = path.join(evidenceDir, 'viewer');
+const tmpRoot = path.join(os.tmpdir(), `cx-vs-${process.pid}-${Date.now()}`);
+await mkdir(viewerRoot, { recursive: true });
+await mkdir(tmpRoot, { recursive: true });
+process.env.VIDHOPS_EVIDENCE_ROOT = evidenceDir;
+
+const dpr = Number(cfg.dpr ?? 1);
+const viewportW = Number(cfg.viewportWidth ?? 1920);
+const viewportH = Number(cfg.viewportHeight ?? 1080);
+const sourceW = Number(cfg.sourceWidth ?? viewportW);
+const sourceH = Number(cfg.sourceHeight ?? viewportH);
+const chromeToolbarH = Number(cfg.chromeToolbarHeight ?? 87);
+const clickTrials = Number(cfg.clickTrials ?? 10);
+const typingTrials = Number(cfg.typingTrials ?? 20);
+const animTypingTrials = Number(cfg.animTypingTrials ?? 10);
+const navTrials = Number(cfg.navTrials ?? 4);
+const tabTrials = Number(cfg.tabTrials ?? 4);
+const scrollLatencyTrials = Number(cfg.scrollLatencyTrials ?? 8);
+const scrollSeconds = Number(cfg.scrollSeconds ?? 4);
+const dragTrials = Number(cfg.dragTrials ?? 5);
+const resizeTrials = Number(cfg.resizeTrials ?? 4);
+const hoverTrials = Number(cfg.hoverTrials ?? 8);
+
+const report = {
+  arm: 'selkies',
+  status: 'RUNNING',
+  dpr,
+  viewport: [viewportW, viewportH],
+  source: [sourceW, sourceH],
+  path: cfg.shaped ? 'hosted-relay-shaped' : 'direct',
+  one_way_delay_ms: cfg.shaped ? Number(cfg.oneWayDelayMs ?? 30) : 0,
+  uplink_mbps: cfg.shaped ? Number(cfg.uplinkMbps ?? 8) : null,
+  cells: {},
+  bytes: { ws_down: 0, ws_up: 0 },
+  errors: [],
+};
+
+const save = () => writeFile(path.join(evidenceDir, 'selkies-results.json'), JSON.stringify(report, null, 2));
+
+async function sourceRead(target, method, params = {}) {
+  const w = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((r, j) => { w.once('open', r); w.once('error', j); });
+  try {
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('source oracle deadline')), 6000);
+      const done = (err, val) => { clearTimeout(timer); err ? reject(err) : resolve(val); };
+      w.once('error', () => done(new Error('source oracle failed')));
+      w.once('message', b => {
+        const v = JSON.parse(b);
+        v.error ? done(new Error('source oracle error: ' + JSON.stringify(v.error))) : done(null, v.result);
+      });
+      w.send(JSON.stringify({ id: 1, method, params }));
+    });
+  } finally { w.close(); }
+}
+
+async function cdpEval(expression) {
+  const pages = await (await fetch(`http://127.0.0.1:${cfg.cdpPort}/json/list`)).json();
+  const target = await visibleSourcePage(pages, async p => {
+    try {
+      const r = await sourceRead(p, 'Runtime.evaluate', { expression: 'document.visibilityState === "visible"', returnByValue: true });
+      return r?.result?.value === true;
+    } catch { return false; }
+  });
+  const res = await sourceRead(target, 'Runtime.evaluate', { expression, returnByValue: true });
+  return res?.result?.value;
+}
+
+function observeScript() {
+  const at = () => performance.timeOrigin + performance.now();
+  globalThis.__skProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0 };
+  globalThis.__skArmKind = null;
+  for (const kind of ['pointerdown', 'keydown', 'wheel', 'pointermove']) {
+    window.addEventListener(kind, e => {
+      if (!e.isTrusted) return;
+      const t = at();
+      if (kind !== 'pointermove') globalThis.__skProbe.inputs.push({ at: t, kind });
+      const want = globalThis.__skArmKind;
+      if (!want) return;
+      if (want === 'hover' && kind !== 'pointermove') return;
+      if (want === 'wheel' && kind !== 'wheel') return;
+      if (want === 'key' && kind !== 'keydown') return;
+      if (want === 'click' && kind !== 'pointerdown' && kind !== 'keydown') return;
+      if (want === 'frames' && kind !== 'wheel') return;
+      globalThis.__skArmKind = null;
+      globalThis.__vidlatPhysicalInput?.({ at: t, kind });
+    }, true);
+  }
+  const NativeWS = WebSocket;
+  globalThis.WebSocket = new Proxy(NativeWS, {
+    construct(T, args) {
+      const ws = Reflect.construct(T, args);
+      const origSend = ws.send.bind(ws);
+      ws.send = data => {
+        const len = typeof data === 'string' ? data.length : (data?.byteLength ?? data?.size ?? 0);
+        globalThis.__skProbe.wsUpBytes += len;
+        return origSend(data);
+      };
+      ws.addEventListener('message', e => {
+        const len = typeof e.data === 'string' ? e.data.length : (e.data?.byteLength ?? e.data?.size ?? 0);
+        globalThis.__skProbe.wsDownBytes += len;
+      });
+      return ws;
+    },
+  });
+}
+
+const display = new OwnedDisplay(viewerRoot);
+const cpu = new CpuSampler({ root: cfg.selkiesStateRoot ?? viewerRoot, viewerRoot });
+let browser, network, pixels;
+const trackPids = cfg.trackPids ?? {};
+
+try {
+  for (const entry of (Array.isArray(trackPids) ? trackPids : [])) {
+    if (Number.isSafeInteger(entry?.pid) && entry.pid > 1) await cpu.track(entry.pid, entry.role ?? 'pipeline');
+  }
+  cpu.start();
+
+  const denv = await display.start();
+  pixels = await new PhysicalPixels(denv).start();
+
+  if (cfg.shaped) {
+    network = await startViewerNetwork(cfg.selkiesWssOrigin, {
+      httpsOrigins: [cfg.selkiesOrigin],
+      uplinkMbps: Number(cfg.uplinkMbps ?? 8),
+      oneWayDelayMs: Number(cfg.oneWayDelayMs ?? 30),
+    });
+  }
+
+  const chromeArgs = [
+    '--no-sandbox',
+    ...(cfg.viewerGpu ? [] : ['--disable-gpu']),
+    '--disable-dev-shm-usage',
+    '--js-flags=--max-old-space-size=1024',
+    `--window-size=${viewportW},${viewportH}`,
+    `--disk-cache-dir=${path.join(viewerRoot, 'cache')}`,
+    `--force-device-scale-factor=${dpr}`,
+    ...(cfg.spkiHash ? [`--ignore-certificate-errors-spki-list=${cfg.spkiHash}`] : []),
+    ...(network ? [`--proxy-server=${network.proxyUrl}`] : []),
+  ];
+
+  browser = await chromium.launch({
+    headless: false,
+    executablePath: cfg.chromePath ?? '/usr/bin/google-chrome',
+    args: chromeArgs,
+    env: { ...process.env, ...denv, TMPDIR: tmpRoot },
+  });
+
+  const ctx = await browser.newContext({
+    viewport: { width: viewportW, height: viewportH },
+    deviceScaleFactor: dpr,
+    ignoreHTTPSErrors: true,
+  });
+  await ctx.addInitScript(observeScript);
+
+  const page = await ctx.newPage();
+  page.setDefaultTimeout(20000);
+
+  let armKind = 'click';
+  await page.exposeBinding('__vidlatPhysicalInput', (_, v) => {
+    if (!pixels.active) return;
+    pixels.begin(v.at);
+  });
+  async function armPixels(roi, mode = 'latency', options = {}, kind = armKind) {
+    const g = await pixels.arm(page, roi, mode, options);
+    await page.evaluate(k => { globalThis.__skArmKind = k; }, mode === 'frames' ? (kind === 'frames' ? 'frames' : null) : kind);
+    return g;
+  }
+
+  await page.goto(cfg.selkiesOrigin, { waitUntil: 'domcontentloaded' });
+  await page.locator('#videoCanvas, #videoWorkerCanvas, #videoStream').first().waitFor({ state: 'attached', timeout: 60000 });
+  await page.waitForTimeout(3500);
+  const playBtn = page.getByRole('button', { name: 'Play Stream' });
+  if (await playBtn.isVisible().catch(() => false)) await playBtn.click();
+  await page.waitForTimeout(1000);
+  if (await page.evaluate(() => Boolean(document.fullscreenElement))) await page.keyboard.press('Escape');
+
+  const surface = () => page.locator('#videoCanvas:visible, #videoWorkerCanvas:visible, #videoStream:visible').first();
+
+  // Measure the exact remote Chrome viewport origin (accounts for openbox titlebar + Chrome toolbar dynamically)
+  let remoteOrigin = { ox: 0, oy: chromeToolbarH };
+  async function refreshRemoteOrigin() {
+    const o = await cdpEval('({ ox: window.screenX, oy: window.screenY + Math.max(0, window.outerHeight - window.innerHeight), outerH: window.outerHeight, innerH: window.innerHeight, sy: window.screenY })').catch(() => null);
+    if (o && Number.isFinite(o.ox) && Number.isFinite(o.oy)) remoteOrigin = o;
+    report.remote_origin = remoteOrigin;
+    return remoteOrigin;
+  }
+  await refreshRemoteOrigin();
+
+  async function mapRect(bounds) {
+    const b = await surface().boundingBox();
+    const k = Math.min(b.width / sourceW, b.height / sourceH);
+    const ox = b.x + (b.width - sourceW * k) / 2;
+    const oy = b.y + (b.height - sourceH * k) / 2;
+    return {
+      x: ox + (bounds.x + remoteOrigin.ox) * k,
+      y: oy + (bounds.y + remoteOrigin.oy) * k,
+      width: bounds.width * k,
+      height: bounds.height * k,
+      cx: ox + (bounds.x + remoteOrigin.ox + bounds.width / 2) * k,
+      cy: oy + (bounds.y + remoteOrigin.oy + bounds.height / 2) * k,
+    };
+  }
+
+  async function pageControl(selector) {
+    const bounds = await cdpEval(`(()=>{
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height, value: el.value ?? null };
+    })()`).catch(() => null);
+    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return null;
+    const mapped = await mapRect(bounds);
+    return { ...mapped, raw: bounds };
+  }
+
+  async function focusSurface() {
+    const b = await surface().boundingBox();
+    await page.mouse.click(b.x + b.width * 0.5, b.y + b.height * 0.15);
+  }
+
+  async function navigateViaOmnibox(url, expectedHost) {
+    await focusSurface();
+    await page.keyboard.press('Control+l');
+    await page.waitForTimeout(250);
+    await page.keyboard.type(url, { delay: 20 });
+    await page.keyboard.press('Enter');
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const cur = await cdpEval('location.href').catch(() => null);
+      if (cur && (!expectedHost || cur.includes(expectedHost))) {
+        await page.waitForTimeout(1000);
+        return cur;
+      }
+      await page.waitForTimeout(200);
+    }
+    throw new Error(`Selkies navigation timeout for ${url}`);
+  }
+
+  async function captureTarget(roi, filename) {
+    const file = path.join(evidenceDir, filename);
+    const g = await pixels.roi(page, roi);
+    await pixels.send('capture', { roi: g.roi, file }, 'capture');
+    return file;
+  }
+
+  async function dismissWikiBanner() {
+    const close = await pageControl('.frb-icon-close');
+    if (close) {
+      await page.mouse.click(close.cx, close.cy);
+      await page.waitForTimeout(800);
+    }
+  }
+
+  const cpuStartAll = await cpu.sample();
+
+  if (cfg.onlyResize) {
+    console.error('[sk] C9-only');
+    const samples = [];
+    try {
+      await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
+      await dismissWikiBanner();
+      await page.waitForTimeout(1000);
+      for (let i = 0; i < resizeTrials; i++) {
+        const small = i % 2 === 0;
+        const w = small ? 1440 : viewportW;
+        const h = small ? 900 : viewportH;
+        const beforeW = await cdpEval('window.innerWidth').catch(() => null);
+        const surf = await surface().boundingBox();
+        const roi = { x: Math.round(surf.x + 30), y: Math.round(surf.y + 120), width: 320, height: 140 };
+        await armPixels(roi, 'latency', { threshold: 25, columns: 6 }, 'click');
+        const t0 = performance.timeOrigin + performance.now();
+        pixels.begin(t0);
+        await page.setViewportSize({ width: w, height: h });
+        // Wait until remote Chrome actually reflowed width AND viewer presented settled pixels
+        const deadline = Date.now() + 8000;
+        while (Date.now() < deadline) {
+          const curW = await cdpEval('window.innerWidth').catch(() => null);
+          if (curW && beforeW && Math.abs(curW - beforeW) > 100) break;
+          await page.waitForTimeout(20);
+        }
+        const res = await pixels.result();
+        const afterMs = (performance.timeOrigin + performance.now()) - t0;
+        if (Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, afterMs));
+        await page.waitForTimeout(1200);
+      }
+      await page.setViewportSize({ width: viewportW, height: viewportH });
+    } catch (e) { report.errors.push(`C9: ${e.message}`); }
+    report.cells.C9_resize = { samples, summary: summarize(samples) };
+    report.status = 'OK';
+    await save();
+  }
+
+  // --- C1: Click to paint (Wikipedia Day/Night toggle) ---
+  if (!cfg.onlyResize) {
+    console.error('[sk] C1');
+    const samples = [];
+    try {
+      await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
+      await refreshRemoteOrigin();
+      await dismissWikiBanner();
+      const day = (await pageControl('label[for="skin-client-pref-skin-theme-value-day"]')) ?? (await pageControl('#skin-client-pref-skin-theme-value-day'));
+      const night = (await pageControl('label[for="skin-client-pref-skin-theme-value-night"]')) ?? (await pageControl('#skin-client-pref-skin-theme-value-night'));
+      const bg = await mapRect({ x: 12, y: 120, width: 32, height: 32 });
+      if (day && night) {
+        await page.mouse.click(day.cx, day.cy);
+        await page.waitForTimeout(1200);
+        const bgRoi = { x: Math.round(bg.x), y: Math.round(bg.y), width: 32, height: 32 };
+        for (let i = 0; i < clickTrials; i++) {
+          const dark = i % 2 === 0;
+          const target = dark ? night : day;
+          const g = await armPixels(bgRoi, 'latency', { luminance: dark ? [0, 110] : [180, 255] }, 'click');
+          await page.mouse.click(target.cx, target.cy);
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+          else report.errors.push(`C1 trial ${i}: ${res.reason ?? 'null'} base=${g.baseline_mean?.toFixed?.(1)}`);
+          await page.waitForTimeout(350);
+        }
+        await page.mouse.click(day.cx, day.cy);
+        await page.waitForTimeout(800);
+      } else {
+        report.errors.push('C1: day/night toggle not found');
+      }
+    } catch (e) { report.errors.push(`C1: ${e.message}`); }
+    report.cells.C1_click = { samples, summary: summarize(samples) };
+    await save();
+  }
+
+  // --- C7: Scrolling ---
+  if (!cfg.onlyResize) {
+    console.error('[sk] C7');
+    const firstSamples = [];
+    const surf = await surface().boundingBox();
+    const scrollRoi = { x: Math.round(surf.x + surf.width * 0.35), y: Math.round(surf.y + surf.height * 0.35), width: 140, height: 140 };
+    const cx = surf.x + surf.width * 0.55;
+    const cy = surf.y + surf.height * 0.5;
+    try {
+      await page.mouse.move(cx, cy);
+      for (let i = 0; i < scrollLatencyTrials; i++) {
+        await armPixels(scrollRoi, 'latency', { threshold: 25, columns: 8 }, 'wheel');
+        await page.mouse.wheel(0, i % 2 === 0 ? 180 : -180);
+        const res = await pixels.result();
+        if (Number.isFinite(res.latency_ms)) firstSamples.push(res.latency_ms);
+        await page.waitForTimeout(300);
+      }
+    } catch (e) { report.errors.push(`C7a: ${e.message}`); }
+    report.cells.C7a_scroll_first = { samples: firstSamples, summary: summarize(firstSamples) };
+
+    const scrollConfigs = [
+      ['C7b_scroll_120_20_fps', 120, 20],
+      ['C7c_scroll_120_60_fps', 120, 60],
+      ['C7d_scroll_16_60_fps', 16, 60],
+    ];
+    for (const [cellId, delta, hz] of scrollConfigs) {
+      try {
+        await page.mouse.move(cx, cy);
+        await armPixels(scrollRoi, 'frames', {}, 'frames');
+        const cpuBefore = await cpu.sample();
+        const begin = Date.now();
+        const steps = hz * scrollSeconds;
+        for (let n = 0; n < steps; n++) {
+          const dir = (Math.floor(n / (hz / 2)) % 2) ? -1 : 1;
+          await page.mouse.wheel(0, dir * delta);
+          const wait = begin + ((n + 1) * 1000) / hz - Date.now();
+          if (wait > 0) await page.waitForTimeout(wait);
+        }
+        await page.waitForTimeout(300);
+        const nativeFrames = await pixels.end(begin, begin + scrollSeconds * 1000);
+        const span = cpuSpan(cpuBefore, await cpu.sample());
+        report.cells[cellId] = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length, cpu: span };
+      } catch (e) {
+        report.errors.push(`${cellId}: ${e.message}`);
+        report.cells[cellId] = { samples: [], fps: null };
+      }
+      await save();
+    }
+
+    // C7e: Inertial fling
+    try {
+      await page.mouse.move(cx, cy);
+      await armPixels(scrollRoi, 'frames', {}, 'frames');
+      const begin = Date.now();
+      for (let burst = 0; burst < 4; burst++) {
+        const dir = burst % 2 === 0 ? 1 : -1;
+        for (let k = 0; k < 24; k++) {
+          const dy = Math.max(12, Math.round(180 * Math.pow(0.86, k)));
+          await page.mouse.wheel(0, dir * dy);
+          await page.waitForTimeout(16);
+        }
+        await page.waitForTimeout(200);
+      }
+      const end = Date.now();
+      await page.waitForTimeout(200);
+      const nativeFrames = await pixels.end(begin, end);
+      report.cells.C7e_scroll_fling_fps = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length };
+    } catch (e) {
+      report.errors.push(`C7e: ${e.message}`);
+      report.cells.C7e_scroll_fling_fps = { samples: [], fps: null };
+    }
+    await save();
+  }
+
+  async function firstPlainTextControl() {
+    const bounds = await cdpEval(`(()=>{
+      window.scrollTo(0, 0);
+      for (const p of document.querySelectorAll('#mw-content-text p')) {
+        if ((p.textContent || '').trim().length < 60) continue;
+        const w = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = w.nextNode())) {
+          const text = node.nodeValue || '';
+          if (text.trim().length < 28) continue;
+          const parent = node.parentElement;
+          if (!parent || parent.closest('a, button, img, input, select')) continue;
+          const startOff = text.search(/\\S/);
+          const endOff = Math.min(text.length, startOff + 24);
+          if (startOff < 0 || endOff - startOff < 16) continue;
+          const range = document.createRange();
+          range.setStart(node, startOff);
+          range.setEnd(node, endOff);
+          const r = range.getBoundingClientRect();
+          if (r.width >= 90 && r.height >= 12 && r.height <= 36 && r.top >= 40 && r.bottom <= window.innerHeight - 30) {
+            return { x: r.x, y: r.y, width: r.width, height: r.height };
+          }
+        }
+      }
+      return null;
+    })()`).catch(() => null);
+    if (!bounds) return null;
+    const mapped = await mapRect(bounds);
+    return { ...mapped, raw: bounds };
+  }
+
+  async function firstArticleLinkControl(matchText = 'application software') {
+    const bounds = await cdpEval(`(()=>{
+      window.scrollTo(0, 0);
+      const want = ${JSON.stringify(matchText ? matchText.toLowerCase() : null)};
+      const links = [...document.querySelectorAll('#mw-content-text p a[href]')];
+      const pick = exact => {
+        for (const a of links) {
+          if (a.closest('.reference, sup, .hatnote, .infobox, .IPA, .rt-commentedText')) continue;
+          const href = a.getAttribute('href') || '';
+          const hrefPath = href.replace(/^https?:\\/\\/[^/]+/, '');
+          const text = (a.textContent || '').trim();
+          if (exact ? text.toLowerCase() !== exact : (!hrefPath.startsWith('/wiki/') || hrefPath.includes(':') || text.length < 8 || /^\\[\\d+\\]$/.test(text))) continue;
+          const r = a.getBoundingClientRect();
+          if (r.width >= 30 && r.height >= 12 && r.top >= 16 && r.bottom <= window.innerHeight - 16) {
+            return { x: r.x, y: r.y, width: r.width, height: r.height, text };
+          }
+        }
+        return null;
+      };
+      return (want && pick(want)) || pick(null);
+    })()`).catch(() => null);
+    if (!bounds) return null;
+    const mapped = await mapRect(bounds);
+    return { ...mapped, raw: bounds, text: bounds.text };
+  }
+
+  // --- C8: Text selection & drag ---
+  if (!cfg.onlyResize) {
+    console.error('[sk] C8');
+    const samples = [];
+    try {
+      await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
+      await refreshRemoteOrigin();
+      await dismissWikiBanner();
+      const p = await firstPlainTextControl();
+      if (p) {
+        const surf = await surface().boundingBox();
+        const dragW = Math.min(160, Math.max(60, Math.round(p.width - 8)));
+        const selRoi = { x: Math.round(p.x), y: Math.round(p.y - 2), width: dragW + 12, height: Math.max(24, Math.round(p.height + 6)) };
+        const startX = p.x + 4;
+        const startY = p.y + p.height / 2;
+        for (let i = 0; i < dragTrials; i++) {
+          await page.mouse.click(surf.x + 12, surf.y + 180);
+          await page.waitForTimeout(250);
+          await armPixels(selRoi, 'latency', { threshold: 15, columns: 6 }, 'click');
+          await pixels.drag(page, startX, startY, startX + dragW, startY, 6);
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+          else report.errors.push(`C8 trial ${i}: ${res.reason ?? 'null'}`);
+          await page.waitForTimeout(300);
+        }
+      } else {
+        report.errors.push('C8: plain text not found');
+      }
+    } catch (e) { report.errors.push(`C8: ${e.message}`); }
+    report.cells.C8_text_select = { samples, summary: summarize(samples) };
+    await save();
+  }
+
+  // --- C3a, C3b, C4, C6, C5 ---
+  if (!cfg.onlyResize) {
+    console.error('[sk] C3/C4/C6/C5 targets');
+    const headMapped = await mapRect({ x: 260, y: 80, width: 320, height: 110 });
+    const headRoi = { x: Math.round(headMapped.x), y: Math.round(headMapped.y), width: Math.min(320, Math.round(headMapped.width)), height: Math.min(110, Math.round(headMapped.height)) };
+    const wikiUrl = 'https://en.wikipedia.org/wiki/Web_browser';
+    const mdnUrl = 'https://developer.mozilla.org/en-US/docs/Web/JavaScript';
+
+    let wikiTarget, mdnTarget;
+    try {
+      await navigateViaOmnibox(wikiUrl, 'en.wikipedia.org');
+      await dismissWikiBanner();
+      await navigateViaOmnibox(mdnUrl, 'developer.mozilla.org');
+      await page.waitForTimeout(1200);
+      mdnTarget = await captureTarget(headRoi, 'target-selkies-mdn.png');
+
+      await navigateViaOmnibox(wikiUrl, 'en.wikipedia.org');
+      await cdpEval('window.scrollTo(0, 0)').catch(() => {});
+      await page.waitForTimeout(1200);
+      wikiTarget = await captureTarget(headRoi, 'target-selkies-wiki.png');
+
+      await navigateViaOmnibox(mdnUrl, 'developer.mozilla.org');
+      await page.waitForTimeout(900);
+    } catch (e) { report.errors.push(`targets: ${e.message}`); }
+
+    // C3a: URL bar typing / suggestion paint in Chrome omnibox
+    console.error('[sk] C3a');
+    {
+      const samples = [];
+      try {
+        const surf = await surface().boundingBox();
+        const omniRoi = { x: Math.round(surf.x + 140), y: Math.round(surf.y + 42), width: 320, height: 140 };
+        for (let i = 0; i < 6; i++) {
+          await focusSurface();
+          await page.keyboard.press('Control+l');
+          await page.waitForTimeout(250);
+          await page.keyboard.press('Backspace');
+          await page.waitForTimeout(250);
+          await armPixels(omniRoi, 'latency', { threshold: 6, columns: 3 }, 'key');
+          await page.keyboard.press('w');
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+          await page.keyboard.press('Escape');
+          await page.waitForTimeout(250);
+        }
+      } catch (e) { report.errors.push(`C3a: ${e.message}`); }
+      report.cells.C3a_url_suggest = { samples, summary: summarize(samples) };
+      await save();
+    }
+
+    // C3b: URL bar Enter to settled picture
+    console.error('[sk] C3b');
+    {
+      const samples = [];
+      try {
+        if (wikiTarget && mdnTarget) {
+          for (let i = 0; i < navTrials; i++) {
+            const toWiki = i % 2 === 0;
+            const url = toWiki ? wikiUrl : mdnUrl;
+            const targetFile = toWiki ? wikiTarget : mdnTarget;
+            await focusSurface();
+            await page.keyboard.press('Control+l');
+            await page.waitForTimeout(200);
+            await page.keyboard.type(url, { delay: 15 });
+            await page.waitForTimeout(200);
+            await armPixels(headRoi, 'latency', { target_file: targetFile, threshold: 20, columns: 4 }, 'key');
+            await page.keyboard.press('Enter');
+            const res = await pixels.result();
+            if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+            else report.errors.push(`C3b trial ${i}: ${res.reason ?? 'null'}`);
+            await page.waitForTimeout(1000);
+          }
+        }
+      } catch (e) { report.errors.push(`C3b: ${e.message}`); }
+      report.cells.C3b_url_enter = { samples, summary: summarize(samples) };
+      await save();
+    }
+
+    // C4 (Link click) & C6 (Back / Forward)
+    console.error('[sk] C4/C6');
+    {
+      const linkSamples = [];
+      const backSamples = [];
+      const fwdSamples = [];
+      try {
+        await navigateViaOmnibox(wikiUrl, 'en.wikipedia.org');
+        await refreshRemoteOrigin();
+        await dismissWikiBanner();
+        await cdpEval('window.scrollTo(0, 0)').catch(() => {});
+        await page.waitForTimeout(700);
+        let link = null;
+        for (let w = 0; w < 25 && !link; w++) {
+          link = await firstArticleLinkControl();
+          if (!link) await page.waitForTimeout(200);
+        }
+        if (link) {
+          const surf = await surface().boundingBox();
+          // Warmup click -> move cursor away -> capture destTarget -> Back -> capture exact back-state c6WikiTarget -> Forward
+          await page.mouse.click(link.cx, link.cy);
+          await page.mouse.move(surf.x + 12, surf.y + 180);
+          await page.waitForTimeout(2500);
+          const destTarget = await captureTarget(headRoi, 'target-selkies-linkdest.png');
+          await page.keyboard.press('Alt+ArrowLeft');
+          await page.waitForTimeout(2000);
+          const c6WikiTarget = await captureTarget(headRoi, 'target-selkies-c6-wiki.png');
+          await page.keyboard.press('Alt+ArrowRight');
+          await page.waitForTimeout(1500);
+
+          for (let i = 0; i < 3; i++) {
+            await armPixels(headRoi, 'latency', { target_file: c6WikiTarget, threshold: 20, columns: 4 }, 'key');
+            await page.keyboard.press('Alt+ArrowLeft');
+            const bRes = await pixels.result();
+            if (Number.isFinite(bRes.latency_ms)) backSamples.push(bRes.latency_ms);
+            else report.errors.push(`C6a trial ${i}: ${bRes.reason ?? 'null'}`);
+            await page.waitForTimeout(900);
+
+            await armPixels(headRoi, 'latency', { target_file: destTarget, threshold: 20, columns: 4 }, 'key');
+            await page.keyboard.press('Alt+ArrowRight');
+            const fRes = await pixels.result();
+            if (Number.isFinite(fRes.latency_ms)) fwdSamples.push(fRes.latency_ms);
+            else report.errors.push(`C6b trial ${i}: ${fRes.reason ?? 'null'}`);
+            await page.waitForTimeout(900);
+          }
+
+          for (let i = 0; i < 3; i++) {
+            await page.keyboard.press('Alt+ArrowLeft');
+            await page.waitForTimeout(1200);
+            let lb = null;
+            for (let w = 0; w < 15 && !lb; w++) {
+              lb = await firstArticleLinkControl(link.text);
+              if (!lb) await page.waitForTimeout(150);
+            }
+            lb ??= link;
+            await armPixels(headRoi, 'latency', { target_file: destTarget, threshold: 20, columns: 4 }, 'click');
+            await page.mouse.click(lb.cx, lb.cy);
+            await page.mouse.move(surf.x + 12, surf.y + 180);
+            const lRes = await pixels.result();
+            if (Number.isFinite(lRes.latency_ms)) linkSamples.push(lRes.latency_ms);
+            else report.errors.push(`C4 trial ${i}: ${lRes.reason ?? 'null'}`);
+            await page.waitForTimeout(1000);
+          }
+        } else {
+          report.errors.push('C4/C6: article link not found');
+        }
+      } catch (e) { report.errors.push(`C4/C6: ${e.message}`); }
+      report.cells.C4_link_click = { samples: linkSamples, summary: summarize(linkSamples) };
+      report.cells.C6a_back = { samples: backSamples, summary: summarize(backSamples) };
+      report.cells.C6b_forward = { samples: fwdSamples, summary: summarize(fwdSamples) };
+      await save();
+    }
+
+    // C5: Tab switch, New tab, Close tab
+    console.error('[sk] C5');
+    {
+      const switchSamples = [];
+      const newTabSamples = [];
+      const closeTabSamples = [];
+      try {
+        await navigateViaOmnibox(wikiUrl, 'en.wikipedia.org');
+        await refreshRemoteOrigin();
+        await dismissWikiBanner();
+        await cdpEval('window.scrollTo(0, 0)').catch(() => {});
+        await page.waitForTimeout(1000);
+        const c5WikiTarget = await captureTarget(headRoi, 'target-selkies-c5-wiki.png');
+        // Open tab 2 -> MDN
+        await page.keyboard.press('Control+t');
+        await page.waitForTimeout(800);
+        await page.keyboard.type(mdnUrl, { delay: 15 });
+        await page.keyboard.press('Enter');
+        await page.waitForTimeout(3000);
+        const c5MdnTarget = await captureTarget(headRoi, 'target-selkies-c5-mdn.png');
+
+        if (c5WikiTarget && c5MdnTarget) {
+          for (let i = 0; i < tabTrials; i++) {
+            const toFirst = i % 2 === 0;
+            await armPixels(headRoi, 'latency', { target_file: toFirst ? c5WikiTarget : c5MdnTarget, threshold: 20, columns: 4 }, 'key');
+            await page.keyboard.press(toFirst ? 'Control+1' : 'Control+2');
+            const res = await pixels.result();
+            if (Number.isFinite(res.latency_ms)) switchSamples.push(res.latency_ms);
+            else report.errors.push(`C5a trial ${i}: ${res.reason ?? 'null'}`);
+            await page.waitForTimeout(500);
+          }
+          // Close tab 2 (MDN) so Wiki is the single remaining tab -> closing New Tab always returns to Wiki
+          await page.keyboard.press('Control+2');
+          await page.waitForTimeout(400);
+          await page.keyboard.press('Control+w');
+          await page.waitForTimeout(800);
+          for (let i = 0; i < 3; i++) {
+            await armPixels(headRoi, 'latency', { threshold: 30, columns: 8 }, 'key');
+            await page.keyboard.press('Control+t');
+            const nRes = await pixels.result();
+            if (Number.isFinite(nRes.latency_ms)) newTabSamples.push(nRes.latency_ms);
+            await page.waitForTimeout(800);
+
+            await armPixels(headRoi, 'latency', { target_file: c5WikiTarget, threshold: 20, columns: 4 }, 'key');
+            await page.keyboard.press('Control+w');
+            const cRes = await pixels.result();
+            if (Number.isFinite(cRes.latency_ms)) closeTabSamples.push(cRes.latency_ms);
+            else report.errors.push(`C5c trial ${i}: ${cRes.reason ?? 'null'}`);
+            await page.waitForTimeout(700);
+          }
+        }
+      } catch (e) { report.errors.push(`C5: ${e.message}`); }
+      report.cells.C5a_tab_switch = { samples: switchSamples, summary: summarize(switchSamples) };
+      report.cells.C5b_tab_new = { samples: newTabSamples, summary: summarize(newTabSamples) };
+      report.cells.C5c_tab_close = { samples: closeTabSamples, summary: summarize(closeTabSamples) };
+      await save();
+    }
+  }
+
+  // --- C2a: Keystroke to paint (static Wikipedia search) ---
+  if (!cfg.onlyResize) {
+    console.error('[sk] C2a');
+    const samples = [];
+    try {
+      await navigateViaOmnibox('https://www.wikipedia.org/', 'www.wikipedia.org');
+      await refreshRemoteOrigin();
+      const input = await pageControl('#searchInput');
+      console.error('[sk] C2a input', JSON.stringify({ input, remoteOrigin }));
+      if (input) {
+        await page.mouse.click(input.cx, input.cy);
+        await page.waitForTimeout(400);
+        const roi = { x: Math.round(input.x + 6), y: Math.round(input.y + 4), width: Math.min(128, Math.round(input.width - 12)), height: Math.min(40, Math.round(input.height - 8)) };
+        for (let i = 0; i < typingTrials; i++) {
+          await armPixels(roi, 'latency', { threshold: 6, columns: 3, caret_columns: 3 }, 'key');
+          await page.keyboard.press('m');
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+          else {
+            const st = await cdpEval('({ active: document.activeElement?.id, val: document.getElementById("searchInput")?.value })').catch(() => null);
+            report.errors.push(`C2a trial ${i}: ${res.reason ?? 'null'} st=${JSON.stringify(st)}`);
+          }
+          await page.waitForTimeout(120);
+          await page.keyboard.press('Backspace');
+          await page.waitForTimeout(250);
+        }
+      } else {
+        report.errors.push('C2a: #searchInput not found');
+      }
+    } catch (e) { report.errors.push(`C2a: ${e.message}`); }
+    report.cells.C2a_key_static = { samples, summary: summarize(samples) };
+    await save();
+  }
+
+  // --- C2b (Animated keystroke) + C10a (Hover) + C10b (60fps Animated Canvas) ---
+  if (!cfg.onlyResize && cfg.fixtureUrl) {
+    console.error('[sk] C2b/C10');
+    try {
+      await navigateViaOmnibox(cfg.fixtureUrl, '127.0.0.1');
+      await page.waitForTimeout(1000);
+      await refreshRemoteOrigin();
+
+      // C2b
+      const animSamples = [];
+      const inCtrl = await pageControl('#animInput');
+      console.error('[sk] C2b inCtrl', JSON.stringify({ inCtrl, remoteOrigin }));
+      if (inCtrl) {
+        await page.mouse.click(inCtrl.cx, inCtrl.cy);
+        await page.waitForTimeout(350);
+        const roi = { x: Math.round(inCtrl.x + 8), y: Math.round(inCtrl.y + 6), width: 120, height: 32 };
+        for (let i = 0; i < animTypingTrials; i++) {
+          await armPixels(roi, 'latency', { threshold: 10, columns: 4, caret_columns: 3 }, 'key');
+          await page.keyboard.press('a');
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) animSamples.push(res.latency_ms);
+          else {
+            const st = await cdpEval('({ active: document.activeElement?.id, val: document.getElementById("animInput")?.value })').catch(() => null);
+            report.errors.push(`C2b trial ${i}: ${res.reason ?? 'null'} st=${JSON.stringify(st)}`);
+          }
+          await page.waitForTimeout(150);
+          await page.keyboard.press('Backspace');
+          await page.waitForTimeout(250);
+        }
+      }
+      report.cells.C2b_key_animated = { samples: animSamples, summary: summarize(animSamples) };
+
+      // C10a Hover: move mouse onto LEFT half of #hoverBtn, observe RIGHT half so cursor never enters ROI
+      const hoverSamples = [];
+      const btn = await pageControl('#hoverBtn');
+      if (btn) {
+        const roi = { x: Math.round(btn.x + 120), y: Math.round(btn.y + 8), width: 80, height: 30 };
+        for (let i = 0; i < hoverTrials; i++) {
+          await page.mouse.move(btn.x - 40, btn.cy);
+          await page.waitForTimeout(350);
+          await armPixels(roi, 'latency', { luminance: [0, 80] }, 'hover');
+          await page.mouse.move(btn.x + 24, btn.cy);
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) hoverSamples.push(res.latency_ms);
+          else {
+            const hov = await cdpEval('Boolean(document.querySelector("#hoverBtn:hover"))').catch(() => null);
+            report.errors.push(`C10a trial ${i}: ${res.reason ?? 'null'} hov=${hov}`);
+          }
+          await page.waitForTimeout(250);
+        }
+      }
+      report.cells.C10a_hover = { samples: hoverSamples, summary: summarize(hoverSamples) };
+
+      // C10b 60fps Animated Canvas
+      const stage = await pageControl('#stage');
+      if (stage) {
+        const animRoi = { x: Math.round(stage.x + 12), y: Math.round(stage.y + 12), width: 96, height: 96 };
+        await armPixels(animRoi, 'frames', {}, 'click');
+        const cpuBefore = await cpu.sample();
+        const begin = Date.now();
+        pixels.begin(begin);
+        await page.waitForTimeout(4000);
+        const nativeFrames = await pixels.end(begin, begin + 4000);
+        report.cells.C10b_anim_fps = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length, cpu: cpuSpan(cpuBefore, await cpu.sample()) };
+      } else {
+        report.cells.C10b_anim_fps = { samples: [], fps: null };
+      }
+    } catch (e) { report.errors.push(`C2b/C10: ${e.message}`); }
+    await save();
+  }
+
+  // --- C9: Viewport resize ---
+  // Skip inside pinned --enable-resize=false|locked session when supervisor runs a dedicated
+  // --enable-resize=true resize session so C9 measures real remote X11 + Chrome viewport reflow.
+  if (!cfg.skipResize && !cfg.onlyResize) {
+    console.error('[sk] C9');
+    const samples = [];
+    try {
+      await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
+      await dismissWikiBanner();
+      await page.waitForTimeout(1000);
+      for (let i = 0; i < resizeTrials; i++) {
+        const small = i % 2 === 0;
+        const w = small ? 1440 : viewportW;
+        const h = small ? 900 : viewportH;
+        const surf = await surface().boundingBox();
+        const roi = { x: Math.round(surf.x + 30), y: Math.round(surf.y + 120), width: 320, height: 140 };
+        await armPixels(roi, 'latency', { threshold: 25, columns: 6 }, 'click');
+        const t0 = performance.timeOrigin + performance.now();
+        pixels.begin(t0);
+        await page.setViewportSize({ width: w, height: h });
+        const res = await pixels.result();
+        if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+        await page.waitForTimeout(1200);
+      }
+      await page.setViewportSize({ width: viewportW, height: viewportH });
+    } catch (e) { report.errors.push(`C9: ${e.message}`); }
+    report.cells.C9_resize = { samples, summary: summarize(samples) };
+    await save();
+  }
+
+  report.cpu_total = cpuSpan(cpuStartAll, await cpu.sample());
+  const pMetrics = await page.evaluate(() => globalThis.__skProbe);
+  report.bytes = { ws_down: pMetrics.wsDownBytes, ws_up: pMetrics.wsUpBytes };
+  report.network = network ? await network.snapshot() : { rttMs: null };
+  report.status = 'OK';
+  await ctx.close();
+} catch (e) {
+  report.status = 'FAIL';
+  report.error = e.message;
+  process.exitCode = 1;
+} finally {
+  report.cpu_samples = cpu.samples;
+  await cpu.close();
+  await browser?.close().catch(() => {});
+  await network?.close().catch(() => {});
+  await pixels?.close().catch(() => {});
+  await display.close().catch(() => {});
+  await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  await save();
+  console.log(JSON.stringify({ arm: 'selkies', status: report.status, error: report.error, errors: report.errors }));
+}

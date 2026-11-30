@@ -1,0 +1,924 @@
+// Chariox-arm 10-cell probe mirroring probe-selkies.mjs against the new web UI Browser view.
+// Drives real trusted Playwright input only; observes actual X11 pixels via PhysicalPixels.
+import { createRequire } from 'node:module';
+import { readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { PhysicalPixels } from './native-observer.mjs';
+import { OwnedDisplay } from './viewer-display.mjs';
+import { startViewerNetwork } from './viewer-network.mjs';
+import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
+import { summarize } from './probe-cells.mjs';
+
+const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
+const { chromium } = require('playwright-core');
+
+const [,, configPath, evidenceDir] = process.argv;
+if (!configPath || !evidenceDir) {
+  console.error('Usage: node probe-chariox.mjs <config.json> <evidenceDir>');
+  process.exit(2);
+}
+
+const cfg = JSON.parse(await readFile(configPath, 'utf8'));
+await mkdir(evidenceDir, { recursive: true });
+const viewerRoot = path.join(evidenceDir, 'viewer');
+const tmpRoot = path.join(os.tmpdir(), `cx-vc-${process.pid}-${Date.now()}`);
+await mkdir(viewerRoot, { recursive: true });
+await mkdir(tmpRoot, { recursive: true });
+process.env.VIDHOPS_EVIDENCE_ROOT = evidenceDir;
+
+const dpr = Number(cfg.dpr ?? 1);
+const viewportW = Number(cfg.viewportWidth ?? 1920);
+const viewportH = Number(cfg.viewportHeight ?? 1080);
+const clickTrials = Number(cfg.clickTrials ?? 10);
+const typingTrials = Number(cfg.typingTrials ?? 20);
+const animTypingTrials = Number(cfg.animTypingTrials ?? 10);
+const navTrials = Number(cfg.navTrials ?? 4);
+const tabTrials = Number(cfg.tabTrials ?? 4);
+const scrollLatencyTrials = Number(cfg.scrollLatencyTrials ?? 8);
+const scrollSeconds = Number(cfg.scrollSeconds ?? 4);
+const dragTrials = Number(cfg.dragTrials ?? 5);
+const resizeTrials = Number(cfg.resizeTrials ?? 4);
+const hoverTrials = Number(cfg.hoverTrials ?? 8);
+
+const report = {
+  arm: 'chariox',
+  status: 'RUNNING',
+  dpr,
+  viewport: [viewportW, viewportH],
+  path: cfg.shaped ? 'hosted-relay-shaped' : 'direct',
+  one_way_delay_ms: cfg.shaped ? Number(cfg.oneWayDelayMs ?? 30) : 0,
+  uplink_mbps: cfg.shaped ? Number(cfg.uplinkMbps ?? 8) : null,
+  cells: {},
+  paint_modes: [],
+  bytes: { ws_down: 0, ws_up: 0 },
+  errors: [],
+};
+
+const save = () => writeFile(path.join(evidenceDir, 'chariox-results.json'), JSON.stringify(report, null, 2));
+
+function observeScript() {
+  const at = () => performance.timeOrigin + performance.now();
+  globalThis.__cxProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0, painted: 0, navigated: 0, rtts: [] };
+  globalThis.__cxArmKind = null;
+  const hookedTargets = new WeakSet();
+  const hookTarget = target => {
+    if (!target || hookedTargets.has(target)) return;
+    hookedTargets.add(target);
+    for (const kind of ['pointerdown', 'keydown', 'wheel', 'pointermove']) {
+      try {
+        target.addEventListener(kind, e => {
+          if (!e.isTrusted) return;
+          const t = at();
+          if (kind !== 'pointermove') globalThis.__cxProbe.inputs.push({ at: t, kind });
+          const want = globalThis.__cxArmKind;
+          if (!want) return;
+          if (want === 'hover' && kind !== 'pointermove') return;
+          if (want === 'wheel' && kind !== 'wheel') return;
+          if (want === 'key' && kind !== 'keydown') return;
+          if (want === 'click' && kind !== 'pointerdown' && kind !== 'keydown') return;
+          if (want === 'frames' && kind !== 'wheel') return;
+          globalThis.__cxArmKind = null;
+          globalThis.__vidlatPhysicalInput?.({ at: t, kind });
+        }, true);
+      } catch {}
+    }
+  };
+  hookTarget(window);
+  const scanIframes = () => {
+    for (const f of document.querySelectorAll('iframe')) {
+      try {
+        if (f.contentWindow) hookTarget(f.contentWindow);
+      } catch {}
+    }
+  };
+  setInterval(scanIframes, 150);
+  const NativeWS = WebSocket;
+  globalThis.WebSocket = new Proxy(NativeWS, {
+    construct(T, args) {
+      const ws = Reflect.construct(T, args);
+      const origSend = ws.send.bind(ws);
+      ws.send = data => {
+        const len = typeof data === 'string' ? data.length : (data?.byteLength ?? data?.size ?? 0);
+        globalThis.__cxProbe.wsUpBytes += len;
+        return origSend(data);
+      };
+      ws.addEventListener('message', e => {
+        const len = typeof e.data === 'string' ? e.data.length : (e.data?.byteLength ?? e.data?.size ?? 0);
+        globalThis.__cxProbe.wsDownBytes += len;
+      });
+      return ws;
+    },
+  });
+  window.addEventListener('chariox:browser-painted', () => { globalThis.__cxProbe.painted++; }, true);
+  window.addEventListener('chariox:browser-navigated', () => { globalThis.__cxProbe.navigated++; }, true);
+}
+
+const display = new OwnedDisplay(viewerRoot);
+const cpu = new CpuSampler({ root: cfg.kernelStateRoot ?? viewerRoot, viewerRoot });
+let browser, network, pixels;
+const consoleErrors = [];
+const trackPids = cfg.trackPids ?? {};
+
+try {
+  for (const entry of (Array.isArray(trackPids) ? trackPids : [])) {
+    if (Number.isSafeInteger(entry?.pid) && entry.pid > 1) await cpu.track(entry.pid, entry.role ?? 'pipeline');
+  }
+  cpu.start();
+
+  const denv = await display.start();
+  pixels = await new PhysicalPixels(denv).start();
+
+  if (cfg.shaped) {
+    network = await startViewerNetwork(cfg.relayOrigin, {
+      httpsOrigins: cfg.webOrigin.startsWith('https:') ? [cfg.webOrigin] : [],
+      uplinkMbps: Number(cfg.uplinkMbps ?? 8),
+      oneWayDelayMs: Number(cfg.oneWayDelayMs ?? 30),
+    });
+  }
+
+  const webAuthority = new URL(cfg.webOrigin).host;
+  const chromeArgs = [
+    '--no-sandbox',
+    ...(cfg.viewerGpu ? [] : ['--disable-gpu']),
+    '--disable-dev-shm-usage',
+    '--js-flags=--max-old-space-size=1024',
+    `--window-size=${viewportW},${viewportH}`,
+    `--disk-cache-dir=${path.join(viewerRoot, 'cache')}`,
+    `--force-device-scale-factor=${dpr}`,
+    ...(cfg.spkiHash ? [`--ignore-certificate-errors-spki-list=${cfg.spkiHash}`] : []),
+    ...(network ? [`--proxy-server=${network.proxyUrl}`, `--proxy-bypass-list=<-loopback>;${webAuthority}`] : []),
+  ];
+
+  browser = await chromium.launch({
+    headless: false,
+    executablePath: cfg.chromePath ?? '/usr/bin/google-chrome',
+    args: chromeArgs,
+    env: { ...process.env, ...denv, TMPDIR: tmpRoot },
+  });
+
+  const ctx = await browser.newContext({
+    viewport: { width: viewportW, height: viewportH },
+    deviceScaleFactor: dpr,
+    ignoreHTTPSErrors: true,
+  });
+  await ctx.addInitScript(observeScript);
+  if (cfg.forceCarrier === 'relay' && cfg.daemonId) {
+    await ctx.addInitScript(id => {
+      localStorage.setItem(`chariox.kernel.local-direct.${id}`, 'disabled');
+    }, cfg.daemonId);
+  } else if (cfg.forceCarrier === 'direct' && cfg.daemonId) {
+    await ctx.addInitScript(id => {
+      localStorage.setItem(`chariox.kernel.local-direct.${id}`, 'granted');
+      localStorage.setItem(`chariox.kernel.local-direct-only.${id}`, 'granted');
+    }, cfg.daemonId);
+  }
+
+  const page = await ctx.newPage();
+  page.setDefaultTimeout(20000);
+
+  let armKind = 'click';
+  await page.exposeBinding('__vidlatPhysicalInput', (_, v) => {
+    if (!pixels.active) return;
+    pixels.begin(v.at);
+  });
+  async function armPixels(roi, mode = 'latency', options = {}, kind = armKind) {
+    const g = await pixels.arm(page, roi, mode, options);
+    await page.evaluate(k => { globalThis.__cxArmKind = k; }, mode === 'frames' ? (kind === 'frames' ? 'frames' : null) : kind);
+    return g;
+  }
+  async function withTimeout(promise, ms, label) {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+  if (network) network.attach(page);
+
+  // Also capture relay RTT logs and console/page/HTTP errors for diagnostics
+  const rtts = [];
+  page.on('pageerror', err => consoleErrors.push(`pageerror: ${err.message}`));
+  page.on('response', async res => {
+    if (res.status() >= 400 && !res.url().includes('removal-notices') && consoleErrors.length < 40) {
+      const body = await res.text().catch(() => '');
+      consoleErrors.push(`HTTP ${res.status()} ${res.url()}: ${body.slice(0, 220)}`);
+    }
+  });
+  page.on('console', msg => {
+    const text = msg.text();
+    if (msg.type() === 'error' || msg.type() === 'warning' || text.includes('relay_') || text.includes('kernel')) {
+      if (consoleErrors.length < 40) consoleErrors.push(`${msg.type()}: ${text.slice(0, 220)}`);
+    }
+    if (!text.includes('relay_request_succeeded')) return;
+    const h = msg.args()[1];
+    if (!h) return;
+    h.evaluate(v => v?.rttMs).then(ms => { if (Number.isFinite(ms)) rtts.push(ms); }).catch(() => {});
+  });
+
+  // Boot the Cloud web app -> open Room -> open Browser window
+  await page.goto(`${cfg.webOrigin}/terminal`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.documentElement.dataset.terminalBoot === 'ready', { timeout: 60000 });
+  await page.waitForTimeout(800);
+
+  // Open existing room or create a new room so BrowserWindow mounts RoomBrowser
+  const openRoomBtn = page.locator('[data-action="open-room"]').first();
+  if (await openRoomBtn.isVisible().catch(() => false)) {
+    await openRoomBtn.click();
+    await page.waitForTimeout(600);
+  } else {
+    const newRoomBtn = page.locator('[data-action="open-new-room"], [data-feature-new="room"]').first();
+    if (await newRoomBtn.isVisible().catch(() => false)) {
+      await newRoomBtn.click();
+      const createBtn = page.locator('.create-room-button').first();
+      await createBtn.waitFor({ state: 'visible', timeout: 10000 });
+      await createBtn.click();
+      await page.waitForTimeout(1500);
+    }
+  }
+
+  // Ensure any popup overlay is closed before clicking Browser
+  if (await page.locator('.app-popup-layer').isVisible().catch(() => false)) {
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+  }
+
+  const browserFeatureBtn = page.locator('button[data-feature="browser"]').first();
+  if (await browserFeatureBtn.isVisible().catch(() => false)) {
+    await browserFeatureBtn.click();
+  }
+
+  const addressInput = page.locator('input.kernel-browser-omnibox[aria-label="Browser address"]').first();
+  await addressInput.waitFor({ state: 'visible', timeout: 45000 });
+
+  // Maximize Browser view to full 1080p parity with Selkies (collapse sidebar + maximize Browser window)
+  const sidebarToggle = page.locator('[data-action="toggle-sidebar"]').first();
+  if (await sidebarToggle.isVisible().catch(() => false)) {
+    const expanded = await sidebarToggle.getAttribute('aria-expanded').catch(() => null);
+    if (expanded === 'true') {
+      await sidebarToggle.click();
+      await page.waitForTimeout(300);
+    }
+  }
+  const maxWinBtn = page.locator('.window-frame:has([data-browser-window]) [data-action="maximize-window"], [data-room-secondary-fullscreen]').first();
+  if (await maxWinBtn.isVisible().catch(() => false)) {
+    const label = (await maxWinBtn.getAttribute('aria-label').catch(() => '')) ?? '';
+    if (!/restore/i.test(label)) {
+      await maxWinBtn.click();
+      await page.waitForTimeout(500);
+    }
+  }
+
+  const activeSurface = () => page.locator('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface').first();
+  const activeMirrorIframe = () => page.locator('.kernel-browser-layer:not([inert]) .kernel-browser-mirror iframe[title="Mirrored kernel browser page"]:not([inert])').first();
+
+  async function waitForPageSettled(expectedHost, timeoutMs = 25000, preferMirror = true) {
+    const deadline = Date.now() + timeoutMs;
+    let firstVideoAt = null;
+    while (Date.now() < deadline) {
+      const info = await activeSurface().evaluate(el => ({
+        mode: el.dataset.paintMode,
+        url: el.dataset.browserUrl,
+      })).catch(() => null);
+      if (info && (!expectedHost || (info.url && info.url.includes(expectedHost)))) {
+        if (info.mode === 'mirror') {
+          report.paint_modes.push({ at: Date.now(), mode: info.mode, url: info.url });
+          await page.waitForTimeout(600);
+          return info;
+        }
+        if (info.mode === 'video') {
+          if (!preferMirror) {
+            report.paint_modes.push({ at: Date.now(), mode: info.mode, url: info.url });
+            await page.waitForTimeout(600);
+            return info;
+          }
+          firstVideoAt ??= Date.now();
+          if (Date.now() - firstVideoAt >= 3500) {
+            report.paint_modes.push({ at: Date.now(), mode: info.mode, url: info.url });
+            await page.waitForTimeout(400);
+            return info;
+          }
+        }
+      }
+      await page.waitForTimeout(150);
+    }
+    throw new Error(`Chariox page settle timeout for ${expectedHost}`);
+  }
+
+  async function navigateViaBar(url, expectedHost) {
+    await addressInput.click();
+    await page.keyboard.press('Control+a');
+    await addressInput.fill(url);
+    await page.keyboard.press('Enter');
+    return waitForPageSettled(expectedHost);
+  }
+
+  // Never call frame.evaluate() on sandbox="allow-same-origin" (no allow-scripts):
+  // read mirror DOM geometry directly via parent-side iframe.contentDocument.
+  const MIRROR_SEL = '.kernel-browser-layer:not([inert]) .kernel-browser-mirror iframe[title="Mirrored kernel browser page"]:not([inert])';
+
+  async function boxInPage(selector) {
+    return page.evaluate(({ mirrorSel, sel }) => {
+      const iframe = document.querySelector(mirrorSel);
+      const doc = iframe?.contentDocument;
+      if (!iframe || !doc) return null;
+      const el = doc.querySelector(sel);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      const f = iframe.getBoundingClientRect();
+      return { x: f.x + r.x, y: f.y + r.y, width: r.width, height: r.height };
+    }, { mirrorSel: MIRROR_SEL, sel: selector }).catch(() => null);
+  }
+
+  async function mirrorInnerWidth() {
+    return page.evaluate(mirrorSel => {
+      const iframe = document.querySelector(mirrorSel);
+      return iframe?.contentWindow?.innerWidth ?? null;
+    }, MIRROR_SEL).catch(() => null);
+  }
+
+  async function clampRoi(box) {
+    const s = await activeSurface().boundingBox();
+    const x = Math.max(s.x, Math.round(box.x));
+    const y = Math.max(s.y, Math.round(box.y));
+    const width = Math.max(16, Math.min(500, Math.round(box.width)));
+    const height = Math.max(16, Math.min(500, Math.round(box.height)));
+    return { x, y, width, height };
+  }
+
+  async function captureTarget(roi, filename) {
+    const file = path.join(evidenceDir, filename);
+    const g = await pixels.roi(page, roi);
+    await pixels.send('capture', { roi: g.roi, file }, 'capture');
+    return file;
+  }
+
+  // Dismiss Wikipedia fundraising banner if present
+  async function dismissWikiBanner() {
+    const closeBox = await boxInPage('.frb-icon-close');
+    if (closeBox) {
+      await page.mouse.click(closeBox.x + closeBox.width / 2, closeBox.y + closeBox.height / 2);
+      await page.waitForTimeout(800);
+    }
+  }
+
+  const cpuStartAll = await cpu.sample();
+
+  // --- C1: Click to paint (Wikipedia Day/Night toggle) ---
+  console.error('[cx] C1');
+  {
+    const samples = [];
+    try {
+      await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
+      await dismissWikiBanner();
+      const dayBox = (await boxInPage('#skin-client-pref-skin-theme-value-day')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-day"]'));
+      const nightBox = (await boxInPage('#skin-client-pref-skin-theme-value-night')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-night"]'));
+      const surf = await activeSurface().boundingBox();
+      console.error('[cx] C1 boxes', JSON.stringify({ dayBox, nightBox, surf }));
+      if (dayBox && nightBox) {
+        await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
+        await page.waitForTimeout(1200);
+        const bgRoi = { x: Math.round(surf.x + 12), y: Math.round(surf.y + 120), width: 32, height: 32 };
+        for (let i = 0; i < clickTrials; i++) {
+          const dark = i % 2 === 0;
+          const target = dark ? nightBox : dayBox;
+          const g = await armPixels(bgRoi, 'latency', { luminance: dark ? [0, 110] : [180, 255] }, 'click');
+          await page.mouse.click(target.x + target.width / 2, target.y + target.height / 2);
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+          else {
+            const cls = await page.evaluate(s => document.querySelector(s)?.contentDocument?.documentElement?.className ?? null, MIRROR_SEL).catch(() => null);
+            report.errors.push(`C1 trial ${i}: ${res.reason ?? 'null'} base=${g.baseline_mean?.toFixed?.(1)} cls=${String(cls).slice(0, 80)}`);
+          }
+          await page.waitForTimeout(350);
+        }
+        await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
+        await page.waitForTimeout(800);
+      } else {
+        report.errors.push(`C1: day/night toggle not found (day=${Boolean(dayBox)} night=${Boolean(nightBox)})`);
+      }
+    } catch (e) { report.errors.push(`C1: ${e.message}`); }
+    report.cells.C1_click = { samples, summary: summarize(samples) };
+    await save();
+  }
+
+  // --- C7: Scrolling (first-frame latency + sustained 120@20, 120@60, 16@60 + fling) ---
+  console.error('[cx] C7');
+  {
+    const firstSamples = [];
+    const surf = await activeSurface().boundingBox();
+    const scrollRoi = { x: Math.round(surf.x + surf.width * 0.35), y: Math.round(surf.y + surf.height * 0.35), width: 140, height: 140 };
+    const cx = surf.x + surf.width * 0.55;
+    const cy = surf.y + surf.height * 0.5;
+    try {
+      await page.mouse.move(cx, cy);
+      for (let i = 0; i < scrollLatencyTrials; i++) {
+        await armPixels(scrollRoi, 'latency', { threshold: 25, columns: 8 }, 'wheel');
+        await page.mouse.wheel(0, i % 2 === 0 ? 180 : -180);
+        const res = await pixels.result();
+        if (Number.isFinite(res.latency_ms)) firstSamples.push(res.latency_ms);
+        await page.waitForTimeout(300);
+      }
+    } catch (e) { report.errors.push(`C7a: ${e.message}`); }
+    report.cells.C7a_scroll_first = { samples: firstSamples, summary: summarize(firstSamples) };
+
+    const scrollConfigs = [
+      ['C7b_scroll_120_20_fps', 120, 20],
+      ['C7c_scroll_120_60_fps', 120, 60],
+      ['C7d_scroll_16_60_fps', 16, 60],
+    ];
+    for (const [cellId, delta, hz] of scrollConfigs) {
+      try {
+        await page.mouse.move(cx, cy);
+        await armPixels(scrollRoi, 'frames', {}, 'frames');
+        const cpuBefore = await cpu.sample();
+        const begin = Date.now();
+        const steps = hz * scrollSeconds;
+        for (let n = 0; n < steps; n++) {
+          const dir = (Math.floor(n / (hz / 2)) % 2) ? -1 : 1;
+          await page.mouse.wheel(0, dir * delta);
+          const wait = begin + ((n + 1) * 1000) / hz - Date.now();
+          if (wait > 0) await page.waitForTimeout(wait);
+        }
+        await page.waitForTimeout(300);
+        const nativeFrames = await pixels.end(begin, begin + scrollSeconds * 1000);
+        const span = cpuSpan(cpuBefore, await cpu.sample());
+        report.cells[cellId] = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length, cpu: span };
+      } catch (e) {
+        report.errors.push(`${cellId}: ${e.message}`);
+        report.cells[cellId] = { samples: [], fps: null };
+      }
+      await save();
+    }
+
+    // C7e: Inertial fling bursts
+    try {
+      await page.mouse.move(cx, cy);
+      await armPixels(scrollRoi, 'frames', {}, 'frames');
+      const begin = Date.now();
+      for (let burst = 0; burst < 4; burst++) {
+        const dir = burst % 2 === 0 ? 1 : -1;
+        for (let k = 0; k < 24; k++) {
+          const dy = Math.max(12, Math.round(180 * Math.pow(0.86, k)));
+          await page.mouse.wheel(0, dir * dy);
+          await page.waitForTimeout(16);
+        }
+        await page.waitForTimeout(200);
+      }
+      const end = Date.now();
+      await page.waitForTimeout(200);
+      const nativeFrames = await pixels.end(begin, end);
+      report.cells.C7e_scroll_fling_fps = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length };
+    } catch (e) {
+      report.errors.push(`C7e: ${e.message}`);
+      report.cells.C7e_scroll_fling_fps = { samples: [], fps: null };
+    }
+    await save();
+  }
+
+  async function firstPlainTextBox() {
+    return page.evaluate(mirrorSel => {
+      const iframe = document.querySelector(mirrorSel);
+      const doc = iframe?.contentDocument;
+      if (!iframe || !doc) return null;
+      const f = iframe.getBoundingClientRect();
+      const winH = iframe.contentWindow?.innerHeight ?? f.height;
+      for (const p of doc.querySelectorAll('#mw-content-text p')) {
+        if ((p.textContent ?? '').trim().length < 60) continue;
+        const w = doc.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = w.nextNode())) {
+          const text = node.nodeValue ?? '';
+          if (text.trim().length < 28) continue;
+          const parent = node.parentElement;
+          if (!parent || parent.closest('a, button, img, input, select')) continue;
+          const range = doc.createRange();
+          const startOff = text.search(/\S/);
+          const endOff = Math.min(text.length, startOff + 24);
+          if (startOff < 0 || endOff - startOff < 16) continue;
+          range.setStart(node, startOff);
+          range.setEnd(node, endOff);
+          const r = range.getBoundingClientRect();
+          if (r.width >= 90 && r.height >= 12 && r.height <= 36 && r.top >= 40 && r.bottom <= winH - 30) {
+            return { x: f.x + r.x, y: f.y + r.y, width: r.width, height: r.height, text: text.slice(startOff, endOff) };
+          }
+        }
+      }
+      return null;
+    }, MIRROR_SEL).catch(() => null);
+  }
+
+  async function firstArticleLinkBox(matchText = 'application software') {
+    return page.evaluate(({ mirrorSel, want }) => {
+      const iframe = document.querySelector(mirrorSel);
+      const doc = iframe?.contentDocument;
+      if (!iframe || !doc) return null;
+      const f = iframe.getBoundingClientRect();
+      const winH = iframe.contentWindow?.innerHeight ?? f.height;
+      const links = [...doc.querySelectorAll('#mw-content-text p a[href]')];
+      const pick = exact => {
+        for (const a of links) {
+          if (a.closest('.reference, sup, .hatnote, .infobox, .IPA, .rt-commentedText')) continue;
+          const text = (a.textContent ?? '').trim();
+          if (exact ? text.toLowerCase() !== exact : (text.length < 8 || /^\[\d+\]$/.test(text) || text.includes(':'))) continue;
+          const r = a.getBoundingClientRect();
+          if (r.width >= 30 && r.height >= 12 && r.top >= 16 && r.bottom <= winH - 16) {
+            return { x: f.x + r.x, y: f.y + r.y, width: r.width, height: r.height, text };
+          }
+        }
+        return null;
+      };
+      return (want && pick(want.toLowerCase())) || pick(null);
+    }, { mirrorSel: MIRROR_SEL, want: matchText }).catch(() => null);
+  }
+
+  // --- C8: Text selection & drag ---
+  console.error('[cx] C8');
+  {
+    const samples = [];
+    try {
+      await withTimeout(page.keyboard.press('Home'), 5000, 'C8 Home');
+      await page.waitForTimeout(500);
+      const pBox = await withTimeout(firstPlainTextBox(), 5000, 'C8 firstPlainTextBox');
+      console.error('[cx] C8 pBox', JSON.stringify(pBox));
+      if (pBox) {
+        const surf = await activeSurface().boundingBox();
+        const dragW = Math.min(160, Math.max(60, Math.round(pBox.width - 8)));
+        const selRoi = await clampRoi({ x: pBox.x, y: pBox.y - 2, width: dragW + 12, height: Math.max(24, pBox.height + 6) });
+        const startX = pBox.x + 4;
+        const startY = pBox.y + pBox.height / 2;
+        for (let i = 0; i < dragTrials; i++) {
+          await withTimeout(page.mouse.click(surf.x + 12, surf.y + 120), 5000, `C8 clear ${i}`);
+          await page.waitForTimeout(250);
+          await armPixels(selRoi, 'latency', { threshold: 15, columns: 6 }, 'click');
+          await pixels.drag(page, startX, startY, startX + dragW, startY, 6);
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+          else report.errors.push(`C8 trial ${i}: ${res.reason ?? 'null'}`);
+          await page.waitForTimeout(300);
+        }
+      } else {
+        report.errors.push('C8: plain text not found');
+      }
+    } catch (e) { report.errors.push(`C8: ${e.message}`); }
+    report.cells.C8_text_select = { samples, summary: summarize(samples) };
+    await save();
+  }
+
+  // --- C3a (URL bar typing) & C3b (Enter to settled) & C4 (Link click) & C6 (Back/Forward) & C5 (Tabs) ---
+  console.error('[cx] C3/C4/C6/C5 targets');
+  {
+    const surf = await activeSurface().boundingBox();
+    const headRoi = { x: Math.round(surf.x + Math.min(260, surf.width * 0.2)), y: Math.round(surf.y + 80), width: 320, height: 110 };
+    const wikiUrl = 'https://en.wikipedia.org/wiki/Web_browser';
+    const mdnUrl = 'https://developer.mozilla.org/en-US/docs/Web/JavaScript';
+
+    // Capture settled reference targets for Wiki and MDN
+    let wikiTarget, mdnTarget;
+    try {
+      await navigateViaBar(wikiUrl, 'en.wikipedia.org');
+      await dismissWikiBanner();
+      await page.waitForTimeout(1200);
+      wikiTarget = await captureTarget(headRoi, 'target-chariox-wiki.png');
+
+      await navigateViaBar(mdnUrl, 'developer.mozilla.org');
+      await page.waitForTimeout(1200);
+      mdnTarget = await captureTarget(headRoi, 'target-chariox-mdn.png');
+    } catch (e) { report.errors.push(`targets: ${e.message}`); }
+
+    // C3a: URL bar typing / suggestion paint
+    console.error('[cx] C3a');
+    {
+      const samples = [];
+      try {
+        const addrBox = await addressInput.boundingBox();
+        const addrRoi = { x: Math.round(addrBox.x + 4), y: Math.round(addrBox.y), width: Math.min(240, Math.round(addrBox.width - 8)), height: Math.min(120, Math.round(addrBox.height + 60)) };
+        for (let i = 0; i < 6; i++) {
+          await addressInput.click();
+          await page.keyboard.press('Control+a');
+          await page.keyboard.press('Backspace');
+          await page.waitForTimeout(200);
+          await armPixels(addrRoi, 'latency', { threshold: 4, columns: 2 }, 'key');
+          await page.keyboard.press('w');
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+          await page.waitForTimeout(200);
+        }
+      } catch (e) { report.errors.push(`C3a: ${e.message}`); }
+      report.cells.C3a_url_suggest = { samples, summary: summarize(samples), note: 'Chariox withoutBand client HTML address bar (no remote suggestion dropdown)' };
+      await save();
+    }
+
+    // C3b: URL bar Enter to first settled picture
+    console.error('[cx] C3b');
+    {
+      const samples = [];
+      try {
+        if (wikiTarget && mdnTarget) {
+          for (let i = 0; i < navTrials; i++) {
+            const toWiki = i % 2 === 0;
+            const url = toWiki ? wikiUrl : mdnUrl;
+            const targetFile = toWiki ? wikiTarget : mdnTarget;
+            await addressInput.click();
+            await page.keyboard.press('Control+a');
+            await addressInput.fill(url);
+            await page.waitForTimeout(200);
+            await armPixels(headRoi, 'latency', { target_file: targetFile, threshold: 20, columns: 4 }, 'key');
+            await page.keyboard.press('Enter');
+            const res = await pixels.result();
+            if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+            else report.errors.push(`C3b trial ${i}: ${res.reason ?? 'null'}`);
+            await page.waitForTimeout(1000);
+          }
+        }
+      } catch (e) { report.errors.push(`C3b: ${e.message}`); }
+      report.cells.C3b_url_enter = { samples, summary: summarize(samples) };
+      await save();
+    }
+
+    // C4 (Link click) & C6 (Back / Forward)
+    console.error('[cx] C4/C6');
+    {
+      const linkSamples = [];
+      const backSamples = [];
+      const fwdSamples = [];
+      try {
+        await navigateViaBar(wikiUrl, 'en.wikipedia.org');
+        await dismissWikiBanner();
+        await page.keyboard.press('Home');
+        await page.waitForTimeout(600);
+        let linkBox = null;
+        for (let w = 0; w < 25 && !linkBox; w++) {
+          linkBox = await firstArticleLinkBox();
+          if (!linkBox) await page.waitForTimeout(200);
+        }
+        if (linkBox) {
+          const backBtn = page.locator('button[aria-label="Back"]').first();
+          const fwdBtn = page.locator('button[aria-label="Forward"]').first();
+          // Warmup click -> move cursor away -> capture destTarget -> go Back -> capture exact back-state c6WikiTarget -> go Forward
+          await page.mouse.click(linkBox.x + linkBox.width / 2, linkBox.y + linkBox.height / 2);
+          await page.mouse.move(surf.x + 12, surf.y + 120);
+          await page.waitForTimeout(2500);
+          const destTarget = await captureTarget(headRoi, 'target-chariox-linkdest.png');
+          await backBtn.click();
+          await page.waitForTimeout(2000);
+          const c6WikiTarget = await captureTarget(headRoi, 'target-chariox-c6-wiki.png');
+          await fwdBtn.click();
+          await page.waitForTimeout(1500);
+
+          for (let i = 0; i < 3; i++) {
+            await armPixels(headRoi, 'latency', { target_file: c6WikiTarget, threshold: 20, columns: 4 }, 'click');
+            await backBtn.click();
+            const bRes = await pixels.result();
+            if (Number.isFinite(bRes.latency_ms)) backSamples.push(bRes.latency_ms);
+            else report.errors.push(`C6a trial ${i}: ${bRes.reason ?? 'null'}`);
+            await page.waitForTimeout(900);
+
+            await armPixels(headRoi, 'latency', { target_file: destTarget, threshold: 20, columns: 4 }, 'click');
+            await fwdBtn.click();
+            const fRes = await pixels.result();
+            if (Number.isFinite(fRes.latency_ms)) fwdSamples.push(fRes.latency_ms);
+            else report.errors.push(`C6b trial ${i}: ${fRes.reason ?? 'null'}`);
+            await page.waitForTimeout(900);
+          }
+
+          for (let i = 0; i < 3; i++) {
+            await backBtn.click();
+            await waitForPageSettled('Web_browser', 10000, true).catch(() => {});
+            let lb = null;
+            for (let w = 0; w < 15 && !lb; w++) {
+              lb = await firstArticleLinkBox(linkBox.text);
+              if (!lb) await page.waitForTimeout(150);
+            }
+            lb ??= linkBox;
+            await armPixels(headRoi, 'latency', { target_file: destTarget, threshold: 20, columns: 4 }, 'click');
+            await page.mouse.click(lb.x + lb.width / 2, lb.y + lb.height / 2);
+            await page.mouse.move(surf.x + 12, surf.y + 120);
+            const lRes = await pixels.result();
+            if (Number.isFinite(lRes.latency_ms)) linkSamples.push(lRes.latency_ms);
+            else report.errors.push(`C4 trial ${i}: ${lRes.reason ?? 'null'}`);
+            await page.waitForTimeout(1000);
+          }
+        } else {
+          report.errors.push('C4/C6: article link not found');
+        }
+      } catch (e) { report.errors.push(`C4/C6: ${e.message}`); }
+      report.cells.C4_link_click = { samples: linkSamples, summary: summarize(linkSamples) };
+      report.cells.C6a_back = { samples: backSamples, summary: summarize(backSamples) };
+      report.cells.C6b_forward = { samples: fwdSamples, summary: summarize(fwdSamples) };
+      await save();
+    }
+
+    // C5: Tab switch, New tab, Close tab
+    console.error('[cx] C5');
+    {
+      const switchSamples = [];
+      const newTabSamples = [];
+      const closeTabSamples = [];
+      try {
+        await navigateViaBar(wikiUrl, 'en.wikipedia.org');
+        await dismissWikiBanner();
+        await page.waitForTimeout(1000);
+        const c5WikiTarget = await captureTarget(headRoi, 'target-chariox-c5-wiki.png');
+        const newTabBtn = page.locator('button.kernel-browser-new-tab[aria-label="New tab"]').first();
+        await newTabBtn.click();
+        await page.waitForTimeout(1500);
+        await navigateViaBar(mdnUrl, 'developer.mozilla.org');
+        await page.waitForTimeout(1200);
+        const c5MdnTarget = await captureTarget(headRoi, 'target-chariox-c5-mdn.png');
+
+        const tabs = page.locator('.kernel-browser-tabs button[role="tab"]');
+        const tabCount = await tabs.count();
+        if (tabCount >= 2 && c5WikiTarget && c5MdnTarget) {
+          for (let i = 0; i < tabTrials; i++) {
+            const toFirst = i % 2 === 0;
+            await armPixels(headRoi, 'latency', { target_file: toFirst ? c5WikiTarget : c5MdnTarget, threshold: 20, columns: 4 }, 'click');
+            await tabs.nth(toFirst ? 0 : 1).click();
+            const res = await pixels.result();
+            if (Number.isFinite(res.latency_ms)) switchSamples.push(res.latency_ms);
+            else report.errors.push(`C5a trial ${i}: ${res.reason ?? 'null'}`);
+            await page.waitForTimeout(500);
+          }
+          // Close MDN tab so Wiki is the single remaining tab -> closing New Tab always returns to Wiki
+          await tabs.nth(1).click();
+          await page.waitForTimeout(500);
+          await page.locator('.kernel-browser-tab[data-selected] .kernel-browser-tab-close').first().click();
+          await page.waitForTimeout(900);
+          for (let i = 0; i < 3; i++) {
+            await armPixels(headRoi, 'latency', { threshold: 30, columns: 8 }, 'click');
+            await newTabBtn.click();
+            const nRes = await pixels.result();
+            if (Number.isFinite(nRes.latency_ms)) newTabSamples.push(nRes.latency_ms);
+            await page.waitForTimeout(1000);
+
+            const closeBtn = page.locator('.kernel-browser-tab[data-selected] .kernel-browser-tab-close').first();
+            await armPixels(headRoi, 'latency', { target_file: c5WikiTarget, threshold: 20, columns: 4 }, 'click');
+            await closeBtn.click();
+            const cRes = await pixels.result();
+            if (Number.isFinite(cRes.latency_ms)) closeTabSamples.push(cRes.latency_ms);
+            else report.errors.push(`C5c trial ${i}: ${cRes.reason ?? 'null'}`);
+            await page.waitForTimeout(700);
+          }
+        }
+      } catch (e) { report.errors.push(`C5: ${e.message}`); }
+      report.cells.C5a_tab_switch = { samples: switchSamples, summary: summarize(switchSamples) };
+      report.cells.C5b_tab_new = { samples: newTabSamples, summary: summarize(newTabSamples) };
+      report.cells.C5c_tab_close = { samples: closeTabSamples, summary: summarize(closeTabSamples) };
+      await save();
+    }
+  }
+
+  // --- C2a: Keystroke to paint (static Wikipedia search) ---
+  console.error('[cx] C2a');
+  {
+    const samples = [];
+    try {
+      await navigateViaBar('https://www.wikipedia.org/', 'www.wikipedia.org');
+      const inputBox = await boxInPage('#searchInput');
+      if (inputBox) {
+        await page.mouse.click(inputBox.x + inputBox.width / 2, inputBox.y + inputBox.height / 2);
+        await page.waitForTimeout(400);
+        const roi = await clampRoi({ x: inputBox.x + 6, y: inputBox.y + 4, width: Math.min(128, inputBox.width - 12), height: Math.min(40, inputBox.height - 8) });
+        for (let i = 0; i < typingTrials; i++) {
+          await armPixels(roi, 'latency', { threshold: 4, columns: 3 }, 'key');
+          await page.keyboard.press('m');
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
+          await page.waitForTimeout(120);
+          await page.keyboard.press('Backspace');
+          await page.waitForTimeout(250);
+        }
+      } else {
+        report.errors.push('C2a: #searchInput not found');
+      }
+    } catch (e) { report.errors.push(`C2a: ${e.message}`); }
+    report.cells.C2a_key_static = { samples, summary: summarize(samples) };
+    await save();
+  }
+
+  // --- C2b (Animated keystroke) + C10a (Hover) + C10b (60fps Animated Canvas) ---
+  if (cfg.fixtureUrl) {
+    console.error('[cx] C2b/C10');
+    try {
+      await navigateViaBar(cfg.fixtureUrl, '127.0.0.1');
+      await page.waitForTimeout(1000);
+      const surf = await activeSurface().boundingBox();
+
+      // C2b (works in both mirror and video modes using known fixture geometry fallback)
+      const animSamples = [];
+      const inBox = (await boxInPage('#animInput')) ?? { x: surf.x + 24, y: surf.y + 24, width: 320, height: 44 };
+      if (inBox) {
+        await page.mouse.click(inBox.x + inBox.width / 2, inBox.y + inBox.height / 2);
+        await page.waitForTimeout(350);
+        const roi = await clampRoi({ x: inBox.x + 8, y: inBox.y + 6, width: 120, height: 32 });
+        for (let i = 0; i < animTypingTrials; i++) {
+          await armPixels(roi, 'latency', { threshold: 10, columns: 4, caret_columns: 3 }, 'key');
+          await page.keyboard.press('a');
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) animSamples.push(res.latency_ms);
+          else report.errors.push(`C2b trial ${i}: ${res.reason ?? 'null'}`);
+          await page.waitForTimeout(150);
+          await page.keyboard.press('Backspace');
+          await page.waitForTimeout(250);
+        }
+      }
+      report.cells.C2b_key_animated = { samples: animSamples, summary: summarize(animSamples) };
+
+      // C10a Hover: move mouse onto LEFT half of #hoverBtn, observe RIGHT half so cursor never enters ROI
+      const hoverSamples = [];
+      const btnBox = (await boxInPage('#hoverBtn')) ?? { x: surf.x + 368, y: surf.y + 24, width: 220, height: 48 };
+      if (btnBox) {
+        const roi = await clampRoi({ x: btnBox.x + 120, y: btnBox.y + 8, width: 80, height: 30 });
+        for (let i = 0; i < hoverTrials; i++) {
+          await page.mouse.move(btnBox.x - 40, btnBox.y + btnBox.height / 2);
+          await page.waitForTimeout(350);
+          await armPixels(roi, 'latency', { luminance: [0, 80] }, 'hover');
+          await page.mouse.move(btnBox.x + 24, btnBox.y + btnBox.height / 2);
+          const res = await pixels.result();
+          if (Number.isFinite(res.latency_ms)) hoverSamples.push(res.latency_ms);
+          else report.errors.push(`C10a trial ${i}: ${res.reason ?? 'null'}`);
+          await page.waitForTimeout(250);
+        }
+      }
+      report.cells.C10a_hover = { samples: hoverSamples, summary: summarize(hoverSamples) };
+
+      // C10b 60fps canvas animation
+      const stageBox = (await boxInPage('#stage')) ?? { x: surf.x, y: surf.y + 120, width: 1280, height: 600 };
+      if (stageBox) {
+        const animRoi = await clampRoi({ x: stageBox.x + 12, y: stageBox.y + 12, width: 96, height: 96 });
+        await armPixels(animRoi, 'frames', {}, 'click');
+        const cpuBefore = await cpu.sample();
+        const begin = Date.now();
+        pixels.begin(begin);
+        await page.waitForTimeout(4000);
+        const nativeFrames = await pixels.end(begin, begin + 4000);
+        report.cells.C10b_anim_fps = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length, cpu: cpuSpan(cpuBefore, await cpu.sample()) };
+      } else {
+        report.cells.C10b_anim_fps = { samples: [], fps: null };
+      }
+    } catch (e) { report.errors.push(`C2b/C10: ${e.message}`); }
+    await save();
+  }
+
+  // --- C9: Viewport resize to settled picture ---
+  console.error('[cx] C9');
+  {
+    const samples = [];
+    try {
+      await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
+      await dismissWikiBanner();
+      await page.waitForTimeout(1000);
+      for (let i = 0; i < resizeTrials; i++) {
+        const small = i % 2 === 0;
+        const w = small ? 1440 : viewportW;
+        const h = small ? 900 : viewportH;
+        const surf = await activeSurface().boundingBox();
+        const roi = { x: Math.round(surf.x + 30), y: Math.round(surf.y + 60), width: 320, height: 140 };
+        const beforeW = await mirrorInnerWidth();
+        await armPixels(roi, 'latency', { threshold: 25, columns: 6 }, 'click');
+        const t0 = performance.timeOrigin + performance.now();
+        pixels.begin(t0);
+        await page.setViewportSize({ width: w, height: h });
+        const res = await pixels.result();
+        // Also ensure remote page actually resized if mirror is active
+        const deadline = Date.now() + 5000;
+        while (beforeW && Date.now() < deadline) {
+          const curW = await mirrorInnerWidth();
+          if (curW && Math.abs(curW - beforeW) > 100) break;
+          await page.waitForTimeout(20);
+        }
+        const reflowMs = (performance.timeOrigin + performance.now()) - t0;
+        if (Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, reflowMs));
+        await page.waitForTimeout(1000);
+      }
+      await page.setViewportSize({ width: viewportW, height: viewportH });
+    } catch (e) { report.errors.push(`C9: ${e.message}`); }
+    report.cells.C9_resize = { samples, summary: summarize(samples) };
+    await save();
+  }
+
+  report.cpu_total = cpuSpan(cpuStartAll, await cpu.sample());
+  const pMetrics = await page.evaluate(() => globalThis.__cxProbe);
+  report.bytes = { ws_down: pMetrics.wsDownBytes, ws_up: pMetrics.wsUpBytes };
+  report.network = network ? await network.snapshot() : { rttMs: rtts.length ? Math.min(...rtts) : null, rttSamplesMs: rtts };
+  report.status = 'OK';
+  await ctx.close();
+} catch (e) {
+  report.status = 'FAIL';
+  report.error = e.message;
+  process.exitCode = 1;
+} finally {
+  report.console_errors = consoleErrors;
+  report.cpu_samples = cpu.samples;
+  await cpu.close();
+  await browser?.close().catch(() => {});
+  await network?.close().catch(() => {});
+  await pixels?.close().catch(() => {});
+  await display.close().catch(() => {});
+  await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  await save();
+  console.log(JSON.stringify({ arm: 'chariox', status: report.status, error: report.error, errors: report.errors, rtt_ms: report.network?.rttMs ?? null }));
+}

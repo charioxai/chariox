@@ -1,10 +1,17 @@
 # MP-08/MP-10/MP-11 observes actual headed viewer X11 pixels equally for S/V/M/C.
 # Measurement only; never serves screenshots as the product's display transport.
-import ctypes as C,os,time,json,sys,select,hashlib
+import ctypes as C,os,time,json,sys,select,hashlib,threading
 import numpy as np
 from PIL import Image as PILImage
 lib=C.CDLL('libX11.so.6');lib.XOpenDisplay.argtypes=[C.c_char_p];lib.XOpenDisplay.restype=C.c_void_p;d=lib.XOpenDisplay(os.environ['DISPLAY'].encode());assert d,'own viewer X display'
 lib.XDefaultRootWindow.argtypes=[C.c_void_p];lib.XDefaultRootWindow.restype=C.c_ulong;root=lib.XDefaultRootWindow(d)
+lib.XFlush.argtypes=[C.c_void_p]
+try:
+ libxtst=C.CDLL('libXtst.so.6')
+ libxtst.XTestFakeMotionEvent.argtypes=[C.c_void_p,C.c_int,C.c_int,C.c_int,C.c_ulong]
+ libxtst.XTestFakeButtonEvent.argtypes=[C.c_void_p,C.c_uint,C.c_int,C.c_ulong]
+except Exception:
+ libxtst=None
 class Image(C.Structure):
  _fields_=[('width',C.c_int),('height',C.c_int),('xoffset',C.c_int),('format',C.c_int),('data',C.c_void_p),('byte_order',C.c_int),('bitmap_unit',C.c_int),('bitmap_bit_order',C.c_int),('bitmap_pad',C.c_int),('depth',C.c_int),('bytes_per_line',C.c_int),('bits_per_pixel',C.c_int),('red_mask',C.c_ulong),('green_mask',C.c_ulong),('blue_mask',C.c_ulong),('obdata',C.c_void_p)]
 lib.XGetImage.argtypes=[C.c_void_p,C.c_ulong,C.c_int,C.c_int,C.c_uint,C.c_uint,C.c_ulong,C.c_int];lib.XGetImage.restype=C.POINTER(Image);lib.XDestroyImage.argtypes=[C.POINTER(Image)];lib.XCloseDisplay.argtypes=[C.c_void_p]
@@ -47,11 +54,13 @@ try:
        lo,hi=(min(255,mean+40),255)if direction>0 else(0,max(0,mean-40))
       active['luminance']=(lo,hi)
      if cmd.get('target_file'):
-      file=cmd['target_file'];assert file.startswith('/root/.codex/evidence/browser-resume-20260930/vidlat/r6/') and file.endswith('.png');target=np.asarray(PILImage.open(file).convert('RGB'));active['target']=target
+      file=cmd['target_file'];ev_root=os.environ.get('VIDHOPS_EVIDENCE_ROOT','');allowed_target=(file.startswith('/root/.codex/evidence/browser-resume-20260930/vidlat/r6/') or (ev_root.startswith('/') and '..' not in file and file.startswith(ev_root.rstrip('/')+'/')))
+      assert allowed_target and file.endswith('.png');target=np.asarray(PILImage.open(file).convert('RGB'));active['target']=target
       # MP-03/MP-08/MP-10/MP-11 settled target supplies a known heading-stroke mask.
       luminance=target.mean(axis=2);background=float(np.median(luminance));dark=luminance<background-60;light=luminance>background+60;polarity=1 if int(light.sum())>=int(dark.sum())else -1;ink=light if polarity==1 else dark
       if cmd.get('glyph_target'):
-       baseline_file=cmd['target_baseline_file'];assert baseline_file.startswith('/root/.codex/evidence/browser-resume-20260930/vidlat/r6/') and baseline_file.endswith('.png')
+       baseline_file=cmd['target_baseline_file'];allowed_base=(baseline_file.startswith('/root/.codex/evidence/browser-resume-20260930/vidlat/r6/') or (ev_root.startswith('/') and '..' not in baseline_file and baseline_file.startswith(ev_root.rstrip('/')+'/')))
+       assert allowed_base and baseline_file.endswith('.png')
        empty=np.asarray(PILImage.open(baseline_file).convert('RGB'));assert empty.shape==target.shape
        ink=(empty.mean(axis=2)-target.mean(axis=2))>=40
        # Discard the moved caret; retain the real settled public glyph strokes.
@@ -68,6 +77,21 @@ try:
      changes=[v for v in active['changes'] if v['at']>=cmd['start'] and v['at']<=cmd['end']];emit({'kind':'frames','id':active['id'],'changes':changes,'fps':len(changes)/((cmd['end']-cmd['start'])/1000)});active=None
     elif cmd['op']=='capture':
      pixels=grab(cmd['roi']);PILImage.fromarray(pixels[:,:,[2,1,0]]).save(cmd['file']);emit({'kind':'capture','id':cmd['id'],'roi':cmd['roi']})
+    elif cmd['op']=='drag':
+     assert libxtst,'libXtst required for physical X11 drag'
+     def _run_drag(c=cmd):
+      dd=lib.XOpenDisplay(os.environ['DISPLAY'].encode())
+      try:
+       x0,y0,x1,y1=int(c['x0']),int(c['y0']),int(c['x1']),int(c['y1']);steps=max(2,int(c.get('steps',6)))
+       libxtst.XTestFakeMotionEvent(dd,-1,x0,y0,0);lib.XFlush(dd);time.sleep(0.012)
+       libxtst.XTestFakeButtonEvent(dd,1,1,0);lib.XFlush(dd);time.sleep(0.012)
+       for s in range(1,steps+1):
+        libxtst.XTestFakeMotionEvent(dd,-1,int(round(x0+(x1-x0)*s/steps)),int(round(y0+(y1-y0)*s/steps)),0);lib.XFlush(dd);time.sleep(0.012)
+       libxtst.XTestFakeButtonEvent(dd,1,0,0);lib.XFlush(dd)
+      finally:
+       if dd:lib.XCloseDisplay(dd)
+       emit({'kind':'drag','id':c['id']})
+     threading.Thread(target=_run_drag,daemon=True).start()
     elif cmd['op']=='cancel':active=None
     elif cmd['op']=='close':raise SystemExit(0)
   if active:
@@ -95,5 +119,5 @@ try:
    if active and active['mode']=='latency' and active['input'] is not None:
     candidate=next((v for v in active['changes'] if v['at']>=active['input']),None)
     if candidate:emit({'kind':'latency','id':active['id'],'input_at':active['input'],'presented_at':candidate['at'],'latency_ms':candidate['at']-active['input'],'changed_pixels':candidate['changed_pixels'],'changed_columns':candidate['changed_columns'],'changed_rows':candidate['changed_rows'],'caret_columns':active['caret_columns'],'first_qualifying_presented_change_at':active.get('first_change_at'),'first_change_latency_ms':active.get('first_change_at')-active['input']if active.get('first_change_at')else None,'roi':active['roi'],'luminance_samples':active['luminance_samples'],'qualified_mean':mean,'luminance_range':active.get('luminance'),'target_heading_ink':{'method':'known settled-heading foreground mask, >=70% known stroke pixels signed contrast>=24 levels against current heading background; real target chooses dark/light polarity; negative closed-panel stroke match<10%','target_pixels':active.get('target_ink_pixels'),'polarity':active.get('target_ink_polarity'),'baseline_fraction':active.get('target_ink_baseline_fraction'),'baseline_absent':active.get('target_ink_baseline_absent'),'first_fraction':active.get('first_heading_ink_fraction'),'first_presented_at':active.get('first_heading_ink_at'),'latency_ms':active.get('first_heading_ink_at')-active['input']if active.get('first_heading_ink_at')else None}if 'target' in active else None});active=None
-    elif now-active['input']>5000:emit({'kind':'latency','id':active['id'],'input_at':active['input'],'latency_ms':None,'reason':'no qualifying presented pixel change within 5s','roi':active['roi']});active=None
+    elif now-active['input']>8000:emit({'kind':'latency','id':active['id'],'input_at':active['input'],'latency_ms':None,'reason':'no qualifying presented pixel change within 8s','roi':active['roi']});active=None
 finally:lib.XCloseDisplay(d)
