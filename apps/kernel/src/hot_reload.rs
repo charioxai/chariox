@@ -71,6 +71,9 @@ struct Handover {
     // Provider runs the owner cut off from the gateway: a handed-over run keeps its
     // id and tool token, so the revocation has to survive the swap with it.
     revoked_reach_runs: Vec<String>,
+    // Background commands the owner's agents covered, by provider run (row 776): a handed-over
+    // run keeps its id, so a command that outlived its shell stays in the run's tree.
+    agent_covered: AgentCovered,
     // A pipe holding the providers' launch credentials: they stay in memory.
     credentials_fd: Option<i32>,
     // A memory file holding the unlocked Vault keys, so a program update does
@@ -92,6 +95,7 @@ impl Handover {
             admission: Vec::new(),
             user_domain: Default::default(),
             revoked_reach_runs: Vec::new(),
+            agent_covered: AgentCovered::new(),
             credentials_fd: None,
             vault_fd: None,
             listeners: lock(&LISTENERS).clone(),
@@ -257,6 +261,9 @@ static RECEIVED_ATTACHMENTS: Mutex<Vec<AttachmentHandover>> = Mutex::new(Vec::ne
 static RECEIVED_USER_DOMAIN: Mutex<Option<crate::runtime::kernel_browser_host::LoadedHandover>> =
     Mutex::new(None);
 static RECEIVED_REVOKED_REACH_RUNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static RECEIVED_AGENT_COVERED: Mutex<AgentCovered> = Mutex::new(BTreeMap::new());
+
+type AgentCovered = BTreeMap<String, Vec<crate::runtime::kernel_access::process::ProcessIdentity>>;
 // The handed-over runs' tool identities, from the handover until a recovered prompt claims the run:
 // their processes are alive and keep calling the kernel's tools with the token they have.
 static UNCLAIMED_RUNS: Mutex<BTreeMap<String, crate::provider::RuntimeProviderRun>> =
@@ -369,6 +376,7 @@ pub fn receive() {
             "attachments": handover.attachments.len(),
         }),
     );
+    receive_agent_covered(&mut handover);
     *lock(&UNCLAIMED_RUNS) = handover
         .providers
         .iter_mut()
@@ -471,6 +479,28 @@ pub(crate) fn has_received_handover() -> bool {
 
 pub(crate) fn take_user_domain() -> Option<crate::runtime::kernel_browser_host::LoadedHandover> {
     lock(&RECEIVED_USER_DOMAIN).take()
+}
+
+/// Keeps the covers of the runs this program adopts whose commands still run: the same
+/// process by birth identity, which an exec keeps.
+fn receive_agent_covered(handover: &mut Handover) {
+    let mut covered = std::mem::take(&mut handover.agent_covered);
+    covered.retain(|run_id, processes| {
+        processes.retain(|process| {
+            crate::runtime::kernel_access::process::inspect(process.pid)
+                .is_ok_and(|(current, _)| current.same_process(process))
+        });
+        !processes.is_empty()
+            && handover
+                .providers
+                .iter()
+                .any(|provider| &provider.run_id == run_id)
+    });
+    *lock(&RECEIVED_AGENT_COVERED) = covered;
+}
+
+pub(crate) fn take_agent_covered() -> AgentCovered {
+    std::mem::take(&mut *lock(&RECEIVED_AGENT_COVERED))
 }
 
 pub(crate) fn take_revoked_reach_runs() -> std::collections::HashSet<String> {
@@ -1039,6 +1069,13 @@ pub(crate) fn hand_over_user_domain(access: crate::runtime::kernel_browser_host:
 pub(crate) fn hand_over_revoked_reach_runs(runs: impl IntoIterator<Item = String>) {
     if let Some(prepared) = lock(&PREPARED).as_mut() {
         prepared.handover.revoked_reach_runs = runs.into_iter().collect();
+    }
+}
+
+/// Keeps the covers of the owner's agents' background commands for the next program.
+pub(crate) fn hand_over_agent_covered(covered: AgentCovered) {
+    if let Some(prepared) = lock(&PREPARED).as_mut() {
+        prepared.handover.agent_covered = covered;
     }
 }
 

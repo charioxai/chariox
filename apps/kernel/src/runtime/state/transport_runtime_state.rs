@@ -509,6 +509,13 @@ impl KernelRuntimeState {
                 self.owned.kernel_browser_host.hand_over_loaded(),
             );
             self.hand_over_reach_revocations();
+            crate::hot_reload::hand_over_agent_covered(
+                self.owned
+                    .provider_process_tracking
+                    .read()
+                    .agent_covered
+                    .clone(),
+            );
         }
         crate::shutdown::stage("Files transfers and records");
         self.peer_file_watches.shutdown();

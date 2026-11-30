@@ -550,4 +550,46 @@ mod tests {
         assert!(read_handover(&serde_json::to_vec(&document).unwrap()).is_err());
         assert!(read_handover(b"not json").is_err());
     }
+
+    /// Row 776: a hot reload carries the covers of the runs the next program adopts, for the
+    /// commands still running: an ended command, or a run not handed over, is left out.
+    #[test]
+    fn a_hot_reload_keeps_the_covers_of_adopted_runs_whose_commands_run() {
+        use crate::runtime::kernel_access::process::inspect;
+        use std::collections::BTreeMap;
+        let mut running = command_that_waits();
+        let mut ended = command_that_waits();
+        let live = inspect(running.id()).unwrap().0;
+        let gone = inspect(ended.id()).unwrap().0;
+        ended.kill().unwrap();
+        ended.wait().unwrap();
+        let (_, body) = previous_release_documents().remove(0);
+        let mut document = json(&body);
+        let adopted = document["providers"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let prepared = super::super::PreparedForTests::new();
+        super::super::hand_over_agent_covered(BTreeMap::from([
+            (adopted.clone(), vec![live.clone(), gone]),
+            ("a-run-not-handed-over".to_string(), vec![live.clone()]),
+        ]));
+        document["agent_covered"] = serde_json::to_value(
+            &super::super::lock(&super::super::PREPARED)
+                .as_ref()
+                .unwrap()
+                .handover
+                .agent_covered,
+        )
+        .unwrap();
+        drop(prepared);
+        let mut read = read_handover(&serde_json::to_vec(&document).unwrap()).unwrap();
+        super::super::receive_agent_covered(&mut read.handover);
+        let restored = crate::app::ProviderProcessTrackingStore::received()
+            .snapshot()
+            .agent_covered;
+        let _ = running.kill();
+        let _ = running.wait();
+        assert_eq!(restored, BTreeMap::from([(adopted, vec![live])]));
+    }
 }
