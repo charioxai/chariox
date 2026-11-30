@@ -613,6 +613,17 @@ async function main() {
             && String(interaction.id).startsWith('antigravity-permission-')
             && !approvedInteractionIds.has(interaction.id)
           ) {
+            const cardText = JSON.stringify({
+              title: interaction.title ?? null,
+              summary: interaction.summary ?? null,
+              prompt: interaction.prompt ?? null,
+              body: interaction.body ?? null,
+              detail: interaction.detail ?? null,
+              facts: interaction.facts ?? null,
+            })
+            if (!cardText.includes(permMarker) && !cardText.includes('perm-drill-created.txt')) {
+              throw new Error(`unexpected antigravity permission card did not match intended shell command (${permMarker} / perm-drill-created.txt): ${cardText}`)
+            }
             const choices = interaction.choices ?? []
             const approveOption = choices.find((opt) => opt.id === 'allow_once')
               ?? choices.find((opt) => /allow|approve|once/i.test(String(opt.label ?? opt.id ?? '')))
@@ -625,8 +636,9 @@ async function main() {
               approveOption.id,
               null,
             ))
-            if (answerResp?.Error || answerResp?.error) {
-              throw new Error(`failed to answer permission interaction ${interaction.id}: ${JSON.stringify(answerResp)}`)
+            const ack = answerResp?.InteractionResponded
+            if (!ack || ack.interaction_id !== interaction.id || ack.choice_id !== approveOption.id) {
+              throw new Error(`permission interaction ${interaction.id} was not acknowledged with InteractionResponded: ${JSON.stringify(answerResp)}`)
             }
             approvedInteractionIds.add(interaction.id)
           }

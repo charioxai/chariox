@@ -625,7 +625,13 @@ fn sync_antigravity_session_config(
                 "thought_level",
                 &desired_variant,
             )?;
-            let effective = confirmed.unwrap_or_else(|| desired_variant.clone());
+            let effective = confirmed.ok_or_else(|| DaemonError::ProviderProtocol {
+                provider_run_id: run.id().to_string(),
+                operation: "antigravity_set_config_option",
+                message: format!(
+                    "Antigravity ACP response omitted confirmation for requested reasoning effort `{desired_variant}`"
+                ),
+            })?;
             if effective != desired_variant {
                 return Err(DaemonError::ProviderProtocol {
                     provider_run_id: run.id().to_string(),
@@ -642,7 +648,13 @@ fn sync_antigravity_session_config(
     let desired_mode = antigravity_mode_for_execution_mode(run.execution_mode());
     if state.active_mode.as_deref() != Some(desired_mode) {
         let confirmed = set_config_option(run.id(), state, &session_id, "mode", desired_mode)?;
-        let effective = confirmed.unwrap_or_else(|| desired_mode.to_string());
+        let effective = confirmed.ok_or_else(|| DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_set_config_option",
+            message: format!(
+                "Antigravity ACP response omitted confirmation for requested mode `{desired_mode}`"
+            ),
+        })?;
         if effective != desired_mode {
             return Err(DaemonError::ProviderProtocol {
                 provider_run_id: run.id().to_string(),
@@ -789,7 +801,9 @@ fn restart_antigravity_child(
     state.active_prompt_request_id = None;
     state.cancel_requested_at = None;
     state.exit_reported = false;
-    state.pending_resume_session_id = previous_session_id;
+    if let Some(previous_session_id) = previous_session_id {
+        state.pending_resume_session_id = Some(previous_session_id);
+    }
     state.session_system_prompt_hash = None;
     perform_initialize_handshake(run, state)
 }

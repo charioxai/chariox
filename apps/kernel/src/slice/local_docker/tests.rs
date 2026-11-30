@@ -10,8 +10,7 @@ fn provider_auth_inspection_paths_follow_verified_layout_and_account() {
     };
     assert_eq!(provider_auth_paths(Some(&account),true),
         ("/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json".to_string(),
-         "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/auth.json".to_string(),
-         "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/antigravity/profile-synthetic/antigravity/antigravity-acp/antigravity_state.pbtxt".to_string()));
+         "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/auth.json".to_string()));
     assert_eq!(
         provider_auth_paths(None, true).0,
         "/var/lib/chariox/slice-private/provider-accounts/local-user/codex/default/codex/auth.json"
@@ -21,8 +20,7 @@ fn provider_auth_inspection_paths_follow_verified_layout_and_account() {
         provider_auth_paths(None, false),
         (
             "/home/slice/.codex/auth.json".to_string(),
-            "/home/slice/.local/share/opencode/auth.json".to_string(),
-            "/home/slice/.gemini/antigravity/antigravity_state.pbtxt".to_string()
+            "/home/slice/.local/share/opencode/auth.json".to_string()
         )
     );
 }
