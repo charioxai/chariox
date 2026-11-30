@@ -108,9 +108,7 @@ impl KernelRuntimeState {
             let stopped_from_health =
                 crate::runtime::process_resources::outside_ended_for_key(provider_run_id);
             let (_, process_key) = self
-                .with_app_side_effect(|app| {
-                    crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(provider_run_id)
-                })
+                .finish_provider_process_retirement(provider_run_id)
                 .await
                 .unwrap_or((false, None));
             owned.remove_provider_process_tracking_for_run(provider_run_id, process_key);
@@ -245,9 +243,7 @@ impl KernelRuntimeState {
             owned.provider_run_projection.update(run);
         }
         let (_, process_key) = self
-            .with_app_side_effect(|app| {
-                crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(provider_run_id)
-            })
+            .finish_provider_process_retirement(provider_run_id)
             .await
             .unwrap_or((false, None));
         owned.remove_provider_process_tracking_for_run(provider_run_id, process_key);

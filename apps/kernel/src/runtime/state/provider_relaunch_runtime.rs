@@ -15,10 +15,7 @@ impl KernelRuntimeState {
             let terminated_run_id_for_policy = terminated_run_id.clone();
             if let Some(terminated_run_id) = terminated_run_id.as_deref() {
                 let (_, process_key) = state
-                    .with_app_side_effect(|app| {
-                        crate::app::ProviderLaunchProcessRuntime::new(app)
-                            .remove_run(terminated_run_id)
-                    })
+                    .finish_provider_process_retirement(terminated_run_id)
                     .await
                     .unwrap_or((false, None));
                 state

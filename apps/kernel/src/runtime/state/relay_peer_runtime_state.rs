@@ -193,12 +193,24 @@ impl KernelRuntimeState {
         lease_id: &str,
     ) -> Result<(), DaemonError> {
         let lease_id = lease_id.to_string();
-        self.with_app_side_effect(move |app| {
-            let mut runtime = RemoteLeaseRuntime::new(app);
-            runtime.consume_execution_lease_authorization(&lease_id)?;
-            runtime.destroy_execution_lease(&lease_id)
-        })
-        .await
+        let consumed = lease_id.clone();
+        let result = self
+            .with_app_side_effect(move |app| {
+                let mut runtime = RemoteLeaseRuntime::new(app);
+                runtime.consume_execution_lease_authorization(&consumed)?;
+                runtime.destroy_execution_lease(&consumed)
+            })
+            .await;
+        match result {
+            // The phased cleanup resumes where it stopped; only the reap was pending.
+            Err(error) if crate::pty::cleanup_retained_for_retry(&error) => {
+                self.retry_process_retirement(move |app| {
+                    RemoteLeaseRuntime::new(app).destroy_execution_lease(&lease_id)
+                })
+                .await
+            }
+            result => result,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,13 +290,24 @@ impl KernelRuntimeState {
         leased_agent_id: &str,
     ) -> Result<(), DaemonError> {
         let leased_agent_id = leased_agent_id.to_string();
-        self.with_app_side_effect(move |app| {
-            let mut runtime = RemoteLeaseRuntime::new(app);
-            runtime.consume_leased_agent_authorization(&leased_agent_id)?;
-            runtime.destroy_leased_agent(&leased_agent_id)
-        })
-        .await?;
-        Ok(())
+        let consumed = leased_agent_id.clone();
+        let result = self
+            .with_app_side_effect(move |app| {
+                let mut runtime = RemoteLeaseRuntime::new(app);
+                runtime.consume_leased_agent_authorization(&consumed)?;
+                runtime.destroy_leased_agent(&consumed)
+            })
+            .await;
+        match result {
+            // The phased cleanup resumes where it stopped; only the reap was pending.
+            Err(error) if crate::pty::cleanup_retained_for_retry(&error) => {
+                self.retry_process_retirement(move |app| {
+                    RemoteLeaseRuntime::new(app).destroy_leased_agent(&leased_agent_id)
+                })
+                .await
+            }
+            result => result,
+        }
     }
 
     /// The backing agent's settings before a change that arrives while its turn runs: the worker

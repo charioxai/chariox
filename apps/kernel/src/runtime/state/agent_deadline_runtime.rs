@@ -408,11 +408,7 @@ impl KernelRuntimeState {
             .filter(|run| run.state() != crate::provider::ProviderRunState::Ended)
         {
             // Normal kernel process handles own physical shutdown; no script PID kill.
-            let (_, key) = self
-                .with_app_side_effect(|app| {
-                    crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(run.id())
-                })
-                .await?;
+            let (_, key) = self.finish_provider_process_retirement(run.id()).await?;
             owned
                 .connector_adapter_processes
                 .shutdown_run(run.id())

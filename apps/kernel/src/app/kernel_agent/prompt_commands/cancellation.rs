@@ -92,9 +92,16 @@ impl<'a> KernelAgentService<'a> {
                 // Before UserPromptSubmit acknowledges delivery, Claude may still
                 // be in startup/onboarding UI. Ctrl-C has no prompt lifecycle hook
                 // to settle through in that state, so terminate the owned process;
-                // normal liveness reconciliation finalizes this cancellation.
-                crate::app::provider_runtime::ProviderProcessTracker::new(self.app)
-                    .remove_run(&provider_run_id)?;
+                // normal liveness reconciliation finalizes this cancellation,
+                // including a reap still pending after the kill.
+                if let Err(error) =
+                    crate::app::provider_runtime::ProviderProcessTracker::new(self.app)
+                        .remove_run(&provider_run_id)
+                {
+                    if !crate::pty::cleanup_retained_for_retry(&error) {
+                        return Err(error);
+                    }
+                }
             } else {
                 let input = if active_prompt.delivery_pending() {
                     crate::app::provider_output_claude_native::claude_native_pending_prompt_cancel_input(

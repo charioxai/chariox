@@ -450,8 +450,13 @@ pub(crate) const PTY_TARGET_RETIRING: &str =
 
 /// A removal (or a spawn onto a retiring target) that kept every owner for a later retry.
 pub(crate) fn cleanup_retained_for_retry(error: &DaemonError) -> bool {
-    matches!(error, DaemonError::PtyCleanup { message, .. }
-        if message.ends_with("ownership retained for retry"))
+    match error {
+        DaemonError::PtyCleanup { message, .. } => {
+            message.ends_with("ownership retained for retry")
+        }
+        DaemonError::AgentWorkerCleanup { source, .. } => cleanup_retained_for_retry(source),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
