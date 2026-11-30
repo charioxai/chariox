@@ -173,6 +173,23 @@ where
     spawn()
 }
 
+#[cfg(all(test, target_os = "linux"))]
+static QUEUED_FOR_TESTS: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+fn lock_queued_for_tests() -> std::sync::MutexGuard<'static, Option<std::sync::mpsc::Sender<()>>> {
+    QUEUED_FOR_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tells `queued` once the next job waits for the owner, so a test can act while it waits.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn notify_next_queued_for_tests(queued: std::sync::mpsc::Sender<()>) {
+    *lock_queued_for_tests() = Some(queued);
+}
+
 #[cfg(target_os = "linux")]
 fn on_owner<T>(
     spawn: impl FnOnce() -> io::Result<T> + Send + 'static,
@@ -216,6 +233,10 @@ where
             }
         }))
         .map_err(|_| io::Error::other("process spawn owner disconnected"))?;
+    #[cfg(test)]
+    if let Some(queued) = lock_queued_for_tests().take() {
+        let _ = queued.send(());
+    }
     response
         .recv()
         .map_err(|_| io::Error::other("process spawn owner lost its response"))?
