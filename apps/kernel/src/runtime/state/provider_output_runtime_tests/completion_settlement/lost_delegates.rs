@@ -130,77 +130,77 @@ impl Placed {
     }
 }
 
+impl Placed {
+    /// The child's turn ends and its terminal is recorded in its own Room with `stored`; the
+    /// parent's Room never hears of it before the child's Room ends and the parent sweeps.
+    async fn finish_child_then_end_its_room(&self, success: bool, stored: serde_json::Value) {
+        self.runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+        assert_eq!(
+            self.delegate_status(),
+            "open",
+            "a running child keeps its delegation open"
+        );
+        let run = self
+            .app
+            .lock()
+            .await
+            .providers()
+            .get_run_for_agent(&self.destination, &self.child)
+            .unwrap();
+        self.runtime
+            .owned
+            .complete_local_prompt_without_advance(&self.destination, &self.child, Some(run.id()))
+            .unwrap();
+        let Outcome::Settled { task, .. } = self
+            .runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Settle {
+                room: self.destination.clone(),
+                agent: self.child.clone(),
+                prompt: self.child_task.clone(),
+                run: run.id().into(),
+                has_answer: true,
+                cancelled: false,
+                now: 2,
+            })
+            .unwrap()
+        else {
+            panic!("settled")
+        };
+        assert_eq!(task.state, ExecutionState::Done);
+        // A receipt turn that finished this older wait stored its own answer here, which the
+        // older prompt's history does not hold.
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::SourceOutcome {
+                now: 3,
+                public_answer: Some(stored),
+                room: self.destination.clone(),
+                source: self.child_task.clone(),
+                occurrence: format!("task-terminal-{}", self.child_task),
+                success,
+            })
+            .unwrap();
+        self.runtime.end_session(&self.destination).await.unwrap();
+        for _ in 0..2 {
+            self.runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_sweep_settles_a_placed_childs_finished_task_as_done_after_its_room_ends() {
     let placed = placed_child("lost-delegate-placed-done").await;
+    let stored = serde_json::json!({
+        "task_id": placed.child_task,
+        "agent_id": placed.child,
+        "excerpt": "the receipt turn's answer",
+    });
     placed
-        .runtime
-        .sweep_agent_lifecycle_for_test()
-        .await
-        .unwrap();
-    assert_eq!(
-        placed.delegate_status(),
-        "open",
-        "a running child keeps its delegation open"
-    );
-    // The child's turn ends.
-    let run = placed
-        .app
-        .lock()
-        .await
-        .providers()
-        .get_run_for_agent(&placed.destination, &placed.child)
-        .unwrap();
-    placed
-        .runtime
-        .owned
-        .complete_local_prompt_without_advance(&placed.destination, &placed.child, Some(run.id()))
-        .unwrap();
-    let Outcome::Settled { task, .. } = placed
-        .runtime
-        .owned
-        .durable_state_store
-        .agent_lifecycle(Operation::Settle {
-            room: placed.destination.clone(),
-            agent: placed.child.clone(),
-            prompt: placed.child_task.clone(),
-            run: run.id().into(),
-            has_answer: true,
-            cancelled: false,
-            now: 2,
-        })
-        .unwrap()
-    else {
-        panic!("settled")
-    };
-    assert_eq!(task.state, ExecutionState::Done);
-    // Its terminal is recorded in its own Room; the parent's Room never hears of it.
-    placed
-        .runtime
-        .owned
-        .durable_state_store
-        .agent_lifecycle(Operation::SourceOutcome {
-            now: 3,
-            public_answer: None,
-            room: placed.destination.clone(),
-            source: placed.child_task.clone(),
-            occurrence: format!("task-terminal-{}", placed.child_task),
-            success: true,
-        })
-        .unwrap();
-    // The child's Room ends before the parent's next sweep: the recorded result still wins.
-    placed
-        .runtime
-        .end_session(&placed.destination)
-        .await
-        .unwrap();
-    for _ in 0..2 {
-        placed
-            .runtime
-            .sweep_agent_lifecycle_for_test()
-            .await
-            .unwrap();
-    }
+        .finish_child_then_end_its_room(true, stored.clone())
+        .await;
     // A successful receipt settles once the parent reads it; a lost child would read "failed".
     assert_eq!(placed.delegate_status(), "settling");
     let events = placed.delegate_events();
@@ -209,36 +209,47 @@ async fn the_sweep_settles_a_placed_childs_finished_task_as_done_after_its_room_
         events[0].occurrence_id,
         format!("task-terminal-{}", placed.child_task)
     );
-    // The receipt is the child's success with its answer, not a loss.
+    // The receipt is the child's recorded success and answer, not a loss or its history.
     assert_eq!(events[0].kind, "source_completed");
     let payload = &events[0].payload;
     assert_eq!(payload["success"], true, "{payload}");
-    assert_eq!(
-        payload["public_answer"]["task_id"],
-        placed.child_task.as_str(),
-        "{payload}"
-    );
-    assert_eq!(
-        payload["public_answer"]["agent_id"],
-        placed.child.as_str(),
-        "{payload}"
-    );
-    // Replaying the child's genuine result into the parent's Room agrees with the receipt.
+    assert_eq!(payload["public_answer"], stored, "{payload}");
+    // Replaying a rebuilt answer into the parent's Room keeps the first receipt.
     placed
         .runtime
         .owned
         .durable_state_store
         .agent_lifecycle(Operation::SourceOutcome {
             now: 4,
-            public_answer: None,
+            public_answer: Some(serde_json::json!({"excerpt": "rebuilt from history"})),
             room: placed.room.clone(),
             source: placed.child_task.clone(),
             occurrence: format!("task-terminal-{}", placed.child_task),
             success: true,
         })
         .unwrap();
-    assert_eq!(placed.delegate_events().len(), 1);
+    let events = placed.delegate_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].payload["public_answer"], stored);
     assert_eq!(placed.delegate_status(), "settling");
+}
+
+#[tokio::test]
+async fn a_placed_childs_recorded_failure_reaches_the_parent_after_its_room_ends() {
+    let placed = placed_child("lost-delegate-placed-failed").await;
+    let stored = serde_json::json!({
+        "task_id": placed.child_task,
+        "error": "the child's turn failed",
+    });
+    placed
+        .finish_child_then_end_its_room(false, stored.clone())
+        .await;
+    assert_eq!(placed.delegate_status(), "failed");
+    let events = placed.delegate_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let payload = &events[0].payload;
+    assert_eq!(payload["success"], false, "{payload}");
+    assert_eq!(payload["public_answer"], stored, "{payload}");
 }
 
 #[tokio::test]
