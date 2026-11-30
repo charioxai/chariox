@@ -200,6 +200,14 @@ impl ProviderProcessService {
         self.run_actor_mailbox.any_output_poll_in_flight()
     }
 
+    pub(crate) fn reserve_provider_work(
+        &self,
+        provider_run_id: &str,
+    ) -> Result<crate::provider::run_actor::ReservedProviderWork, &'static str> {
+        self.run_actor_mailbox
+            .reserve_provider_work(provider_run_id)
+    }
+
     pub(crate) fn structured_prompt_io_in_flight(&self, provider_run_id: &str) -> bool {
         self.run_actor_mailbox
             .structured_prompt_io_in_flight(provider_run_id)

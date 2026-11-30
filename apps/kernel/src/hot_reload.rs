@@ -1237,9 +1237,27 @@ thread_local! {
 }
 
 /// Held by a command while it registers its work, so a closing reload sees it. Never hold it
-/// across an await: it is a read lock the reload's close waits for.
+/// across an await: it is a read lock the reload's close waits for. It is taken inside the
+/// provider service lock, never before it: a poll holds that lock while it asks for admission,
+/// and with a reload's close waiting between them each would wait for the other.
 pub(crate) struct ProviderWorkAdmission {
-    _guard: Option<std::sync::RwLockReadGuard<'static, bool>>,
+    _gate: Option<std::sync::RwLockReadGuard<'static, bool>>,
+    #[cfg(test)]
+    _order: Option<crate::runtime::checked_lock::OrderedHold>,
+}
+
+impl ProviderWorkAdmission {
+    /// Lets go of the gate's lock while this thread stays admitted. Only for work the reload's
+    /// busy probe already counts, which no reload commits past: the provider calls that follow
+    /// may take the provider service lock.
+    pub(crate) fn release_gate(mut self) -> Self {
+        self._gate = None;
+        #[cfg(test)]
+        {
+            self._order = None;
+        }
+        self
+    }
 }
 
 impl Drop for ProviderWorkAdmission {
@@ -1248,14 +1266,28 @@ impl Drop for ProviderWorkAdmission {
     }
 }
 
+#[track_caller]
 pub(crate) fn admit_provider_work() -> Result<ProviderWorkAdmission, &'static str> {
-    let guard = if ADMITTED_HERE.with(std::cell::Cell::get) > 0 {
-        None
-    } else {
-        Some(admit_into(&ADMISSION_CLOSED)?)
-    };
+    if ADMITTED_HERE.with(std::cell::Cell::get) > 0 {
+        ADMITTED_HERE.with(|count| count.set(count.get() + 1));
+        return Ok(ProviderWorkAdmission {
+            _gate: None,
+            #[cfg(test)]
+            _order: None,
+        });
+    }
+    #[cfg(test)]
+    let order = crate::runtime::checked_lock::OrderedHold::acquire(
+        "hot_reload_admission",
+        &ADMISSION_CLOSED as *const _ as usize,
+    );
+    let gate = admit_into(&ADMISSION_CLOSED)?;
     ADMITTED_HERE.with(|count| count.set(count.get() + 1));
-    Ok(ProviderWorkAdmission { _guard: guard })
+    Ok(ProviderWorkAdmission {
+        _gate: Some(gate),
+        #[cfg(test)]
+        _order: Some(order),
+    })
 }
 
 /// Work a planned reload's closed admission held instead of refusing: an agent's queue head that

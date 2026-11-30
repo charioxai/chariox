@@ -77,6 +77,20 @@ pub(crate) struct ProviderRunActorMailbox {
     blocking_executor_permits: Arc<Semaphore>,
 }
 
+/// Work admitted for a run on its way to the mailbox: see `reserve_provider_work`. Never held
+/// across an await: the thread stays admitted while it lives.
+pub(crate) struct ReservedProviderWork {
+    _admission: crate::hot_reload::ProviderWorkAdmission,
+    in_flight: ProviderRunInFlightState,
+    run_id: String,
+}
+
+impl Drop for ReservedProviderWork {
+    fn drop(&mut self) {
+        self.in_flight.clear_reserved(&self.run_id);
+    }
+}
+
 impl Default for ProviderRunActorMailbox {
     fn default() -> Self {
         let runtime_registry = ProviderRunRuntimeRegistry::default();
@@ -209,6 +223,7 @@ impl ProviderRunActorMailbox {
         // that start would meet a closed admission and the queued prompt would be cancelled.
         runs.extend(self.output_publications.pending_runs());
         runs.extend(self.in_flight.plan_publication_in_flight_runs());
+        runs.extend(self.in_flight.reserved_runs());
         runs.sort();
         runs.dedup();
         runs
@@ -272,6 +287,23 @@ impl ProviderRunActorMailbox {
 
     pub(crate) fn structured_runtime_state_bound(&self, run_id: &str) -> bool {
         self.runtime_registry.state_bound(run_id)
+    }
+
+    /// Admits work for `run_id` that reaches this mailbox later on the same thread, and counts
+    /// the run busy until then. The gate's lock is taken inside the provider service lock and
+    /// let go at once: the provider calls on the way (the durable pre-send mark, the submit) keep
+    /// that order, and no planned reload commits before the work is queued or dropped.
+    pub(crate) fn reserve_provider_work(
+        &self,
+        run_id: &str,
+    ) -> Result<ReservedProviderWork, &'static str> {
+        let admission = crate::hot_reload::admit_provider_work()?;
+        self.in_flight.mark_reserved(run_id.to_string());
+        Ok(ReservedProviderWork {
+            _admission: admission.release_gate(),
+            in_flight: self.in_flight.clone(),
+            run_id: run_id.to_string(),
+        })
     }
 
     pub(crate) fn mark_structured_prompt_io_in_flight(&self, run_id: String) {
