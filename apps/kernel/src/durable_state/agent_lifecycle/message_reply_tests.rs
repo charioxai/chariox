@@ -622,3 +622,101 @@ fn an_accepted_late_steer_settles_with_the_parked_turns_answer() {
         assert_eq!(peer.state, ExecutionState::Waiting, "delivery {state}");
     }
 }
+
+fn prepare_peer_catalog(f: &Fixture) {
+    f.apply(Operation::PrepareCatalogContinuation {
+        room: "room".into(),
+        agent: "peer".into(),
+        prompt: "pt".into(),
+        run: "peer-run".into(),
+        next_prompt: "task-catalog:pt".into(),
+        now: 4,
+    });
+}
+
+/// A turn that hands its task to an MCP catalog continuation has ended: the runtime settles no
+/// turn there, so the continuation's preparation settles what that turn read.
+#[test]
+fn a_request_read_in_a_turn_that_continues_after_a_catalog_change_settles_at_that_turn() {
+    let f = Fixture::new();
+    let question = ask(&f);
+    read(&f, &question);
+    send_update(&f);
+    prepare_peer_catalog(&f);
+    let results = reply_results(&f, &question);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(
+        results[0].payload["public_answer"],
+        serde_json::json!({"agent_id": "peer", "excerpt": "Yes, both, with geometry samples."})
+    );
+}
+
+/// Only a message the reading turn itself sent answers the request, not one an earlier turn of
+/// the same task sent after the request arrived.
+#[test]
+fn a_message_an_earlier_turn_of_the_task_sent_does_not_answer_a_later_read() {
+    let f = Fixture::new();
+    let question = ask(&f);
+    send_update(&f);
+    prepare_peer_catalog(&f);
+    f.apply(Operation::BeginContinuation {
+        task: "pt".into(),
+        room: "room".into(),
+        agent: "peer".into(),
+        prompt: "task-catalog:pt".into(),
+        run: None,
+        now: 5,
+    });
+    read(&f, &question);
+    f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "peer".into(),
+        prompt: "task-catalog:pt".into(),
+        run: "peer-run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 6,
+    });
+    let results = reply_results(&f, &question);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(
+        results[0].payload["public_answer"],
+        ReplyOutcome::no_answer("peer")
+    );
+}
+
+/// A turn that blocked its task and then failed has ended: the asker hears the turn was lost and
+/// the task keeps its block for the owner.
+#[test]
+fn a_request_read_in_a_turn_that_fails_after_blocking_its_task_settles() {
+    let f = Fixture::new();
+    let question = ask(&f);
+    read(&f, &question);
+    send_update(&f);
+    f.apply(Operation::Block {
+        task: "pt".into(),
+        prompt: "pt".into(),
+        reason: "Needs the owner's sign-off".into(),
+    });
+    let peer = f
+        .store
+        .agent_tasks(Some("room"), Some("peer"))
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        end_failed_turn(&f.store, &peer, "Provider run failed".into()).unwrap(),
+        None
+    );
+    let results = reply_results(&f, &question);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(
+        results[0].payload["public_answer"],
+        DelegateGoneReason::SourceLost.answer("peer")
+    );
+    let peer = f
+        .store
+        .agent_tasks(Some("room"), Some("peer"))
+        .unwrap()
+        .remove(0);
+    assert_eq!(peer.state, ExecutionState::Blocked);
+}

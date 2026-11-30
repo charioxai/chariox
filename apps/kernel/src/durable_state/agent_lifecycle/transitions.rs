@@ -699,8 +699,16 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             reason,
         } => {
             let mut t = load(tx, &task)?;
-            if t.prompt_id != prompt || t.state != ExecutionState::Working {
+            if t.prompt_id != prompt
+                || !matches!(t.state, ExecutionState::Working | ExecutionState::Blocked)
+            {
                 return Err(error("stale failed-turn intent"));
+            }
+            if t.state == ExecutionState::Blocked {
+                // The turn blocked its task before it failed: the block stays for the owner,
+                // and the turn still ended.
+                super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
+                return Ok(Outcome::Task(t));
             }
             super::goals::clock(&mut t, crate::session::unix_epoch_ms());
             t.reason = crate::secret_redaction::redact_secrets(&reason).into_owned();
@@ -714,7 +722,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             t.revision += 1;
             save(tx, &t)?;
             super::supervision::record_block_cause(tx, &t, true)?;
-            super::replies::turn_ended(tx, &t.room_id, &t.task_id, false)?;
+            super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
             Ok(Outcome::Task(t))
         }
         Operation::Settle {
@@ -747,7 +755,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             super::unread_steers::revert_for_prompt(tx, &t.room_id, &t.agent_id, &prompt)?;
             // The turn ended here, whether its task now finishes, parks or corrects.
-            super::replies::turn_ended(tx, &t.room_id, &t.task_id, !cancelled)?;
+            super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, !cancelled)?;
             if matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled)
                 || (!cancelled && t.pending_prompt_id.is_some())
             {
