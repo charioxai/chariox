@@ -946,7 +946,7 @@ impl ReplyOutcome {
     pub(super) fn no_answer(agent: &str) -> serde_json::Value {
         serde_json::to_value(Self::NoAnswer {
             agent_id: agent.into(),
-            reason: "No answer to this request. It arrived during another task.".into(),
+            reason: "No answer to this request. It arrived while the agent was busy.".into(),
         })
         .expect("reply outcome is serializable")
     }

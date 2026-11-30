@@ -235,7 +235,11 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
     let mut stripes = Vec::new();
     for task in &tasks {
         if Some(task.task_id.as_str()) == latest && task.state == ExecutionState::Cancelled {
-            let kind = if task.goal.is_some() { "/goal" } else { "Task" };
+            let kind = if task.goal.is_some() {
+                "/goal"
+            } else {
+                "Agent"
+            };
             stripes.push(stripe(
                 format!("task:{}", task.task_id),
                 kind,
@@ -262,7 +266,7 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
             && !has_owner_card(session, agent_id, task)
         {
             let text = if task.reason.is_empty() {
-                "Waiting for the next task event"
+                "Waiting for the next event"
             } else {
                 &task.reason
             };
@@ -272,7 +276,7 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
                     .as_ref()
                     .and_then(|wait| wait.deadline_ms)
                     .filter(|deadline| *deadline < OPEN_ENDED_MS),
-                ..stripe(format!("wait:{}", task.task_id), "Blocked", text, None)
+                ..stripe(format!("wait:{}", task.task_id), "Waiting", text, None)
             });
         }
         // An ordinary task that yielded to a source shows what it waits for. One that armed a wake is
@@ -284,7 +288,7 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
             && !is_delivery_bookkeeping(&task.reason)
         {
             let text = if task.reason.is_empty() {
-                "Waiting for the next task event"
+                "Waiting for the next event"
             } else {
                 &task.reason
             };

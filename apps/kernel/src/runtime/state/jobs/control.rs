@@ -263,7 +263,7 @@ impl KernelRuntimeState {
         if task.state == ledger::ExecutionState::Cancelled
             || (require_active_turn && task.state == ledger::ExecutionState::Done)
         {
-            return Err(ledger::error("This job's task ended"));
+            return Err(ledger::error("The agent work that started this job ended"));
         }
         let agent = self.owned.agent_store.get_agent(&record.agent_id)?;
         if agent.archived() || agent.session_id() != record.room_id {

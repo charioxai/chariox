@@ -83,7 +83,7 @@ impl KernelRuntimeState {
         });
         Ok(if earlier_waits {
             format!(
-                "origin_prompt_id names an earlier turn whose task is still waiting; that wait continues without this turn. Do not yield on it again: finish this turn now (an answer is optional). {ids}"
+                "origin_prompt_id names an earlier turn that is still waiting; that wait continues without this turn. Do not yield on it again: finish this turn now (an answer is optional). {ids}"
             )
         } else {
             format!(
@@ -180,10 +180,10 @@ impl KernelRuntimeState {
             .ok_or_else(|| {
                 ledger::error(match tasks.iter().find(|t| t.prompt_id == prompt.id()) {
                     Some(current) => format!(
-                        "task unavailable in this room and turn. This turn's task_id is `{}` and its origin_prompt_id is `{}`. Use these exact IDs to retry.",
+                        "task_id unknown in this room and turn. This turn's task_id is `{}` and its origin_prompt_id is `{}`. Use these exact IDs to retry.",
                         current.task_id, prompt.id()
                     ),
-                    None => "task unavailable in this room and turn".to_owned(),
+                    None => "task_id unknown in this room and turn".to_owned(),
                 })
             })?;
         // The accepted wait owns the turn boundary. Inbox handling can still
@@ -298,7 +298,7 @@ impl KernelRuntimeState {
                 });
                 if !delegate && !workflow && !peer_task {
                     return Err(ledger::error(
-                        "source unavailable or no longer live in this room; to follow an agent or task of another room of yours, pass that room as `room`",
+                        "source unavailable or no longer live in this room; to follow an agent or prompt of another room of yours, pass that room as `room`",
                     ));
                 }
                 let obligation = args["obligation_id"].as_str().map(str::to_owned);

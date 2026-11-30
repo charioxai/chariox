@@ -65,7 +65,7 @@ pub(crate) fn public_task_failure_reason(reason: &str) -> String {
         return "Waiting for the result.".into();
     }
     if lower.contains("retained instructions") {
-        return "This task needs your help to continue.".into();
+        return "This agent needs your help to continue.".into();
     }
     if lower.contains("repeated invalid turn end") {
         return "Its turn ended before its work was done. Resume to continue, or Cancel.".into();

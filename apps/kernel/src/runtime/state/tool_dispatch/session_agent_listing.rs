@@ -27,7 +27,7 @@ impl KernelRuntimeState {
             let task_id = task_id
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ledger::error("task_id must identify a task in this Room"))?;
+                .ok_or_else(|| ledger::error("task_id must name agent work in this Room"))?;
             if agent_cursor.is_some() || task_cursor.is_some() {
                 return Err(ledger::error(
                     "task_id cannot be combined with agents_cursor or tasks_cursor",
@@ -36,7 +36,7 @@ impl KernelRuntimeState {
             let task = store
                 .agent_task(task_id)?
                 .filter(|task| task.room_id == session.id())
-                .ok_or_else(|| ledger::error("task_id must identify a task in this Room"))?;
+                .ok_or_else(|| ledger::error("task_id must name agent work in this Room"))?;
             let (obligations, next_obligations_cursor) =
                 list_page::page_with_budget(
                     task.obligations.into_iter().enumerate().rev().filter_map(

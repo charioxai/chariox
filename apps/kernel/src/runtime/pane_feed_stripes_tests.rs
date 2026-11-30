@@ -40,6 +40,14 @@ fn a_held_command_says_what_it_waits_for_and_its_place_in_line() {
 }
 
 fn room_with_a_waiting_task(wake: Option<serde_json::Value>) -> (RuntimeSession, AgentInstance) {
+    room_with_a_task("waiting", "wait for the timer", wake)
+}
+
+fn room_with_a_task(
+    state: &str,
+    reason: &str,
+    wake: Option<serde_json::Value>,
+) -> (RuntimeSession, AgentInstance) {
     let agent = AgentInstance::new(
         "agent",
         "agent",
@@ -63,7 +71,7 @@ fn room_with_a_waiting_task(wake: Option<serde_json::Value>) -> (RuntimeSession,
     session.set_agents(vec![agent.clone()]);
     session.set_agent_tasks(vec![serde_json::from_value(serde_json::json!({
         "task_id": "task", "room_id": "room", "agent_id": "agent", "prompt_id": "task",
-        "provider_run_id": null, "revision": 1, "state": "waiting", "reason": "wait for the timer",
+        "provider_run_id": null, "revision": 1, "state": state, "reason": reason,
         "obligations": [],
         "wait": {"registration_ids": ["reg"], "inbox_cursor": 0, "deadline_ms": 5_000, "started_at_ms": 1},
         "last_progress_at_ms": 1, "correction_used": false, "pending_prompt_id": null,
@@ -140,4 +148,30 @@ fn a_waiting_task_with_no_armed_wake_shows_its_reason_and_deadline() {
             .count(),
         1
     );
+}
+
+/// Row 816: the pane names the agent's state and what it waits for, never the kernel's ledger.
+#[test]
+fn the_pane_shows_the_agent_state_never_a_task() {
+    for (state, reason, kind, text) in [
+        ("waiting", "", "Waiting", "Waiting for the next event"),
+        ("blocked", "", "Waiting", "Waiting for the next event"),
+        (
+            "cancelled",
+            "Stopped by an agent",
+            "Agent",
+            "Stopped by an agent",
+        ),
+    ] {
+        let (session, agent) = room_with_a_task(state, reason, None);
+        let shown = stripes(&session, &agent, &[]);
+        assert_eq!(shown.len(), 1, "{state}: {shown:?}");
+        assert_eq!(
+            (shown[0].kind.as_str(), shown[0].text.as_str()),
+            (kind, text),
+            "{state}"
+        );
+        let visible = format!("{} {} {:?}", shown[0].kind, shown[0].text, shown[0].detail);
+        assert!(!visible.to_lowercase().contains("task"), "{visible}");
+    }
 }

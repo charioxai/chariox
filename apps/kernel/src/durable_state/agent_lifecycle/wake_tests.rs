@@ -238,7 +238,7 @@ fn waitprior_cold_writer_adopts_a_retained_watch_and_delivers_once() {
     });
     reopen(&mut f);
     assert_eq!(f.wake("process").task_id, "later");
-    assert_eq!(f.task().reason, "adopted by task later");
+    assert_eq!(f.task().reason, "adopted by task_id later");
     for _ in 0..2 {
         f.apply(Operation::ProcessExited {
             id: "process".into(),

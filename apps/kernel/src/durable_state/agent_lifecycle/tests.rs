@@ -3682,7 +3682,7 @@ fn a02_message_turn_yielding_on_the_earlier_wait_is_told_to_finish() {
         })
         .unwrap_err()
         .to_string();
-    assert!(error.contains("earlier task is still waiting"), "{error}");
+    assert!(error.contains("earlier turn is still waiting"), "{error}");
     assert_eq!(
         f.task().state,
         ExecutionState::Waiting,

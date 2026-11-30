@@ -2186,7 +2186,10 @@ async fn waitprior_adopts_two_retained_watches_and_keeps_one_receipt_each() {
     for wake in &retained {
         let earlier = f.task(&wake.task_id);
         assert!(earlier.wait.is_none() && earlier.obligations.is_empty());
-        assert_eq!(earlier.reason, format!("adopted by task {}", task.task_id));
+        assert_eq!(
+            earlier.reason,
+            format!("adopted by task_id {}", task.task_id)
+        );
         assert_eq!(
             f.store().agent_wake(&wake.id).unwrap().unwrap().task_id,
             task.task_id
@@ -3228,7 +3231,7 @@ async fn a_turn_that_waits_on_its_yield_is_told_which_wakes_carry_it() {
     );
     assert!(
         f.notices()
-            .contains(&format!("your task waits on {}", wake.registration_id)),
+            .contains(&format!("you wait on {}", wake.registration_id)),
         "the agent is told which wake carries its stated wait: {}",
         f.notices()
     );
@@ -3536,7 +3539,7 @@ async fn an_agents_question_is_a_reply_card_and_the_reply_resumes_the_task() {
         "a question offers a reply, Dismiss or Stop, never Resume"
     );
     assert_eq!(card.choices()[0].label(), "Dismiss");
-    assert!(card.choices()[1].label().ends_with("task"));
+    assert!(card.choices()[1].label().ends_with(" wait"));
     f.runtime
         .owned
         .resolve_attributed_terminal_runtime_interaction(

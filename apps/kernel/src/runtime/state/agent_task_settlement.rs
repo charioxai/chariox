@@ -141,7 +141,7 @@ impl KernelRuntimeOwnedState {
     ) -> Result<String, DaemonError> {
         let reason = crate::terminal::public_task_failure_reason(reason);
         Ok(format!(
-            "This task was blocked ({reason}) and has now been resumed. {}",
+            "Your work was blocked ({reason}) and has now been resumed. {}",
             self.task_correction_text(task)?
         ))
     }

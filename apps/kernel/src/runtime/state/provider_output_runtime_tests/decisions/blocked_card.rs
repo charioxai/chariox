@@ -286,6 +286,32 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
             .label(),
         "Dismiss"
     );
+    // Row 816: the card names the agent's wait; the kernel's ledger word never shows.
+    let card = t
+        .session()
+        .active_interactions()
+        .iter()
+        .find(|card| card.id() == id)
+        .cloned()
+        .unwrap();
+    let stop = card.choice("stop").unwrap();
+    assert!(
+        stop.label().starts_with("Cancel ") && stop.label().ends_with(" wait"),
+        "{}",
+        stop.label()
+    );
+    let mut visible = vec![card.title().unwrap_or_default(), card.message()];
+    for choice in card.choices() {
+        visible.extend([choice.label(), choice.description().unwrap_or_default()]);
+    }
+    let reply = card.custom_choice().unwrap();
+    visible.extend([reply.label(), reply.description().unwrap_or_default()]);
+    assert!(
+        visible
+            .iter()
+            .all(|text| !text.to_lowercase().contains("task")),
+        "{visible:?}"
+    );
 
     t.runtime
         .owned
@@ -856,7 +882,7 @@ async fn corrupt_completion_registrations_keep_the_parents_cancel_command() {
     let unblock = event.payload["unblock"].as_str().unwrap();
     assert!(
         unblock.contains("Recovery instructions could not be read")
-            && unblock.contains("Cancel this task"),
+            && unblock.contains("Cancel the agent's work"),
         "{unblock}"
     );
     assert_eq!(event.payload["cancel_command"], "agent resume cancel c");

@@ -44,7 +44,7 @@ impl KernelRuntimeState {
                 .is_ok_and(|agent| agent.archived())
         {
             let error = crate::durable_state::agent_lifecycle::error(
-                "unarchive this agent before resuming its task",
+                "unarchive this agent before resuming it",
             );
             self.record_agent_task_owner_failure(task, &error);
             return Err(error);
@@ -147,7 +147,7 @@ impl KernelRuntimeState {
                 && crate::provider::switch_turn::needs_fresh_agent(&current.reason)
         }) {
             return Err(crate::durable_state::agent_lifecycle::error(
-                "This task's recovery decision has changed",
+                "This agent's recovery decision has changed",
             ));
         }
         let source = self.owned.agent_store.get_agent(&task.agent_id)?;
@@ -220,8 +220,8 @@ impl KernelRuntimeState {
                 .attachment_store
                 .list_session_attachment_ids(&task.room_id),
             format!(
-                "Owner action failed for task {}: {error}. Check the latest task card and try again.",
-                task.task_id
+                "Owner action failed for agent {}: {error}. Check its latest card and try again.",
+                task.agent_id
             ),
         );
         self.owned

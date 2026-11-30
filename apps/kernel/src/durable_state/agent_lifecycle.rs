@@ -1681,7 +1681,7 @@ fn current_prompt(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonE
 fn current(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonError> {
     current_prompt(task, prompt)?;
     if task.state != ExecutionState::Working || task.pending_prompt_id.is_some() {
-        return Err(error("this turn can no longer change its task: it is waiting, finished or already ending. End the turn without more tools"));
+        return Err(error("this turn can no longer change its work: it is waiting, finished or already ending. End the turn without more tools"));
     }
     Ok(())
 }

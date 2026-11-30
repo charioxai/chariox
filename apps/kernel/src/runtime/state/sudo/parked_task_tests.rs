@@ -418,7 +418,7 @@ async fn exact_owner_task_cancellation_preserves_other_waits_and_active_prompt()
     .await
     .unwrap_err()
     .to_string();
-    assert!(refused.contains("already completed"), "{refused}");
+    assert!(refused.contains("already finished"), "{refused}");
     let original = other;
     let response = cancel_request(
         &f,

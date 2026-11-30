@@ -909,7 +909,7 @@ fn cancel_task(
     let mut t = load(tx, task)?;
     if t.owner_user_id.is_empty() || t.owner_user_id != owner || t.revision != revision {
         return Err(error(
-            "stale or foreign owner cancellation; reload the task in its owning room and retry",
+            "stale or foreign owner cancellation; reload the agent in its owning room and retry",
         ));
     }
     match t.state {
@@ -1049,9 +1049,9 @@ pub(super) fn cancel_intent(
             "cancelled_task_id": task.task_id,
             "reason": task.reason,
             "message": if by_agent {
-                "Another agent cancelled this task and its retained work. Keep it cancelled; a message from an agent is new work."
+                "Another agent cancelled this work and everything it kept open. Keep it cancelled; a message from an agent is new work."
             } else {
-                "The owner cancelled this task and its retained work. Keep it cancelled unless the owner starts new work."
+                "The owner cancelled this work and everything it kept open. Keep it cancelled unless the owner starts new work."
             },
         }),
     );

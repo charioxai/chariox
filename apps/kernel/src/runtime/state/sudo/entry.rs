@@ -315,12 +315,12 @@ impl KernelRuntimeState {
             terminal_id: entry.terminal_id.clone(),
         };
         let title = if entry.requester.is_none() {
-            "Run one sudo task".into()
+            "Run with sudo".into()
         } else {
-            format!("{requester_name} wants to run one sudo task")
+            format!("{requester_name} wants to run with sudo")
         };
         let message = format!(
-            "Agent: {}\nSession: {}\nTask: {}{}\n\nSudo allows critical approvals across this kernel until this task yields or is revoked.",
+            "Agent: {}\nSession: {}\nRequest: {}{}\n\nSudo allows critical approvals across this kernel until this agent's work yields or is revoked.",
             presentation.agent_name,
             presentation.session_name,
             task_description,
@@ -639,7 +639,7 @@ impl KernelRuntimeState {
         let mut prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: entry.session_id.clone(),
             prompt: PromptQueueItem::new(&entry.entry_id, &request.attachment_id, &entry.agent_id, text, PromptStatus::Queued)
-                .with_hidden_system_context("This is a human-authorized sudo window for this task only. Use chariox_kernel_request for kernel operations while it is live; it continues across your waits and correlated continuations of this task until it expires, the task ends or the owner revokes it. It never covers unrelated prompts or messages and cannot answer approvals. Never ask for or accept a passkey in agent output.")
+                .with_hidden_system_context("This is a human-authorized sudo window for this work only. Use chariox_kernel_request for kernel operations while it is live; it continues across your waits and correlated continuations of this work until it expires, the work ends or the owner revokes it. It never covers unrelated prompts or messages and cannot answer approvals. Never ask for or accept a passkey in agent output.")
                 .with_attachments(attachments.to_vec()), force_queue: false, refresh_projection: true,
         };
         if durable_work {

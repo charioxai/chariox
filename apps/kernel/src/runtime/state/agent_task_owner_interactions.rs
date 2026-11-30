@@ -258,7 +258,7 @@ impl KernelRuntimeState {
                 Some(1),
                 None,
             )
-            .with_description("Send your reply and continue the waiting task.")
+            .with_description("Send your reply; the agent continues.")
         };
         if let Some(existing) = session.active_interactions().iter().find(|i| i.id() == id) {
             let live = self
@@ -311,19 +311,21 @@ impl KernelRuntimeState {
             None,
         )
         .with_description(
-            "Hide this card from the Room. The task keeps waiting and you can answer in the Inbox.",
+            "Hide this card from the Room. The agent keeps waiting and you can answer in the Inbox.",
         )];
         choices.push(
             RuntimeInteractionChoice::new(
                 STOP_BLOCKED_TASK,
                 name.map_or_else(
-                    || "Stop task".to_owned(),
-                    |name| format!("Stop {name}'s task"),
+                    || "Cancel wait".to_owned(),
+                    |name| format!("Cancel {name}'s wait"),
                 ),
                 STOP_BLOCKED_TASK,
                 Some(RuntimeInteractionChoiceStyle::Danger),
             )
-            .with_description("End the waiting task."),
+            .with_description(
+                "End the agent's wait and the work it kept open; the agent becomes idle.",
+            ),
         );
         let dismissed = self
             .owned

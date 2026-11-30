@@ -92,7 +92,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 || current.blocked_revision != blocked_revision
             {
                 return Err(error(
-                    "The task no longer waits on this card. Read the Room again.",
+                    "The agent no longer waits on this card. Read the Room again.",
                 ));
             }
             tx.execute(
@@ -567,13 +567,13 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             let deadline = deadline.unwrap_or(now.saturating_add(super::DEFAULT_WAIT_TIMEOUT_MS));
             if ids.is_empty() {
-                return Err(error("registration_ids is empty: name the registrations to wait on; chariox.events.subscriptions lists the registrations of this task"));
+                return Err(error("registration_ids is empty: name the registrations to wait on; chariox.events.subscriptions lists your registrations"));
             }
             if deadline <= now || deadline > i64::MAX as u64 {
                 return Err(error(format!("deadline_ms {deadline} is not a future Unix time in milliseconds; now_ms is {now}")));
             }
             if reason.trim().is_empty() {
-                return Err(error("reason required: say in a few words what this wait is for; it is shown with the waiting task"));
+                return Err(error("reason required: say in a few words what this wait is for; it is shown under the waiting agent"));
             }
             let mut regs = registrations(tx, &task)?;
             if ids.iter().any(|id| !regs.iter().any(|r| &r.id == id)) {
@@ -636,11 +636,11 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             let mut t = load(tx, &task)?;
             if t.prompt_id != prompt {
                 return Err(error(
-                    "stale blocked intent: use the current task and prompt",
+                    "stale blocked intent: use this turn's task_id and origin_prompt_id",
                 ));
             }
             if !matches!(t.state, ExecutionState::Working | ExecutionState::Blocked) {
-                return Err(error("blocked intent requires a working or blocked turn; submit a new prompt for a closed task"));
+                return Err(error("blocked intent requires a working or blocked turn; submit a new prompt for finished work"));
             }
             if reason.trim().is_empty() {
                 return Err(error("blocked requires an owner action"));
