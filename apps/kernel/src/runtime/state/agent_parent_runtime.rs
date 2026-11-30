@@ -111,20 +111,22 @@ impl KernelRuntimeOwnedState {
             )
             .map_err(crate::runtime::room_tool_admission::denied)?;
         }
-        // The old parent no longer controls the moved agent, so its claim on the agent's work
-        // ends with the move: nothing of it stays open or waits on an agent it gave up.
-        if let Some(old) = left_parent {
-            self.durable_state_store.agent_lifecycle(
-                crate::durable_state::agent_lifecycle::Operation::ReleaseMovedDelegate {
-                    parent: old,
-                    delegate: request.agent_id.clone(),
-                },
-            )?;
-        }
         let agent = self.agent_store.set_parent_agent(
             &request.agent_id,
             request.parent_agent_id.clone().map(AgentRef::local),
         )?;
+        // The old parent no longer controls the moved agent, so its claim on the agent's work
+        // ends with the move: nothing of it stays open or waits on an agent it gave up. The new
+        // edge is set first: a spawn receipt landing after this release then sees the move and
+        // ends the claim it records (`room_dispatch_registration::spawn_receipt`).
+        if let Some(old) = left_parent {
+            self.durable_state_store.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::ReleaseMovedDelegate {
+                    parent: old,
+                    delegate: agent.id().to_owned(),
+                },
+            )?;
+        }
         let moved = self.move_subtree_decisions(agent.id())?;
         let leased = self.leased_subtree(&request.session_id, agent.id());
         let local = self.local_subtree(&request.session_id, agent.id());

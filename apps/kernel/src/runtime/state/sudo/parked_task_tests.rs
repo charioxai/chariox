@@ -1726,3 +1726,75 @@ async fn stop_ends_the_task_of_an_agent_whose_delegate_moved_to_another_parent()
     );
     t.assert_lane_untouched();
 }
+
+/// Row 816: the owner moves a lane after the kernel published it and before the spawn receipt
+/// named it, in the order a spawn and a concurrent move can interleave. The move found no claim
+/// to end yet; the receipt sees the move and ends the old parent's claim itself.
+#[tokio::test]
+async fn a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim() {
+    let f = super::tests::fixture_with_run_profile(None, true, "claude", "claude");
+    let room = f.request.session_id.clone();
+    let orchestrator = f.request.target_agent_id.clone().unwrap();
+    let successor = {
+        let mut app = f.app.lock().await;
+        let successor = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(crate::agent::CreateAgentRequest::new(&room, "dev-stub"))
+            .unwrap();
+        crate::test_support::admit_room_test_turn(&mut app, &room, &orchestrator);
+        successor.id().to_owned()
+    };
+    // The spawn's steps up to publication: its intent names no agent yet.
+    let obligation = f
+        .state
+        .owned
+        .register_room_dispatch_obligation(&orchestrator, "delegate", None)
+        .unwrap();
+    assert!(obligation.is_some());
+    let lane = {
+        let mut sessions = f.state.owned.session_store.write();
+        f.state
+            .owned
+            .agent_store
+            .create_agent(
+                crate::agent::CreateAgentRequest::new(&room, "dev-stub")
+                    .with_parent_agent_id(&orchestrator),
+                &mut sessions,
+            )
+            .unwrap()
+    };
+    // The owner moves the published lane before its receipt.
+    f.state
+        .set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: room.clone(),
+                agent_id: lane.id().to_owned(),
+                parent_agent_id: Some(successor.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    // The spawn's receipt.
+    crate::runtime::room_dispatch_registration::spawn_receipt(
+        &f.state.owned.durable_state_store,
+        obligation.as_deref(),
+        &lane,
+        || f.state.owned.current_parent(lane.id()),
+    )
+    .unwrap();
+    let open: Vec<_> = f
+        .state
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&room), Some(&orchestrator))
+        .unwrap()
+        .into_iter()
+        .flat_map(|t| t.obligations)
+        .filter(|o| o.kind == "delegate" && o.status == "open")
+        .collect();
+    assert!(
+        open.is_empty(),
+        "the old parent keeps no claim on the lane moved before its receipt: {open:?}"
+    );
+}

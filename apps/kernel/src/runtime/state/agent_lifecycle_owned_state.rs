@@ -49,11 +49,11 @@ impl KernelRuntimeOwnedState {
                     error,
                 )
             })?;
-        crate::runtime::room_dispatch_registration::receipt(
+        crate::runtime::room_dispatch_registration::spawn_receipt(
             &self.durable_state_store,
             obligation.as_deref(),
-            true,
-            Some(agent.id()),
+            &agent,
+            || self.current_parent(agent.id()),
         )?;
         Ok(agent)
     }
@@ -117,11 +117,11 @@ impl KernelRuntimeOwnedState {
         }
         let mut first_error = None;
         for (agent, obligation) in agents.iter().zip(obligations.iter()) {
-            if let Err(error) = crate::runtime::room_dispatch_registration::receipt(
+            if let Err(error) = crate::runtime::room_dispatch_registration::spawn_receipt(
                 &self.durable_state_store,
                 obligation.as_deref(),
-                true,
-                Some(agent.id()),
+                agent,
+                || self.current_parent(agent.id()),
             ) {
                 first_error.get_or_insert(error);
             }
@@ -136,6 +136,14 @@ impl KernelRuntimeOwnedState {
             });
         }
         Ok(agents)
+    }
+
+    pub(super) fn current_parent(&self, agent: &str) -> Option<String> {
+        self.agent_store
+            .get_agent(agent)
+            .ok()?
+            .parent_agent_id()
+            .map(str::to_owned)
     }
 
     fn reject_agent_creation_obligations(
