@@ -55,9 +55,19 @@ impl PeerFiles {
                     self.name
                 )))
             }
+            Err(error) if crate::transport::relay_client::peer_reply_unreadable(&error) => {
+                Err(LinkError::Refused(unreadable_answer(&self.name, &error)))
+            }
             Err(error) => Err(LinkError::Offline(error.to_string())),
         }
     }
+}
+
+/// An answer that arrived but cannot be read: asking again gets the same answer.
+pub(crate) fn unreadable_answer(name: &str, error: &DaemonError) -> String {
+    format!(
+        "{name} answered in a form this kernel cannot read ({error}): the two kernels run Chariox releases that do not work together. Update the older one, then try again."
+    )
 }
 
 fn unexpected() -> LinkError {

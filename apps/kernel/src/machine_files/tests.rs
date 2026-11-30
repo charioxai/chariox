@@ -68,6 +68,8 @@ enum Fault {
     None,
     /// The link drops before the other machine sees the request.
     Dropped,
+    /// The other machine answers in a form this kernel cannot read (another release).
+    Unreadable,
 }
 
 /// Decides the fault for the n-th request.
@@ -120,6 +122,12 @@ impl Link {
                         tokio::time::sleep(link.delay).await;
                     }
                     let fault = (link.cue.lock().unwrap())(n, &request);
+                    if fault == Fault::Unreadable {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "decode relay peer response",
+                            message: "missing field `data_base64`".into(),
+                        });
+                    }
                     if fault == Fault::Dropped {
                         return Err(DaemonError::RelayTransport {
                             operation: "read relay peer response",
@@ -500,6 +508,40 @@ async fn a_dropped_link_is_waited_out_and_the_copy_still_ends_with_the_right_dig
     assert_eq!(job.state, FileTransferState::Done, "{job:?}");
     assert_eq!(digest_of(&here.join("a.bundle")), sha256);
     assert!(!staging_left(&here));
+}
+
+// Row 778: an answer that cannot be read stays unreadable however often it is asked again, so the
+// copy ends at once with what to do, instead of waiting out the link window at 0 bytes.
+#[tokio::test]
+async fn an_answer_this_kernel_cannot_read_ends_the_copy_at_once_with_what_to_do() {
+    let (source_side, here) = (scratch("unreadable-source"), scratch("unreadable-here"));
+    plant(&source_side.join("pins.json"), 88);
+    let link = Link::with_cue(machine(), Duration::ZERO, |_, request| {
+        if matches!(request, RelayPeerRequest::ReadMachineFile { .. }) {
+            Fault::Unreadable
+        } else {
+            Fault::None
+        }
+    });
+    let jobs = Arc::new(TransferJobs::default());
+    let job = run(
+        &jobs,
+        link.source(),
+        request(&source_side.join("pins.json"), &here),
+    )
+    .await;
+    assert_eq!(job.state, FileTransferState::Failed, "{job:?}");
+    let error = job.error.unwrap();
+    assert!(
+        error.contains("cannot read") && error.contains("Update the older one"),
+        "{error}"
+    );
+    assert_eq!(
+        link.reads().len(),
+        1,
+        "an unreadable answer is not asked for again"
+    );
+    assert!(!here.join("pins.json").exists(), "nothing is published");
 }
 
 #[tokio::test]

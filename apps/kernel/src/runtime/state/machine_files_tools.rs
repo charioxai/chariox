@@ -281,6 +281,17 @@ impl KernelRuntimeState {
         };
         self.peer_owner_of_agent(agent, &kernel)
             .map_err(super::machine_files_runtime::error_text)?;
+        // An unreachable presence is reported by the request itself.
+        let config = self.owned.config_projection.snapshot();
+        if let Ok(presence) =
+            crate::transport::relay_discovery::get_live_kernel(&config, &kernel).await
+        {
+            if !exchanges_files_with_this_kernel(&presence) {
+                return Err(format!(
+                    "the machine `{reference}` runs an older Chariox release that cannot exchange files with this kernel; update it, then try again"
+                ));
+            }
+        }
         Ok(Target::There {
             kernel,
             name: reference.to_owned(),
@@ -637,5 +648,37 @@ fn transfer_result(destination: &Target, job: &FileTransferJob) -> RuntimeToolRe
             RuntimeToolResult { ok: false, payload }
         }
         _ => RuntimeToolResult { ok: true, payload },
+    }
+}
+
+/// Row 778: file bytes travel as bytes since peer 452 (`framed_plaintext_v1`). A kernel without it
+/// reads none of them, so every file it sends or takes would wait out the link window at 0 bytes.
+fn exchanges_files_with_this_kernel(
+    presence: &chariox_relay::protocol::RelayKernelPresence,
+) -> bool {
+    presence
+        .capabilities
+        .iter()
+        .any(|capability| capability == crate::transport::framed_plaintext::CAPABILITY)
+}
+
+#[cfg(test)]
+mod release_tests {
+    #[test]
+    fn a_kernel_without_the_byte_wire_cannot_exchange_files() {
+        let mut presence: chariox_relay::protocol::RelayKernelPresence =
+            serde_json::from_value(serde_json::json!({
+                "kernel_id": "kernel-7d5d19d790725aeb",
+                "machine_id": "agent-vm-s",
+                "public_key": "key",
+                "capabilities": ["gateway_v1"],
+                "local_protocol": 1014,
+            }))
+            .unwrap();
+        assert!(!super::exchanges_files_with_this_kernel(&presence));
+        presence
+            .capabilities
+            .push(crate::transport::framed_plaintext::CAPABILITY.to_owned());
+        assert!(super::exchanges_files_with_this_kernel(&presence));
     }
 }
