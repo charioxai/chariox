@@ -409,6 +409,71 @@ async fn row36_j_the_parents_resume_stops_the_stalled_turn() {
     }
 }
 
+/// Row 818: a Claude turn whose prompt was written right after the kernel stopped the turn
+/// before it, and which runs one foreground command for 15 minutes, is running that command: no
+/// card, and the row names the command. The batches are Claude's stream through the kernel's
+/// own parser.
+#[cfg(unix)]
+#[tokio::test]
+async fn row818_a_claude_command_running_15_minutes_after_a_stopped_turn_is_its_wait() {
+    let team = team_with("row818-long-command", None, true).await;
+    // What a real dispatch records when the provider takes the prompt.
+    team.runtime.owned.note_prompt_started(&team.child_run);
+    let (_fixture, batches) = crate::provider::turn_after_a_stopped_one("row818-claude-stream");
+    for batch in batches {
+        team.runtime
+            .apply_owned_structured_output_batch(&team.room, &team.child_run, Vec::new(), batch)
+            .await
+            .unwrap();
+    }
+    let at = crate::session::unix_epoch_ms() + 15 * 60 * 1000;
+    for at in [at, at + 1_000] {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(at)
+            .await
+            .unwrap();
+    }
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert!(
+        stall_cards(&room, &team.child).is_empty(),
+        "a running command raised a stall card"
+    );
+    let activity = team.runtime.agent_activity_for_session_at(&room, None, at);
+    let liveness = &activity[&team.child].liveness;
+    assert!(!liveness.stalled);
+    let on = liveness
+        .waiting_on
+        .as_ref()
+        .expect("the row names what runs");
+    assert_eq!(serde_json::to_value(on.kind).unwrap(), "tool");
+    assert_eq!(on.detail, "Bash");
+}
+
+/// Row 818: a turn whose provider says nothing for 15 minutes with no tool running is still a
+/// stalled provider: the card is raised.
+#[tokio::test]
+async fn row818_a_provider_silent_15_minutes_without_a_tool_still_raises_the_card() {
+    let team = team_with("row818-silent", None, true).await;
+    team.runtime.owned.note_prompt_started(&team.child_run);
+    let at = crate::session::unix_epoch_ms() + 15 * 60 * 1000;
+    for at in [at, at + 1_000] {
+        team.runtime
+            .sweep_agent_lifecycle_at_for_test(at)
+            .await
+            .unwrap();
+    }
+    let room = team.runtime.owned.session_snapshot(&team.room).unwrap();
+    assert_eq!(stall_cards(&room, &team.child).len(), 1);
+    let activity = team.runtime.agent_activity_for_session_at(&room, None, at);
+    let liveness = &activity[&team.child].liveness;
+    assert!(liveness.stalled);
+    let on = liveness
+        .waiting_on
+        .as_ref()
+        .expect("it waits on its provider");
+    assert_eq!(serde_json::to_value(on.kind).unwrap(), "provider");
+}
+
 fn stall_cards<'a>(
     room: &'a crate::session::RuntimeSession,
     agent: &str,

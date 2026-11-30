@@ -121,6 +121,8 @@ pub(crate) use claude_compaction::{
 };
 #[cfg(test)]
 pub(crate) use claude_runtime::claude_runtime_tool_wait_pending;
+#[cfg(all(test, unix))]
+pub(crate) use claude_runtime::turn_after_a_stopped_one;
 pub(crate) use claude_runtime::ClaudeRuntimeState;
 pub(crate) use claude_runtime::{
     begin_claude_runtime_tool_wait, finished_background_task, BackgroundTaskEnd,
