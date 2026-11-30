@@ -863,6 +863,17 @@ pub struct LeasedPromptReceipt {
     pub execution_lease_id: Option<String>,
 }
 
+/// Official ledger values for one receipt-bound worker turn; selection is not accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeasedTurnAccounting {
+    pub home_prompt_id: String,
+    pub provider_run_id: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub usage: Option<crate::usage_accounting::Usage>,
+    pub provider_counters: Option<crate::usage_accounting::Usage>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteGitObservation {
     pub kind: HistoryEventKind,
@@ -1374,6 +1385,13 @@ pub enum RelayPeerRequest {
         home_prompt_id: String,
         grant: LeasedSudoGrant,
     },
+    /// Read only one admitted settled turn; never drains output or completes a prompt.
+    GetLeasedTurnAccounting {
+        leased_agent_id: String,
+        home_prompt_id: String,
+        provider_run_id: String,
+        acknowledged_projection_sequence: u64,
+    },
     GetLeasedPromptReceipt {
         leased_agent_id: String,
         home_prompt_id: String,
@@ -1882,6 +1900,9 @@ pub enum RelayPeerResponse {
     LeasedPromptSubmitted {
         provider_run_id: String,
         outcome: PromptSubmissionOutcome,
+    },
+    LeasedTurnAccountingRead {
+        accounting: LeasedTurnAccounting,
     },
     LeasedPromptReceiptQueried {
         #[serde(default, skip_serializing_if = "Option::is_none")]

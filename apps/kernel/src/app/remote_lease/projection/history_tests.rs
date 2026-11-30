@@ -551,3 +551,953 @@ fn mp08_mp10_mp11_replay_accepted_receipt_binds_worker_prompt_usage() {
         .destroy_leased_agent(&leased.id)
         .unwrap();
 }
+
+#[test]
+fn acknowledged_accounting_failure_repairs_settled_home_usage_without_output_or_settlement_replay()
+{
+    use crate::usage_accounting::report::{self, TurnUsage};
+    let worktree = crate::test_support::TestWorktree::new("settled-home-accounting-backfill");
+    let config = |name: &str, worker: bool| {
+        let dir = worktree.path().join(name);
+        let mut config = DaemonConfig::for_tests().with_session_history_root(dir.join("history"));
+        config.accept_remote_leases = worker;
+        config.user_config_path = dir.join("config.toml");
+        config.user_config.history.operational.path =
+            Some(dir.join("history.db").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(dir.join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path =
+            Some(dir.join("artifacts.db").display().to_string());
+        config.user_config.state.path = Some(dir.join("state.db").display().to_string());
+        config
+    };
+    let mut home = DaemonApp::bootstrap(config("home", false)).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut home)
+        .create_session(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("dev-stub")),
+        )
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut home)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client",
+            crate::attachment::ClientCapabilityLevel::InteractiveStructured,
+        ))
+        .unwrap();
+    let mut worker = DaemonApp::bootstrap(config("worker", true)).unwrap();
+    let lease = RemoteLeaseRuntime::new(&mut worker)
+        .create_execution_lease("home", session.id(), agent.id(), false, "user")
+        .unwrap();
+    let leased = RemoteLeaseRuntime::new(&mut worker)
+        .create_leased_agent(
+            &lease.id,
+            "managed-dev-stub",
+            "default",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let binding = crate::agent::RemoteAgentBinding {
+        worker_kernel_id: "worker-kernel".into(),
+        worker_machine_id: "worker-machine".into(),
+        execution_lease_id: lease.id.clone(),
+        leased_agent_id: leased.id.clone(),
+        active_worker_provider_run_id: None,
+        worker_worktree_id: None,
+        relay_url: None,
+        relay_token: None,
+        relay_peer_protocol_version: Some(
+            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+        ),
+    };
+    home.agents
+        .bind_remote_execution(agent.id(), binding)
+        .unwrap();
+    let (outcome, _) = crate::app::KernelAgentService::new(&mut home)
+        .submit_prompt_holding_dispatch(
+            session.id(),
+            attachment.id(),
+            Some(agent.id()),
+            "accounted work",
+            "",
+            crate::session::PromptOrigin::Chariox,
+            Vec::new(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let PromptSubmissionOutcome::Started {
+        prompt: home_prompt,
+    } = outcome
+    else {
+        panic!("Home prompt starts");
+    };
+    let home_prompt_id = home_prompt.id().to_string();
+    let context = crate::transport::relay_peer::RemoteGitTurnContext {
+        home_session_id: session.id().into(),
+        home_agent_id: agent.id().into(),
+        home_prompt_id: home_prompt_id.clone(),
+        home_turn_id: home_prompt_id.clone(),
+        source_attachment_id: None,
+        workspace_live_sync_mode: None,
+        prompt_origin: None,
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        prompt_summary: "accounted work".into(),
+    };
+    RemoteLeaseRuntime::new(&mut worker)
+        .begin_leased_prompt_receipt(&leased.id, &home_prompt_id)
+        .unwrap();
+    let (run_id, outcome) = RemoteLeaseRuntime::new(&mut worker)
+        .submit_leased_prompt_with_workflow_context(
+            &leased.id,
+            "accounted work",
+            Vec::new(),
+            None,
+            Some(context),
+            Vec::new(),
+            crate::extension::RemoteExtensionManifest::default(),
+        )
+        .unwrap();
+    let PromptSubmissionOutcome::Started {
+        prompt: worker_prompt,
+    } = outcome
+    else {
+        panic!("worker prompt starts");
+    };
+    RemoteLeaseRuntime::new(&mut worker)
+        .update_leased_prompt_receipt(
+            &leased.id,
+            &home_prompt_id,
+            crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
+            Some(&run_id),
+        )
+        .unwrap();
+    let selected = worker.providers.get_run(&run_id).unwrap();
+    home.agents
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            selected.provider(),
+            Some(selected.model().into()),
+            None,
+            Some("default".into()),
+            Default::default(),
+        )
+        .unwrap();
+    home.agents
+        .set_remote_execution_active_worker_provider_run_id(agent.id(), Some(run_id.clone()))
+        .unwrap();
+    worker.append_history_entry(
+        &leased.backing_session_id,
+        crate::history::SessionHistoryEntry::provider_output(
+            &leased.backing_session_id,
+            &run_id,
+            Some(&leased.backing_agent_id),
+            TerminalOutputKind::ProviderOutput,
+            Some("backfill-output".into()),
+            "output delivered before accounting recovery",
+        ),
+    );
+    RemoteLeaseRuntime::new(&mut worker)
+        .complete_leased_prompt(&leased.id, &home_prompt_id, &run_id)
+        .unwrap();
+    let write_usage = |app: &DaemonApp, prompt: &str, value: serde_json::Value| {
+        app.operational_history_store()
+            .append_operational_event(
+                crate::history::HistoryEventKind::ProviderStatus,
+                None,
+                None,
+                std::collections::BTreeMap::from([(report::METADATA_KEY.into(), value)]),
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(leased.backing_session_id.clone()),
+                    agent_id: Some(leased.backing_agent_id.clone()),
+                    prompt_id: Some(prompt.into()),
+                    provider_run_id: Some(run_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    write_usage(
+        &worker,
+        worker_prompt.id(),
+        serde_json::json!({"malformed":true}),
+    );
+    let first = RemoteLeaseRuntime::new(&mut worker)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, false, true, 0)
+        .unwrap()
+        .expect("worker delivers output and completion despite read failure");
+    let first_sequence = first.sequence;
+    let serialized = serde_json::to_value(&first.event).unwrap();
+    assert_eq!(
+        serialized["provider_run"]["turn_accounting_pending"],
+        home_prompt_id
+    );
+    let event = serde_json::from_value(serialized).unwrap();
+    let applied = RemoteLeaseRuntime::new(&mut home)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            event,
+        )
+        .unwrap();
+    assert!(applied.accepted);
+    assert_eq!(applied.completions.len(), 1);
+    assert_eq!(applied.completions[0].completed.id(), home_prompt_id);
+    assert!(home
+        .prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+        .unwrap()
+        .is_none());
+    let projected_run = crate::provider::projected_leased_provider_run_id(&leased.id, &run_id);
+    let unknown = report::latest(
+        &home.operational_history_store(),
+        session.id(),
+        &home_prompt_id,
+        &projected_run,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(unknown.completed);
+    assert_eq!(unknown.usage, None);
+    assert_eq!(unknown.provider_counters, None);
+    let delivered = home
+        .terminal
+        .drain_output_records(session.id(), attachment.id());
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|chunk| chunk.merge_key.as_deref() == Some("backfill-output"))
+            .flat_map(|chunk| chunk.bytes.clone())
+            .collect::<Vec<_>>(),
+        b"output delivered before accounting recovery"
+    );
+    let _ = home
+        .terminal
+        .drain_completion_records(session.id(), attachment.id());
+    home.operational_history_store()
+        .save_remote_projection_acknowledgement(
+            &format!("worker-kernel:{}", leased.id),
+            first_sequence,
+        )
+        .unwrap();
+    let history_path = home.operational_history_store().path().to_path_buf();
+    // The retry survives closing/reopening its durable Home store with no active prompt.
+    home.operational_history = crate::history::OperationalHistoryStore::open(history_path).unwrap();
+    let (retry_binding, pending) = RemoteLeaseRuntime::new(&mut home)
+        .pending_leased_accounting_target(session.id(), agent.id())
+        .unwrap()
+        .expect("settled Home prompt must retain a durable accounting retry target");
+    assert_eq!(pending.home_prompt_id, home_prompt_id);
+    assert_eq!(pending.provider_run_id, run_id);
+    assert_eq!(pending.execution_lease_id, lease.id);
+    assert_eq!(
+        home.operational_history_store()
+            .pending_leased_accounting_agents()
+            .unwrap(),
+        vec![(session.id().into(), agent.id().into())]
+    );
+    let mut rebound = retry_binding.clone();
+    rebound.execution_lease_id = "unrelated-replacement-lease".into();
+    home.agents
+        .bind_remote_execution(agent.id(), rebound)
+        .unwrap();
+    assert!(
+        RemoteLeaseRuntime::new(&mut home)
+            .pending_leased_accounting_target(session.id(), agent.id())
+            .unwrap()
+            .is_none(),
+        "a replacement lease must not inherit the settled turn retry"
+    );
+    home.agents
+        .bind_remote_execution(agent.id(), retry_binding.clone())
+        .unwrap();
+    let before_recovery = report::load(&home.operational_history_store(), session.id()).unwrap();
+    let unavailable = RemoteLeaseRuntime::new(&mut worker)
+        .leased_turn_accounting(&leased.id, &home_prompt_id, &run_id, first_sequence)
+        .unwrap_err();
+    assert!(
+        unavailable.to_string().contains("decode provider usage"),
+        "{unavailable}"
+    );
+    assert_eq!(
+        report::load(&home.operational_history_store(), session.id()).unwrap(),
+        before_recovery
+    );
+    assert!(RemoteLeaseRuntime::new(&mut home)
+        .pending_leased_accounting_target(session.id(), agent.id())
+        .unwrap()
+        .is_some());
+    let measured = crate::usage_accounting::codex_usage(
+        &serde_json::json!({"inputTokens":30,"cachedInputTokens":10,"outputTokens":7}),
+    )
+    .unwrap();
+    let later = crate::usage_accounting::codex_usage(
+        &serde_json::json!({"inputTokens":300,"cachedInputTokens":100,"outputTokens":70}),
+    )
+    .unwrap();
+    let turn = |prompt: &str, model: &str, usage| TurnUsage {
+        session_id: leased.backing_session_id.clone(),
+        agent_id: leased.backing_agent_id.clone(),
+        parent_agent_id: None,
+        prompt_id: prompt.into(),
+        provider_run_id: run_id.clone(),
+        provider: selected.provider().into(),
+        model: model.into(),
+        completed: true,
+        usage: Some(usage),
+        provider_counters: Some(usage),
+    };
+    write_usage(
+        &worker,
+        worker_prompt.id(),
+        serde_json::to_value(turn(
+            worker_prompt.id(),
+            "measured-original-model",
+            measured,
+        ))
+        .unwrap(),
+    );
+    // Same provider-run identity, later prompt: a run-wide latest lookup would donate this row.
+    write_usage(
+        &worker,
+        "different-later-prompt",
+        serde_json::to_value(turn(
+            "different-later-prompt",
+            "different-later-model",
+            later,
+        ))
+        .unwrap(),
+    );
+    assert!(RemoteLeaseRuntime::new(&mut worker)
+        .leased_turn_accounting(&leased.id, "missing-home-prompt", &run_id, first_sequence)
+        .is_err());
+    assert!(RemoteLeaseRuntime::new(&mut worker)
+        .leased_turn_accounting(&leased.id, &home_prompt_id, "foreign-run", first_sequence)
+        .is_err());
+    let accounting = RemoteLeaseRuntime::new(&mut worker)
+        .leased_turn_accounting(&leased.id, &home_prompt_id, &run_id, first_sequence)
+        .unwrap();
+    assert_eq!(accounting.model.as_deref(), Some("measured-original-model"));
+    assert_eq!(accounting.usage, Some(measured));
+    assert_eq!(accounting.provider_counters, Some(measured));
+    let response =
+        crate::transport::relay_peer::RelayPeerResponse::LeasedTurnAccountingRead { accounting };
+    let response = serde_json::from_value(serde_json::to_value(response).unwrap()).unwrap();
+    let crate::transport::relay_peer::RelayPeerResponse::LeasedTurnAccountingRead { accounting } =
+        response
+    else {
+        panic!("typed accounting response");
+    };
+    let authorized = || {
+        let mut authority =
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel");
+        authority.expected_binding = Some(retry_binding.clone());
+        authority
+    };
+    assert!(!RemoteLeaseRuntime::new(&mut home)
+        .apply_settled_leased_accounting(
+            crate::runtime::relay_peer_authority::test_projection_authority("foreign-worker"),
+            &pending,
+            accounting.clone()
+        )
+        .unwrap());
+    let mut wrong_lease = pending.clone();
+    wrong_lease.execution_lease_id = "another-lease".into();
+    assert!(!RemoteLeaseRuntime::new(&mut home)
+        .apply_settled_leased_accounting(authorized(), &wrong_lease, accounting.clone())
+        .unwrap());
+    let mut wrong_run = accounting.clone();
+    wrong_run.provider_run_id = "unrelated-run".into();
+    assert!(!RemoteLeaseRuntime::new(&mut home)
+        .apply_settled_leased_accounting(authorized(), &pending, wrong_run)
+        .unwrap());
+    let mut wrong_prompt = accounting.clone();
+    wrong_prompt.home_prompt_id = "other-home-turn".into();
+    assert!(!RemoteLeaseRuntime::new(&mut home)
+        .apply_settled_leased_accounting(authorized(), &pending, wrong_prompt)
+        .unwrap());
+    assert_eq!(
+        report::load(&home.operational_history_store(), session.id()).unwrap(),
+        before_recovery
+    );
+    assert!(
+        RemoteLeaseRuntime::new(&mut home)
+            .apply_settled_leased_accounting(authorized(), &pending, accounting.clone())
+            .unwrap(),
+        "acknowledged settled Home usage must be repaired by its admitted accounting response"
+    );
+    let repaired = report::latest(
+        &home.operational_history_store(),
+        session.id(),
+        &home_prompt_id,
+        &projected_run,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(repaired.completed);
+    assert_eq!(repaired.model, "measured-original-model");
+    assert_eq!(repaired.usage, Some(measured));
+    assert_eq!(repaired.provider_counters, Some(measured));
+    assert_eq!(
+        home.agents.get_agent(agent.id()).unwrap().model(),
+        Some(selected.model())
+    );
+    assert!(home
+        .prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+        .unwrap()
+        .is_none());
+    assert!(home
+        .terminal
+        .drain_output_records(session.id(), attachment.id())
+        .is_empty());
+    assert!(home
+        .terminal
+        .drain_completion_records(session.id(), attachment.id())
+        .is_empty());
+    assert!(RemoteLeaseRuntime::new(&mut home)
+        .pending_leased_accounting_target(session.id(), agent.id())
+        .unwrap()
+        .is_none());
+    let after = report::load(&home.operational_history_store(), session.id()).unwrap();
+    assert!(!RemoteLeaseRuntime::new(&mut home)
+        .apply_settled_leased_accounting(authorized(), &pending, accounting)
+        .unwrap());
+    assert_eq!(
+        report::load(&home.operational_history_store(), session.id()).unwrap(),
+        after
+    );
+    // The accounting RPC acknowledged the first delivery without asking for its output again.
+    assert!(RemoteLeaseRuntime::new(&mut worker)
+        .drain_acknowledged_leased_runtime_projection(
+            &leased.id,
+            &run_id,
+            false,
+            false,
+            first_sequence
+        )
+        .unwrap()
+        .is_none());
+    RemoteLeaseRuntime::new(&mut worker)
+        .destroy_leased_agent(&leased.id)
+        .unwrap();
+}
+
+#[test]
+fn a_ready_later_settled_home_turn_repairs_while_the_earlier_turn_stays_unavailable() {
+    use crate::usage_accounting::report::{self, TurnUsage};
+    let worktree = crate::test_support::TestWorktree::new("settled-home-accounting-backfill");
+    let config = |name: &str, worker: bool| {
+        let dir = worktree.path().join(name);
+        let mut config = DaemonConfig::for_tests().with_session_history_root(dir.join("history"));
+        config.accept_remote_leases = worker;
+        config.user_config_path = dir.join("config.toml");
+        config.user_config.history.operational.path =
+            Some(dir.join("history.db").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(dir.join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path =
+            Some(dir.join("artifacts.db").display().to_string());
+        config.user_config.state.path = Some(dir.join("state.db").display().to_string());
+        config
+    };
+    let mut home = DaemonApp::bootstrap(config("home", false)).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut home)
+        .create_session(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("dev-stub")),
+        )
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut home)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client",
+            crate::attachment::ClientCapabilityLevel::InteractiveStructured,
+        ))
+        .unwrap();
+    let mut worker = DaemonApp::bootstrap(config("worker", true)).unwrap();
+    let lease = RemoteLeaseRuntime::new(&mut worker)
+        .create_execution_lease("home", session.id(), agent.id(), false, "user")
+        .unwrap();
+    let leased = RemoteLeaseRuntime::new(&mut worker)
+        .create_leased_agent(
+            &lease.id,
+            "managed-dev-stub",
+            "default",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let binding = crate::agent::RemoteAgentBinding {
+        worker_kernel_id: "worker-kernel".into(),
+        worker_machine_id: "worker-machine".into(),
+        execution_lease_id: lease.id.clone(),
+        leased_agent_id: leased.id.clone(),
+        active_worker_provider_run_id: None,
+        worker_worktree_id: None,
+        relay_url: None,
+        relay_token: None,
+        relay_peer_protocol_version: Some(
+            crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+        ),
+    };
+    home.agents
+        .bind_remote_execution(agent.id(), binding)
+        .unwrap();
+    let (outcome, _) = crate::app::KernelAgentService::new(&mut home)
+        .submit_prompt_holding_dispatch(
+            session.id(),
+            attachment.id(),
+            Some(agent.id()),
+            "accounted work",
+            "",
+            crate::session::PromptOrigin::Chariox,
+            Vec::new(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let PromptSubmissionOutcome::Started {
+        prompt: home_prompt,
+    } = outcome
+    else {
+        panic!("Home prompt starts");
+    };
+    let home_prompt_id = home_prompt.id().to_string();
+    let context = crate::transport::relay_peer::RemoteGitTurnContext {
+        home_session_id: session.id().into(),
+        home_agent_id: agent.id().into(),
+        home_prompt_id: home_prompt_id.clone(),
+        home_turn_id: home_prompt_id.clone(),
+        source_attachment_id: None,
+        workspace_live_sync_mode: None,
+        prompt_origin: None,
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        prompt_summary: "accounted work".into(),
+    };
+    RemoteLeaseRuntime::new(&mut worker)
+        .begin_leased_prompt_receipt(&leased.id, &home_prompt_id)
+        .unwrap();
+    let (run_id, outcome) = RemoteLeaseRuntime::new(&mut worker)
+        .submit_leased_prompt_with_workflow_context(
+            &leased.id,
+            "accounted work",
+            Vec::new(),
+            None,
+            Some(context),
+            Vec::new(),
+            crate::extension::RemoteExtensionManifest::default(),
+        )
+        .unwrap();
+    let PromptSubmissionOutcome::Started {
+        prompt: worker_prompt,
+    } = outcome
+    else {
+        panic!("worker prompt starts");
+    };
+    RemoteLeaseRuntime::new(&mut worker)
+        .update_leased_prompt_receipt(
+            &leased.id,
+            &home_prompt_id,
+            crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
+            Some(&run_id),
+        )
+        .unwrap();
+    let selected = worker.providers.get_run(&run_id).unwrap();
+    home.agents
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            selected.provider(),
+            Some(selected.model().into()),
+            None,
+            Some("default".into()),
+            Default::default(),
+        )
+        .unwrap();
+    home.agents
+        .set_remote_execution_active_worker_provider_run_id(agent.id(), Some(run_id.clone()))
+        .unwrap();
+    worker.append_history_entry(
+        &leased.backing_session_id,
+        crate::history::SessionHistoryEntry::provider_output(
+            &leased.backing_session_id,
+            &run_id,
+            Some(&leased.backing_agent_id),
+            TerminalOutputKind::ProviderOutput,
+            Some("backfill-output".into()),
+            "output delivered before accounting recovery",
+        ),
+    );
+    RemoteLeaseRuntime::new(&mut worker)
+        .complete_leased_prompt(&leased.id, &home_prompt_id, &run_id)
+        .unwrap();
+    let write_usage = |app: &DaemonApp, prompt: &str, value: serde_json::Value| {
+        app.operational_history_store()
+            .append_operational_event(
+                crate::history::HistoryEventKind::ProviderStatus,
+                None,
+                None,
+                std::collections::BTreeMap::from([(report::METADATA_KEY.into(), value)]),
+                crate::history::HistoryEventTurnContext {
+                    session_id: Some(leased.backing_session_id.clone()),
+                    agent_id: Some(leased.backing_agent_id.clone()),
+                    prompt_id: Some(prompt.into()),
+                    provider_run_id: Some(run_id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    write_usage(
+        &worker,
+        worker_prompt.id(),
+        serde_json::json!({"malformed":true}),
+    );
+    let first = RemoteLeaseRuntime::new(&mut worker)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, false, true, 0)
+        .unwrap()
+        .expect("worker delivers output and completion despite read failure");
+    let first_sequence = first.sequence;
+    let serialized = serde_json::to_value(&first.event).unwrap();
+    assert_eq!(
+        serialized["provider_run"]["turn_accounting_pending"],
+        home_prompt_id
+    );
+    let event = serde_json::from_value(serialized).unwrap();
+    let applied = RemoteLeaseRuntime::new(&mut home)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            event,
+        )
+        .unwrap();
+    assert!(applied.accepted);
+    assert_eq!(applied.completions.len(), 1);
+    assert_eq!(applied.completions[0].completed.id(), home_prompt_id);
+    assert!(home
+        .prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+        .unwrap()
+        .is_none());
+    let projected_run = crate::provider::projected_leased_provider_run_id(&leased.id, &run_id);
+    let unknown = report::latest(
+        &home.operational_history_store(),
+        session.id(),
+        &home_prompt_id,
+        &projected_run,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(unknown.completed);
+    assert_eq!(unknown.usage, None);
+    assert_eq!(unknown.provider_counters, None);
+    let delivered = home
+        .terminal
+        .drain_output_records(session.id(), attachment.id());
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|chunk| chunk.merge_key.as_deref() == Some("backfill-output"))
+            .flat_map(|chunk| chunk.bytes.clone())
+            .collect::<Vec<_>>(),
+        b"output delivered before accounting recovery"
+    );
+    let _ = home
+        .terminal
+        .drain_completion_records(session.id(), attachment.id());
+    home.operational_history_store()
+        .save_remote_projection_acknowledgement(
+            &format!("worker-kernel:{}", leased.id),
+            first_sequence,
+        )
+        .unwrap();
+    let history_path = home.operational_history_store().path().to_path_buf();
+    // The retry survives closing/reopening its durable Home store with no active prompt.
+    home.operational_history = crate::history::OperationalHistoryStore::open(history_path).unwrap();
+    let (_, first_pending) = RemoteLeaseRuntime::new(&mut home)
+        .pending_leased_accounting_target(session.id(), agent.id())
+        .unwrap()
+        .expect("settled Home prompt must retain a durable accounting retry target");
+
+    let (second, _) = crate::app::KernelAgentService::new(&mut home)
+        .submit_prompt_holding_dispatch(
+            session.id(),
+            attachment.id(),
+            Some(agent.id()),
+            "second accounted work",
+            "",
+            crate::session::PromptOrigin::Chariox,
+            Vec::new(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let PromptSubmissionOutcome::Started {
+        prompt: second_home,
+    } = second
+    else {
+        panic!("second Home prompt starts");
+    };
+    let second_context = crate::transport::relay_peer::RemoteGitTurnContext {
+        home_session_id: session.id().into(),
+        home_agent_id: agent.id().into(),
+        home_prompt_id: second_home.id().into(),
+        home_turn_id: second_home.id().into(),
+        source_attachment_id: None,
+        workspace_live_sync_mode: None,
+        prompt_origin: None,
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        prompt_summary: "second accounted work".into(),
+    };
+    RemoteLeaseRuntime::new(&mut worker)
+        .begin_leased_prompt_receipt(&leased.id, second_home.id())
+        .unwrap();
+    let (second_run, second) = RemoteLeaseRuntime::new(&mut worker)
+        .submit_leased_prompt_with_workflow_context(
+            &leased.id,
+            "second accounted work",
+            Vec::new(),
+            None,
+            Some(second_context),
+            Vec::new(),
+            crate::extension::RemoteExtensionManifest::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        second_run, run_id,
+        "the two Home turns reuse the same actual worker run"
+    );
+    let PromptSubmissionOutcome::Started {
+        prompt: second_worker,
+    } = second
+    else {
+        panic!("second worker prompt starts");
+    };
+    RemoteLeaseRuntime::new(&mut worker)
+        .update_leased_prompt_receipt(
+            &leased.id,
+            second_home.id(),
+            crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted,
+            Some(&second_run),
+        )
+        .unwrap();
+    home.agents
+        .set_remote_execution_active_worker_provider_run_id(agent.id(), Some(second_run.clone()))
+        .unwrap();
+    RemoteLeaseRuntime::new(&mut worker)
+        .complete_leased_prompt(&leased.id, second_home.id(), &second_run)
+        .unwrap();
+    worker
+        .operational_history_store()
+        .append_operational_event(
+            crate::history::HistoryEventKind::ProviderStatus,
+            None,
+            None,
+            std::collections::BTreeMap::from([(
+                report::METADATA_KEY.into(),
+                serde_json::json!({"malformed":true}),
+            )]),
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(leased.backing_session_id.clone()),
+                agent_id: Some(leased.backing_agent_id.clone()),
+                prompt_id: Some(second_worker.id().into()),
+                provider_run_id: Some(second_run.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let second_delivery = RemoteLeaseRuntime::new(&mut worker)
+        .drain_acknowledged_leased_runtime_projection(
+            &leased.id,
+            &second_run,
+            false,
+            true,
+            first_sequence,
+        )
+        .unwrap()
+        .expect("second unavailable turn still delivers completion");
+    let second_sequence = second_delivery.sequence;
+    let applied = RemoteLeaseRuntime::new(&mut home)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            second_delivery.event,
+        )
+        .unwrap();
+    assert!(applied.accepted);
+    assert_eq!(applied.completions.len(), 1);
+    assert_eq!(applied.completions[0].completed.id(), second_home.id());
+    home.operational_history_store()
+        .save_remote_projection_acknowledgement(
+            &format!("worker-kernel:{}", leased.id),
+            second_sequence,
+        )
+        .unwrap();
+    let _ = home
+        .terminal
+        .drain_output_records(session.id(), attachment.id());
+    let _ = home
+        .terminal
+        .drain_completion_records(session.id(), attachment.id());
+    assert!(home
+        .prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+        .unwrap()
+        .is_none());
+    let targets = RemoteLeaseRuntime::new(&mut home)
+        .pending_leased_accounting_targets(session.id(), agent.id())
+        .unwrap();
+    assert_eq!(
+        targets.len(),
+        2,
+        "both settled pending turns must be exposed to the serial retry path"
+    );
+    assert_eq!(
+        targets[0].1, first_pending,
+        "the unavailable earlier admission stays first"
+    );
+    assert_eq!(targets[1].1.home_prompt_id, second_home.id());
+    let (second_binding, second_pending) = targets[1].clone();
+    let second_measured = crate::usage_accounting::codex_usage(&serde_json::json!({
+        "inputTokens":90,"cachedInputTokens":20,"outputTokens":17
+    }))
+    .unwrap();
+    let second_turn = TurnUsage {
+        session_id: leased.backing_session_id.clone(),
+        agent_id: leased.backing_agent_id.clone(),
+        parent_agent_id: None,
+        prompt_id: second_worker.id().into(),
+        provider_run_id: second_run.clone(),
+        provider: selected.provider().into(),
+        model: "measured-second-model".into(),
+        completed: true,
+        usage: Some(second_measured),
+        provider_counters: Some(second_measured),
+    };
+    worker
+        .operational_history_store()
+        .append_operational_event(
+            crate::history::HistoryEventKind::ProviderStatus,
+            None,
+            None,
+            std::collections::BTreeMap::from([(
+                report::METADATA_KEY.into(),
+                serde_json::to_value(second_turn).unwrap(),
+            )]),
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(leased.backing_session_id.clone()),
+                agent_id: Some(leased.backing_agent_id.clone()),
+                prompt_id: Some(second_worker.id().into()),
+                provider_run_id: Some(second_run.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let unavailable = RemoteLeaseRuntime::new(&mut worker)
+        .leased_turn_accounting(
+            &leased.id,
+            &targets[0].1.home_prompt_id,
+            &targets[0].1.provider_run_id,
+            second_sequence,
+        )
+        .unwrap_err();
+    assert!(
+        unavailable.to_string().contains("decode provider usage"),
+        "{unavailable}"
+    );
+    let accounting = RemoteLeaseRuntime::new(&mut worker)
+        .leased_turn_accounting(
+            &leased.id,
+            &second_pending.home_prompt_id,
+            &second_pending.provider_run_id,
+            second_sequence,
+        )
+        .unwrap();
+    assert_eq!(accounting.model.as_deref(), Some("measured-second-model"));
+    let authorized = || {
+        let mut authority =
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel");
+        authority.expected_binding = Some(second_binding.clone());
+        authority
+    };
+    assert!(
+        !RemoteLeaseRuntime::new(&mut home)
+            .apply_settled_leased_accounting(authorized(), &first_pending, accounting.clone())
+            .unwrap(),
+        "second turn counters cannot repair the earlier pending identity"
+    );
+    assert!(
+        RemoteLeaseRuntime::new(&mut home)
+            .apply_settled_leased_accounting(authorized(), &second_pending, accounting.clone())
+            .unwrap(),
+        "the ready later settled turn must repair while the first pending row remains unavailable"
+    );
+    let first_report = report::latest(
+        &home.operational_history_store(),
+        session.id(),
+        &home_prompt_id,
+        &projected_run,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(first_report.usage, None);
+    assert_eq!(first_report.provider_counters, None);
+    let second_projected_run =
+        crate::provider::projected_leased_provider_run_id(&leased.id, &second_run);
+    let repaired = report::latest(
+        &home.operational_history_store(),
+        session.id(),
+        second_home.id(),
+        &second_projected_run,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(repaired.completed);
+    assert_eq!(repaired.model, "measured-second-model");
+    assert_eq!(repaired.usage, Some(second_measured));
+    assert_eq!(repaired.provider_counters, Some(second_measured));
+    let remaining = RemoteLeaseRuntime::new(&mut home)
+        .pending_leased_accounting_targets(session.id(), agent.id())
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].1, first_pending);
+    let repaired_report = report::load(&home.operational_history_store(), session.id()).unwrap();
+    assert!(!RemoteLeaseRuntime::new(&mut home)
+        .apply_settled_leased_accounting(authorized(), &second_pending, accounting)
+        .unwrap());
+    assert_eq!(
+        report::load(&home.operational_history_store(), session.id()).unwrap(),
+        repaired_report
+    );
+    assert!(home
+        .terminal
+        .drain_output_records(session.id(), attachment.id())
+        .is_empty());
+    assert!(home
+        .terminal
+        .drain_completion_records(session.id(), attachment.id())
+        .is_empty());
+    assert!(home
+        .prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        home.agents.get_agent(agent.id()).unwrap().model(),
+        Some(selected.model())
+    );
+    RemoteLeaseRuntime::new(&mut worker)
+        .destroy_leased_agent(&leased.id)
+        .unwrap();
+}
