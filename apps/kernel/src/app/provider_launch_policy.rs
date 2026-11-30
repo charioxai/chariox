@@ -128,8 +128,14 @@ pub(crate) fn failed_provider_resume_state_replacement(
     run: &RuntimeProviderRun,
     error: &DaemonError,
 ) -> Option<ProviderResumeState> {
-    let DaemonError::ProviderProtocol { operation, .. } = error else {
-        return None;
+    let operation = match error {
+        DaemonError::ProviderProtocol { operation, .. } => *operation,
+        // Codex refuses the deferred resume at the first prompt; the refusal keeps only its
+        // own words, so the thread it names is how the failed resume is known.
+        DaemonError::ProviderRefusal { message } if codex_thread_gone(run, message) => {
+            "thread/resume"
+        }
+        _ => return None,
     };
     run.resume_state()
         .replacement_after_provider_resume_failure(run.adapter_key(), operation)
@@ -366,6 +372,13 @@ mod tests {
             )
             .is_none(),
             "asynchronous provider errors must retain the same requirement"
+        );
+        let refusal = DaemonError::ProviderRefusal {
+            message: "no rollout found for thread id native-thread".to_string(),
+        };
+        assert!(
+            failed_provider_resume_state_replacement(&run, &refusal).is_none(),
+            "Codex's refusal of a required native resume keeps the checkpoint too"
         );
     }
 

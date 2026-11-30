@@ -45,13 +45,31 @@ fn first_prompt_codex_app_server() {
                 let Ok(request) = serde_json::from_str::<serde_json::Value>(text) else {
                     continue;
                 };
+                if let Some(log) = std::env::var_os("UIQA_CODEX_REQUESTS") {
+                    let mut log = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(log)
+                        .unwrap();
+                    writeln!(log, "{request}").unwrap();
+                }
                 let Some(id) = request.get("id") else {
                     continue;
                 };
                 let method = request["method"].as_str().unwrap_or_default();
+                let gone_thread = std::env::var("UIQA_CODEX_GONE_THREAD").ok();
                 let response = if matches!(method, "account/rateLimits/read" | "account/usage/read")
                 {
                     serde_json::json!({"id":id,"error":{"code":-32601,"message":"optional usage unavailable"}})
+                } else if method == "thread/resume"
+                    && gone_thread.is_some()
+                    && request["params"]["threadId"].as_str() == gone_thread.as_deref()
+                {
+                    // Codex's own refusal when the thread's rollout file is missing.
+                    serde_json::json!({"id":id,"error":{"code":-32600,"message":format!(
+                        "no rollout found for thread id {}",
+                        gone_thread.unwrap()
+                    )}})
                 } else {
                     let result = match method {
                         "account/read" => {
@@ -93,13 +111,13 @@ fn first_prompt_codex_app_server() {
     }
 }
 
-struct CodexPromptFixture {
-    harness: LocalRouterTestHarness,
+pub(super) struct CodexPromptFixture {
+    pub(super) harness: LocalRouterTestHarness,
     profile_id: String,
     checks: std::path::PathBuf,
     launches: std::path::PathBuf,
-    session_id: String,
-    agent_id: String,
+    pub(super) session_id: String,
+    pub(super) agent_id: String,
     attachment_id: String,
     _worktree: crate::test_support::TestWorktree,
 }
@@ -112,6 +130,15 @@ impl Drop for CodexPromptFixture {
 
 impl CodexPromptFixture {
     fn new(label: &str, signed_out: bool) -> Self {
+        Self::with_server_env(label, signed_out, &[])
+    }
+
+    /// `server_env` is exported to the fake app-server, e.g. `UIQA_CODEX_GONE_THREAD`.
+    pub(super) fn with_server_env(
+        label: &str,
+        signed_out: bool,
+        server_env: &[(&str, &str)],
+    ) -> Self {
         let worktree = crate::test_support::TestWorktree::new(label);
         let root = worktree.path().to_path_buf();
         std::env::set_var("CHARIOX_HOME", root.join("state"));
@@ -121,13 +148,16 @@ impl CodexPromptFixture {
         let checks = root.join("checks");
         let launches = root.join("launches");
         let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        let signed_out_export = if signed_out {
-            "export UIQA_CODEX_SIGNED_OUT=1\n"
+        let mut server_exports = if signed_out {
+            "export UIQA_CODEX_SIGNED_OUT=1\n".to_string()
         } else {
-            ""
+            String::new()
         };
+        for (name, value) in server_env {
+            server_exports.push_str(&format!("export {name}={}\n", quote(value)));
+        }
         fs::write(&source, format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export UIQA_CODEX_LISTEN=\"$1\"; break; fi; shift; done\n{signed_out_export}export UIQA_CODEX_CHECKS={}\nexport UIQA_CODEX_LAUNCHES={}\nexec {} --exact {} --ignored --nocapture\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export UIQA_CODEX_LISTEN=\"$1\"; break; fi; shift; done\n{server_exports}export UIQA_CODEX_CHECKS={}\nexport UIQA_CODEX_LAUNCHES={}\nexec {} --exact {} --ignored --nocapture\n",
             quote(checks.to_str().unwrap()), quote(launches.to_str().unwrap()),
             quote(std::env::current_exe().unwrap().to_str().unwrap()),
             quote("local::api::tests::provider_prompt_runtime::unknown_codex_account::first_prompt_codex_app_server"),
@@ -204,12 +234,16 @@ impl CodexPromptFixture {
     }
 
     fn submit(&self) -> Result<LocalDaemonResponse, DaemonError> {
+        self.submit_text("reply briefly")
+    }
+
+    pub(super) fn submit_text(&self, prompt: &str) -> Result<LocalDaemonResponse, DaemonError> {
         self.harness
             .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
                 session_id: self.session_id.clone(),
                 attachment_id: self.attachment_id.clone(),
                 target_agent_id: Some(self.agent_id.clone()),
-                prompt: "reply briefly".into(),
+                prompt: prompt.into(),
                 attachments: Vec::new(),
             }))
     }
@@ -218,7 +252,7 @@ impl CodexPromptFixture {
         fs::read_to_string(path).unwrap_or_default().lines().count()
     }
 
-    fn end(&self) {
+    pub(super) fn end(&self) {
         self.harness
             .dispatch(LocalDaemonRequest::EndSession(EndSessionRequest {
                 session_id: self.session_id.clone(),
