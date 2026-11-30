@@ -246,7 +246,7 @@ impl WakeDriver for AdoptedProcessDriver {
                 if self.watch(wake, detail) {
                     Recovery::Reattached
                 } else {
-                    Recovery::Lost("no runtime was there to look at the command".into())
+                    Recovery::Unsupervised("no runtime was there to look at the command".into())
                 }
             }
             Ok(_) => Recovery::EndedUnwatched(

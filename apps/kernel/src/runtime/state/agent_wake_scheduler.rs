@@ -39,6 +39,9 @@ const LOST_NEXT_STEP: &str = "what it watched is gone: start it again and watch 
 /// its job, and running it again repeats its effects.
 const ENDED_UNWATCHED_NEXT_STEP: &str =
     "it may have finished its work: check its output and what it changed before running it again";
+/// What a report of a watch whose source may still be running tells its agent: a second start
+/// would run the work twice.
+const UNSUPERVISED_NEXT_STEP: &str = "it may still be running: look at it before starting it again";
 
 pub(crate) struct AgentWakeMonitor {
     pub(super) started_at_ms: u64,
@@ -783,6 +786,9 @@ impl KernelRuntimeState {
                 reason,
                 ENDED_UNWATCHED_NEXT_STEP,
             ),
+            Recovery::Unsupervised(reason) => {
+                ("is no longer watched", reason, UNSUPERVISED_NEXT_STEP)
+            }
         };
         self.withdraw_owner_wait_card(wake);
         self.report_wake_end(

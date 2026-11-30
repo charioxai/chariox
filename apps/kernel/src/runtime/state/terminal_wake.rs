@@ -104,10 +104,10 @@ impl WakeDriver for TerminalWakeDriver {
 
     /// Terminals end with a kernel restart, so a watch armed before it has
     /// nothing left to watch. A worker's terminal survives the home, but the
-    /// home's supervision of it does not.
+    /// home's supervision of it does not: it is not reported as work to start again.
     fn recover(&self, wake: &AgentWake) -> Recovery {
         match Self::detail(wake) {
-            Ok(detail) if detail.host_agent.is_some() => Recovery::Lost(
+            Ok(detail) if detail.host_agent.is_some() => Recovery::Unsupervised(
                 "it stopped watching the terminal on the worker machine; the terminal may still be running there, read it with terminal_read".into(),
             ),
             _ => Recovery::Lost("the terminal ended when the kernel restarted".into()),

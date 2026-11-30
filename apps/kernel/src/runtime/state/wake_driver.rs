@@ -30,6 +30,9 @@ pub(crate) enum Recovery {
     /// The source ended while no kernel watched it: it may have finished its work, and its exit is
     /// unknown. Reported like a loss, but the agent is told to check before running it again.
     EndedUnwatched(String),
+    /// Only the kernel's watch was lost: the source may still be running. Reported like a loss,
+    /// but the agent is told to look at it, since starting it again would run it twice.
+    Unsupervised(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
