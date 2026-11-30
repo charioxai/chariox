@@ -127,7 +127,7 @@ impl Fixture {
     async fn until(&self, reason: &str, condition: impl Fn(&DaemonApp) -> bool) {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if condition(&self.app.lock().await) {
+                if condition(&*self.app.lock().await) {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
