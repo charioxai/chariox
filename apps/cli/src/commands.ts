@@ -269,10 +269,19 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
     }
   }
   if (trimmed.startsWith("/config")) {
-    return {
-      kind: "config",
-      raw: trimmed,
-      args: trimmed.replace(/^\/config\s*/, "").trim().split(/\s+/).filter(Boolean),
+    const rest = trimmed.replace(/^\/config\s*/, "").trim()
+    try {
+      return {
+        kind: "config",
+        raw: trimmed,
+        args: rest ? tokenizeShellLine(rest) : [],
+      }
+    } catch {
+      return {
+        kind: "config",
+        raw: trimmed,
+        args: rest.split(/\s+/).filter(Boolean),
+      }
     }
   }
   if (trimmed.startsWith("/workspace")) {

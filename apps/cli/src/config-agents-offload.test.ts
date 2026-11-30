@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { parseSlashCommand } from "./commands.js"
 import { handleConfigSlashCommand } from "./config-command-handlers.js"
 
 test("row 406: /config agents-offload manages the full no-ask offload budget and reports its limits", async () => {
@@ -21,7 +22,7 @@ test("row 406: /config agents-offload manages the full no-ask offload budget and
       agents[key] = key === "offload_without_asking"
         ? value === "true"
         : key === "offload_classes"
-          ? value.split(",")
+          ? value.split(",").map(item => item.trim()).filter(Boolean)
           : Number(value)
       return { path: "settings", config: { version: 1, agents: { ...agents } } }
     },
@@ -32,34 +33,38 @@ test("row 406: /config agents-offload manages the full no-ask offload budget and
     },
   }
 
-  const run = (args: string[]) => handleConfigSlashCommand(deps, { kind: "config", args })
+  const runSlash = (line: string) => {
+    const parsed = parseSlashCommand(line)
+    assert.equal(parsed?.kind, "config", `expected /config command for ${line}`)
+    return handleConfigSlashCommand(deps, parsed)
+  }
 
-  await run(["agents-offload"])
-  assert.match(notices.at(-1) ?? "", /Offload and rent without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily cap\)/)
+  await runSlash("/config agents-offload")
+  assert.match(notices.at(-1) ?? "", /Offload and rent without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
 
-  await run(["agents-offload", "budget"])
-  await run(["agents-offload", "classes", "small,medium"])
-  await run(["agents-offload", "max", "2"])
-  await run(["agents-offload", "cap", "5.5"])
+  await runSlash("/config agents-offload budget")
+  await runSlash('/config agents-offload classes "small, medium"')
+  await runSlash("/config agents-offload max 2")
+  await runSlash("/config agents-offload cap 5.5")
   assert.deepEqual(sets, [
     ["agents.offload_without_asking", "true"],
-    ["agents.offload_classes", "small,medium"],
+    ["agents.offload_classes", "small, medium"],
     ["agents.offload_max_machines", "2"],
     ["agents.offload_daily_cap_micros", "5500000"],
   ])
-  assert.match(notices.at(-1) ?? "", /Offload and rent without asking: Within budget \(allowed sizes: small, medium; at most 2 at the same time; at most 5.5 per day/)
+  assert.match(notices.at(-1) ?? "", /Offload and rent without asking: Within budget \(allowed sizes: small, medium; at most 2 at the same time; new rentals require approval once daily spend reaches 5.5 in the account's currency\)/)
 
-  await run(["agents-offload", "classes", "smallest"])
-  await run(["agents-offload", "max", "default"])
-  await run(["agents-offload", "cap", "none"])
-  await run(["agents-offload", "ask"])
+  await runSlash("/config agents-offload classes smallest")
+  await runSlash("/config agents-offload max default")
+  await runSlash("/config agents-offload cap none")
+  await runSlash("/config agents-offload ask")
   assert.deepEqual(unsets, [
     "agents.offload_classes",
     "agents.offload_max_machines",
     "agents.offload_daily_cap_micros",
   ])
-  assert.match(notices.at(-1) ?? "", /Offload and rent without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily cap\)/)
+  assert.match(notices.at(-1) ?? "", /Offload and rent without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
 
-  await run(["agents-offload", "bogus"])
+  await runSlash("/config agents-offload bogus")
   assert.match(errors.at(-1) ?? "", /usage: \/config agents-offload \[budget\|ask\|on\|off/)
 })
