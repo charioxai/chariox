@@ -901,9 +901,9 @@ pub(crate) fn handing_over() -> bool {
 /// sent it wants the process to end, so the reload is dropped and the kernel stops as for any
 /// stop. Nothing replaces the program; a supervisor starts the installed one again.
 pub(crate) fn reload_becomes_stop(signal: &str) {
-    let Some(prepared) = lock(&PREPARED).take() else {
-        return;
-    };
+    // Apart from the prepared swap: once `replace_program` took it to write the final handover,
+    // this is what keeps the program from being replaced.
+    STOP_INSTEAD.store(true, std::sync::atomic::Ordering::SeqCst);
     let message = format!(
         "kernel hot reload became a stop: {signal} arrived while it was handing over; the kernel exits within the stop budget"
     );
@@ -914,9 +914,14 @@ pub(crate) fn reload_becomes_stop(signal: &str) {
         serde_json::json!({ "signal": signal }),
     );
     crate::shutdown::reload_becomes_stop();
-    // Its terminals and stopped kernel state end as on a stop; their drops may block, so off this task.
-    std::thread::spawn(move || drop(prepared));
+    if let Some(prepared) = lock(&PREPARED).take() {
+        // Its terminals and stopped kernel state end as on a stop; their drops may block, so off this task.
+        std::thread::spawn(move || drop(prepared));
+    }
 }
+
+/// A stop signal arrived during the hot reload's handover: the program is not replaced.
+static STOP_INSTEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A prepared hot reload (with nothing to hand over) until dropped.
 #[cfg(test)]
@@ -1816,7 +1821,7 @@ async fn prepare(
 
 /// After the kernel stopped for a prepared hot reload: replaces this program
 /// with the installed one, handing over the terminals. Returns `None` when no
-/// hot reload was prepared, or why the new program could not start.
+/// hot reload was prepared or a stop signal ended it, or why the new program could not start.
 pub fn finish() -> Option<String> {
     let error = replace_program()?;
     // Nothing took over the jobs workloads left running: it was a restart.
@@ -1877,6 +1882,17 @@ fn replace_program() -> Option<String> {
             "provider_runs": prepared.handover.providers.len(),
         }),
     );
+    if STOP_INSTEAD.load(std::sync::atomic::Ordering::SeqCst) {
+        // A stop arrived while the handover was written. The stop budget already runs, so what the
+        // handover holds ends here as on a stop, and what it released as after a failed exec.
+        let _ = std::fs::remove_file(&prepared.path);
+        if let Some(path) = &token_file {
+            let _ = std::fs::remove_file(path);
+        }
+        drop(prepared);
+        crate::runtime::process_resources::end_owner(None, None);
+        return None;
+    }
     let kept: Vec<u32> = prepared
         .handover
         .terminals
@@ -2573,5 +2589,93 @@ mod tests {
         let json = serde_json::to_string(&handover).unwrap();
         assert!(json.contains("\"vault_fd\":9"));
         assert!(!json.contains("key"));
+    }
+
+    /// The program a reload in these tests would replace the test with: it only says so.
+    fn start_a_program_that_reports_it_replaced_the_kernel() {
+        let _ = START.set(Start {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo the-program-was-replaced >&2; exit 3".into(),
+            ],
+            env: Vec::new(),
+        });
+    }
+
+    /// Runs `name` alone in a child process with `child` set, for a test that ends its process.
+    fn run_child(name: &str, child: &str) -> (std::process::Output, String) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.split_once("::").unwrap().1, "--exact", "--nocapture"])
+            .env(child, "1")
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output, diagnostic)
+    }
+
+    #[test]
+    fn a_stop_signal_while_the_final_handover_is_written_ends_the_reload_within_the_stop_budget() {
+        const CHILD: &str = "CHARIOX_RELOAD_HANDOVER_WRITE_STOP_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_stop_signal_while_the_final_handover_is_written_ends_the_reload_within_the_stop_budget"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            use std::os::unix::ffi::OsStrExt as _;
+            let _watchdog = crate::shutdown::ShutdownWatchdog::install().unwrap();
+            start_a_program_that_reports_it_replaced_the_kernel();
+            // The handover write waits for a reader that never comes, as on a stalled filesystem.
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("handover.json");
+            let partial =
+                std::ffi::CString::new(path.with_extension("partial").as_os_str().as_bytes())
+                    .unwrap();
+            assert_eq!(unsafe { libc::mkfifo(partial.as_ptr(), 0o600) }, 0);
+            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path));
+            crate::shutdown::begin_hot_reload();
+            let writing = std::thread::spawn(replace_program);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!writing.is_finished(), "the handover write did not wait");
+            eprintln!("stop-requested");
+            reload_becomes_stop("SIGTERM");
+            std::thread::sleep(Duration::from_secs(30));
+            panic!("the stop did not end the hot reload");
+        }
+        let started = Instant::now();
+        let (output, diagnostic) = run_child(name, CHILD);
+        assert!(output.status.success(), "{diagnostic}");
+        assert!(started.elapsed() < Duration::from_secs(25), "{diagnostic}");
+        let stop = diagnostic.find("stop-requested").expect(&diagnostic);
+        assert!(diagnostic[stop..].contains("abandoning"), "{diagnostic}");
+        assert!(diagnostic.contains("exiting 0"), "{diagnostic}");
+    }
+
+    #[test]
+    fn a_stop_signal_that_arrived_during_the_final_handover_write_keeps_the_program() {
+        const CHILD: &str = "CHARIOX_RELOAD_STOP_BEFORE_EXEC_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_stop_signal_that_arrived_during_the_final_handover_write_keeps_the_program"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            start_a_program_that_reports_it_replaced_the_kernel();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("handover.json");
+            *lock(&PREPARED) = Some(Prepared::new(Vec::new(), path.clone()));
+            // `replace_program` already holds the swap, as during its handover write.
+            let prepared = lock(&PREPARED).take();
+            reload_becomes_stop("SIGTERM");
+            *lock(&PREPARED) = prepared;
+            assert_eq!(replace_program(), None);
+            assert!(!path.exists(), "the dropped handover was left behind");
+            return;
+        }
+        let (output, diagnostic) = run_child(name, CHILD);
+        assert!(output.status.success(), "{diagnostic}");
+        assert!(
+            !diagnostic.contains("the-program-was-replaced"),
+            "{diagnostic}"
+        );
     }
 }
