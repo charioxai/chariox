@@ -191,21 +191,27 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
     // A held launch has no output yet; its reason is in the target's command
     // list. Asked only until the command is seen to start, one lookup at a
     // time, and beside the read loop: a stalled lookup or a backpressured
-    // stderr must not stop reading output or renewing the reader lease.
+    // stderr must not stop reading output or renewing the reader lease. The
+    // lookup runs apart from the notice write, so `held` stays current while
+    // a notice waits; at most one notice write is in flight.
     let started = false
     let held: LaunchWait | undefined
+    let shown: LaunchWait["reason"] | undefined
+    let looking: Promise<void> | undefined
     let noticing: Promise<void> | undefined
     let noticeFailure: unknown
-    const noticeHold = async () => {
+    const lookUpHold = async () => {
       const listed = await recoveryRead(request({ operation: "exec_list" }), commandDeadline - Date.now(), undefined, stopOutput.signal).catch(() => undefined)
       if (listed?.result !== "exec_listed") return
       const state = listed.execs.find(exec => exec.exec_id === execId)?.state
       if (!state || started) return
       if (state.kind !== "queued") { started = true; return }
-      const shown = held?.reason
       held = state.wait
-      if (shown === held.reason) return
-      await write(io.stderr, Buffer.from(`chariox: the command is waiting to start for ${waitWords(held)} on its kernel; it starts by itself when there is room, or Start now in Machines runs it at once.\n`), stopOutput.signal)
+      if (noticing || shown === held.reason) return
+      shown = held.reason
+      noticing = write(io.stderr, Buffer.from(`chariox: the command is waiting to start for ${waitWords(held)} on its kernel; it starts by itself when there is room, or Start now in Machines runs it at once.\n`), stopOutput.signal)
+        .catch(error => { if (!stopped) noticeFailure = error })
+        .finally(() => { noticing = undefined })
     }
     const reading = (async () => {
       for (;;) {
@@ -239,10 +245,10 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
         if (output.next_cursor !== cursor) throw new Error("kernel returned an unexpected exec cursor")
         if (output.outcome) return output.outcome
         if (output.chunks.length > 0) started = true
-        else if (!started && !noticing) {
-          noticing = noticeHold()
+        else if (!started && !looking) {
+          looking = lookUpHold()
             .catch(error => { if (!stopped) noticeFailure = error })
-            .finally(() => { noticing = undefined })
+            .finally(() => { looking = undefined })
         }
       }
     })()
