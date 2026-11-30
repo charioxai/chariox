@@ -118,9 +118,8 @@ async fn a_turn_ending_while_a_reload_holds_admission_keeps_the_queued_prompt() 
     assert!(!crate::hot_reload::held_for_reload_for_tests().contains(&held));
 }
 
-/// A queued prompt promoted on the deferred path, whose submit a reload's closed admission
-/// refused: still the agent's active turn, held for the reload's outcome.
-struct RefusedByAReload {
+/// A queued prompt promoted on the deferred path, its submit not started yet.
+struct PromotedPrompt {
     _worktree: crate::test_support::TestWorktree,
     config: crate::config::DaemonConfig,
     runtime: super::KernelRuntimeState,
@@ -128,10 +127,10 @@ struct RefusedByAReload {
     agent_id: String,
     provider_run_id: String,
     queued: crate::session::PromptQueueItem,
-    reload: crate::hot_reload::ReloadAdmissionClosedForTests,
+    dispatch: crate::app::KernelPromptDispatch,
 }
 
-impl RefusedByAReload {
+impl PromotedPrompt {
     fn active_prompt(&self) -> Option<crate::session::PromptQueueItem> {
         active_prompt(&self.runtime, &self.session_id, &self.agent_id)
     }
@@ -153,10 +152,8 @@ fn active_prompt(
 }
 
 /// The deferred path: a queued prompt carrying inbox wakes is promoted on a structured run and
-/// submitted after the completion returns, without the admission it was promoted under. A reload
-/// that closes admission in between refuses the submit, and the settlement fails the dispatch as
-/// it does after any deferred submit.
-async fn a_promoted_prompt_whose_submit_a_reload_refused(name: &str) -> RefusedByAReload {
+/// submitted after the completion returns, without the admission it was promoted under.
+async fn a_promoted_prompt_with_its_submit_due(name: &str) -> PromotedPrompt {
     use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};
     use crate::session::{PromptQueueItem, PromptStatus, PromptSubmissionOutcome};
     let worktree = crate::test_support::TestWorktree::new(name);
@@ -262,19 +259,7 @@ async fn a_promoted_prompt_whose_submit_a_reload_refused(name: &str) -> RefusedB
         panic!("a prompt with inbox wakes is submitted after the completion returns");
     };
     assert_eq!(dispatch.prompt_id, queued.id());
-
-    // The reload closes admission between the promotion and the submit.
-    let reload = crate::hot_reload::ReloadAdmissionClosedForTests::new();
-    let refused = runtime
-        .enqueue_prompt_dispatch_after_liveness(&dispatch, &runtime.owned)
-        .await
-        .expect_err("the closed admission refuses the submit");
-    assert!(crate::hot_reload::refused_for_reload(&refused), "{refused}");
-    runtime
-        .fail_prompt_dispatch(dispatch, refused)
-        .await
-        .expect("the refused prompt is held");
-    RefusedByAReload {
+    PromotedPrompt {
         _worktree: worktree,
         config,
         runtime,
@@ -282,18 +267,37 @@ async fn a_promoted_prompt_whose_submit_a_reload_refused(name: &str) -> RefusedB
         agent_id: agent.id().to_string(),
         provider_run_id: provider_run.id().to_string(),
         queued,
-        reload,
+        dispatch,
     }
+}
+
+/// A reload closes admission between the promotion and the submit: it refuses the submit, and
+/// the settlement fails the dispatch as it does after any deferred submit.
+async fn refused_by_a_reload(
+    promoted: &PromotedPrompt,
+) -> crate::hot_reload::ReloadAdmissionClosedForTests {
+    let reload = crate::hot_reload::ReloadAdmissionClosedForTests::new();
+    let runtime = &promoted.runtime;
+    let refused = runtime
+        .enqueue_prompt_dispatch_after_liveness(&promoted.dispatch, &runtime.owned)
+        .await
+        .expect_err("the closed admission refuses the submit");
+    assert!(crate::hot_reload::refused_for_reload(&refused), "{refused}");
+    runtime
+        .fail_prompt_dispatch(promoted.dispatch.clone(), refused)
+        .await
+        .expect("the refused prompt is held");
+    reload
 }
 
 /// The prompt stays the agent's active turn and is submitted when the reload opens admission
 /// again.
 #[tokio::test]
 async fn a_promoted_prompt_whose_submit_a_reload_refused_is_submitted_after_admission_reopens() {
-    let refused =
-        a_promoted_prompt_whose_submit_a_reload_refused("prompt-reload-refused-submit").await;
-    let queued_id = refused.queued.id().to_string();
-    let held_prompt = refused
+    let promoted = a_promoted_prompt_with_its_submit_due("prompt-reload-refused-submit").await;
+    let reload = refused_by_a_reload(&promoted).await;
+    let queued_id = promoted.queued.id().to_string();
+    let held_prompt = promoted
         .active_prompt()
         .expect("the promoted prompt is not cancelled");
     assert_eq!(held_prompt.id(), queued_id);
@@ -303,23 +307,40 @@ async fn a_promoted_prompt_whose_submit_a_reload_refused_is_submitted_after_admi
         "the provider never received it: a successor's restart recovery submits it"
     );
     let held = crate::hot_reload::HeldForReload {
-        session_id: refused.session_id.clone(),
-        agent_id: refused.agent_id.clone(),
+        session_id: promoted.session_id.clone(),
+        agent_id: promoted.agent_id.clone(),
         refused_prompt_id: Some(queued_id.clone()),
     };
     assert!(crate::hot_reload::held_for_reload_for_tests().contains(&held));
 
     // The reload opens admission again: the held prompt reaches the provider.
-    drop(refused.reload);
-    let runtime = &refused.runtime;
-    let submitted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    drop(reload);
+    let runtime = &promoted.runtime;
+    let submitted = submitted_job(runtime, &queued_id)
+        .await
+        .expect("the held prompt is submitted after admission reopens");
+    assert_eq!(submitted.provider_run_id, promoted.provider_run_id);
+    assert!(submitted.result.is_ok());
+    assert_eq!(
+        active_prompt(runtime, &promoted.session_id, &promoted.agent_id)
+            .map(|prompt| prompt.id().to_string()),
+        Some(queued_id)
+    );
+}
+
+/// The provider's finished submit of this prompt, within ten seconds.
+async fn submitted_job(
+    runtime: &super::KernelRuntimeState,
+    prompt_id: &str,
+) -> Result<crate::provider::FinishedProviderPromptSubmitJob, tokio::time::error::Elapsed> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if let Some(job) = runtime
                 .owned
                 .provider_store
                 .drain_finished_structured_prompt_submit_jobs()
                 .into_iter()
-                .find(|job| job.prompt_id == queued_id)
+                .find(|job| job.prompt_id == prompt_id)
             {
                 break job;
             }
@@ -327,34 +348,21 @@ async fn a_promoted_prompt_whose_submit_a_reload_refused_is_submitted_after_admi
         }
     })
     .await
-    .expect("the held prompt is submitted after admission reopens");
-    assert_eq!(submitted.provider_run_id, refused.provider_run_id);
-    assert!(submitted.result.is_ok());
-    assert_eq!(
-        active_prompt(runtime, &refused.session_id, &refused.agent_id)
-            .map(|prompt| prompt.id().to_string()),
-        Some(queued_id)
-    );
 }
 
-/// The reload commits instead: this kernel ends, the provider holds no turn to hand over, and the
-/// next kernel's restart recovery submits the person's message itself, not a continuation of a
-/// submit that never happened.
-#[tokio::test]
-async fn a_promoted_prompt_whose_submit_a_committed_reload_refused_reaches_the_next_kernel() {
-    let refused =
-        a_promoted_prompt_whose_submit_a_reload_refused("prompt-reload-committed-submit").await;
-    let RefusedByAReload {
+/// The reload committed: this kernel ends, the provider holds no turn to hand over, and the
+/// next kernel's restart recovery must submit the person's message itself, not a continuation
+/// of a submit that never happened.
+async fn assert_the_next_kernel_submits_the_message(promoted: PromotedPrompt) {
+    let PromotedPrompt {
         _worktree,
         config,
         runtime,
         session_id,
         agent_id,
         queued,
-        reload,
         ..
-    } = refused;
-    reload.commit();
+    } = promoted;
     drop(runtime);
     // The old kernel's tasks end before it lets go of the durable state.
     let mut starts = 0;
@@ -379,25 +387,67 @@ async fn a_promoted_prompt_whose_submit_a_committed_reload_refused_reaches_the_n
     assert_eq!(summary.uncertain_original_redispatched, 0, "{summary:?}");
     assert_eq!(summary.provider_continuations_dispatched, 0, "{summary:?}");
     assert_eq!(summary.failed_reconciliations, 0, "{summary:?}");
-    let submitted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let Some(job) = successor
-                .owned
-                .provider_store
-                .drain_finished_structured_prompt_submit_jobs()
-                .into_iter()
-                .find(|job| job.prompt_id == queued.id())
-            {
-                break job;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the next kernel submits the person's message");
+    let submitted = submitted_job(&successor, queued.id())
+        .await
+        .expect("the next kernel submits the person's message");
     assert!(submitted.result.is_ok(), "{:?}", submitted.result);
     let turn = active_prompt(&successor, &session_id, &agent_id)
         .expect("the person's message is the agent's turn");
     assert_eq!(turn.id(), queued.id());
     assert_eq!(turn.prompt(), "the message queued with a wake");
+}
+
+#[tokio::test]
+async fn a_promoted_prompt_whose_submit_a_committed_reload_refused_reaches_the_next_kernel() {
+    let promoted = a_promoted_prompt_with_its_submit_due("prompt-reload-committed-submit").await;
+    refused_by_a_reload(&promoted).await.commit();
+    assert_the_next_kernel_submits_the_message(promoted).await;
+}
+
+/// The reload commits while the submit is still preparing, before it reaches the provider's
+/// mailbox: the shutdown aborts the suspended dispatch, and nothing refused it.
+#[tokio::test]
+async fn a_reload_committing_while_a_promoted_prompt_prepares_its_submit_leaves_it_to_the_next_kernel(
+) {
+    let promoted = a_promoted_prompt_with_its_submit_due("prompt-reload-preparing-submit").await;
+    // The submit's preparation waits on the Room's secret barrier, its last await before the
+    // mailbox. Every waiter holds the barrier, so its count shows the dispatch suspended there.
+    let barrier = promoted
+        .runtime
+        .owned
+        .room_secret_observations
+        .barrier(&promoted.session_id)
+        .expect("the Room barrier exists");
+    let held_barrier = barrier.clone().write_owned().await;
+    let holders = Arc::strong_count(&barrier);
+    let dispatching = {
+        let runtime = promoted.runtime.clone();
+        let dispatch = promoted.dispatch.clone();
+        tokio::spawn(async move {
+            runtime
+                .enqueue_prompt_dispatch_after_liveness(&dispatch, &runtime.owned)
+                .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while Arc::strong_count(&barrier) == holders {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the submit suspends in its preparation");
+
+    // The reload finds no busy run and commits; the shutdown aborts the suspended dispatch.
+    crate::hot_reload::ReloadAdmissionClosedForTests::new().commit();
+    dispatching.abort();
+    assert!(dispatching.await.is_err_and(|error| error.is_cancelled()));
+    drop(held_barrier);
+    assert_eq!(
+        promoted
+            .active_prompt()
+            .and_then(|prompt| prompt.durable_delivery_phase()),
+        Some(crate::session::DurablePromptDeliveryPhase::Accepted),
+        "the provider never received it"
+    );
+    assert_the_next_kernel_submits_the_message(promoted).await;
 }

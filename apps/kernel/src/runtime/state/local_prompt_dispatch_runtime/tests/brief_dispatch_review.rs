@@ -566,6 +566,7 @@ async fn explicit_handoff_rebuilds_after_room_policy_changed_after_capture() {
             Some(handoff),
             "",
             crate::runtime::state::structured_prompt_dispatch::SteerReceipt::Ignored,
+            false,
         )
         .await;
     result.unwrap();

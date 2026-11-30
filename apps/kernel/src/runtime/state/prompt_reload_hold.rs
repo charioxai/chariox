@@ -67,23 +67,14 @@ impl KernelRuntimeState {
     }
 
     /// A promoted prompt whose submit the reload refused stays the agent's active turn:
-    /// cancelling it would lose the person's message. The provider never received it, so its
-    /// delivery goes back to Accepted before the hold: a successor kernel's restart recovery
-    /// then submits this prompt, where Dispatching would read as a submit that may have
-    /// landed and send a continuation instead. This kernel submits it when the reload opens
+    /// cancelling it would lose the person's message. The refusal comes before the submit's
+    /// pre-send mark, which shares its admission, so the prompt is still Accepted: a successor
+    /// kernel's restart recovery submits it, or this kernel does when the reload opens
     /// admission again.
     pub(super) fn hold_prompt_refused_for_reload(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
-    ) -> Result<(), DaemonError> {
-        self.owned.mark_active_prompt_delivery(
-            &dispatch.session_id,
-            &dispatch.agent_id,
-            &dispatch.prompt_id,
-            crate::session::DurablePromptDeliveryPhase::Accepted,
-            Some(dispatch.provider_run_id.clone()),
-            None,
-        )?;
+    ) {
         crate::logging::info_with_fields(
             "daemon.prompt_queue",
             "prompt held for a planned reload instead of failing",
@@ -99,7 +90,6 @@ impl KernelRuntimeState {
             agent_id: dispatch.agent_id.clone(),
             refused_prompt_id: Some(dispatch.prompt_id.clone()),
         });
-        Ok(())
     }
 }
 

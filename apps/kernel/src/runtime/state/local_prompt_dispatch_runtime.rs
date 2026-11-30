@@ -516,14 +516,21 @@ impl KernelRuntimeState {
         if !dispatch.steering {
             let provider_run = owned
                 .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
-            owned.mark_active_prompt_delivery(
-                &dispatch.session_id,
-                &dispatch.agent_id,
-                &dispatch.prompt_id,
-                crate::session::DurablePromptDeliveryPhase::Dispatching,
-                Some(dispatch.provider_run_id.clone()),
-                provider_run.provider_session_id().map(str::to_string),
-            )?;
+            // A structured submit crosses into Dispatching where it enters the provider's
+            // mailbox, after its awaited preparation (row 741).
+            if !owned
+                .provider_store
+                .run_uses_structured_prompt_io(&provider_run)
+            {
+                owned.mark_active_prompt_delivery(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.prompt_id,
+                    crate::session::DurablePromptDeliveryPhase::Dispatching,
+                    Some(dispatch.provider_run_id.clone()),
+                    provider_run.provider_session_id().map(str::to_string),
+                )?;
+            }
         }
         let internal_recovery =
             is_internal_recovery_prompt_attachment(&dispatch.source_attachment_id);
@@ -621,6 +628,7 @@ impl KernelRuntimeState {
                     handoff,
                     &hidden_system_context,
                     receipt_policy,
+                    !dispatch.steering,
                 )
                 .await
                 .map(|submitted| {
@@ -1037,7 +1045,8 @@ impl KernelRuntimeState {
             && !dispatch.steering
             && crate::hot_reload::refused_for_reload(&error)
         {
-            return self.hold_prompt_refused_for_reload(&dispatch);
+            self.hold_prompt_refused_for_reload(&dispatch);
+            return Ok(());
         }
         if dispatch_owns_active_prompt
             && matches!(&error, DaemonError::ProviderProtocol { message, .. }
