@@ -167,7 +167,10 @@ async fn reconcile_running_terminal_provider_auth(
             .is_err()
         {
             let _ = runtime_state
-                .with_app_side_effect(|app| app.pty_mut().remove_process(&record.login_id))
+                .retry_process_retirement({
+                    let login_id = record.login_id.clone();
+                    move |app| app.pty_mut().remove_process(&login_id)
+                })
                 .await;
             runtime_state.provider_login_process_store().set_state(
                 owner_user_id,
@@ -430,7 +433,10 @@ pub(crate) async fn execute_get_provider_login_status_request(
             }
         } else {
             let _ = runtime_state
-                .with_app_side_effect(|app| app.pty_mut().remove_process(&request.login_id))
+                .retry_process_retirement({
+                    let login_id = request.login_id.clone();
+                    move |app| app.pty_mut().remove_process(&login_id)
+                })
                 .await;
         }
         runtime_state.provider_login_process_store().append_note(
@@ -732,7 +738,10 @@ pub(crate) async fn execute_get_provider_login_status_request(
                 .await;
         }
         let _ = runtime_state
-            .with_app_side_effect(|app| app.pty_mut().remove_process(&request.login_id))
+            .retry_process_retirement({
+                let login_id = request.login_id.clone();
+                move |app| app.pty_mut().remove_process(&login_id)
+            })
             .await;
     }
     Ok(LocalDaemonResponse::ProviderLoginStatus { login: status })
@@ -938,7 +947,10 @@ pub(crate) async fn execute_cancel_provider_login_request(
         .await?;
     } else {
         let _ = runtime_state
-            .with_app_side_effect(|app| app.pty_mut().remove_process(&request.login_id))
+            .retry_process_retirement({
+                let login_id = request.login_id.clone();
+                move |app| app.pty_mut().remove_process(&login_id)
+            })
             .await?;
     }
     let login = runtime_state.provider_login_process_store().set_state(
