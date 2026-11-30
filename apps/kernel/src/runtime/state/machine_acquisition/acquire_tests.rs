@@ -276,3 +276,342 @@ async fn an_unknown_allocation_is_refused_in_plain_words() {
         assert!(!error.contains("cloud relay request"), "{error}");
     }
 }
+
+/// Configures an encrypted locked Vault holding one authenticated managed Claude login on `state`
+/// so `Acquire` triggers the real Room Vault unlock card during preflight.
+fn configure_locked_vault_login(state: &KernelRuntimeState, root: &std::path::Path) -> (std::path::PathBuf, String) {
+    const VAULT_PASS: &str = "acquire-vault-test-pass";
+    let vault_path = root.join("acquire-test.vault");
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.unlock_policy =
+        crate::config::CredentialVaultUnlockPolicy::Always;
+    config.user_config.credential_vault.path = vault_path.display().to_string();
+    state.owned.config_projection.update(config.clone());
+
+    let registry = state.provider_account_profile_registry();
+    let profile = registry
+        .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "claude", "Vaulted Claude")
+        .expect("create managed profile");
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        VAULT_PASS,
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("create & unlock vault");
+    crate::provider::store_provider_account_credential(
+        &config,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "claude",
+        &profile.profile_id,
+        "FAKE-acquire-vault-token-0123456789",
+        false,
+    )
+    .expect("store vault login");
+    crate::test_support::authenticate_provider_account(
+        &registry,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "claude",
+        &profile.profile_id,
+    )
+    .expect("authenticate profile");
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("lock vault");
+    crate::secret::clear_vault_secret_process_cache().expect("clear secret cache");
+    (vault_path, VAULT_PASS.to_string())
+}
+
+async fn wait_for_vault_unlock_card(
+    state: &KernelRuntimeState,
+    session_id: &str,
+    agent_id: &str,
+) -> crate::session::RuntimeInteraction {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(card) = state
+                .owned
+                .session_store
+                .get_session(session_id)
+                .ok()
+                .and_then(|s| s.active_interaction_for_agent(agent_id).cloned())
+                .filter(|card| card.title() == Some("Unlock Chariox Vault"))
+            {
+                break card;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Room Vault unlock card")
+}
+
+#[tokio::test]
+async fn grant_revoked_while_vault_preflight_waits_refuses_before_posting_and_withdraws_slot() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = Some(true);
+    config.user_config.agents.offload_max_machines = Some(1);
+    state.owned.config_projection.update(config);
+
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let session_id = runs[0].session_id().to_string();
+    let agent_id = runs[0].agent_instance_id().unwrap().to_string();
+    let grant = state.insert_access_grant_for_test(&session_id);
+
+    let request = rent("req-revoke-during-vault", Some("small"), Some("south"));
+    let mut command = rental_command(&request, Some(&grant));
+    command.session_id = Some(session_id.clone());
+    command.agent_id = Some(agent_id.clone());
+
+    let asking = state.clone();
+    let task = tokio::spawn(async move {
+        let router = asking.job_router.as_ref().unwrap();
+        crate::runtime::control_plane::execute_acquire(
+            &asking.owned.config_projection.snapshot(),
+            &asking,
+            &command,
+            router.kernel_gateway(),
+            &request,
+        )
+        .await
+    });
+
+    let card = wait_for_vault_unlock_card(&state, &session_id, &agent_id).await;
+    // Revoke the agent's access grant while the Vault unlock card is open.
+    state
+        .revoke_kernel_access(Some("local"), Some(&grant), &state.kernel_owner_user_id())
+        .expect("revoke grant");
+    // Now answer the Vault card so preflight resumes.
+    state
+        .resolve_terminal_runtime_interaction(
+            &session_id,
+            card.id(),
+            "unlock_once",
+            Some(&vault_pass),
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+        )
+        .await
+        .expect("unlock card resolved");
+
+    task.await
+        .unwrap()
+        .expect_err("revoked grant must be refused before posting the billable Cloud acquire");
+    assert!(
+        service.acquires.lock().unwrap().is_empty(),
+        "billable Cloud acquire must never be posted after grant revocation during Vault wait"
+    );
+    // The without-asking slot (max=1) must have been withdrawn so a fresh authorized request can use it.
+    assert!(
+        state
+            .owned
+            .durable_state_store
+            .acquired_machines(0)
+            .unwrap()
+            .is_empty(),
+        "unsent without-asking admission slot must be withdrawn on post-preflight authority refusal"
+    );
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
+}
+
+#[tokio::test]
+async fn dropping_acquire_future_while_vault_preflight_waits_withdraws_without_asking_slot() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = Some(true);
+    config.user_config.agents.offload_max_machines = Some(1);
+    state.owned.config_projection.update(config);
+
+    let (vault_path, _vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let session_id = runs[0].session_id().to_string();
+    let agent_id = runs[0].agent_instance_id().unwrap().to_string();
+    let grant = state.insert_access_grant_for_test(&session_id);
+
+    let request = rent("req-drop-during-vault", Some("small"), Some("south"));
+    let mut command = rental_command(&request, Some(&grant));
+    command.session_id = Some(session_id.clone());
+    command.agent_id = Some(agent_id.clone());
+
+    let asking = state.clone();
+    let task = tokio::spawn(async move {
+        let router = asking.job_router.as_ref().unwrap();
+        crate::runtime::control_plane::execute_acquire(
+            &asking.owned.config_projection.snapshot(),
+            &asking,
+            &command,
+            router.kernel_gateway(),
+            &request,
+        )
+        .await
+    });
+
+    let _card = wait_for_vault_unlock_card(&state, &session_id, &agent_id).await;
+    assert_eq!(
+        state
+            .owned
+            .durable_state_store
+            .acquired_machines(0)
+            .unwrap()
+            .len(),
+        1,
+        "without-asking admission holds its slot while preflight waits"
+    );
+    // Cancel / drop the acquire future before it posts to Cloud.
+    task.abort();
+    let _ = task.await;
+
+    assert!(service.acquires.lock().unwrap().is_empty());
+    assert!(
+        state
+            .owned
+            .durable_state_store
+            .acquired_machines(0)
+            .unwrap()
+            .is_empty(),
+        "dropping the unsent acquire future must withdraw its without-asking slot via drop guard"
+    );
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
+}
+
+#[tokio::test]
+async fn accepted_acquire_replay_succeeds_even_after_vault_locks_following_lost_response() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    service
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(super::tool_tests::Answer::LoseResponse);
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    // Unlock the Vault for the initial rental attempt so preflight passes.
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("unlock vault for initial attempt");
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let session_id = runs[0].session_id().to_string();
+    let grant = state.insert_access_grant_for_test(&session_id);
+
+    // 1. First acquire reaches Cloud (which accepts & bills allocation-1) then loses the response.
+    let request = rent("req-lost-then-locked", Some("small"), Some("south"));
+    let mut command = rental_command(&request, Some(&grant));
+    command.session_id = Some(session_id.clone());
+    let router = state.job_router.as_ref().unwrap();
+    crate::runtime::control_plane::execute_acquire(
+        &state.owned.config_projection.snapshot(),
+        &state,
+        &command,
+        router.kernel_gateway(),
+        &request,
+    )
+    .await
+    .expect_err("lost HTTP response returns an uncertain error");
+    assert_eq!(service.acquires.lock().unwrap().len(), 1);
+
+    // 2. Owner now locks their Vault (and even signs into a non-portable situation) with no Room
+    // on the retry command — the accepted request_id replay must still return allocation-1.
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("lock vault before replay");
+    crate::secret::clear_vault_secret_process_cache().expect("clear cache");
+    let replayed = acquisition(&state, request, Some(&grant))
+        .await
+        .expect("replaying an accepted request_id must not fail local portability/Vault preflight");
+    assert_eq!(allocation_ref(&replayed), "allocation-1");
+}
+
+#[tokio::test]
+async fn acquire_from_room_drives_vault_unlock_card_and_exports_with_room_carry_hold() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let session_id = runs[0].session_id().to_string();
+    let agent_id = runs[0].agent_instance_id().unwrap().to_string();
+    let grant = state.insert_access_grant_for_test(&session_id);
+
+    let request = rent("req-room-unlock-export", Some("small"), Some("south"));
+    let mut command = rental_command(&request, Some(&grant));
+    command.session_id = Some(session_id.clone());
+    command.agent_id = Some(agent_id.clone());
+
+    let asking = state.clone();
+    let task = tokio::spawn(async move {
+        let router = asking.job_router.as_ref().unwrap();
+        match crate::runtime::control_plane::execute_acquire(
+            &asking.owned.config_projection.snapshot(),
+            &asking,
+            &command,
+            router.kernel_gateway(),
+            &request,
+        )
+        .await?
+        {
+            LocalDaemonResponse::MachineAcquisition { result } => Ok::<_, DaemonError>(result),
+            other => panic!("unexpected {other:?}"),
+        }
+    });
+
+    // Wait for the real Room Vault unlock card and answer it with the passphrase.
+    let card = wait_for_vault_unlock_card(&state, &session_id, &agent_id).await;
+    assert!(
+        service.acquires.lock().unwrap().is_empty(),
+        "Cloud acquire must not be posted before the Room Vault unlock card is answered"
+    );
+    state
+        .resolve_terminal_runtime_interaction(
+            &session_id,
+            card.id(),
+            "unlock_once",
+            Some(&vault_pass),
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+        )
+        .await
+        .expect("resolve Room unlock card");
+
+    let acquired = task.await.unwrap().expect("acquire succeeds after Room unlock");
+    let alloc = allocation_ref(&acquired);
+    assert_eq!(alloc, "allocation-1");
+
+    // Verify durable install binding recorded the Room + launch_id and export consumes the Room's carry hold.
+    let binding = state
+        .agent_install_binding(&alloc)
+        .expect("durable install binding recorded for acquired allocation");
+    let expected_launch_id = format!(
+        "agent-acquire:{}",
+        service.acquires.lock().unwrap()[0]["request_id"]
+            .as_str()
+            .expect("captured acquire request_id")
+    );
+    assert_eq!(binding.context.session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(
+        binding.context.launch_id.as_deref(),
+        Some(expected_launch_id.as_str())
+    );
+    let guard = state
+        .vault_for_login_export(
+            binding.context.session_id.as_deref(),
+            binding.context.launch_id.as_deref(),
+        )
+        .await
+        .expect("export takes the carry hold unlocked by the Room interaction");
+    assert!(guard.still_unlocked());
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
+}

@@ -67,6 +67,37 @@ pub(crate) async fn execute_acquire(
     Ok(LocalDaemonResponse::MachineAcquisition { result })
 }
 
+struct PendingAcquisitionHold<'a> {
+    state: &'a KernelRuntimeState,
+    hold: Option<crate::runtime::state::AcquisitionHold>,
+}
+
+impl<'a> PendingAcquisitionHold<'a> {
+    fn new(state: &'a KernelRuntimeState) -> Self {
+        Self { state, hold: None }
+    }
+
+    fn set(&mut self, hold: crate::runtime::state::AcquisitionHold) {
+        self.hold = Some(hold);
+    }
+
+    fn is_replay(&self) -> bool {
+        self.hold.as_ref().is_some_and(|hold| hold.is_replay())
+    }
+
+    fn take(&mut self) -> Option<crate::runtime::state::AcquisitionHold> {
+        self.hold.take()
+    }
+}
+
+impl Drop for PendingAcquisitionHold<'_> {
+    fn drop(&mut self) {
+        if let Some(hold) = self.hold.take() {
+            self.state.withdraw_acquisition(hold);
+        }
+    }
+}
+
 pub(crate) async fn execute(
     config: &DaemonConfig,
     state: &KernelRuntimeState,
@@ -109,8 +140,34 @@ pub(crate) async fn execute(
             ))
         };
     };
-    let mut acquisition_hold = None;
+    let mut acquisition_hold = PendingAcquisitionHold::new(state);
     let mut approval_guard = None;
+    let mut prior_acquire: Option<crate::runtime::state::agent_install::PriorAgentAcquireAttempt> =
+        None;
+    let check_still_allowed = |req: &ControlPlaneRequest| -> Result<(), DaemonError> {
+        if let Some(grant) = &grant {
+            state.authorize_external_request(grant, &request_shape)?;
+        } else if let Some(reach) = command.reach_caller_id() {
+            state.authorize_gateway_request(&reach, &request_shape)?;
+        }
+        if let (ControlPlaneRequest::AcquireJob { job_ref, .. }, Some(job_id)) =
+            (req, command.caller.caller_id.strip_prefix("job:"))
+        {
+            let (room, agent, owner) = state.job_acquisition_subject(job_id)?;
+            if job_ref != job_id
+                || command.session_id.as_deref() != Some(room.as_str())
+                || command.agent_id.as_deref() != Some(agent.as_str())
+                || command.caller.metaagent_id.as_deref() != Some(agent.as_str())
+                || command.caller.user_id.as_deref() != Some(owner.as_str())
+            {
+                return Err(unavailable(
+                    "control_plane_binding_invalid",
+                    "The accepted job no longer matches its Room, agent and owner",
+                ));
+            }
+        }
+        Ok(())
+    };
     if matches!(
         request,
         ControlPlaneRequest::Acquire { .. } | ControlPlaneRequest::AcquireJob { .. }
@@ -167,6 +224,7 @@ pub(crate) async fn execute(
         approval_guard = state.machine_approval_guard(command, request);
         // The approved request goes again as the approved one, and the service refuses it unless
         // it holds that request.
+        let is_approval_replay = matches!(&approval, crate::runtime::state::Approval::Replay { .. });
         if let crate::runtime::state::Approval::Replay {
             capability_revision,
         } = &approval
@@ -174,44 +232,31 @@ pub(crate) async fn execute(
             replayed = request.with_capability_revision(capability_revision);
             request = &replayed;
         }
-        let still_allowed = (|| {
-            if let Some(grant) = &grant {
-                state.authorize_external_request(grant, &request_shape)?;
-            } else if let Some(reach) = command.reach_caller_id() {
-                state.authorize_gateway_request(&reach, &request_shape)?;
-            }
-            if let (ControlPlaneRequest::AcquireJob { job_ref, .. }, Some(job_id)) =
-                (request, command.caller.caller_id.strip_prefix("job:"))
-            {
-                let (room, agent, owner) = state.job_acquisition_subject(job_id)?;
-                if job_ref != job_id
-                    || command.session_id.as_deref() != Some(room.as_str())
-                    || command.agent_id.as_deref() != Some(agent.as_str())
-                    || command.caller.metaagent_id.as_deref() != Some(agent.as_str())
-                    || command.caller.user_id.as_deref() != Some(owner.as_str())
-                {
-                    return Err(unavailable(
-                        "control_plane_binding_invalid",
-                        "The accepted job no longer matches its Room, agent and owner",
-                    ));
-                }
-            }
-            Ok(())
-        })();
         if let crate::runtime::state::Approval::WithoutAsking(hold) = approval {
-            if let Err(error) = still_allowed {
-                state.withdraw_acquisition(hold);
-                return Err(error);
-            }
-            acquisition_hold = Some(hold);
+            acquisition_hold.set(hold);
         }
-        still_allowed?;
-        // Row 582: bind portability preflight and any Vault unlock interaction to this acquisition
+        check_still_allowed(request)?;
+        // Row 582: bind portability preflight and any Vault unlock interaction to a NEW acquisition
         // BEFORE paying for the machine, so non-portable logins or a closed Vault refuse up front
         // and carry the exact acquiring Room + launch_id into the automatic login transfer.
-        if let ControlPlaneRequest::Acquire { request_id, .. } = request {
-            let launch_id = format!("agent-acquire:{request_id}");
-            let preflight =
+        // Already-sent/accepted `request_id` replays bypass new-rental portability preflight so a
+        // lost response followed by locking the Vault or adding a non-portable profile still
+        // returns the billing machine.
+        if let ControlPlaneRequest::Acquire {
+            request_id,
+            class_id,
+            region,
+            ..
+        } = request
+        {
+            prior_acquire = state.prior_agent_acquire_attempt(request_id);
+            let is_replay =
+                is_approval_replay || acquisition_hold.is_replay() || prior_acquire.is_some();
+            let launch_id = prior_acquire
+                .as_ref()
+                .map(|attempt| attempt.launch_id.clone())
+                .unwrap_or_else(|| format!("agent-acquire:{request_id}"));
+            if !is_replay {
                 crate::runtime::provider_account_portability::execute_authorized_preflight(
                     state,
                     config,
@@ -221,15 +266,22 @@ pub(crate) async fn execute(
                         provider_accounts: crate::local::ProviderAccountTransferSelection::All,
                         kernel_context:
                             crate::managed_context::package::ManagedContextKernelSelection::Empty,
-                        launch_id: Some(launch_id),
+                        launch_id: Some(launch_id.clone()),
                     },
                 )
-                .await;
-            if let Err(error) = preflight {
-                if let Some(hold) = acquisition_hold.take() {
-                    state.withdraw_acquisition(hold);
-                }
-                return Err(error);
+                .await?;
+                // Recheck grant / Reach authorization immediately before posting the billable
+                // Cloud request in case authority was revoked while the Vault unlock card waited.
+                check_still_allowed(request)?;
+            }
+            if prior_acquire.is_none() {
+                state.record_agent_acquire_posting(
+                    request_id,
+                    command.session_id.as_deref(),
+                    &launch_id,
+                    class_id.as_deref(),
+                    region.as_deref(),
+                );
             }
         }
     }
@@ -241,7 +293,7 @@ pub(crate) async fn execute(
         "/control-plane",
         cloud_request_body(&profile.account_id, credential, request),
     );
-    let sent = match acquisition_hold {
+    let sent = match acquisition_hold.take() {
         // The service's answer settles the admitted request even when its caller is cancelled.
         Some(hold) => {
             let state = state.clone();
@@ -254,6 +306,11 @@ pub(crate) async fn execute(
         }
         None => send.await,
     };
+    if let (ControlPlaneRequest::Acquire { request_id, .. }, Err(error)) = (request, &sent) {
+        if crate::runtime::cloud_api_client::cloud_error_is_refusal(error) {
+            state.record_agent_acquire_refused(request_id);
+        }
+    }
     // The owner's approved request has reached the service, whatever it answered.
     state.machine_approval_sent(command, request);
     if let Ok(ControlPlaneResponse::Machine {
@@ -314,11 +371,20 @@ pub(crate) async fn execute(
             },
             ControlPlaneRequest::Acquire { request_id, .. },
         ) if purpose.as_deref() != Some("offload_job") => {
+            state.record_agent_acquire_accepted(request_id, allocation_ref);
+            let session_id = command
+                .session_id
+                .clone()
+                .or_else(|| prior_acquire.as_ref().and_then(|item| item.session_id.clone()));
+            let launch_id = prior_acquire
+                .as_ref()
+                .map(|item| item.launch_id.clone())
+                .unwrap_or_else(|| format!("agent-acquire:{request_id}"));
             state.record_agent_install_context(
                 allocation_ref,
                 crate::runtime::agent_machine_install::AgentInstallContext {
-                    session_id: command.session_id.clone(),
-                    launch_id: Some(format!("agent-acquire:{request_id}")),
+                    session_id,
+                    launch_id: Some(launch_id),
                 },
             );
             state.spawn_acquired_machine_install_watcher(
@@ -337,7 +403,11 @@ pub(crate) async fn execute(
                 ..
             },
             ControlPlaneRequest::Get { .. },
-        ) if purpose.as_deref() != Some("offload_job") && machine_state == "awaiting_context" => {
+        ) if purpose.as_deref() != Some("offload_job")
+            && (machine_state == "awaiting_context"
+                || (machine_state == "ready"
+                    && state.pending_agent_install_ticket(allocation_ref).is_some())) =>
+        {
             state.spawn_acquired_machine_install_watcher(
                 allocation_ref.clone(),
                 machine_state.clone(),

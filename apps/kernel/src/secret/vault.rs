@@ -19,7 +19,11 @@ use crate::runtime::terminal_pairings::public_key_thumbprint;
 use crate::transport::relay_crypto;
 
 mod key_seed;
-pub use key_seed::{create_vault_from_key_seed, export_vault_key_seed, VaultKeySeed};
+pub use key_seed::{
+    create_or_reopen_vault_from_key_seed_marked, create_vault_from_key_seed,
+    export_vault_key_seed, finish_seed_vault_ownership, rollback_seed_owned_vault,
+    SeedVaultImportOutcome, VaultKeySeed,
+};
 
 const VAULT_FILE_VERSION: u32 = 1;
 const VAULT_CIPHER: &str = "aes-256-gcm";

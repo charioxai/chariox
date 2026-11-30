@@ -4,6 +4,7 @@ use super::vault_unlock_requests::{
 };
 use super::*;
 
+#[derive(Debug)]
 pub(crate) struct VaultUnlockGuard {
     path: Option<std::path::PathBuf>,
     lock_on_drop: bool,
@@ -61,7 +62,7 @@ impl VaultUnlockGuard {
 
     /// The open Vault for this operation of `holder`; `None` when it is open only for another
     /// holder's operation that took its single-use ("once") unlock.
-    fn for_existing_unlock(
+    pub(crate) fn for_existing_unlock(
         path: std::path::PathBuf,
         holder: &str,
     ) -> Result<Option<Self>, DaemonError> {

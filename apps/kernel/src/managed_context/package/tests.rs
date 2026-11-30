@@ -964,14 +964,13 @@ fn provider_account_rollback_attempts_every_import_after_one_failure() {
     conflicting_receipt.materialization_sha256 = "b".repeat(64);
     let imported = ManagedContextImportedProviderAccounts::Selected {
         accounts: vec![receipts[0].clone(), conflicting_receipt],
-        created_vault_from_seed: false,
     };
     let target_binding = ManagedContextProviderAccountImportTarget {
         registry: target.clone(),
         owner_user_id: "owner-a".to_string(),
         config: crate::config::DaemonConfig::for_tests(),
     };
-    rollback_imported_provider_accounts(Some(&target_binding), &imported)
+    rollback_imported_provider_accounts(Some(&target_binding), &imported, None)
         .expect_err("one conflicting receipt must report rollback failure");
     assert!(target
         .get("owner-a", "codex", &receipts[0].profile_id)

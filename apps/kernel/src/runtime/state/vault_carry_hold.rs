@@ -200,7 +200,26 @@ impl KernelRuntimeState {
             None if crate::secret::chariox_encrypted_vault_status(&path)?.unlocked => {
                 Ok(VaultUnlockGuard::not_required())
             }
-            None => Err(super::vault_unlock_request::vault_locked_error()),
+            None => {
+                // After a source kernel restart the in-memory carry entry is gone:
+                // - A recovered automatic install carries both an explicit `launch_id` and its
+                //   persisted acquiring Room (`session_id`), so it reasks directly in that Room.
+                // - A non-launch export (`launch_id = None`) or an unrecorded install with no
+                //   Room ends with the locked refusal instead of waiting indefinitely or taking
+                //   an unrelated hold.
+                let (Some(_), Some(room_id)) = (launch_id, session_id) else {
+                    return Err(super::vault_unlock_request::vault_locked_error());
+                };
+                let agent_id = self
+                    .vault_prompt_agent(room_id, None, "provider_account_portability")
+                    .await?;
+                self.ensure_vault_unlocked_for_agent(
+                    room_id,
+                    &agent_id,
+                    "provider_account_portability",
+                )
+                .await
+            }
         }
     }
 }

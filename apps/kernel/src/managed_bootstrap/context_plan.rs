@@ -583,6 +583,25 @@ impl ManagedKernelContextPlan {
         plan
     }
 
+    /// A fresh machine (`kernel_context: Empty`) installing all provider logins from a source kernel.
+    #[cfg(test)]
+    pub(crate) fn all_providers_for_tests(
+        context_id: &str,
+        source_kernel_id: &str,
+        source_key_thumbprint: &str,
+    ) -> Self {
+        let mut plan = Self::provider_accounts_for_tests(
+            context_id,
+            source_kernel_id,
+            source_key_thumbprint,
+            &[],
+        );
+        plan.provider_accounts = ManagedKernelProviderAccounts::All;
+        plan.kernel_context = ManagedKernelContextSelection::Empty;
+        plan.plan_digest = plan.compute_digest().expect("test plan digest");
+        plan
+    }
+
     #[cfg(test)]
     pub(crate) fn empty_for_tests(context_id: &str) -> Self {
         let mut plan = Self {

@@ -127,7 +127,7 @@ mod jobs;
 mod kernel_enrollment;
 mod leased_agent_file_serve;
 mod machine_acquisition;
-pub(crate) use machine_acquisition::Approval;
+pub(crate) use machine_acquisition::{AcquisitionHold, Approval};
 mod machine_files_runtime;
 pub(crate) use file_watch_runtime::{FileWatchPermit, RemoteFileWatch};
 mod machine_files_tools;
@@ -781,6 +781,7 @@ mod runtime_interaction_state;
 mod runtime_notice_owned_state;
 mod runtime_state_views;
 mod runtime_vault_unlock_state;
+pub(crate) use runtime_vault_unlock_state::VaultUnlockGuard;
 mod session;
 mod session_collaboration_state;
 mod session_lifecycle_runtime_state;
@@ -793,7 +794,7 @@ pub(crate) use kernel_restart_gate::restart_refused;
 mod vault_owner_gate;
 mod vault_secret_request;
 pub(crate) use vault_secret_request::{SecretRequest, VAULT_SECRET_OPERATION};
-mod agent_install;
+pub(crate) mod agent_install;
 mod vault_carry_hold;
 mod vault_creation;
 pub(crate) mod vault_unlock_request;
@@ -1615,6 +1616,15 @@ impl KernelRuntimeState {
 
     pub(in crate::runtime) fn provider_login_kernel_id(&self) -> String {
         self.owned.config_projection.snapshot().daemon_id
+    }
+
+    pub(in crate::runtime) fn current_cloud_enrollment(&self) -> Option<(String, String, String)> {
+        let cloud = self.owned.config_projection.snapshot().cloud_relay?;
+        let credential = cloud.kernel_credential.filter(|v| !v.trim().is_empty())?;
+        if cloud.api_url.trim().is_empty() || cloud.account_id.trim().is_empty() {
+            return None;
+        }
+        Some((cloud.api_url, cloud.account_id, credential))
     }
 
     pub(in crate::runtime) fn provider_login_process_store(&self) -> &ProviderLoginProcessStore {

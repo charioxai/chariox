@@ -36,7 +36,9 @@ pub(crate) use vault::{adopt_vault_unlocks, hand_over_vault_unlocks};
 pub use vault::{
     change_chariox_encrypted_vault_passphrase, chariox_encrypted_vault_status,
     chariox_vault_single_use_unlocked, clear_all_chariox_encrypted_vault_unlocks,
-    create_vault_from_key_seed, export_transferred_vault_snapshot, export_vault_key_seed,
+    create_or_reopen_vault_from_key_seed_marked, create_vault_from_key_seed,
+    export_transferred_vault_snapshot, export_vault_key_seed, finish_seed_vault_ownership,
+    rollback_seed_owned_vault, SeedVaultImportOutcome,
     extend_chariox_encrypted_vault, install_transferred_vault_snapshot,
     is_chariox_vault_locked_error, lock_chariox_encrypted_vault, restore_transferred_vault_unlock,
     sync_chariox_encrypted_vault, unlock_chariox_encrypted_vault,
@@ -48,6 +50,7 @@ pub use vault::{
 #[cfg(test)]
 pub(crate) use vault::{
     create_chariox_encrypted_vault_for_test, fail_next_vault_dir_sync_for_test,
+    CharioxEncryptedCredentialVaultStore,
 };
 pub(crate) use vault::{is_vault_companion, normalize_vault_path};
 

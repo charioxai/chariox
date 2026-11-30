@@ -31,9 +31,14 @@ pub(crate) struct AcquisitionHold {
     agent_id: String,
     request_id: String,
     registered: Registered,
+    is_replay: bool,
 }
 
 impl AcquisitionHold {
+    pub(crate) fn is_replay(&self) -> bool {
+        self.is_replay
+    }
+
     fn counted(&self) -> bool {
         self.registered == Registered::Counted
     }
@@ -199,18 +204,19 @@ impl KernelRuntimeState {
             } => (request_id, Some(job_ref)),
             _ => return Ok(Admission::Off),
         };
-        let hold = |registered| {
+        let hold = |registered, is_replay| {
             Admission::Within(AcquisitionHold {
                 agent_id: agent.into(),
                 request_id: request_id.clone(),
                 registered,
+                is_replay,
             })
         };
         let store = &self.owned.durable_state_store;
         // A retry of a request admitted before takes no new place and is never asked again: the
         // service replays its answer, which settles the same row.
         if let Some(registered) = store.count_recorded_attempt(agent, request_id)? {
-            return Ok(hold(registered));
+            return Ok(hold(registered, true));
         }
         #[cfg(test)]
         unrecorded_attempt(request_id);
@@ -259,7 +265,7 @@ impl KernelRuntimeState {
         };
         let cap = settings.offload_daily_cap_micros;
         match store.admit_attempt(machine, max, cap, day)? {
-            Admitted::Registered(registered) => Ok(hold(registered)),
+            Admitted::Registered(registered) => Ok(hold(registered, false)),
             Admitted::AtMaximum => Ok(Admission::Outside(format!(
                 "the most machines acquired without asking at the same time ({max}) are already running"
             ))),

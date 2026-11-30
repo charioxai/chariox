@@ -381,8 +381,6 @@ pub(crate) enum ManagedContextImportedProviderAccounts {
     None,
     Selected {
         accounts: Vec<ManagedContextProviderAccountReceipt>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        created_vault_from_seed: bool,
     },
 }
 
@@ -959,9 +957,16 @@ fn require_open_vault_for_carried_logins(
         ManagedContextPackageKernel::FromKernel(snapshot) if snapshot.payload.vault.is_some()
     );
     match request.provider_account_target.as_ref() {
-        // A Vault seed stands in for an open Vault only while the receiving kernel has none at all.
+        // A Vault seed stands in for an open Vault while the receiving kernel has none at all, or
+        // while an uncommitted prior attempt of this exact `context_id` owns the seed-created Vault
+        // and is resuming after a target restart.
         Some(target) if !vault_logins.is_empty() && !installs_vault && vault_seed.is_some() => {
-            if super::target_vault::target_vault_exists(&target.config)? {
+            if super::target_vault::target_vault_exists(&target.config)?
+                && !super::target_vault::seed_vault_owned_by_context(
+                    &target.config,
+                    &request.expected_binding.plan.context_id,
+                )
+            {
                 super::target_vault::require_open_target_vault(&target.config)
             } else {
                 Ok(())
@@ -1032,6 +1037,7 @@ pub(crate) fn apply_managed_context_package(
                     rollback_imported_provider_accounts(
                         request.provider_account_target.as_ref(),
                         &provider_accounts,
+                        Some(&request.expected_binding.plan.context_id),
                     )
                 },
                 || Ok(()),
@@ -1057,6 +1063,7 @@ pub(crate) fn apply_managed_context_package(
                     rollback_imported_provider_accounts(
                         request.provider_account_target.as_ref(),
                         &provider_accounts,
+                        Some(&request.expected_binding.plan.context_id),
                     )
                 },
                 || Ok(()),
@@ -1183,6 +1190,7 @@ pub(crate) fn apply_managed_context_package(
                     rollback_imported_provider_accounts(
                         request.provider_account_target.as_ref(),
                         &provider_accounts,
+                        Some(&request.expected_binding.plan.context_id),
                     )
                 },
                 || {
@@ -1199,12 +1207,8 @@ pub(crate) fn apply_managed_context_package(
             return Err(error);
         }
     };
-    if let Some(target) = request.provider_account_target.as_ref() {
-        super::target_vault::finish_seed_created_target_vault(
-            &target.config,
-            &request.expected_binding.plan.context_id,
-        );
-    }
+    // Keep any seed-created Vault ownership marker durable until Cloud completion and local
+    // receipt commit both succeed (`managed_context_bridge.rs`).
     Ok(ManagedContextPackageImportReceipt {
         destination: request.expected_binding.plan.destination.clone(),
         schema_version: PACKAGE_SCHEMA_VERSION,
@@ -1244,17 +1248,15 @@ fn import_provider_accounts(
             let target = request.provider_account_target.as_ref().ok_or_else(|| {
                 package_error("managed context provider-account target is unavailable")
             })?;
-            let created_vault_from_seed = if let Some(seed) = vault_seed {
+            if let Some(seed) = vault_seed {
                 super::target_vault::create_target_vault_from_seed(
                     &target.config,
                     seed,
                     &request.expected_binding.target_kernel_id,
                     &request.target_private_key,
                     &request.expected_binding.plan.context_id,
-                )?
-            } else {
-                false
-            };
+                )?;
+            }
             let mut accounts = Vec::with_capacity(materializations.len() + vault_logins.len());
             for materialization in materializations {
                 match target
@@ -1284,11 +1286,12 @@ fn import_provider_accounts(
                     Err(error) => {
                         let imported = ManagedContextImportedProviderAccounts::Selected {
                             accounts,
-                            created_vault_from_seed,
                         };
-                        if let Err(rollback_error) =
-                            rollback_imported_provider_accounts(Some(target), &imported)
-                        {
+                        if let Err(rollback_error) = rollback_imported_provider_accounts(
+                            Some(target),
+                            &imported,
+                            Some(&request.expected_binding.plan.context_id),
+                        ) {
                             return Err(package_unavailable(format!(
                                 "{error}; roll back partial provider-account import: {rollback_error}"
                             )));
@@ -1327,11 +1330,12 @@ fn import_provider_accounts(
                     Err(error) => {
                         let imported = ManagedContextImportedProviderAccounts::Selected {
                             accounts,
-                            created_vault_from_seed,
                         };
-                        if let Err(rollback_error) =
-                            rollback_imported_provider_accounts(Some(target), &imported)
-                        {
+                        if let Err(rollback_error) = rollback_imported_provider_accounts(
+                            Some(target),
+                            &imported,
+                            Some(&binding.plan.context_id),
+                        ) {
                             return Err(package_unavailable(format!(
                                 "{error}; roll back partial provider-account import: {rollback_error}"
                             )));
@@ -1340,10 +1344,7 @@ fn import_provider_accounts(
                     }
                 }
             }
-            Ok(ManagedContextImportedProviderAccounts::Selected {
-                accounts,
-                created_vault_from_seed,
-            })
+            Ok(ManagedContextImportedProviderAccounts::Selected { accounts })
         }
         _ => Err(package_error(
             "managed context provider-account component does not match the launch plan",
@@ -1354,29 +1355,36 @@ fn import_provider_accounts(
 fn rollback_imported_provider_accounts(
     target: Option<&ManagedContextProviderAccountImportTarget>,
     provider_accounts: &ManagedContextImportedProviderAccounts,
+    context_id: Option<&str>,
 ) -> Result<(), DaemonError> {
-    let ManagedContextImportedProviderAccounts::Selected {
-        accounts,
-        created_vault_from_seed,
-    } = provider_accounts
-    else {
+    let ManagedContextImportedProviderAccounts::Selected { accounts } = provider_accounts else {
         return Ok(());
     };
     let target = target.ok_or_else(|| {
         package_error("managed context provider-account rollback target is unavailable")
     })?;
     let mut failures = Vec::new();
+    // Remove a seed-created Vault owned by this exact uncommitted context_id FIRST so a
+    // post-restart rollback (where the seed Vault is locked on disk) destroys the Vault file
+    // atomically before cleaning up credential-registry and profile records. Pre-existing Vaults
+    // carry no ownership marker for `context_id` and remain untouched, still requiring an open
+    // Vault before removing individual credentials.
+    if let Some(owner_context_id) =
+        context_id.or_else(|| accounts.first().map(|receipt| receipt.context_id.as_str()))
+    {
+        if let Err(error) = super::target_vault::rollback_seed_created_target_vault_for_context(
+            &target.config,
+            owner_context_id,
+        ) {
+            failures.push(error);
+        }
+    }
     for receipt in accounts.iter().rev() {
         if let Err(error) = target.registry.rollback_managed_context_account(
             &target.config,
             &target.owner_user_id,
             receipt,
         ) {
-            failures.push(error);
-        }
-    }
-    if *created_vault_from_seed {
-        if let Err(error) = super::target_vault::rollback_created_target_vault(&target.config) {
             failures.push(error);
         }
     }
@@ -1497,9 +1505,11 @@ pub(crate) fn rollback_managed_context_package_application(
     {
         failures.push(error);
     }
-    if let Err(error) =
-        rollback_imported_provider_accounts(provider_account_target, &receipt.provider_accounts)
-    {
+    if let Err(error) = rollback_imported_provider_accounts(
+        provider_account_target,
+        &receipt.provider_accounts,
+        None,
+    ) {
         failures.push(error);
     }
     if let ManagedContextImportedKernelContext::FromKernel { receipt } = &receipt.kernel_context {
@@ -1614,7 +1624,6 @@ pub(crate) fn rollback_persisted_managed_context_publication(
         selected @ ManagedContextPackageProviderAccounts::Selected { .. } => {
             ManagedContextImportedProviderAccounts::Selected {
                 accounts: provider_account_receipts(&context_id, &package_sha256, selected)?,
-                created_vault_from_seed: false,
             }
         }
     };
@@ -1637,18 +1646,12 @@ pub(crate) fn rollback_persisted_managed_context_publication(
     if let Err(error) = rollback_imported_git_credentials(git_credential_target, &git_credentials) {
         failures.push(error);
     }
-    if let Err(error) =
-        rollback_imported_provider_accounts(provider_account_target, &provider_accounts)
-    {
+    if let Err(error) = rollback_imported_provider_accounts(
+        provider_account_target,
+        &provider_accounts,
+        Some(&context_id),
+    ) {
         failures.push(error);
-    }
-    if let Some(target) = provider_account_target {
-        if let Err(error) = super::target_vault::rollback_seed_created_target_vault_for_context(
-            &target.config,
-            &context_id,
-        ) {
-            failures.push(error);
-        }
     }
     if let ManagedContextPackageKernel::FromKernel(snapshot) = &extracted.kernel_context {
         match context_import_paths(&plan, development_destination_root) {
@@ -1774,7 +1777,6 @@ fn preflight_import_receipt_capacity(
                     &request.expected_package_sha256,
                     selected,
                 )?,
-                created_vault_from_seed: false,
             }
         }
     };

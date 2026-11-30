@@ -1262,3 +1262,91 @@ fn a_failed_import_rolls_back_a_seed_created_vault_so_retry_succeeds() {
         Some(FIRST_TOKEN)
     );
 }
+
+#[test]
+fn seed_vault_import_keeps_manifest_digest_stable_and_recovers_after_lost_cloud_completion_and_target_restart() {
+    crate::test_support::isolated_env_test!();
+    let transfer = Transfer::with_unopened_target("vault-seed-replay-restart");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let target_vault = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    assert!(!target_vault.exists());
+
+    let context_id = "context-seed-replay";
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let exported = transfer.export_with_kernel_and_seed(
+        context_id,
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+
+    // 1. First apply creates the target Vault from seed and leaves the ownership marker intact
+    // until Cloud completion + local commit finish.
+    let receipt_1 = transfer.apply(&exported).expect("first seed apply");
+    let receipt_1_json = serde_json::to_string(&receipt_1).expect("serialize receipt 1");
+    let digest_1 =
+        crate::managed_context::cloud_completion::context_manifest_digest(&receipt_1_json)
+            .unwrap();
+    assert!(target_vault.exists());
+
+    // 2. Simulate lost Cloud completion response + target restart (Vault is now closed on disk).
+    crate::secret::lock_chariox_encrypted_vault(&target_vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&target_vault)
+            .unwrap()
+            .unlocked
+    );
+
+    // 3. Resumed apply after target restart reopens its own seed Vault (without stalling on an
+    // unlock) and produces the exact same receipt JSON & Cloud manifest digest.
+    let receipt_2 = transfer
+        .apply(&exported)
+        .expect("resumed apply after restart must succeed without unlock stall");
+    let receipt_2_json = serde_json::to_string(&receipt_2).expect("serialize receipt 2");
+    let digest_2 =
+        crate::managed_context::cloud_completion::context_manifest_digest(&receipt_2_json)
+            .unwrap();
+    assert_eq!(receipt_1_json, receipt_2_json);
+    assert_eq!(digest_1, digest_2);
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+
+    // 4. Recovered rollback across a restart (before commit clears the marker) still removes the
+    // seed-created target Vault cleanly.
+    crate::secret::lock_chariox_encrypted_vault(&target_vault).unwrap();
+    rollback_persisted_managed_context_publication(
+        ManagedContextPackageImportRequest {
+            package_path: exported.package_path.clone(),
+            expected_package_sha256: exported.package_sha256.clone(),
+            expected_binding: ManagedContextPackageBinding {
+                plan: exported.plan.clone(),
+                ..transfer.fixture.binding.clone()
+            },
+        },
+        &transfer.fixture.root.join("unused-development"),
+        &transfer.target.config.relay_private_key,
+        Some(&transfer.target_accounts()),
+        None,
+    )
+    .expect("recovered rollback removes uncommitted seed-created Vault");
+    assert!(!target_vault.exists());
+
+    // 5. After commit clears the ownership marker, a subsequent rollback cannot delete the
+    // committed Vault.
+    transfer.apply(&exported).expect("apply before commit");
+    crate::managed_context::target_vault::finish_seed_created_target_vault(
+        &transfer.target.config,
+        context_id,
+    );
+    crate::managed_context::target_vault::rollback_seed_created_target_vault_for_context(
+        &transfer.target.config,
+        context_id,
+    )
+    .expect("rollback after commit is a no-op");
+    assert!(target_vault.exists());
+}

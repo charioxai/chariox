@@ -102,6 +102,8 @@ impl KernelRuntimeOwnedState {
     }
 }
 
+pub(crate) use without_asking::AcquisitionHold;
+
 /// How an acquisition was allowed to go ahead.
 #[derive(Debug)]
 pub(crate) enum Approval {

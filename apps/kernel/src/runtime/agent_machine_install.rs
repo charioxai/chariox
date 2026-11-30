@@ -18,6 +18,7 @@ use crate::runtime::state::KernelRuntimeState;
 pub(crate) const AGENT_MACHINE_INSTALL_CAPABILITY: &str = "agent_machine_install_v1";
 
 const AWAITING_CONTEXT: &str = "awaiting_context";
+const READY_STATE: &str = "ready";
 const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const WATCH_MAX_POLLS: usize = 200;
@@ -29,6 +30,14 @@ const TRANSFER_MAX_POLLS: usize = 600;
 pub(crate) struct AgentInstallContext {
     pub(crate) session_id: Option<String>,
     pub(crate) launch_id: Option<String>,
+}
+
+/// Persisted binding for one acquired managed machine: its acquiring Room/launch identity plus
+/// any fetched transfer ticket kept until source-side completion lands (including recovery in `READY`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AgentInstallBinding {
+    pub(crate) context: AgentInstallContext,
+    pub(crate) pending_ticket: Option<ManagedContextTransferTicket>,
 }
 
 /// Starts the transfer a ticket names and reads its asynchronous status, handed over at spawn by
@@ -48,25 +57,24 @@ pub(crate) struct AgentInstallDriver {
     >,
 }
 
-/// Per-allocation acquiring context (Room session + preflight launch id).
+/// Per-allocation acquiring context + pending transfer ticket cache (backed by durable state).
 #[derive(Default)]
-pub(crate) struct AgentInstallContexts(Mutex<BTreeMap<String, AgentInstallContext>>);
+pub(crate) struct AgentInstallContexts(Mutex<BTreeMap<String, AgentInstallBinding>>);
 
 impl AgentInstallContexts {
-    pub(crate) fn record(&self, allocation_ref: &str, context: AgentInstallContext) {
+    pub(crate) fn record_binding(&self, allocation_ref: &str, binding: AgentInstallBinding) {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(allocation_ref.to_string(), context);
+            .insert(allocation_ref.to_string(), binding);
     }
 
-    pub(crate) fn get(&self, allocation_ref: &str) -> AgentInstallContext {
+    pub(crate) fn get_binding(&self, allocation_ref: &str) -> Option<AgentInstallBinding> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(allocation_ref)
             .cloned()
-            .unwrap_or_default()
     }
 
     pub(crate) fn forget(&self, allocation_ref: &str) {
@@ -186,7 +194,11 @@ impl KernelRuntimeState {
         credential: &str,
     ) {
         for row in machines {
-            if row.state == AWAITING_CONTEXT {
+            let needs_ready_recovery = row.state == READY_STATE
+                && self
+                    .pending_agent_install_ticket(&row.allocation_ref)
+                    .is_some();
+            if row.state == AWAITING_CONTEXT || needs_ready_recovery {
                 self.spawn_acquired_machine_install_watcher(
                     row.allocation_ref.clone(),
                     row.state.clone(),
@@ -201,9 +213,9 @@ impl KernelRuntimeState {
     }
 
     /// Watches one newly acquired managed machine until its login transfer completes or hits a
-    /// terminal refusal (or the machine leaves pre-ready states). Retries transient ticket fetch
-    /// failures and retryable asynchronous outbound failures automatically without a second client
-    /// request.
+    /// terminal refusal (or the machine leaves pre-ready states, unless a retained ticket still
+    /// needs source-side completion recovery in `ready`). Retries transient ticket fetch failures
+    /// and retryable asynchronous outbound failures automatically without a second client request.
     pub(crate) fn spawn_acquired_machine_install_watcher(
         &self,
         allocation_ref: String,
@@ -215,7 +227,9 @@ impl KernelRuntimeState {
         let Some(driver) = self.agent_install_driver() else {
             return;
         };
-        if !is_pre_ready_install_state(&initial_state) {
+        let needs_ready_recovery = initial_state == READY_STATE
+            && self.pending_agent_install_ticket(&allocation_ref).is_some();
+        if !is_pre_ready_install_state(&initial_state) && !needs_ready_recovery {
             return;
         }
         if !self.agent_install_watchers().claim(&allocation_ref) {
@@ -235,18 +249,22 @@ impl KernelRuntimeState {
                 WATCH_POLL_INTERVAL,
                 TRANSFER_POLL_INTERVAL,
                 |allocation| {
-                    let api_url = api_url.clone();
-                    let account_id = account_id.clone();
-                    let credential = credential.clone();
+                    let (live_api_url, live_account_id, live_credential) = state
+                        .current_cloud_enrollment()
+                        .unwrap_or_else(|| (api_url.clone(), account_id.clone(), credential.clone()));
                     let allocation = allocation.to_string();
-                    async move { fetch_machine_state(&api_url, &account_id, &credential, &allocation).await }
+                    async move {
+                        fetch_machine_state(&live_api_url, &live_account_id, &live_credential, &allocation).await
+                    }
                 },
                 |allocation| {
-                    let api_url = api_url.clone();
-                    let account_id = account_id.clone();
-                    let credential = credential.clone();
+                    let (live_api_url, live_account_id, live_credential) = state
+                        .current_cloud_enrollment()
+                        .unwrap_or_else(|| (api_url.clone(), account_id.clone(), credential.clone()));
                     let allocation = allocation.to_string();
-                    async move { fetch_ticket(&api_url, &account_id, &credential, &allocation).await }
+                    async move {
+                        fetch_ticket(&live_api_url, &live_account_id, &live_credential, &allocation).await
+                    }
                 },
             )
             .await;
@@ -277,7 +295,7 @@ async fn watch_acquired_machine_install<FState, StateFut, FTicket, TicketFut>(
             match read_machine_state(allocation_ref).await {
                 Ok(Some((machine_state, purpose))) => {
                     if purpose.as_deref() == Some("offload_job") {
-                        state.agent_install_contexts().forget(allocation_ref);
+                        state.forget_agent_install(allocation_ref);
                         return;
                     }
                     current_state = machine_state;
@@ -287,7 +305,9 @@ async fn watch_acquired_machine_install<FState, StateFut, FTicket, TicketFut>(
                 Err(_) => continue,
             }
         }
-        if current_state == AWAITING_CONTEXT {
+        let needs_ready_recovery = current_state == READY_STATE
+            && state.pending_agent_install_ticket(allocation_ref).is_some();
+        if current_state == AWAITING_CONTEXT || needs_ready_recovery {
             if !state.agent_install_attempts().claim_one(allocation_ref) {
                 return;
             }
@@ -295,6 +315,7 @@ async fn watch_acquired_machine_install<FState, StateFut, FTicket, TicketFut>(
                 state,
                 driver,
                 allocation_ref,
+                &current_state,
                 transfer_poll_interval,
                 &mut read_ticket,
             )
@@ -306,8 +327,27 @@ async fn watch_acquired_machine_install<FState, StateFut, FTicket, TicketFut>(
         }
         if !is_pre_ready_install_state(&current_state) {
             state.agent_install_attempts().forget(allocation_ref);
-            state.agent_install_contexts().forget(allocation_ref);
+            state.forget_agent_install(allocation_ref);
             return;
+        }
+    }
+}
+
+/// Resolves the acquiring context for one automatic install attempt. When a pending copy was
+/// discovered without a persisted acquiring Room or launch binding (e.g. after a lost acquire
+/// response), synthesize an explicit per-allocation launch id so `vault_for_login_export` never
+/// falls back to the most recent unrelated launch's Vault carry hold.
+fn explicit_install_context(state: &KernelRuntimeState, allocation_ref: &str) -> AgentInstallContext {
+    let recorded = state
+        .agent_install_binding(allocation_ref)
+        .map(|binding| binding.context)
+        .unwrap_or_default();
+    if recorded.launch_id.is_some() || recorded.session_id.is_some() {
+        recorded
+    } else {
+        AgentInstallContext {
+            session_id: None,
+            launch_id: Some(format!("agent-install-unrecorded:{allocation_ref}")),
         }
     }
 }
@@ -316,6 +356,7 @@ async fn run_install_attempt<FTicket, TicketFut>(
     state: &KernelRuntimeState,
     driver: &AgentInstallDriver,
     allocation_ref: &str,
+    machine_state: &str,
     transfer_poll_interval: Duration,
     read_ticket: &mut FTicket,
 ) -> InstallAttemptOutcome
@@ -323,23 +364,45 @@ where
     FTicket: FnMut(&str) -> TicketFut,
     TicketFut: std::future::Future<Output = Result<ManagedContextTransferTicket, DaemonError>>,
 {
-    let ticket = match read_ticket(allocation_ref).await {
-        Ok(ticket) => ticket,
-        Err(error) if refusal_is_final(&error) => {
-            state.agent_install_contexts().forget(allocation_ref);
-            return InstallAttemptOutcome::Done;
+    let retained_ticket = state.pending_agent_install_ticket(allocation_ref);
+    let ticket = if machine_state == READY_STATE {
+        match retained_ticket {
+            Some(ticket) => ticket,
+            None => {
+                state.agent_install_attempts().forget(allocation_ref);
+                return InstallAttemptOutcome::Done;
+            }
         }
-        Err(error) => {
-            crate::logging::warn_with_fields(
-                "cloud.agent_machine_install",
-                "could not read the transfer ticket; retrying automatically",
-                serde_json::json!({ "allocation_ref": allocation_ref, "error": error.to_string() }),
-            );
-            state.agent_install_attempts().forget(allocation_ref);
-            return InstallAttemptOutcome::Retry;
+    } else {
+        match read_ticket(allocation_ref).await {
+            Ok(ticket) => {
+                state.record_agent_install_ticket(allocation_ref, ticket.clone());
+                ticket
+            }
+            Err(error) if refusal_is_final(&error) => {
+                if let Some(ticket) = retained_ticket {
+                    ticket
+                } else {
+                    state.forget_agent_install(allocation_ref);
+                    return InstallAttemptOutcome::Done;
+                }
+            }
+            Err(error) => {
+                if let Some(ticket) = retained_ticket {
+                    ticket
+                } else {
+                    crate::logging::warn_with_fields(
+                        "cloud.agent_machine_install",
+                        "could not read the transfer ticket; retrying automatically",
+                        serde_json::json!({ "allocation_ref": allocation_ref, "error": error.to_string() }),
+                    );
+                    state.agent_install_attempts().forget(allocation_ref);
+                    return InstallAttemptOutcome::Retry;
+                }
+            }
         }
     };
-    let context = state.agent_install_contexts().get(allocation_ref);
+    let context = explicit_install_context(state, allocation_ref);
     let initial_status = match (driver.start)(ticket, context) {
         Ok(status) => status,
         Err(error) => {
@@ -357,7 +420,7 @@ where
         match status.phase {
             ManagedContextOutboundOperationPhase::Completed => {
                 state.agent_install_attempts().forget(allocation_ref);
-                state.agent_install_contexts().forget(allocation_ref);
+                state.forget_agent_install(allocation_ref);
                 return InstallAttemptOutcome::Done;
             }
             ManagedContextOutboundOperationPhase::Failed => {
@@ -385,7 +448,7 @@ where
                         "failure_message": status.failure_message,
                     }),
                 );
-                state.agent_install_contexts().forget(allocation_ref);
+                state.forget_agent_install(allocation_ref);
                 return InstallAttemptOutcome::Done;
             }
             ManagedContextOutboundOperationPhase::Preparing
@@ -653,7 +716,7 @@ mod tests {
     async fn watcher_retries_transient_ticket_error_when_initial_state_is_awaiting_context_without_second_client_request()
     {
         let state = test_runtime_state();
-        state.agent_install_contexts().record(
+        state.record_agent_install_context(
             "env-1",
             AgentInstallContext {
                 session_id: Some("room-42".into()),
@@ -941,6 +1004,340 @@ mod tests {
             Some(v) => std::env::set_var("CHARIOX_HOME", v),
             None => std::env::remove_var("CHARIOX_HOME"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn watcher_picks_up_rotated_enrollment_credential_before_boot_without_separate_inventory_request() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "http://127.0.0.1:1".into(),
+            account_id: "acct-1".into(),
+            kernel_credential: Some("initial-grant-cred".into()),
+            ..Default::default()
+        });
+        let app = crate::DaemonApp::bootstrap(config).expect("bootstrap test app");
+        let projection = app.config_projection_store();
+        let runtime = runtime_state_from_app(app);
+        let started = Arc::new(AtomicUsize::new(0));
+        let started_for_driver = Arc::clone(&started);
+        let driver = AgentInstallDriver {
+            start: Arc::new(move |ticket, _context| {
+                started_for_driver.fetch_add(1, Ordering::SeqCst);
+                let plan = ticket.context_plan.package_binding();
+                Ok(ManagedContextOutboundOperationStatus {
+                    context_id: plan.context_id,
+                    plan_digest: plan.plan_digest,
+                    phase: ManagedContextOutboundOperationPhase::Completed,
+                    accepted_bytes: 1,
+                    package_size_bytes: 1,
+                    receipt: None,
+                    failure_code: None,
+                    failure_message: None,
+                    retryable: false,
+                    updated_at_ms: 1,
+                })
+            }),
+            status: Arc::new(|context_id| {
+                Ok(ManagedContextOutboundOperationStatus {
+                    context_id: context_id.into(),
+                    plan_digest: format!("sha256:{}", "a".repeat(64)),
+                    phase: ManagedContextOutboundOperationPhase::Completed,
+                    accepted_bytes: 1,
+                    package_size_bytes: 1,
+                    receipt: None,
+                    failure_code: None,
+                    failure_message: None,
+                    retryable: false,
+                    updated_at_ms: 1,
+                })
+            }),
+        };
+
+        let seen_state_creds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_ticket_creds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let state_creds_ref = Arc::clone(&seen_state_creds);
+        let ticket_creds_ref = Arc::clone(&seen_ticket_creds);
+        let poll_ref = Arc::clone(&poll_count);
+        let projection_for_rotate = projection.clone();
+        let runtime_for_state = runtime.clone();
+        let runtime_for_ticket = runtime.clone();
+
+        watch_acquired_machine_install(
+            &runtime,
+            &driver,
+            "env-rotated",
+            "provisioning",
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            move |_allocation| {
+                let (_, _, cred) = runtime_for_state
+                    .current_cloud_enrollment()
+                    .unwrap_or_else(|| {
+                        (
+                            "http://127.0.0.1:1".into(),
+                            "acct-1".into(),
+                            "initial-grant-cred".into(),
+                        )
+                    });
+                let state_creds_ref = Arc::clone(&state_creds_ref);
+                let poll_ref = Arc::clone(&poll_ref);
+                let projection_for_rotate = projection_for_rotate.clone();
+                async move {
+                    state_creds_ref.lock().unwrap().push(cred.clone());
+                    let n = poll_ref.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Rotate the source kernel's enrollment credential before the new machine reaches awaiting_context.
+                        let mut updated = projection_for_rotate.snapshot();
+                        updated.cloud_relay.as_mut().unwrap().kernel_credential =
+                            Some("rotated-grant-cred".into());
+                        projection_for_rotate.update(updated);
+                        return Ok(Some(("provisioning".into(), Some("user_machine".into()))));
+                    }
+                    if cred != "rotated-grant-cred" {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "control_plane",
+                            message: "authorization_denied: revoked credential".into(),
+                        });
+                    }
+                    Ok(Some((AWAITING_CONTEXT.into(), Some("user_machine".into()))))
+                }
+            },
+            move |_allocation| {
+                let (_, _, cred) = runtime_for_ticket
+                    .current_cloud_enrollment()
+                    .unwrap_or_else(|| {
+                        (
+                            "http://127.0.0.1:1".into(),
+                            "acct-1".into(),
+                            "initial-grant-cred".into(),
+                        )
+                    });
+                let ticket_creds_ref = Arc::clone(&ticket_creds_ref);
+                async move {
+                    ticket_creds_ref.lock().unwrap().push(cred.clone());
+                    if cred != "rotated-grant-cred" {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "control_plane",
+                            message: "authorization_denied: revoked credential".into(),
+                        });
+                    }
+                    Ok(dummy_ticket("ctx-rotated"))
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            *seen_state_creds.lock().unwrap(),
+            vec!["initial-grant-cred", "rotated-grant-cred"],
+            "watcher refreshes the source credential from live config after rotation"
+        );
+        assert_eq!(
+            *seen_ticket_creds.lock().unwrap(),
+            vec!["rotated-grant-cred"],
+            "ticket fetch uses the rotated credential automatically without any separate inventory request"
+        );
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn watcher_resumes_retained_transfer_when_cloud_is_already_ready_after_lost_target_reply() {
+        let app = crate::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("bootstrap test app");
+        let runtime = runtime_state_from_app(app);
+        let start_calls = Arc::new(AtomicUsize::new(0));
+        let ticket_calls = Arc::new(AtomicUsize::new(0));
+        let start_calls_driver = Arc::clone(&start_calls);
+        let ticket_calls_read = Arc::clone(&ticket_calls);
+
+        let driver = AgentInstallDriver {
+            start: Arc::new(move |ticket, _context| {
+                let n = start_calls_driver.fetch_add(1, Ordering::SeqCst);
+                let plan = ticket.context_plan.package_binding();
+                if n == 0 {
+                    // Simulate: target committed & marked Cloud READY, but relay reply back to source was lost.
+                    Ok(ManagedContextOutboundOperationStatus {
+                        context_id: plan.context_id,
+                        plan_digest: plan.plan_digest,
+                        phase: ManagedContextOutboundOperationPhase::Failed,
+                        accepted_bytes: 1,
+                        package_size_bytes: 1,
+                        receipt: None,
+                        failure_code: Some("relay_reply_lost".into()),
+                        failure_message: Some("relay reply lost after target completion".into()),
+                        retryable: true,
+                        updated_at_ms: 1,
+                    })
+                } else {
+                    // Resumed attempt via authoritative source-ticket path lands source-side completion.
+                    Ok(ManagedContextOutboundOperationStatus {
+                        context_id: plan.context_id,
+                        plan_digest: plan.plan_digest,
+                        phase: ManagedContextOutboundOperationPhase::Completed,
+                        accepted_bytes: 1,
+                        package_size_bytes: 1,
+                        receipt: None,
+                        failure_code: None,
+                        failure_message: None,
+                        retryable: false,
+                        updated_at_ms: 2,
+                    })
+                }
+            }),
+            status: Arc::new(|context_id| {
+                Ok(ManagedContextOutboundOperationStatus {
+                    context_id: context_id.into(),
+                    plan_digest: format!("sha256:{}", "a".repeat(64)),
+                    phase: ManagedContextOutboundOperationPhase::Completed,
+                    accepted_bytes: 1,
+                    package_size_bytes: 1,
+                    receipt: None,
+                    failure_code: None,
+                    failure_message: None,
+                    retryable: false,
+                    updated_at_ms: 2,
+                })
+            }),
+        };
+
+        watch_acquired_machine_install(
+            &runtime,
+            &driver,
+            "env-ready-recover",
+            AWAITING_CONTEXT,
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            |_allocation| async {
+                // On retry poll, Cloud already transitioned the machine to READY.
+                Ok(Some((READY_STATE.into(), Some("user_machine".into()))))
+            },
+            move |_allocation| {
+                let ticket_calls_read = Arc::clone(&ticket_calls_read);
+                async move {
+                    let n = ticket_calls_read.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Ok(dummy_ticket("ctx-ready-recover"))
+                    } else {
+                        Err(DaemonError::LocalTransport {
+                            operation: "control_plane",
+                            message: "control-plane context_transfer only prepares tickets in awaiting_context".into(),
+                        })
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            ticket_calls.load(Ordering::SeqCst),
+            1,
+            "recovery in READY must use the retained ticket without calling awaiting_context-only control-plane context_transfer again"
+        );
+        assert_eq!(
+            start_calls.load(Ordering::SeqCst),
+            2,
+            "watcher must resume the known outbound operation in READY so source-side completion and machine approval land"
+        );
+        assert!(
+            runtime.pending_agent_install_ticket("env-ready-recover").is_none(),
+            "retained ticket is cleared after source-side completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_install_context_survives_restart_and_unrecorded_install_never_takes_unrelated_hold() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-agent-install-binding-{}-{}",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let vault_path = root.join("vault.json");
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.state.path = Some(root.join("state.db").display().to_string());
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        config.user_config.credential_vault.unlock_policy =
+            crate::config::CredentialVaultUnlockPolicy::Always;
+        config.user_config.credential_vault.path = vault_path.display().to_string();
+
+        crate::secret::create_chariox_encrypted_vault_for_test(&vault_path, "binding-pass")
+            .expect("create vault");
+        crate::secret::lock_chariox_encrypted_vault(&vault_path).unwrap();
+
+        let app = crate::DaemonApp::bootstrap(config.clone()).expect("bootstrap app");
+        let runtime = runtime_state_from_app(app);
+
+        // 1. Persist acquiring context for env-persisted, then clear in-memory cache to simulate a
+        // source kernel restart. Reload must recover the exact Room + launch_id from durable state.
+        runtime.record_agent_install_context(
+            "env-persisted",
+            AgentInstallContext {
+                session_id: Some("room-owner-a".into()),
+                launch_id: Some("agent-acquire:req-persisted".into()),
+            },
+        );
+        runtime.agent_install_contexts().forget("env-persisted");
+        let recovered = explicit_install_context(&runtime, "env-persisted");
+        assert_eq!(recovered.session_id.as_deref(), Some("room-owner-a"));
+        assert_eq!(
+            recovered.launch_id.as_deref(),
+            Some("agent-acquire:req-persisted")
+        );
+
+        // 2. An unrecorded allocation (no persisted context) synthesizes an explicit launch_id so
+        // `vault_for_login_export` cannot steal an unrelated launch's Vault carry hold.
+        let unrecorded = explicit_install_context(&runtime, "env-unrecorded");
+        assert_eq!(unrecorded.session_id, None);
+        assert_eq!(
+            unrecorded.launch_id.as_deref(),
+            Some("agent-install-unrecorded:env-unrecorded")
+        );
+
+        // Hold an unrelated launch's single-use Vault unlock in memory.
+        crate::secret::unlock_chariox_encrypted_vault(
+            &vault_path,
+            "binding-pass",
+            crate::secret::VaultUnlockLease::SingleUse,
+        )
+        .unwrap();
+        let unrelated_guard =
+            crate::runtime::state::VaultUnlockGuard::for_existing_unlock(
+                vault_path.clone(),
+                "unrelated-agent",
+            )
+            .unwrap()
+            .expect("guard");
+        let unrelated_cmd = crate::runtime::command::KernelCommand::from_local_request(
+            "unrelated",
+            None,
+            None,
+            &crate::local::LocalDaemonRequest::GetCredentialVaultStatus(
+                crate::local::GetCredentialVaultStatusRequest,
+            ),
+        );
+        runtime.hold_vault_for_login_export(
+            unrelated_guard,
+            &unrelated_cmd,
+            Some("unrelated-launch-id"),
+        );
+        // Lock the vault file in memory so only the unrelated carry hold's entry exists, or verify
+        // that requesting export for `env-unrecorded` does NOT consume `unrelated-launch-id`'s hold.
+        crate::secret::lock_chariox_encrypted_vault(&vault_path).unwrap();
+        let err = runtime
+            .vault_for_login_export(
+                unrecorded.session_id.as_deref(),
+                unrecorded.launch_id.as_deref(),
+            )
+            .await
+            .expect_err("unrecorded automatic install must not fall back to an unrelated launch's Vault hold");
+        assert!(
+            matches!(err, DaemonError::VaultUnlock { .. }),
+            "expected locked Vault refusal, got {err:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
