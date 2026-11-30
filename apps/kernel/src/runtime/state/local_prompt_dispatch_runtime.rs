@@ -418,14 +418,21 @@ impl KernelRuntimeState {
             return Ok(None);
         }
         let session = self.owned.session_store.get_session(&dispatch.session_id)?;
+        // A continuation of a turn delivered before a restart is its own send: the turn's
+        // delivery says nothing about whether the continuation reached a provider.
+        let continuation = is_internal_recovery_prompt_attachment(&dispatch.source_attachment_id);
         let Some(prompt) = self
             .owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, &dispatch.agent_id)
             .filter(|prompt| {
+                let phase = if continuation {
+                    prompt.durable_recovery_phase()
+                } else {
+                    prompt.durable_delivery_phase()
+                };
                 prompt.id() == dispatch.prompt_id
-                    && prompt.durable_delivery_phase()
-                        != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                    && phase != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
             })
         else {
             return Ok(None);

@@ -1183,6 +1183,103 @@ async fn dispatch_moves_to_a_live_run_after_a_stale_idle_poll_reports_exit() {
     assert_eq!(prompt.durable_delivery_provider_run_id(), Some(live.id()));
 }
 
+/// Row 361: a turn was delivered before a cold restart; the run recovery started for its
+/// continuation could not open the old session and exited at once. The continuation never
+/// reached that run, so it goes to a live one instead of failing the recovery pass.
+#[tokio::test]
+async fn a_restart_continuation_moves_off_a_run_that_ended_before_it() {
+    let (_worktree, mut app, session, agent_id, exited, _, prompt_id) =
+        agent_with_accepted_prompt_on_live_run("cleanup-restart-continuation").await;
+    app.mark_active_prompt_delivery(
+        session.id(),
+        &agent_id,
+        &prompt_id,
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some("provider-run-before-restart".to_string()),
+        Some("provider-session-before-restart".to_string()),
+    )
+    .expect("the turn was delivered before the restart");
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let operation_id = runtime
+        .owned
+        .begin_active_prompt_recovery(session.id(), &agent_id, &prompt_id)
+        .expect("recovery should begin")
+        .durable_recovery_operation_id()
+        .expect("recovery should have an operation")
+        .to_string();
+    runtime
+        .owned
+        .mark_active_prompt_recovery_phase(
+            session.id(),
+            &agent_id,
+            &prompt_id,
+            &operation_id,
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+        )
+        .expect("the continuation is being sent");
+    // Its process exited while idle, as when it could not open the old session.
+    runtime
+        .owned
+        .provider_store
+        .terminate_run_provider_only(session.id(), exited.id())
+        .expect("the run should end");
+    runtime
+        .owned
+        .session_store
+        .set_active_provider_run(session.id(), None)
+        .expect("the session pointer should clear");
+    let live = {
+        let mut app = app.lock().await;
+        let live = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "default",
+                )
+                .with_agent_id(&agent_id),
+            )
+            .expect("a fresh provider should launch");
+        app.update_provider_run_projection(live.clone());
+        live
+    };
+    let dispatch = crate::app::KernelPromptDispatch {
+        session_id: session.id().to_string(),
+        provider_run_id: exited.id().to_string(),
+        agent_id: agent_id.clone(),
+        prompt_id,
+        target_active_prompt_id: None,
+        source_attachment_id: format!(
+            "{}{operation_id}",
+            crate::runtime::state::restart_recovery_runtime::KERNEL_RECOVERY_ATTACHMENT_PREFIX
+        ),
+        prompt: "continue the interrupted turn\n".to_string(),
+        hidden_system_context: String::new(),
+        attachments: Vec::new(),
+        prompt_origin: crate::session::PromptOrigin::Chariox,
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        steering: false,
+    };
+    runtime
+        .enqueue_prompt_dispatch(&dispatch)
+        .await
+        .expect("a continuation for an ended run should move to a live run");
+
+    let session_state = runtime
+        .owned
+        .session_snapshot(session.id())
+        .expect("session snapshot should exist");
+    let prompt = session_state
+        .active_prompt_for_agent(&agent_id)
+        .expect("the turn should stay active");
+    assert_eq!(prompt.durable_delivery_provider_run_id(), Some(live.id()));
+}
+
 #[tokio::test]
 async fn idle_process_submit_rejection_retires_the_run_and_redispatches_the_prompt() {
     let (_worktree, app, session, agent_id, old, _, prompt_id) =
