@@ -86,11 +86,16 @@ fn admit(
 #[derive(Clone, Default)]
 pub(super) struct TaskWorkFlight {
     admission: Arc<std::sync::Mutex<Admission>>,
+    /// Told when a place frees up while child work waits for one: work started by a reader of
+    /// the ledger (the finished-task publisher) is asked for again then, not only at the next
+    /// ledger step.
+    child_place_freed: Arc<tokio::sync::Notify>,
 }
 
 /// The right to run the work named `key`, held until the work ends, however it ends.
 pub(super) struct TaskWorkClaim {
     admission: Arc<std::sync::Mutex<Admission>>,
+    child_place_freed: Arc<tokio::sync::Notify>,
     key: String,
 }
 
@@ -101,7 +106,9 @@ impl Drop for TaskWorkClaim {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         admission.running.remove(&self.key);
-        admission.children.remove(&self.key);
+        if admission.children.remove(&self.key) && !admission.children_waiting.is_empty() {
+            self.child_place_freed.notify_one();
+        }
     }
 }
 
@@ -124,6 +131,7 @@ impl TaskWorkFlight {
         } = &mut *admission;
         admit(running, waiting, key, now).then(|| TaskWorkClaim {
             admission: Arc::clone(&self.admission),
+            child_place_freed: Arc::clone(&self.child_place_freed),
             key: key.to_owned(),
         })
     }
@@ -148,9 +156,15 @@ impl TaskWorkFlight {
         (!running.contains(key) && admit(children, children_waiting, key, Instant::now())).then(
             || TaskWorkClaim {
                 admission: Arc::clone(&self.admission),
+                child_place_freed: Arc::clone(&self.child_place_freed),
                 key: key.to_owned(),
             },
         )
+    }
+
+    /// Returns when a place of the child work freed up while child work waited for one.
+    pub(super) async fn child_place_freed(&self) {
+        self.child_place_freed.notified().await;
     }
 
     #[cfg(test)]

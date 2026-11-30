@@ -7,14 +7,16 @@ impl KernelRuntimeState {
     /// Every committed lifecycle step can be that end, so after each one the tasks that wait on
     /// nothing the ledger holds publish. A task whose agent is in a turn is left to the end of
     /// that turn, which publishes every finished task of its agent, and is not read again here.
+    /// A publication turned away while every place of the work runs is started again when a
+    /// place frees up.
     pub(crate) async fn run_finished_task_publisher(&self) {
         let mut left_to_turn_end = std::collections::BTreeSet::new();
         loop {
             self.publish_due_finished_tasks(&mut left_to_turn_end);
-            self.owned
-                .durable_state_store
-                .agent_lifecycle_commit()
-                .await;
+            tokio::select! {
+                () = self.owned.durable_state_store.agent_lifecycle_commit() => {}
+                () = self.task_work.child_place_freed() => {}
+            }
         }
     }
 

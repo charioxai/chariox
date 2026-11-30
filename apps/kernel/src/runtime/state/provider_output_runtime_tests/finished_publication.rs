@@ -139,3 +139,67 @@ async fn a_parent_that_does_not_take_a_childs_end_holds_no_other_rooms_outcome()
     );
     assert!(store.agent_task_terminal_recorded(&child_task).unwrap());
 }
+
+/// Row 816 review: a publication turned away while every place of the work runs starts when a
+/// place frees up, with no further ledger step to ask for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publication_turned_away_by_full_work_starts_when_a_place_frees() {
+    let worktree = crate::test_support::TestWorktree::new("publish-full-work");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (room, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room.id(), agent.id());
+    let prompt = app
+        .sessions()
+        .get_session(room.id())
+        .unwrap()
+        .active_prompt_for_agent(agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let run = app
+        .providers()
+        .get_run_for_agent(room.id(), agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    // Every place of the work runs something that waits.
+    let (release, held) = tokio::sync::watch::channel(false);
+    for place in 0..super::super::task_work_flight::WORK_AT_ONCE {
+        let mut held = held.clone();
+        runtime.spawn_child_task_work(format!("hold:{place}"), move |_| async move {
+            let _ = held.wait_for(|released| *released).await;
+            Ok(())
+        });
+    }
+    let publisher = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let task = end_turn_unpublished(&runtime, room.id(), agent.id(), &prompt, &run);
+    let store = &runtime.owned.durable_state_store;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !store.agent_task_terminal_recorded(&task).unwrap(),
+        "no place was free for the publication"
+    );
+    // The places free up; nothing writes to the ledger.
+    release.send(true).unwrap();
+    let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !store.agent_task_terminal_recorded(&task).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    runtime.task_work_settled().await;
+    assert!(
+        recorded.is_ok(),
+        "the turned-away publication starts when a place frees up"
+    );
+}
