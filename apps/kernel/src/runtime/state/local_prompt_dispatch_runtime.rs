@@ -1031,6 +1031,15 @@ impl KernelRuntimeState {
         let dispatch_owns_active_prompt = self
             .owned
             .prompt_dispatch_matches_active_prompt(&dispatch)?;
+        // Row 741: the reload's closed admission refused this submit; it waits for the reload.
+        #[cfg(unix)]
+        if dispatch_owns_active_prompt
+            && !dispatch.steering
+            && crate::hot_reload::refused_for_reload(&error)
+        {
+            self.hold_prompt_refused_for_reload(&dispatch);
+            return Ok(());
+        }
         if dispatch_owns_active_prompt
             && matches!(&error, DaemonError::ProviderProtocol { message, .. }
                 if crate::app::claude_workspace_trust_declined(message))

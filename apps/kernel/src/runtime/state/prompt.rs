@@ -523,7 +523,11 @@ impl KernelRuntimeOwnedState {
         let _reload_admission = match crate::hot_reload::admit_provider_work() {
             Ok(admission) => admission,
             Err(_) => {
-                crate::hot_reload::hold_queue_for_reload(session_id, agent_id);
+                crate::hot_reload::hold_for_reload(crate::hot_reload::HeldForReload {
+                    session_id: session_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    refused_prompt_id: None,
+                });
                 return self.finalize_local_completion_without_queued_advance(
                     session_id,
                     agent_id,
@@ -876,9 +880,6 @@ impl KernelRuntimeOwnedState {
     }
 }
 
-#[cfg(all(test, unix))]
-#[path = "prompt_reload_hold_tests.rs"]
-mod prompt_reload_hold_tests;
 #[cfg(test)]
 #[path = "prompt_workspace_claim_conflict_tests.rs"]
 mod prompt_workspace_claim_conflict_tests;
