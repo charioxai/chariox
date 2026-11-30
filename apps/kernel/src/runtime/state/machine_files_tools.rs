@@ -651,19 +651,23 @@ fn transfer_result(destination: &Target, job: &FileTransferJob) -> RuntimeToolRe
     }
 }
 
-/// Row 778: file bytes travel as bytes since peer 452 (`framed_plaintext_v1`). A kernel without it
-/// reads none of them, so every file it sends or takes would wait out the link window at 0 bytes.
+/// The local protocol whose file slices travel as bytes (`data_base64`, peer 452). An older kernel
+/// reads no file reply of this one and sends none this one reads, so every file it sends or takes
+/// would wait out the link window at 0 bytes (row 778). Its gateway capability says nothing about
+/// the file wire: protocol 1014 already advertised `framed_plaintext_v1`.
+const FILE_BYTES_LOCAL_PROTOCOL: u32 = 1015;
+
 fn exchanges_files_with_this_kernel(
     presence: &chariox_relay::protocol::RelayKernelPresence,
 ) -> bool {
     presence
-        .capabilities
-        .iter()
-        .any(|capability| capability == crate::transport::framed_plaintext::CAPABILITY)
+        .local_protocol
+        .is_some_and(|version| version >= FILE_BYTES_LOCAL_PROTOCOL)
 }
 
 #[cfg(test)]
 mod release_tests {
+    // The 11-29 replacement machine ran protocol 1014 and advertised the gateway's byte framing.
     #[test]
     fn a_kernel_without_the_byte_wire_cannot_exchange_files() {
         let mut presence: chariox_relay::protocol::RelayKernelPresence =
@@ -671,14 +675,14 @@ mod release_tests {
                 "kernel_id": "kernel-7d5d19d790725aeb",
                 "machine_id": "agent-vm-s",
                 "public_key": "key",
-                "capabilities": ["gateway_v1"],
+                "capabilities": [crate::transport::framed_plaintext::CAPABILITY],
                 "local_protocol": 1014,
             }))
             .unwrap();
         assert!(!super::exchanges_files_with_this_kernel(&presence));
-        presence
-            .capabilities
-            .push(crate::transport::framed_plaintext::CAPABILITY.to_owned());
+        presence.local_protocol = None;
+        assert!(!super::exchanges_files_with_this_kernel(&presence));
+        presence.local_protocol = Some(super::FILE_BYTES_LOCAL_PROTOCOL);
         assert!(super::exchanges_files_with_this_kernel(&presence));
     }
 }
