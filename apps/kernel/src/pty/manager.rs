@@ -1909,8 +1909,8 @@ impl PtyManager {
         }
     }
 
-    /// Removal never blocks on a reap; tests that tear a process down retry it.
-    #[cfg(test)]
+    /// Removal never blocks on a reap; synchronous teardown (the hidden facade and tests)
+    /// retries it, bounded.
     pub(crate) fn remove_process_retrying(
         &mut self,
         provider_run_id: &str,
