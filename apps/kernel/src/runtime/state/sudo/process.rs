@@ -168,6 +168,18 @@ impl KernelRuntimeState {
             }
             covered.push(target.clone());
         }
+        drop(tracking);
+        // A run's teardown ends the run before it drops the run's covers. A cover verified before
+        // the teardown and stored after that drop finds the run ended here and takes back what it
+        // stored, so no ended run's covers stay in later lookups.
+        if self.reach_caller_for_run(run_id).is_err() {
+            self.owned
+                .provider_process_tracking
+                .write()
+                .agent_covered
+                .remove(run_id);
+            return Err(Refusal::Ended.error());
+        }
         Ok(super::super::kernel_access::cover::covered_process(&target))
     }
 

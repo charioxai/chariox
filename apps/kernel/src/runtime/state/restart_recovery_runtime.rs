@@ -253,6 +253,7 @@ impl KernelRuntimeState {
         #[cfg(unix)]
         crate::hot_reload::end_unclaimed_providers();
         self.end_background_provider_tools_left_by_restart();
+        self.end_agent_covers_left_by_restart();
         // Recovery gave every turn it could continue a running provider. A turn
         // still active without one would show as running while nothing works
         // on it, and hold the prompts queued behind it.
@@ -270,6 +271,32 @@ impl KernelRuntimeState {
         )
         .await;
         summary
+    }
+
+    /// The covers a hot reload handed over end with the runs no recovered prompt claimed: those
+    /// runs ended with their turns, and nothing else drops what they covered (row 776).
+    pub(super) fn end_agent_covers_left_by_restart(&self) {
+        let owned = &self.owned;
+        let covering_runs = owned
+            .provider_process_tracking
+            .read()
+            .agent_covered
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let ended = covering_runs
+            .into_iter()
+            .filter(|run_id| {
+                !owned
+                    .provider_store
+                    .get_run(run_id)
+                    .is_ok_and(|run| run.state() != crate::provider::ProviderRunState::Ended)
+            })
+            .collect::<Vec<_>>();
+        let mut tracking = owned.provider_process_tracking.write();
+        for run_id in ended {
+            tracking.agent_covered.remove(&run_id);
+        }
     }
 
     /// A provider process this kernel did not take over from its predecessor
