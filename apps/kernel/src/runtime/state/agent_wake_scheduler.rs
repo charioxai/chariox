@@ -935,9 +935,11 @@ fn lost_watch_report(wake: &AgentWake, now: u64, outcome: LostWatch) -> String {
             "the kernel restarted and stopped the processes it could attribute to it, but cannot rule out others it started, so it may still be running and its exit is unknown",
             CHECK_FIRST,
         ),
+        // It most likely ended unwatched, maybe after doing its work (a migration leaves no
+        // survivor): finding none is no reason to run it again.
         LostWatch::NoneAttributed => (
             "no process of it was found after the restart, so it most likely ended while the kernel was down, but the kernel cannot rule out others it started, so it may still be running and its exit is unknown",
-            CHECK_FIRST,
+            "check for what remains first, then check its output and what it changed before deciding to run it again",
         ),
         LostWatch::Unconfirmed => (
             "the kernel restarted and could not confirm that it, or anything it started, has stopped, so it may still be running and its exit is unknown",
