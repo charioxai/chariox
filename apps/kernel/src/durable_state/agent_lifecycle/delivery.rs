@@ -272,6 +272,16 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             agent,
             sequences,
         } => {
+            // Shown first: a reply request read while still pending is bound to the reading turn
+            // before an urgent message is promoted out of pending below.
+            apply_row(
+                tx,
+                Operation::MarkShown {
+                    room: room.clone(),
+                    agent: agent.clone(),
+                    sequences: sequences.clone(),
+                },
+            )?;
             for sequence in &sequences {
                 tx.execute(
                     "INSERT OR IGNORE INTO agent_inbox_read(sequence) SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3",
@@ -289,14 +299,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     super::wakes::record_delivery(tx, &event)?;
                 }
             }
-            apply_row(
-                tx,
-                Operation::MarkShown {
-                    room,
-                    agent,
-                    sequences,
-                },
-            )
+            Ok(Outcome::Saved)
         }
         Operation::MarkShown {
             room,
