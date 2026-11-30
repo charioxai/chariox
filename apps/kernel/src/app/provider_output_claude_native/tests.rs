@@ -396,7 +396,7 @@ fn yolo_rendered_permission_is_confirmed_without_user_interaction() {
         .as_deref()
         .is_some_and(|marker| marker.starts_with("permission:")));
     app.pty
-        .remove_process(run.id())
+        .remove_process_retrying(run.id())
         .expect("test provider PTY should stop");
     let _ = fs::remove_dir_all(root);
 }
@@ -890,7 +890,7 @@ fn rendered_permission_resolution_does_not_reinject_native_prompt() {
 
     let marker = claude_native_marker(&context_file);
     app.pty
-        .remove_process(run.id())
+        .remove_process_retrying(run.id())
         .expect("test provider PTY should stop");
     let _ = fs::remove_dir_all(root);
     assert_eq!(
@@ -2313,7 +2313,7 @@ fn workspace_trust_approval_frame(choices: &str, expected_input: &str, frame_mod
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        app.pty.remove_process(run.id()).unwrap();
+        app.pty.remove_process_retrying(run.id()).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         return;
     }
@@ -2453,7 +2453,7 @@ fn workspace_trust_approval_frame(choices: &str, expected_input: &str, frame_mod
         "the real PTY dispatch must contain the task exactly once: {captured:?}"
     );
     app.pty
-        .remove_process(run.id())
+        .remove_process_retrying(run.id())
         .expect("test provider PTY should stop");
     let _ = fs::remove_dir_all(root);
 }
@@ -2558,7 +2558,7 @@ fn claude_native_handoff_takes_only_the_room_its_turn_leaves() {
     crate::provider::ensure_claude_native_hidden_context_fits(run.id(), &hidden)
         .expect("the written context should fit the hook delivery");
     app.pty
-        .remove_process(run.id())
+        .remove_process_retrying(run.id())
         .expect("test provider PTY should stop");
     let _ = fs::remove_dir_all(root);
 }
@@ -3951,7 +3951,7 @@ fn queued_claude_failed_request_note_impl(receipts: bool, steering: bool) {
             .unwrap()
             .failed_requests()
             .len();
-        app.pty.remove_process(run.id()).unwrap();
+        app.pty.remove_process_retrying(run.id()).unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(
             marker.as_deref(),
@@ -4282,6 +4282,7 @@ fn native_claude_cancellation_clears_only_its_unacknowledged_composer() {
             app.pty.has_process(run.id()),
             "native cancellation must preserve the user's provider TUI"
         );
+        app.pty.remove_process_retrying(run.id()).unwrap();
         crate::app::provider_runtime::ProviderProcessTracker::new(&mut app)
             .remove_run(run.id())
             .unwrap();
@@ -4361,7 +4362,7 @@ fn native_auto_compaction_hook_keeps_current_user_turn() {
         &app.sessions().get_session(session.id()).unwrap(),
         agent.id(),
     );
-    app.pty.remove_process(run.id()).unwrap();
+    app.pty.remove_process_retrying(run.id()).unwrap();
     fs::remove_dir_all(&root).unwrap();
     assert_eq!(
         active_id.as_deref(),
@@ -4728,7 +4729,7 @@ fn claude_native_skill_retry_capture(recent: &str) -> String {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    app.pty.remove_process(run.id()).unwrap();
+    app.pty.remove_process_retrying(run.id()).unwrap();
     let _ = fs::remove_dir_all(root);
     captured
 }
@@ -5179,7 +5180,7 @@ fn claude_native_receipt_hook_context_keeps_the_selected_skill_body() {
         .process(session.id(), run.id(), &run, None)
         .unwrap();
     let receipts = skill_hook_fakes::HOOK_RECEIPTS.lock().unwrap().clone();
-    app.pty.remove_process(run.id()).unwrap();
+    app.pty.remove_process_retrying(run.id()).unwrap();
     let _ = fs::remove_dir_all(root);
     assert!(
         delivered.contains("SKILL-BODY-MARKER-77"),
@@ -5255,7 +5256,7 @@ fn claude_native_typed_skill_reaches_the_hook_context() {
         .unwrap();
     let delivered =
         fs::read_to_string(root.join("hook-context-responses/typed-skill-request.txt")).unwrap();
-    app.pty.remove_process(run.id()).unwrap();
+    app.pty.remove_process_retrying(run.id()).unwrap();
     let _ = fs::remove_dir_all(root);
     assert!(
         delivered.contains("SKILL-BODY-MARKER-77"),
@@ -5345,7 +5346,7 @@ fn claude_native_typed_redirect_acceptance_consumes_the_pending_handoff() {
             &serde_json::json!({"hook_context_request_id":"typed-redirect-request"}),
         )
         .unwrap();
-    app.pty.remove_process(run.id()).unwrap();
+    app.pty.remove_process_retrying(run.id()).unwrap();
     let _ = fs::remove_dir_all(root);
     assert_eq!(
         policy.accepted.load(std::sync::atomic::Ordering::SeqCst),
@@ -5455,7 +5456,7 @@ fn claude_native_local_typed_redirect_without_loads_consumes_the_pending_handoff
             &serde_json::json!({"hook_context_request_id":"typed-redirect-second"}),
         )
         .unwrap();
-    app.pty.remove_process(run.id()).unwrap();
+    app.pty.remove_process_retrying(run.id()).unwrap();
     let _ = fs::remove_dir_all(root);
     assert_eq!(
         policy.accepted.load(std::sync::atomic::Ordering::SeqCst),
