@@ -5,7 +5,8 @@
 // Each cell checks the agent's one chariox.files.copy call in its turn's history and how it ended.
 // The older destination is a stand-in, not a protocol-1014 kernel: an older kernel cannot enroll with
 // this drill's loopback Cloud, so the stand-in registers on the real relay with a fresh identity key,
-// as protocol 1014 with the gateway's framing flag, and counts the peer requests that reach it.
+// as protocol 1014 with the gateway's framing flag, and counts the peer requests the relay delivers
+// to it. A second registered stand-in sends it one request first, to prove the count sees delivery.
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto"
 import { createRequire } from "node:module"
@@ -55,8 +56,9 @@ async function turnCalls(marker) {
   }
 }
 
-// A kernel that registers on the relay as protocol 1014 with the gateway's framing flag.
-async function olderStandIn() {
+// A kernel that registers on the relay as protocol 1014 with the gateway's framing flag, and keeps
+// each peer request the relay delivers to it.
+async function olderStandIn(machineId) {
   const cloud = JSON.parse(a.env.CHARIOX_CLOUD_RELAY_CONFIG_JSON)
   const post = async (path, body) => {
     const response = await fetch(`${cloud.api_url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
@@ -66,7 +68,7 @@ async function olderStandIn() {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
   const jwk = publicKey.export({ format: "jwk" })
   const publicKeyBase64 = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, "base64url"), Buffer.from(jwk.y, "base64url")]).toString("base64")
-  const kernelId = `kernel-${randomBytes(8).toString("hex")}`, machineId = "ao-machine-older"
+  const kernelId = `kernel-${randomBytes(8).toString("hex")}`
   await post("/auth/kernel/migrate", { kernelId, machineId, publicKeyThumbprint: sha256hex(publicKeyBase64) })
   await post("/kernels/presence", { kernelId, machineId, status: "ONLINE", metadata: { relay_public_key: publicKeyBase64 } })
   const { token } = await post("/relay/token", { subject: kernelId, subjectKind: "kernel", publicKeyThumbprint: sha256hex(publicKeyBase64), allowedActions: ["daemon.register", "daemon.heartbeat", "packet.route", "peer.request", "peer.event"] })
@@ -77,11 +79,15 @@ async function olderStandIn() {
     socket.once("open", () => resolve(offered))
     socket.once("error", reject)
   })
-  const peerRequests = [], envelopes = []
-  socket.on("message", data => {
+  const incoming = [], envelopes = []
+  socket.on("message", (data, binary) => {
+    // The stand-in offers no binary requests, so every delivery is a JSON envelope.
+    if (binary) return envelopes.push("binary")
     const envelope = JSON.parse(String(data))
     envelopes.push(envelope.kind)
-    if (envelope.kind === "daemon_peer_request") peerRequests.push(envelope.request_id)
+    if (envelope.kind === "daemon_incoming_peer_request") {
+      incoming.push({ relay_request_id: envelope.relay_request_id, from: envelope.from_daemon_id })
+    }
   })
   const registration = {
     auth_token: token, daemon_id: kernelId, machine_id: machineId, kernel_started_at_ms: Date.now(),
@@ -91,7 +97,12 @@ async function olderStandIn() {
   const proof = sign("sha256", Buffer.from(message), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64")
   socket.send(JSON.stringify({ kind: "daemon_register", registration, proof }))
   await until(() => envelopes.includes("daemon_registered"), "the older stand-in registers on the relay", 15000)
-  return { kernelId, peerRequests, close: () => socket.close() }
+  // A request to another kernel; its ciphertext is never opened by the relay.
+  const request = target => socket.send(JSON.stringify({
+    kind: "daemon_peer_request", request_id: `probe-${randomBytes(4).toString("hex")}`, target: { daemon_id: target },
+    encrypted_request: { sender_public_key: publicKeyBase64, nonce: randomBytes(12).toString("base64"), ciphertext: randomBytes(32).toString("base64") },
+  }))
+  return { kernelId, incoming, envelopes, request, close: () => socket.close() }
 }
 
 // The tool result the agent got, as the kernel answered it.
@@ -113,7 +124,13 @@ async function copyTurn(label, source, machine, landing) {
   return { marker, seconds: Math.round((Date.now() - started) / 1000), ...(await turnCalls(marker)) }
 }
 
-const standIn = await olderStandIn().catch(async error => { await drill.cleanup(); throw error })
+const standIns = []
+const registered = async machine => {
+  try { standIns.push(await olderStandIn(machine)) } catch (error) { standIns.forEach(it => it.close()); await drill.cleanup(); throw error }
+  return standIns.at(-1)
+}
+const standIn = await registered("ao-machine-older")
+const prober = await registered("ao-machine-probe")
 try {
   // The 11-29 pair: a two-file pins folder of 88 bytes, and a folder of many small files.
   const pins = join(a.dir, "work", "pins"), tree = join(a.dir, "work", "tree")
@@ -138,10 +155,17 @@ try {
     record(`${label}-copy`, { seconds: cell.seconds, copies: cell.copies.length, shells: cell.shells.length, state: payload?.state, job: payload?.job_id, copied: results[label].copied })
   }
 
+  // The count sees a request the relay delivers: the prober's reaches the stand-in.
+  prober.request(standIn.kernelId)
+  await until(() => standIn.incoming.some(request => request.from === prober.kernelId), "the stand-in counts a delivered peer request", 15000)
+  const fromKernel = () => standIn.incoming.filter(request => request.from === a.status.daemon_id)
+  const before = fromKernel().length
+  record("stand-in-counts-delivery", { incoming: standIn.incoming, fromKernelBefore: before })
   const older = await copyTurn("older", pins, standIn.kernelId, "/tmp/never-written")
   const [refusal] = older.copies
-  results.older = { ...older, peerRequestsAtStandIn: standIn.peerRequests.length }
-  record("older-copy", { seconds: older.seconds, copies: older.copies.length, status: refusal?.status, error: (refusal?.error ?? refusal?.output ?? "").slice(0, 300), peerRequests: standIn.peerRequests.length })
+  const during = fromKernel().slice(before)
+  results.older = { ...older, incomingAtStandIn: standIn.incoming, requestsDuringRefusal: during }
+  record("older-copy", { seconds: older.seconds, copies: older.copies.length, status: refusal?.status, error: (refusal?.error ?? refusal?.output ?? "").slice(0, 300), requestsDuringRefusal: during.length })
   save("results.json", results)
 
   for (const label of ["pins", "tree"]) {
@@ -159,10 +183,10 @@ try {
   assert.equal(older.copies.length, 1, `older: one chariox.files.copy call: ${JSON.stringify(older.copies)}`)
   assert.equal(older.shells.length, 0, "older: no shell call")
   assert.match(`${refusal.error ?? ""} ${refusal.output ?? ""}`, /older Chariox release that cannot exchange files with this kernel; update it/)
-  assert.equal(standIn.peerRequests.length, 0, "the older kernel received no request")
+  assert.deepEqual(during, [], "the older kernel received no request for the refused copy")
   assert(older.seconds < 120, `older: the refusal came at once, not after a wait (${older.seconds}s)`)
   record("files-copy-cells-pass")
 } finally {
-  standIn.close()
+  standIns.forEach(it => it.close())
   await drill.cleanup()
 }
