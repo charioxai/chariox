@@ -1434,7 +1434,13 @@ impl KernelRuntimeState {
                 return Ok(provider_run_id);
             }
             return self
-                .launch_recovered_prompt_provider(session_id, agent_id)
+                .launch_provider_without_app(
+                    |app| {
+                        let run = app.start_prompt_provider_run_for_agent(session_id, agent_id)?;
+                        Ok((run, ()))
+                    },
+                    |_, provider_run_id, ()| Ok(provider_run_id),
+                )
                 .await;
         };
         let node_run_id =
@@ -1444,54 +1450,62 @@ impl KernelRuntimeState {
                     operation: "recover workflow provider",
                     message: "workflow prompt has no node binding".into(),
                 })?;
-        self.with_app_side_effect(|app| {
-            crate::app::workflow_runtime::ensure_workflow_provider_run_for_node_from_runtime(
-                app,
-                session_id,
-                agent_id,
-                workflow_run_id,
-                node_run_id,
-            )
-        })
+        self.launch_provider_without_app(
+            |app| {
+                let run =
+                    crate::app::workflow_runtime::start_workflow_provider_run_for_node_from_runtime(
+                        app,
+                        session_id,
+                        agent_id,
+                        workflow_run_id,
+                        node_run_id,
+                    )?;
+                Ok((run, ()))
+            },
+            |_, provider_run_id, ()| Ok(provider_run_id),
+        )
         .await
     }
 
-    /// Every agent's recovery shares the app: a new process's provider handshake (a Codex
-    /// app-server can take long to answer) runs without it, so one agent's slow launch holds
-    /// back only its own turn.
-    async fn launch_recovered_prompt_provider(
+    /// Every agent's recovery and dispatch shares the app: a new process's provider handshake
+    /// (a Codex app-server can take long to answer) runs without it, so one agent's slow launch
+    /// holds back only its own turn. `bind` follows under the app once the run takes turns, with
+    /// what `start` noted for it.
+    pub(super) async fn launch_provider_without_app<S>(
         &self,
-        session_id: &str,
-        agent_id: &str,
+        start: impl FnOnce(&mut DaemonApp) -> Result<(crate::app::PromptProviderRun, S), DaemonError>,
+        bind: impl FnOnce(&mut DaemonApp, String, S) -> Result<String, DaemonError>,
     ) -> Result<String, DaemonError> {
         let started = match self
-            .with_app_side_effect(|app| {
-                app.start_prompt_provider_run_for_agent(session_id, agent_id)
+            .with_app_side_effect(move |app| match start(app)? {
+                (crate::app::PromptProviderRun::Ready(provider_run_id), noted) => {
+                    bind(app, provider_run_id, noted).map(std::ops::ControlFlow::Break)
+                }
+                started => Ok(std::ops::ControlFlow::Continue((started, bind))),
             })
             .await?
         {
-            crate::app::PromptProviderRun::Ready(provider_run_id) => return Ok(provider_run_id),
-            crate::app::PromptProviderRun::Started(started) => started,
+            std::ops::ControlFlow::Break(provider_run_id) => return Ok(provider_run_id),
+            std::ops::ControlFlow::Continue(started) => started,
         };
-        let _initialization_permit = self.provider_runtime_lanes.acquire(started.run.id()).await;
-        let run = started.run.clone();
-        let credentials = started.provider_credential_env.clone();
-        let binding = tokio::task::spawn_blocking(move || {
-            crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
-                &run,
-                &credentials,
-            )
+        let ((started, noted), bind) = started;
+        let _initialization_permit = self
+            .provider_runtime_lanes
+            .acquire(started.provider_run_id())
+            .await;
+        let binding = tokio::task::spawn_blocking(started.handshake())
+            .await
+            .unwrap_or_else(|error| {
+                Err(DaemonError::LocalTransport {
+                    operation: "initialize recovered provider runtime",
+                    message: error.to_string(),
+                })
+            });
+        self.with_app_side_effect(|app| {
+            let provider_run_id = app.finish_prompt_provider_run(started, binding)?;
+            bind(app, provider_run_id, noted)
         })
         .await
-        .unwrap_or_else(|error| {
-            Err(DaemonError::LocalTransport {
-                operation: "initialize recovered provider runtime",
-                message: error.to_string(),
-            })
-        });
-        self.with_app_side_effect(|app| app.finish_detached_provider_launch(&started, binding))
-            .await
-            .map(|run| run.id().to_string())
     }
 
     /// A leased agent's turn goes on in a new process launched from the worker's own tracked
@@ -5407,91 +5421,70 @@ mod tests {
         );
     }
 
-    /// Row 361: after a restart one agent's new provider process does not answer its handshake
-    /// (a Codex app-server that hangs). Another agent's turn still reaches its provider while
-    /// that launch is held.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_stalled_provider_launch_does_not_hold_back_another_agents_recovery() {
-        let worktree = std::env::current_dir().expect("test workspace should resolve");
-        let worktree = worktree.to_string_lossy().into_owned();
-        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
-        let mut turns = Vec::new();
-        for index in 0..2 {
-            let (session, _default_agent) = KernelSessionService::new(&mut app)
-                .create_session(CreateSessionRequest::new(
-                    format!("workspace-stalled-launch-{index}"),
-                    worktree.as_str(),
-                ))
-                .expect("session should create");
-            let agent = KernelSessionService::new(&mut app)
-                .spawn_agent(
-                    CreateAgentRequest::new(session.id(), "dev-stub")
-                        .with_worktree(worktree.as_str()),
-                )
-                .expect("agent should create");
-            let attachment = KernelSessionService::new(&mut app)
-                .attach(AttachRequest::new(
-                    session.id(),
-                    format!("attachment-stalled-launch-{index}"),
-                    ClientCapabilityLevel::FullTerminal,
-                ))
-                .expect("attachment should attach");
-            let prompt = PromptQueueItem::new(
-                format!("prompt-stalled-launch-{index}"),
-                attachment.id(),
-                agent.id(),
-                "continue after restart",
-                PromptStatus::Queued,
-            )
-            .with_durable_operation(
-                format!("command-stalled-launch-{index}"),
-                format!("fingerprint-stalled-launch-{index}"),
-            );
-            let crate::session::PromptSubmissionOutcome::Started { prompt } = app
-                .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
-                .expect("prompt should be accepted")
-            else {
-                panic!("prompt should start");
-            };
-            // Admitted, never sent: no provider process holds the turn after the restart.
-            app.mark_active_prompt_delivery(
+    /// An agent whose turn the provider admitted but never received when the kernel stopped:
+    /// after the restart no provider process holds the turn.
+    fn admit_turn_lost_by_a_restart(
+        app: &mut DaemonApp,
+        worktree: &str,
+        label: &str,
+    ) -> (String, String) {
+        let (session, _default_agent) = KernelSessionService::new(app)
+            .create_session(CreateSessionRequest::new(
+                format!("workspace-{label}"),
+                worktree,
+            ))
+            .expect("session should create");
+        let agent = KernelSessionService::new(app)
+            .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_worktree(worktree))
+            .expect("agent should create");
+        let attachment = KernelSessionService::new(app)
+            .attach(AttachRequest::new(
                 session.id(),
-                agent.id(),
-                prompt.id(),
-                crate::session::DurablePromptDeliveryPhase::Accepted,
-                None,
-                None,
-            )
-            .expect("delivery phase should persist");
-            app.attachments().remove_session_attachments(session.id());
-            let mut restored = app
-                .sessions()
-                .get_session(session.id())
-                .expect("session should load before simulated restart");
-            restored.reconcile_after_kernel_restart();
-            app.sessions_mut().restore_session(restored);
-            turns.push((session.id().to_string(), agent.id().to_string()));
-        }
-        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
-            Arc::new(Mutex::new(app)),
-            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
-        );
-        let runtime = router.runtime_state();
-        // Recovery takes the turns in session order: the first one's launch stalls.
-        let first_session = runtime
-            .owned
-            .session_store
-            .list_all_sessions()
-            .into_iter()
-            .find(|session| {
-                turns
-                    .iter()
-                    .any(|(session_id, _)| session.id() == session_id)
-            })
-            .expect("the sessions should restore");
-        turns.sort_by_key(|(session_id, _)| session_id != first_session.id());
-        let (_, stalled_agent_id) = &turns[0];
-        let (session_id, agent_id) = &turns[1];
+                format!("attachment-{label}"),
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should attach");
+        let prompt = PromptQueueItem::new(
+            format!("prompt-{label}"),
+            attachment.id(),
+            agent.id(),
+            "continue after restart",
+            PromptStatus::Queued,
+        )
+        .with_durable_operation(format!("command-{label}"), format!("fingerprint-{label}"));
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+            .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+            .expect("prompt should be accepted")
+        else {
+            panic!("prompt should start");
+        };
+        app.mark_active_prompt_delivery(
+            session.id(),
+            agent.id(),
+            prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Accepted,
+            None,
+            None,
+        )
+        .expect("delivery phase should persist");
+        app.attachments().remove_session_attachments(session.id());
+        let mut restored = app
+            .sessions()
+            .get_session(session.id())
+            .expect("session should load before simulated restart");
+        restored.reconcile_after_kernel_restart();
+        app.sessions_mut().restore_session(restored);
+        (session.id().to_string(), agent.id().to_string())
+    }
+
+    /// Runs restart recovery while `stalled_agent_id`'s new provider process does not answer its
+    /// handshake, and says whether `agent_id`'s turn reached its provider during that hold.
+    async fn recover_with_a_held_handshake(
+        runtime: &KernelRuntimeState,
+        stalled_agent_id: &str,
+        session_id: &str,
+        agent_id: &str,
+    ) -> (bool, DurableRestartRecoverySummary) {
         let hold = crate::provider::ProviderInitializationHold::install(
             stalled_agent_id,
             std::time::Duration::from_secs(10),
@@ -5526,6 +5519,49 @@ mod tests {
         }
         hold.release();
         let summary = recovery.await.expect("recovery should finish");
+        (delivered_while_held, summary)
+    }
+
+    /// Row 361: after a restart one agent's new provider process does not answer its handshake
+    /// (a Codex app-server that hangs). Another agent's turn still reaches its provider while
+    /// that launch is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_provider_launch_does_not_hold_back_another_agents_recovery() {
+        let worktree = std::env::current_dir().expect("test workspace should resolve");
+        let worktree = worktree.to_string_lossy().into_owned();
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let mut turns = (0..2)
+            .map(|index| {
+                admit_turn_lost_by_a_restart(
+                    &mut app,
+                    &worktree,
+                    &format!("stalled-launch-{index}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        );
+        let runtime = router.runtime_state();
+        // Recovery takes the turns in session order: the first one's launch stalls.
+        let first_session = runtime
+            .owned
+            .session_store
+            .list_all_sessions()
+            .into_iter()
+            .find(|session| {
+                turns
+                    .iter()
+                    .any(|(session_id, _)| session.id() == session_id)
+            })
+            .expect("the sessions should restore");
+        turns.sort_by_key(|(session_id, _)| session_id != first_session.id());
+        let (_, stalled_agent_id) = &turns[0];
+        let (session_id, agent_id) = &turns[1];
+
+        let (delivered_while_held, summary) =
+            recover_with_a_held_handshake(&runtime, stalled_agent_id, session_id, agent_id).await;
 
         assert!(
             delivered_while_held,
@@ -5533,6 +5569,71 @@ mod tests {
         );
         assert_eq!(summary.accepted_local_redispatched, 2, "{summary:?}");
         assert_eq!(summary.failed_reconciliations, 0, "{summary:?}");
+    }
+
+    /// Row 361: a workflow node's turn needs a new workflow-capable process after a restart, and
+    /// its handshake does not answer. Another agent's turn still reaches its provider meanwhile,
+    /// and the node's process keeps its workflow tools and node binding once released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_workflow_provider_launch_does_not_hold_back_another_agents_recovery() {
+        let worktree = std::env::current_dir().expect("test workspace should resolve");
+        let worktree = worktree.to_string_lossy().into_owned();
+        let (runtime, workflow_session_id, workflow_agent_id) =
+            runtime_with_workflow_prompt(false, true);
+        let (session_id, agent_id) = runtime
+            .with_app_side_effect(|app| {
+                admit_turn_lost_by_a_restart(app, &worktree, "stalled-workflow-launch")
+            })
+            .await;
+        let workflow_session = runtime
+            .owned
+            .session_store
+            .get_session(&workflow_session_id)
+            .unwrap();
+        let workflow_prompt = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&workflow_session, &workflow_agent_id)
+            .unwrap();
+
+        let (delivered_while_held, summary) =
+            recover_with_a_held_handshake(&runtime, &workflow_agent_id, &session_id, &agent_id)
+                .await;
+
+        assert!(
+            delivered_while_held,
+            "the other agent's turn should reach its provider while the workflow launch is held"
+        );
+        assert_eq!(summary.accepted_local_redispatched, 2, "{summary:?}");
+        assert_eq!(summary.failed_reconciliations, 0, "{summary:?}");
+        let run = runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&workflow_session_id, &workflow_agent_id)
+            .expect("the workflow node's provider should launch");
+        assert!(
+            run.workflow_tools_enabled(),
+            "the recovered node needs its workflow tools"
+        );
+        let workflow_session = runtime
+            .owned
+            .session_store
+            .get_session(&workflow_session_id)
+            .unwrap();
+        let recovered = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&workflow_session, &workflow_agent_id)
+            .unwrap();
+        assert_eq!(recovered.id(), workflow_prompt.id());
+        assert_eq!(
+            recovered.workflow_run_id(),
+            workflow_prompt.workflow_run_id()
+        );
+        assert_eq!(
+            recovered.workflow_node_run_id(),
+            workflow_prompt.workflow_node_run_id()
+        );
     }
 
     #[tokio::test]

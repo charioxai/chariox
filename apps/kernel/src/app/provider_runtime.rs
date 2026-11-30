@@ -65,23 +65,50 @@ impl DaemonApp {
         request: LaunchProviderRequest,
         workflow_node_run_id: Option<&str>,
     ) -> Result<RuntimeProviderRun, DaemonError> {
+        let started =
+            self.begin_workflow_provider_launch_for_node(request, workflow_node_run_id)?;
+        let binding = ProviderProcessService::initialize_runtime_binding_with_credentials(
+            &started.run,
+            &started.provider_credential_env,
+        );
+        self.finish_workflow_provider_launch(&started, binding)
+    }
+
+    /// Starts a workflow-capable run and its process; the provider handshake is still to come.
+    /// A caller that must not hold the app through a slow handshake runs it, then
+    /// [`Self::finish_workflow_provider_launch`].
+    pub(crate) fn begin_workflow_provider_launch_for_node(
+        &mut self,
+        request: LaunchProviderRequest,
+        workflow_node_run_id: Option<&str>,
+    ) -> Result<StartedProviderLaunch, DaemonError> {
         let started = self.start_provider_launch_with_options(request, false, true)?;
         if let Some(workflow_node_run_id) = workflow_node_run_id {
             self.providers
                 .mark_workflow_fresh_context(started.run.id(), workflow_node_run_id)?;
         }
-        let binding = match ProviderProcessService::initialize_runtime_binding_with_credentials(
-            &started.run,
-            &started.provider_credential_env,
-        ) {
-            Ok(binding) => binding,
-            Err(error) => {
-                self.fail_provider_launch(&started, &error);
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.finish_provider_launch(&started, binding) {
-            self.fail_provider_launch(&started, &error);
+        Ok(started)
+    }
+
+    pub(crate) fn finish_workflow_provider_launch(
+        &mut self,
+        started: &StartedProviderLaunch,
+        binding: Result<Option<ProviderRuntimeBinding>, DaemonError>,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        // A handshake run without the app can end after its run did (its agent was stopped):
+        // that end stands, and the handshake's result is dropped.
+        let current = self.providers.get_run(started.run.id())?;
+        if current.state() != crate::provider::ProviderRunState::Starting {
+            return Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: current.id().to_string(),
+                state: current.state(),
+                operation: "finish launch",
+            });
+        }
+        if let Err(error) =
+            binding.and_then(|binding| self.finish_provider_launch(started, binding))
+        {
+            self.fail_provider_launch(started, &error);
             return Err(error);
         }
         self.providers.get_run(started.run.id())

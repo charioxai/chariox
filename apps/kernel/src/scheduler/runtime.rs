@@ -582,13 +582,24 @@ pub fn ensure_fresh_workflow_provider_run_for_agent(
     prompt_dispatch::ensure_workflow_provider_run_for_agent(app, session_id, agent_id, true, None)
 }
 
-pub fn ensure_fresh_workflow_provider_run_for_node(
+/// The workflow run a turn goes to, without its provider handshake (see
+/// [`DaemonApp::start_prompt_provider_run_for_agent`]).
+pub(crate) fn start_workflow_provider_run_for_agent(
+    app: &mut DaemonApp,
+    session_id: &str,
+    agent_id: &str,
+) -> Result<crate::app::PromptProviderRun, DaemonError> {
+    prompt_dispatch::start_workflow_provider_run_for_agent(app, session_id, agent_id, false, None)
+}
+
+/// A fresh workflow run for `workflow_node_run_id`, without its provider handshake.
+pub(crate) fn start_fresh_workflow_provider_run_for_node(
     app: &mut DaemonApp,
     session_id: &str,
     agent_id: &str,
     workflow_node_run_id: &str,
-) -> Result<String, DaemonError> {
-    prompt_dispatch::ensure_workflow_provider_run_for_agent(
+) -> Result<crate::app::PromptProviderRun, DaemonError> {
+    prompt_dispatch::start_workflow_provider_run_for_agent(
         app,
         session_id,
         agent_id,

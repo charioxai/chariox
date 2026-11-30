@@ -460,20 +460,36 @@ impl KernelRuntimeState {
         dispatch: &crate::app::KernelPromptDispatch,
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<crate::app::KernelPromptDispatch, DaemonError> {
-        let provider_run_id = self
-            .with_app_side_effect(|app| {
-                if prompt.workflow_run_id().is_some() {
-                    crate::app::workflow_runtime::ensure_workflow_provider_run_for_prompt_from_runtime(
-                        app,
-                        &dispatch.session_id,
-                        &dispatch.agent_id,
-                        prompt,
+        let (session_id, agent_id) = (dispatch.session_id.as_str(), dispatch.agent_id.as_str());
+        let provider_run_id = if prompt.workflow_run_id().is_some() {
+            self.launch_provider_without_app(
+                |app| {
+                    crate::app::workflow_runtime::start_workflow_provider_run_for_prompt_from_runtime(
+                        app, session_id, agent_id, prompt,
                     )
-                } else {
-                    app.ensure_prompt_provider_run_for_agent(&dispatch.session_id, &dispatch.agent_id)
-                }
-            })
-            .await?;
+                },
+                |app, provider_run_id, fresh_context| {
+                    crate::app::workflow_runtime::bind_workflow_prompt_provider_run(
+                        app,
+                        session_id,
+                        agent_id,
+                        prompt,
+                        fresh_context,
+                        provider_run_id,
+                    )
+                },
+            )
+            .await?
+        } else {
+            self.launch_provider_without_app(
+                |app| {
+                    let run = app.start_prompt_provider_run_for_agent(session_id, agent_id)?;
+                    Ok((run, ()))
+                },
+                |_, provider_run_id, ()| Ok(provider_run_id),
+            )
+            .await?
+        };
         Ok(crate::app::KernelPromptDispatch {
             provider_run_id,
             ..dispatch.clone()

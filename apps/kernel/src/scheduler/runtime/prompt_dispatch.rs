@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::app::DaemonApp;
+use crate::app::{DaemonApp, PromptProviderRun};
 use crate::error::DaemonError;
 use crate::provider::LaunchProviderRequest;
 use crate::session::{PromptQueueItem, PromptSubmissionOutcome};
@@ -110,7 +110,6 @@ pub(super) fn dispatch_workflow_prompt(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ensure_workflow_provider_run_for_agent(
     app: &mut DaemonApp,
     session_id: &str,
@@ -118,6 +117,25 @@ pub(super) fn ensure_workflow_provider_run_for_agent(
     fresh_context: bool,
     workflow_node_run_id: Option<&str>,
 ) -> Result<String, DaemonError> {
+    let run = start_workflow_provider_run_for_agent(
+        app,
+        session_id,
+        agent_id,
+        fresh_context,
+        workflow_node_run_id,
+    )?;
+    app.initialize_prompt_provider_run(run)
+}
+
+/// The workflow run a turn goes to, without its provider handshake (see
+/// [`DaemonApp::start_prompt_provider_run_for_agent`]).
+pub(super) fn start_workflow_provider_run_for_agent(
+    app: &mut DaemonApp,
+    session_id: &str,
+    agent_id: &str,
+    fresh_context: bool,
+    workflow_node_run_id: Option<&str>,
+) -> Result<PromptProviderRun, DaemonError> {
     // A workflow node's process can start before its prompt is active: the
     // substitute is then bound to the node, and the dispatch that finds the
     // active prompt relaunches it for that turn.
@@ -143,17 +161,20 @@ fn launch_workflow_provider_run_for_agent(
     agent_id: &str,
     fresh_context: bool,
     workflow_node_run_id: Option<&str>,
-) -> Result<String, DaemonError> {
+) -> Result<PromptProviderRun, DaemonError> {
     if fresh_context {
         app.end_agent_provider_run(session_id, agent_id)?;
     }
     app.retire_finished_turn_substitute_run(session_id, agent_id)?;
     if let Some(run) = app.providers().get_run_for_agent(session_id, agent_id) {
         if run.workflow_tools_enabled() {
-            let provider_run_id = app.ensure_prompt_provider_run_for_agent(session_id, agent_id)?;
-            app.sessions_mut()
-                .set_active_provider_run(session_id, Some(provider_run_id.clone()))?;
-            return Ok(provider_run_id);
+            let run = app.start_prompt_provider_run_for_agent(session_id, agent_id)?;
+            // A started run becomes the session's active run once its handshake is applied.
+            if let PromptProviderRun::Ready(provider_run_id) = &run {
+                app.sessions_mut()
+                    .set_active_provider_run(session_id, Some(provider_run_id.clone()))?;
+            }
+            return Ok(run);
         }
         // An ordinary provider may already have cached the reduced MCP tool
         // list. Replace it before the workflow prompt is dispatched so the
@@ -162,16 +183,15 @@ fn launch_workflow_provider_run_for_agent(
         if run.state() == crate::provider::ProviderRunState::Running
             && app.provider_run_has_active_prompt(session_id, &run)?
         {
-            return Ok(run.id().to_string());
+            return Ok(PromptProviderRun::Ready(run.id().to_string()));
         }
     }
     // Cold workflow admission must launch the workflow-capable process directly.
     // Starting an ordinary process first and replacing it below leaves two live
     // provider processes for the same workflow agent.
     let request = workflow_provider_request(app, session_id, agent_id, fresh_context)?;
-    let provider_run =
-        app.start_workflow_provider_launch_for_node(request, workflow_node_run_id)?;
-    Ok(provider_run.id().to_string())
+    app.begin_workflow_provider_launch_for_node(request, workflow_node_run_id)
+        .map(PromptProviderRun::StartedWorkflow)
 }
 
 fn workflow_provider_request(

@@ -64,7 +64,8 @@ impl DaemonApp {
     }
 
     /// The run a turn goes to, without its provider handshake: a caller that must not hold the
-    /// app through a slow handshake runs it, then [`Self::finish_detached_provider_launch`].
+    /// app through a slow handshake runs [`PromptProviderRun::handshake`] without it, then
+    /// [`Self::finish_prompt_provider_run`].
     pub(crate) fn start_prompt_provider_run_for_agent(
         &mut self,
         session_id: &str,
@@ -75,22 +76,31 @@ impl DaemonApp {
         })
     }
 
-    fn initialize_prompt_provider_run(
+    pub(crate) fn initialize_prompt_provider_run(
         &mut self,
         run: PromptProviderRun,
     ) -> Result<String, DaemonError> {
-        match run {
-            PromptProviderRun::Ready(provider_run_id) => Ok(provider_run_id),
+        let binding = run.handshake()();
+        self.finish_prompt_provider_run(run, binding)
+    }
+
+    /// Applies the provider handshake of `run`: its new process goes live, or it ends with the
+    /// handshake's error.
+    pub(crate) fn finish_prompt_provider_run(
+        &mut self,
+        run: PromptProviderRun,
+        binding: Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError>,
+    ) -> Result<String, DaemonError> {
+        let run = match run {
+            PromptProviderRun::Ready(provider_run_id) => return Ok(provider_run_id),
             PromptProviderRun::Started(started) => {
-                let binding =
-                    crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
-                        &started.run,
-                        &started.provider_credential_env,
-                    );
-                self.finish_detached_provider_launch(&started, binding)
-                    .map(|run| run.id().to_string())
+                self.finish_detached_provider_launch(&started, binding)?
             }
-        }
+            PromptProviderRun::StartedWorkflow(started) => {
+                self.finish_workflow_provider_launch(&started, binding)?
+            }
+        };
+        Ok(run.id().to_string())
     }
 
     /// The launch of a turn not yet active: the substitute an exhausted
@@ -272,6 +282,41 @@ pub(crate) enum PromptProviderRun {
     Ready(String),
     /// A new process whose provider handshake has yet to run.
     Started(crate::app::StartedProviderLaunch),
+    /// A new workflow-capable process whose provider handshake has yet to run.
+    StartedWorkflow(crate::app::StartedProviderLaunch),
+}
+
+impl PromptProviderRun {
+    /// The new process's provider handshake, which needs no app; a ready run has none.
+    pub(crate) fn handshake(
+        &self,
+    ) -> impl FnOnce() -> Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError>
+           + Send
+           + 'static {
+        let started = match self {
+            Self::Ready(_) => None,
+            Self::Started(started) | Self::StartedWorkflow(started) => {
+                Some((started.run.clone(), started.provider_credential_env.clone()))
+            }
+        };
+        move || {
+            let Some((run, credentials)) = started else {
+                return Ok(None);
+            };
+            crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
+                &run,
+                &credentials,
+            )
+        }
+    }
+
+    /// The run the turn goes to; a started one takes turns once its handshake is applied.
+    pub(crate) fn provider_run_id(&self) -> &str {
+        match self {
+            Self::Ready(provider_run_id) => provider_run_id,
+            Self::Started(started) | Self::StartedWorkflow(started) => started.run.id(),
+        }
+    }
 }
 
 #[cfg(test)]
