@@ -399,7 +399,7 @@ pub(super) fn remote_dispatch_failure_outcome(
             return crate::provider::TurnOutcome::new(
                 TurnOutcomeKind::Network,
                 true,
-                &format!("This turn never reached worker kernel {worker_kernel_id}: the connection dropped while it was sent, so nothing ran. Send it again."),
+                &format!("This turn never reached worker kernel {worker_kernel_id}, so nothing ran. Send it again."),
             );
         }
         LeasedPromptRejection::Other => (

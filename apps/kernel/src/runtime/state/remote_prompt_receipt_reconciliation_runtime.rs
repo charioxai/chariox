@@ -140,6 +140,18 @@ impl KernelRuntimeState {
         };
         let receipt = match query_remote_prompt_worker_receipt(self, dispatch).await {
             Ok(receipt) => receipt,
+            // The worker no longer has this leased agent or its lease (a restart, a dropped
+            // lease): no submit of the prompt can be admitted there any more, so it was not received.
+            Err(DaemonError::RelayTransport { code, .. })
+                if matches!(
+                    code.as_str(),
+                    "leased_agent_not_found" | "execution_lease_not_found"
+                ) =>
+            {
+                return Err(DaemonError::RemotePromptRejected {
+                    reason: crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+                });
+            }
             Err(error) => {
                 let detail = format!("worker receipt reconciliation failed: {error}");
                 return Err(self.hold_remote_prompt_receipt_reconciliation(dispatch, detail));

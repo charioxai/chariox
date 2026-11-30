@@ -729,6 +729,29 @@ async fn receive_fake_worker_peer_request(
     }
 }
 
+async fn send_fake_worker_peer_error(
+    request: FakeRelayPeerRequest,
+    worker_id: &str,
+    code: &str,
+    message: &str,
+) {
+    let mut socket = request.socket;
+    send_fake_relay_envelope(
+        &mut socket,
+        RelayEnvelope::DaemonPeerResponse {
+            request_id: request.request_id,
+            from_daemon_id: worker_id.to_string(),
+            encrypted_response: None,
+            error: Some(chariox_relay::protocol::RelayError {
+                code: code.to_string(),
+                message: message.to_string(),
+                retryable: false,
+            }),
+        },
+    )
+    .await;
+}
+
 async fn send_fake_worker_peer_response(
     request: FakeRelayPeerRequest,
     worker_id: &str,
@@ -1676,10 +1699,19 @@ mod receipt_reconciliation {
         );
     }
 
+    /// How the worker answers the home's reconciliation of the original prompt.
+    enum WorkerReceiptAnswer {
+        Rejected(crate::transport::relay_peer::LeasedPromptRejection),
+        /// The worker no longer has the leased agent: a restart or a dropped lease.
+        LeasedAgentGone,
+    }
+
     #[tokio::test]
     async fn rejected_original_worker_receipt_settles_once_and_preserves_queued_successor() {
         rejected_original_worker_receipt_settles_once(
-            crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
+            WorkerReceiptAnswer::Rejected(
+                crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
+            ),
             "Install it on that machine.",
         )
         .await;
@@ -1689,14 +1721,28 @@ mod receipt_reconciliation {
     #[tokio::test]
     async fn a_prompt_the_worker_never_received_settles_once_with_its_reason() {
         rejected_original_worker_receipt_settles_once(
-            crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+            WorkerReceiptAnswer::Rejected(
+                crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
+            ),
+            "nothing ran. Send it again.",
+        )
+        .await;
+    }
+
+    // Row 787 (live cell F after C): the lost submit went to a binding whose leased agent the
+    // worker no longer has, so no submit of it can ever be admitted. It settles once, like one
+    // the worker never received, instead of staying uncertain for good.
+    #[tokio::test]
+    async fn a_prompt_whose_leased_agent_the_worker_lost_settles_once_with_its_reason() {
+        rejected_original_worker_receipt_settles_once(
+            WorkerReceiptAnswer::LeasedAgentGone,
             "nothing ran. Send it again.",
         )
         .await;
     }
 
     async fn rejected_original_worker_receipt_settles_once(
-        rejection: crate::transport::relay_peer::LeasedPromptRejection,
+        answer: WorkerReceiptAnswer,
         expected_reason: &str,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1735,23 +1781,36 @@ mod receipt_reconciliation {
                     home_prompt_id,
                 } if queried_agent_id == &leased_agent_id && home_prompt_id == &prompt_id
             ));
-            send_fake_worker_peer_response(
-                request,
-                &worker_id,
-                &worker_private_key,
-                &home_public_key,
-                RelayPeerResponse::LeasedPromptReceiptQueried {
-                    receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
-                        home_prompt_id: prompt_id,
-                        worker_provider_run_id: String::new(),
-                        phase:
-                            crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(rejection),
-                        target_home_prompt_id: None,
-                        execution_lease_id: Some("lease-receipt-rejected".to_string()),
-                    }),
-                },
-            )
-            .await;
+            match answer {
+                WorkerReceiptAnswer::Rejected(rejection) => {
+                    send_fake_worker_peer_response(
+                        request,
+                        &worker_id,
+                        &worker_private_key,
+                        &home_public_key,
+                        RelayPeerResponse::LeasedPromptReceiptQueried {
+                            receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
+                                home_prompt_id: prompt_id,
+                                worker_provider_run_id: String::new(),
+                                phase:
+                                    crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(rejection),
+                                target_home_prompt_id: None,
+                                execution_lease_id: Some("lease-receipt-rejected".to_string()),
+                            }),
+                        },
+                    )
+                    .await
+                }
+                WorkerReceiptAnswer::LeasedAgentGone => {
+                    send_fake_worker_peer_error(
+                        request,
+                        &worker_id,
+                        "leased_agent_not_found",
+                        "leased agent was not found",
+                    )
+                    .await
+                }
+            }
         });
 
         assert!(fixture
@@ -5756,29 +5815,6 @@ mod lost_worker_run {
             })
             .expect("the accepted turn has a working task");
         fixture
-    }
-
-    async fn send_fake_worker_peer_error(
-        request: FakeRelayPeerRequest,
-        worker_id: &str,
-        code: &str,
-        message: &str,
-    ) {
-        let mut socket = request.socket;
-        send_fake_relay_envelope(
-            &mut socket,
-            RelayEnvelope::DaemonPeerResponse {
-                request_id: request.request_id,
-                from_daemon_id: worker_id.to_string(),
-                encrypted_response: None,
-                error: Some(chariox_relay::protocol::RelayError {
-                    code: code.to_string(),
-                    message: message.to_string(),
-                    retryable: false,
-                }),
-            },
-        )
-        .await;
     }
 
     fn submitted(prompt_id: &str, leased_agent_id: &str, run: &str) -> RelayPeerResponse {
