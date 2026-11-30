@@ -445,6 +445,59 @@ impl PtyProcessState {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct RetirementHoldState {
+    entered: std::sync::atomic::AtomicBool,
+    attempts: std::sync::atomic::AtomicUsize,
+    refused_reuses: std::sync::atomic::AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
+    notification: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+pub(crate) struct PtyRetirementHold(Arc<RetirementHoldState>);
+
+#[cfg(test)]
+impl PtyRetirementHold {
+    pub(crate) async fn entered(&self) {
+        loop {
+            let notified = self.0.notification.notified();
+            if self.0.entered.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn was_entered(&self) -> bool {
+        self.0.entered.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn attempts(&self) -> usize {
+        self.0.attempts.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn refused_reuses(&self) -> usize {
+        self.0
+            .refused_reuses
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn release(&self) {
+        self.0
+            .released
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+impl Drop for PtyRetirementHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct PtyProcess {
     resources: crate::runtime::process_resources::ProcessDomain,
     agent: Option<PtyAgent>,
@@ -459,6 +512,8 @@ struct PtyProcess {
     exit_code: Option<u32>,
     signal: Option<String>,
     reference_count: usize,
+    #[cfg(test)]
+    retirement_hold: Option<Arc<RetirementHoldState>>,
     #[cfg(unix)]
     abort_owned_processes: Option<crate::runtime::owned_process_signals::OwnedProcessSignals>,
 }
@@ -1096,6 +1151,8 @@ impl PtyManager {
                 exit_code: None,
                 signal: None,
                 reference_count: 1,
+                #[cfg(test)]
+                retirement_hold: None,
                 #[cfg(unix)]
                 abort_owned_processes: None,
             },
@@ -1512,6 +1569,20 @@ impl PtyManager {
         self.processes.contains_key(process_key)
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_retirement_for_test(
+        &mut self,
+        provider_run_id: &str,
+    ) -> Result<PtyRetirementHold, DaemonError> {
+        let key = self.resolve_process_key(provider_run_id)?;
+        let hold = Arc::new(RetirementHoldState::default());
+        self.processes
+            .get_mut(&key)
+            .expect("resolved process")
+            .retirement_hold = Some(Arc::clone(&hold));
+        Ok(PtyRetirementHold(hold))
+    }
+
     pub fn process_key(&self, provider_run_id: &str) -> Result<String, DaemonError> {
         self.resolve_process_key(provider_run_id)
     }
@@ -1811,6 +1882,19 @@ impl PtyManager {
             signals
                 .kill_owned_processes()
                 .map_err(|error| cleanup_error(error.to_string()))?;
+            #[cfg(test)]
+            if let Some(hold) = &process.retirement_hold {
+                hold.attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                hold.entered
+                    .store(true, std::sync::atomic::Ordering::Release);
+                hold.notification.notify_one();
+                if !hold.released.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(cleanup_error(
+                        "provider reap has not completed; ownership retained for retry".into(),
+                    ));
+                }
+            }
             if signals
                 .has_running_owned_processes()
                 .map_err(|error| cleanup_error(error.to_string()))?
@@ -2086,62 +2170,11 @@ mod tests {
 
     #[test]
     fn removing_a_process_retains_ownership_until_reap_succeeds() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        #[derive(Debug)]
-        struct DeferredReap {
-            child: Box<dyn portable_pty::Child + Send + Sync>,
-            ready: std::sync::Arc<AtomicBool>,
-        }
-        impl portable_pty::ChildKiller for DeferredReap {
-            fn kill(&mut self) -> std::io::Result<()> {
-                self.child.kill()
-            }
-            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-                self.child.clone_killer()
-            }
-        }
-        impl portable_pty::Child for DeferredReap {
-            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
-                if self.ready.load(Ordering::Acquire) {
-                    self.child.try_wait()
-                } else {
-                    Ok(None)
-                }
-            }
-            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
-                panic!("process removal must never perform a blocking reap")
-            }
-            fn process_id(&self) -> Option<u32> {
-                None
-            }
-            #[cfg(windows)]
-            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
-                self.child.as_raw_handle()
-            }
-        }
         let run = test_run();
         let mut manager = PtyManager::new();
         manager.spawn_for_run(&run).unwrap();
         let key = manager.process_key(run.id()).unwrap();
-        let ready = std::sync::Arc::new(AtomicBool::new(false));
-        let process = manager.processes.remove(&key).unwrap();
-        manager.processes.insert(
-            key.clone(),
-            super::PtyProcess {
-                child: Box::new(DeferredReap {
-                    child: process.child,
-                    ready: ready.clone(),
-                }),
-                ..process
-            },
-        );
-        struct ReleaseReapGate(std::sync::Arc<AtomicBool>);
-        impl Drop for ReleaseReapGate {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let _release_reap_gate = ReleaseReapGate(ready.clone());
+        let hold = manager.hold_retirement_for_test(run.id()).unwrap();
         let started = std::time::Instant::now();
         let error = manager.remove_process(run.id()).unwrap_err();
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
@@ -2151,7 +2184,7 @@ mod tests {
             manager.has_process_key(&key),
             "a pending reap must retain its physical owner"
         );
-        ready.store(true, Ordering::Release);
+        hold.release();
         // The nonblocking attempt already signalled this child; wait only after the timed phase.
         manager
             .processes

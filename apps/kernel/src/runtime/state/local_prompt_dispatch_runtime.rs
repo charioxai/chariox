@@ -1803,6 +1803,8 @@ pub(in crate::runtime::state) mod tests {
     mod native_cancellation;
     mod native_origin_handoff_review;
     mod unknown_start_screen;
+    #[cfg(target_os = "linux")]
+    mod workflow_retirement;
 
     use super::*;
     use crate::agent::CreateAgentRequest;

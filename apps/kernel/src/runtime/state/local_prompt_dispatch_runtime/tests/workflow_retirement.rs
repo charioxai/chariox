@@ -1,0 +1,442 @@
+use super::*;
+
+struct Fixture {
+    // Release the synthetic reap observation before the runtime/app can drop.
+    hold: crate::pty::PtyRetirementHold,
+    runtime: KernelRuntimeState,
+    app: Arc<Mutex<DaemonApp>>,
+    session: String,
+    agent: String,
+    predecessor: String,
+    replacement: String,
+    original_pid: u32,
+    original_birth: u64,
+    shared_holder: Option<String>,
+    _worktree: crate::test_support::TestWorktree,
+}
+
+impl Fixture {
+    async fn new(shared: bool) -> Self {
+        let worktree = crate::test_support::TestWorktree::new("workflow-retirement-fence");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+        let (session, _) = KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let agent = KernelSessionService::new(&mut app)
+            .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_model("default"))
+            .unwrap();
+        let predecessor = app
+            .providers()
+            .start_run_provider_only(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "default",
+                )
+                .with_agent_id(agent.id()),
+            )
+            .unwrap()
+            .into_run();
+        crate::app::ProviderLaunchProcessRuntime::new(&mut app)
+            .spawn_for_launch(&predecessor)
+            .unwrap();
+        app.providers_mut()
+            .mark_run_running(predecessor.id())
+            .unwrap();
+        let original_pid = app.pty().process_id(predecessor.id()).unwrap().unwrap();
+        let original_birth = crate::runtime::kernel_access::process::inspect(original_pid)
+            .unwrap()
+            .0
+            .start;
+        let shared_holder = if shared {
+            let other = KernelSessionService::new(&mut app)
+                .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub"))
+                .unwrap();
+            let request = LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(other.id());
+            let holder = crate::provider::RuntimeProviderRun::new(
+                "workflow-shared-holder",
+                &request,
+                crate::provider::ProviderLaunchResult {
+                    endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                    process_label: "workflow-shared-holder".into(),
+                    pty_target: predecessor.pty_target().map(str::to_owned),
+                    pty_program: Some("/bin/sh".into()),
+                    pty_args: vec!["-lc".into(), "cat".into()],
+                    pty_env: Default::default(),
+                    pty_env_remove: Vec::new(),
+                    working_directory: None,
+                    structured_endpoint: None,
+                },
+            );
+            app.providers_mut().insert_run_for_test(holder.clone());
+            crate::app::ProviderLaunchProcessRuntime::new(&mut app)
+                .spawn_for_launch(&holder)
+                .unwrap();
+            app.providers_mut().mark_run_running(holder.id()).unwrap();
+            assert_eq!(
+                app.pty().process_id(holder.id()).unwrap(),
+                Some(original_pid)
+            );
+            Some(holder.id().to_owned())
+        } else {
+            None
+        };
+        let hold = app
+            .pty_mut()
+            .hold_retirement_for_test(predecessor.id())
+            .unwrap();
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let (replacement, retired) = runtime
+            .owned
+            .workflow_ensure_provider_run(session.id(), agent.id(), true, Some("replacement-node"))
+            .unwrap();
+        assert_eq!(retired.as_deref(), Some(predecessor.id()));
+        Self {
+            hold,
+            runtime,
+            app,
+            session: session.id().into(),
+            agent: agent.id().into(),
+            predecessor: predecessor.id().into(),
+            replacement,
+            original_pid,
+            original_birth,
+            shared_holder,
+            _worktree: worktree,
+        }
+    }
+
+    fn launch(&self) {
+        self.runtime
+            .spawn_detached_workflow_provider_launch_after_retiring(
+                self.replacement.clone(),
+                vec![self.predecessor.clone()],
+            );
+    }
+
+    async fn until(&self, reason: &str, condition: impl Fn(&DaemonApp) -> bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if condition(&self.app.lock().await) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{reason}"));
+    }
+
+    fn launch_finished(&self, id: &str) -> bool {
+        !self
+            .runtime
+            .detached_workflow_provider_launches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(id)
+    }
+
+    async fn remove(&self, id: &str) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let cleanup = id.to_owned();
+                match self
+                    .runtime
+                    .with_app_side_effect_blocking(move |app| {
+                        crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&cleanup)
+                    })
+                    .await
+                {
+                    Ok(_) => return,
+                    Err(DaemonError::PtyCleanup {
+                        provider_run_id,
+                        message,
+                    }) if provider_run_id == id
+                        && matches!(
+                            message.as_str(),
+                            "provider descendants have not exited; ownership retained for retry"
+                                | "provider reap has not completed; ownership retained for retry"
+                        ) => {}
+                    Err(error) => panic!("exact fixture cleanup failed: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("exact fixture cleanup must finish");
+    }
+}
+
+#[tokio::test]
+async fn workflow_replacement_waits_for_retirement_and_rejects_target_reuse() {
+    let fixture = Fixture::new(false).await;
+    fixture.launch();
+    tokio::time::timeout(Duration::from_secs(3), fixture.hold.entered())
+        .await
+        .unwrap();
+    fixture.launch(); // The existing launch claim must suppress duplicate work.
+    fixture
+        .until(
+            "retirement must retry or expose an early replacement",
+            |app| {
+                fixture.hold.attempts() >= 2
+                    || app.pty().has_process(&fixture.replacement)
+                    || fixture.launch_finished(&fixture.replacement)
+            },
+        )
+        .await;
+    {
+        let mut app = fixture.app.lock().await;
+        assert!(
+            !app.pty().has_process(&fixture.replacement),
+            "replacement cannot alias a retiring target"
+        );
+        assert!(
+            app.pty().has_process(&fixture.predecessor),
+            "predecessor witnesses stay registered"
+        );
+        assert!(
+            !fixture.launch_finished(&fixture.replacement),
+            "launch claim stays held through cleanup"
+        );
+        let run = app.providers().get_run(&fixture.replacement).unwrap();
+        assert_eq!(run.state(), crate::provider::ProviderRunState::Starting);
+        let error = crate::app::ProviderLaunchProcessRuntime::new(&mut app)
+            .spawn_for_launch(&run)
+            .unwrap_err();
+        assert!(
+            matches!(error, DaemonError::PtyCleanup { provider_run_id, message }
+            if provider_run_id == fixture.replacement && message == "provider target is retiring; ownership retained for retry")
+        );
+        assert!(!app.pty().has_process(&fixture.replacement));
+        let old = app.providers().get_run(&fixture.predecessor).unwrap();
+        let error = app.pty_mut().spawn_for_run(&old).unwrap_err();
+        assert!(
+            matches!(error, DaemonError::PtyCleanup { provider_run_id, message }
+            if provider_run_id == fixture.predecessor && message == "provider target is retiring; ownership retained for retry")
+        );
+        let raw = "retiring-target-raw-spawn";
+        let key = app.pty().process_key(&fixture.predecessor).unwrap();
+        let error = app
+            .pty_mut()
+            .spawn(crate::pty::PtySpawnRequest {
+                process_key: key,
+                provider_run_id: raw.into(),
+                program: "/bin/sh".into(),
+                args: vec!["-lc".into(), "cat".into()],
+                env: Default::default(),
+                env_remove: Vec::new(),
+                working_directory: None,
+                cols: 80,
+                rows: 24,
+                agent: Some(crate::pty::PtyAgent {
+                    session_id: fixture.session.clone(),
+                    agent_id: fixture.agent.clone(),
+                }),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, DaemonError::PtyCleanup { provider_run_id, message }
+            if provider_run_id == raw && message == "provider target is retiring; ownership retained for retry")
+        );
+        assert!(!app.pty().has_process(raw));
+    }
+    fixture.hold.release();
+    fixture
+        .until(
+            "replacement must launch after physical predecessor cleanup",
+            |app| {
+                fixture.launch_finished(&fixture.replacement)
+                    && app
+                        .providers()
+                        .get_run(&fixture.replacement)
+                        .unwrap()
+                        .state()
+                        == crate::provider::ProviderRunState::Running
+            },
+        )
+        .await;
+    {
+        let app = fixture.app.lock().await;
+        assert!(!app.pty().has_process(&fixture.predecessor));
+        assert!(app.pty().has_process(&fixture.replacement));
+        let pid = app.pty().process_id(&fixture.replacement).unwrap().unwrap();
+        let birth = crate::runtime::kernel_access::process::inspect(pid)
+            .unwrap()
+            .0
+            .start;
+        assert_ne!((pid, birth), (fixture.original_pid, fixture.original_birth));
+    }
+    fixture.remove(&fixture.replacement).await;
+}
+
+#[tokio::test]
+async fn replacement_cancelled_before_worker_start_still_retires_predecessor() {
+    let fixture = Fixture::new(false).await;
+    fixture
+        .runtime
+        .owned
+        .provider_store
+        .terminate_run_provider_only(&fixture.session, &fixture.replacement)
+        .unwrap();
+    fixture.launch();
+    tokio::time::timeout(Duration::from_secs(3), fixture.hold.entered())
+        .await
+        .unwrap();
+    fixture.hold.release();
+    fixture
+        .until(
+            "pre-start cancellation must not abandon predecessor cleanup",
+            |_| fixture.launch_finished(&fixture.replacement),
+        )
+        .await;
+    let app = fixture.app.lock().await;
+    assert!(!app.pty().has_process(&fixture.predecessor));
+    assert!(!app.pty().has_process(&fixture.replacement));
+}
+
+#[tokio::test]
+async fn cancelled_replacement_finishes_predecessor_cleanup_without_spawning() {
+    let fixture = Fixture::new(false).await;
+    fixture.launch();
+    tokio::time::timeout(Duration::from_secs(3), fixture.hold.entered())
+        .await
+        .unwrap();
+    fixture
+        .runtime
+        .owned
+        .provider_store
+        .terminate_run_provider_only(&fixture.session, &fixture.replacement)
+        .unwrap();
+    fixture.hold.release();
+    fixture
+        .until(
+            "cancelled launch must release its claim after cleanup",
+            |_| fixture.launch_finished(&fixture.replacement),
+        )
+        .await;
+    let app = fixture.app.lock().await;
+    assert!(!app.pty().has_process(&fixture.predecessor));
+    assert!(!app.pty().has_process(&fixture.replacement));
+    assert_eq!(
+        app.providers()
+            .get_run(&fixture.replacement)
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Ended
+    );
+}
+
+#[tokio::test]
+async fn newer_workflow_generation_waits_without_resurrecting_cancelled_launch() {
+    let fixture = Fixture::new(false).await;
+    fixture.launch();
+    tokio::time::timeout(Duration::from_secs(3), fixture.hold.entered())
+        .await
+        .unwrap();
+    fixture
+        .runtime
+        .owned
+        .provider_store
+        .terminate_run_provider_only(&fixture.session, &fixture.replacement)
+        .unwrap();
+    let (newer, _) = fixture
+        .runtime
+        .owned
+        .workflow_ensure_provider_run(&fixture.session, &fixture.agent, true, Some("newer-node"))
+        .unwrap();
+    assert_ne!(newer, fixture.replacement);
+    fixture
+        .runtime
+        .spawn_detached_workflow_provider_launch(newer.clone());
+    fixture
+        .until(
+            "newer generation must reach the retiring-target fence",
+            |app| {
+                fixture.hold.refused_reuses() > 0
+                    || app.pty().has_process(&newer)
+                    || fixture.launch_finished(&newer)
+            },
+        )
+        .await;
+    {
+        let app = fixture.app.lock().await;
+        assert!(
+            !app.pty().has_process(&newer),
+            "new generation cannot inherit a dying target"
+        );
+        assert!(!fixture.launch_finished(&newer));
+        assert!(!app.pty().has_process(&fixture.replacement));
+    }
+    fixture.hold.release();
+    fixture
+        .until(
+            "only the current generation may launch after cleanup",
+            |app| {
+                fixture.launch_finished(&fixture.replacement)
+                    && fixture.launch_finished(&newer)
+                    && app.providers().get_run(&newer).unwrap().state()
+                        == crate::provider::ProviderRunState::Running
+            },
+        )
+        .await;
+    {
+        let app = fixture.app.lock().await;
+        assert!(!app.pty().has_process(&fixture.predecessor));
+        assert!(!app.pty().has_process(&fixture.replacement));
+        assert!(app.pty().has_process(&newer));
+    }
+    fixture.remove(&newer).await;
+}
+
+#[tokio::test]
+async fn shared_pty_holder_is_not_retired_with_one_workflow_alias() {
+    let fixture = Fixture::new(true).await;
+    fixture.launch();
+    fixture
+        .until("shared owner permits normal workflow launch", |app| {
+            fixture.launch_finished(&fixture.replacement)
+                && app
+                    .providers()
+                    .get_run(&fixture.replacement)
+                    .unwrap()
+                    .state()
+                    == crate::provider::ProviderRunState::Running
+        })
+        .await;
+    let holder = fixture.shared_holder.as_ref().unwrap();
+    {
+        let mut app = fixture.app.lock().await;
+        assert!(
+            !fixture.hold.was_entered(),
+            "shared detach must not signal or pause the holder"
+        );
+        assert!(!app.pty().has_process(&fixture.predecessor));
+        assert_eq!(
+            app.pty().process_id(holder).unwrap(),
+            Some(fixture.original_pid)
+        );
+        assert_eq!(
+            app.pty().process_id(&fixture.replacement).unwrap(),
+            Some(fixture.original_pid)
+        );
+        assert_eq!(
+            app.pty_mut().poll_process_state(holder).unwrap(),
+            crate::pty::PtyProcessState::Running,
+            "the other owner is physically live after the workflow alias retires"
+        );
+    }
+    fixture.hold.release();
+    fixture.remove(&fixture.replacement).await;
+    fixture.remove(holder).await;
+}
