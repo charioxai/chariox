@@ -108,8 +108,12 @@ impl AgentTaskExecution {
     /// carries the failure text as its reason, so it is not this.
     pub(crate) fn cancelled_on_purpose(&self) -> bool {
         self.state == ExecutionState::Cancelled
-            && (self.reason == super::supervision::OWNER_CANCELLED_REASON
-                || self.reason == super::supervision::AGENT_CANCELLED_REASON)
+            && [
+                super::supervision::OWNER_CANCELLED_REASON,
+                super::supervision::AGENT_CANCELLED_REASON,
+                super::supervision::HANDED_OVER_REASON,
+            ]
+            .contains(&self.reason.as_str())
     }
 }
 /// Who stops a running turn.
@@ -737,6 +741,12 @@ pub(crate) enum Operation {
         task: String,
         owner: String,
         revision: u64,
+    },
+    /// The agent the owner stopped got a new parent, who takes it up as the owner's next prompt
+    /// would: its messages run again.
+    LiftOwnerStop {
+        room: String,
+        agent: String,
     },
     /// Records who is stopping a running turn whose task settles as cancelled later. The owner's
     /// Stop always wins; an agent's cancel never overwrites it.
