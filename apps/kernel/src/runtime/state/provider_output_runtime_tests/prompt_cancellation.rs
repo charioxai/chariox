@@ -2218,6 +2218,11 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                     .await
             })
         };
+        if let Some(probe) = &history_write_probe {
+            // The real pump can enter cancellation through liveness reconciliation.
+            // Bind its task now, while the writer is still held at capacity.
+            probe.bind_pump_abort(pump.id(), &cancelled_prompt_id);
+        }
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !runtime
                 .owned
@@ -2344,8 +2349,8 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                     .expect("the bound retry finisher must still be waiting to start");
                 next
             };
-            // Scheduling time is not proof. This exact finisher must select this blocked job,
-            // or expose its premature completion while the real writer gate is still held.
+            // A real abort finisher must select this blocked job, or the explicit
+            // finisher exposes its premature completion before the writer is released.
             let early = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 tokio::select! {
                     _ = write_probe.flush_selected.notified() => None,
@@ -2359,11 +2364,13 @@ async fn assert_tool_updates_received_during_cleanup(mode: CancellationOutputBou
                 write_probe.selected_blocked_tail.load(std::sync::atomic::Ordering::Acquire),
                 early.is_some());
             if early.is_none() {
-                let (writer, selected_tail) = write_probe.selected_history_tail().expect(
+                let (writer, finisher, selected_tail) = write_probe.selected_history_tail().expect(
                     "the exact finisher selected a real tail depending on the gated append",
                 );
                 eprintln!(
-                    "C typed history receipt: writer={writer:?}, selected_tail={selected_tail:?}"
+                    "C typed history receipt: writer={writer:?}, finisher={finisher:?}, selected_tail={selected_tail:?}, retry={:?}, pump={:?}",
+                    finishing.id(),
+                    pump.id()
                 );
             }
             let before_commit = runtime

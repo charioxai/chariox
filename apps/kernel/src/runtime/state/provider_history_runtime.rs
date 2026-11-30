@@ -26,23 +26,47 @@ pub(super) struct ProviderHistoryWriteProbe {
     pub(super) released_signal: tokio::sync::Notify,
     writer_job_id: StdMutex<Option<tokio::task::Id>>,
     dependent_job_ids: StdMutex<Vec<tokio::task::Id>>,
-    selected_tail_job_id: StdMutex<Option<tokio::task::Id>>,
+    selected_tail: StdMutex<Option<(tokio::task::Id, tokio::task::Id)>>,
+    pump_abort: StdMutex<Option<PumpAbortObservation>>,
     pub(super) finisher_task_id: StdMutex<Option<tokio::task::Id>>,
     pub(super) flush_selected: tokio::sync::Notify,
     pub(super) selected_blocked_tail: std::sync::atomic::AtomicBool,
 }
 #[cfg(test)]
+struct PumpAbortObservation {
+    task_id: tokio::task::Id,
+    prompt_id: String,
+    flushing: bool,
+}
+
+#[cfg(test)]
+pub(super) struct ObservedPumpAbort(Arc<ProviderHistoryWriteProbe>);
+
+#[cfg(test)]
+impl Drop for ObservedPumpAbort {
+    fn drop(&mut self) {
+        if let Some(pump) = self.0.pump_abort.lock().unwrap().as_mut() {
+            pump.flushing = false;
+        }
+    }
+}
+
+#[cfg(test)]
 impl ProviderHistoryWriteProbe {
-    pub(super) fn selected_history_tail(&self) -> Option<(tokio::task::Id, tokio::task::Id)> {
-        let writer = (*self
-            .writer_job_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
-        let selected = (*self
-            .selected_tail_job_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
-        Some((writer, selected))
+    pub(super) fn bind_pump_abort(&self, task_id: tokio::task::Id, prompt_id: &str) {
+        *self.pump_abort.lock().unwrap() = Some(PumpAbortObservation {
+            task_id,
+            prompt_id: prompt_id.into(),
+            flushing: false,
+        });
+    }
+
+    pub(super) fn selected_history_tail(
+        &self,
+    ) -> Option<(tokio::task::Id, tokio::task::Id, tokio::task::Id)> {
+        let writer = (*self.writer_job_id.lock().unwrap())?;
+        let (finisher, tail) = (*self.selected_tail.lock().unwrap())?;
+        Some((writer, finisher, tail))
     }
 }
 #[cfg(test)]
@@ -107,15 +131,18 @@ fn observe_selected_history_tail_for_test(job: &HistoryJob) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&job.id());
-        if expected_task == Some(task_id)
+        let bound_pump_is_finishing = probe
+            .pump_abort
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|pump| pump.task_id == task_id && pump.flushing);
+        if (expected_task == Some(task_id) || bound_pump_is_finishing)
             && waits_on_blocked_writer
             && probe.entered.load(std::sync::atomic::Ordering::Acquire)
             && !probe.released.load(std::sync::atomic::Ordering::Acquire)
         {
-            *probe
-                .selected_tail_job_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job.id());
+            *probe.selected_tail.lock().unwrap() = Some((task_id, job.id()));
             probe
                 .selected_blocked_tail
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -295,7 +322,8 @@ impl KernelRuntimeState {
             released_signal: tokio::sync::Notify::new(),
             writer_job_id: StdMutex::new(None),
             dependent_job_ids: StdMutex::new(Vec::new()),
-            selected_tail_job_id: StdMutex::new(None),
+            selected_tail: StdMutex::new(None),
+            pump_abort: StdMutex::new(None),
             finisher_task_id: StdMutex::new(None),
             flush_selected: tokio::sync::Notify::new(),
             selected_blocked_tail: std::sync::atomic::AtomicBool::new(false),
@@ -313,6 +341,38 @@ impl KernelRuntimeState {
         probes.insert(key, Arc::downgrade(&probe));
         probe
     }
+    #[cfg(test)]
+    pub(super) fn observe_pump_abort_flush(
+        &self,
+        dispatch: &crate::app::KernelPromptAbortDispatch,
+    ) -> Option<ObservedPumpAbort> {
+        let task_id = tokio::task::try_id()?;
+        let key = (
+            self.owned.operational_history_store.path().to_path_buf(),
+            dispatch.provider_run_id.clone(),
+        );
+        let weak = HISTORY_WRITE_PROBES
+            .get()?
+            .lock()
+            .unwrap()
+            .get(&key)?
+            .clone();
+        let probe = weak.upgrade()?;
+        {
+            let mut binding = probe.pump_abort.lock().unwrap();
+            let pump = binding
+                .as_mut()
+                .filter(|pump| pump.task_id == task_id && pump.prompt_id == dispatch.prompt_id)?;
+            self.owned.cancelling_prompt_for_abort(
+                &dispatch.session_id,
+                &dispatch.provider_run_id,
+                &dispatch.prompt_id,
+            )?;
+            pump.flushing = true;
+        }
+        Some(ObservedPumpAbort(probe))
+    }
+
     pub(super) async fn reserve_provider_history(
         &self,
         run_id: &str,

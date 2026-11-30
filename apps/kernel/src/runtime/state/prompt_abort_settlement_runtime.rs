@@ -456,8 +456,12 @@ impl KernelRuntimeState {
         // Admission was closed before interrupt, and admitted polls retain their
         // publication claims from enqueue through handoff. No old batch can enter
         // history after this final flush has selected its tail.
-        self.flush_provider_history(&dispatch.provider_run_id)
-            .await?;
+        {
+            #[cfg(test)]
+            let _observed_pump = self.observe_pump_abort_flush(dispatch);
+            self.flush_provider_history(&dispatch.provider_run_id)
+                .await?;
+        }
         #[cfg(test)]
         if let Some(probe) = &self.prompt_abort_flush_probe {
             if probe
