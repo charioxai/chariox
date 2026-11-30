@@ -10,7 +10,7 @@ impl KernelRuntimeState {
     pub(crate) async fn run_finished_task_publisher(&self) {
         let mut left_to_turn_end = std::collections::BTreeSet::new();
         loop {
-            self.publish_due_finished_tasks(&mut left_to_turn_end).await;
+            self.publish_due_finished_tasks(&mut left_to_turn_end);
             self.owned
                 .durable_state_store
                 .agent_lifecycle_commit()
@@ -18,7 +18,10 @@ impl KernelRuntimeState {
         }
     }
 
-    async fn publish_due_finished_tasks(
+    /// Starts the publication of every due task. Each runs as its own work: telling a parent
+    /// can wait on that parent's provider, and one parent that does not answer must not hold the
+    /// outcomes of other agents. Its own commit asks for the next read.
+    pub(super) fn publish_due_finished_tasks(
         &self,
         left_to_turn_end: &mut std::collections::BTreeSet<String>,
     ) {
@@ -32,12 +35,20 @@ impl KernelRuntimeState {
                 continue;
             }
             // A task of a deleted Room has nobody left to publish to.
-            let published = match self.owned.session_store.get_session(&task.room_id) {
-                Ok(session) => self.publish_finished_task(&task, &session).await,
+            let ready = match self.owned.session_store.get_session(&task.room_id) {
+                Ok(session) => self.finished_task_ready(&task, &session),
                 Err(_) => Ok(false),
             };
-            match published {
-                Ok(true) => {}
+            match ready {
+                Ok(true) => self.spawn_child_task_work(
+                    format!("publish:{}", task.task_id),
+                    move |state| async move {
+                        let answer = state.owned.public_agent_task_answer(&task)?;
+                        state
+                            .publish_agent_task_completion(&task, None, answer)
+                            .await
+                    },
+                ),
                 Ok(false) => {
                     left_to_turn_end.insert(task.task_id);
                 }
@@ -46,26 +57,35 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Whether a finished task can publish now: not yet published, its agent between turns, and
+    /// nothing the task started still running.
+    fn finished_task_ready(
+        &self,
+        task: &AgentTaskExecution,
+        session: &crate::session::RuntimeSession,
+    ) -> Result<bool, DaemonError> {
+        Ok(task.state == ExecutionState::Done
+            && !self
+                .owned
+                .durable_state_store
+                .agent_task_terminal_recorded(task)?
+            && self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(session, &task.agent_id)
+                .is_none()
+            && !self.owned.agent_task_resources_unsettled(task)?)
+    }
+
     /// Publishes a finished task that has not published yet, with the answer from its own
-    /// history, once its agent is between turns and nothing the task started still runs. False
-    /// while that is not so: the end of the agent's turn or of the task's last wait publishes it.
+    /// history, once it is ready. False while it is not: the end of the agent's turn or of the
+    /// task's last wait publishes it.
     pub(super) async fn publish_finished_task(
         &self,
         task: &AgentTaskExecution,
         session: &crate::session::RuntimeSession,
     ) -> Result<bool, DaemonError> {
-        if task.state != ExecutionState::Done
-            || self
-                .owned
-                .durable_state_store
-                .agent_task_terminal_recorded(task)?
-            || self
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(session, &task.agent_id)
-                .is_some()
-            || self.owned.agent_task_resources_unsettled(task)?
-        {
+        if !self.finished_task_ready(task, session)? {
             return Ok(false);
         }
         let answer = self.owned.public_agent_task_answer(task)?;

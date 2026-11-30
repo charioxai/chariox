@@ -1,0 +1,141 @@
+//! Row 816: the finished-task publisher. A parent that does not take its child's end holds only that
+//! child's publication; the outcomes of other agents are recorded at once.
+use super::*;
+use crate::durable_state::agent_lifecycle::{AgentTaskExecution, Operation, Outcome};
+
+/// Ends `agent`'s running turn in the ledger and clears its prompt, without the turn-end
+/// publication: the task waits for the publisher.
+fn end_turn_unpublished(
+    runtime: &KernelRuntimeState,
+    room: &str,
+    agent: &str,
+    prompt: &str,
+    run: &str,
+) -> AgentTaskExecution {
+    let store = &runtime.owned.durable_state_store;
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.into(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: Some(run.into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let Outcome::Settled { task, .. } = store
+        .agent_lifecycle(Operation::Settle {
+            room: room.into(),
+            agent: agent.into(),
+            prompt: prompt.into(),
+            run: run.into(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("settled")
+    };
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room, agent, Some(run))
+        .unwrap();
+    task
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_that_does_not_take_a_childs_end_holds_no_other_rooms_outcome() {
+    let worktree_a = crate::test_support::TestWorktree::new("publish-stall-a");
+    let worktree_b = crate::test_support::TestWorktree::new("publish-stall-b");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    // Room A: a running parent and its child, whose turn runs.
+    let (room_a, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree_a.session_request())
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room_a.id(), parent.id());
+    let child = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(room_a.id(), "dev-stub")
+                .with_alias("child".to_owned())
+                .with_parent_agent_id(parent.id())
+                .with_spawn_key("spawn-publish-stall".to_owned()),
+        )
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room_a.id(), child.id());
+    // Room B: one agent with a running turn and no parent.
+    let (room_b, solo) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree_b.session_request())
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room_b.id(), solo.id());
+    let turn = |app: &DaemonApp, room: &str, agent: &str| {
+        let prompt = app
+            .sessions()
+            .get_session(room)
+            .unwrap()
+            .active_prompt_for_agent(agent)
+            .unwrap()
+            .id()
+            .to_owned();
+        let run = app
+            .providers()
+            .get_run_for_agent(room, agent)
+            .unwrap()
+            .id()
+            .to_owned();
+        (prompt, run)
+    };
+    let (parent_prompt, parent_run) = turn(&app, room_a.id(), parent.id());
+    let (child_prompt, child_run) = turn(&app, room_a.id(), child.id());
+    let (solo_prompt, solo_run) = turn(&app, room_b.id(), solo.id());
+    // The parent's turn runs in a provider: telling it about its child steers that turn.
+    spawn_inert_pty_for_run(&mut app, &parent_run);
+    let app = Arc::new(Mutex::new(app));
+    let _pty = InertPtyCleanup {
+        app: app.clone(),
+        provider_run_id: parent_run.clone(),
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let (room_a, room_b) = (room_a.id().to_owned(), room_b.id().to_owned());
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room_a.clone(),
+            agent: parent.id().into(),
+            prompt: parent_prompt,
+            run: Some(parent_run.clone()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    // The child's turn ends first, so its publication is read before the other Room's.
+    let child_task = end_turn_unpublished(&runtime, &room_a, child.id(), &child_prompt, &child_run);
+    let solo_task = end_turn_unpublished(&runtime, &room_b, solo.id(), &solo_prompt, &solo_run);
+
+    // The parent's provider does not answer: its lane stays taken.
+    let lane = runtime.provider_runtime_lanes.acquire(&parent_run).await;
+    let publisher = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let store = &runtime.owned.durable_state_store;
+    // Within half the time a steer waits for a parent's lane: an outcome that waited behind
+    // the parent's delivery would only come after that wait.
+    let recorded = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !store.agent_task_terminal_recorded(&solo_task).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    drop(lane);
+    publisher.abort();
+    runtime.task_work_settled().await;
+    assert!(
+        recorded.is_ok(),
+        "another Room's outcome is recorded while one parent does not take its child's end"
+    );
+    assert!(store.agent_task_terminal_recorded(&child_task).unwrap());
+}
