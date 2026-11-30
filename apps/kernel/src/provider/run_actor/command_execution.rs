@@ -364,6 +364,7 @@ pub(super) fn execute_terminate_command(
         let (slot, state) = runtime_registry.take_claude_runtime(&run_id)?;
         match crate::provider::hand_over_claude_runtime(state) {
             Ok(handover) => {
+                runtime_registry.release_handed_over_claude(&run_id);
                 crate::hot_reload::hand_over_claude(&run, handover);
                 return Ok(());
             }
