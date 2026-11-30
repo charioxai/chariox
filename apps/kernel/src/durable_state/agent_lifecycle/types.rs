@@ -743,10 +743,11 @@ pub(crate) enum Operation {
         revision: u64,
     },
     /// The agent the owner stopped got a new parent, who takes it up as the owner's next prompt
-    /// would: its messages run again.
+    /// would: its messages run again. Only the Stop the move saw, at the revision it saw: a
+    /// later Stop stands.
     LiftOwnerStop {
-        room: String,
-        agent: String,
+        task: String,
+        revision: u64,
     },
     /// Records who is stopping a running turn whose task settles as cancelled later. The owner's
     /// Stop always wins; an agent's cancel never overwrites it.

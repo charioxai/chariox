@@ -2401,39 +2401,12 @@ async fn a_message_held_for_a_stopped_agent_runs_once_it_gets_a_new_parent() {
             revision: stopped.revision,
         })
         .unwrap();
-    let successor = {
-        let mut app = f.app.lock().await;
-        crate::app::KernelSessionService::new(&mut app)
-            .spawn_agent(
-                crate::agent::CreateAgentRequest::new(&f.room, "dev-stub").with_alias("successor"),
-            )
-            .unwrap()
-            .id()
-            .to_owned()
-    };
+    let successor = row363_spawn(&f, "successor").await;
     // One queued message and one urgent message: the Stop holds both kinds.
-    let held: Vec<u64> = [("held-queued", false), ("held-urgent", true)]
-        .into_iter()
-        .map(|(id, urgent)| {
-            let mut message = crate::durable_state::agent_lifecycle::occurrence(
-                &f.room,
-                &f.agent,
-                "old-parent",
-                id,
-                "message",
-                serde_json::json!({"message": "carry on"}),
-            );
-            message.urgent = urgent;
-            let Outcome::Event(message) = f
-                .store()
-                .agent_lifecycle(Operation::Occur(message))
-                .unwrap()
-            else {
-                panic!("event")
-            };
-            message.sequence
-        })
-        .collect();
+    let held = [
+        row363_message(&f, "held-queued", false),
+        row363_message(&f, "held-urgent", true),
+    ];
     let inbox_states = |f: &Fixture| {
         f.store()
             .agent_inbox(&f.room, &f.agent, 0)
@@ -2473,6 +2446,87 @@ async fn a_message_held_for_a_stopped_agent_runs_once_it_gets_a_new_parent() {
     );
     let moved = f.runtime.owned.agent_store.get_agent(&f.agent).unwrap();
     assert_eq!(moved.parent_agent_id(), Some(successor.as_str()));
+}
+
+/// Row 363: an agent the owner stopped, placed again under the parent it already has, gets no
+/// one new to take it up: the Stop stays, and so does what it holds. A move retried after a
+/// later Stop is the same request.
+#[tokio::test]
+async fn placing_a_stopped_agent_under_its_own_parent_keeps_it_stopped() {
+    let f = fixture("row363-same-parent", false).await;
+    let parent = row363_spawn(&f, "parent").await;
+    let place = || {
+        f.runtime.set_agent_parent(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            crate::local::SetAgentParentRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                parent_agent_id: Some(parent.clone()),
+            },
+        )
+    };
+    place().await.unwrap();
+    let stopped = f.begin("stopped-turn");
+    f.store()
+        .agent_lifecycle(Operation::CancelTask {
+            task: stopped.task_id.clone(),
+            owner: "local".into(),
+            revision: stopped.revision,
+        })
+        .unwrap();
+    let held = row363_message(&f, "held-urgent", true);
+
+    place().await.unwrap();
+
+    let tasks = f
+        .store()
+        .agent_tasks(Some(&f.room), Some(&f.agent))
+        .unwrap();
+    assert!(
+        tasks
+            .last()
+            .is_some_and(AgentTaskExecution::stopped_by_owner),
+        "the Stop stays: {tasks:?}"
+    );
+    let inbox = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+    assert!(
+        inbox
+            .iter()
+            .filter(|e| e.sequence == held)
+            .all(|e| e.prompt_id.is_none()),
+        "the message stays held: {inbox:?}"
+    );
+}
+
+async fn row363_spawn(f: &Fixture, alias: &str) -> String {
+    let mut app = f.app.lock().await;
+    crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(crate::agent::CreateAgentRequest::new(&f.room, "dev-stub").with_alias(alias))
+        .unwrap()
+        .id()
+        .to_owned()
+}
+
+/// A message to the fixture's agent from its old parent; returns its inbox sequence.
+fn row363_message(f: &Fixture, id: &str, urgent: bool) -> u64 {
+    let mut message = crate::durable_state::agent_lifecycle::occurrence(
+        &f.room,
+        &f.agent,
+        "old-parent",
+        id,
+        "message",
+        serde_json::json!({"message": "carry on"}),
+    );
+    message.urgent = urgent;
+    let Outcome::Event(message) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(message))
+        .unwrap()
+    else {
+        panic!("event")
+    };
+    message.sequence
 }
 
 /// amsudo r1: a sweep that stalls on its sources commits a `now` older than a
