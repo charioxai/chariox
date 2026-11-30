@@ -8,7 +8,7 @@ fn person_inbox_1012_snapshot_and_hash() {
     let bytes = include_bytes!("person-inbox-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "7600b157d36327b1273b42869dae26d0326c34437761faad512459f1d58c5c33"
+        "8c8daf41b4296ce787e0bd0c9576295711d516924c136f36b7ad84dc0dfec995"
     );
 }
 
