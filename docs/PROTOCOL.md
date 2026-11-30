@@ -902,12 +902,21 @@ unchanged in this PR.
 Local daemon protocol 1000 replaces `spawned_by_agent_id` and the agent's
 `controlled_by_metaagent_id` with one edge, `parent_agent_id` (`{"agent_id"}`,
 absent for a root), and adds `spawn_key`, the parent's command id of the spawn
-that created the agent. A caller controls an agent exactly when the caller is
-an ancestor of it in the same Room, at any depth, whatever either agent's
-permission level or mode. Only the user changes the edge, with
+that created the agent. A caller above an agent controls it, at any depth,
+whatever either agent's permission level or mode; any other agent of the same
+owner controls it as a peer when its own level and mode are at least the
+agent's (row 405). The owner changes the edge with
 `SetAgentParent {session_id, agent_id, parent_agent_id}` (answered by
-`AgentParentChanged {agent}`); every agent caller, a sudo window included, is
-refused. A Room agent controls its subtree with `agent cancel`, `agent deadline
+`AgentParentChanged {agent}`), and so does an agent of the owner, with the
+owner's reach and no sudo window (`agent parent <agent> <parent|none>`). Both
+agents are in the named Room, the new parent is an agent the caller acts for,
+and it is never the agent itself or one of its descendants. The agent keeps
+its id and history; its sub-agents and open decisions move with it, and their
+next turns run within the new parent chain's limit. It leaves the old
+parent's tree (`agent children`, `child_finished`); the old parent keeps only
+the peer control every agent of the owner has. A message held for an agent
+the owner stopped is delivered once the agent gets a new parent, as after the
+owner's next prompt. A Room agent controls its subtree with `agent cancel`, `agent deadline
 set|get`, `agent children`, `agent steer`, `agent message`, `agent promote` and `agent spawn`, and reads `agent usage` and
 `agent profiles`. A message that is not urgent waits in its receiver's queue and never starts or steers a turn: a session lists it in
 `queued_agent_messages` (`id` `agent-message-<n>`, `agent_id`, `sender`, `preview`: the first 200 characters, secrets redacted,
