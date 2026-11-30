@@ -29,6 +29,42 @@ pub(crate) struct Watch {
     id: u64,
 }
 
+static REGISTRY: OnceLock<Arc<Mutex<Registry>>> = OnceLock::new();
+
+/// A registered operation that is still open, and for how long (since its last stage).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenOperation {
+    pub(crate) component: &'static str,
+    pub(crate) operation: &'static str,
+    pub(crate) call_site: &'static Location<'static>,
+    pub(crate) thread: String,
+    pub(crate) open: Duration,
+}
+
+/// The operation open longest right now, for the kernel's wedge watchdog; none before the first
+/// registration.
+pub(crate) fn oldest_open() -> Option<OpenOperation> {
+    let registry = REGISTRY.get()?;
+    oldest(
+        &registry.lock().unwrap_or_else(|e| e.into_inner()),
+        Instant::now(),
+    )
+}
+
+fn oldest(registry: &Registry, now: Instant) -> Option<OpenOperation> {
+    registry
+        .operations
+        .values()
+        .min_by_key(|operation| operation.started)
+        .map(|operation| OpenOperation {
+            component: operation.component,
+            operation: operation.operation,
+            call_site: operation.location,
+            thread: operation.thread.clone(),
+            open: now.saturating_duration_since(operation.started),
+        })
+}
+
 #[track_caller]
 pub(crate) fn watch(component: &'static str, operation: &'static str) -> Watch {
     watch_at(component, operation, Location::caller())
@@ -57,7 +93,6 @@ fn register(
     location: &'static Location<'static>,
     threshold: Duration,
 ) -> Watch {
-    static REGISTRY: OnceLock<Arc<Mutex<Registry>>> = OnceLock::new();
     let registry = REGISTRY.get_or_init(|| {
         let registry = Arc::new(Mutex::new(Registry::default()));
         let worker = Arc::clone(&registry);
@@ -215,5 +250,8 @@ mod tests {
         assert_eq!(notices[0]["held_locks"][0]["thread"], "holder");
         assert_eq!(notices[0]["duration_ms"], 2000);
         assert!(overdue(&mut registry, now + STALL_THRESHOLD * 2).is_empty());
+        let oldest = oldest(&registry, now + STALL_THRESHOLD * 2).unwrap();
+        assert_eq!((oldest.component, oldest.call_site), ("catalog", location));
+        assert_eq!(oldest.open, STALL_THRESHOLD * 2);
     }
 }

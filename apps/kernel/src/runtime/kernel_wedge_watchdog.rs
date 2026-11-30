@@ -1,9 +1,11 @@
 //! Row 678 (owner decision, 2026-11-26): the kernel's own watchdog for a wedge it cannot heal.
 //!
-//! Trigger, and nothing else: the app lock held continuously by ONE holder for longer than the
-//! lifetime of the relay token the kernel holds (its `exp - iat`, the token's own number). Many
-//! short holders never add up (each new holder starts a new age), and a Cloud or network failure
-//! never holds the app lock, so neither triggers it.
+//! Trigger, and nothing else: the app lock held continuously by ONE holder, or the oldest
+//! operation still open in the stall watchdog's registry, for longer than the lifetime of the
+//! relay token the kernel holds (its `exp - iat`, the token's own number). The registry also sees
+//! the std locks (row 813: a registry RwLock froze with the app lock free). Many short holders
+//! never add up (each new holder starts a new age), and a Cloud or network failure never holds
+//! the app lock, so neither triggers it.
 //!
 //! Then: one log line naming the holder, one try of the product's hot reload, and only if that
 //! cannot proceed an exit, and only when something will start the kernel again (a systemd unit
@@ -19,6 +21,7 @@ use std::time::Duration;
 
 use crate::runtime::app_lock::AppLockHolder;
 use crate::runtime::router::CommandRouter;
+use crate::runtime::stall_watchdog::OpenOperation;
 
 /// One file per recovery attempt: `kernel-self-restart-<attempt>.json`.
 const MARKER_PREFIX: &str = "kernel-self-restart-";
@@ -30,11 +33,19 @@ const SUPERVISOR_ENV: &str = "CHARIOX_KERNEL_SUPERVISOR";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Healthy,
-    /// One holder has held the app lock past the token lifetime.
+    /// One holder has held the kernel past the token lifetime.
     Wedged {
-        holder: AppLockHolder,
+        holder: Holder,
         token_lifetime: Duration,
     },
+}
+
+/// What held the kernel: the app lock's holder or a registered operation still open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Holder {
+    pub(crate) operation: String,
+    pub(crate) thread: String,
+    pub(crate) held: Duration,
 }
 
 /// The relay token's own lifetime, `exp - iat`; none without a readable token.
@@ -46,14 +57,36 @@ pub(crate) fn token_lifetime(token: Option<&str>) -> Option<Duration> {
     Some(Duration::from_secs(lifetime))
 }
 
-pub(crate) fn judge(holder: Option<AppLockHolder>, token_lifetime: Option<Duration>) -> Verdict {
-    match (holder, token_lifetime) {
-        (Some(holder), Some(token_lifetime)) if holder.held > token_lifetime => Verdict::Wedged {
+pub(crate) fn judge(
+    app_lock: Option<AppLockHolder>,
+    oldest_operation: Option<OpenOperation>,
+    token_lifetime: Option<Duration>,
+) -> Verdict {
+    let Some(token_lifetime) = token_lifetime else {
+        return Verdict::Healthy;
+    };
+    let app_lock = app_lock.map(|holder| Holder {
+        operation: holder.operation.to_owned(),
+        thread: holder.thread,
+        held: holder.held,
+    });
+    let operation = oldest_operation.map(|operation| Holder {
+        operation: format!(
+            "{} {} at {}",
+            operation.component, operation.operation, operation.call_site
+        ),
+        thread: operation.thread,
+        held: operation.open,
+    });
+    app_lock
+        .into_iter()
+        .chain(operation)
+        .filter(|holder| holder.held > token_lifetime)
+        .max_by_key(|holder| holder.held)
+        .map_or(Verdict::Healthy, |holder| Verdict::Wedged {
             holder,
             token_lifetime,
-        },
-        _ => Verdict::Healthy,
-    }
+        })
 }
 
 /// Who starts this kernel again if it exits with a failure; `None` means nobody would.
@@ -184,6 +217,7 @@ fn watch(
         let config = router.relay_config_snapshot();
         let verdict = judge(
             crate::runtime::app_lock::current_holder(),
+            crate::runtime::stall_watchdog::oldest_open(),
             token_lifetime(config.relay_token.as_deref()),
         );
         match verdict {
@@ -642,13 +676,48 @@ mod tests {
     #[test]
     fn only_one_hold_past_the_token_lifetime_is_a_wedge() {
         let lifetime = Some(Duration::from_secs(300));
-        assert_eq!(judge(Some(holder(299_000)), lifetime), Verdict::Healthy);
+        assert_eq!(
+            judge(Some(holder(299_000)), None, lifetime),
+            Verdict::Healthy
+        );
         assert!(matches!(
-            judge(Some(holder(301_000)), lifetime),
+            judge(Some(holder(301_000)), None, lifetime),
             Verdict::Wedged { .. }
         ));
-        assert_eq!(judge(None, lifetime), Verdict::Healthy);
-        assert_eq!(judge(Some(holder(10_000_000)), None), Verdict::Healthy);
+        assert_eq!(judge(None, None, lifetime), Verdict::Healthy);
+        assert_eq!(
+            judge(Some(holder(10_000_000)), None, None),
+            Verdict::Healthy
+        );
+    }
+
+    /// Row 813: a std lock froze the kernel while the app lock stayed free. The oldest operation
+    /// still open in the stall registry counts like an app lock holder, and is named.
+    #[test]
+    fn an_operation_open_past_the_token_lifetime_is_a_wedge_named_by_it() {
+        let lifetime = Some(Duration::from_secs(300));
+        let open = |open_ms| OpenOperation {
+            component: "account_profile",
+            operation: "lock_wait",
+            call_site: std::panic::Location::caller(),
+            thread: "tokio-rt-worker".into(),
+            open: Duration::from_millis(open_ms),
+        };
+        assert_eq!(judge(None, Some(open(299_000)), lifetime), Verdict::Healthy);
+        let Verdict::Wedged { holder, .. } =
+            judge(Some(holder(1_000)), Some(open(301_000)), lifetime)
+        else {
+            panic!("an operation open past the token lifetime is a wedge");
+        };
+        assert!(
+            holder
+                .operation
+                .starts_with("account_profile lock_wait at "),
+            "{}",
+            holder.operation
+        );
+        assert_eq!(holder.held, Duration::from_millis(301_000));
+        assert_eq!(judge(None, Some(open(10_000_000)), None), Verdict::Healthy);
     }
 
     #[test]
