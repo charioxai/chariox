@@ -908,3 +908,122 @@ async fn acquire_replay_from_different_room_preserves_original_acquiring_room() 
         "replay from another Room must not overwrite the original acquiring Room"
     );
 }
+
+#[tokio::test]
+async fn racing_retry_from_other_room_with_empty_inventory_preserves_first_posting_room() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .expect("unlock vault");
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let room_1 = runs[0].session_id().to_string();
+    let grant = state.insert_access_grant_for_test(&room_1);
+    let (session_2, _agent_2) = state
+        .with_app_side_effect({
+            let req = workspace.session_request();
+            move |app| crate::app::KernelSessionService::new(app).create_session(req)
+        })
+        .await
+        .expect("create second room");
+    let room_2 = session_2.id().to_string();
+    assert_ne!(room_1, room_2);
+
+    let request = rent("req-racing-retry", Some("small"), Some("south"));
+    let derived_request_id = super::choice::service_request_id(
+        &state.owned.config_projection.snapshot().daemon_id,
+        &format!("owner:{}", state.kernel_owner_user_id()),
+        "req-racing-retry",
+    );
+    let room_1_launch_id = format!("agent-acquire:{derived_request_id}");
+
+    // Room A records its initial posting before Cloud has committed the allocation (so Cloud's
+    // `List` inventory is still empty when Room B races in with the same request_id).
+    assert!(
+        state.record_agent_acquire_posting(
+            &derived_request_id,
+            Some(&room_1),
+            &room_1_launch_id,
+            Some("small"),
+            Some("south"),
+        ),
+        "first dispatch claims the durable posting record"
+    );
+
+    // Room B retries the same request_id while Cloud inventory is still empty. Room B enters
+    // preflight and calls `record_agent_acquire_posting`, which must preserve Room A's record.
+    let mut cmd_room_2 = rental_command(&request, Some(&grant));
+    cmd_room_2.session_id = Some(room_2.clone());
+    let router = state.job_router.as_ref().unwrap();
+    let LocalDaemonResponse::MachineAcquisition { result: replayed } =
+        crate::runtime::control_plane::execute_acquire(
+            &state.owned.config_projection.snapshot(),
+            &state,
+            &cmd_room_2,
+            router.kernel_gateway(),
+            &request,
+        )
+        .await
+        .expect("racing retry completes against Cloud")
+    else {
+        panic!("expected machine acquisition");
+    };
+    assert_eq!(allocation_ref(&replayed), "allocation-1");
+
+    let prior = state
+        .prior_agent_acquire_attempt(&derived_request_id)
+        .expect("durable acquire attempt retained");
+    assert_eq!(
+        prior.session_id.as_deref(),
+        Some(room_1.as_str()),
+        "racing retry after empty inventory must preserve the first dispatch's Room"
+    );
+    assert_eq!(
+        prior.launch_id, room_1_launch_id,
+        "racing retry after empty inventory must preserve the first dispatch's launch_id"
+    );
+
+    let binding = state
+        .agent_install_binding("allocation-1")
+        .expect("allocation bound to original acquiring Room");
+    assert_eq!(binding.context.session_id.as_deref(), Some(room_1.as_str()));
+    assert_eq!(
+        binding.context.launch_id.as_deref(),
+        Some(room_1_launch_id.as_str())
+    );
+
+    // Simulate a lost reply / fresh Get discovery with a locked Vault: discovery must still bind
+    // the allocation to Room A (never Room B).
+    state.forget_agent_install("allocation-1");
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("lock vault");
+    crate::secret::clear_vault_secret_process_cache().expect("clear cache");
+    let status = acquisition(
+        &state,
+        MachineAcquisitionRequest::Status {
+            allocation_ref: "allocation-1".into(),
+        },
+        Some(&grant),
+    )
+    .await
+    .expect("read-only Get discovery succeeds");
+    assert_eq!(allocation_ref(&status), "allocation-1");
+    let recovered = state
+        .agent_install_binding("allocation-1")
+        .expect("Get discovery recovers Room A binding");
+    assert_eq!(
+        recovered.context.session_id.as_deref(),
+        Some(room_1.as_str())
+    );
+    assert_eq!(
+        recovered.context.launch_id.as_deref(),
+        Some(room_1_launch_id.as_str())
+    );
+}

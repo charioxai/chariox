@@ -24,16 +24,9 @@ pub(crate) struct CloudControlPlaneReply {
     pub(crate) machine_row_request_ids: std::collections::HashMap<String, String>,
 }
 
-pub(crate) async fn post_cloud_control_plane(
-    api_url: String,
-    body: serde_json::Value,
+fn decode_cloud_control_plane_response(
+    mut raw: serde_json::Value,
 ) -> Result<CloudControlPlaneReply, DaemonError> {
-    let mut raw = crate::runtime::cloud_api_client::post_cloud_json::<serde_json::Value>(
-        api_url,
-        "/control-plane",
-        body,
-    )
-    .await?;
     let mut machine_request_id = None;
     let mut machine_row_request_ids = std::collections::HashMap::new();
     if let Some(obj) = raw.as_object_mut() {
@@ -78,6 +71,19 @@ pub(crate) async fn post_cloud_control_plane(
         machine_request_id,
         machine_row_request_ids,
     })
+}
+
+pub(crate) async fn post_cloud_control_plane(
+    api_url: String,
+    body: serde_json::Value,
+) -> Result<CloudControlPlaneReply, DaemonError> {
+    let raw = crate::runtime::cloud_api_client::post_cloud_json::<serde_json::Value>(
+        api_url,
+        "/control-plane",
+        body,
+    )
+    .await?;
+    decode_cloud_control_plane_response(raw)
 }
 
 pub(crate) async fn kernel_was_released(config: &DaemonConfig, kernel_id: &str) -> bool {
@@ -226,6 +232,7 @@ pub(crate) async fn execute(
         }
         Ok(())
     };
+    let mut claimed_first_posting = false;
     if matches!(
         request,
         ControlPlaneRequest::Acquire { .. } | ControlPlaneRequest::AcquireJob { .. }
@@ -306,10 +313,11 @@ pub(crate) async fn execute(
         } = request
         {
             let prior_acquire = state.prior_agent_acquire_attempt(request_id);
-            let launch_id = prior_acquire
-                .as_ref()
-                .map(|attempt| attempt.launch_id.clone())
-                .unwrap_or_else(|| format!("agent-acquire:{request_id}"));
+            let attempt_launch_id = if prior_acquire.is_some() {
+                format!("agent-acquire:{request_id}:retry-{:016x}", rand::random::<u64>())
+            } else {
+                format!("agent-acquire:{request_id}")
+            };
             let cloud_already_accepted = match prior_acquire.as_ref() {
                 Some(attempt)
                     if attempt.state == "accepted" && attempt.allocation_ref.is_some() =>
@@ -343,17 +351,17 @@ pub(crate) async fn execute(
                         provider_accounts: crate::local::ProviderAccountTransferSelection::All,
                         kernel_context:
                             crate::managed_context::package::ManagedContextKernelSelection::Empty,
-                        launch_id: Some(launch_id.clone()),
+                        launch_id: Some(attempt_launch_id.clone()),
                     },
                 )
                 .await?;
                 // Recheck grant / Reach authorization immediately before posting the billable
                 // Cloud request in case authority was revoked while the Vault unlock card waited.
                 check_still_allowed(request)?;
-                state.record_agent_acquire_posting(
+                claimed_first_posting = state.record_agent_acquire_posting(
                     request_id,
                     command.session_id.as_deref(),
-                    &launch_id,
+                    &attempt_launch_id,
                     class_id.as_deref(),
                     region.as_deref(),
                 );
@@ -400,7 +408,9 @@ pub(crate) async fn execute(
         None => send.await,
     };
     if let (ControlPlaneRequest::Acquire { request_id, .. }, Err(error)) = (request, &sent_reply) {
-        if crate::runtime::cloud_api_client::cloud_error_is_refusal(error) {
+        if claimed_first_posting
+            && crate::runtime::cloud_api_client::cloud_error_is_refusal(error)
+        {
             state.record_agent_acquire_refused(request_id);
         }
     }
@@ -700,5 +710,62 @@ mod tests {
             cloud_request_body("account-1", "kcred_synthetic", &request),
             fixture
         );
+    }
+
+    #[test]
+    fn decodes_cloud_acquire_get_release_and_list_responses_with_request_id() {
+        let machine_payload = serde_json::json!({
+            "kind": "machine",
+            "request_id": "req-agent-582",
+            "allocation_ref": "env-582",
+            "state": "awaiting_context",
+            "revision": 2,
+            "available_actions": ["release"],
+            "access_state": "pending",
+            "access_reason": null,
+            "kernel_target": null
+        });
+        let decoded_machine = decode_cloud_control_plane_response(machine_payload)
+            .expect("machine payload carrying request_id must decode");
+        assert_eq!(
+            decoded_machine.machine_request_id.as_deref(),
+            Some("req-agent-582")
+        );
+        assert!(matches!(
+            decoded_machine.response,
+            ControlPlaneResponse::Machine { ref allocation_ref, ref state, .. }
+                if allocation_ref == "env-582" && state == "awaiting_context"
+        ));
+
+        let list_payload = serde_json::json!({
+            "kind": "machines",
+            "machines": [
+                {
+                    "allocation_ref": "env-582",
+                    "request_id": "req-agent-582",
+                    "name": "machine-1",
+                    "state": "awaiting_context",
+                    "revision": 2,
+                    "since": "2026-11-30T20:00:00.000Z",
+                    "kernel_id": null,
+                    "machine_id": null,
+                    "available_actions": ["release"]
+                }
+            ],
+            "saved_states": []
+        });
+        let decoded_list = decode_cloud_control_plane_response(list_payload)
+            .expect("list payload carrying per-row request_id must decode");
+        assert_eq!(
+            decoded_list
+                .machine_row_request_ids
+                .get("env-582")
+                .map(String::as_str),
+            Some("req-agent-582")
+        );
+        assert!(matches!(
+            decoded_list.response,
+            ControlPlaneResponse::Machines { ref machines, .. } if machines.len() == 1
+        ));
     }
 }

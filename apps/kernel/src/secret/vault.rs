@@ -372,7 +372,7 @@ pub fn unlock_chariox_encrypted_vault(
     } else {
         let kdf = VaultKdfProfile::default().new_kdf_config();
         let key = derive_key(passphrase, &kdf)?;
-        write_vault_file(&path, key.as_ref(), &VaultPlaintext::default(), kdf)?;
+        write_vault_file(&path, key.as_ref(), &VaultPlaintext::default(), kdf, None)?;
         key
     };
     unlocked_vaults()
@@ -522,7 +522,7 @@ pub(crate) fn create_chariox_encrypted_vault_for_test(
     }
     .new_kdf_config();
     let key = derive_key(passphrase, &kdf)?;
-    write_vault_file(path, key.as_ref(), &VaultPlaintext::default(), kdf)
+    write_vault_file(path, key.as_ref(), &VaultPlaintext::default(), kdf, None)
 }
 
 // MP-11: deterministic expiry while a management interaction is pending.
@@ -593,7 +593,13 @@ pub fn change_chariox_encrypted_vault_passphrase(
         kdf.clone(),
         new_key.as_ref(),
     ))?;
-    let written = write_vault_file(&path, new_key.as_ref(), &plaintext, kdf.clone());
+    let written = write_vault_file(
+        &path,
+        new_key.as_ref(),
+        &plaintext,
+        kdf.clone(),
+        file.publication_id.clone(),
+    );
     // A write can fail after its rename, at the directory sync. The new file
     // is in use all the same, so the unlocked key follows it. If the file
     // cannot be read, the vault locks rather than keep a key that may not fit.
@@ -1238,12 +1244,13 @@ fn write_vault_plaintext(
     plaintext: &VaultPlaintext,
     kdf_profile: &VaultKdfProfile,
 ) -> Result<(), DaemonError> {
-    let kdf = if path.exists() {
-        read_vault_file(path)?.kdf
+    let (kdf, publication_id) = if path.exists() {
+        let existing = read_vault_file(path)?;
+        (existing.kdf, existing.publication_id)
     } else {
-        kdf_profile.new_kdf_config()
+        (kdf_profile.new_kdf_config(), None)
     };
-    write_vault_file(path, key, plaintext, kdf)
+    write_vault_file(path, key, plaintext, kdf, publication_id)
 }
 
 fn read_vault_file(path: &Path) -> Result<EncryptedVaultFile, DaemonError> {
@@ -1268,6 +1275,7 @@ fn write_vault_file(
     key: &[u8],
     plaintext: &VaultPlaintext,
     kdf: VaultKdfConfig,
+    publication_id: Option<String>,
 ) -> Result<(), DaemonError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -1304,6 +1312,7 @@ fn write_vault_file(
         cipher: VAULT_CIPHER.to_string(),
         nonce: base64_encode(&nonce),
         ciphertext: base64_encode(&ciphertext),
+        publication_id,
     };
     let serialized = serde_json::to_vec_pretty(&file)
         .map_err(|error| secret_error(format!("failed to serialize Chariox vault: {error}")))?;
@@ -2067,6 +2076,11 @@ struct EncryptedVaultFile {
     cipher: String,
     nonce: String,
     ciphertext: String,
+    /// Unique publication token set only when a target Vault is created by a managed-context
+    /// seed import, preserved across subsequent writes so rollback/reopen can never confuse
+    /// an owner-created Vault (even one seeded from the same source) with the import's Vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -58,30 +58,38 @@ pub(crate) struct AgentInstallDriver {
 }
 
 /// Per-allocation acquiring context + pending transfer ticket cache (backed by durable state).
+/// Lock ordering: never acquire `acquire_attempts` while holding `bindings`.
 #[derive(Default)]
-pub(crate) struct AgentInstallContexts(Mutex<BTreeMap<String, AgentInstallBinding>>);
+pub(crate) struct AgentInstallContexts {
+    bindings: Mutex<BTreeMap<String, AgentInstallBinding>>,
+    acquire_attempts: Mutex<()>,
+}
 
 impl AgentInstallContexts {
-    pub(crate) fn record_binding(&self, allocation_ref: &str, binding: AgentInstallBinding) {
-        self.0
+    pub(crate) fn with_bindings_lock<T>(
+        &self,
+        f: impl FnOnce(&mut BTreeMap<String, AgentInstallBinding>) -> T,
+    ) -> T {
+        let mut guard = self
+            .bindings
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(allocation_ref.to_string(), binding);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut guard)
     }
 
-    pub(crate) fn get_binding(&self, allocation_ref: &str) -> Option<AgentInstallBinding> {
-        self.0
+    pub(crate) fn with_acquire_attempts_lock<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .acquire_attempts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(allocation_ref)
-            .cloned()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
     }
 
+    #[cfg(test)]
     pub(crate) fn forget(&self, allocation_ref: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(allocation_ref);
+        self.with_bindings_lock(|map| {
+            map.remove(allocation_ref);
+        });
     }
 }
 
@@ -1343,5 +1351,146 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn interleaved_discovery_and_ticket_publication_preserves_ticket_for_ready_recovery() {
+        let app = crate::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("bootstrap app");
+        let runtime = runtime_state_from_app(app);
+        runtime.record_agent_acquire_posting(
+            "req-interleave",
+            Some("room-owner-a"),
+            "agent-acquire:req-interleave",
+            Some("small"),
+            Some("south"),
+        );
+
+        let start_calls = Arc::new(AtomicUsize::new(0));
+        let ticket_calls = Arc::new(AtomicUsize::new(0));
+        let start_calls_driver = Arc::clone(&start_calls);
+        let ticket_calls_read = Arc::clone(&ticket_calls);
+        let runtime_discovery = runtime.clone();
+
+        // Spawn a concurrent thread invoking `recover_agent_install_context` continuously while
+        // the watcher fetches and persists its ticket and transitions to READY recovery.
+        let stop_discovery = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_discovery);
+        let discovery_runtime = runtime.clone();
+        let discovery_task = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                discovery_runtime.recover_agent_install_context(
+                    "env-interleave",
+                    Some("req-interleave"),
+                    None,
+                );
+                std::thread::yield_now();
+            }
+        });
+
+        let driver = AgentInstallDriver {
+            start: Arc::new(move |ticket, _context| {
+                let n = start_calls_driver.fetch_add(1, Ordering::SeqCst);
+                let plan = ticket.context_plan.package_binding();
+                if n == 0 {
+                    // Interleave both warm-cache and cold-cache discovery reads right after ticket
+                    // publication and before the completion reply is lost.
+                    runtime_discovery.recover_agent_install_context(
+                        "env-interleave",
+                        Some("req-interleave"),
+                        None,
+                    );
+                    runtime_discovery.agent_install_contexts().forget("env-interleave");
+                    runtime_discovery.recover_agent_install_context(
+                        "env-interleave",
+                        Some("req-interleave"),
+                        None,
+                    );
+                    assert!(
+                        runtime_discovery
+                            .pending_agent_install_ticket("env-interleave")
+                            .is_some(),
+                        "interleaved discovery must never overwrite the watcher's published ticket"
+                    );
+                    Err(DaemonError::LocalTransport {
+                        operation: "managed_context.export",
+                        message: "lost completion reply after target reached ready".into(),
+                    })
+                } else {
+                    Ok(ManagedContextOutboundOperationStatus {
+                        context_id: plan.context_id,
+                        plan_digest: plan.plan_digest,
+                        phase: ManagedContextOutboundOperationPhase::Completed,
+                        accepted_bytes: 1,
+                        package_size_bytes: 1,
+                        receipt: None,
+                        failure_code: None,
+                        failure_message: None,
+                        retryable: false,
+                        updated_at_ms: 2,
+                    })
+                }
+            }),
+            status: Arc::new(|context_id| {
+                Ok(ManagedContextOutboundOperationStatus {
+                    context_id: context_id.into(),
+                    plan_digest: format!("sha256:{}", "a".repeat(64)),
+                    phase: ManagedContextOutboundOperationPhase::Completed,
+                    accepted_bytes: 1,
+                    package_size_bytes: 1,
+                    receipt: None,
+                    failure_code: None,
+                    failure_message: None,
+                    retryable: false,
+                    updated_at_ms: 2,
+                })
+            }),
+        };
+
+        watch_acquired_machine_install(
+            &runtime,
+            &driver,
+            "env-interleave",
+            AWAITING_CONTEXT,
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            |_allocation| async {
+                // Cloud already transitioned to READY before the retry poll.
+                Ok(Some((READY_STATE.into(), Some("user_machine".into()))))
+            },
+            move |_allocation| {
+                let ticket_calls_read = Arc::clone(&ticket_calls_read);
+                async move {
+                    let n = ticket_calls_read.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Ok(dummy_ticket("ctx-interleave"))
+                    } else {
+                        Err(DaemonError::LocalTransport {
+                            operation: "control_plane",
+                            message: "context_transfer unavailable in ready".into(),
+                        })
+                    }
+                }
+            },
+        )
+        .await;
+
+        stop_discovery.store(true, Ordering::Relaxed);
+        discovery_task.join().expect("discovery thread");
+
+        assert_eq!(
+            ticket_calls.load(Ordering::SeqCst),
+            1,
+            "READY recovery must reuse the retained ticket preserved across discovery reads"
+        );
+        assert_eq!(
+            start_calls.load(Ordering::SeqCst),
+            2,
+            "watcher must complete source-side recovery in READY even when discovery raced ticket publication"
+        );
+        assert!(
+            runtime.pending_agent_install_ticket("env-interleave").is_none(),
+            "retained ticket is cleared after source-side completion"
+        );
     }
 }
