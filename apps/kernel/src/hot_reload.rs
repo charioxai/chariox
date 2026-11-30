@@ -1258,18 +1258,24 @@ pub(crate) fn admit_provider_work() -> Result<ProviderWorkAdmission, &'static st
     Ok(ProviderWorkAdmission { _guard: guard })
 }
 
-/// Agents whose queued prompt waits because a reload closed admission when their turn ended.
-/// A reload that commits leaves them to the next kernel, which starts idle agents' queues; one
-/// that opens admission again starts them here.
-static HELD_FOR_RELOAD: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-type HeldQueues = Box<dyn Fn(Vec<(String, String)>) + Send + Sync>;
-static START_HELD_QUEUES: OnceLock<HeldQueues> = OnceLock::new();
+/// Work a planned reload's closed admission held instead of refusing: an agent's queue head that
+/// was not promoted, or the promoted prompt whose submit the reload refused (it stays active).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeldForReload {
+    pub(crate) session_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) refused_prompt_id: Option<String>,
+}
 
-/// Set once by the runtime: how an agent's held queue is started again.
-pub(crate) fn start_held_queues_with(
-    start: impl Fn(Vec<(String, String)>) + Send + Sync + 'static,
-) {
-    let _ = START_HELD_QUEUES.set(Box::new(start));
+/// What a reload holds. One that commits leaves it to the next kernel, whose restart recovery
+/// starts idle queues and dispatches active prompts; one that opens admission again starts it here.
+static HELD_FOR_RELOAD: Mutex<Vec<HeldForReload>> = Mutex::new(Vec::new());
+type StartHeld = Box<dyn Fn(Vec<HeldForReload>) + Send + Sync>;
+static START_HELD: Mutex<Option<StartHeld>> = Mutex::new(None);
+
+/// Set by the serving runtime: how held work is started again.
+pub(crate) fn start_held_with(start: impl Fn(Vec<HeldForReload>) + Send + Sync + 'static) {
+    *lock(&START_HELD) = Some(Box::new(start));
 }
 
 /// A planned reload holding admission closed, until dropped.
@@ -1292,13 +1298,19 @@ impl Drop for ReloadAdmissionClosedForTests {
 }
 
 #[cfg(test)]
-pub(crate) fn queues_held_for_reload_for_tests() -> Vec<(String, String)> {
+pub(crate) fn held_for_reload_for_tests() -> Vec<HeldForReload> {
     lock(&HELD_FOR_RELOAD).clone()
 }
 
-/// The agent's queued prompt waits for the reload's outcome instead of being refused.
-pub(crate) fn hold_queue_for_reload(session_id: &str, agent_id: &str) {
-    lock(&HELD_FOR_RELOAD).push((session_id.to_string(), agent_id.to_string()));
+/// Whether the provider's mailbox refused this work because a planned reload closed admission.
+pub(crate) fn refused_for_reload(error: &crate::error::DaemonError) -> bool {
+    matches!(error, crate::error::DaemonError::LocalTransport { message, .. }
+        if message.ends_with(ADMISSION_CLOSED_REASON))
+}
+
+/// The work waits for the reload's outcome instead of being refused.
+pub(crate) fn hold_for_reload(held: HeldForReload) {
+    lock(&HELD_FOR_RELOAD).push(held);
 }
 
 fn admit_into(
@@ -1322,16 +1334,15 @@ fn set_admission_closed(closed: bool) {
     LATE_ABORTS.store(0, std::sync::atomic::Ordering::SeqCst);
     COMMITTED.store(false, std::sync::atomic::Ordering::SeqCst);
     if !closed {
-        start_held_queues();
+        start_held(std::mem::take(&mut *lock(&HELD_FOR_RELOAD)));
     }
 }
 
-fn start_held_queues() {
-    let held = std::mem::take(&mut *lock(&HELD_FOR_RELOAD));
+fn start_held(held: Vec<HeldForReload>) {
     if held.is_empty() {
         return;
     }
-    if let Some(start) = START_HELD_QUEUES.get() {
+    if let Some(start) = lock(&START_HELD).as_ref() {
         start(held);
     }
 }

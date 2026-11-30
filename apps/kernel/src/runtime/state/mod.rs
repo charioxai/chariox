@@ -709,6 +709,8 @@ mod prompt_abort_settlement_runtime;
 mod prompt_activity_owned_state;
 mod prompt_cancellation_owned_state;
 mod prompt_dispatch;
+#[cfg(unix)]
+mod prompt_reload_hold;
 mod resource_register;
 mod room_pin;
 mod session_activity_owned_state;
