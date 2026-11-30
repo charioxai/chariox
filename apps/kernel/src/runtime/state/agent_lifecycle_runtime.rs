@@ -1981,13 +1981,14 @@ impl KernelRuntimeState {
             }
             let outcome = match obligation.kind.as_str() {
                 "delegate" => {
+                    // The bound task is found by its id: a child placed in another Room keeps
+                    // its task there.
                     let child_task = match &obligation.completion_task_id {
                         Some(id) => self
                             .owned
                             .durable_state_store
-                            .agent_tasks(Some(&task.room_id), Some(source))?
-                            .into_iter()
-                            .find(|t| &t.task_id == id),
+                            .agent_task(id)?
+                            .filter(|t| &t.agent_id == source),
                         None => None,
                     };
                     // Neither a provider failure nor a finished turn settles resources
@@ -2012,6 +2013,9 @@ impl KernelRuntimeState {
                             ExecutionState::Cancelled => Some(false),
                             _ => None,
                         },
+                        // The child's bound task is gone, so nothing will ever end it: the
+                        // delegated work is lost.
+                        None if obligation.completion_task_id.is_some() => Some(false),
                         None => None,
                     }
                 }
@@ -2029,20 +2033,17 @@ impl KernelRuntimeState {
                 _ => None,
             };
             if let Some(success) = outcome {
-                let terminal_task = if obligation.kind == "delegate" {
-                    self.owned
-                        .durable_state_store
-                        .agent_tasks(Some(&task.room_id), Some(source))?
-                        .into_iter()
-                        .find(|t| {
-                            obligation.completion_task_id.as_deref() == Some(t.task_id.as_str())
+                let terminal_task = match obligation.completion_task_id.as_deref() {
+                    Some(id) if obligation.kind == "delegate" => {
+                        self.owned.durable_state_store.agent_task(id)?.filter(|t| {
+                            &t.agent_id == source
                                 && matches!(
                                     t.state,
                                     ExecutionState::Done | ExecutionState::Cancelled
                                 )
                         })
-                } else {
-                    None
+                    }
+                    _ => None,
                 };
                 let public_answer = terminal_task
                     .as_ref()

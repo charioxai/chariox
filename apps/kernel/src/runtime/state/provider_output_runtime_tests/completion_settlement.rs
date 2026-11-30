@@ -1,6 +1,7 @@
 use super::*;
 
 mod inbox_recovery;
+mod lost_delegates;
 mod workflow_claim_release;
 
 #[tokio::test]
