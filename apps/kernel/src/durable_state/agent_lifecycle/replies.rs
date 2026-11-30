@@ -96,6 +96,7 @@ pub(super) fn bind(
         [sequence],
     )
     .map_err(sql)?;
+    forget_turn_outcome(tx, sequence)?;
     let (task, started_by_request) = if let Some(target) = target {
         let task = for_turn(tx, &event.room_id, &event.agent_id, target)?
             .ok_or_else(|| error("steered reply request requires an admitted receiver task"))?;
@@ -184,7 +185,18 @@ pub(super) fn read_in_turn(
             params![sql_integer(sequence)?, task.task_id],
         )
         .map_err(sql)?;
+        forget_turn_outcome(tx, sql_integer(sequence)?)?;
     }
+    Ok(())
+}
+
+/// A request bound to another turn no longer takes the outcome of the turn it was bound to before.
+fn forget_turn_outcome(tx: &Transaction<'_>, sequence: i64) -> Result<(), DaemonError> {
+    tx.execute(
+        "DELETE FROM agent_reply_turn_outcomes WHERE sequence=?1",
+        [sequence],
+    )
+    .map_err(sql)?;
     Ok(())
 }
 
@@ -215,6 +227,15 @@ pub(super) fn reconcile_source(
 pub(super) fn reconcile_event(tx: &Transaction<'_>, event: &InboxEvent) -> Result<(), DaemonError> {
     if !reached_recipient(tx, event)? {
         return Ok(());
+    }
+    if let Some((success, answer)) = ended_turn_outcome(tx, event.sequence)? {
+        return settle_request(
+            tx,
+            event,
+            crate::session::unix_epoch_ms(),
+            success,
+            Some(answer),
+        );
     }
     let proof: Option<(String, bool, bool, Option<String>)> = tx.query_row(
         "SELECT l.task_id,l.started_by_request,o.success,o.public_answer FROM agent_reply_turns l JOIN agent_source_occurrences o ON o.source_id=l.task_id AND o.room_id=?2 WHERE l.sequence=?1 AND o.occurrence_id='task-terminal-'||l.task_id",
@@ -255,19 +276,45 @@ pub(super) fn turn_ended(
     for (sequence, recipient) in requests {
         let sequence = u64::try_from(sequence).map_err(|_| error("corrupt reply sequence"))?;
         let event = get_event(tx, room, &recipient, sequence)?;
-        if !reached_recipient(tx, &event)? {
-            continue;
+        if reached_recipient(tx, &event)? {
+            let (success, answer) = read_turn_answer(tx, &event, task, succeeded)?;
+            settle_request(
+                tx,
+                &event,
+                crate::session::unix_epoch_ms(),
+                success,
+                Some(answer),
+            )?;
+        } else if matches!(event.state.as_str(), "submitting" | "uncertain") {
+            // The turn may have read a steer whose receipt is still on its way; the receipt
+            // settles the request with this turn's outcome, since the parked task never ends.
+            let (success, answer) = read_turn_answer(tx, &event, task, succeeded)?;
+            tx.execute(
+                "INSERT INTO agent_reply_turn_outcomes VALUES(?1,?2,?3) ON CONFLICT(sequence) DO NOTHING",
+                params![sql_integer(sequence)?, success, encode(&answer)?],
+            )
+            .map_err(sql)?;
         }
-        let (success, answer) = read_turn_answer(tx, &event, task, succeeded)?;
-        settle_request(
-            tx,
-            &event,
-            crate::session::unix_epoch_ms(),
-            success,
-            Some(answer),
-        )?;
     }
     Ok(())
+}
+
+/// The outcome the bound turn left for a request whose delivery was unresolved when it ended.
+fn ended_turn_outcome(
+    tx: &Transaction<'_>,
+    sequence: u64,
+) -> Result<Option<(bool, serde_json::Value)>, DaemonError> {
+    let outcome: Option<(bool, String)> = tx
+        .query_row(
+            "SELECT success,public_answer FROM agent_reply_turn_outcomes WHERE sequence=?1",
+            [sql_integer(sequence)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    outcome
+        .map(|(success, answer)| Ok((success, decode(&answer)?)))
+        .transpose()
 }
 
 /// A reply request its recipient was given: admitted, or read while still pending.
