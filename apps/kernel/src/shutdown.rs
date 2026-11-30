@@ -234,9 +234,15 @@ fn watch(shared: Arc<Shared>, budget: Duration) {
                 let stage = state.stage;
                 let tasks = blocking_names(&state);
                 drop(state);
+                // The abandoned cleanup would have ended the providers; nothing
+                // else does when only this process is stopped.
+                #[cfg(target_os = "linux")]
+                let ended = crate::runtime::provider_exit_groups::end_all();
+                #[cfg(not(target_os = "linux"))]
+                let ended = 0;
                 // The regular logger may itself be blocked on its sink. Keep
                 // the final diagnostic independent of it and of the runtime.
-                eprintln!("kernel shutdown budget exhausted after {} ms; abandoning {stage} and remaining shutdown work; outstanding blocking jobs: {tasks}; exiting 0", budget.as_millis());
+                eprintln!("kernel shutdown budget exhausted after {} ms; abandoning {stage} and remaining shutdown work; outstanding blocking jobs: {tasks}; ended {ended} provider process groups; exiting 0", budget.as_millis());
                 std::process::exit(0);
             }
             (state, _) = shared
@@ -282,6 +288,101 @@ mod tests {
             "{diagnostic}"
         );
         assert!(diagnostic.contains("exiting 0"), "{diagnostic}");
+    }
+
+    /// The deadline exit skips the cleanup that ends providers; under systemd
+    /// `KillMode=process` nothing else ends a provider in its own session.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_deadline_exit_ends_the_provider_processes_started_before_the_stop() {
+        const CHILD: &str = "CHARIOX_SHUTDOWN_PROVIDER_EXIT_TEST";
+        const NAME: &str =
+            "shutdown::tests::the_deadline_exit_ends_the_provider_processes_started_before_the_stop";
+        if let Some(pid_file) = std::env::var_os(CHILD) {
+            let request = crate::provider::LaunchProviderRequest::new(
+                "s", "claude", "claude", "default", "sonnet",
+            );
+            let run = crate::provider::RuntimeProviderRun::new(
+                "started-before-stop",
+                &request,
+                crate::provider::ProviderLaunchResult {
+                    endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+                    process_label: "started-before-stop".into(),
+                    pty_target: None,
+                    pty_program: Some("/bin/sh".into()),
+                    pty_args: vec![
+                        "-c".into(),
+                        "echo $$ > \"$0\"; exec sleep 301".into(),
+                        pid_file.to_string_lossy().into_owned(),
+                    ],
+                    pty_env: Default::default(),
+                    pty_env_remove: vec![],
+                    working_directory: None,
+                    structured_endpoint: None,
+                },
+            );
+            let store = crate::provider::ProviderProcessServiceStore::new(
+                crate::provider::ProviderProcessService::new(),
+            );
+            store.write().insert_run_for_test(run.clone());
+            store.initialize_runtime(&run).unwrap();
+            let started = Instant::now();
+            while std::fs::read_to_string(&pid_file).map_or(true, |pid| pid.trim().is_empty()) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "provider did not start"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let watchdog = ShutdownWatchdog::start(Duration::from_millis(100)).unwrap();
+            let mut state = watchdog.shared.state.lock().unwrap();
+            state.started = Some(Instant::now());
+            state.stage = "provider sessions";
+            watchdog.shared.changed.notify_one();
+            drop(state);
+            std::thread::sleep(Duration::from_secs(30));
+            panic!("the watchdog did not exit");
+        }
+        let root = crate::test_support::TestWorktree::new("deadline-exit-provider");
+        let pid_file = root.path().join("provider-pid");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, &pid_file)
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{diagnostic}");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Ended means gone or a zombie waiting for its new parent to reap it.
+        let running = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| !rest.starts_with(['Z', 'X']))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = running();
+        if survived
+            && std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| cmd == b"sleep\0301\0")
+        {
+            // The exact provider process this test's child started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(
+            !survived,
+            "provider {pid} outlived the deadline exit: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("ended 1 provider process groups"),
+            "{diagnostic}"
+        );
     }
 
     #[test]

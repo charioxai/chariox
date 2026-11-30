@@ -561,6 +561,8 @@ struct PtyProcess {
     retirement_hold: Option<Arc<RetirementHoldState>>,
     #[cfg(unix)]
     abort_owned_processes: Option<crate::runtime::owned_process_signals::OwnedProcessSignals>,
+    #[cfg(target_os = "linux")]
+    _exit_group: Option<crate::runtime::provider_exit_groups::ProviderExitGroup>,
 }
 
 impl PtyProcess {
@@ -1201,6 +1203,12 @@ impl PtyManager {
         let process_group = child.process_id().and_then(|pid| i32::try_from(pid).ok());
         #[cfg(not(unix))]
         let process_group = None;
+        #[cfg(target_os = "linux")]
+        let _exit_group = process_group.and_then(|leader| {
+            let leader = u32::try_from(leader).ok()?;
+            let start = crate::runtime::owned_process_signals::linux_start(leader).ok()??;
+            Some(crate::runtime::provider_exit_groups::record(leader, start))
+        });
         self.processes.insert(
             process_key.clone(),
             PtyProcess {
@@ -1223,6 +1231,8 @@ impl PtyManager {
                 retirement_hold: None,
                 #[cfg(unix)]
                 abort_owned_processes: None,
+                #[cfg(target_os = "linux")]
+                _exit_group,
             },
         );
         self.process_aliases.insert(provider_run_id, process_key);

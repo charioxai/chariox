@@ -17,6 +17,8 @@ struct ClaudeOwnedChild {
     child: ClaudeChild,
     #[cfg(unix)]
     signals: crate::runtime::owned_process_signals::OwnedProcessSignals,
+    #[cfg(target_os = "linux")]
+    _exit_group: crate::runtime::provider_exit_groups::ProviderExitGroup,
 }
 
 impl ClaudeOwnedChild {
@@ -37,10 +39,18 @@ impl ClaudeOwnedChild {
                 return Err(error);
             }
         };
+        // Launched by setsid (an adopted child was too), so it leads its own group.
+        #[cfg(target_os = "linux")]
+        let _exit_group = {
+            let (leader, start) = signals.root_birth();
+            crate::runtime::provider_exit_groups::record(leader, start)
+        };
         Ok(Self {
             child,
             #[cfg(unix)]
             signals,
+            #[cfg(target_os = "linux")]
+            _exit_group,
         })
     }
 
