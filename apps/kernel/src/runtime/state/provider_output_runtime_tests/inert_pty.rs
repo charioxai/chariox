@@ -8,7 +8,7 @@ pub(super) struct InertPtyCleanup {
 impl Drop for InertPtyCleanup {
     fn drop(&mut self) {
         if let Ok(mut app) = self.app.try_lock() {
-            let _ = app.pty_mut().remove_process(&self.provider_run_id);
+            let _ = app.pty_mut().remove_process_retrying(&self.provider_run_id);
         }
     }
 }

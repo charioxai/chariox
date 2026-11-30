@@ -158,7 +158,7 @@ impl Room {
 
     async fn close(self) {
         self.runtime
-            .with_app_side_effect(|app| app.pty_mut().remove_process(&self.run))
+            .with_app_side_effect(|app| app.pty_mut().remove_process_retrying(&self.run))
             .await
             .expect("test provider PTY should stop");
     }

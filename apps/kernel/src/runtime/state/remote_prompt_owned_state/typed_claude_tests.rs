@@ -131,7 +131,11 @@ impl Composer {
     }
     async fn close(&self) {
         self.runtime
-            .with_app_side_effect(|app| app.pty_mut().remove_process(self.run.id()).unwrap())
+            .with_app_side_effect(|app| {
+                app.pty_mut()
+                    .remove_process_retrying(self.run.id())
+                    .unwrap()
+            })
             .await;
     }
 }
