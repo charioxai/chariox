@@ -111,6 +111,7 @@ impl KernelRuntimeState {
         agent_id: &str,
         target_ref: Option<String>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        self.authorize_current_external_command()?;
         let wait = self
             .owned
             .agent_moves
@@ -126,7 +127,14 @@ impl KernelRuntimeState {
                 )),
             )
             .await?;
-        let state = self.clone();
+        if let Err(error) = self.authorize_current_external_command() {
+            drop(wait);
+            let _ = self.as_kernel().publish_agent_move_status(agent_id, None).await;
+            return Err(error);
+        }
+        // Once the Move wait has been accepted and published, the home kernel owns its deferred
+        // execution so it settles after the requesting controller's provider turn ends.
+        let state = self.as_kernel();
         let (session_id, agent_id) = (session_id.to_string(), agent_id.to_string());
         tokio::spawn(async move {
             state

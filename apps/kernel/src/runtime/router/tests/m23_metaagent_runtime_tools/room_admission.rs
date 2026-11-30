@@ -2303,3 +2303,133 @@ fn kernel_map_returns_this_kernel_through_the_room_command() {
         assert!(!invalid.ok);
     });
 }
+
+#[test]
+fn row275_deferred_agent_move_settles_after_controller_turn_ends() {
+    run_large_stack_async_test("row275-deferred-move-after-controller-ends", || async {
+        let env = TestMetaRuntimeEnv::new("row275-deferred-move-after-controller-ends");
+        let workspace = env.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, controller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let child = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub").with_alias("busy-child"),
+            )
+            .unwrap();
+        app.agents()
+            .set_parent_agent(
+                child.id(),
+                Some(crate::agent::AgentRef::local(controller.id())),
+            )
+            .unwrap();
+        let controller_attach = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                format!("metaagent:{}:commands", controller.id()),
+                crate::attachment::ClientCapabilityLevel::AutomationOnly,
+            ))
+            .unwrap();
+        let controller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            controller.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let auth = controller_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+        // Make `busy-child` actively busy on a prompt turn.
+        let active_prompt = crate::session::PromptQueueItem::new(
+            "row275-active-turn",
+            controller_attach.id(),
+            child.id(),
+            "still working",
+            crate::session::PromptStatus::Queued,
+        );
+        app.prompt_owner_submit_prepared_prompt(session.id(), active_prompt, false)
+            .expect("child prompt should start");
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let mut bound = router.clone();
+        bound.runtime_state = router
+            .runtime_state
+            .with_room_provider_origin(Some(controller.id()), Some(controller_run.id()));
+
+        let queued = bound
+            .dispatch_meta_run_command(
+                &auth,
+                serde_json::json!({"command": "agent move busy-child --local"}),
+            )
+            .await
+            .expect("deferred move command dispatched");
+        assert!(queued.ok, "queued move should succeed: {queued:?}");
+        assert_eq!(queued.payload["response"]["type"], "AgentMoveQueued");
+        assert_eq!(queued.payload["response"]["status"], "waiting_for_turn");
+        assert_eq!(queued.payload["response"]["destination"], "local");
+        assert_eq!(
+            queued.payload["response"]["agent_move"]["state"],
+            "waiting_for_turn"
+        );
+
+        // Controller finishes its provider run BEFORE the busy child finishes its turn.
+        app.lock()
+            .await
+            .providers_mut()
+            .terminate_run_provider_only(session.id(), controller_run.id())
+            .unwrap();
+
+        // Now the child finishes its turn; the kernel-owned deferred move must execute without
+        // failing on the controller's ended provider run.
+        app.lock()
+            .await
+            .prompt_owner_complete_active_prompt_only(session.id(), child.id())
+            .expect("child turn ends");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let settled_move = loop {
+            let status = app
+                .lock()
+                .await
+                .agents()
+                .get_agent(child.id())
+                .unwrap()
+                .agent_move()
+                .cloned();
+            if !matches!(
+                status.as_ref().map(|s| &s.stage),
+                Some(crate::agent_move::AgentMoveStage::WaitingForTurn)
+                    | Some(crate::agent_move::AgentMoveStage::Moving)
+            ) {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deferred move never advanced after child turn ended"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        let Some(crate::agent_move::AgentMoveStatus {
+            stage: crate::agent_move::AgentMoveStage::Failed { reason },
+            ..
+        }) = settled_move
+        else {
+            panic!("expected deferred move to reach local check after authorization passed, got {settled_move:?}");
+        };
+        assert!(
+            reason.contains("already executes at home"),
+            "deferred move must run past authorization as kernel instead of rejecting the ended controller run, got: {reason}"
+        );
+    });
+}

@@ -92,7 +92,10 @@ pub(super) fn meta_agent_request(
                         let Some(value) = args.get(index + 1) else {
                             return Err(meta_command_error(MOVE_USAGE));
                         };
-                        if value.trim().is_empty() || machine_ref.is_some() {
+                        if value.trim().is_empty()
+                            || value.trim_start().starts_with('-')
+                            || machine_ref.is_some()
+                        {
                             return Err(meta_command_error(MOVE_USAGE));
                         }
                         machine_ref = Some(value.clone());
