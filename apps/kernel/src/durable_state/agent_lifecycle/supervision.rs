@@ -661,6 +661,15 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             Ok(Outcome::Task(stopped))
         }
+        Operation::KeepOwnerStop { task, revision } => {
+            let mut stopped = load(tx, &task)?;
+            if stopped.revision == revision && stopped.handing_over() {
+                stopped.reason = OWNER_CANCELLED_REASON.into();
+                stopped.revision += 1;
+                save(tx, &stopped)?;
+            }
+            Ok(Outcome::Saved)
+        }
         Operation::LiftOwnerStop { task, revision } => {
             let mut stopped = load(tx, &task)?;
             if stopped.revision == revision && stopped.handing_over() {

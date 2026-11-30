@@ -873,6 +873,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         | Operation::NoteTurnCancel { .. }
         | Operation::HandOverOwnerStop { .. }
         | Operation::LiftOwnerStop { .. }
+        | Operation::KeepOwnerStop { .. }
         | Operation::RetireRestartFailure { .. }
         | Operation::AnswerTaskQuestion { .. }
         | Operation::OwnerResponse { .. }) => super::supervision::apply(tx, op),
