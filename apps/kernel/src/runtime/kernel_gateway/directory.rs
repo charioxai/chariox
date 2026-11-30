@@ -86,20 +86,18 @@ impl Directory {
 
     /// The one kernel `name` means; unknown and ambiguous are errors. Offline is the relay's answer.
     pub(super) async fn resolve(&self, name: &str) -> Result<RelayKernelPresence, GatewayError> {
-        // A request is never held for the kernel list: a kernel any earlier list showed live
-        // is used at once and the list is renewed behind the request, however old that list
-        // is. The relay knows whether the kernel is connected now and answers `not_connected`
-        // at once when it is not. Only an unknown or offline name, or no list at all, asks
-        // for a fresh list before answering.
+        // A request is never held for the kernel list: a kernel any earlier list showed is
+        // used at once and the list is renewed behind the request, however old that list is
+        // and whether or not it still shows the kernel live. The list (relay presence and Cloud
+        // status, sampled) can lag a kernel that answers; the relay knows whether the kernel
+        // is connected now and answers `not_connected` at once when it is not. Only a name no
+        // list showed, or no list at all, asks for a fresh list before answering.
         self.merge();
-        if let Ok(kernel) = self.lookup(name) {
+        if let Ok(kernel) = self.lookup_known(name) {
             self.refresh_behind();
             return Ok(kernel);
         }
         self.refresh().await?;
-        // A known kernel the list shows offline is still asked through the relay: the list
-        // (relay presence and Cloud status, sampled) can lag a kernel that answers, and only
-        // the relay's `not_connected` says it is offline now.
         self.lookup_known(name).map_err(|error| match error {
             GatewayError::Unknown { .. } => self.refused_refusal(name).unwrap_or(error),
             other => other,
@@ -136,18 +134,6 @@ impl Directory {
             }
             _ => GatewayError::Offline { name: name.into() },
         })
-    }
-
-    /// The one live kernel `name` means; unknown, ambiguous and offline are errors.
-    fn lookup(&self, name: &str) -> Result<RelayKernelPresence, GatewayError> {
-        let seen = self.seen.lock().expect("directory poisoned");
-        let known: Vec<&RelayKernelPresence> = seen.values().map(|seen| &seen.kernel).collect();
-        let kernel = names::find(&known, name)?;
-        if seen[&kernel.kernel_id].online {
-            Ok(kernel.clone())
-        } else {
-            Err(GatewayError::Offline { name: name.into() })
-        }
     }
 
     pub(super) fn known_kernel_id(&self, name: &str) -> Option<String> {
@@ -511,6 +497,69 @@ mod tests {
             .expect("a kernel the last list showed is routed to while the list cannot be renewed")
             .expect("a kernel the last list showed stays routable");
         assert_eq!(found.kernel_id, "k-b3");
+    }
+
+    /// An old list the Cloud directory refuses to renew.
+    struct Failing {
+        listed: Mutex<Vec<RelayKernelPresence>>,
+        refreshes: std::sync::atomic::AtomicU32,
+    }
+
+    impl InventorySource for Failing {
+        fn via(&self) -> GatewayKernelVia {
+            GatewayKernelVia::Hosted
+        }
+        fn kernels(&self) -> Vec<RelayKernelPresence> {
+            self.listed.lock().unwrap().clone()
+        }
+        fn is_fresh(&self) -> bool {
+            false
+        }
+        fn refreshed_within(&self, _max_age_ms: u64) -> bool {
+            false
+        }
+        fn refresh(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), crate::error::DaemonError>> + Send + '_>>
+        {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(crate::error::DaemonError::RelayTransport {
+                    operation: "list relay kernels",
+                    code: "cloud_request_failed".into(),
+                    retryable: true,
+                    message: "cloud relay request failed with 503".into(),
+                })
+            })
+        }
+    }
+
+    // Row 785: the last list dropped a kernel the relay still carries, and the list cannot be
+    // renewed. The relay alone says whether that kernel is connected, so it is still asked.
+    #[tokio::test]
+    async fn a_known_kernel_the_last_list_dropped_is_routed_while_the_list_cannot_be_renewed() {
+        let source = Arc::new(Failing {
+            listed: Mutex::new(vec![kernel("k-b3", Some("b3"), "ovh-b3", true)]),
+            refreshes: std::sync::atomic::AtomicU32::new(0),
+        });
+        let directory = Directory::new(source.clone());
+        assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-b3");
+        source.listed.lock().unwrap().clear();
+        let found = directory
+            .resolve("b3")
+            .await
+            .expect("a known kernel is routed to though the list cannot be renewed");
+        assert_eq!(found.kernel_id, "k-b3");
+        // The list is still renewed behind the request.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(source.refreshes.load(Ordering::SeqCst) >= 1);
+        // A name no list showed still needs the list, and says the list is unavailable.
+        assert_eq!(
+            directory.resolve("nope").await.unwrap_err().code(),
+            "kernel_unreachable"
+        );
     }
 
     #[test]
