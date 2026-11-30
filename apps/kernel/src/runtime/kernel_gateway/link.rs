@@ -121,6 +121,14 @@ impl Link {
                             Ok(RelayEnvelope::ClientConnected {
                                 daemon_public_key, ..
                             }) => return Ok(daemon_public_key),
+                            // The relay closes a connect to a kernel it has no connection to:
+                            // that kernel is offline, as a request's `target_not_connected` says.
+                            Ok(RelayEnvelope::Close { reason, .. })
+                                if reason
+                                    == chariox_relay::protocol::TARGET_NOT_CONNECTED_REASON =>
+                            {
+                                return Err(relay_failure("target_not_connected", reason))
+                            }
                             Ok(RelayEnvelope::Close { reason, .. }) => {
                                 return Err(relay_failure("connect_refused", reason))
                             }
@@ -730,6 +738,8 @@ mod tests {
         Echo,
         DropWithRequestInFlight,
         Refuse,
+        /// Has no connection to the target: closes the connect, as the relay does.
+        NotConnected,
     }
 
     /// A relay that accepts one client, announces `announced_key` and answers like a target kernel.
@@ -750,9 +760,15 @@ mod tests {
             else {
                 return;
             };
-            let connected = RelayEnvelope::ClientConnected {
-                target,
-                daemon_public_key: announced_key,
+            let connected = match behaviour {
+                Behaviour::NotConnected => RelayEnvelope::Close {
+                    reason: chariox_relay::protocol::TARGET_NOT_CONNECTED_REASON.into(),
+                    kernel_reload: false,
+                },
+                _ => RelayEnvelope::ClientConnected {
+                    target,
+                    daemon_public_key: announced_key,
+                },
             };
             socket
                 .send(Message::Text(
@@ -775,7 +791,7 @@ mod tests {
                 )
                 .unwrap();
                 let response = match behaviour {
-                    Behaviour::DropWithRequestInFlight => return,
+                    Behaviour::DropWithRequestInFlight | Behaviour::NotConnected => return,
                     Behaviour::Refuse => RelayEnvelope::ClientResponse {
                         request_id,
                         encrypted_response: None,
@@ -1235,6 +1251,20 @@ mod tests {
         assert!(
             matches!(outcome, Err(LinkFailure::Relay(error)) if error.code == "target_not_connected")
         );
+    }
+
+    // Row 785: a connect to a kernel the relay has no connection to is the relay's own
+    // "not connected", the one answer that makes the kernel offline.
+    #[tokio::test]
+    async fn a_connect_the_relay_closes_as_not_connected_is_the_relays_not_connected() {
+        let (private, public) = keys();
+        let url = fake_relay(private.clone(), public, Behaviour::NotConnected).await;
+        let code = match open(url, &private).await {
+            Err(LinkFailure::Relay(error)) => error.code,
+            Err(_) => "another failure".into(),
+            Ok(_) => "connected".into(),
+        };
+        assert_eq!(code, "target_not_connected");
     }
 
     // EA2-12: a subscription's events arrive decrypted and in order, the
