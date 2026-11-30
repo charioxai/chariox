@@ -255,6 +255,9 @@ pub(crate) async fn execute(
             ControlPlaneResponse::JobCancelled { .. },
             ControlPlaneRequest::CancelJob { .. }
         ) | (
+            ControlPlaneResponse::ContextTransfer { .. },
+            ControlPlaneRequest::ContextTransfer { .. }
+        ) | (
             ControlPlaneResponse::Capabilities { .. },
             ControlPlaneRequest::Capabilities {}
         ) | (
@@ -267,12 +270,65 @@ pub(crate) async fn execute(
             ControlPlaneRequest::Capabilities {}
                 | ControlPlaneRequest::List {}
                 | ControlPlaneRequest::CancelJob { .. }
+                | ControlPlaneRequest::ContextTransfer { .. }
         ));
     if !response_matches {
         return Err(unavailable(
             "control_plane_binding_invalid",
             "The connected service returned another response type",
         ));
+    }
+    match (&result, request) {
+        (
+            ControlPlaneResponse::Machine {
+                allocation_ref,
+                state: machine_state,
+                purpose,
+                ..
+            },
+            ControlPlaneRequest::Acquire { .. },
+        ) if purpose.as_deref() != Some("offload_job") => {
+            state.spawn_acquired_machine_install_watcher(
+                allocation_ref.clone(),
+                machine_state.clone(),
+                profile.api_url.clone(),
+                profile.account_id.clone(),
+                credential.to_string(),
+            );
+        }
+        (
+            ControlPlaneResponse::Machine {
+                allocation_ref,
+                state: machine_state,
+                purpose,
+                ..
+            },
+            ControlPlaneRequest::Get { .. },
+        ) if purpose.as_deref() != Some("offload_job") && machine_state == "awaiting_context" => {
+            let install_state = state.clone();
+            let allocation = allocation_ref.clone();
+            let api_url = profile.api_url.clone();
+            let account_id = profile.account_id.clone();
+            let cred = credential.to_string();
+            tokio::spawn(async move {
+                let _ = install_state
+                    .install_awaiting_allocation(&allocation, &api_url, &account_id, &cred)
+                    .await;
+            });
+        }
+        (ControlPlaneResponse::Machines { machines, .. }, ControlPlaneRequest::List {}) => {
+            let install_state = state.clone();
+            let rows = machines.clone();
+            let api_url = profile.api_url.clone();
+            let account_id = profile.account_id.clone();
+            let cred = credential.to_string();
+            tokio::spawn(async move {
+                install_state
+                    .install_awaiting_machines(&rows, &api_url, &account_id, &cred)
+                    .await;
+            });
+        }
+        _ => {}
     }
     if let ControlPlaneResponse::Machine {
         allocation_ref,
