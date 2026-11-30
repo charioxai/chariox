@@ -665,6 +665,45 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             Ok(Outcome::Event(e))
         }
+        Operation::AckEach {
+            room,
+            agent,
+            sequences,
+            handled,
+            now,
+        } => {
+            let (mut acknowledged, mut unsettled) = (Vec::new(), Vec::new());
+            for sequence in sequences {
+                // Delivery may have moved since the caller read the row.
+                if matches!(
+                    get_event(tx, &room, &agent, sequence)?.state.as_str(),
+                    "submitting" | "uncertain" | "blocked"
+                ) {
+                    unsettled.push(sequence);
+                    continue;
+                }
+                apply_row(
+                    tx,
+                    Operation::Ack {
+                        room: room.clone(),
+                        agent: agent.clone(),
+                        sequence,
+                        handled,
+                        now,
+                    },
+                )
+                .map_err(|e| {
+                    error(format!(
+                        "event {sequence}: {e}; nothing in this batch was acknowledged"
+                    ))
+                })?;
+                acknowledged.push(sequence);
+            }
+            Ok(Outcome::AckedEach {
+                acknowledged,
+                unsettled,
+            })
+        }
         _ => Err(error("invalid delivery operation")),
     }
 }

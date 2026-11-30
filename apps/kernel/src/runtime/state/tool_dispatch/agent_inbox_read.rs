@@ -344,20 +344,8 @@ impl KernelRuntimeState {
     ) -> Result<serde_json::Value, DaemonError> {
         let handled = args["handled"].as_bool().unwrap_or(false);
         let work = self.owned.sudo_work_task(room, actor);
-        let ack = |event: &InboxEvent| {
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::Ack {
-                    room: room.into(),
-                    agent: actor.into(),
-                    sequence: event.sequence,
-                    handled,
-                    now,
-                })
-                .map(|_| ())
-        };
         if let Some(through) = args["through"].as_u64() {
-            let (mut acknowledged, mut skipped) = (Vec::new(), Vec::new());
+            let (mut candidates, mut skipped) = (Vec::new(), Vec::new());
             let mut cursor = 0;
             loop {
                 let page = self.owned.durable_state_store.agent_work_inbox(
@@ -393,14 +381,37 @@ impl KernelRuntimeState {
                     {
                         skipped.push(serde_json::json!({"sequence": event.sequence, "reason": "delivery_unsettled"}));
                     } else {
-                        ack(event)?;
-                        acknowledged.push(event.sequence);
+                        candidates.push(event.sequence);
                     }
                 }
                 if last >= through {
                     break;
                 }
                 cursor = last;
+            }
+            let mut acknowledged = Vec::new();
+            if !candidates.is_empty() {
+                let ledger::Outcome::AckedEach {
+                    acknowledged: acked,
+                    unsettled,
+                } = self
+                    .owned
+                    .durable_state_store
+                    .agent_lifecycle(Operation::AckEach {
+                        room: room.into(),
+                        agent: actor.into(),
+                        sequences: candidates,
+                        handled,
+                        now,
+                    })?
+                else {
+                    return Err(ledger::error("inbox acknowledgement returned no result"));
+                };
+                acknowledged = acked;
+                skipped.extend(unsettled.into_iter().map(|sequence| {
+                    serde_json::json!({"sequence": sequence, "reason": "delivery_unsettled"})
+                }));
+                skipped.sort_by_key(|skip| skip["sequence"].as_u64());
             }
             return Ok(serde_json::json!({"acknowledged": acknowledged, "skipped": skipped}));
         }
@@ -425,7 +436,15 @@ impl KernelRuntimeState {
                 "this event needs an answer: answer or pass the decision first, then it can be acknowledged",
             ));
         }
-        ack(&event)?;
+        self.owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Ack {
+                room: room.into(),
+                agent: actor.into(),
+                sequence: seq,
+                handled,
+                now,
+            })?;
         Ok(serde_json::json!({"acknowledged": seq}))
     }
 }
