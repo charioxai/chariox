@@ -52,6 +52,7 @@ fn provider_processes_list_and_teardown_safe_idle_managed_runs() {
         .teardown_provider_processes(None, false)
         .expect("safe teardown should succeed");
     assert_eq!(torn_down.len(), 1);
+    finish_pending_retirements(&mut app);
     assert!(app
         .list_provider_processes(None)
         .expect("provider processes should relist")
@@ -973,6 +974,7 @@ fn provider_processes_do_not_teardown_when_session_is_attached() {
         .teardown_provider_processes(None, true)
         .expect("forced teardown should succeed without active prompts");
     assert_eq!(torn_down.len(), 1);
+    finish_pending_retirements(&mut app);
     assert!(app
         .list_provider_processes(None)
         .expect("provider processes should relist")
@@ -1007,6 +1009,7 @@ fn ending_session_clears_tracked_provider_processes() {
     let _ = crate::app::KernelSessionService::new(&mut app)
         .end_session(session.id())
         .expect("session should end");
+    finish_pending_retirements(&mut app);
 
     assert!(app
         .provider_process_tracking
@@ -1022,4 +1025,18 @@ fn ending_session_clears_tracked_provider_processes() {
         .list_provider_processes(None)
         .expect("provider processes should list")
         .is_empty());
+}
+
+/// Room end and a manual teardown make one removal attempt under the app lock; kernel
+/// maintenance finishes what is left pending. This stands in for its ticks.
+fn finish_pending_retirements(app: &mut DaemonApp) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.pty.retiring_process_keys().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pending retirements never finished"
+        );
+        app.finish_pending_provider_retirements();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
