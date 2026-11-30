@@ -3,7 +3,7 @@ use crate::runtime::state::agent_lifecycle_runtime::sender_turn_refusal;
 use sha2::{Digest, Sha256};
 
 impl KernelRuntimeState {
-    pub(super) fn handle_get_session_agent_runtime_tool(
+    pub(in crate::runtime::state) fn handle_get_session_agent_runtime_tool(
         &self,
         session: &crate::session::RuntimeSession,
         requester: &crate::agent::AgentInstance,
@@ -32,11 +32,20 @@ impl KernelRuntimeState {
                     || (agent.parent_agent_id() == Some(requester.id())
                         && agent.owner_user_id() == requester.owner_user_id())
                 {
-                    description["jobs"] = serde_json::json!(self
+                    let jobs = self
                         .session_jobs(session.id())
                         .into_iter()
                         .filter(|job| job.agent_id == agent.id())
-                        .collect::<Vec<_>>());
+                        .collect::<Vec<_>>();
+                    let budget = JOB_PAGE_BYTES.saturating_sub(description.to_string().len());
+                    let page = match newest_jobs_page(jobs, args.before.as_deref(), budget) {
+                        Ok(page) => page,
+                        Err(message) => return agent_message_failure(message),
+                    };
+                    description["jobs"] = serde_json::json!(page.jobs);
+                    if let Some(older) = page.older_jobs {
+                        description["older_jobs"] = older.into();
+                    }
                 }
                 crate::transport::runtime_tools::RuntimeToolResult {
                     ok: true,
@@ -706,5 +715,111 @@ mod identity_tests {
             );
             agents.reverse();
         }
+    }
+}
+
+/// A tool result is cut at 64 KiB (`mcp_server::tool_content`). The job list keeps the whole
+/// status inside it, with room for its `older_jobs` line.
+const JOB_PAGE_BYTES: usize = 64 * 1024 - 512;
+
+/// One page of an agent's jobs, newest first.
+struct JobPage {
+    jobs: Vec<crate::local::JobView>,
+    /// How many older jobs were left out, and the job id that lists them.
+    older_jobs: Option<String>,
+}
+
+/// Row 684: the newest jobs that fit `budget` bytes, starting after `before` (a job id of the
+/// list), so the current job comes first and a long history never hides it.
+fn newest_jobs_page(
+    mut jobs: Vec<crate::local::JobView>,
+    before: Option<&str>,
+    budget: usize,
+) -> Result<JobPage, String> {
+    jobs.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+    if let Some(before) = before {
+        let Some(at) = jobs.iter().position(|job| job.job_id == before) else {
+            return Err(format!(
+                "no job `{before}` of this agent: pass the job id an older_jobs line names"
+            ));
+        };
+        jobs.drain(..=at);
+    }
+    let mut used = 2;
+    let mut shown = 0;
+    for job in &jobs {
+        let size = serde_json::to_string(job).map_or(usize::MAX, |text| text.len() + 1);
+        if used + size > budget {
+            break;
+        }
+        used += size;
+        shown += 1;
+    }
+    let omitted = jobs.len() - shown;
+    jobs.truncate(shown);
+    let older_jobs = (omitted > 0).then(|| match jobs.last() {
+        Some(oldest) => format!(
+            "{omitted} older jobs not shown; pass before: \"{}\" to list them",
+            oldest.job_id
+        ),
+        None => format!("{omitted} older jobs not shown: one job alone exceeds this result"),
+    });
+    Ok(JobPage { jobs, older_jobs })
+}
+
+#[cfg(test)]
+mod job_page_tests {
+    fn job(n: u64) -> crate::local::JobView {
+        serde_json::from_value(serde_json::json!({
+            "job_id": format!("job-{n:04}"),
+            "agent_id": "child",
+            "command": format!("build step {n} {}", "x".repeat(400)),
+            "state": if n == 999 { "running" } else { "finished" },
+            "placement": "local",
+            "started_at_ms": 1_000 + n,
+            "machine_label": null, "address": null, "class_id": null, "rate_per_minute": null,
+            "estimate_micros": null, "deleted": false, "result": null, "read_error": null,
+        }))
+        .unwrap()
+    }
+
+    // Row 684: a child whose job history passes the result bound still shows its current job
+    // first, says how many older jobs were left out, and pages back to its first job.
+    #[test]
+    fn a_long_history_shows_the_current_job_first_and_pages_back_to_the_first() {
+        let jobs: Vec<_> = (0..1_000).map(job).collect();
+        let first = super::newest_jobs_page(jobs.clone(), None, super::JOB_PAGE_BYTES).unwrap();
+        assert_eq!(first.jobs[0].job_id, "job-0999");
+        assert_eq!(first.jobs[0].state, "running");
+        assert!(serde_json::to_string(&first.jobs).unwrap().len() <= super::JOB_PAGE_BYTES);
+        let line = first.older_jobs.clone().expect("older jobs are left out");
+        let oldest = &first.jobs.last().unwrap().job_id;
+        assert_eq!(
+            line,
+            format!(
+                "{} older jobs not shown; pass before: \"{oldest}\" to list them",
+                1_000 - first.jobs.len()
+            )
+        );
+
+        let mut seen = first.jobs.len();
+        let mut page = first;
+        while let Some(line) = page.older_jobs.clone() {
+            let before = line.split('"').nth(1).unwrap().to_owned();
+            page = super::newest_jobs_page(jobs.clone(), Some(&before), super::JOB_PAGE_BYTES)
+                .unwrap();
+            assert!(
+                page.jobs[0].started_at_ms
+                    < jobs
+                        .iter()
+                        .find(|job| job.job_id == before)
+                        .unwrap()
+                        .started_at_ms
+            );
+            seen += page.jobs.len();
+        }
+        assert_eq!(seen, 1_000, "every job is listed exactly once");
+        assert_eq!(page.jobs.last().unwrap().job_id, "job-0000");
+        assert!(super::newest_jobs_page(jobs, Some("job-nope"), 100).is_err());
     }
 }

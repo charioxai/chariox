@@ -403,3 +403,57 @@ async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it(
         "{list}"
     );
 }
+
+// Row 684: a child whose job history passes the 64 KiB result shows its current job first,
+// says how many older jobs were left out, and an agent pages back to the first job with the
+// same status request.
+#[tokio::test]
+async fn an_agent_status_lists_jobs_newest_first_and_pages_back_to_the_first() {
+    let ((state, _run, task, _workspace), record) = completed().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    for n in 0..300u64 {
+        let mut older = record.clone();
+        older.job_id = format!("job-{n:032x}");
+        older.started_at_ms = 1_000 + n;
+        driver.save(&older).unwrap();
+    }
+    let session = state
+        .owned
+        .session_store
+        .get_session(&task.room_id)
+        .unwrap();
+    let agent = state.owned.agent_store.get_agent(&task.agent_id).unwrap();
+    let status = |before: Option<String>| {
+        let mut arguments = serde_json::json!({"agent": agent.id()});
+        if let Some(before) = before {
+            arguments["before"] = before.into();
+        }
+        let result = state.handle_get_session_agent_runtime_tool(&session, &agent, arguments);
+        assert!(result.ok, "{:?}", result.payload);
+        assert!(serde_json::to_vec(&result.payload).unwrap().len() <= 64 * 1024);
+        result.payload["agent"].clone()
+    };
+    let first = status(None);
+    assert_eq!(
+        first["jobs"][0]["job_id"], record.job_id,
+        "the current job comes first"
+    );
+    assert!(
+        first["older_jobs"].is_string(),
+        "the history passes the 64 KiB result"
+    );
+    let mut listed = first["jobs"].as_array().unwrap().len();
+    let mut page = first;
+    while let Some(line) = page["older_jobs"].as_str() {
+        let before = line.split('"').nth(1).unwrap().to_owned();
+        assert!(
+            line.starts_with(&format!("{} older jobs not shown", 301 - listed)),
+            "{line}"
+        );
+        page = status(Some(before));
+        listed += page["jobs"].as_array().unwrap().len();
+    }
+    assert_eq!(listed, 301, "every job is listed once");
+    let jobs = page["jobs"].as_array().unwrap();
+    assert_eq!(jobs.last().unwrap()["job_id"], format!("job-{:032x}", 0));
+}
