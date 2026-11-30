@@ -1,25 +1,90 @@
 //! A job reaches its kernel with the same identity as whoever started it.
 use std::collections::BTreeMap;
 
+use zeroize::Zeroizing;
+
 use super::*;
+use crate::runtime_transport::agent_cli;
+
+/// This kernel's own key for job credentials, in its private state. It outlives a
+/// hot reload, so a job that keeps running across one keeps its credential.
+const JOB_CLI_KEY_FILE: &str = "job-cli-key";
 
 impl KernelRuntimeState {
     /// The kernel endpoint and credential a job's process gets. A job of an agent
     /// with a live run on this kernel uses that run's own credential, so it stops
-    /// working when the run ends, exactly like the agent's shell.
+    /// working when the run ends, exactly like the agent's shell. A job no agent of
+    /// this kernel started (another kernel placed it here) gets a credential of its
+    /// own exec, valid while the exec runs and only in its Room.
     pub(crate) fn job_kernel_access(
         &self,
         intent: &crate::room_exec::LaunchIntent,
     ) -> BTreeMap<String, String> {
         let mut environment = BTreeMap::new();
-        if let Some(run) = intent.acting_agent.as_deref().and_then(|agent| {
-            self.owned
-                .provider_store
-                .get_run_for_agent(&intent.session_id, agent)
-        }) {
-            run.add_agent_cli_credential(&mut environment);
+        match intent.acting_agent.as_deref() {
+            Some(agent) => {
+                if let Some(run) = self
+                    .owned
+                    .provider_store
+                    .get_run_for_agent(&intent.session_id, agent)
+                {
+                    run.add_agent_cli_credential(&mut environment);
+                }
+            }
+            None => {
+                if let Some(token) = self
+                    .job_cli_key()
+                    .and_then(|key| agent_cli::token_for_job(&key, intent))
+                {
+                    let endpoint = self.owned.config_projection.snapshot().agent_cli_endpoint();
+                    environment.insert("CHARIOX_KERNEL_URL".into(), endpoint);
+                    environment.insert("CHARIOX_AGENT_CLI_TOKEN".into(), token);
+                    crate::provider::put_chariox_command_on_path(&mut environment);
+                }
+            }
         }
         environment
+    }
+
+    /// A job whose process this kernel started and has not seen end.
+    pub(crate) fn running_job(&self, exec_id: &str) -> Option<crate::room_exec::LaunchIntent> {
+        self.owned.room_execs.running_job(exec_id)
+    }
+
+    /// The agent the CLI of a job no agent started speaks as: the first agent of the
+    /// job's Room, the one a placed job's Room is made with. The Room fences that keep
+    /// an agent's CLI in its Room then keep the job's there too.
+    pub(crate) fn job_room_agent(&self, session_id: &str) -> Option<String> {
+        self.owned
+            .agent_store
+            .get_session_agents(session_id)
+            .into_iter()
+            .filter(|agent| agent.parent_agent_id().is_none())
+            .min_by_key(|agent| (agent.created_at_ms(), agent.id().to_string()))
+            .map(|agent| agent.id().to_string())
+    }
+
+    /// The key, created at first use. Creation is serialized so two jobs starting at
+    /// once never sign with keys of which only one is kept.
+    pub(crate) fn job_cli_key(&self) -> Option<Zeroizing<Vec<u8>>> {
+        static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let path = self
+            .owned
+            .config_projection
+            .snapshot()
+            .private_runtime_state_root()
+            .join(JOB_CLI_KEY_FILE);
+        let _creating = CREATING.lock().ok()?;
+        match std::fs::read(&path) {
+            Ok(key) if !key.is_empty() => Some(Zeroizing::new(key)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut key = Zeroizing::new(vec![0_u8; 32]);
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
+                crate::config::write_private_file(&path, &key).ok()?;
+                Some(key)
+            }
+            _ => None,
+        }
     }
 }
 

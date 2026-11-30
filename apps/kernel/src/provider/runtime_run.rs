@@ -1225,7 +1225,7 @@ impl ProviderRunTokenUsage {
 /// command (`CHARIOX_CLI`, with the local access socket): that selection is kept
 /// and its folder still goes on PATH. Otherwise the `chariox` beside the kernel
 /// is named; with none installed, nothing is added.
-fn put_chariox_command_on_path(environment: &mut BTreeMap<String, String>) {
+pub(crate) fn put_chariox_command_on_path(environment: &mut BTreeMap<String, String>) {
     let prepared = environment.get("CHARIOX_CLI").map(PathBuf::from);
     let installed = crate::provider::chariox_cli_command();
     // The folder that names the command: an installed link keeps its own folder

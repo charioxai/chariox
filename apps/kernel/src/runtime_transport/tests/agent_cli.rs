@@ -376,6 +376,105 @@ async fn a_job_the_agent_starts_reaches_the_kernel_with_its_runs_credential() {
     kernel.stop().await;
 }
 
+/// Row 614: a job another kernel placed here names no agent of this kernel, so no
+/// run credential stands behind it. This kernel signs a credential of the job's own
+/// exec with its own key: it admits it while the exec runs, only for the job's
+/// Room, and refuses it, closing its connection, once the exec ended.
+#[tokio::test]
+async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_runs() {
+    let kernel = AgentCliKernel::start();
+    let (room, other) = (&kernel.rooms[0], &kernel.rooms[1]);
+    let exec_id = kernel.open_job(room, None, "env; echo JOB_ENV_END; exec sleep 60");
+    let (environment, mut cursor) = kernel.job_environment(room, &exec_id).await;
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_URL"),
+        Some(&format!("ws://{}", kernel.address))
+    );
+    let credential = environment
+        .get("CHARIOX_AGENT_CLI_TOKEN")
+        .expect("a placed job must receive a credential of this kernel");
+    assert!(
+        kernel
+            .rooms
+            .iter()
+            .all(|room| *credential != room.credential),
+        "a placed job must not speak with an agent run's credential"
+    );
+    let (mut socket, _) = connect_async(kernel.upgrade_with(credential))
+        .await
+        .expect("the placed job's credential is admitted while the job runs");
+    let status = request(
+        &mut socket,
+        serde_json::json!({"type": "request", "request": {"RelayStatus": {}}}),
+    )
+    .await;
+    assert!(
+        status["error"].is_null(),
+        "RelayStatus refused: {}",
+        status["error"]
+    );
+    let own = request(
+        &mut socket,
+        serde_json::json!({"type": "request", "request": {
+            "GetSessionState": {"session_id": room.session_id},
+        }}),
+    )
+    .await;
+    assert!(
+        own["error"].is_null(),
+        "own Room request denied: {}",
+        own["error"]
+    );
+    let elsewhere = request(
+        &mut socket,
+        serde_json::json!({"type": "request", "request": {
+            "GetSessionState": {"session_id": other.session_id},
+        }}),
+    )
+    .await;
+    assert_eq!(elsewhere["error"]["code"], "room_tool_refused");
+
+    let mut forged = credential.clone();
+    forged.push('x');
+    assert_unauthorized(
+        connect_async(kernel.upgrade_with(&forged))
+            .await
+            .expect_err("a forged job credential must be refused"),
+    );
+
+    let execs = kernel.router.runtime_state().room_execs().clone();
+    execs.cancel(&room.session_id, &exec_id).unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let page = execs
+                .read(&room.session_id, &exec_id, cursor, Duration::from_secs(5))
+                .await
+                .unwrap();
+            cursor = page.next_cursor;
+            if page.outcome.is_some() {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the canceled job ends");
+    assert_unauthorized(
+        connect_async(kernel.upgrade_with(credential))
+            .await
+            .expect_err("an ended job's credential must be refused"),
+    );
+    timeout(Duration::from_secs(3), async {
+        while let Some(Ok(message)) = socket.next().await {
+            if matches!(message, Message::Close(_)) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("an ended job must lose its open connection");
+    kernel.stop().await;
+}
+
 /// Row 614: every agent run, on every provider, gets the credential of its own
 /// kernel in its process environment, which the tools of its shell read.
 #[test]

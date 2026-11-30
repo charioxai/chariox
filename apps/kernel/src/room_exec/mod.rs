@@ -627,6 +627,24 @@ impl RoomExecService {
         }
     }
 
+    /// A job that has not ended. Its process may already call the kernel while the
+    /// launch still reads as starting; a job not spawned here has no credential.
+    pub(crate) fn running_job(&self, exec_id: &str) -> Option<LaunchIntent> {
+        let record = self
+            .inner
+            .records
+            .lock()
+            .expect("exec records poisoned")
+            .get(exec_id)
+            .filter(|record| record.job)?
+            .clone();
+        let running = matches!(
+            *record.state.lock().expect("exec state poisoned"),
+            ExecState::Starting | ExecState::Running
+        );
+        running.then(|| record.intent.clone())
+    }
+
     pub fn start_now(&self, session_id: &str, exec_id: &str) -> Result<(), DaemonError> {
         let record = self.record(session_id, exec_id)?;
         let state = record.state.lock().expect("exec state poisoned");
