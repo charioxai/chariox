@@ -725,11 +725,10 @@ impl ProviderProcessServiceStore {
     }
 
     pub fn initialize_runtime(&self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
-        let binding = ProviderProcessService::initialize_runtime_binding(run)?;
-        if let Some(binding) = binding {
-            self.write().apply_runtime_binding(run.id(), binding)?;
-        }
-        Ok(())
+        self.initialize_runtime_with_credentials(
+            run,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+        )
     }
 
     pub(crate) fn initialize_runtime_with_credentials(
@@ -737,12 +736,25 @@ impl ProviderProcessServiceStore {
         run: &RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
     ) -> Result<(), DaemonError> {
-        let binding =
-            ProviderProcessService::initialize_runtime_binding_with_credentials(run, credentials)?;
-        if let Some(binding) = binding {
+        if let Some(binding) = self.initialize_runtime_binding_with_credentials(run, credentials)? {
             self.write().apply_runtime_binding(run.id(), binding)?;
         }
         Ok(())
+    }
+
+    /// A structured provider's child (Claude's `-p` process) starts here, outside
+    /// the run's retirement, which never sees it: none starts once the kernel
+    /// stops, and one that started as the stop began ends with its binding here.
+    pub(crate) fn initialize_runtime_binding_with_credentials(
+        &self,
+        run: &RuntimeProviderRun,
+        credentials: &crate::provider::ProviderCredentialEnvironment,
+    ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
+        self.read().refuse_launch_while_stopping()?;
+        let binding =
+            ProviderProcessService::initialize_runtime_binding_with_credentials(run, credentials)?;
+        self.read().refuse_launch_while_stopping()?;
+        Ok(binding)
     }
 
     pub(crate) fn apply_runtime_binding(

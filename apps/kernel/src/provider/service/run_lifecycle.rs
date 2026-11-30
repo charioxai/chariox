@@ -115,18 +115,23 @@ impl ProviderProcessService {
         Ok(ProviderRunStartedOutcome { run })
     }
 
-    pub(super) fn commit_prepared_run(
-        &mut self,
-        mut outcome: ProviderRunStartedOutcome,
-    ) -> Result<ProviderRunStartedOutcome, DaemonError> {
+    pub(super) fn refuse_launch_while_stopping(&self) -> Result<(), DaemonError> {
         if self.kernel_stopping {
             return Err(DaemonError::LocalTransport {
-                operation: "commit_provider_launch",
+                operation: "provider_launch",
                 message:
                     "the kernel is stopping, so it starts no provider; retry after it starts again"
                         .into(),
             });
         }
+        Ok(())
+    }
+
+    pub(super) fn commit_prepared_run(
+        &mut self,
+        mut outcome: ProviderRunStartedOutcome,
+    ) -> Result<ProviderRunStartedOutcome, DaemonError> {
+        self.refuse_launch_while_stopping()?;
         if self.runs.contains_key(outcome.run().id()) {
             return Err(DaemonError::LocalTransport {
                 operation: "commit_provider_launch",

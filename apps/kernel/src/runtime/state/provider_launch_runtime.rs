@@ -109,11 +109,9 @@ impl KernelRuntimeState {
             }
             let run = started.run.clone();
             let provider_credential_env = started.provider_credential_env.clone();
+            let binding_state = state.clone();
             let binding = tokio::task::spawn_blocking(move || {
-                crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
-                    &run,
-                    &provider_credential_env,
-                )
+                binding_state.initialize_provider_runtime_binding(&run, &provider_credential_env)
             })
             .await
             .map_err(|error| DaemonError::LocalTransport {
@@ -560,6 +558,17 @@ impl KernelRuntimeState {
                 config.provider_runtime_init_delay_ms,
             ))
         }
+    }
+
+    /// Runs on a blocking thread; refused once the kernel stops (see the store's).
+    pub(crate) fn initialize_provider_runtime_binding(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        credentials: &crate::provider::ProviderCredentialEnvironment,
+    ) -> Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError> {
+        self.owned
+            .provider_store
+            .initialize_runtime_binding_with_credentials(run, credentials)
     }
 
     pub(crate) async fn finish_provider_launch(
