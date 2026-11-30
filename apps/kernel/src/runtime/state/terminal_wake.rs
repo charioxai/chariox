@@ -120,8 +120,10 @@ impl WakeDriver for TerminalWakeDriver {
                 if self.workers.is_supervised(&wake.id) {
                     Liveness::Live
                 } else {
-                    Liveness::Lost(
-                        "this kernel no longer watches the terminal on the worker machine".into(),
+                    // The watch ended without its outcome (its write failed): the terminal on the
+                    // worker is not known to have ended.
+                    Liveness::Unsupervised(
+                        "this kernel no longer watches the terminal on the worker machine; the terminal may still be running there, read it with terminal_read".into(),
                     )
                 }
             }

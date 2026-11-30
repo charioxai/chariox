@@ -2136,6 +2136,62 @@ async fn a_worker_terminal_whose_watch_a_restart_lost_is_not_reported_as_work_to
     assert!(!told.contains("start it again"), "{told}");
 }
 
+/// Row 740: when the write of a worker watch's outcome fails, the watch ends without it and the
+/// dead-man check finds the wake unwatched. The terminal on the worker is not known to have ended, so
+/// the agent is told to look at it, never to start it again.
+#[tokio::test]
+async fn a_worker_terminal_watch_that_ended_without_its_outcome_is_not_reported_as_work_to_start_again(
+) {
+    let f = fixture("worker-terminal-outcome-unwritten", true).await;
+    let task = f.begin("worker-terminal-outcome-unwritten-turn");
+    let mut wake = f.wake(&task, "worker-terminal-outcome-unwritten");
+    wake.kind = "terminal".into();
+    wake.detail = serde_json::json!({
+        "terminal_id": "build", "until": [{"kind": "finished"}], "host_agent": "worker-agent"
+    });
+    f.store()
+        .agent_lifecycle(Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake),
+        })
+        .unwrap();
+    // Watched by this kernel, whose watch task then ended without its outcome committed: what a
+    // rejected first write of the outcome leaves.
+    f.runtime
+        .terminal_wake_driver
+        .as_ref()
+        .expect("the runtime registers the terminal wake driver")
+        .sink()
+        .verified("worker-terminal-outcome-unwritten")
+        .unwrap();
+    // The source probes run apart from the dead-man check: let them end before reading the outcome.
+    f.runtime
+        .spawn_wake_deadman_check(crate::session::unix_epoch_ms());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while f.wake_state("worker-terminal-outcome-unwritten") != "lost"
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let outcome = f
+        .store()
+        .agent_inbox(&f.room, &f.agent, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == "worker-terminal-outcome-unwritten")
+        .expect("the dead-man check tells the agent its watch ended")
+        .payload["public_answer"]
+        .clone();
+    assert_eq!(outcome["end"], "lost", "{outcome}");
+    let next = outcome["next"].as_str().unwrap_or_default();
+    assert!(
+        next.contains("may still be running") && !next.contains("start it again"),
+        "the inbox outcome says to look at the terminal, not to start it again: {outcome}"
+    );
+    assert!(outcome.to_string().contains("terminal_read"), "{outcome}");
+}
+
 /// Row 740: a worker kernel that stops answering says nothing about its terminal. The home's
 /// watch ends, and the agent is told to look at the terminal, never to start it again.
 #[tokio::test]

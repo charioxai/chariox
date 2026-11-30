@@ -39,6 +39,8 @@ pub(crate) enum Recovery {
 pub(crate) enum Liveness {
     Live,
     Lost(String),
+    /// Only the kernel's watch is gone: the source may still be running.
+    Unsupervised(String),
 }
 
 /// Drivers are synchronous: one that needs I/O spawns its own task and
