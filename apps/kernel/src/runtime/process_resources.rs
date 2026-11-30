@@ -33,7 +33,7 @@ pub(crate) fn command_line(argv: &[String]) -> String {
 
 mod launch;
 pub use launch::LaunchWait;
-pub(crate) use launch::{LaunchAdmission, LaunchPermit};
+pub(crate) use launch::{LaunchAdmission, LaunchPermit, MemoryHold};
 mod handover;
 mod pool;
 #[cfg(unix)]

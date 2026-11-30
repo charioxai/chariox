@@ -1,7 +1,7 @@
 //! Read-only job discovery for the authenticated agent, without command or sudo authority.
 use super::*;
 
-const WAIT_ACTION: &str = "Wait for memory or disk pressure to clear; queued work starts automatically. To release your own running work, use chariox.jobs.list, then chariox.jobs.cancel with that job_id.";
+pub(super) const WAIT_ACTION: &str = "Wait for memory or disk pressure to clear; queued work starts automatically. To release your own running work, use chariox.jobs.list, then chariox.jobs.cancel with that job_id.";
 
 impl KernelRuntimeState {
     pub(super) fn own_job_list(&self, task: &AgentTaskExecution) -> serde_json::Value {
@@ -13,9 +13,12 @@ impl KernelRuntimeState {
             .collect();
         let waiting: Vec<_> = self.queued_job_processes_for(&task.room_id, Some(&task.agent_id))
             .into_iter().filter_map(|process| match process.state {
-                SessionProcessState::Held(pressure) => Some(serde_json::json!({
-                    "job_id": process.process.process_id, "pressure": pressure, "next_action": WAIT_ACTION
-                })),
+                SessionProcessState::Held(pressure) => {
+                    let next_action = self.wait_action(&task.room_id, &task.agent_id, &process.process.process_id);
+                    Some(serde_json::json!({
+                        "job_id": process.process.process_id, "pressure": pressure, "next_action": next_action
+                    }))
+                }
                 _ => None,
             }).collect();
         serde_json::json!({
@@ -55,6 +58,9 @@ impl KernelRuntimeState {
         } else {
             None
         };
+        let action = wait
+            .as_ref()
+            .map(|_| self.wait_action(&record.room_id, &record.agent_id, &record.job_id));
         let limit = self.limit_cancellation(&record);
         let mut value = public_record(record)?;
         if let Some(tail) = live_output {
@@ -66,9 +72,32 @@ impl KernelRuntimeState {
         if let Some(wait) = wait {
             value["waiting"] = serde_json::to_value(wait).expect("launch wait");
             value["running_job_ids"] = serde_json::json!(running);
-            value["next_action"] = WAIT_ACTION.into();
+            value["next_action"] = action.into();
         }
         Ok(value)
+    }
+
+    /// What a queued job's agent reads: the sample that holds it for memory,
+    /// with what reserves the room (its agent's own jobs by id), then what to do.
+    fn wait_action(&self, room: &str, agent: &str, job_id: &str) -> String {
+        let Some(driver) = &self.job_wake_driver else {
+            return WAIT_ACTION.into();
+        };
+        let Some(hold) = driver
+            .read(job_id)
+            .ok()
+            .and_then(|record| record.exec_id)
+            .and_then(|exec| self.owned.room_execs.memory_hold(&exec))
+        else {
+            return WAIT_ACTION.into();
+        };
+        let own = self
+            .session_jobs(room)
+            .into_iter()
+            .filter(|job| job.agent_id == agent)
+            .filter_map(|job| Some((driver.read(&job.job_id).ok()?.exec_id?, job.job_id)))
+            .collect();
+        format!("{} {WAIT_ACTION}", hold.describe(&own))
     }
 
     /// TL6: a job cancelled because its agent's time limit ended says so, and when, for the parent
