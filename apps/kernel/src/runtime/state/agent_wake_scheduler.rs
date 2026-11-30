@@ -764,9 +764,12 @@ impl KernelRuntimeState {
                 Ok(driver) => driver.liveness(&wake),
                 Err(error) => Liveness::Lost(error.to_string()),
             };
-            if let Liveness::Lost(reason) = liveness {
-                self.report_lost_wake(&wake, now, &reason)?;
-            }
+            let ended = match liveness {
+                Liveness::Live => continue,
+                Liveness::Lost(reason) => Recovery::Lost(reason),
+                Liveness::Unsupervised(reason) => Recovery::Unsupervised(reason),
+            };
+            self.report_ended_wake(&wake, now, ended)?;
         }
         Ok(())
     }
