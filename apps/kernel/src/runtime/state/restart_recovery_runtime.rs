@@ -1520,7 +1520,7 @@ impl KernelRuntimeState {
             .provider_runtime_lanes
             .acquire(started.provider_run_id())
             .await;
-        let binding = tokio::task::spawn_blocking(started.handshake())
+        let binding = tokio::task::spawn_blocking(started.handshake(&self.owned.provider_store))
             .await
             .unwrap_or_else(|error| {
                 Err(DaemonError::LocalTransport {

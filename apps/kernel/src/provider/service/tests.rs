@@ -1179,3 +1179,55 @@ for line in sys.stdin:
         Some("PUBLISHED https://github.com/me/project")
     );
 }
+
+/// A launch accepted before the stop initializes its binding later, on its own
+/// task: the stop's run retirement never owns that child.
+#[test]
+fn an_accepted_structured_launch_starts_no_child_once_the_kernel_stops() {
+    let root = crate::test_support::TestWorktree::new("structured-launch-after-stop");
+    let marker = root.path().join("child-started");
+    let request = LaunchProviderRequest::new("s", "claude", "claude", "default", "sonnet");
+    let run = RuntimeProviderRun::new(
+        "accepted-before-stop",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "accepted-before-stop".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec![
+                "-c".into(),
+                "touch \"$0\"; exec cat".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let store = crate::provider::ProviderProcessServiceStore::new(ProviderProcessService::new());
+    store.write().insert_run_for_test(run.clone());
+
+    store.stop_launches_for_shutdown();
+    let binding = store.initialize_runtime_binding_with_credentials(
+        &run,
+        &crate::provider::ProviderCredentialEnvironment::default(),
+    );
+
+    let started = marker.exists();
+    // Dropping a binding that got through retires (ends) the child it started.
+    let refused = match binding {
+        Ok(binding) => {
+            drop(binding);
+            None
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    assert!(
+        !started,
+        "a structured child started after the kernel began to stop"
+    );
+    let refused = refused.expect("the binding must be refused once the kernel stops");
+    assert!(refused.contains("the kernel is stopping"), "{refused}");
+}

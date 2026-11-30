@@ -80,7 +80,7 @@ impl DaemonApp {
         &mut self,
         run: PromptProviderRun,
     ) -> Result<String, DaemonError> {
-        let binding = run.handshake()();
+        let binding = run.handshake(&self.providers)();
         self.finish_prompt_provider_run(run, binding)
     }
 
@@ -284,6 +284,7 @@ impl PromptProviderRun {
     /// The new process's provider handshake, which needs no app; a ready run has none.
     pub(crate) fn handshake(
         &self,
+        providers: &crate::provider::ProviderProcessServiceStore,
     ) -> impl FnOnce() -> Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError>
            + Send
            + 'static {
@@ -293,14 +294,12 @@ impl PromptProviderRun {
                 Some((started.run.clone(), started.provider_credential_env.clone()))
             }
         };
+        let providers = providers.clone();
         move || {
             let Some((run, credentials)) = started else {
                 return Ok(None);
             };
-            crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
-                &run,
-                &credentials,
-            )
+            providers.initialize_runtime_binding_with_credentials(&run, &credentials)
         }
     }
 

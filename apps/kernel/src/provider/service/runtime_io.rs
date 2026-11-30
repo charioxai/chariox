@@ -46,13 +46,14 @@ impl ProviderProcessService {
     }
 
     pub fn initialize_runtime(&mut self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
+        self.refuse_launch_while_stopping()?;
         if let Some(binding) = Self::initialize_runtime_binding(run)? {
             self.apply_runtime_binding(run.id(), binding)?;
         }
         Ok(())
     }
 
-    pub(crate) fn initialize_runtime_binding(
+    fn initialize_runtime_binding(
         run: &RuntimeProviderRun,
     ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
         Self::initialize_runtime_binding_with_credentials(
@@ -61,7 +62,9 @@ impl ProviderProcessService {
         )
     }
 
-    pub(crate) fn initialize_runtime_binding_with_credentials(
+    /// Callers outside the service start a child through the store, which
+    /// refuses it once the kernel stops.
+    pub(super) fn initialize_runtime_binding_with_credentials(
         run: &RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
     ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
