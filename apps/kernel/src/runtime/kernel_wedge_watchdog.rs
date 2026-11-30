@@ -1,11 +1,12 @@
 //! Row 678 (owner decision, 2026-11-26): the kernel's own watchdog for a wedge it cannot heal.
 //!
-//! Trigger, and nothing else: the app lock held continuously by ONE holder, or the oldest
-//! operation still open in the stall watchdog's registry, for longer than the lifetime of the
-//! relay token the kernel holds (its `exp - iat`, the token's own number). The registry also sees
-//! the std locks (row 813: a registry RwLock froze with the app lock free). Many short holders
-//! never add up (each new holder starts a new age), and a Cloud or network failure never holds
-//! the app lock, so neither triggers it.
+//! Trigger, and nothing else: the app lock held continuously by ONE holder for longer than the
+//! lifetime of the relay token the kernel holds (its `exp - iat`, the token's own number), or ONE
+//! operation in the stall watchdog's registry open past both that lifetime and its own limit (its
+//! deadline, else its stall threshold), so work that may legitimately run longer is never a wedge.
+//! The registry also sees the std locks (row 813: a registry RwLock froze with the app lock free).
+//! Many short holders never add up (each new holder starts a new age), and a Cloud or network
+//! failure never holds the app lock, so neither triggers it.
 //!
 //! Then: one log line naming the holder, one try of the product's hot reload, and only if that
 //! cannot proceed an exit, and only when something will start the kernel again (a systemd unit
@@ -59,29 +60,33 @@ pub(crate) fn token_lifetime(token: Option<&str>) -> Option<Duration> {
 
 pub(crate) fn judge(
     app_lock: Option<AppLockHolder>,
-    oldest_operation: Option<OpenOperation>,
+    open_operations: Vec<OpenOperation>,
     token_lifetime: Option<Duration>,
 ) -> Verdict {
     let Some(token_lifetime) = token_lifetime else {
         return Verdict::Healthy;
     };
-    let app_lock = app_lock.map(|holder| Holder {
-        operation: holder.operation.to_owned(),
-        thread: holder.thread,
-        held: holder.held,
-    });
-    let operation = oldest_operation.map(|operation| Holder {
-        operation: format!(
-            "{} {} at {}",
-            operation.component, operation.operation, operation.call_site
-        ),
-        thread: operation.thread,
-        held: operation.open,
-    });
+    let app_lock = app_lock
+        .filter(|holder| holder.held > token_lifetime)
+        .map(|holder| Holder {
+            operation: holder.operation.to_owned(),
+            thread: holder.thread,
+            held: holder.held,
+        });
+    let operations = open_operations
+        .into_iter()
+        .filter(|operation| operation.open > token_lifetime.max(operation.own_limit))
+        .map(|operation| Holder {
+            operation: format!(
+                "{} {} at {}",
+                operation.component, operation.operation, operation.call_site
+            ),
+            thread: operation.thread,
+            held: operation.open,
+        });
     app_lock
         .into_iter()
-        .chain(operation)
-        .filter(|holder| holder.held > token_lifetime)
+        .chain(operations)
         .max_by_key(|holder| holder.held)
         .map_or(Verdict::Healthy, |holder| Verdict::Wedged {
             holder,
@@ -217,7 +222,7 @@ fn watch(
         let config = router.relay_config_snapshot();
         let verdict = judge(
             crate::runtime::app_lock::current_holder(),
-            crate::runtime::stall_watchdog::oldest_open(),
+            crate::runtime::stall_watchdog::open_operations(),
             token_lifetime(config.relay_token.as_deref()),
         );
         match verdict {
@@ -677,35 +682,43 @@ mod tests {
     fn only_one_hold_past_the_token_lifetime_is_a_wedge() {
         let lifetime = Some(Duration::from_secs(300));
         assert_eq!(
-            judge(Some(holder(299_000)), None, lifetime),
+            judge(Some(holder(299_000)), Vec::new(), lifetime),
             Verdict::Healthy
         );
         assert!(matches!(
-            judge(Some(holder(301_000)), None, lifetime),
+            judge(Some(holder(301_000)), Vec::new(), lifetime),
             Verdict::Wedged { .. }
         ));
-        assert_eq!(judge(None, None, lifetime), Verdict::Healthy);
+        assert_eq!(judge(None, Vec::new(), lifetime), Verdict::Healthy);
         assert_eq!(
-            judge(Some(holder(10_000_000)), None, None),
+            judge(Some(holder(10_000_000)), Vec::new(), None),
             Verdict::Healthy
         );
     }
 
-    /// Row 813: a std lock froze the kernel while the app lock stayed free. The oldest operation
-    /// still open in the stall registry counts like an app lock holder, and is named.
-    #[test]
-    fn an_operation_open_past_the_token_lifetime_is_a_wedge_named_by_it() {
-        let lifetime = Some(Duration::from_secs(300));
-        let open = |open_ms| OpenOperation {
+    fn open(open_ms: u64, own_limit_ms: u64) -> OpenOperation {
+        OpenOperation {
             component: "account_profile",
             operation: "lock_wait",
             call_site: std::panic::Location::caller(),
             thread: "tokio-rt-worker".into(),
             open: Duration::from_millis(open_ms),
-        };
-        assert_eq!(judge(None, Some(open(299_000)), lifetime), Verdict::Healthy);
+            own_limit: Duration::from_millis(own_limit_ms),
+        }
+    }
+
+    /// Row 813: a std lock froze the kernel while the app lock stayed free. An operation still
+    /// open in the stall registry counts like an app lock holder, and is named.
+    #[test]
+    fn an_operation_open_past_the_token_lifetime_is_a_wedge_named_by_it() {
+        let lifetime = Some(Duration::from_secs(300));
+        let lock_wait = |open_ms| open(open_ms, 2_000);
+        assert_eq!(
+            judge(None, vec![lock_wait(299_000)], lifetime),
+            Verdict::Healthy
+        );
         let Verdict::Wedged { holder, .. } =
-            judge(Some(holder(1_000)), Some(open(301_000)), lifetime)
+            judge(Some(holder(1_000)), vec![lock_wait(301_000)], lifetime)
         else {
             panic!("an operation open past the token lifetime is a wedge");
         };
@@ -717,7 +730,39 @@ mod tests {
             holder.operation
         );
         assert_eq!(holder.held, Duration::from_millis(301_000));
-        assert_eq!(judge(None, Some(open(10_000_000)), None), Verdict::Healthy);
+        assert_eq!(
+            judge(None, vec![lock_wait(10_000_000)], None),
+            Verdict::Healthy
+        );
+    }
+
+    /// A false wedge exits the kernel: work that may legitimately run past the token lifetime
+    /// (a mutation subprocess may take 30 min) is a wedge only past its own limit, and an older
+    /// operation within its limit never hides a younger one past it.
+    #[test]
+    fn an_operation_within_its_own_limit_is_not_a_wedge() {
+        let lifetime = Some(Duration::from_secs(300));
+        let mutation = 30 * 60_000;
+        assert_eq!(
+            judge(None, vec![open(301_000, mutation)], lifetime),
+            Verdict::Healthy
+        );
+        assert_eq!(
+            judge(None, vec![open(mutation - 1_000, mutation)], lifetime),
+            Verdict::Healthy
+        );
+        let Verdict::Wedged { holder, .. } = judge(
+            None,
+            vec![open(mutation - 1_000, mutation), open(400_000, 2_000)],
+            lifetime,
+        ) else {
+            panic!("a stuck operation past its own limit is a wedge");
+        };
+        assert_eq!(holder.held, Duration::from_millis(400_000));
+        assert!(matches!(
+            judge(None, vec![open(mutation + 1_000, mutation)], lifetime),
+            Verdict::Wedged { .. }
+        ));
     }
 
     #[test]

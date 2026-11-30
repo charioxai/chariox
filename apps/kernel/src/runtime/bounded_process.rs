@@ -145,12 +145,22 @@ impl BoundedCommandExt for Command {
         stall: Duration,
         position: &mut dyn FnMut() -> io::Result<u64>,
     ) -> io::Result<Output> {
-        let _watch = super::stall_watchdog::progress_watch("subprocess", "output", stall);
-        capture::capture_command_with_progress(self, stall, position).map_err(capture_error)
+        let watch = super::stall_watchdog::progress_watch("subprocess", "output", stall);
+        // Its lifetime is its progress, so each advance restarts its age: bulk work that keeps
+        // moving is never taken for a wedged kernel.
+        let mut seen = None;
+        let mut position = || {
+            let now = position()?;
+            if seen.replace(now) != Some(now) {
+                watch.stage("progress", stall);
+            }
+            Ok(now)
+        };
+        capture::capture_command_with_progress(self, stall, &mut position).map_err(capture_error)
     }
     #[track_caller]
     fn output_with_deadline(&mut self, timeout: Duration) -> io::Result<Output> {
-        let _watch = super::stall_watchdog::watch("subprocess", "output");
+        let _watch = super::stall_watchdog::watch_within("subprocess", "output", timeout);
         capture::capture_command(self, timeout).map_err(capture_error)
     }
 }
@@ -273,6 +283,35 @@ impl AsyncChildOwner for tokio::process::Child {
 #[cfg(all(test, unix))]
 mod progress_tests {
     use super::*;
+
+    /// Bulk work whose lifetime is its progress restarts its age at each advance, so the wedge
+    /// watchdog never takes a long transfer that keeps moving for a stuck kernel.
+    #[test]
+    fn each_advance_restarts_the_age_of_progress_bound_work() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 1"]);
+        let started = Instant::now();
+        let thread = std::thread::current().name().map(str::to_owned);
+        let mut advances = 0;
+        let mut age = None;
+        let mut position = || {
+            age = super::super::stall_watchdog::open_operations()
+                .into_iter()
+                .find(|open| {
+                    (open.component, open.operation) == ("subprocess", "output")
+                        && Some(&open.thread) == thread.as_ref()
+                })
+                .map(|open| open.open);
+            advances += 1;
+            Ok(advances)
+        };
+        command
+            .output_with_progress(Duration::from_secs(30), &mut position)
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        let age = age.expect("the transfer is a registered operation");
+        assert!(age < Duration::from_millis(500), "{age:?}");
+    }
 
     #[test]
     fn failed_progress_sample_stops_the_child_promptly() {

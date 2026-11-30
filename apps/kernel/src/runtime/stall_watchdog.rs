@@ -15,6 +15,8 @@ struct Operation {
     thread: String,
     started: Instant,
     threshold: Duration,
+    /// The operation's own deadline, when it has one longer than its stall threshold.
+    limit: Option<Duration>,
     reported: bool,
 }
 
@@ -39,30 +41,34 @@ pub(crate) struct OpenOperation {
     pub(crate) call_site: &'static Location<'static>,
     pub(crate) thread: String,
     pub(crate) open: Duration,
+    /// How long it may legitimately stay open: its own deadline, else its stall threshold.
+    pub(crate) own_limit: Duration,
 }
 
-/// The operation open longest right now, for the kernel's wedge watchdog; none before the first
+/// Every operation open right now, for the kernel's wedge watchdog; none before the first
 /// registration.
-pub(crate) fn oldest_open() -> Option<OpenOperation> {
-    let registry = REGISTRY.get()?;
-    oldest(
-        &registry.lock().unwrap_or_else(|e| e.into_inner()),
-        Instant::now(),
-    )
+pub(crate) fn open_operations() -> Vec<OpenOperation> {
+    REGISTRY.get().map_or_else(Vec::new, |registry| {
+        snapshot(
+            &registry.lock().unwrap_or_else(|e| e.into_inner()),
+            Instant::now(),
+        )
+    })
 }
 
-fn oldest(registry: &Registry, now: Instant) -> Option<OpenOperation> {
+fn snapshot(registry: &Registry, now: Instant) -> Vec<OpenOperation> {
     registry
         .operations
         .values()
-        .min_by_key(|operation| operation.started)
         .map(|operation| OpenOperation {
             component: operation.component,
             operation: operation.operation,
             call_site: operation.location,
             thread: operation.thread.clone(),
             open: now.saturating_duration_since(operation.started),
+            own_limit: operation.limit.unwrap_or(operation.threshold),
         })
+        .collect()
 }
 
 #[track_caller]
@@ -75,7 +81,24 @@ pub(crate) fn watch_at(
     operation: &'static str,
     location: &'static Location<'static>,
 ) -> Watch {
-    register(component, operation, location, STALL_THRESHOLD)
+    register(component, operation, location, STALL_THRESHOLD, None)
+}
+
+/// Like `watch`, for an operation that ends itself at its own deadline `limit`: it is reported
+/// as stalled after the usual threshold, but only past `limit` can it wedge the kernel.
+#[track_caller]
+pub(crate) fn watch_within(
+    component: &'static str,
+    operation: &'static str,
+    limit: Duration,
+) -> Watch {
+    register(
+        component,
+        operation,
+        Location::caller(),
+        STALL_THRESHOLD,
+        Some(limit),
+    )
 }
 
 #[track_caller]
@@ -84,7 +107,7 @@ pub(crate) fn progress_watch(
     operation: &'static str,
     threshold: Duration,
 ) -> Watch {
-    register(component, operation, Location::caller(), threshold)
+    register(component, operation, Location::caller(), threshold, None)
 }
 
 fn register(
@@ -92,6 +115,7 @@ fn register(
     operation: &'static str,
     location: &'static Location<'static>,
     threshold: Duration,
+    limit: Option<Duration>,
 ) -> Watch {
     let registry = REGISTRY.get_or_init(|| {
         let registry = Arc::new(Mutex::new(Registry::default()));
@@ -132,6 +156,7 @@ fn register(
                 .to_string(),
             started: Instant::now(),
             threshold,
+            limit,
             reported: false,
         },
     );
@@ -240,6 +265,7 @@ mod tests {
                 thread: "holder".into(),
                 started: now,
                 threshold: STALL_THRESHOLD,
+                limit: None,
                 reported: false,
             },
         );
@@ -250,8 +276,12 @@ mod tests {
         assert_eq!(notices[0]["held_locks"][0]["thread"], "holder");
         assert_eq!(notices[0]["duration_ms"], 2000);
         assert!(overdue(&mut registry, now + STALL_THRESHOLD * 2).is_empty());
-        let oldest = oldest(&registry, now + STALL_THRESHOLD * 2).unwrap();
-        assert_eq!((oldest.component, oldest.call_site), ("catalog", location));
-        assert_eq!(oldest.open, STALL_THRESHOLD * 2);
+        let open = snapshot(&registry, now + STALL_THRESHOLD * 2);
+        assert_eq!(
+            (open[0].component, open[0].call_site),
+            ("catalog", location)
+        );
+        assert_eq!(open[0].open, STALL_THRESHOLD * 2);
+        assert_eq!(open[0].own_limit, STALL_THRESHOLD);
     }
 }
