@@ -1254,6 +1254,15 @@ impl ReloadAdmissionClosedForTests {
         set_admission_closed(true);
         Self(())
     }
+
+    /// The reload commits: this kernel ends without starting what it held, and the next one
+    /// serves with admission open.
+    pub(crate) fn commit(self) {
+        lock(&HELD_FOR_RELOAD).clear();
+        *lock(&START_HELD) = None;
+        std::mem::forget(self);
+        set_admission_closed(false);
+    }
 }
 
 #[cfg(test)]
