@@ -319,7 +319,7 @@ fn birth(pid: i32) -> Option<String> {
     fields.nth(18).map(str::to_owned)
 }
 
-/// The commands the fixture's tool started, each with the birth it recorded.
+/// The commands the fixture's tool started, each with the birth it recorded before it ran.
 fn started_commands(worktree: &crate::test_support::TestWorktree) -> Vec<(i32, String)> {
     std::fs::read_to_string(worktree.path().join("tool.pid"))
         .unwrap_or_default()
@@ -341,7 +341,7 @@ fn commands_a_tool_starts_while_its_provider_retires_end_with_it() {
         &worktree,
         "pty-racing-run",
         "pty-racing-agent",
-        r#"(while :; do setsid sleep 8892 </dev/null >/dev/null 2>&1 & echo "$! $(cut -d' ' -f22 /proc/$!/stat)" >> "$TOOL"; sleep 0.02; done) &
+        r#"(while :; do setsid sh -c 'echo "$$ $(cut -d" " -f22 /proc/$$/stat)" >> "$TOOL"; exec sleep 8892' </dev/null >/dev/null 2>&1 & sleep 0.02; done) &
 while IFS= read -r line; do :; done"#,
     );
     let mut manager = PtyManager::new();
