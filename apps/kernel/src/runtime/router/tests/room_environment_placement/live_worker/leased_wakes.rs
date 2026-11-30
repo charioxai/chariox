@@ -2320,15 +2320,25 @@ async fn leased_process_after_lease_removal(cancel: bool) {
         .await
         .expect("leased process is admitted");
     let id = result.payload["wake_id"].as_str().unwrap().to_string();
-    {
+    // Removal never blocks on a reap; retry the phased cleanup as the relay path does.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
         let mut app = worker.router.app.lock().await;
         let mut leases = crate::app::RemoteLeaseRuntime::new(&mut app);
-        leases
-            .destroy_leased_agent(&remote.leased_agent_id)
-            .unwrap();
-        leases
-            .destroy_execution_lease(&remote.execution_lease_id)
-            .unwrap();
+        match leases.destroy_leased_agent(&remote.leased_agent_id) {
+            Err(error)
+                if crate::pty::cleanup_retained_for_retry(&error)
+                    && std::time::Instant::now() < deadline => {}
+            result => {
+                result.unwrap();
+                leases
+                    .destroy_execution_lease(&remote.execution_lease_id)
+                    .unwrap();
+                break;
+            }
+        }
+        drop(app);
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if cancel {
         // MP-08 / MP-10 / MP-11: replace the lease without restarting the worker
