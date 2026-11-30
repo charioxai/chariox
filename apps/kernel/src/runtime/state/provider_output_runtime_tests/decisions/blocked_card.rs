@@ -300,6 +300,12 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
         "{}",
         stop.label()
     );
+    // The card holds one wait: cancelling it ends that wait, not whatever else the agent does.
+    let stop_says = stop.description().unwrap_or_default();
+    assert!(
+        stop_says.contains("this wait") && !stop_says.contains("idle"),
+        "{stop_says}"
+    );
     let mut visible = vec![card.title().unwrap_or_default(), card.message()];
     for choice in card.choices() {
         visible.extend([choice.label(), choice.description().unwrap_or_default()]);

@@ -324,7 +324,7 @@ impl KernelRuntimeState {
                 Some(RuntimeInteractionChoiceStyle::Danger),
             )
             .with_description(
-                "End the agent's wait and the work it kept open; the agent becomes idle.",
+                "End this wait and the work it kept open. Anything else the agent does continues.",
             ),
         );
         let dismissed = self
