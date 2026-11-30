@@ -107,6 +107,19 @@ impl KernelRuntimeOwnedState {
             )
             .map_err(crate::runtime::room_tool_admission::denied)?;
         }
+        // The old parent no longer controls the moved agent, so its claim on the agent's work
+        // ends with the move: nothing of it stays open or waits on an agent it gave up.
+        if let Some(old) = agent.parent_agent_id() {
+            if request.parent_agent_id.as_deref() != Some(old) {
+                self.durable_state_store.agent_lifecycle(
+                    crate::durable_state::agent_lifecycle::Operation::ReleaseMovedDelegate {
+                        room: request.session_id.clone(),
+                        parent: old.to_owned(),
+                        delegate: request.agent_id.clone(),
+                    },
+                )?;
+            }
+        }
         let agent = self.agent_store.set_parent_agent(
             &request.agent_id,
             request.parent_agent_id.clone().map(AgentRef::local),

@@ -338,24 +338,13 @@ impl KernelRuntimeState {
                         };
                         if child.session_id() != task.room_id
                             || child.owner_user_id() != session.owner_user_id()
+                            || child.parent_agent_id() != Some(&task.agent_id)
                         {
                             first_error.get_or_insert_with(|| {
                                 crate::durable_state::agent_lifecycle::error(
                                     "delegate cancellation creator binding changed",
                                 )
                             });
-                            continue;
-                        }
-                        // The owner moved the delegate under another parent (SetAgentParent),
-                        // such as the successor of a retired orchestrator: its work is that
-                        // parent's now, so this task only gives up its claim on it.
-                        if child.parent_agent_id() != Some(&task.agent_id) {
-                            self.owned.durable_state_store.agent_lifecycle(
-                                Operation::ReleaseMovedDelegate {
-                                    task: task.task_id.clone(),
-                                    obligation: obligation.id.clone(),
-                                },
-                            )?;
                             continue;
                         }
                         if let Some(id) = &obligation.completion_task_id {
