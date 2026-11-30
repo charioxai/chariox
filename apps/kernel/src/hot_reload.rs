@@ -2729,14 +2729,13 @@ mod tests {
                 )
             });
             holding.recv().unwrap();
+            let (queued, exec_waits) = std::sync::mpsc::channel();
+            crate::process_spawn::notify_next_queued_for_tests(queued);
             let replacing = std::thread::spawn(replace_program);
             // The handover is written and the children are ended: the exec waits for the owner.
-            let written = Instant::now();
-            while !path.exists() {
-                assert!(written.elapsed() < Duration::from_secs(10), "no handover");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            std::thread::sleep(Duration::from_secs(1));
+            exec_waits
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the exec never waited for the process owner");
             reload_becomes_stop("SIGTERM");
             release.send(()).unwrap();
             assert!(spawn.join().unwrap().is_err());
