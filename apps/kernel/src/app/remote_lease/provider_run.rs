@@ -203,6 +203,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 && run.account_profile() == leased_agent.account_profile
                 && run.model() == leased_agent.model.as_deref().unwrap_or("default")
                 && run.variant() == leased_agent.effort.as_deref()
+                && run.service_tier() == leased_agent.service_tier.as_deref()
         });
         if let Some(run) = existing.as_ref() {
             // MP-08 / MP-10 / MP-11: Worker reuse resolves its own current values.
@@ -447,6 +448,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
         if leased_agent.effort.is_some() {
             request = request.with_variant(leased_agent.effort.clone());
         }
+        if leased_agent.service_tier.is_some() {
+            request = request.with_service_tier(leased_agent.service_tier.clone());
+        }
         if let Some(run) = existing.filter(|_| existing_profile_matches) {
             request = request.with_resume_state(run.resume_state().clone());
             // Catalog refresh must keep the environment validated by ordinary Project setup.
@@ -455,6 +459,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
             }
             if request.variant.is_none() {
                 request = request.with_variant(run.variant().map(str::to_string));
+            }
+            if request.service_tier.is_none() {
+                request = request.with_service_tier(run.service_tier().map(str::to_string));
             }
         } else if existing.is_none() {
             // A fresh lease resumes the authoritative home thread after archive.

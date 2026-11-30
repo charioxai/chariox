@@ -236,6 +236,7 @@ pub(super) fn prepare_claude_native_tui_files(
     let settings = serde_json::json!({
         "skipDangerousModePermissionPrompt": request.permission_level.unwrap_or_default()
             == AgentPermissionLevel::Yolo,
+        "fastMode": request.service_tier.as_deref() == Some("fast"),
         "hooks": {
             "SessionStart": [{ "hooks": [{ "type": "command", "command": hook_command }] }],
             "UserPromptSubmit": [{ "hooks": prompt_hooks }],
@@ -1375,5 +1376,35 @@ mod tests {
             CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_SECS,
             "Claude keeps the hook past every card the kernel may hold"
         );
+    }
+
+    #[test]
+    fn native_settings_enable_fast_mode_only_for_fast_service_tier() {
+        let fast = LaunchProviderRequest::new(
+            "session-1",
+            "claude",
+            "claude-headless",
+            "default",
+            "claude-opus-5-5",
+        )
+        .with_service_tier(Some("fast".to_string()));
+        let standard = LaunchProviderRequest::new(
+            "session-2",
+            "claude",
+            "claude-headless",
+            "default",
+            "claude-opus-5-5",
+        );
+
+        let fast_files = prepare_claude_native_tui_files(&fast).unwrap();
+        let standard_files = prepare_claude_native_tui_files(&standard).unwrap();
+        let fast_settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(fast_files.settings_file).unwrap()).unwrap();
+        let standard_settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(standard_files.settings_file).unwrap())
+                .unwrap();
+
+        assert_eq!(fast_settings["fastMode"], true);
+        assert_eq!(standard_settings["fastMode"], false);
     }
 }

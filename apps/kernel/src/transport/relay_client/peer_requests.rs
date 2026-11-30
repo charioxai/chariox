@@ -1076,6 +1076,7 @@ pub(super) async fn handle_daemon_peer_request(
             account_profile,
             model,
             effort,
+            service_tier,
             execution_mode,
             permission_level,
             workspace_live_sync_mode,
@@ -1089,6 +1090,7 @@ pub(super) async fn handle_daemon_peer_request(
                     &account_profile,
                     model,
                     effort,
+                    service_tier,
                     execution_mode,
                     permission_level,
                     workspace_live_sync_mode,
@@ -1149,6 +1151,7 @@ pub(super) async fn handle_daemon_peer_request(
             account_profile,
             model,
             effort,
+            service_tier,
         } => {
             let updated = router
                 .relay_update_leased_agent_profile(
@@ -1157,6 +1160,7 @@ pub(super) async fn handle_daemon_peer_request(
                     account_profile,
                     model,
                     effort,
+                    service_tier,
                 )
                 .await;
             match updated {

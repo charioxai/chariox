@@ -91,6 +91,7 @@ pub struct CodexClient {
     /// policy. This flag is intentionally client-local and never serialized.
     read_only_discovery_permissions: bool,
     metadata_only_discovery: bool,
+    service_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +130,16 @@ impl CodexClient {
             discovery_read_root: None,
             read_only_discovery_permissions: false,
             metadata_only_discovery: false,
+            service_tier: None,
         })
+    }
+
+    pub fn with_service_tier(mut self, service_tier: Option<&str>) -> Self {
+        self.service_tier = service_tier
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != "standard" && *value != "default")
+            .map(str::to_string);
+        self
     }
 
     pub fn with_runtime_context(
@@ -1722,6 +1732,39 @@ mod metadata_discovery_tests {
         assert_eq!(params["config"]["mcp_servers"], serde_json::json!({}));
         assert_eq!(params["config"]["project_doc_max_bytes"], 0);
         assert_eq!(params["config"]["web_search"], "disabled");
+    }
+
+    #[test]
+    fn thread_start_params_include_service_tier_only_when_configured() {
+        let fast = CodexClient::new("fast-run", "ws://127.0.0.1:1")
+            .unwrap()
+            .with_service_tier(Some("priority"));
+        let fast_params = fast
+            .thread_start_params(
+                Some("/tmp"),
+                Some("gpt-6.2-sol"),
+                crate::provider::ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
+                crate::provider::AgentExecutionMode::Build,
+                crate::provider::AgentPermissionLevel::Yolo,
+                None,
+            )
+            .unwrap();
+        assert_eq!(fast_params["serviceTier"], "priority");
+
+        let standard = CodexClient::new("std-run", "ws://127.0.0.1:1")
+            .unwrap()
+            .with_service_tier(None);
+        let standard_params = standard
+            .thread_start_params(
+                Some("/tmp"),
+                Some("gpt-6.2-sol"),
+                crate::provider::ProviderWriteAccessMode::WorkspaceLiveSyncTracked,
+                crate::provider::AgentExecutionMode::Build,
+                crate::provider::AgentPermissionLevel::Yolo,
+                None,
+            )
+            .unwrap();
+        assert!(standard_params.get("serviceTier").is_none());
     }
 }
 

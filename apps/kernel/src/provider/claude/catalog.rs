@@ -5,7 +5,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::provider::{OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel};
+use crate::provider::{
+    OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel, ProviderModelServiceTier,
+};
 
 use super::launch_args::normalized_claude_model;
 use super::resolve_claude_executable;
@@ -127,6 +129,19 @@ fn catalog_from_native_models(value: &serde_json::Value) -> Option<OpenCodeProvi
             .filter_map(serde_json::Value::as_str)
             .map(|effort| (effort.to_string(), serde_json::json!({})))
             .collect();
+        if option
+            .get("supportsFastMode")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            model.service_tiers = vec![ProviderModelServiceTier {
+                id: "fast".to_string(),
+                name: "Fast".to_string(),
+                description: "Faster responses".to_string(),
+            }];
+        } else {
+            model.service_tiers.clear();
+        }
         // The picker names a model by the value `--model` takes (`sonnet`) and by the id it
         // resolves to; two picker rows can resolve to one id, and keep both names.
         let known: &mut OpenCodeProviderModel = models.entry(id.to_string()).or_insert(model);
@@ -276,6 +291,16 @@ fn claude_model(id: &str, name: &str) -> OpenCodeProviderModel {
             ),
             ("max".to_string(), serde_json::json!({ "name": "Max" })),
         ]),
+        service_tiers: if id == "claude-opus-5-5" {
+            vec![ProviderModelServiceTier {
+                id: "fast".to_string(),
+                name: "Fast".to_string(),
+                description: "Faster responses".to_string(),
+            }]
+        } else {
+            Vec::new()
+        },
+        default_service_tier: None,
     }
 }
 
@@ -323,7 +348,7 @@ mod tests {
     fn native_picker_resolves_aliases_and_preserves_names_and_efforts() {
         let value = serde_json::json!([
             {"value":"default", "resolvedModel":"claude-opus-5-5", "displayName":"Default (recommended)"},
-            {"value":"opus", "resolvedModel":"claude-opus-5-5", "displayName":"Opus", "supportedEffortLevels":["low","max"]},
+            {"value":"opus", "resolvedModel":"claude-opus-5-5", "displayName":"Opus", "supportedEffortLevels":["low","max"], "supportsFastMode": true},
             {"value":"haiku", "resolvedModel":"claude-haiku-5-5", "displayName":"Haiku", "supportedEffortLevels":["low"]}
         ]);
         let catalog = catalog_from_native_models(&value).unwrap();
@@ -332,7 +357,13 @@ mod tests {
             assert_eq!(provider.models.len(), 2);
             assert_eq!(provider.models["claude-opus-5-5"].name, "Opus");
             assert_eq!(provider.models["claude-opus-5-5"].aliases, ["opus"]);
+            assert_eq!(provider.models["claude-opus-5-5"].service_tiers.len(), 1);
+            assert_eq!(
+                provider.models["claude-opus-5-5"].service_tiers[0].id,
+                "fast"
+            );
             assert_eq!(provider.models["claude-haiku-5-5"].aliases, ["haiku"]);
+            assert!(provider.models["claude-haiku-5-5"].service_tiers.is_empty());
             assert_eq!(
                 provider.models["claude-haiku-5-5"]
                     .variants

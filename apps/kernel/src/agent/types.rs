@@ -287,6 +287,8 @@ pub struct PendingAgentProfile {
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub account_profile: String,
 }
 
@@ -320,6 +322,8 @@ pub struct AgentInstance {
     provider: String,
     model: Option<String>,
     effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_profile: Option<PendingAgentProfile>,
     /// Where the provider compacts the conversation; none leaves the provider's default.
@@ -407,6 +411,7 @@ impl AgentInstance {
             provider: provider.into(),
             model,
             effort,
+            service_tier: None,
             pending_profile: None,
             max_context_tokens: None,
             account_profile: None,
@@ -534,6 +539,10 @@ impl AgentInstance {
 
     pub fn effort(&self) -> Option<&str> {
         self.effort.as_deref()
+    }
+
+    pub fn service_tier(&self) -> Option<&str> {
+        self.service_tier.as_deref()
     }
 
     pub fn max_context_tokens(&self) -> Option<u64> {
@@ -846,6 +855,13 @@ impl AgentInstance {
 
     pub fn set_effort(&mut self, effort: Option<String>) {
         self.effort = effort;
+    }
+
+    pub fn set_service_tier(&mut self, service_tier: Option<String>) {
+        self.service_tier = service_tier.and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
     }
 
     pub fn set_max_context_tokens(&mut self, max_context_tokens: Option<u64>) {
@@ -1161,6 +1177,8 @@ pub struct CreateAgentRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,
@@ -1185,6 +1203,7 @@ impl CreateAgentRequest {
             provider: provider.into(),
             model: None,
             effort: None,
+            service_tier: None,
             max_context_tokens: None,
             account_profile: None,
             execution_mode_override: None,
@@ -1236,6 +1255,13 @@ impl CreateAgentRequest {
 
     pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
         self.effort = Some(effort.into());
+        self
+    }
+
+    pub fn with_service_tier(mut self, service_tier: impl Into<String>) -> Self {
+        let value = service_tier.into();
+        let trimmed = value.trim();
+        self.service_tier = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self
     }
 

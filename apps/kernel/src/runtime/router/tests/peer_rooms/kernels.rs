@@ -500,6 +500,7 @@ fn a_peer_spawn_retried_after_its_answer_was_lost_to_a_restart_finds_its_agent()
             account_profile: None,
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: Some(AgentExecutionMode::Build),
             permission_level: Some(AgentPermissionLevel::Required),
             worktree_id: None,

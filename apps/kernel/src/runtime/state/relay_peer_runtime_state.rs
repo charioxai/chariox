@@ -209,6 +209,7 @@ impl KernelRuntimeState {
         account_profile: &str,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
         execution_mode: Option<AgentExecutionMode>,
         permission_level: Option<AgentPermissionLevel>,
         workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
@@ -248,12 +249,13 @@ impl KernelRuntimeState {
             if let Some(folder) = &fresh_folder {
                 runtime.create_fresh_leased_agent_folder(folder)?;
             }
-            let created = runtime.create_leased_agent(
+            let created = runtime.create_leased_agent_with_service_tier(
                 &lease_id,
                 &provider,
                 &account_profile,
                 model,
                 effort,
+                service_tier,
                 execution_mode,
                 permission_level,
                 workspace_live_sync_mode,
@@ -363,6 +365,7 @@ impl KernelRuntimeState {
         account_profile: String,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
     ) -> Result<LeasedAgent, DaemonError> {
         let _operation = self.leased_agent_operations.lock(leased_agent_id).await;
         let id = leased_agent_id.to_string();
@@ -381,6 +384,7 @@ impl KernelRuntimeState {
                     account_profile,
                     model,
                     effort,
+                    service_tier,
                 },
                 before.is_some(),
             )

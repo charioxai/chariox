@@ -200,6 +200,7 @@ fn relay_peer_remote_workspace_live_sync_mode_projection_shape_is_versioned() {
         account_profile: "work".to_string(),
         model: Some("gpt-5.5".to_string()),
         effort: None,
+        service_tier: None,
         execution_mode: None,
         permission_level: None,
         workspace_live_sync_mode: Some(crate::config::WorkspaceLiveSyncMode::Tracked),
@@ -213,6 +214,7 @@ fn relay_peer_remote_workspace_live_sync_mode_projection_shape_is_versioned() {
             account_profile: "work".to_string(),
             model: Some("gpt-5.5".to_string()),
             effort: None,
+            service_tier: None,
         },
         provider_resume_state: Some(crate::provider::ProviderResumeState::from_codex_thread_id(
             "archived-home-thread",
@@ -414,6 +416,7 @@ fn relay_peer_leased_agent_profile_update_shape_is_versioned() {
         account_profile: "work".to_string(),
         model: Some("gpt-5.4".to_string()),
         effort: Some("high".to_string()),
+        service_tier: None,
     };
     assert_eq!(
         serde_json::to_value(request).expect("leased profile update should encode"),

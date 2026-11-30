@@ -69,6 +69,7 @@ async fn running_leased_turn() -> RunningLeasedTurn {
                 account_profile: leased.account_profile.clone(),
                 model: leased.model.clone(),
                 effort: leased.effort.clone(),
+                service_tier: None,
             },
             None,
             "Work on the request",
@@ -164,6 +165,7 @@ async fn a_leased_turn_goes_on_in_a_new_process_when_its_model_changes() {
             "managed-dev-stub".into(),
             "default".into(),
             Some(NEXT_MODEL.into()),
+            None,
             None,
         )
         .await

@@ -54,6 +54,9 @@ pub struct AgentTreeNode {
     /// The node's effective variant; omitted when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The node's effective service tier (e.g. Fast, Ultrafast); omitted for standard speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     /// The provider account profile the node runs under; omitted when it uses the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,

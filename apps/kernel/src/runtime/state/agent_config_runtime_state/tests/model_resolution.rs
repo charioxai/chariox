@@ -14,6 +14,8 @@ fn model(id: &str, variants: &[&str]) -> OpenCodeProviderModel {
             .iter()
             .map(|variant| (variant.to_string(), serde_json::json!({})))
             .collect(),
+        service_tiers: Vec::new(),
+        default_service_tier: None,
     }
 }
 

@@ -223,6 +223,7 @@ async fn only_a_provider_terminal_reports_settings_and_every_client_then_shows_t
             agent_id: pane.agent_id.clone(),
             model: Some("opus".into()),
             effort: None,
+            service_tier: None,
             execution_mode: Some(crate::provider::AgentExecutionMode::Plan),
             permission_level: Some(crate::provider::AgentPermissionLevel::Required),
         })
@@ -271,6 +272,7 @@ async fn reported_settings_survive_a_kernel_restart() {
         agent_id: terminal.agent_id.clone(),
         model: Some("opus".into()),
         effort: Some("high".into()),
+        service_tier: None,
         execution_mode: Some(crate::provider::AgentExecutionMode::Plan),
         permission_level: Some(crate::provider::AgentPermissionLevel::Required),
     });

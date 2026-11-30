@@ -42,6 +42,8 @@ pub(crate) fn seed_account_models(
                     aliases: Vec::new(),
                     limit: None,
                     variants: BTreeMap::new(),
+                    service_tiers: Vec::new(),
+                    default_service_tier: None,
                 },
             );
     }

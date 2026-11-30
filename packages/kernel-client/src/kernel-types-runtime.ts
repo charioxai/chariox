@@ -591,11 +591,13 @@ export type AgentInstance = {
   provider: string
   model: string | null
   effort?: string | null
+  service_tier?: string | null
   account_profile?: string | null
   pending_profile?: {
     provider: string
     model: string | null
     effort: string | null
+    service_tier?: string | null
     account_profile: string
   }
   execution_mode_override?: "build" | "plan" | null

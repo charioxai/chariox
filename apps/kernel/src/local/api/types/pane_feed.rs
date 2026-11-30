@@ -23,6 +23,8 @@ pub struct ReportPaneSettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<crate::provider::AgentExecutionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_level: Option<crate::provider::AgentPermissionLevel>,
@@ -72,6 +74,8 @@ pub struct PaneSettings {
     pub account: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub execution_mode: crate::provider::AgentExecutionMode,
     pub permission_level: crate::provider::AgentPermissionLevel,
 }

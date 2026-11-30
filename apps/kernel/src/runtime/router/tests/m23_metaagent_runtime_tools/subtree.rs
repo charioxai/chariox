@@ -613,6 +613,7 @@ async fn local_spawn_answer(world: &World, key: Option<&str>) -> serde_json::Val
         account_profile: None,
         model: None,
         effort: None,
+        service_tier: None,
         execution_mode: None,
         permission_level: None,
         worktree_id: None,

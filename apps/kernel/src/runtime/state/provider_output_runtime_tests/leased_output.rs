@@ -102,6 +102,7 @@ async fn leased_claude_failure_reaches_home_projection_without_terminal_polling(
             None,
             None,
             None,
+            None,
             Some(root.display().to_string()),
             None,
         )
@@ -119,6 +120,7 @@ async fn leased_claude_failure_reaches_home_projection_without_terminal_polling(
                 account_profile: leased.account_profile.clone(),
                 model: leased.model.clone(),
                 effort: leased.effort.clone(),
+                service_tier: None,
             },
             None,
             "inspect the Room",

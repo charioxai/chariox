@@ -312,6 +312,7 @@ fn the_agent_tree_read_and_change_event_have_their_shapes() {
             execution_mode: Some(crate::provider::AgentExecutionMode::Plan),
             permission_level: Some(crate::provider::AgentPermissionLevel::Required),
             effort: Some("high".into()),
+            service_tier: None,
             account_profile: Some("work".into()),
             workspace_id: Some("app".into()),
             worktree_id: Some("app-2".into()),

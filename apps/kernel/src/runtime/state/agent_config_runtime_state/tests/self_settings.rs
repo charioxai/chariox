@@ -35,6 +35,7 @@ async fn an_agent_changing_its_own_model_applies_at_once_with_no_card() {
             None,
             Some("sonnet".to_string()),
             None,
+            None,
             SettingsContext::agent(&agent_id, Some("needs more depth".to_string())),
         )
         .await
@@ -233,6 +234,7 @@ async fn a_capped_childs_model_change_is_never_capped() {
             None,
             None,
             Some("sonnet".to_string()),
+            None,
             None,
             SettingsContext::agent(&child_id, None),
         )

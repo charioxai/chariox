@@ -182,6 +182,11 @@ impl SessionRuntimeStore {
         } else {
             request.effort.map(Some)
         };
+        let service_tier = if request.clear_service_tier {
+            Some(None)
+        } else {
+            request.service_tier.map(Some)
+        };
         let mut context =
             settings_context(caller_agent_id.as_deref(), connection_class, request.reason);
         context.at_turn_end = at_turn_end;
@@ -195,6 +200,7 @@ impl SessionRuntimeStore {
                 request.account_profile,
                 request.model,
                 effort,
+                service_tier,
                 context,
             )
             .await
@@ -343,6 +349,11 @@ impl SessionRuntimeStore {
         let effort = request
             .effort
             .or_else(|| same_provider.then(|| defaults.effort.clone()).flatten());
+        let service_tier = request.service_tier.or_else(|| {
+            same_provider
+                .then(|| defaults.service_tier.clone())
+                .flatten()
+        });
         let account_profile = request.account_profile.or_else(|| {
             same_provider
                 .then(|| defaults.account_profile.clone())
@@ -473,6 +484,11 @@ impl SessionRuntimeStore {
         };
         let create_request = if let Some(effort) = effort {
             create_request.with_effort(effort)
+        } else {
+            create_request
+        };
+        let create_request = if let Some(service_tier) = service_tier {
+            create_request.with_service_tier(service_tier)
         } else {
             create_request
         };
@@ -689,6 +705,7 @@ impl SessionRuntimeStore {
         let default_provider = defaults.provider.clone();
         let default_model = defaults.model.clone();
         let default_effort = defaults.effort.clone();
+        let default_service_tier = defaults.service_tier.clone();
         let default_account_profile = defaults.account_profile.clone();
         let room_agents = self.state.session_agents(&request.session_id);
         let parent = caller_metaagent_id
@@ -738,6 +755,11 @@ impl SessionRuntimeStore {
             let effort = item
                 .effort
                 .or_else(|| same_provider.then(|| default_effort.clone()).flatten());
+            let service_tier = item.service_tier.or_else(|| {
+                same_provider
+                    .then(|| default_service_tier.clone())
+                    .flatten()
+            });
             let (execution_mode, permission_level) = match child_authority(
                 parent_limit,
                 item.execution_mode,
@@ -836,6 +858,9 @@ impl SessionRuntimeStore {
             }
             if let Some(effort) = effort {
                 create_request = create_request.with_effort(effort);
+            }
+            if let Some(service_tier) = service_tier {
+                create_request = create_request.with_service_tier(service_tier);
             }
             if let Some(account_profile) = item_account_profile {
                 create_request = create_request.with_account_profile(account_profile);

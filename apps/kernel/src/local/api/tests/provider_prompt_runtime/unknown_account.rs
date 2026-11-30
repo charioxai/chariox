@@ -169,6 +169,8 @@ done
                     model: Some("claude-haiku-5-5".into()),
                     effort: None,
                     clear_effort: false,
+                    service_tier: None,
+                    clear_service_tier: false,
                     reason: None,
                 },
             ))

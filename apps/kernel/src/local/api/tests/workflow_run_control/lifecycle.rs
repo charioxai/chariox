@@ -102,6 +102,7 @@ fn local_request_api_invokes_lists_gets_and_cancels_workflow_runs_inner(provider
             provider: Some("dev-stub".to_string()),
             model: Some("default".to_string()),
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

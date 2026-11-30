@@ -110,6 +110,9 @@ impl CodexClient {
         if let Some(model) = model {
             params["model"] = json!(model);
         }
+        if let Some(service_tier) = self.service_tier.as_deref() {
+            params["serviceTier"] = json!(service_tier);
+        }
         if let Some(developer_instructions) = developer_instructions
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -180,6 +183,10 @@ impl CodexClient {
         if let Some(model) = model {
             params["model"] = json!(model);
         }
+        params["serviceTier"] = match self.service_tier.as_deref() {
+            Some(service_tier) => json!(service_tier),
+            None => Value::Null,
+        };
         if let Some(developer_instructions) = developer_instructions.map(str::trim) {
             params["developerInstructions"] = json!(developer_instructions);
         }
@@ -211,7 +218,7 @@ impl CodexClient {
         input: Vec<Value>,
         buffered_notifications: &mut Vec<CodexNotification>,
     ) -> Result<Value, DaemonError> {
-        let params = Self::turn_start_params(
+        let mut params = Self::turn_start_params(
             thread_id,
             input,
             cwd,
@@ -222,6 +229,10 @@ impl CodexClient {
             permission_level,
             developer_instructions,
         );
+        params["serviceTier"] = match self.service_tier.as_deref() {
+            Some(service_tier) => json!(service_tier),
+            None => Value::Null,
+        };
         self.send_request_buffering_notifications(
             socket,
             next_request_id,

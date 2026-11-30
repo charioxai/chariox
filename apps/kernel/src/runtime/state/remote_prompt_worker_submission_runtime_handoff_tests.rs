@@ -820,6 +820,7 @@ async fn a_profile_change_on_a_recreated_lease_replays_home_history_again() {
             agent.provider_account_profile().to_string(),
             Some("switched-model".into()),
             None,
+            None,
         )
         .unwrap();
     assert!(

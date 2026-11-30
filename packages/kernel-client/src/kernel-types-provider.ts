@@ -12,6 +12,7 @@ export type RuntimeProviderRun = {
   account_profile: string
   model: string
   variant: string | null
+  service_tier?: string | null
   usage_tokens_total: number | null
   usage?: {
     total_tokens?: number | null

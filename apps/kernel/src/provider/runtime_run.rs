@@ -39,6 +39,8 @@ pub struct RuntimeProviderRun {
     pub(crate) resolved_provider_account: Option<crate::account_profile::ResolvedProviderAccount>,
     model: String,
     variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_tier: Option<String>,
     usage_tokens_total: Option<u64>,
     #[serde(default, skip_serializing_if = "ProviderRunTokenUsage::is_empty")]
     usage: ProviderRunTokenUsage,
@@ -190,6 +192,7 @@ impl RuntimeProviderRun {
             resolved_provider_account: request.resolved_provider_account.clone(),
             model: request.model.clone(),
             variant: request.variant.clone(),
+            service_tier: request.service_tier.clone(),
             usage_tokens_total: None,
             usage: ProviderRunTokenUsage::default(),
             state: ProviderRunState::Starting,
@@ -279,6 +282,7 @@ impl RuntimeProviderRun {
             resolved_provider_account: None,
             model: String::new(),
             variant: None,
+            service_tier: None,
             usage_tokens_total: None,
             usage: ProviderRunTokenUsage::default(),
             state: ProviderRunState::Starting,
@@ -377,6 +381,10 @@ impl RuntimeProviderRun {
         self.variant.as_deref()
     }
 
+    pub fn service_tier(&self) -> Option<&str> {
+        self.service_tier.as_deref()
+    }
+
     pub fn control_capabilities(&self) -> &[ControlCapability] {
         &self.control_capabilities
     }
@@ -396,6 +404,13 @@ impl RuntimeProviderRun {
 
     pub fn set_variant(&mut self, variant: Option<String>) {
         self.variant = variant.and_then(|value| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        });
+    }
+
+    pub fn set_service_tier(&mut self, service_tier: Option<String>) {
+        self.service_tier = service_tier.and_then(|value| {
             let value = value.trim();
             (!value.is_empty()).then(|| value.to_string())
         });

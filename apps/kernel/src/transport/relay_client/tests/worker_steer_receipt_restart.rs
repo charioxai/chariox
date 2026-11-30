@@ -187,6 +187,7 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
             account_profile: "default".to_string(),
             model: Some("native-tui-idle".to_string()),
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             workspace_live_sync_mode: None,
@@ -206,6 +207,7 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
         account_profile: leased_agent.account_profile.clone(),
         model: leased_agent.model.clone(),
         effort: leased_agent.effort.clone(),
+        service_tier: None,
     };
     let target_home_prompt_id = "home-prompt-before-worker-restart";
     state_worker

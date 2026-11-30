@@ -555,6 +555,7 @@ async fn assert_remote_agent_profile_response(
             account_profile: "default".to_string(),
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: Some(crate::provider::AgentExecutionMode::Plan),
             permission_level: Some(crate::provider::AgentPermissionLevel::Required),
             backing_session_id: "worker-session-1".to_string(),
@@ -762,6 +763,7 @@ async fn assert_remote_agent_profile_response(
             account_profile,
             model,
             effort,
+            service_tier: _,
         } if leased_agent_id == "leased-agent-1"
             && provider == target_provider
             && account_profile == resolved_default_profile_id
@@ -821,6 +823,7 @@ async fn assert_remote_agent_profile_response(
             account_profile: resolved_default_profile_id.clone(),
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
+            service_tier: None,
             execution_mode: Some(crate::provider::AgentExecutionMode::Plan),
             permission_level: Some(crate::provider::AgentPermissionLevel::Required),
             backing_session_id: "worker-session-1".to_string(),

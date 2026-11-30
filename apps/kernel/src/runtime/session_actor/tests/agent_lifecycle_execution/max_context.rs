@@ -74,6 +74,7 @@ async fn spawn(
         provider: Some(provider.to_string()),
         model: Some("default".to_string()),
         effort: None,
+        service_tier: None,
         execution_mode: None,
         permission_level: None,
         worktree_id: Some(worktree.path().display().to_string()),
@@ -286,6 +287,8 @@ async fn switch_provider(
         model: None,
         effort: None,
         clear_effort: false,
+        service_tier: None,
+        clear_service_tier: false,
         reason: None,
     });
     let command = KernelCommand::from_local_request("max-context-switch", None, None, &request);

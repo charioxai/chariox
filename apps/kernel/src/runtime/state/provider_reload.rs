@@ -441,6 +441,7 @@ pub(super) fn policy_reload_launch_request(
     .with_client_interface(run.client_interface())
     .with_remote_extension_manifest(run.remote_extension_manifest().clone())
     .with_variant(run.variant().map(str::to_string))
+    .with_service_tier(run.service_tier().map(str::to_string))
     .with_resume_state(durable_resume_state);
     crate::account_profile::copy_provider_account_selection(run, &mut request);
     if let Some((home, path)) = run.preparation_environment() {

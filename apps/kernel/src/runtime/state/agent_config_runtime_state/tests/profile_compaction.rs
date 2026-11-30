@@ -537,6 +537,7 @@ async fn leased_worker_compacts_before_retiring_the_source_and_reserves_admissio
                 "default".into(),
                 Some("haiku".into()),
                 None,
+                None,
             )
             .await
     });
@@ -609,7 +610,8 @@ async fn leased_worker_validates_before_compaction_and_takes_a_busy_profile_chan
             "claude".into(),
             "missing-account".into(),
             Some("haiku".into()),
-            None
+            None,
+            None,
         )
         .await
         .is_err());
@@ -623,6 +625,7 @@ async fn leased_worker_validates_before_compaction_and_takes_a_busy_profile_chan
             "default".into(),
             Some("haiku".into()),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -633,6 +636,7 @@ async fn leased_worker_validates_before_compaction_and_takes_a_busy_profile_chan
             "claude".into(),
             "default".into(),
             Some("haiku".into()),
+            None,
             None,
         )
         .await
@@ -703,6 +707,7 @@ async fn a_leased_turn_finishes_on_its_account_when_the_worker_holds_no_credenti
             "claude".into(),
             next_account.clone(),
             Some("claude-sonnet-5-5[1m]".into()),
+            None,
             None,
         )
         .await
@@ -815,6 +820,8 @@ async fn profile_compaction_does_not_block_session_commands_or_interaction_respo
             model: Some("haiku".into()),
             effort: None,
             clear_effort: false,
+            service_tier: None,
+            clear_service_tier: false,
             reason: None,
         },
     );
@@ -1001,6 +1008,7 @@ async fn assert_queued_prompt_reaches_committed_profile(leased: bool) {
                     "default".into(),
                     Some("haiku".into()),
                     None,
+                    None,
                 )
                 .await
                 .map(|updated| updated.model)
@@ -1084,6 +1092,7 @@ async fn assert_queued_prompt_reaches_committed_profile(leased: bool) {
                     account_profile: lease.account_profile.clone(),
                     model: Some("haiku".into()),
                     effort: None,
+                    service_tier: None,
                 },
                 None,
                 "next home request",
@@ -1311,6 +1320,7 @@ async fn assert_failed_source_compaction_starts_fresh(leased: bool) {
                     account_profile: "default".into(),
                     model: Some("haiku".into()),
                     effort: None,
+                    service_tier: None,
                 },
                 false,
             )
@@ -1407,6 +1417,7 @@ async fn a_deferred_downshift_does_not_resume_the_oversized_native_session() {
             provider: "claude".into(),
             model: Some("haiku".into()),
             effort: None,
+            service_tier: None,
             account_profile: account,
         }));
         agents.restore_agent(current);
@@ -1495,6 +1506,7 @@ async fn check_deferred_downshift_without_a_live_source(ended_only: bool) {
             provider: "claude".into(),
             model: Some("haiku".into()),
             effort: None,
+            service_tier: None,
             account_profile: account,
         }));
         agents.restore_agent(current);

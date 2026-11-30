@@ -847,6 +847,7 @@ fn create_session_persists_and_reuses_provider_launch_defaults_from_user_config(
                     provider: "dev-stub".to_string(),
                     model: Some("gpt-5.1".to_string()),
                     effort: Some("high".to_string()),
+                    service_tier: None,
                     account_profile: None,
                     execution_mode: None,
                     permission_level: None,

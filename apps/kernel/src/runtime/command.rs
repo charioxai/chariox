@@ -443,6 +443,7 @@ mod tests {
                 provider: Some("claude-code".to_string()),
                 model: None,
                 effort: None,
+                service_tier: None,
                 execution_mode: None,
                 permission_level: None,
                 worktree_id: None,

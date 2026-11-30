@@ -33,6 +33,7 @@ async fn a_leased_agent_runs_a_model_the_worker_serves() {
             None,
             None,
             None,
+            None,
             Some(user_home.display().to_string()),
             None,
         )

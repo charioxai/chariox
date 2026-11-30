@@ -84,6 +84,7 @@ fn structured_output_pump_applies_finished_jobs_from_other_runs() {
             provider: Some("slow-structured".to_string()),
             model: Some("default".to_string()),
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

@@ -96,6 +96,7 @@ impl DaemonApp {
         )
         .with_agent_id(agent.id().to_string())
         .with_variant(agent.effort().map(str::to_string))
+        .with_service_tier(agent.service_tier().map(str::to_string))
         .with_execution_mode(effective_config.mode)
         .with_permission_level(effective_config.permission_level);
         request = request.with_workspace_live_sync_mode(

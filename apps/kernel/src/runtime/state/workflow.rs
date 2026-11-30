@@ -156,6 +156,7 @@ impl KernelRuntimeOwnedState {
                 || run.account_profile() != agent.provider_account_profile()
                 || run.model() != agent.model().unwrap_or("default")
                 || run.variant() != agent.effort()
+                || run.service_tier() != agent.service_tier()
         });
         if fresh_context || profile_changed {
             if let Some(run) = existing_run.as_ref() {

@@ -29,11 +29,13 @@ impl RemoteLeaseRuntime<'_> {
             account_profile,
             model,
             effort,
+            None,
             false,
         )?;
         self.commit_leased_agent_profile(prepared)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_leased_agent_profile(
         &mut self,
         leased_agent_id: &str,
@@ -41,6 +43,7 @@ impl RemoteLeaseRuntime<'_> {
         account_profile: String,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
         while_turn_runs: bool,
     ) -> Result<PreparedLeasedProfileUpdate, DaemonError> {
         let leased_agent = self
@@ -59,7 +62,8 @@ impl RemoteLeaseRuntime<'_> {
         let profile_changed = leased_agent.provider != provider
             || leased_agent.account_profile != account_profile
             || leased_agent.model != model
-            || leased_agent.effort != effort;
+            || leased_agent.effort != effort
+            || leased_agent.service_tier != service_tier;
         // A delivery retry may confirm its profile after the original prompt started.
         // Confirmation is read-only; an actual change still requires an idle agent.
         if !profile_changed {
@@ -68,6 +72,7 @@ impl RemoteLeaseRuntime<'_> {
                 || backing.provider_account_profile() != account_profile
                 || backing.model() != model.as_deref()
                 || backing.effort() != effort.as_deref()
+                || backing.service_tier() != service_tier.as_deref()
             {
                 return Err(DaemonError::LocalTransport {
                     operation: "confirm leased agent profile",
@@ -81,6 +86,7 @@ impl RemoteLeaseRuntime<'_> {
                     account_profile,
                     model,
                     effort,
+                    service_tier,
                 },
                 changed: false,
                 while_turn_runs,
@@ -120,6 +126,7 @@ impl RemoteLeaseRuntime<'_> {
                 account_profile,
                 model,
                 effort,
+                service_tier,
             },
             changed: true,
             while_turn_runs,
@@ -135,6 +142,7 @@ impl RemoteLeaseRuntime<'_> {
             account_profile,
             model,
             effort,
+            service_tier,
         } = prepared.profile;
         let leased_agent = prepared.leased_agent;
         let leased_agent_id = leased_agent.id.as_str();
@@ -149,6 +157,7 @@ impl RemoteLeaseRuntime<'_> {
             || current.account_profile != leased_agent.account_profile
             || current.model != leased_agent.model
             || current.effort != leased_agent.effort
+            || current.service_tier != leased_agent.service_tier
             || current.backing_agent_id != leased_agent.backing_agent_id
             || current.backing_session_id != leased_agent.backing_session_id
         {
@@ -193,7 +202,8 @@ impl RemoteLeaseRuntime<'_> {
             &provider,
             &account_profile,
         );
-        self.app
+        let mut backing_updated = self
+            .app
             .agents
             .set_agent_runtime_profile_with_account_profile(
                 &leased_agent.backing_agent_id,
@@ -203,6 +213,8 @@ impl RemoteLeaseRuntime<'_> {
                 Some(account_profile.clone()),
                 resume_state,
             )?;
+        backing_updated.set_service_tier(service_tier.clone());
+        self.app.agents.write().restore_agent(backing_updated);
         let updated = self
             .app
             .leased_agents
@@ -214,6 +226,7 @@ impl RemoteLeaseRuntime<'_> {
         updated.account_profile = account_profile;
         updated.model = model;
         updated.effort = effort;
+        updated.service_tier = service_tier;
         Ok(updated.clone())
     }
 }

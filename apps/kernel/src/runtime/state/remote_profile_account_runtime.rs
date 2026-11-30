@@ -161,6 +161,7 @@ impl KernelRuntimeState {
             account_profile: agent.provider_account_profile().to_string(),
             model: None,
             effort: None,
+            service_tier: None,
         };
         let mut config = config;
         if let (Some(url), Some(token)) = (update.relay_url.clone(), update.relay_token.clone()) {
