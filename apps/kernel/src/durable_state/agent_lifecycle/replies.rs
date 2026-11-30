@@ -210,25 +210,10 @@ pub(super) fn reconcile_source(
     }
     Ok(())
 }
-/// The end of the turn bound to a request settles it once. A request the turn
+/// The end of the task bound to a request settles it once. A request the turn
 /// only read, acknowledged or not, does not get a turn of its own afterwards.
 pub(super) fn reconcile_event(tx: &Transaction<'_>, event: &InboxEvent) -> Result<(), DaemonError> {
-    if !event.reply_requested {
-        return Ok(());
-    }
-    let admitted = matches!(
-        event.state.as_str(),
-        "accepted" | "acknowledged" | "handled"
-    );
-    let read_while_pending = event.state == "pending"
-        && tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_inbox_shown WHERE sequence=?1)",
-                [sql_integer(event.sequence)?],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(sql)?;
-    if !admitted && !read_while_pending {
+    if !reached_recipient(tx, event)? {
         return Ok(());
     }
     let proof: Option<(String, bool, bool, Option<String>)> = tx.query_row(
@@ -239,20 +224,92 @@ pub(super) fn reconcile_event(tx: &Transaction<'_>, event: &InboxEvent) -> Resul
     let Some((task, started_by_request, turn_succeeded, answer)) = proof else {
         return Ok(());
     };
-    let (success, answer) = match (started_by_request, turn_succeeded) {
-        (_, false) => (
-            false,
-            Some(DelegateGoneReason::SourceLost.answer(&event.agent_id)),
-        ),
-        // The turn's final answer belongs to its own work; only a message it
-        // sent the asker answers the request.
-        (false, true) => match message_to_asker(tx, event, &task)? {
-            Some(answer) => (true, Some(answer)),
-            None => (false, Some(ReplyOutcome::no_answer(&event.agent_id))),
-        },
-        (true, true) => (true, answer.map(|value| decode(&value)).transpose()?),
+    let (success, answer) = if started_by_request && turn_succeeded {
+        (true, answer.map(|value| decode(&value)).transpose()?)
+    } else {
+        let (success, answer) = read_turn_answer(tx, event, &task, turn_succeeded)?;
+        (success, Some(answer))
     };
     settle_request(tx, event, crate::session::unix_epoch_ms(), success, answer)
+}
+
+/// A provider turn of `task` ended, whether its task finished, parked or failed: each request
+/// read or steered into it settles now, so a parked task never leaves its asker waiting.
+pub(super) fn turn_ended(
+    tx: &Transaction<'_>,
+    room: &str,
+    task: &str,
+    succeeded: bool,
+) -> Result<(), DaemonError> {
+    let mut query = tx.prepare(
+        "SELECT i.sequence,i.agent_id FROM agent_reply_turns l JOIN agent_inbox i ON i.sequence=l.sequence WHERE l.task_id=?1 AND i.room_id=?2 AND l.started_by_request=0",
+    ).map_err(sql)?;
+    let requests = query
+        .query_map(params![task, room], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql)?;
+    drop(query);
+    for (sequence, recipient) in requests {
+        let sequence = u64::try_from(sequence).map_err(|_| error("corrupt reply sequence"))?;
+        let event = get_event(tx, room, &recipient, sequence)?;
+        if !reached_recipient(tx, &event)? {
+            continue;
+        }
+        let (success, answer) = read_turn_answer(tx, &event, task, succeeded)?;
+        settle_request(
+            tx,
+            &event,
+            crate::session::unix_epoch_ms(),
+            success,
+            Some(answer),
+        )?;
+    }
+    Ok(())
+}
+
+/// A reply request its recipient was given: admitted, or read while still pending.
+fn reached_recipient(tx: &Transaction<'_>, event: &InboxEvent) -> Result<bool, DaemonError> {
+    if !event.reply_requested {
+        return Ok(false);
+    }
+    if matches!(
+        event.state.as_str(),
+        "accepted" | "acknowledged" | "handled"
+    ) {
+        return Ok(true);
+    }
+    if event.state != "pending" {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_inbox_shown WHERE sequence=?1)",
+        [sql_integer(event.sequence)?],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(sql)
+}
+
+/// The outcome of a request answered by a turn it did not start. The turn's final answer belongs
+/// to its own work; only a message it sent the asker answers the request.
+fn read_turn_answer(
+    tx: &Transaction<'_>,
+    event: &InboxEvent,
+    task: &str,
+    succeeded: bool,
+) -> Result<(bool, serde_json::Value), DaemonError> {
+    if !succeeded {
+        return Ok((
+            false,
+            DelegateGoneReason::SourceLost.answer(&event.agent_id),
+        ));
+    }
+    Ok(match message_to_asker(tx, event, task)? {
+        Some(answer) => (true, answer),
+        None => (false, ReplyOutcome::no_answer(&event.agent_id)),
+    })
 }
 
 /// The last message `task` sent the asker after the request, as its public answer.
