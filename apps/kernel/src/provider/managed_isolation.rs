@@ -1588,6 +1588,38 @@ pub(crate) fn managed_isolated_utility_launch(
     working_directory: Option<PathBuf>,
     label: &str,
 ) -> Result<ProviderLaunchResult, DaemonError> {
+    isolated_utility_launch(program, args, environment, working_directory, label, None)
+}
+
+/// An agent's job, confined like any utility, writes its scratch in the
+/// agent's own folder: the kernel's own TMPDIR may lie inside protected
+/// service state, where programs that check their paths refuse to work.
+pub(crate) fn managed_isolated_job_launch(
+    program: impl Into<String>,
+    args: Vec<String>,
+    environment: BTreeMap<String, String>,
+    working_directory: PathBuf,
+    room: &str,
+    agent: Option<&str>,
+) -> Result<ProviderLaunchResult, DaemonError> {
+    isolated_utility_launch(
+        program,
+        args,
+        environment,
+        Some(working_directory),
+        "agent-job",
+        Some((room, agent)),
+    )
+}
+
+fn isolated_utility_launch(
+    program: impl Into<String>,
+    args: Vec<String>,
+    environment: BTreeMap<String, String>,
+    working_directory: Option<PathBuf>,
+    label: &str,
+    owner: Option<(&str, Option<&str>)>,
+) -> Result<ProviderLaunchResult, DaemonError> {
     let mut request = LaunchProviderRequest::new(
         if working_directory.is_some() {
             "managed-utility"
@@ -1601,6 +1633,10 @@ pub(crate) fn managed_isolated_utility_launch(
     );
     if let Some(directory) = working_directory.clone() {
         request = request.with_working_directory(directory);
+    }
+    if let Some((room, agent)) = owner {
+        request.session_id = room.to_string();
+        request.agent_id = agent.map(str::to_string);
     }
     let launch = ProviderLaunchResult {
         endpoint_mode: AgentEndpointMode::Managed,

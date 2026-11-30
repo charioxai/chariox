@@ -58,8 +58,9 @@ pub(super) fn spawn_job(
     permit: &crate::runtime::process_resources::LaunchPermit,
     intent: &super::LaunchIntent,
 ) -> Result<Process, DaemonError> {
+    // TMPDIR is the agent's own folder, never the kernel's (see the launch).
     let environment = [
-        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
     ]
     .into_iter()
     .filter_map(|key| {
@@ -68,12 +69,13 @@ pub(super) fn spawn_job(
             .map(|value| (key.to_string(), value))
     })
     .collect();
-    let launch = crate::provider::managed_isolated_utility_launch(
+    let launch = crate::provider::managed_isolated_job_launch(
         argv[0].clone(),
         argv[1..].to_vec(),
         environment,
-        Some(cwd.to_path_buf()),
-        "agent-job",
+        cwd.to_path_buf(),
+        &intent.session_id,
+        intent.acting_agent.as_deref(),
     )?;
     let mut command = vec![launch
         .pty_program
