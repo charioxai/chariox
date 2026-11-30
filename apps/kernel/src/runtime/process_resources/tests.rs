@@ -982,6 +982,19 @@ fn the_sampler_reads_a_process_it_knows_no_more() {
             .sum()
     }
     sampling::warm_up().unwrap();
+    // The sampler reads the whole host table: what it re-reads every tick anyway (kernel
+    // threads, zombies of other workloads) is measured first and is not this test's processes.
+    let ticks = || {
+        let before = sampler_reads();
+        for _ in 0..TICKS {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = sampling::process_rows(std::process::id());
+        }
+        sampler_reads() - before
+    };
+    let _ = sampling::process_rows(std::process::id());
+    std::thread::sleep(Duration::from_millis(500));
+    let host = ticks();
     let mut started = (0..STARTED)
         .map(|_| {
             std::process::Command::new("sleep")
@@ -994,12 +1007,7 @@ fn the_sampler_reads_a_process_it_knows_no_more() {
     // processes once.
     let _ = sampling::process_rows(std::process::id());
     std::thread::sleep(Duration::from_millis(500));
-    let before = sampler_reads();
-    for _ in 0..TICKS {
-        std::thread::sleep(Duration::from_millis(200));
-        let _ = sampling::process_rows(std::process::id());
-    }
-    let reads = sampler_reads() - before;
+    let reads = ticks().saturating_sub(host);
     for child in &mut started {
         let _ = child.kill();
         let _ = child.wait();
@@ -1009,7 +1017,7 @@ fn the_sampler_reads_a_process_it_knows_no_more() {
     // the host started meanwhile) is a few.
     assert!(
         reads < TICKS * STARTED / 2,
-        "the sampler made {reads} reads in {TICKS} ticks with {STARTED} processes it had read"
+        "the sampler made {reads} reads beyond the host's {host} in {TICKS} ticks with {STARTED} processes it had read"
     );
 }
 
