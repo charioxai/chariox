@@ -258,7 +258,11 @@ pub(super) fn antigravity_mcp_config_paths(workspace: &Path) -> Vec<PathBuf> {
                 .join("mcp_config.json"),
         );
     } else if let Some(home) = home_dir() {
-        paths.push(home.join(".gemini").join("antigravity").join("mcp_config.json"));
+        paths.push(
+            home.join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json"),
+        );
     }
     paths.push(workspace.join(".gemini").join("mcp_config.json"));
     paths

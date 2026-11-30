@@ -14,22 +14,26 @@ pub(super) fn launch(
     method: Option<&str>,
     environment: std::collections::BTreeMap<String, String>,
 ) -> Result<crate::provider::ProviderLaunchResult, DaemonError> {
-    let (program, args) = match (provider, operation) {
+    let (program, args, environment) = match (provider, operation) {
         ("claude", crate::runtime::state::ProviderAuthProcessOperation::Login) => (
             crate::provider::resolve_claude_executable()?,
             super::provider_auth_control::terminal_provider_auth_args(provider, operation, method),
+            environment,
         ),
         ("opencode", crate::runtime::state::ProviderAuthProcessOperation::Login) => (
             crate::provider::resolve_opencode_executable()?,
             super::provider_auth_control::terminal_provider_auth_args(provider, operation, method),
+            environment,
         ),
         ("opencode", crate::runtime::state::ProviderAuthProcessOperation::Logout) => (
             crate::provider::resolve_opencode_executable()?,
             super::provider_auth_control::terminal_provider_auth_args(provider, operation, None),
+            environment,
         ),
         ("antigravity", crate::runtime::state::ProviderAuthProcessOperation::Login) => (
             crate::provider::resolve_antigravity_executable()?,
-            super::provider_auth_control::terminal_provider_auth_args(provider, operation, method),
+            crate::provider::antigravity_acp_login_args(&environment),
+            crate::provider::antigravity_acp_profile_env(&environment),
         ),
         _ => unreachable!(),
     };

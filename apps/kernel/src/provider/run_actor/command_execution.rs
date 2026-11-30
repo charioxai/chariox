@@ -66,15 +66,21 @@ pub(super) fn execute_submit_command(
         });
     }
     if run.adapter_key() == "antigravity" {
+        if envelope.steering {
+            return Err(DaemonError::ProviderProtocol {
+                provider_run_id: run_id,
+                operation: "antigravity_steer",
+                message: "Antigravity ACP does not support mid-turn steering; wait for the active turn to settle or cancel it first".to_string(),
+            }
+            .steer_not_submitted(true));
+        }
         let (slot, mut state) = runtime_registry
             .take_antigravity_runtime(&run_id)
             .map_err(|error| error.steer_not_submitted(envelope.steering))?;
-        if !envelope.steering {
-            state.native_approval_origin = Some(crate::session::NativeInteractionOrigin::Prompt {
-                provider_run_id: run_id.clone(),
-                prompt_id: prompt_id.into(),
-            });
-        }
+        state.native_approval_origin = Some(crate::session::NativeInteractionOrigin::Prompt {
+            provider_run_id: run_id.clone(),
+            prompt_id: prompt_id.into(),
+        });
         let result = submit_antigravity_prompt(&run, &mut state, &envelope);
         let mut resume_state = run.resume_state().clone();
         if let Some(session_id) = state.session_id() {

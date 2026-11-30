@@ -44,7 +44,7 @@ pub struct AntigravityRuntimeState {
     pub(super) active_execution_mode: AgentExecutionMode,
     pub(super) active_permission_level: AgentPermissionLevel,
     pub(super) active_prompt_request_id: Option<u64>,
-    pub(super) cancelled_turn_pending_settlement: bool,
+    pub(super) cancel_requested_at: Option<std::time::Instant>,
     pub(super) result_number: u64,
     pub(super) exit_reported: bool,
     pub(crate) native_approval_origin: Option<NativeInteractionOrigin>,

@@ -26,6 +26,7 @@ use super::state::{AntigravityRunSelection, AntigravityRuntimeBinding, Antigravi
 const ANTIGRAVITY_INIT_TIMEOUT: Duration = Duration::from_secs(45);
 const ANTIGRAVITY_SESSION_TIMEOUT: Duration = Duration::from_secs(45);
 const ANTIGRAVITY_CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
+const ANTIGRAVITY_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const ANTIGRAVITY_EVENT_DRAIN_MAX_MESSAGES: usize = 256;
 
 pub(crate) fn initialize_antigravity_runtime(
@@ -81,7 +82,7 @@ pub(crate) fn initialize_antigravity_runtime(
         active_execution_mode: run.execution_mode(),
         active_permission_level: run.permission_level(),
         active_prompt_request_id: None,
-        cancelled_turn_pending_settlement: false,
+        cancel_requested_at: None,
         result_number: 1,
         exit_reported: false,
         native_approval_origin: None,
@@ -103,6 +104,21 @@ pub(crate) fn submit_antigravity_prompt(
     state: &mut AntigravityRuntimeState,
     envelope: &PromptEnvelope,
 ) -> Result<(), DaemonError> {
+    if envelope.steering {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_steer",
+            message: "Antigravity ACP does not support mid-turn steering; wait for the active turn to settle or cancel it first".to_string(),
+        }
+        .steer_not_submitted(true));
+    }
+    if state.active_prompt_request_id.is_some() {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_turn_in_flight",
+            message: "previous Antigravity ACP turn has not settled yet".to_string(),
+        });
+    }
     if antigravity_child_exited(state) {
         restart_antigravity_child(run, state)?;
     }
@@ -152,19 +168,68 @@ pub(crate) fn submit_antigravity_prompt(
 }
 
 pub(crate) fn abort_antigravity_turn(
-    _run: &RuntimeProviderRun,
+    run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
 ) -> Result<(), DaemonError> {
-    if let Some(session_id) = state.session_id.clone() {
-        let _ = send_notification(
-            state,
-            "session/cancel",
-            json!({ "sessionId": session_id }),
-        );
+    let Some(active_req_id) = state.active_prompt_request_id else {
+        return Ok(());
+    };
+    let cancel_result = match state.session_id.clone() {
+        Some(session_id) => {
+            send_notification(state, "session/cancel", json!({ "sessionId": session_id }))
+        }
+        None => Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_session_cancel",
+            message: "Antigravity ACP session id is unavailable for cancellation".to_string(),
+        }),
+    };
+    if let Err(error) = cancel_result {
+        // Retire the child immediately when `session/cancel` cannot be delivered so
+        // stale chunks from the abandoned turn can never bleed into a follow-up turn.
+        retire_antigravity_child(state);
+        return Err(error);
     }
-    state.active_prompt_request_id = None;
-    state.cancelled_turn_pending_settlement = true;
-    Ok(())
+
+    // Wait boundedly for ACP's terminal response to the cancelled `session/prompt` request,
+    // discarding trailing `session/update` chunks from the cancelled turn so they can never
+    // bleed into the next turn's merge key. If ACP does not settle within the budget, retire
+    // the child before returning so the next prompt restarts cleanly.
+    let deadline = Instant::now() + ANTIGRAVITY_CANCEL_SETTLE_TIMEOUT;
+    loop {
+        if let Some(pos) = state.buffered_messages.iter().position(|msg| {
+            msg.get("id").and_then(Value::as_u64) == Some(active_req_id)
+                && msg.get("method").is_none()
+        }) {
+            state.buffered_messages.remove(pos);
+            state.active_prompt_request_id = None;
+            state.cancel_requested_at = None;
+            state.result_number = state.result_number.saturating_add(1);
+            return Ok(());
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            retire_antigravity_child(state);
+            return Ok(());
+        };
+        match state.receiver.recv_timeout(remaining) {
+            Ok(AntigravityRuntimeMessage::Stdout(value)) => {
+                if value.get("id").and_then(Value::as_u64) == Some(active_req_id)
+                    && value.get("method").is_none()
+                {
+                    state.active_prompt_request_id = None;
+                    state.cancel_requested_at = None;
+                    state.result_number = state.result_number.saturating_add(1);
+                    return Ok(());
+                }
+            }
+            Ok(AntigravityRuntimeMessage::StdoutParseError(_))
+            | Ok(AntigravityRuntimeMessage::Stderr(_)) => {}
+            Err(_) => {
+                retire_antigravity_child(state);
+                return Ok(());
+            }
+        }
+    }
 }
 
 pub(crate) fn drain_antigravity_events(
@@ -184,7 +249,13 @@ pub(crate) fn drain_antigravity_events(
         match state.receiver.try_recv() {
             Ok(AntigravityRuntimeMessage::Stdout(value)) => {
                 processed += 1;
-                apply_antigravity_message(run, state, value, native_interaction_bridge, &mut batch)?;
+                apply_antigravity_message(
+                    run,
+                    state,
+                    value,
+                    native_interaction_bridge,
+                    &mut batch,
+                )?;
             }
             Ok(AntigravityRuntimeMessage::StdoutParseError(error)) => {
                 processed += 1;
@@ -208,27 +279,38 @@ pub(crate) fn drain_antigravity_events(
         match state.child.try_wait() {
             Ok(Some(status)) => {
                 state.exit_reported = true;
-                if !status.success() || state.active_prompt_request_id.is_some() {
-                    batch.terminal_failure = Some(format!(
-                        "Antigravity ACP exited before completing the active turn: {status}"
-                    ));
-                    batch.prompt_completed = state.active_prompt_request_id.is_some();
-                    state.active_prompt_request_id = None;
+                let was_cancelling = state.cancel_requested_at.take().is_some();
+                if state.active_prompt_request_id.take().is_some() {
+                    batch.prompt_completed = true;
+                    if !was_cancelling {
+                        batch.terminal_failure = Some(format!(
+                            "Antigravity ACP exited before completing the active turn: {status}"
+                        ));
+                    }
+                } else if !status.success() && !was_cancelling {
+                    batch.terminal_failure =
+                        Some(format!("Antigravity ACP exited unexpectedly: {status}"));
                 }
             }
             Ok(None) => {}
             Err(error) => {
                 state.exit_reported = true;
-                batch.terminal_failure = Some(format!(
-                    "failed to poll Antigravity ACP process: {error}"
-                ));
+                state.cancel_requested_at = None;
+                batch.terminal_failure =
+                    Some(format!("failed to poll Antigravity ACP process: {error}"));
             }
         }
     }
 
-    if !batch.prompt_completed && state.cancelled_turn_pending_settlement {
-        state.cancelled_turn_pending_settlement = false;
-        batch.prompt_completed = true;
+    if !batch.prompt_completed {
+        if let Some(cancel_at) = state.cancel_requested_at {
+            if cancel_at.elapsed() >= ANTIGRAVITY_CANCEL_SETTLE_TIMEOUT {
+                // Bounded fallback: retire the unresponsive child before admitting a follow-up turn
+                // so delayed chunks from the cancelled turn cannot corrupt the next turn.
+                retire_antigravity_child(state);
+                batch.prompt_completed = true;
+            }
+        }
     }
 
     Ok(batch)
@@ -329,8 +411,21 @@ fn ensure_antigravity_session_ready(
     hidden_context: &str,
     hidden_hash: Option<&str>,
 ) -> Result<(), DaemonError> {
-    if state.session_id.is_some() {
+    if let Some(session_id) = state.session_id.as_deref() {
+        if let Some(required) = run.resume_state().required_native_session() {
+            required
+                .confirm_session(session_id)
+                .map_err(crate::provider::NativeCheckpointFailure::into_daemon_error)?;
+        }
         return Ok(());
+    }
+
+    if let Some(required) = run.resume_state().required_native_session() {
+        if state.pending_resume_session_id.as_deref() != Some(required.session_id.as_str()) {
+            return Err(
+                crate::provider::NativeCheckpointFailure::MissingSession.into_daemon_error()
+            );
+        }
     }
 
     let cwd = state
@@ -351,7 +446,7 @@ fn ensure_antigravity_session_ready(
         None
     };
 
-    if let Some(resume_id) = state.pending_resume_session_id.take() {
+    if let Some(resume_id) = state.pending_resume_session_id.clone() {
         let mut params = json!({
             "sessionId": resume_id,
             "cwd": cwd,
@@ -360,21 +455,63 @@ fn ensure_antigravity_session_ready(
         if let Some(meta) = meta.as_ref() {
             params["_meta"] = meta.clone();
         }
-        let req_id = send_request(state, "session/resume", params)?;
-        if let Ok(response) = wait_for_response(
+        let req_id = send_request(state, "session/resume", params)
+            .map_err(|error| map_antigravity_resume_error(run, error))?;
+        let response = wait_for_response(
             run.id(),
             state,
             req_id,
             ANTIGRAVITY_SESSION_TIMEOUT,
             "antigravity_session_resume",
-        ) {
-            if response.get("error").is_none() {
-                apply_session_setup_result(state, response.get("result").unwrap_or(&Value::Null), hidden_hash);
-                if state.session_id.is_some() {
-                    return Ok(());
-                }
+        )
+        .map_err(|error| map_antigravity_resume_error(run, error))?;
+        if let Some(error) = response.get("error") {
+            let code = error.get("code").and_then(Value::as_i64);
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Antigravity ACP session/resume failed");
+            if run.resume_state().required_native_session().is_some() {
+                return Err(
+                    crate::provider::NativeCheckpointFailure::ResumeFailed.into_daemon_error()
+                );
+            }
+            let operation = if is_antigravity_session_missing_error(code, message) {
+                "antigravity_session_not_found"
+            } else {
+                "antigravity_session_resume"
+            };
+            return Err(DaemonError::ProviderProtocol {
+                provider_run_id: run.id().to_string(),
+                operation,
+                message: format!("failed to resume Antigravity session `{resume_id}`: {message}"),
+            });
+        }
+        apply_session_setup_result(
+            state,
+            response.get("result").unwrap_or(&Value::Null),
+            hidden_hash,
+        );
+        let Some(resumed_session_id) = state.session_id.as_deref() else {
+            return Err(map_antigravity_resume_error(
+                run,
+                DaemonError::ProviderProtocol {
+                    provider_run_id: run.id().to_string(),
+                    operation: "antigravity_session_resume",
+                    message: format!(
+                        "Antigravity ACP session/resume for `{resume_id}` returned no sessionId"
+                    ),
+                },
+            ));
+        };
+        if let Some(required) = run.resume_state().required_native_session() {
+            if let Err(failure) = required.confirm_session(resumed_session_id) {
+                state.session_id = None;
+                return Err(failure.into_daemon_error());
             }
         }
+        state.pending_resume_session_id = None;
+        return Ok(());
     }
 
     let mut params = json!({
@@ -409,6 +546,29 @@ fn ensure_antigravity_session_ready(
         hidden_hash,
     );
     Ok(())
+}
+
+fn map_antigravity_resume_error(run: &RuntimeProviderRun, error: DaemonError) -> DaemonError {
+    if run.resume_state().required_native_session().is_some() {
+        match error {
+            DaemonError::NativeProviderCheckpoint { .. } => error,
+            _ => crate::provider::NativeCheckpointFailure::ResumeFailed.into_daemon_error(),
+        }
+    } else {
+        error
+    }
+}
+
+fn is_antigravity_session_missing_error(code: Option<i64>, message: &str) -> bool {
+    if code == Some(-32002) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("unknown session")
+        || lower.contains("no such session")
+        || lower.contains("session missing")
 }
 
 fn apply_session_setup_result(
@@ -450,28 +610,49 @@ fn sync_antigravity_session_config(
 
     if let Some(desired_model) = normalize_antigravity_model(run.model()) {
         if state.active_model.as_deref() != Some(desired_model.as_str()) {
-            set_config_option(run.id(), state, &session_id, "model", &desired_model)?;
-            state.active_model = Some(desired_model);
+            let confirmed =
+                set_config_option(run.id(), state, &session_id, "model", &desired_model)?;
+            state.active_model = Some(confirmed.unwrap_or(desired_model));
         }
     }
 
     if let Some(desired_variant) = normalize_antigravity_variant(run.variant()) {
         if state.active_variant.as_deref() != Some(desired_variant.as_str()) {
-            let _ = set_config_option(
+            let confirmed = set_config_option(
                 run.id(),
                 state,
                 &session_id,
                 "thought_level",
                 &desired_variant,
-            );
-            state.active_variant = Some(desired_variant);
+            )?;
+            let effective = confirmed.unwrap_or_else(|| desired_variant.clone());
+            if effective != desired_variant {
+                return Err(DaemonError::ProviderProtocol {
+                    provider_run_id: run.id().to_string(),
+                    operation: "antigravity_set_config_option",
+                    message: format!(
+                        "Antigravity ACP did not apply requested reasoning effort `{desired_variant}` (confirmed `{effective}`)"
+                    ),
+                });
+            }
+            state.active_variant = Some(effective);
         }
     }
 
     let desired_mode = antigravity_mode_for_execution_mode(run.execution_mode());
     if state.active_mode.as_deref() != Some(desired_mode) {
-        let _ = set_config_option(run.id(), state, &session_id, "mode", desired_mode);
-        state.active_mode = Some(desired_mode.to_string());
+        let confirmed = set_config_option(run.id(), state, &session_id, "mode", desired_mode)?;
+        let effective = confirmed.unwrap_or_else(|| desired_mode.to_string());
+        if effective != desired_mode {
+            return Err(DaemonError::ProviderProtocol {
+                provider_run_id: run.id().to_string(),
+                operation: "antigravity_set_config_option",
+                message: format!(
+                    "Antigravity ACP did not confirm requested mode `{desired_mode}` (confirmed `{effective}`)"
+                ),
+            });
+        }
+        state.active_mode = Some(effective);
     }
 
     Ok(())
@@ -483,7 +664,7 @@ fn set_config_option(
     session_id: &str,
     config_id: &str,
     value: &str,
-) -> Result<(), DaemonError> {
+) -> Result<Option<String>, DaemonError> {
     let req_id = send_request(
         state,
         "session/set_config_option",
@@ -511,6 +692,7 @@ fn set_config_option(
             message: format!("failed to set `{config_id}` to `{value}`: {message}"),
         });
     }
+    let mut confirmed = None;
     if let Some(options) = response
         .get("result")
         .and_then(|result| result.get("configOptions"))
@@ -526,8 +708,9 @@ fn set_config_option(
         if let Some(mode) = current_config_value(Some(options), "mode") {
             state.active_mode = Some(mode);
         }
+        confirmed = current_config_value(Some(options), config_id);
     }
-    Ok(())
+    Ok(confirmed)
 }
 
 fn wait_for_response(
@@ -576,6 +759,13 @@ fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
     matches!(state.child.try_wait(), Ok(Some(_)))
 }
 
+fn retire_antigravity_child(state: &mut AntigravityRuntimeState) {
+    stop_child(&mut state.child);
+    state.active_prompt_request_id = None;
+    state.cancel_requested_at = None;
+    state.exit_reported = true;
+}
+
 fn restart_antigravity_child(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
@@ -597,6 +787,7 @@ fn restart_antigravity_child(
     state.receiver = receiver;
     state.buffered_messages.clear();
     state.active_prompt_request_id = None;
+    state.cancel_requested_at = None;
     state.exit_reported = false;
     state.pending_resume_session_id = previous_session_id;
     state.session_system_prompt_hash = None;

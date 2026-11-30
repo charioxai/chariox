@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::DaemonError;
 use crate::provider::{
-    AgentExecutionMode, AgentEndpointMode, AgentPermissionLevel, LaunchProviderRequest,
+    AgentEndpointMode, AgentExecutionMode, AgentPermissionLevel, LaunchProviderRequest,
     ProviderLaunchResult, ProviderWriteAccessMode,
 };
 
@@ -105,23 +105,8 @@ fn plan_antigravity_launch_unlocked(
     let mut args = vec!["acp".to_string()];
 
     if let Some(request) = request {
-        env.extend(request.provider_account_env.clone());
-        if let Some(gemini_dir) = request
-            .provider_account_env
-            .get(ANTIGRAVITY_GEMINI_DIR_ENV)
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|dir| !dir.is_empty())
-        {
-            args.extend([
-                "--gemini-dir".to_string(),
-                gemini_dir.to_string(),
-                "--app-data-dir".to_string(),
-                ANTIGRAVITY_APP_DATA_DIR_NAME.to_string(),
-            ]);
-            env.insert("GEMINI_HOME".to_string(), gemini_dir.to_string());
-            env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string());
-        }
+        env = antigravity_acp_profile_env(&request.provider_account_env);
+        args = antigravity_acp_profile_args(&request.provider_account_env);
         if request.permission_level.unwrap_or_default() == AgentPermissionLevel::Yolo
             && request.execution_mode.unwrap_or_default() == AgentExecutionMode::Build
             && request.write_access_mode == ProviderWriteAccessMode::Unrestricted
@@ -154,9 +139,7 @@ pub(crate) fn antigravity_base_process_env() -> BTreeMap<String, String> {
     ])
 }
 
-pub(crate) fn antigravity_acp_profile_args(
-    account_env: &BTreeMap<String, String>,
-) -> Vec<String> {
+pub(crate) fn antigravity_acp_profile_args(account_env: &BTreeMap<String, String>) -> Vec<String> {
     let mut args = vec!["acp".to_string()];
     if let Some(gemini_dir) = account_env
         .get(ANTIGRAVITY_GEMINI_DIR_ENV)
@@ -171,6 +154,29 @@ pub(crate) fn antigravity_acp_profile_args(
             ANTIGRAVITY_APP_DATA_DIR_NAME.to_string(),
         ]);
     }
+    args
+}
+
+pub(crate) fn antigravity_acp_profile_env(
+    account_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = antigravity_base_process_env();
+    env.extend(account_env.clone());
+    if let Some(gemini_dir) = account_env
+        .get(ANTIGRAVITY_GEMINI_DIR_ENV)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    {
+        env.insert("GEMINI_HOME".to_string(), gemini_dir.to_string());
+        env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string());
+    }
+    env
+}
+
+pub(crate) fn antigravity_acp_login_args(account_env: &BTreeMap<String, String>) -> Vec<String> {
+    let mut args = antigravity_acp_profile_args(account_env);
+    args.push("--login".to_string());
     args
 }
 
@@ -311,5 +317,35 @@ mod tests {
             .pty_env_remove
             .iter()
             .any(|name| name == "ANTIGRAVITY_CONVERSATION_ID"));
+    }
+
+    #[test]
+    fn login_args_and_env_share_profile_isolation_with_acp_probe() {
+        let account_env = BTreeMap::from([(
+            ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+            "/tmp/ag-named-profile".to_string(),
+        )]);
+        let args = super::antigravity_acp_login_args(&account_env);
+        let env = super::antigravity_acp_profile_env(&account_env);
+
+        assert_eq!(
+            args,
+            vec![
+                "acp",
+                "--gemini-dir",
+                "/tmp/ag-named-profile",
+                "--app-data-dir",
+                "antigravity-acp",
+                "--login",
+            ]
+        );
+        assert_eq!(
+            env.get("GEMINI_HOME").map(String::as_str),
+            Some("/tmp/ag-named-profile")
+        );
+        assert_eq!(
+            env.get("AGY_ACP_FORCE_FILE_STORAGE").map(String::as_str),
+            Some("1")
+        );
     }
 }

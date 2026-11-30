@@ -47,14 +47,19 @@ pub(super) fn spawn_antigravity_child(
         command.current_dir(working_directory);
     }
 
-    let mut child = command.spawn().map_err(|error| DaemonError::LocalTransport {
-        operation,
-        message: format!("failed to start Antigravity ACP for `{provider_run_id}`: {error}"),
-    })?;
-    let stdin = child.stdin.take().ok_or_else(|| DaemonError::LocalTransport {
-        operation,
-        message: "Antigravity ACP did not expose stdin".to_string(),
-    })?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| DaemonError::LocalTransport {
+            operation,
+            message: format!("failed to start Antigravity ACP for `{provider_run_id}`: {error}"),
+        })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| DaemonError::LocalTransport {
+            operation,
+            message: "Antigravity ACP did not expose stdin".to_string(),
+        })?;
     let stdout = child
         .stdout
         .take()

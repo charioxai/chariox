@@ -61,6 +61,12 @@ test("getProviderCommandCatalogs marks daemon catalog source", async () => {
           discovery: "none",
           commands: [],
         },
+        antigravity: {
+          provider: "antigravity",
+          source: "shipped",
+          discovery: "none",
+          commands: [],
+        },
       } satisfies ProviderCommandCatalogs,
     },
   }))

@@ -179,7 +179,9 @@ fn read_antigravity_sqlite_observed_turns(
             turns.push(ObservedExternalProviderTurn {
                 role: ObservedExternalProviderTurnRole::User,
                 text: user_text,
-                provider_turn_id: Some(format!("antigravity:{provider_session_id}:u:{chunk_index}")),
+                provider_turn_id: Some(format!(
+                    "antigravity:{provider_session_id}:u:{chunk_index}"
+                )),
                 observed_at_ms,
             });
         }
@@ -187,7 +189,9 @@ fn read_antigravity_sqlite_observed_turns(
             turns.push(ObservedExternalProviderTurn {
                 role: ObservedExternalProviderTurnRole::Assistant,
                 text: agent_text,
-                provider_turn_id: Some(format!("antigravity:{provider_session_id}:a:{chunk_index}")),
+                provider_turn_id: Some(format!(
+                    "antigravity:{provider_session_id}:a:{chunk_index}"
+                )),
                 observed_at_ms,
             });
         }
@@ -281,7 +285,10 @@ mod tests {
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].provider, "antigravity");
         assert_eq!(discovered[0].provider_session_id, "agy-conv-1");
-        assert_eq!(discovered[0].worktree_path.as_deref(), Some("/tmp/demo-repo"));
+        assert_eq!(
+            discovered[0].worktree_path.as_deref(),
+            Some("/tmp/demo-repo")
+        );
 
         let turns = read_antigravity_observed_turns(&dir, "agy-conv-1");
         assert_eq!(turns.len(), 2);

@@ -125,7 +125,10 @@ pub fn logout_antigravity(
         send_acp_request(&mut stdin, 2, "logout", json!({}))?;
         let response = wait_for_acp_response(&receiver, 2, ANTIGRAVITY_PROBE_SESSION_TIMEOUT)?;
         if let Some(error) = response.get("error") {
-            let code = error.get("code").and_then(Value::as_i64).unwrap_or_default();
+            let code = error
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
             // Method not found (-32601) or already signed out (-32000): fall back to clearing profile token file.
             if code != -32601 && code != -32000 {
                 let message = error
@@ -246,7 +249,10 @@ fn probe_antigravity_acp(
             wait_for_acp_response(&receiver, 2, ANTIGRAVITY_PROBE_SESSION_TIMEOUT)?;
 
         if let Some(error) = session_response.get("error") {
-            let code = error.get("code").and_then(Value::as_i64).unwrap_or_default();
+            let code = error
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
@@ -589,14 +595,19 @@ fn spawn_antigravity_probe_process(
     for (name, value) in &env {
         command.env(name, value);
     }
-    let mut child = command.spawn().map_err(|error| DaemonError::LocalTransport {
-        operation,
-        message: format!("failed to start `agy acp`: {error}"),
-    })?;
-    let stdin = child.stdin.take().ok_or_else(|| DaemonError::LocalTransport {
-        operation,
-        message: "`agy acp` did not expose stdin".to_string(),
-    })?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| DaemonError::LocalTransport {
+            operation,
+            message: format!("failed to start `agy acp`: {error}"),
+        })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| DaemonError::LocalTransport {
+            operation,
+            message: "`agy acp` did not expose stdin".to_string(),
+        })?;
     let stdout = child
         .stdout
         .take()
@@ -755,7 +766,10 @@ mod tests {
         assert!(neon.variants.contains_key("xhigh"));
         assert_eq!(neon.variants["xhigh"]["name"], "Extra");
 
-        let opus = provider.models.get("claude-opus-5-5").expect("claude-opus-5-5");
+        let opus = provider
+            .models
+            .get("claude-opus-5-5")
+            .expect("claude-opus-5-5");
         assert_eq!(opus.variants.len(), 2);
         assert!(opus.variants.contains_key("low"));
         assert!(opus.variants.contains_key("high"));

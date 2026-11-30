@@ -811,7 +811,7 @@ fn provider_auth_paths(
         (
             format!("{root}/{owner}/codex/{profile}/codex/auth.json"),
             format!("{root}/{owner}/opencode/{profile}/data/opencode/auth.json"),
-            format!("{root}/{owner}/antigravity/{profile}/antigravity-acp/antigravity_state.pbtxt"),
+            format!("{root}/{owner}/antigravity/{profile}/antigravity/antigravity-acp/antigravity_state.pbtxt"),
         )
     } else {
         (

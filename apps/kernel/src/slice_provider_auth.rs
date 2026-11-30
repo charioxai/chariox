@@ -105,7 +105,9 @@ fn read_antigravity_home_auth(home_dir: &Path) -> Option<SliceProviderAuthSummar
                 .map(str::to_string)
         });
     let has_state = [
-        gemini_dir.join("antigravity").join("antigravity_state.pbtxt"),
+        gemini_dir
+            .join("antigravity")
+            .join("antigravity_state.pbtxt"),
         gemini_dir
             .join("antigravity-acp")
             .join("antigravity_state.pbtxt"),

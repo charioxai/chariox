@@ -247,7 +247,11 @@ pub(crate) fn provider_auth_env_vars(provider: &str) -> &'static [&'static str] 
             "AWS_SECRET_ACCESS_KEY",
             "AWS_SESSION_TOKEN",
         ],
-        Some("antigravity") => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
+        Some("antigravity") => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
+        ],
         _ => &[],
     }
 }

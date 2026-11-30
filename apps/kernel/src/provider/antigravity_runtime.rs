@@ -210,16 +210,11 @@ for line in sys.stdin:
     }
 
     fn mock_run(script: &PathBuf, model: &str, variant: Option<&str>) -> RuntimeProviderRun {
-        let mut request = LaunchProviderRequest::new(
-            "session-1",
-            "antigravity",
-            "antigravity",
-            "default",
-            model,
-        )
-        .with_working_directory(std::env::temp_dir())
-        .with_execution_mode(AgentExecutionMode::Build)
-        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut request =
+            LaunchProviderRequest::new("session-1", "antigravity", "antigravity", "default", model)
+                .with_working_directory(std::env::temp_dir())
+                .with_execution_mode(AgentExecutionMode::Build)
+                .with_permission_level(AgentPermissionLevel::Yolo);
         if let Some(variant) = variant {
             request = request.with_variant(Some(variant.to_string()));
         }
@@ -308,5 +303,231 @@ for line in sys.stdin:
                 .and_then(ProviderResumeState::antigravity_session_id),
             Some("ag-mock-session-1")
         );
+    }
+
+    #[test]
+    fn antigravity_runtime_rejects_steering_and_maps_permissions_with_utf8_safety() {
+        use crate::provider::{
+            ProviderNativeInteractionBridge, ProviderNativeInteractionResolution,
+        };
+        use crate::session::{RuntimeInteraction, RuntimeInteractionKind};
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBridge {
+            seen: Mutex<Vec<RuntimeInteraction>>,
+            reply_choice: &'static str,
+        }
+
+        impl ProviderNativeInteractionBridge for RecordingBridge {
+            fn request_blocking(
+                &self,
+                _session_id: &str,
+                interaction: RuntimeInteraction,
+            ) -> Result<ProviderNativeInteractionResolution, crate::error::DaemonError>
+            {
+                self.seen.lock().unwrap().push(interaction);
+                Ok(ProviderNativeInteractionResolution {
+                    status: "answered".to_string(),
+                    choice_id: Some(self.reply_choice.to_string()),
+                    reply: None,
+                })
+            }
+        }
+
+        // 1. Verify card registry UTF-8 boundary truncation & non-sudo question prefix.
+        let unicode_args = format!("{{\"cmd\":\"{}\"}}", "é".repeat(400));
+        let perm_card = crate::runtime::state::antigravity_native_permission_card(
+            "agent-1",
+            None,
+            "run_command",
+            &unicode_args,
+            Vec::new(),
+            None,
+        );
+        assert!(perm_card.id().starts_with("antigravity-permission-"));
+        assert_eq!(perm_card.kind(), RuntimeInteractionKind::Permission);
+        assert!(perm_card
+            .message()
+            .contains("Antigravity wants to run `run_command`:"));
+
+        let question_card = crate::runtime::state::antigravity_native_question_card(
+            "agent-1",
+            Some("Which branch?"),
+            Vec::new(),
+            None,
+        );
+        assert!(question_card.id().starts_with("antigravity-question-"));
+        assert_eq!(question_card.kind(), RuntimeInteractionKind::Choice);
+
+        // 2. Verify opaque ACP optionId maps to shared `allow_once` choice and translates back,
+        // and steering fails with steer_not_submitted without overwriting active_prompt_request_id.
+        let script = write_mock_acp_script("perm_steer");
+        let mut request = LaunchProviderRequest::new(
+            "session-1",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        )
+        .with_agent_id("agent-1")
+        .with_working_directory(std::env::temp_dir())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Required);
+        request = request.with_variant(Some("high".to_string()));
+        let launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(std::env::temp_dir()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let run = RuntimeProviderRun::new("run-ag-2", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init should succeed");
+
+        binding.state.active_prompt_request_id = Some(42);
+        let mut steer_envelope =
+            PromptEnvelope::new("steer now", "", Vec::new(), Default::default());
+        steer_envelope.steering = true;
+        let err = submit_antigravity_prompt(&run, &mut binding.state, &steer_envelope)
+            .expect_err("steering should be refused");
+        assert!(matches!(
+            err,
+            crate::error::DaemonError::PromptSteerNotSubmitted { .. }
+        ));
+        assert_eq!(binding.state.active_prompt_request_id, Some(42));
+        binding.state.active_prompt_request_id = None;
+
+        let recorder = Arc::new(RecordingBridge {
+            seen: Mutex::new(Vec::new()),
+            reply_choice: "allow_once",
+        });
+        let bridge: Arc<dyn ProviderNativeInteractionBridge> = recorder.clone();
+        let perm_msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {
+                    "toolCallId": "call_opaque_1",
+                    "name": "run_command",
+                    "rawInput": { "cmd": "é".repeat(400) }
+                },
+                "options": [
+                    { "optionId": "opaque-acp-allow-id", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "opaque-acp-deny-id", "name": "Deny", "kind": "reject_once" }
+                ]
+            }
+        });
+        let mut batch = crate::provider::ProviderPromptSignalBatch::default();
+        super::events::apply_antigravity_message(
+            &run,
+            &mut binding.state,
+            perm_msg,
+            Some(&bridge),
+            &mut batch,
+        )
+        .expect("permission bridge should handle opaque optionId and multibyte UTF-8");
+        let seen = recorder.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].choices()[0].id(), "allow_once");
+        assert_eq!(seen[0].choices()[1].id(), "deny");
+        drop(seen);
+
+        drop(binding);
+        let _ = fs::remove_file(&script);
+    }
+
+    #[test]
+    fn antigravity_runtime_surfaces_resume_failure_and_unconfirmed_plan_mode() {
+        let path = std::env::temp_dir().join(format!(
+            "chariox-mock-antigravity-errors-{}-{:08x}.py",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    req_id, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":req_id,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif method == "session/resume":
+        send({"jsonrpc":"2.0","id":req_id,"error":{"code":-32002,"message":"session not found"}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":req_id,"result":{"sessionId":"ag-new-1","configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[]}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc":"2.0","id":req_id,"error":{"code":-32602,"message":"plan mode rejected"}})
+"#;
+        fs::write(&path, script).expect("write error mock");
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod error mock");
+
+        let resume_req = LaunchProviderRequest::new(
+            "session-1",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        )
+        .with_working_directory(std::env::temp_dir())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_resume_state(ProviderResumeState::from_antigravity_session_id(
+            "ag-missing-1",
+        ));
+        let launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(path.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(std::env::temp_dir()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let resume_run = RuntimeProviderRun::new("run-ag-resume", &resume_req, launch.clone());
+        let mut binding = initialize_antigravity_runtime(&resume_run).expect("init");
+        let env = PromptEnvelope::new("hi", "", Vec::new(), Default::default());
+        let resume_err = submit_antigravity_prompt(&resume_run, &mut binding.state, &env)
+            .expect_err("missing session resume must not fall through to session/new");
+        assert!(
+            matches!(
+                resume_err,
+                crate::error::DaemonError::ProviderProtocol {
+                    operation: "antigravity_session_not_found",
+                    ..
+                }
+            ),
+            "expected antigravity_session_not_found, got {resume_err:?}"
+        );
+        assert!(binding.state.session_id().is_none());
+        drop(binding);
+
+        let plan_req = LaunchProviderRequest::new(
+            "session-1",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        )
+        .with_working_directory(std::env::temp_dir())
+        .with_execution_mode(AgentExecutionMode::Plan);
+        let plan_run = RuntimeProviderRun::new("run-ag-plan", &plan_req, launch);
+        let mut binding = initialize_antigravity_runtime(&plan_run).expect("init");
+        let plan_err = submit_antigravity_prompt(&plan_run, &mut binding.state, &env)
+            .expect_err("rejected plan mode must fail prompt submission");
+        assert!(plan_err.to_string().contains("plan mode rejected"));
+        assert_ne!(binding.state.active_mode.as_deref(), Some("plan"));
+        drop(binding);
+        let _ = fs::remove_file(&path);
     }
 }

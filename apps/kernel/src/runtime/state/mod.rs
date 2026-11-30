@@ -756,7 +756,9 @@ mod claude_token_first_use;
 mod provider_login_workflow;
 mod runtime_interaction_owned_state;
 pub(crate) use runtime_interaction_owned_state::interaction_waits;
-pub(crate) use runtime_interaction_owned_state::{CardKind, LiveRoomCard};
+pub(crate) use runtime_interaction_owned_state::{
+    antigravity_native_permission_card, antigravity_native_question_card, CardKind, LiveRoomCard,
+};
 mod browser_input_log;
 mod browser_region_card;
 mod disk_pressure;

@@ -229,7 +229,6 @@ function providerCommand(provider: string): string {
   if (provider === "codex") return process.env.CHARIOX_CODEX_BIN || "codex"
   if (provider === "claude") return process.env.CHARIOX_CLAUDE_BIN || "claude"
   if (provider === "opencode") return process.env.CHARIOX_OPENCODE_BIN || "opencode"
-  if (provider === "antigravity") return process.env.CHARIOX_ANTIGRAVITY_BIN || "agy"
   return provider
 }
 

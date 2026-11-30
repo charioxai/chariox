@@ -178,6 +178,9 @@ SLICE_OPENCODE_AUTH="${CHARIOX_SLICE_OPENCODE_AUTH:-$HOME/.local/share/opencode/
 SLICE_CLAUDE_JSON="${CHARIOX_SLICE_CLAUDE_JSON:-$HOME/.claude.json}"
 SLICE_CLAUDE_SETTINGS="${CHARIOX_SLICE_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
 SLICE_CLAUDE_STATS="${CHARIOX_SLICE_CLAUDE_STATS:-$HOME/.claude/stats-cache.json}"
+SLICE_ANTIGRAVITY_ACCOUNTS="${CHARIOX_SLICE_ANTIGRAVITY_ACCOUNTS:-$HOME/.gemini/google_accounts.json}"
+SLICE_ANTIGRAVITY_STATE="${CHARIOX_SLICE_ANTIGRAVITY_STATE:-$HOME/.gemini/antigravity/antigravity_state.pbtxt}"
+SLICE_ANTIGRAVITY_ACP_STATE="${CHARIOX_SLICE_ANTIGRAVITY_ACP_STATE:-$HOME/.gemini/antigravity-acp/antigravity_state.pbtxt}"
 SLICE_GITHUB_HOST="${CHARIOX_SLICE_GITHUB_HOST:-github.com}"
 SLICE_GITHUB_TOKEN_FILE="${CHARIOX_SLICE_GITHUB_TOKEN_FILE:-}"
 SLICE_OPENCODE_PROVIDER="${CHARIOX_SLICE_OPENCODE_PROVIDER:-openai}"
@@ -1560,6 +1563,7 @@ import_provider_auth() {
       import_codex_auth
       import_opencode_auth
       import_claude_auth
+      import_antigravity_auth
       import_github_auth
       ;;
     codex)
@@ -1570,6 +1574,9 @@ import_provider_auth() {
       ;;
     claude)
       import_claude_auth
+      ;;
+    antigravity)
+      import_antigravity_auth
       ;;
     github)
       import_github_auth
@@ -1587,6 +1594,7 @@ remove_provider_auth() {
       remove_codex_auth
       remove_opencode_auth
       remove_claude_auth
+      remove_antigravity_auth
       remove_github_auth
       ;;
     codex)
@@ -1597,6 +1605,9 @@ remove_provider_auth() {
       ;;
     claude)
       remove_claude_auth
+      ;;
+    antigravity)
+      remove_antigravity_auth
       ;;
     github)
       remove_github_auth
@@ -1638,6 +1649,18 @@ import_claude_auth() {
 remove_claude_auth() {
   exec_slice bash -lc "rm -rf '$SLICE_ACCOUNT_ROOT/claude/$SLICE_ACCOUNT_PROFILE/claude'"
   log "removed Claude auth from slice"
+}
+
+import_antigravity_auth() {
+  local ag_root="$SLICE_ACCOUNT_ROOT/antigravity/$SLICE_ACCOUNT_PROFILE/antigravity"
+  copy_provider_auth_file "$SLICE_ANTIGRAVITY_ACCOUNTS" "$ag_root/google_accounts.json" "Antigravity accounts"
+  copy_provider_auth_file "$SLICE_ANTIGRAVITY_STATE" "$ag_root/antigravity/antigravity_state.pbtxt" "Antigravity state"
+  copy_provider_auth_file "$SLICE_ANTIGRAVITY_ACP_STATE" "$ag_root/antigravity-acp/antigravity_state.pbtxt" "Antigravity ACP state"
+}
+
+remove_antigravity_auth() {
+  exec_slice bash -lc "rm -rf '$SLICE_ACCOUNT_ROOT/antigravity/$SLICE_ACCOUNT_PROFILE/antigravity'"
+  log "removed Antigravity auth from slice"
 }
 
 import_github_auth() {
@@ -1755,6 +1778,10 @@ provider_login_command() {
       ;;
     claude|claude:claudeai)
       printf '%s\n' "CLAUDE_CONFIG_DIR='$SLICE_ACCOUNT_ROOT/claude/$SLICE_ACCOUNT_PROFILE/claude' claude auth login"
+      ;;
+    antigravity)
+      local ag_root="$SLICE_ACCOUNT_ROOT/antigravity/$SLICE_ACCOUNT_PROFILE/antigravity"
+      printf '%s\n' "GEMINI_HOME='$ag_root' CHARIOX_ANTIGRAVITY_GEMINI_DIR='$ag_root' AGY_ACP_FORCE_FILE_STORAGE=1 agy acp --gemini-dir '$ag_root' --app-data-dir antigravity-acp --login"
       ;;
     github)
       printf '%s\n' "export HOME='$SLICE_PROVIDER_HOME' && install -d -m 0700 \"\$HOME/.config/gh\" '/home/slice/.config' && gh auth login --hostname '$SLICE_GITHUB_HOST' --git-protocol https --web && gh auth setup-git --hostname '$SLICE_GITHUB_HOST' && { [[ -n '$SLICE_PRIVATE_HOST_ROOT' || -e '/home/slice/.config/gh' ]] || ln -s '$SLICE_PROVIDER_HOME/.config/gh' '/home/slice/.config/gh'; } && { HOME='/home/slice' git config --global --get-all include.path 2>/dev/null | grep -Fxq '$SLICE_PROVIDER_HOME/.gitconfig' || HOME='/home/slice' git config --global --add include.path '$SLICE_PROVIDER_HOME/.gitconfig'; }"

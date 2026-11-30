@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process'
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -107,11 +107,11 @@ async function resolveKernelBinary() {
   )
 }
 
-async function waitForKernel(kernelUrl) {
+async function waitForKernel(kernelUrl, localAuthEnvironment) {
   const deadline = Date.now() + 25_000
   let lastError = null
   while (Date.now() < deadline) {
-    const client = new LocalIpcClient(kernelUrl)
+    const client = new LocalIpcClient(kernelUrl, { localAuthEnvironment })
     try {
       await client.send(requests.listSessionsRequest())
       await client.close?.().catch(() => {})
@@ -297,30 +297,36 @@ async function main() {
   const marker = `CHARIOX_AGY_DRILL_${process.pid}_${Date.now()}`
 
   try {
+    const daemonEnv = {
+      ...process.env,
+      HOME: process.env.HOME,
+      CHARIOX_HOME: charioxHome,
+      CHARIOX_KERNEL_PORT: String(kernelPort),
+      CHARIOX_MCP_PORT: String(kernelPort + 1000),
+      CHARIOX_OPENCODE_PORT: String(kernelPort + 2000),
+      CHARIOX_CODEX_PORT: String(kernelPort + 2001),
+      CHARIOX_DAEMON_ID: `antigravity-drill-${process.pid}-${Date.now()}`,
+      CHARIOX_DAEMON_SOCKET: path.join(tempRoot, 'daemon.sock'),
+      CHARIOX_SESSION_HISTORY_DIR: path.join(tempRoot, 'history'),
+    }
     if (options.spawnDaemon) {
       const kernelBinary = await resolveKernelBinary()
       daemon = spawn(kernelBinary, [], {
         cwd: workspace,
-        env: {
-          ...process.env,
-          HOME: process.env.HOME,
-          CHARIOX_HOME: charioxHome,
-          CHARIOX_KERNEL_PORT: String(kernelPort),
-          CHARIOX_MCP_PORT: String(kernelPort + 1000),
-          CHARIOX_OPENCODE_PORT: String(kernelPort + 2000),
-          CHARIOX_CODEX_PORT: String(kernelPort + 2001),
-          CHARIOX_DAEMON_ID: `antigravity-drill-${process.pid}-${Date.now()}`,
-          CHARIOX_DAEMON_SOCKET: path.join(tempRoot, 'daemon.sock'),
-          CHARIOX_SESSION_HISTORY_DIR: path.join(tempRoot, 'history'),
-        },
+        env: daemonEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
       daemon.stdout.on('data', (chunk) => { daemonStdout = appendOutput(daemonStdout, chunk) })
       daemon.stderr.on('data', (chunk) => { daemonStderr = appendOutput(daemonStderr, chunk) })
     }
 
-    await waitForKernel(kernelUrl)
-    client = new LocalIpcClient(kernelUrl)
+    const clientAuthEnv = options.spawnDaemon ? daemonEnv : process.env
+    await waitForKernel(kernelUrl, clientAuthEnv)
+    client = new LocalIpcClient(kernelUrl, { localAuthEnvironment: clientAuthEnv })
+
+    // 0. Refresh default Antigravity account profile so machine login is discovered before broad catalog read
+    const authRefresh = await client.send(requests.getProviderAuthStatusRequest('antigravity', 'default'))
+    log('auth-status-initial', authRefresh)
 
     // 1. Dynamic Provider Catalog Discovery
     const catalogResponse = unwrap(
@@ -555,7 +561,7 @@ async function main() {
     }
 
     // 9. Permission / Approval Interaction Flow (permission_level = required)
-    if (options.scenario === 'permission') {
+    if (options.scenario === 'all' || options.scenario === 'permission') {
       const permSession = unwrap(
         await client.send(requests.createSessionRequest(workspace, worktree, undefined, {
           provider: 'antigravity',
@@ -593,7 +599,7 @@ async function main() {
         `Run a shell command \`echo ${permMarker} > "${permTarget}"\` and then reply with ONLY ${permMarker}.`,
         [],
       ))
-      let approvedInteractions = 0
+      const approvedInteractionIds = new Set()
       const deadline = Date.now() + options.timeoutMs
       let done = false
       while (Date.now() < deadline && !done) {
@@ -602,19 +608,27 @@ async function main() {
         const st = stateResp.SessionState?.session ?? stateResp.SessionStateLoaded?.session ?? null
         const interactions = st?.active_interactions ?? st?.pending_interactions ?? st?.runtime_interactions ?? []
         for (const interaction of interactions) {
-          if (interaction?.id && interaction?.status !== 'resolved') {
-            const choices = interaction.choices ?? interaction.options ?? []
-            const approveOption = choices.find((opt) => /allow|approve|once/i.test(String(opt.label ?? opt.id ?? '')))
-              ?? choices[0]
-            if (approveOption && requests.respondToInteractionRequest) {
-              await client.send(requests.respondToInteractionRequest(
-                permSession.id,
-                interaction.id,
-                approveOption.id ?? approveOption.value ?? 'allow',
-                null,
-              )).catch(() => {})
-              approvedInteractions += 1
+          if (
+            interaction?.id
+            && String(interaction.id).startsWith('antigravity-permission-')
+            && !approvedInteractionIds.has(interaction.id)
+          ) {
+            const choices = interaction.choices ?? []
+            const approveOption = choices.find((opt) => opt.id === 'allow_once')
+              ?? choices.find((opt) => /allow|approve|once/i.test(String(opt.label ?? opt.id ?? '')))
+            if (!approveOption?.id) {
+              throw new Error(`permission interaction ${interaction.id} had no approval choice: ${JSON.stringify(interaction)}`)
             }
+            const answerResp = await client.send(requests.respondToInteractionRequest(
+              permSession.id,
+              interaction.id,
+              approveOption.id,
+              null,
+            ))
+            if (answerResp?.Error || answerResp?.error) {
+              throw new Error(`failed to answer permission interaction ${interaction.id}: ${JSON.stringify(answerResp)}`)
+            }
+            approvedInteractionIds.add(interaction.id)
           }
         }
         const entries = await readSessionHistoryEntries(client, permSession.id, st)
@@ -628,7 +642,19 @@ async function main() {
       if (!done) {
         throw new Error(`permission scenario timed out waiting for ${permMarker}`)
       }
-      log('permission-verified', { permMarker, approvedInteractions })
+      if (approvedInteractionIds.size === 0) {
+        throw new Error('permission scenario completed without observing and approving an antigravity-permission-* interaction')
+      }
+      const createdText = (await readFile(permTarget, 'utf8')).trim()
+      if (!createdText.includes(permMarker)) {
+        throw new Error(`permission scenario target file ${permTarget} did not contain ${permMarker}: got ${JSON.stringify(createdText)}`)
+      }
+      log('permission-verified', {
+        permMarker,
+        approvedInteractions: approvedInteractionIds.size,
+        approvedInteractionIds: [...approvedInteractionIds],
+        permTarget,
+      })
     }
 
     // 10. Abort & Recovery

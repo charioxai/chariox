@@ -11,7 +11,9 @@ use crate::provider::RuntimeProviderRun;
 /// When a runtime MCP proxy URL and auth token are available, Chariox's runtime
 /// MCP server is exposed as an HTTP MCP server so the agent can call Chariox
 /// tools (workflows, memory, live sync) without spawning extra stdio bridges.
-pub(crate) fn antigravity_acp_mcp_servers(run: &RuntimeProviderRun) -> Result<Vec<Value>, DaemonError> {
+pub(crate) fn antigravity_acp_mcp_servers(
+    run: &RuntimeProviderRun,
+) -> Result<Vec<Value>, DaemonError> {
     let mut servers = Vec::new();
     let runtime_url = run.runtime_mcp_server_url();
     let runtime_token = run.runtime_mcp_auth_token();

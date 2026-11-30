@@ -511,7 +511,6 @@ fn provider_access(requirement: &serde_json::Value) -> Option<serde_json::Value>
         "codex" => ("platform_managed", "codex-official-v1"),
         "claude" | "claude-code" => ("platform_managed", "claude-official-v1"),
         "opencode" => ("platform_managed", "opencode-official-v1"),
-        "antigravity" => ("platform_managed", "antigravity-official-v1"),
         "dev-stub" => ("development_stub", "dev-stub-v1"),
         _ => ("unsupported", "unsupported-provider-v1"),
     };

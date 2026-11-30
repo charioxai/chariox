@@ -32,7 +32,8 @@ pub(super) fn default_provider_owner_user_id() -> String {
     DEFAULT_LOCAL_USER_ID.to_string()
 }
 
-const EXTERNAL_PROVIDER_SESSION_PROVIDERS: &[&str] = &["codex", "claude", "opencode", "antigravity"];
+const EXTERNAL_PROVIDER_SESSION_PROVIDERS: &[&str] =
+    &["codex", "claude", "opencode", "antigravity"];
 
 pub fn external_provider_session_providers() -> &'static [&'static str] {
     EXTERNAL_PROVIDER_SESSION_PROVIDERS
@@ -376,6 +377,9 @@ impl ProviderResumeState {
             operation.trim(),
         ) {
             ("codex", "codex_thread_resume" | "thread/resume") => {
+                Some(self.without_provider_session_id(provider))
+            }
+            ("antigravity", "antigravity_session_not_found") => {
                 Some(self.without_provider_session_id(provider))
             }
             ("opencode", "provider_stream/network_error") => {

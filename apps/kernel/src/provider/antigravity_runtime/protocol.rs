@@ -183,7 +183,10 @@ pub(super) fn supports_system_prompt_append(init_result: &Value) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn current_config_value(config_options: Option<&[Value]>, id_or_category: &str) -> Option<String> {
+pub(super) fn current_config_value(
+    config_options: Option<&[Value]>,
+    id_or_category: &str,
+) -> Option<String> {
     config_options?
         .iter()
         .find(|option| {

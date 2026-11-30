@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -8,10 +9,7 @@ use crate::provider::{
     ProviderPromptChunk, ProviderPromptSignalBatch, ProviderResumeState, ProviderRunTokenUsage,
     RuntimeProviderRun,
 };
-use crate::session::{
-    unix_epoch_ms, RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle,
-    RuntimeInteractionKind, RuntimeInteractionLevel,
-};
+use crate::session::{unix_epoch_ms, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 use crate::terminal::TerminalOutputKind;
 
 use super::protocol::{current_config_value, send_response};
@@ -33,6 +31,7 @@ pub(super) fn apply_antigravity_message(
     if let Some(id) = message.get("id").and_then(Value::as_u64) {
         if state.active_prompt_request_id == Some(id) {
             state.active_prompt_request_id = None;
+            state.cancel_requested_at = None;
             apply_prompt_response(state, &message, batch);
         }
         return Ok(());
@@ -85,9 +84,7 @@ fn apply_session_update(
                 if !text.is_empty() {
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderOutput,
-                        merge_key: Some(format!(
-                            "antigravity-output:{provider_run_id}:{turn_key}"
-                        )),
+                        merge_key: Some(format!("antigravity-output:{provider_run_id}:{turn_key}")),
                         bytes: text.into_bytes(),
                     });
                 }
@@ -261,19 +258,7 @@ fn resolve_permission_request(
 
     // Route through Chariox's kernel-owned RuntimeInteraction bridge when available.
     if let (Some(bridge), Some(agent_id)) = (native_interaction_bridge, run.agent_instance_id()) {
-        let title = tool_call
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                Some(if is_user_question {
-                    "Antigravity question".to_string()
-                } else {
-                    "Antigravity permission required".to_string()
-                })
-            });
+        let provider_title = tool_call.get("title").and_then(Value::as_str);
         let tool_name = tool_call
             .get("name")
             .and_then(Value::as_str)
@@ -283,83 +268,45 @@ fn resolve_permission_request(
             .or_else(|| tool_call.get("rawInput"))
             .and_then(|value| serde_json::to_string_pretty(value).ok())
             .unwrap_or_default();
-        let message = if is_user_question {
-            title
-                .clone()
-                .unwrap_or_else(|| "Choose an option to continue.".to_string())
-        } else if args_summary.is_empty() {
-            format!("Antigravity wants to run `{tool_name}`.")
+
+        let (choices, choice_to_option_id) =
+            build_antigravity_interaction_choices(options, is_user_question);
+
+        let origin = state
+            .native_approval_origin
+            .clone()
+            .or_else(|| bridge.capture_turn_origin(run.session_id(), agent_id, run.id()));
+        let interaction = if is_user_question {
+            crate::runtime::state::antigravity_native_question_card(
+                agent_id,
+                provider_title,
+                choices,
+                origin,
+            )
         } else {
-            let truncated = if args_summary.len() > 600 {
-                format!("{}...", &args_summary[..600])
-            } else {
-                args_summary
-            };
-            format!("Antigravity wants to run `{tool_name}`:\n{truncated}")
+            crate::runtime::state::antigravity_native_permission_card(
+                agent_id,
+                provider_title,
+                tool_name,
+                &args_summary,
+                choices,
+                origin,
+            )
         };
-
-        let choices = options
-            .iter()
-            .filter_map(|opt| {
-                let option_id = opt.get("optionId").and_then(Value::as_str)?.trim();
-                if option_id.is_empty() {
-                    return None;
-                }
-                let label = opt
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(option_id);
-                let style = match opt.get("kind").and_then(Value::as_str) {
-                    Some("allow_once") => Some(RuntimeInteractionChoiceStyle::Primary),
-                    Some("allow_always") => Some(RuntimeInteractionChoiceStyle::Secondary),
-                    Some("reject_once" | "reject_always") => {
-                        Some(RuntimeInteractionChoiceStyle::Danger)
-                    }
-                    _ => Some(RuntimeInteractionChoiceStyle::Secondary),
-                };
-                Some(RuntimeInteractionChoice::new(
-                    option_id,
-                    label,
-                    option_id,
-                    style,
-                ))
-            })
-            .collect::<Vec<_>>();
-
-        let origin = state.native_approval_origin.clone().or_else(|| {
-            bridge.capture_turn_origin(run.session_id(), agent_id, run.id())
-        });
-        let interaction = RuntimeInteraction::new(
-            format!("antigravity-permission-{}", unix_epoch_ms()),
-            agent_id,
-            RuntimeInteractionKind::Permission,
-            if is_user_question {
-                RuntimeInteractionLevel::Info
-            } else {
-                RuntimeInteractionLevel::Warning
-            },
-            title,
-            message,
-            choices,
-            None,
-            None,
-            None,
-        )
-        .with_native_origin(origin);
         let resolution = bridge.request_blocking(run.session_id(), interaction)?;
         if let Some(choice_id) = resolution
             .choice_id
             .as_deref()
             .filter(|id| !id.trim().is_empty())
         {
-            return Ok(json!({
-                "outcome": {
-                    "outcome": "selected",
-                    "optionId": choice_id,
-                }
-            }));
+            if let Some(option_id) = choice_to_option_id.get(choice_id) {
+                return Ok(json!({
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": option_id,
+                    }
+                }));
+            }
         }
         return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
     }
@@ -375,6 +322,63 @@ fn resolve_permission_request(
     } else {
         Ok(json!({ "outcome": { "outcome": "cancelled" } }))
     }
+}
+
+fn build_antigravity_interaction_choices(
+    options: &[Value],
+    is_user_question: bool,
+) -> (Vec<RuntimeInteractionChoice>, BTreeMap<String, String>) {
+    let mut choices = Vec::new();
+    let mut choice_to_option_id = BTreeMap::new();
+    for (index, opt) in options.iter().enumerate() {
+        let Some(option_id) = opt
+            .get("optionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let label = opt
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(option_id);
+        let kind = opt.get("kind").and_then(Value::as_str);
+        let style = match kind {
+            Some("allow_once") => Some(RuntimeInteractionChoiceStyle::Primary),
+            Some("allow_always") => Some(RuntimeInteractionChoiceStyle::Secondary),
+            Some("reject_once" | "reject_always") => Some(RuntimeInteractionChoiceStyle::Danger),
+            _ => Some(RuntimeInteractionChoiceStyle::Secondary),
+        };
+        let preferred_id = if is_user_question {
+            option_id.to_string()
+        } else {
+            match kind {
+                Some("allow_once") => "allow_once".to_string(),
+                Some("allow_always") => "allow_session".to_string(),
+                Some("reject_once") => "deny".to_string(),
+                Some("reject_always") => "deny_always".to_string(),
+                _ => option_id.to_string(),
+            }
+        };
+        let choice_id = if !choice_to_option_id.contains_key(&preferred_id) {
+            preferred_id
+        } else if !choice_to_option_id.contains_key(option_id) {
+            option_id.to_string()
+        } else {
+            format!("{preferred_id}-{index}")
+        };
+        choice_to_option_id.insert(choice_id.clone(), option_id.to_string());
+        choices.push(RuntimeInteractionChoice::new(
+            choice_id.clone(),
+            label,
+            choice_id,
+            style,
+        ));
+    }
+    (choices, choice_to_option_id)
 }
 
 fn find_option_id_by_kind<'a>(options: &'a [Value], kind: &str) -> Option<&'a str> {
