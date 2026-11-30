@@ -270,3 +270,103 @@ async fn job_summary_own_list_and_status_explain_memory_pressure_and_next_step()
     assert_eq!(list["waiting"][0]["job_id"], id, "{list}");
     assert_eq!(list["waiting"][0]["pressure"]["reason"], "memory");
 }
+
+/// Row 779: a job held for memory is told the room it was held from and what
+/// reserves it, with its own agent's jobs by id, in the sample that held it.
+#[tokio::test]
+async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it() {
+    use crate::runtime::process_resources::size;
+    let (state, run, task, workspace) = tests::fixture().await;
+    let driver = state.job_wake_driver.as_ref().unwrap();
+    let (caller, turn) = (&state, (&run, &task));
+    let job = move |command: serde_json::Value| async move {
+        caller
+            .dispatch_job_tool(Some(turn.0), "chariox.jobs.run", &command, turn.1)
+            .await
+    };
+    let own = job(serde_json::json!({"command":["/bin/sleep","30"],"needs":{"memory_gib":2}}))
+        .await
+        .unwrap();
+    let own = own["job_id"].as_str().unwrap().to_string();
+    let until = move |id: String, wanted: &'static str| async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while driver.read(&id).unwrap().state != wanted {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("job {id} never became {wanted}"));
+    };
+    until(own.clone(), "running").await;
+    // Another agent's started command reserving more than any host has.
+    let other = 1u64 << 50;
+    let busy = crate::runtime::process_resources::LaunchAdmission::default()
+        .reserve_with_memory(
+            "row779-other",
+            &["cat".into()],
+            workspace.path(),
+            true,
+            other,
+        )
+        .unwrap();
+    let held = job(serde_json::json!({"command":["/bin/true"],"needs":{"memory_gib":1}}))
+        .await
+        .unwrap();
+    let held = held["job_id"].as_str().unwrap().to_string();
+    until(held.clone(), "queued").await;
+    let status = state
+        .dispatch_job_tool(
+            None,
+            "chariox.jobs.status",
+            &serde_json::json!({"job_id":held}),
+            &task,
+        )
+        .await
+        .unwrap();
+    let list = state
+        .dispatch_job_tool(None, "chariox.jobs.list", &serde_json::json!({}), &task)
+        .await
+        .unwrap();
+    drop(busy);
+    for id in [&held, &own] {
+        state
+            .dispatch_job_tool(
+                None,
+                "chariox.jobs.cancel",
+                &serde_json::json!({"job_id":id}),
+                &task,
+            )
+            .await
+            .unwrap();
+    }
+    let action = status["next_action"].as_str().unwrap();
+    assert!(
+        action.starts_with("Held for memory: it needs 1 GB (its declared need) and 0 GB is free."),
+        "{action}"
+    );
+    assert!(action.contains("available above a"), "{action}");
+    assert!(action.contains("margin"), "{action}");
+    // The own job's reservation is its declared 2 GB less the little it uses.
+    assert!(
+        action.contains(&format!("by this agent's job {own}")),
+        "{action}"
+    );
+    assert!(
+        action.contains(&format!("{} by 1 other started command", size(other))),
+        "{action}"
+    );
+    assert!(action.ends_with(super::query::WAIT_ACTION), "{action}");
+    let waiting = list["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["job_id"] == held.as_str())
+        .unwrap_or_else(|| panic!("{list}"));
+    assert!(
+        waiting["next_action"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("by this agent's job {own}")),
+        "{list}"
+    );
+}

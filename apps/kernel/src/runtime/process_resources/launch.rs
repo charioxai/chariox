@@ -17,6 +17,88 @@ pub struct LaunchWait {
     pub free_bytes: u64,
 }
 
+/// One sample a launch was held for memory from: the pool's room and every
+/// reservation taken out of it, so the waiting job can be told what holds it.
+#[derive(Clone, Debug)]
+pub(crate) struct MemoryHold {
+    need: u64,
+    declared: u64,
+    free: u64,
+    /// The room before reservations, already less `margin`.
+    room: u64,
+    /// The host's available memory (or a limited ancestor cgroup) set `room`,
+    /// not the pool's ceiling.
+    host_bound: bool,
+    ceiling: u64,
+    margin: u64,
+    /// Predicted growth of admitted commands beyond their launch reservations.
+    growth: u64,
+    /// What each started launch still reserves beyond what it uses, by launch id.
+    launches: Vec<(String, u64)>,
+}
+
+impl MemoryHold {
+    /// The hold in words, naming the waiting job's agent's own launches by
+    /// `own` (launch id to job id) and summing everyone else's.
+    pub(crate) fn describe(&self, own: &std::collections::BTreeMap<String, String>) -> String {
+        use super::waits::size;
+        let why = if self.declared >= self.need {
+            "its declared need"
+        } else {
+            "what its last run peaked at"
+        };
+        let pool = if self.host_bound {
+            format!(
+                "The host has {} available above a {} margin (MemAvailable, or a limited ancestor cgroup's headroom where lower)",
+                size(self.room),
+                size(self.margin)
+            )
+        } else {
+            format!(
+                "The pool has {} left of its {} ceiling after a {} margin and what its commands hold",
+                size(self.room),
+                size(self.ceiling),
+                size(self.margin)
+            )
+        };
+        let mut deductions = Vec::new();
+        let mut others = (0usize, 0u64);
+        for (id, bytes) in &self.launches {
+            match own.get(id) {
+                Some(job) => deductions.push(format!("{} by this agent's job {job}", size(*bytes))),
+                None => others = (others.0 + 1, others.1.saturating_add(*bytes)),
+            }
+        }
+        if others.0 > 0 {
+            deductions.push(format!(
+                "{} by {} other started command{}",
+                size(others.1),
+                others.0,
+                if others.0 == 1 { "" } else { "s" }
+            ));
+        }
+        if self.growth > 0 {
+            deductions.push(format!(
+                "{} for the predicted growth of running commands",
+                size(self.growth)
+            ));
+        }
+        let deductions = if deductions.is_empty() {
+            "; nothing is reserved out of it.".to_string()
+        } else {
+            format!(
+                "; reserved out of it, for needs not yet in use: {}.",
+                deductions.join(", ")
+            )
+        };
+        format!(
+            "Held for memory: it needs {} ({why}) and {} is free. {pool}{deductions}",
+            size(self.need),
+            size(self.free),
+        )
+    }
+}
+
 pub(super) struct Reservation {
     pub(super) memory: u64,
     /// Predicted writes not yet consumed by this domain.
@@ -201,6 +283,25 @@ impl LaunchAdmission {
             .is_err()
     }
 
+    /// The sample that holds launch `id` for memory, while it waits.
+    pub(crate) fn memory_hold(&self, id: &str) -> Option<MemoryHold> {
+        self.0
+            .launch_waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    /// Launch `id` ended without starting: nothing of its hold stays.
+    pub(crate) fn forget(&self, id: &str) {
+        self.0
+            .launch_waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
     pub(crate) fn is_heavy(&self, argv: &[String], cwd: &Path) -> bool {
         let seen = admission::seen_argv(0, argv, Some(cwd.to_path_buf()));
         self.0
@@ -287,12 +388,33 @@ impl LaunchAdmission {
                 && (minimum_memory > 0 || heavy_known || pool.memory_emergency())
                 && memory > free
             {
+                let hold = MemoryHold {
+                    need: memory,
+                    declared: minimum_memory,
+                    free,
+                    room: room.memory,
+                    host_bound: room.host_bound,
+                    ceiling: pool.ceiling,
+                    margin: pool.margin,
+                    growth: reserved,
+                    launches: launch_memory
+                        .iter()
+                        .filter(|(_, bytes)| **bytes > 0)
+                        .map(|(id, bytes)| (id.clone(), *bytes))
+                        .collect(),
+                };
+                let launch_reserved = hold
+                    .launches
+                    .iter()
+                    .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+                let reserving = hold.launches.len();
                 let first = decides
                     && pool
                         .launch_waiting
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(id.to_string());
+                        .insert(id.to_string(), hold)
+                        .is_none();
                 if first {
                     crate::logging::info_with_fields(
                         "process_resources.admission",
@@ -312,6 +434,10 @@ impl LaunchAdmission {
                             "command": admission::display(argv).chars().take(200).collect::<String>(),
                             "need_bytes": memory, "free_bytes": free,
                             "declared_bytes": minimum_memory,
+                            "room_bytes": room.memory, "host_bound": room.host_bound,
+                            "growth_reserved_bytes": reserved,
+                            "launch_reserved_bytes": launch_reserved,
+                            "reserving_launches": reserving,
                         }),
                     );
                 }
@@ -343,6 +469,7 @@ impl LaunchAdmission {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(id)
+                    .is_some()
             {
                 crate::logging::info_with_fields(
                     "process_resources.admission",

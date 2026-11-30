@@ -493,6 +493,14 @@ impl RoomExecService {
         Ok(exec_id)
     }
 
+    /// The sample that holds a queued command for memory, while it waits.
+    pub(crate) fn memory_hold(
+        &self,
+        exec_id: &str,
+    ) -> Option<crate::runtime::process_resources::MemoryHold> {
+        self.inner.admission.memory_hold(exec_id)
+    }
+
     pub fn list(&self, session_id: &str) -> Vec<ExecSummary> {
         self.inner
             .records
@@ -819,6 +827,7 @@ impl RoomExecService {
     }
 
     fn finish(&self, record: &Record, outcome: ExecOutcome) {
+        self.inner.admission.forget(&record.intent.exec_id);
         let mut output = record.output.lock().expect("exec output poisoned");
         output.outcome = Some(outcome);
         *record.state.lock().expect("exec state poisoned") = ExecState::Finished;
