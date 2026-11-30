@@ -143,7 +143,7 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_tasks_room ON agent_tasks(room_id,agent_id);
     CREATE UNIQUE INDEX IF NOT EXISTS agent_task_turn ON agent_tasks(room_id,agent_id,prompt_id);
     CREATE TABLE IF NOT EXISTS agent_progress_receipts(task_id TEXT NOT NULL,receipt_id TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL,PRIMARY KEY(task_id,receipt_id));
-    CREATE TABLE IF NOT EXISTS agent_delegation_messages(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_delegation_messages(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,prompt_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_reply_turns(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,started_by_request INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS agent_reply_turns_by_task ON agent_reply_turns(task_id);
     CREATE TABLE IF NOT EXISTS agent_reply_turn_outcomes(sequence INTEGER PRIMARY KEY,success INTEGER NOT NULL,public_answer TEXT NOT NULL);
@@ -173,6 +173,20 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     if !columns.iter().any(|c| c == "public_answer") {
         db.execute_batch("ALTER TABLE agent_source_occurrences ADD COLUMN public_answer TEXT")
             .map_err(sql)?;
+    }
+    let columns: Vec<String> = db
+        .prepare("PRAGMA table_info(agent_delegation_messages)")
+        .map_err(sql)?
+        .query_map([], |r| r.get(1))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    // A message the turn sent answers only a request that same turn read.
+    if !columns.iter().any(|c| c == "prompt_id") {
+        db.execute_batch(
+            "ALTER TABLE agent_delegation_messages ADD COLUMN prompt_id TEXT NOT NULL DEFAULT ''",
+        )
+        .map_err(sql)?;
     }
     index_task_lookups(db)?;
     outside::initialize(db)?;
@@ -2134,7 +2148,10 @@ pub(crate) fn end_failed_turn(
     task: &AgentTaskExecution,
     reason: String,
 ) -> Result<Option<AgentTaskExecution>, DaemonError> {
-    if task.state != ExecutionState::Working {
+    if !matches!(
+        task.state,
+        ExecutionState::Working | ExecutionState::Blocked
+    ) {
         return Ok(None);
     }
     let Outcome::Task(ended) = store.agent_lifecycle(Operation::EndFailedTurn {
@@ -2145,7 +2162,7 @@ pub(crate) fn end_failed_turn(
     else {
         unreachable!()
     };
-    Ok(Some(ended))
+    Ok((task.state == ExecutionState::Working).then_some(ended))
 }
 
 /// MP-08/MP-09/MP-10/MP-11: client-visible text for an exact delivery receipt.

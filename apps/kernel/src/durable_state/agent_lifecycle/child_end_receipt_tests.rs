@@ -23,8 +23,8 @@ fn child_end_recovery_returns_only_undelivered_delegation_results() {
                   (5,'room','parent','child','task-terminal-agent-event-child-1','{\"state\":\"pending\"}'),
                   (6,'room','parent','child','child-finished-agent-event-child-2','{}'),
                   (7,'room','parent','child','task-terminal-agent-event-child-3','{\"state\":\"handled\"}');
-         INSERT INTO agent_delegation_messages(sequence,task_id)
-           VALUES (1,'parent-task'),(2,'parent-task'),(3,'parent-task'),(4,'parent-task');
+         INSERT INTO agent_delegation_messages(sequence,task_id,prompt_id)
+           VALUES (1,'parent-task','p'),(2,'parent-task','p'),(3,'parent-task','p'),(4,'parent-task','p');
          INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer)
            SELECT room_id,task_id,'task-terminal-' || task_id,1,
                   json_object('answer',prompt_id) FROM agent_tasks WHERE agent_id='child';

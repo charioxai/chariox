@@ -237,29 +237,33 @@ pub(super) fn reconcile_event(tx: &Transaction<'_>, event: &InboxEvent) -> Resul
             Some(answer),
         );
     }
-    let proof: Option<(String, bool, bool, Option<String>)> = tx.query_row(
-        "SELECT l.task_id,l.started_by_request,o.success,o.public_answer FROM agent_reply_turns l JOIN agent_source_occurrences o ON o.source_id=l.task_id AND o.room_id=?2 WHERE l.sequence=?1 AND o.occurrence_id='task-terminal-'||l.task_id",
+    // A task that ended with a turn still running was ended in that turn, its last one.
+    let proof: Option<(String, Option<String>, bool, bool, Option<String>)> = tx.query_row(
+        "SELECT l.task_id,t.prompt_id,l.started_by_request,o.success,o.public_answer FROM agent_reply_turns l JOIN agent_source_occurrences o ON o.source_id=l.task_id AND o.room_id=?2 LEFT JOIN agent_tasks t ON t.task_id=l.task_id WHERE l.sequence=?1 AND o.occurrence_id='task-terminal-'||l.task_id",
         params![sql_integer(event.sequence)?,event.room_id],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
     ).optional().map_err(sql)?;
-    let Some((task, started_by_request, turn_succeeded, answer)) = proof else {
+    let Some((task, prompt, started_by_request, turn_succeeded, answer)) = proof else {
         return Ok(());
     };
     let (success, answer) = if started_by_request && turn_succeeded {
         (true, answer.map(|value| decode(&value)).transpose()?)
     } else {
-        let (success, answer) = read_turn_answer(tx, event, &task, turn_succeeded)?;
+        let (success, answer) =
+            read_turn_answer(tx, event, &task, prompt.as_deref(), turn_succeeded)?;
         (success, Some(answer))
     };
     settle_request(tx, event, crate::session::unix_epoch_ms(), success, answer)
 }
 
-/// A provider turn of `task` ended, whether its task finished, parked or failed: each request
-/// read or steered into it settles now, so a parked task never leaves its asker waiting.
+/// The provider turn `prompt` of `task` ended, whether its task finished, parked, continued or
+/// failed: each request read or steered into it settles now, so its asker never waits on later
+/// work of the task.
 pub(super) fn turn_ended(
     tx: &Transaction<'_>,
     room: &str,
     task: &str,
+    prompt: &str,
     succeeded: bool,
 ) -> Result<(), DaemonError> {
     let mut query = tx.prepare(
@@ -277,7 +281,7 @@ pub(super) fn turn_ended(
         let sequence = u64::try_from(sequence).map_err(|_| error("corrupt reply sequence"))?;
         let event = get_event(tx, room, &recipient, sequence)?;
         if reached_recipient(tx, &event)? {
-            let (success, answer) = read_turn_answer(tx, &event, task, succeeded)?;
+            let (success, answer) = read_turn_answer(tx, &event, task, Some(prompt), succeeded)?;
             settle_request(
                 tx,
                 &event,
@@ -288,7 +292,7 @@ pub(super) fn turn_ended(
         } else if matches!(event.state.as_str(), "submitting" | "uncertain") {
             // The turn may have read a steer whose receipt is still on its way; the receipt
             // settles the request with this turn's outcome, since the parked task never ends.
-            let (success, answer) = read_turn_answer(tx, &event, task, succeeded)?;
+            let (success, answer) = read_turn_answer(tx, &event, task, Some(prompt), succeeded)?;
             tx.execute(
                 "INSERT INTO agent_reply_turn_outcomes VALUES(?1,?2,?3) ON CONFLICT(sequence) DO NOTHING",
                 params![sql_integer(sequence)?, success, encode(&answer)?],
@@ -339,12 +343,14 @@ fn reached_recipient(tx: &Transaction<'_>, event: &InboxEvent) -> Result<bool, D
     .map_err(sql)
 }
 
-/// The outcome of a request answered by a turn it did not start. The turn's final answer belongs
-/// to its own work; only a message it sent the asker answers the request.
+/// The outcome of a request answered by turn `prompt` of `task`, a turn the request did not start.
+/// The turn's final answer belongs to its own work; only a message it sent the asker answers the
+/// request.
 fn read_turn_answer(
     tx: &Transaction<'_>,
     event: &InboxEvent,
     task: &str,
+    prompt: Option<&str>,
     succeeded: bool,
 ) -> Result<(bool, serde_json::Value), DaemonError> {
     if !succeeded {
@@ -353,17 +359,22 @@ fn read_turn_answer(
             DelegateGoneReason::SourceLost.answer(&event.agent_id),
         ));
     }
-    Ok(match message_to_asker(tx, event, task)? {
+    let message = match prompt {
+        Some(prompt) => message_to_asker(tx, event, task, prompt)?,
+        None => None,
+    };
+    Ok(match message {
         Some(answer) => (true, answer),
         None => (false, ReplyOutcome::no_answer(&event.agent_id)),
     })
 }
 
-/// The last message `task` sent the asker after the request, as its public answer.
+/// The last message turn `prompt` of `task` sent the asker after the request, as its public answer.
 fn message_to_asker(
     tx: &Transaction<'_>,
     request: &InboxEvent,
     task: &str,
+    prompt: &str,
 ) -> Result<Option<serde_json::Value>, DaemonError> {
     let asker_room = request.payload["sender_room_id"]
         .as_str()
@@ -371,7 +382,7 @@ fn message_to_asker(
     let text: Option<String> = tx
         .query_row(
             "SELECT json_extract(i.payload,'$.payload.message') FROM agent_delegation_messages m JOIN agent_inbox i ON i.sequence=m.sequence
-             WHERE m.task_id=?1 AND i.sequence>?2 AND i.room_id=?3 AND i.agent_id=?4 AND i.source_id=?5
+             WHERE m.task_id=?1 AND m.prompt_id=?6 AND i.sequence>?2 AND i.room_id=?3 AND i.agent_id=?4 AND i.source_id=?5
              AND json_extract(i.payload,'$.kind')='message'
              AND json_extract(i.payload,'$.payload.message') IS NOT NULL
              ORDER BY i.sequence DESC LIMIT 1",
@@ -380,7 +391,8 @@ fn message_to_asker(
                 sql_integer(request.sequence)?,
                 asker_room,
                 request.source_id,
-                request.agent_id
+                request.agent_id,
+                prompt
             ],
             |row| row.get(0),
         )
