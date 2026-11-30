@@ -523,12 +523,7 @@ impl KernelRuntimeOwnedState {
         let _reload_admission = match crate::hot_reload::admit_provider_work() {
             Ok(admission) => admission,
             Err(_) => {
-                crate::hot_reload::hold_for_reload(crate::hot_reload::HeldForReload {
-                    session_id: session_id.to_string(),
-                    agent_id: agent_id.to_string(),
-                    refused_prompt_id: None,
-                });
-                return self.finalize_local_completion_without_queued_advance(
+                let completion = self.finalize_local_completion_without_queued_advance(
                     session_id,
                     agent_id,
                     completed,
@@ -539,6 +534,13 @@ impl KernelRuntimeOwnedState {
                         cause: "a planned reload is handing the kernel over",
                     },
                 );
+                // After the settlement: a reload that opened admission meanwhile starts it now.
+                crate::hot_reload::hold_for_reload(crate::hot_reload::HeldForReload {
+                    session_id: session_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    refused_prompt_id: None,
+                });
+                return completion;
             }
         };
         let _admission = match self.begin_managed_activity_admission() {
