@@ -1211,6 +1211,10 @@ impl AgentService {
         self.store.get_by_session(session_id)
     }
 
+    pub(crate) fn get_session_sub_agents(&self, session_id: &str) -> Vec<AgentInstance> {
+        self.store.sub_agents_of_session(session_id)
+    }
+
     /// The edge change of `SetAgentParent`; the caller has checked who may place the agent.
     pub(crate) fn set_parent_agent(
         &mut self,

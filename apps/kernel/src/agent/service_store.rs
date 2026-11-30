@@ -671,6 +671,11 @@ impl AgentServiceStore {
         self.read().get_session_agents(session_id)
     }
 
+    /// The sub-agents, in any Room, of the agents of `session_id`.
+    pub(crate) fn get_session_sub_agents(&self, session_id: &str) -> Vec<AgentInstance> {
+        self.read().get_session_sub_agents(session_id)
+    }
+
     pub fn list_agents(&self) -> Vec<AgentInstance> {
         self.read().list_agents()
     }
