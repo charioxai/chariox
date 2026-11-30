@@ -652,9 +652,18 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             owner,
             revision,
         } => cancel_task(tx, &task, &owner, revision, true),
-        Operation::LiftOwnerStop { task, revision } => {
+        Operation::HandOverOwnerStop { task, revision } => {
             let mut stopped = load(tx, &task)?;
             if stopped.revision == revision && stopped.stopped_by_owner() {
+                stopped.reason = HANDING_OVER_REASON.into();
+                stopped.revision += 1;
+                save(tx, &stopped)?;
+            }
+            Ok(Outcome::Task(stopped))
+        }
+        Operation::LiftOwnerStop { task, revision } => {
+            let mut stopped = load(tx, &task)?;
+            if stopped.revision == revision && stopped.handing_over() {
                 stopped.reason = HANDED_OVER_REASON.into();
                 stopped.revision += 1;
                 save(tx, &stopped)?;
@@ -908,6 +917,9 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
 pub(super) const OWNER_CANCELLED_REASON: &str = "Stopped by you";
 /// An agent's cancel ends the turn; the agent stays reachable, so this is not `stopped_by_owner`.
 pub(super) const AGENT_CANCELLED_REASON: &str = "Stopped by an agent";
+/// The owner's Stop ended this task, and the agent is moving to a new parent: it stays stopped
+/// until the moved team runs within the new parent's limits.
+pub(super) const HANDING_OVER_REASON: &str = "Stopped by you, moving to a new parent";
 /// The owner's Stop ended this task, and the agent then got a new parent: it is reachable again.
 pub(super) const HANDED_OVER_REASON: &str = "Stopped by you, then given a new parent";
 fn cancel_task(

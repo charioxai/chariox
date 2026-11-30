@@ -1164,3 +1164,112 @@ async fn a_metaagent_event_during_a_turn_never_ends_it_for_a_changed_limit() {
     );
     assert_eq!(tree.next_turn(&claude_like), OPEN);
 }
+
+/// Row 363: the parent edge is saved before the worker hears the moved team's new limits, so a
+/// move whose worker update fails is placed again. That retry finds the agent under the new
+/// parent already, and still hands the owner-stopped agent over: its held message runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_move_of_a_stopped_agent_runs_its_held_message_once_the_worker_applies_it() {
+    use crate::durable_state::agent_lifecycle::{AgentTaskExecution, Operation, Outcome};
+    let mut tree = leased_tree(Mode::Build, Level::Yolo).await;
+    let (room, high, low) = (tree.room.clone(), tree.high.clone(), tree.low.clone());
+    let store = tree.runtime.owned.durable_state_store.clone();
+    let Outcome::Task(stopped) = store
+        .agent_lifecycle(Operation::Begin {
+            owner: USER.into(),
+            room: room.clone(),
+            agent: high.clone(),
+            prompt: "stopped-turn".into(),
+            run: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("begin returns the task");
+    };
+    store
+        .agent_lifecycle(Operation::CancelTask {
+            task: stopped.task_id.clone(),
+            owner: USER.into(),
+            revision: stopped.revision,
+        })
+        .unwrap();
+    let mut message = crate::durable_state::agent_lifecycle::occurrence(
+        &room,
+        &high,
+        "old-parent",
+        "held-urgent",
+        "message",
+        serde_json::json!({"message": "carry on"}),
+    );
+    message.urgent = true;
+    let Outcome::Event(held) = store.agent_lifecycle(Operation::Occur(message)).unwrap() else {
+        panic!("event");
+    };
+    let state = || {
+        let stopped = store
+            .agent_tasks(Some(&room), Some(&high))
+            .unwrap()
+            .last()
+            .is_some_and(AgentTaskExecution::stopped_by_owner);
+        let delivered = store
+            .agent_inbox(&room, &high, 0)
+            .unwrap()
+            .into_iter()
+            .any(|e| e.sequence == held.sequence && e.prompt_id.is_some());
+        (stopped, delivered)
+    };
+
+    // The worker is unreachable: the edge is saved, the limits are not applied.
+    let placement = tokio::spawn({
+        let runtime = tree.runtime.clone();
+        let request = crate::local::SetAgentParentRequest {
+            session_id: room.clone(),
+            agent_id: high.clone(),
+            parent_agent_id: Some(low.clone()),
+        };
+        async move { runtime.set_agent_parent(USER, None, request).await }
+    });
+    let (request_id, ..) = tree.next_request().await;
+    crate::transport::relay_client::resolve_pending_peer_error_for_test(
+        &tree.relay_state,
+        request_id,
+        WORKER_ID.to_string(),
+        chariox_relay::protocol::RelayError {
+            code: "peer_unavailable".to_string(),
+            message: "the worker is offline".to_string(),
+            retryable: true,
+        },
+    )
+    .await;
+    assert!(
+        placement.await.unwrap().is_err(),
+        "the worker did not apply the limits"
+    );
+    assert_eq!(
+        tree.runtime
+            .owned
+            .agent_store
+            .get_agent(&high)
+            .unwrap()
+            .parent_agent_id(),
+        Some(low.as_str())
+    );
+    assert_eq!(
+        state(),
+        (true, false),
+        "held until the new limits are applied"
+    );
+
+    // The worker is back: the kernel forgot its key at the failure and finds it again.
+    tree.relay_state
+        .write()
+        .await
+        .remember_peer_public_key(WORKER_ID, tree.worker.relay_public_key.clone());
+    tree.place(&high, &low).await;
+    assert_eq!(
+        state(),
+        (false, true),
+        "the retried move finishes the handover: the held message runs"
+    );
+}
