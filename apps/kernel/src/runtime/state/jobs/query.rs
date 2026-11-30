@@ -1,5 +1,7 @@
 //! Read-only job discovery for the authenticated agent, without command or sudo authority.
 use super::*;
+use crate::runtime::process_resources::WaitReason;
+use std::collections::BTreeMap;
 
 pub(super) const WAIT_ACTION: &str = "Wait for memory or disk pressure to clear; queued work starts automatically. To release your own running work, use chariox.jobs.list, then chariox.jobs.cancel with that job_id.";
 
@@ -11,16 +13,33 @@ impl KernelRuntimeState {
             .into_iter()
             .filter(|job| job.agent_id == task.agent_id)
             .collect();
-        let waiting: Vec<_> = self.queued_job_processes_for(&task.room_id, Some(&task.agent_id))
-            .into_iter().filter_map(|process| match process.state {
-                SessionProcessState::Held(pressure) => {
-                    let next_action = self.wait_action(&task.room_id, &task.agent_id, &process.process.process_id);
-                    Some(serde_json::json!({
-                        "job_id": process.process.process_id, "pressure": pressure, "next_action": next_action
-                    }))
-                }
+        let held: Vec<_> = self
+            .queued_job_processes_for(&task.room_id, Some(&task.agent_id))
+            .into_iter()
+            .filter_map(|process| match process.state {
+                SessionProcessState::Held(pressure) => Some((process.process.process_id, pressure)),
                 _ => None,
-            }).collect();
+            })
+            .collect();
+        // Read once for every held row, and only when one waits for memory.
+        let own = held
+            .iter()
+            .any(|(_, pressure)| pressure.reason == WaitReason::Memory)
+            .then(|| self.live_job_execs(&task.room_id, &task.agent_id))
+            .unwrap_or_default();
+        let waiting: Vec<_> = held
+            .into_iter()
+            .map(|(job_id, pressure)| {
+                let exec = own
+                    .iter()
+                    .find(|(_, job)| **job == job_id)
+                    .map(|(exec, _)| exec.as_str());
+                let next_action = self.wait_action(exec, pressure.reason, &own);
+                serde_json::json!({
+                    "job_id": job_id, "pressure": pressure, "next_action": next_action
+                })
+            })
+            .collect();
         serde_json::json!({
             "jobs": jobs,
             "waiting": waiting,
@@ -58,9 +77,14 @@ impl KernelRuntimeState {
         } else {
             None
         };
-        let action = wait
-            .as_ref()
-            .map(|_| self.wait_action(&record.room_id, &record.agent_id, &record.job_id));
+        let action = wait.as_ref().map(|wait| {
+            let own = if wait.reason == WaitReason::Memory {
+                self.live_job_execs(&record.room_id, &record.agent_id)
+            } else {
+                Default::default()
+            };
+            self.wait_action(record.exec_id.as_deref(), wait.reason, &own)
+        });
         let limit = self.limit_cancellation(&record);
         let mut value = public_record(record)?;
         if let Some(tail) = live_output {
@@ -77,27 +101,39 @@ impl KernelRuntimeState {
         Ok(value)
     }
 
-    /// What a queued job's agent reads: the sample that holds it for memory,
-    /// with what reserves the room (its agent's own jobs by id), then what to do.
-    fn wait_action(&self, room: &str, agent: &str, job_id: &str) -> String {
+    /// What a queued job's agent reads: while memory holds its `exec`, the sample that holds it
+    /// with what reserves the room (`own`: its agent's live jobs by exec), then what to do.
+    fn wait_action(
+        &self,
+        exec: Option<&str>,
+        reason: WaitReason,
+        own: &BTreeMap<String, String>,
+    ) -> String {
+        let hold = exec
+            .filter(|_| reason == WaitReason::Memory)
+            .and_then(|exec| self.owned.room_execs.memory_hold(exec));
+        match hold {
+            Some(hold) => format!("{} {WAIT_ACTION}", hold.describe(own)),
+            None => WAIT_ACTION.into(),
+        }
+    }
+
+    /// The agent's queued and running jobs by the exec that runs them. A finished job holds no
+    /// launch, and its record carries its result, so it is never opened here.
+    fn live_job_execs(&self, room: &str, agent: &str) -> BTreeMap<String, String> {
         let Some(driver) = &self.job_wake_driver else {
-            return WAIT_ACTION.into();
+            return BTreeMap::new();
         };
-        let Some(hold) = driver
-            .read(job_id)
-            .ok()
-            .and_then(|record| record.exec_id)
-            .and_then(|exec| self.owned.room_execs.memory_hold(&exec))
-        else {
-            return WAIT_ACTION.into();
-        };
-        let own = self
-            .session_jobs(room)
+        self.session_jobs(room)
             .into_iter()
-            .filter(|job| job.agent_id == agent)
+            .filter(|job| {
+                job.agent_id == agent
+                    && job.result.is_none()
+                    && job.state != "finished"
+                    && job.read_error.is_none()
+            })
             .filter_map(|job| Some((driver.read(&job.job_id).ok()?.exec_id?, job.job_id)))
-            .collect();
-        format!("{} {WAIT_ACTION}", hold.describe(&own))
+            .collect()
     }
 
     /// TL6: a job cancelled because its agent's time limit ended says so, and when, for the parent

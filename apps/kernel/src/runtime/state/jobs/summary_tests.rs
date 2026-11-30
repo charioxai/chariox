@@ -298,6 +298,17 @@ async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it(
         .unwrap_or_else(|_| panic!("job {id} never became {wanted}"));
     };
     until(own.clone(), "running").await;
+    // A finished job of the same agent whose saved body claims the running job's
+    // exec: naming reservations reads only live jobs, never a finished result body.
+    let done = job(serde_json::json!({"command":["/bin/true"]}))
+        .await
+        .unwrap();
+    let done = done["job_id"].as_str().unwrap().to_string();
+    until(done.clone(), "finished").await;
+    let mut stale = driver.read(&done).unwrap();
+    assert!(stale.result.is_some());
+    stale.exec_id = driver.read(&own).unwrap().exec_id;
+    driver.save(&stale).unwrap();
     // Another agent's started command reserving more than any host has.
     let other = 1u64 << 50;
     let busy = crate::runtime::process_resources::LaunchAdmission::default()
