@@ -568,10 +568,12 @@ for line in sys.stdin:
             sys.exit(1)
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
     elif method == "session/new":
-        # Confirm model only (or model + mode) so effort/mode setters are exercised without model failure.
+        # Confirm model only (or model + mode / effort) so setters are exercised deterministically.
         opts = [{{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[]}}]
         if os.environ.get("CONFIRM_DEFAULT_MODE") == "1":
             opts.append({{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[]}})
+        if os.environ.get("CONFIRM_HIGH_EFFORT") == "1":
+            opts.append({{"id":"thought_level","category":"thought_level","type":"select","currentValue":"high","options":[]}})
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"sessionId":"ag-confirm-1","configOptions":opts}}}})
     elif method == "session/resume":
         sid = msg["params"]["sessionId"]
@@ -580,8 +582,16 @@ for line in sys.stdin:
             opts.append({{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[]}})
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"sessionId":sid,"configOptions":opts}}}})
     elif method == "session/set_config_option":
-        # Return success with empty configOptions (omitting confirmation).
-        send({{"jsonrpc":"2.0","id":req_id,"result":{{"configOptions":[]}}}})
+        if os.environ.get("MODE_DOWNGRADES_EFFORT") == "1" and msg["params"].get("configId") == "mode":
+            # Confirm Plan mode while silently downgrading earlier thought_level from high to low.
+            send({{"jsonrpc":"2.0","id":req_id,"result":{{"configOptions":[
+                {{"id":"model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[]}},
+                {{"id":"thought_level","category":"thought_level","type":"select","currentValue":"low","options":[]}},
+                {{"id":"mode","category":"mode","type":"select","currentValue":msg["params"]["value"],"options":[]}}
+            ]}}}})
+        else:
+            # Return success with empty configOptions (omitting confirmation).
+            send({{"jsonrpc":"2.0","id":req_id,"result":{{"configOptions":[]}}}})
     elif method == "session/prompt":
         send({{"jsonrpc":"2.0","id":req_id,"result":{{"stopReason":"end_turn"}}}})
 "#,
@@ -641,7 +651,7 @@ for line in sys.stdin:
             "default",
             "gemini-4-neon",
         )
-        .with_variant("high")
+        .with_variant(Some("high".to_string()))
         .with_working_directory(std::env::temp_dir())
         .with_execution_mode(AgentExecutionMode::Build);
         let effort_run = RuntimeProviderRun::new(
@@ -661,6 +671,35 @@ for line in sys.stdin:
             .to_string()
             .contains("omitted confirmation for requested reasoning effort"));
         assert!(binding.state.active_variant.is_none());
+        drop(binding);
+
+        // 2b. Final confirmation check: setting Plan mode must fail if response downgrades earlier effort.
+        let plan_high_req = LaunchProviderRequest::new(
+            "session-1",
+            "antigravity",
+            "antigravity",
+            "default",
+            "gemini-4-neon",
+        )
+        .with_variant(Some("high".to_string()))
+        .with_working_directory(std::env::temp_dir())
+        .with_execution_mode(AgentExecutionMode::Plan);
+        let plan_high_run = RuntimeProviderRun::new(
+            "run-ag-mode-downgrades-effort",
+            &plan_high_req,
+            make_launch(&[
+                ("CONFIRM_HIGH_EFFORT", "1"),
+                ("MODE_DOWNGRADES_EFFORT", "1"),
+            ]),
+        );
+        let mut binding = initialize_antigravity_runtime(&plan_high_run).expect("init plan+high");
+        let err = submit_antigravity_prompt(&plan_high_run, &mut binding.state, &env)
+            .expect_err("mode setter downgrading earlier effort confirmation must fail submission");
+        assert!(err
+            .to_string()
+            .contains("final session state did not retain requested reasoning effort"));
+        assert_eq!(binding.state.active_variant.as_deref(), Some("low"));
+        assert!(binding.state.active_prompt_request_id.is_none());
         drop(binding);
 
         // 3. Resumed setup after restart: old child's confirmed Plan mode must be cleared on restart.
@@ -710,7 +749,19 @@ for line in sys.stdin:
         binding.state.program = "/nonexistent/chariox-missing-antigravity-bin".to_string();
         let spawn_err = submit_antigravity_prompt(&resume_run, &mut binding.state, &env)
             .expect_err("missing binary should fail spawn");
-        assert!(spawn_err.to_string().contains("failed to spawn"));
+        assert!(
+            matches!(
+                spawn_err,
+                crate::error::DaemonError::LocalTransport {
+                    operation: "restart_antigravity_child",
+                    ..
+                }
+            ),
+            "expected LocalTransport restart_antigravity_child, got {spawn_err:?}"
+        );
+        assert!(spawn_err
+            .to_string()
+            .contains("failed to start Antigravity ACP"));
         assert!(binding.state.session_id.is_none());
         assert!(binding.state.active_mode.is_none());
         assert_eq!(

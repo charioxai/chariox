@@ -605,10 +605,14 @@ fn sync_antigravity_session_config(
         return Ok(());
     };
 
-    if let Some(desired_model) = normalize_antigravity_model(run.model()) {
-        if state.active_model.as_deref() != Some(desired_model.as_str()) {
+    let desired_model = normalize_antigravity_model(run.model());
+    let desired_variant = normalize_antigravity_variant(run.variant());
+    let desired_mode = antigravity_mode_for_execution_mode(run.execution_mode());
+
+    if let Some(desired_model) = desired_model.as_deref() {
+        if state.active_model.as_deref() != Some(desired_model) {
             let confirmed =
-                set_config_option(run.id(), state, &session_id, "model", &desired_model)?;
+                set_config_option(run.id(), state, &session_id, "model", desired_model)?;
             let effective = confirmed.ok_or_else(|| DaemonError::ProviderProtocol {
                 provider_run_id: run.id().to_string(),
                 operation: "antigravity_set_config_option",
@@ -629,14 +633,14 @@ fn sync_antigravity_session_config(
         }
     }
 
-    if let Some(desired_variant) = normalize_antigravity_variant(run.variant()) {
-        if state.active_variant.as_deref() != Some(desired_variant.as_str()) {
+    if let Some(desired_variant) = desired_variant.as_deref() {
+        if state.active_variant.as_deref() != Some(desired_variant) {
             let confirmed = set_config_option(
                 run.id(),
                 state,
                 &session_id,
                 "thought_level",
-                &desired_variant,
+                desired_variant,
             )?;
             let effective = confirmed.ok_or_else(|| DaemonError::ProviderProtocol {
                 provider_run_id: run.id().to_string(),
@@ -658,7 +662,6 @@ fn sync_antigravity_session_config(
         }
     }
 
-    let desired_mode = antigravity_mode_for_execution_mode(run.execution_mode());
     if state.active_mode.as_deref() != Some(desired_mode) {
         let confirmed = set_config_option(run.id(), state, &session_id, "mode", desired_mode)?;
         let effective = confirmed.ok_or_else(|| DaemonError::ProviderProtocol {
@@ -678,6 +681,41 @@ fn sync_antigravity_session_config(
             });
         }
         state.active_mode = Some(effective);
+    }
+
+    if let Some(desired_model) = desired_model.as_deref() {
+        if state.active_model.as_deref() != Some(desired_model) {
+            return Err(DaemonError::ProviderProtocol {
+                provider_run_id: run.id().to_string(),
+                operation: "antigravity_set_config_option",
+                message: format!(
+                    "Antigravity ACP final session state did not retain requested model `{desired_model}` (confirmed `{}`)",
+                    state.active_model.as_deref().unwrap_or("<missing>")
+                ),
+            });
+        }
+    }
+    if let Some(desired_variant) = desired_variant.as_deref() {
+        if state.active_variant.as_deref() != Some(desired_variant) {
+            return Err(DaemonError::ProviderProtocol {
+                provider_run_id: run.id().to_string(),
+                operation: "antigravity_set_config_option",
+                message: format!(
+                    "Antigravity ACP final session state did not retain requested reasoning effort `{desired_variant}` (confirmed `{}`)",
+                    state.active_variant.as_deref().unwrap_or("<missing>")
+                ),
+            });
+        }
+    }
+    if state.active_mode.as_deref() != Some(desired_mode) {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "antigravity_set_config_option",
+            message: format!(
+                "Antigravity ACP final session state did not retain requested mode `{desired_mode}` (confirmed `{}`)",
+                state.active_mode.as_deref().unwrap_or("<missing>")
+            ),
+        });
     }
 
     Ok(())

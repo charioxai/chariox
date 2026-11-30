@@ -613,20 +613,13 @@ async function main() {
             && String(interaction.id).startsWith('antigravity-permission-')
             && !approvedInteractionIds.has(interaction.id)
           ) {
-            const cardText = JSON.stringify({
-              title: interaction.title ?? null,
-              message: interaction.message ?? null,
-              summary: interaction.summary ?? null,
-              prompt: interaction.prompt ?? null,
-              body: interaction.body ?? null,
-              detail: interaction.detail ?? null,
-              facts: interaction.facts ?? null,
-            })
-            const matchesShellCommand = /\becho\b|run_command|shell|command/i.test(cardText)
-              && cardText.includes(permMarker)
-              && (cardText.includes(permTarget) || cardText.includes('perm-drill-created.txt'))
-            if (!matchesShellCommand) {
-              throw new Error(`unexpected antigravity permission card did not match intended shell command (echo + ${permMarker} + ${permTarget}): ${cardText}`)
+            const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            const cardMessage = String(interaction.message ?? '')
+            const expectedWriteRe = new RegExp(
+              `echo\\s+["']?${escapeRegExp(permMarker)}["']?\\s*>\\s*["']?(?:${escapeRegExp(permTarget)}|[^\\s"']*perm-drill-created\\.txt)["']?`,
+            )
+            if (!expectedWriteRe.test(cardMessage)) {
+              throw new Error(`unexpected antigravity permission card message did not match intended shell write command (echo ${permMarker} > ${permTarget}): ${JSON.stringify({ title: interaction.title ?? null, message: cardMessage })}`)
             }
             const choices = interaction.choices ?? []
             const approveOption = choices.find((opt) => opt.id === 'allow_once')
