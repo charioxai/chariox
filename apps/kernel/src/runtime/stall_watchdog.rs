@@ -41,7 +41,8 @@ pub(crate) struct OpenOperation {
     pub(crate) call_site: &'static Location<'static>,
     pub(crate) thread: String,
     pub(crate) open: Duration,
-    /// How long it may legitimately stay open: its own deadline, else its stall threshold.
+    /// How long it may legitimately stay open: its own deadline plus its stall threshold to
+    /// notice the deadline and start cleaning up, else its stall threshold.
     pub(crate) own_limit: Duration,
 }
 
@@ -66,7 +67,12 @@ fn snapshot(registry: &Registry, now: Instant) -> Vec<OpenOperation> {
             call_site: operation.location,
             thread: operation.thread.clone(),
             open: now.saturating_duration_since(operation.started),
-            own_limit: operation.limit.unwrap_or(operation.threshold),
+            // The deadline is measured by the operation itself, from a moment just after this
+            // registration, and it notices it only at its next poll; so it may still be
+            // entering its cleanup for one stall threshold past the deadline.
+            own_limit: operation
+                .limit
+                .map_or(operation.threshold, |limit| limit + operation.threshold),
         })
         .collect()
 }
@@ -286,5 +292,40 @@ mod tests {
         );
         assert_eq!(open[0].open, STALL_THRESHOLD * 2);
         assert_eq!(open[0].own_limit, STALL_THRESHOLD);
+    }
+
+    // Review P1 on #1865: sampled right after its execution deadline, before its next poll
+    // moves it to cleanup, a command with a deadline is still within what it may take.
+    #[test]
+    fn a_command_just_past_its_deadline_may_still_enter_its_cleanup() {
+        let now = Instant::now();
+        let limit = Duration::from_secs(30 * 60);
+        let mut registry = Registry::default();
+        registry.operations.insert(
+            1,
+            Operation {
+                component: "subprocess",
+                operation: "output",
+                stage: None,
+                location: Location::caller(),
+                thread: "capture".into(),
+                started: now,
+                threshold: STALL_THRESHOLD,
+                limit: Some(limit),
+                reported: true,
+            },
+        );
+        let open = snapshot(&registry, now + limit + Duration::from_millis(5));
+        assert!(
+            open[0].open <= open[0].own_limit,
+            "a command whose deadline just passed is not yet stuck: {:?} > {:?}",
+            open[0].open,
+            open[0].own_limit
+        );
+        let stuck = snapshot(&registry, now + limit + STALL_THRESHOLD * 2);
+        assert!(
+            stuck[0].open > stuck[0].own_limit,
+            "one that never cleans up is"
+        );
     }
 }
