@@ -208,6 +208,13 @@ impl KernelRuntimeState {
                     ));
                 };
                 self.ensure_room_running(session_id)?;
+                // The job belongs to the run its agent has now, when the job is accepted.
+                let agent_run_id = actor.as_deref().and_then(|agent| {
+                    self.owned
+                        .provider_store
+                        .get_run_for_agent(session_id, agent)
+                        .map(|run| run.id().to_string())
+                });
                 let id = service.open_job_as(
                     session_id,
                     owner,
@@ -216,6 +223,7 @@ impl KernelRuntimeState {
                     &needs,
                     Some(self.clone()),
                     actor,
+                    agent_run_id,
                 )?;
                 return opened(id);
             }

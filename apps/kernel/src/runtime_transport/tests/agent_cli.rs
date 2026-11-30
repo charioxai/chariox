@@ -6,6 +6,7 @@ struct AgentRoom {
     owner_user_id: String,
     workspace: std::path::PathBuf,
     agent_id: String,
+    run_id: String,
     attachment_id: String,
     credential: String,
 }
@@ -68,6 +69,7 @@ impl AgentCliKernel {
                 owner_user_id: session.owner_user_id().to_string(),
                 workspace: session.worktree_id().into(),
                 agent_id: agent.id().to_string(),
+                run_id: run.id().to_string(),
                 attachment_id: attachment.id().to_string(),
                 credential,
             });
@@ -126,9 +128,9 @@ impl AgentCliKernel {
     }
 
     /// A job running `script` in the Room, opened the way `chariox.jobs.run` opens
-    /// an agent's job (`agent`) and a target kernel opens a job another kernel
-    /// placed on it (no agent of this kernel).
-    fn open_job(&self, room: &AgentRoom, agent: Option<&str>, script: &str) -> String {
+    /// an agent's job (`started_by`: the agent and the run that accepted the job) and
+    /// a target kernel opens a job another kernel placed on it (no agent of this kernel).
+    fn open_job(&self, room: &AgentRoom, started_by: Option<(&str, &str)>, script: &str) -> String {
         let state = self.router.runtime_state();
         let execs = state.room_execs();
         let argv = vec!["/bin/sh".to_string(), "-c".into(), script.into()];
@@ -140,7 +142,8 @@ impl AgentCliKernel {
                 &argv,
                 &crate::local::JobNeeds::default(),
                 Some(state.clone()),
-                agent.map(str::to_string),
+                started_by.map(|(agent, _)| agent.to_string()),
+                started_by.map(|(_, run)| run.to_string()),
             )
             .unwrap();
         let input = serde_json::json!({"argv": argv, "env": {}, "job_id": "job-agent-cli"})
@@ -332,7 +335,11 @@ async fn agent_cli_credentials_expire_an_idle_subscription_when_the_run_ends() {
 async fn a_job_the_agent_starts_reaches_the_kernel_with_its_runs_credential() {
     let kernel = AgentCliKernel::start();
     let room = &kernel.rooms[0];
-    let exec_id = kernel.open_job(room, Some(&room.agent_id), "env; echo JOB_ENV_END");
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; echo JOB_ENV_END",
+    );
     let (environment, _) = kernel.job_environment(room, &exec_id).await;
     assert_eq!(
         environment.get("CHARIOX_KERNEL_URL"),
@@ -475,6 +482,64 @@ async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_ru
     kernel.stop().await;
 }
 
+/// Row 614: a job belongs to the run that accepted it. One that waited to start while
+/// its agent's run ended and the agent ran again starts with no credential, never
+/// the newer run's: the newer run did not start it.
+#[tokio::test]
+async fn a_job_that_starts_after_its_run_was_replaced_gets_no_credential() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let replacement = {
+        let mut app = kernel.app.lock().await;
+        app.end_agent_provider_run(&room.session_id, &room.agent_id)
+            .unwrap();
+        app.launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                &room.session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "terminal-echo-a",
+            )
+            .with_agent_id(&room.agent_id),
+        )
+        .unwrap()
+    };
+    let replacement_credential = replacement
+        .process_environment()
+        .get("CHARIOX_AGENT_CLI_TOKEN")
+        .expect("the replacement run has its own credential")
+        .clone();
+
+    // Accepted under the first run, started now that the replacement runs.
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; echo JOB_ENV_END",
+    );
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert_eq!(
+        environment.get("CHARIOX_KERNEL_JOB").map(String::as_str),
+        Some("1")
+    );
+    assert!(
+        environment.get("CHARIOX_AGENT_CLI_TOKEN") != Some(&replacement_credential),
+        "a job must never get the credential of a run that did not start it"
+    );
+    assert!(!environment.contains_key("CHARIOX_AGENT_CLI_TOKEN"));
+    assert!(!environment.contains_key("CHARIOX_KERNEL_URL"));
+
+    // A job the replacement run accepts speaks with that run's credential.
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), replacement.id())),
+        "env; echo JOB_ENV_END",
+    );
+    let (environment, _) = kernel.job_environment(room, &exec_id).await;
+    assert!(environment.get("CHARIOX_AGENT_CLI_TOKEN") == Some(&replacement_credential));
+    kernel.stop().await;
+}
+
 /// Row 614: every job is marked as one, so its CLI can say the job has no kernel
 /// credential instead of "start the kernel"; a job whose agent has no live run
 /// gets the mark and no credential.
@@ -482,7 +547,11 @@ async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_ru
 async fn a_job_is_marked_and_one_without_a_live_run_has_no_credential() {
     let kernel = AgentCliKernel::start();
     let room = &kernel.rooms[0];
-    let exec_id = kernel.open_job(room, Some(&room.agent_id), "env; echo JOB_ENV_END");
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; echo JOB_ENV_END",
+    );
     let (environment, _) = kernel.job_environment(room, &exec_id).await;
     assert_eq!(
         environment.get("CHARIOX_KERNEL_JOB").map(String::as_str),
@@ -495,7 +564,11 @@ async fn a_job_is_marked_and_one_without_a_live_run_has_no_credential() {
         .await
         .end_agent_provider_run(&room.session_id, &room.agent_id)
         .unwrap();
-    let exec_id = kernel.open_job(room, Some(&room.agent_id), "env; echo JOB_ENV_END");
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "env; echo JOB_ENV_END",
+    );
     let (environment, _) = kernel.job_environment(room, &exec_id).await;
     assert_eq!(
         environment.get("CHARIOX_KERNEL_JOB").map(String::as_str),

@@ -83,6 +83,10 @@ pub struct LaunchIntent {
     pub session_id: String,
     pub owner_user_id: String,
     pub acting_agent: Option<String>,
+    /// The agent run that started a job. Only that run's credential reaches the job,
+    /// so a job that starts after the run ended has none, even if the agent runs again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_run_id: Option<String>,
     pub cwd: PathBuf,
     pub command: Vec<String>,
     pub timeout_ms: Option<u64>,
@@ -253,6 +257,7 @@ impl RoomExecService {
             command,
             authority,
             acting_agent,
+            None,
             false,
             0,
             None,
@@ -283,6 +288,7 @@ impl RoomExecService {
             command,
             Some(authority),
             acting_agent,
+            None,
             false,
             0,
             timeout_ms,
@@ -301,6 +307,7 @@ impl RoomExecService {
         needs: &crate::local::JobNeeds,
         authority: Option<crate::runtime::state::KernelRuntimeState>,
         acting_agent: Option<String>,
+        agent_run_id: Option<String>,
     ) -> Result<String, DaemonError> {
         self.open_launch(
             session_id,
@@ -310,6 +317,7 @@ impl RoomExecService {
             command,
             authority,
             acting_agent,
+            agent_run_id,
             true,
             u64::from(needs.memory_gib.unwrap_or(0)) * 1024 * 1024 * 1024,
             None,
@@ -328,6 +336,7 @@ impl RoomExecService {
         command: &[String],
         authority: Option<crate::runtime::state::KernelRuntimeState>,
         acting_agent: Option<String>,
+        agent_run_id: Option<String>,
         job: bool,
         minimum_memory: u64,
         timeout_ms: Option<u64>,
@@ -421,6 +430,7 @@ impl RoomExecService {
                 session_id: session_id.to_owned(),
                 owner_user_id: owner_user_id.to_owned(),
                 acting_agent,
+                agent_run_id,
                 cwd,
                 command: command.to_vec(),
                 timeout_ms,

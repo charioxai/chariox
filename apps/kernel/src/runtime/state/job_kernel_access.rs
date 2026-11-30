@@ -13,10 +13,11 @@ const JOB_CLI_KEY_FILE: &str = "job-cli-key";
 const JOB_MARKER_ENV: &str = "CHARIOX_KERNEL_JOB";
 
 impl KernelRuntimeState {
-    /// The kernel endpoint and credential a job's process gets. A job of an agent
-    /// with a live run on this kernel uses that run's own credential, so it stops
-    /// working when the run ends, exactly like the agent's shell. A job no agent of
-    /// this kernel started (another kernel placed it here) gets a credential of its
+    /// The kernel endpoint and credential a job's process gets. A job an agent
+    /// started uses the credential of the run that started it, so it stops working
+    /// when that run ends, exactly like the agent's shell; a job that starts after
+    /// that run ended gets none, even while the agent has a newer run. A job no agent
+    /// of this kernel started (another kernel placed it here) gets a credential of its
     /// own exec, valid while the exec runs and only in its Room.
     pub(crate) fn job_kernel_access(
         &self,
@@ -26,11 +27,16 @@ impl KernelRuntimeState {
         let mut environment = BTreeMap::from([(JOB_MARKER_ENV.to_string(), "1".to_string())]);
         match intent.acting_agent.as_deref() {
             Some(agent) => {
-                if let Some(run) = self
-                    .owned
-                    .provider_store
-                    .get_run_for_agent(&intent.session_id, agent)
-                {
+                let started_by = intent
+                    .agent_run_id
+                    .as_deref()
+                    .and_then(|run_id| self.owned.provider_store.get_run(run_id).ok())
+                    .filter(|run| {
+                        run.state() != crate::provider::ProviderRunState::Ended
+                            && run.session_id() == intent.session_id
+                            && run.agent_instance_id() == Some(agent)
+                    });
+                if let Some(run) = started_by {
                     run.add_agent_cli_credential(&mut environment);
                 }
             }

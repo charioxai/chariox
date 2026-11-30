@@ -147,6 +147,7 @@ impl KernelRuntimeState {
             .await?;
         self.authorize_current_external_command()?;
         let mut record = Record::new(&wake, request.clone(), workspace, cwd);
+        record.agent_run_id = Some(run.id().to_string());
         let id = record.job_id.clone();
         if let Some(machine) = &machine {
             record.placement = JobPlacement::Remote;
