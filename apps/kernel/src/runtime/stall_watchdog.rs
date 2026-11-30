@@ -216,6 +216,8 @@ fn thread_names() -> String {
 }
 
 impl Watch {
+    /// Starts a new phase of this operation, judged by `threshold`. A deadline of an earlier
+    /// phase (`watch_within`) does not carry over: it bounded that phase only.
     pub(crate) fn stage(&self, name: &'static str, threshold: Duration) {
         if let Some(operation) = self
             .registry
@@ -228,6 +230,7 @@ impl Watch {
             operation.reported = false;
             operation.stage = Some(name);
             operation.threshold = threshold;
+            operation.limit = None;
             std::thread::current()
                 .name()
                 .unwrap_or("unnamed")

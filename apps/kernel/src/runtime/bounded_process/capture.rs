@@ -4,6 +4,16 @@ use std::io::{self, Read};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::runtime::stall_watchdog::{Watch, STALL_THRESHOLD};
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread as its next captured process starts being stopped, so a test can
+    /// look at the kernel's view of an operation in the middle of its cleanup.
+    pub(super) static WHILE_CLEANING_UP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(unix)]
 #[path = "capture/unix.rs"]
 mod platform;
@@ -34,8 +44,9 @@ pub(crate) fn capture(mut command: Command, timeout: Duration) -> Result<Output,
 pub(super) fn capture_command(
     command: &mut Command,
     timeout: Duration,
+    watch: &Watch,
 ) -> Result<Output, CaptureError> {
-    capture_command_with_limit(command, timeout, 64 * 1024 * 1024)
+    capture_wall(command, timeout, 64 * 1024 * 1024, Some(watch))
 }
 
 /// How long a captured process may live: a fixed wall-clock budget, or for
@@ -76,6 +87,7 @@ pub(super) fn capture_command_with_progress(
     command: &mut Command,
     stall: Duration,
     position: &mut dyn FnMut() -> io::Result<u64>,
+    watch: &Watch,
 ) -> Result<Output, CaptureError> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let process = platform::Process::spawn(command)?;
@@ -88,6 +100,7 @@ pub(super) fn capture_command_with_progress(
             position,
         },
         64 * 1024 * 1024,
+        Some(watch),
     )
 }
 
@@ -96,12 +109,21 @@ pub(crate) fn capture_command_with_limit(
     timeout: Duration,
     output_limit: usize,
 ) -> Result<Output, CaptureError> {
+    capture_wall(command, timeout, output_limit, None)
+}
+
+fn capture_wall(
+    command: &mut Command,
+    timeout: Duration,
+    output_limit: usize,
+    watch: Option<&Watch>,
+) -> Result<Output, CaptureError> {
     let deadline = Instant::now() + timeout;
     // General commands may carry a pinned input file. Provider probes select
     // null stdin explicitly in capture(), rather than replacing caller input.
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let process = platform::Process::spawn(command)?;
-    capture_process(process, Lifetime::Wall(deadline), output_limit)
+    capture_process(process, Lifetime::Wall(deadline), output_limit, watch)
 }
 
 pub(super) fn capture_child(mut child: Child, timeout: Duration) -> Result<Output, CaptureError> {
@@ -117,13 +139,36 @@ pub(super) fn capture_child(mut child: Child, timeout: Duration) -> Result<Outpu
         platform::Process::from_child(child)?,
         Lifetime::Wall(deadline),
         64 * 1024 * 1024,
+        None,
     )
+}
+
+/// The process's own lifetime ended (exit, deadline, stall or shutdown). What is left is
+/// cleanup, which the stall threshold judges: the deadline bounded the execution only, so an
+/// ordinary timeout being reaped is never taken for a wedged kernel, and a stuck one still is.
+fn cleaning_up(watch: Option<&Watch>) {
+    if let Some(watch) = watch {
+        watch.stage("clean up the process", STALL_THRESHOLD);
+    }
 }
 
 fn capture_process(
     mut process: platform::Process,
+    lifetime: Lifetime<'_>,
+    output_limit: usize,
+    watch: Option<&Watch>,
+) -> Result<Output, CaptureError> {
+    let output = run_process(&mut process, lifetime, output_limit, watch);
+    // Every way out, including errors, leaves `process` to be stopped and reaped as it drops.
+    cleaning_up(watch);
+    output
+}
+
+fn run_process(
+    process: &mut platform::Process,
     mut lifetime: Lifetime<'_>,
     output_limit: usize,
+    watch: Option<&Watch>,
 ) -> Result<Output, CaptureError> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -145,6 +190,7 @@ fn capture_process(
             &mut stderr_closed,
         )?;
         if let Some(status) = process.child.try_wait()? {
+            cleaning_up(watch);
             while drain(
                 process.child.stdout.as_mut().expect("captured stdout"),
                 &mut stdout,

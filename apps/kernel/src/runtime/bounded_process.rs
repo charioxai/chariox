@@ -156,12 +156,13 @@ impl BoundedCommandExt for Command {
             }
             Ok(now)
         };
-        capture::capture_command_with_progress(self, stall, &mut position).map_err(capture_error)
+        capture::capture_command_with_progress(self, stall, &mut position, &watch)
+            .map_err(capture_error)
     }
     #[track_caller]
     fn output_with_deadline(&mut self, timeout: Duration) -> io::Result<Output> {
-        let _watch = super::stall_watchdog::watch_within("subprocess", "output", timeout);
-        capture::capture_command(self, timeout).map_err(capture_error)
+        let watch = super::stall_watchdog::watch_within("subprocess", "output", timeout);
+        capture::capture_command(self, timeout, &watch).map_err(capture_error)
     }
 }
 
@@ -283,6 +284,56 @@ impl AsyncChildOwner for tokio::process::Child {
 #[cfg(all(test, unix))]
 mod progress_tests {
     use super::*;
+    use crate::runtime::kernel_wedge_watchdog::{judge, Verdict};
+    use crate::runtime::stall_watchdog::{open_operations, OpenOperation, STALL_THRESHOLD};
+
+    /// A deadline bounds a command's execution only. While a timed-out command is stopped and
+    /// reaped it is judged by the cleanup's stall threshold: an ordinary timeout being reaped is
+    /// healthy, and a cleanup that stays stuck past the token lifetime is still a wedge.
+    #[test]
+    fn a_timed_out_command_is_judged_by_its_cleanup_while_it_is_reaped() {
+        let thread = std::thread::current().name().map(str::to_owned);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let seen = std::rc::Rc::clone(&seen);
+            capture::WHILE_CLEANING_UP.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    *seen.borrow_mut() = open_operations().into_iter().find(|open| {
+                        (open.component, open.operation) == ("subprocess", "output")
+                            && Some(&open.thread) == thread.as_ref()
+                    });
+                })))
+            });
+        }
+        let error = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .output_with_deadline(Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let cleaning: OpenOperation = seen
+            .borrow_mut()
+            .take()
+            .expect("the command being reaped is a registered operation");
+        assert_eq!(cleaning.own_limit, STALL_THRESHOLD);
+        assert!(
+            cleaning.open < Duration::from_millis(500),
+            "{:?}",
+            cleaning.open
+        );
+        let lifetime = Some(Duration::from_secs(300));
+        assert_eq!(
+            judge(None, vec![cleaning.clone()], lifetime),
+            Verdict::Healthy
+        );
+        let stuck = OpenOperation {
+            open: Duration::from_secs(301),
+            ..cleaning
+        };
+        assert!(matches!(
+            judge(None, vec![stuck], lifetime),
+            Verdict::Wedged { .. }
+        ));
+    }
 
     /// Bulk work whose lifetime is its progress restarts its age at each advance, so the wedge
     /// watchdog never takes a long transfer that keeps moving for a stuck kernel.
