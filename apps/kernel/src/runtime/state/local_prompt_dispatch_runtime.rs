@@ -1522,6 +1522,43 @@ impl KernelRuntimeState {
         });
     }
 
+    async fn finish_retired_workflow_provider_cleanup(
+        &self,
+        provider_run_id: &str,
+    ) -> Result<(), DaemonError> {
+        let mut reported_pending = false;
+        loop {
+            let cleanup_id = provider_run_id.to_owned();
+            let error = match self
+                .with_app_side_effect_blocking(move |app| {
+                    crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&cleanup_id)
+                })
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(error) => error,
+            };
+            if !matches!(&error, DaemonError::PtyCleanup { provider_run_id: pending, message }
+                if pending == provider_run_id && matches!(message.as_str(),
+                    "provider descendants have not exited; ownership retained for retry"
+                    | "provider reap has not completed; ownership retained for retry"))
+            {
+                return Err(error);
+            }
+            if !reported_pending {
+                crate::logging::warn_with_fields(
+                    "daemon.provider",
+                    "workflow provider cleanup retained before replacement launch",
+                    serde_json::json!({ "provider_run_id": provider_run_id, "error": error.to_string() }),
+                );
+                reported_pending = true;
+            }
+            // The same cadence as the owned prompt-abort finisher. Keep the
+            // exact predecessor's witnesses until the normal remover succeeds.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     fn spawn_detached_workflow_provider_launch_after_retiring(
         &self,
         provider_run_id: String,
@@ -1543,32 +1580,55 @@ impl KernelRuntimeState {
         let state = self.clone();
         tokio::spawn(async move {
             let _claim = claim;
+            let mut provider_credential_env = state
+                .owned
+                .take_pending_provider_launch_credentials(&provider_run_id);
+            let launch_run = current_starting_workflow_provider_run(
+                &state.owned.provider_store,
+                &provider_run_id,
+            );
             for retired_provider_run_id in retired_provider_run_ids {
-                let cleanup_run_id = retired_provider_run_id.clone();
                 if let Err(error) = state
-                    .with_app_side_effect(move |app| {
-                        crate::app::ProviderLaunchProcessRuntime::new(app)
-                            .remove_run(&cleanup_run_id)
-                    })
+                    .finish_retired_workflow_provider_cleanup(&retired_provider_run_id)
                     .await
                 {
                     crate::logging::warn_with_fields(
                         "daemon.provider",
                         "failed to retire workflow provider process",
-                        serde_json::json!({
-                            "provider_run_id": retired_provider_run_id,
-                            "error": error.to_string(),
-                        }),
+                        serde_json::json!({ "provider_run_id": retired_provider_run_id, "error": error.to_string() }),
                     );
+                    if let Some(launch_run) = launch_run {
+                        if current_starting_workflow_provider_run(
+                            &state.owned.provider_store,
+                            &provider_run_id,
+                        )
+                        .is_some_and(|current| {
+                            current.started_at_ms() == launch_run.started_at_ms()
+                        }) {
+                            state
+                                .fail_provider_launch(
+                                    &crate::app::StartedProviderLaunch {
+                                        run: launch_run,
+                                        previous_active_run_id: None,
+                                        provider_credential_env,
+                                    },
+                                    &error,
+                                )
+                                .await;
+                        }
+                    }
+                    return;
                 }
             }
-            let mut provider_credential_env = state
-                .owned
-                .take_pending_provider_launch_credentials(&provider_run_id);
+            let Some(launch_run) = launch_run else {
+                return;
+            };
             let run = match current_starting_workflow_provider_run(
                 &state.owned.provider_store,
                 &provider_run_id,
-            ) {
+            )
+            .filter(|current| current.started_at_ms() == launch_run.started_at_ms())
+            {
                 Some(run) => run,
                 None => return,
             };
@@ -1587,7 +1647,9 @@ impl KernelRuntimeState {
             let run = match current_starting_workflow_provider_run(
                 &state.owned.provider_store,
                 &provider_run_id,
-            ) {
+            )
+            .filter(|current| current.started_at_ms() == launch_run.started_at_ms())
+            {
                 Some(run) => run,
                 None => return,
             };
@@ -1610,12 +1672,39 @@ impl KernelRuntimeState {
                 previous_active_run_id: None,
                 provider_credential_env,
             };
-            let spawn_result = state
-                .with_app_side_effect(|app| {
-                    crate::app::ProviderLaunchProcessRuntime::new(app)
-                        .spawn_for_launch_with_credentials(&run, &started.provider_credential_env)
-                })
-                .await;
+            let mut reported_target_retirement = false;
+            let spawn_result = loop {
+                if current_starting_workflow_provider_run(
+                    &state.owned.provider_store,
+                    &provider_run_id,
+                )
+                .is_none_or(|current| current.started_at_ms() != launch_run.started_at_ms())
+                {
+                    return;
+                }
+                let spawn_run = run.clone();
+                let spawn_credentials = started.provider_credential_env.clone();
+                let result = state
+                    .with_app_side_effect_blocking(move |app| {
+                        crate::app::ProviderLaunchProcessRuntime::new(app)
+                            .spawn_for_launch_with_credentials(&spawn_run, &spawn_credentials)
+                    })
+                    .await;
+                if !matches!(&result, Err(DaemonError::PtyCleanup { provider_run_id: pending, message })
+                    if pending == &provider_run_id && message == crate::pty::PTY_TARGET_RETIRING)
+                {
+                    break result;
+                }
+                if !reported_target_retirement {
+                    crate::logging::warn_with_fields(
+                        "daemon.provider",
+                        "workflow replacement waits for its retiring PTY target",
+                        serde_json::json!({ "provider_run_id": provider_run_id }),
+                    );
+                    reported_target_retirement = true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
             if let Err(error) = spawn_result {
                 state.fail_provider_launch(&started, &error).await;
                 return;
