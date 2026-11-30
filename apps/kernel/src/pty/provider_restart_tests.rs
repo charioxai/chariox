@@ -307,6 +307,31 @@ sleep 1; exit 3"#,
     );
 }
 
+/// The start time of a running `pid` (/proc stat field 22): its birth, so a reused PID is
+/// never taken for it.
+fn birth(pid: i32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let state = fields.next()?;
+    if state.starts_with('Z') || state.starts_with('X') {
+        return None;
+    }
+    fields.nth(18).map(str::to_owned)
+}
+
+/// The commands the fixture's tool started, each with the birth it recorded.
+fn started_commands(worktree: &crate::test_support::TestWorktree) -> Vec<(i32, String)> {
+    std::fs::read_to_string(worktree.path().join("tool.pid"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (pid, start) = line.split_once(' ')?;
+            Some((pid.parse().ok()?, start.trim().to_owned()))
+        })
+        .filter(|(pid, start)| *pid > 1 && !start.is_empty())
+        .collect()
+}
+
 /// A tool keeps starting commands of their own sessions while the provider retires: the frozen
 /// tree takes every one of them, however late it forked.
 #[test]
@@ -316,14 +341,18 @@ fn commands_a_tool_starts_while_its_provider_retires_end_with_it() {
         &worktree,
         "pty-racing-run",
         "pty-racing-agent",
-        r#"(while :; do setsid sleep 8892 </dev/null >/dev/null 2>&1 & echo $! > "$TOOL"; sleep 0.02; done) &
+        r#"(while :; do setsid sleep 8892 </dev/null >/dev/null 2>&1 & echo "$! $(cut -d' ' -f22 /proc/$!/stat)" >> "$TOOL"; sleep 0.02; done) &
 while IFS= read -r line; do :; done"#,
     );
     let mut manager = PtyManager::new();
     manager
         .spawn_for_run(&run)
         .expect("the provider process starts");
-    wait_for_pids(&worktree, &["tool.pid"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while started_commands(&worktree).len() < 3 {
+        assert!(Instant::now() < deadline, "the tool started no commands");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let leader = manager
         .process_id(run.id())
         .ok()
@@ -334,15 +363,17 @@ while IFS= read -r line; do :; done"#,
         .expect("the provider retires");
     let provider_exited = !alive(leader);
     std::thread::sleep(Duration::from_millis(300));
-    let survivor = crate::test_support::detached_sleeper_running(8892);
-    if survivor {
-        let _ = std::process::Command::new("pkill")
-            .args(["-x", "-f", "sleep 8892"])
-            .status();
+    let survivors: Vec<_> = started_commands(&worktree)
+        .into_iter()
+        .filter(|(pid, start)| birth(*pid).as_deref() == Some(start.as_str()))
+        .collect();
+    for (pid, _) in &survivors {
+        // SAFETY: a positive PID this test's tool started, its birth checked just now.
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
     }
     assert!(provider_exited, "the provider survived its retirement");
     assert!(
-        !survivor,
-        "a command the tool started during retirement survived it"
+        survivors.is_empty(),
+        "commands the tool started during retirement survived it: {survivors:?}"
     );
 }
