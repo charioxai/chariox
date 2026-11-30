@@ -210,6 +210,7 @@ impl KernelRuntimeState {
         model: Option<String>,
         effort: Option<String>,
         service_tier: Option<String>,
+        service_tier_inherited: Option<bool>,
         execution_mode: Option<AgentExecutionMode>,
         permission_level: Option<AgentPermissionLevel>,
         workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
@@ -227,11 +228,12 @@ impl KernelRuntimeState {
                 move |app| RemoteLeaseRuntime::new(app).execution_lease_owner(&lease_id)
             })
             .await?;
-        let service_tier_source = if service_tier.is_some() {
-            super::ModelSource::Named
-        } else {
-            super::ModelSource::Inherited
-        };
+        let service_tier_source =
+            if service_tier.is_some() && !service_tier_inherited.unwrap_or(false) {
+                super::ModelSource::Named
+            } else {
+                super::ModelSource::Inherited
+            };
         let (model, effort, service_tier) = self
             .resolve_new_agent_selection(
                 &lease_owner,

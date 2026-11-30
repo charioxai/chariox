@@ -201,6 +201,7 @@ fn relay_peer_remote_workspace_live_sync_mode_projection_shape_is_versioned() {
         model: Some("gpt-5.5".to_string()),
         effort: None,
         service_tier: None,
+        service_tier_inherited: None,
         execution_mode: None,
         permission_level: None,
         workspace_live_sync_mode: Some(crate::config::WorkspaceLiveSyncMode::Tracked),

@@ -324,6 +324,9 @@ pub struct AgentInstance {
     effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     service_tier: Option<String>,
+    /// True while an inherited room-default tier is awaiting worker resolution during remote spawn.
+    #[serde(skip)]
+    service_tier_inherited: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_profile: Option<PendingAgentProfile>,
     /// Where the provider compacts the conversation; none leaves the provider's default.
@@ -412,6 +415,7 @@ impl AgentInstance {
             model,
             effort,
             service_tier: None,
+            service_tier_inherited: false,
             pending_profile: None,
             max_context_tokens: None,
             account_profile: None,
@@ -543,6 +547,10 @@ impl AgentInstance {
 
     pub fn service_tier(&self) -> Option<&str> {
         self.service_tier.as_deref()
+    }
+
+    pub(crate) fn service_tier_inherited(&self) -> bool {
+        self.service_tier_inherited
     }
 
     pub fn max_context_tokens(&self) -> Option<u64> {
@@ -862,6 +870,11 @@ impl AgentInstance {
             let trimmed = value.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         });
+        self.service_tier_inherited = false;
+    }
+
+    pub(crate) fn set_service_tier_inherited(&mut self, inherited: bool) {
+        self.service_tier_inherited = inherited && self.service_tier.is_some();
     }
 
     pub fn set_max_context_tokens(&mut self, max_context_tokens: Option<u64>) {
@@ -1178,6 +1191,8 @@ pub struct CreateAgentRequest {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    #[serde(skip)]
+    pub(crate) service_tier_inherited: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1204,6 +1219,7 @@ impl CreateAgentRequest {
             model: None,
             effort: None,
             service_tier: None,
+            service_tier_inherited: false,
             max_context_tokens: None,
             account_profile: None,
             execution_mode_override: None,
@@ -1262,6 +1278,11 @@ impl CreateAgentRequest {
         let value = service_tier.into();
         let trimmed = value.trim();
         self.service_tier = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    pub(crate) fn with_service_tier_inherited(mut self, inherited: bool) -> Self {
+        self.service_tier_inherited = inherited;
         self
     }
 

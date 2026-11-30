@@ -429,19 +429,23 @@ impl SessionRuntimeStore {
             .provider
             .clone()
             .unwrap_or_else(|| defaults.provider.clone());
+        let settled_kernel_ref = match self.state.settle_kernel_ref(request.kernel_ref).await {
+            Ok(kernel_ref) => kernel_ref,
+            Err(error) => return self.with_session_projection_action_result(Err(error)).await,
+        };
         if let Err(error) = crate::agent::ensure_spawn_max_context(
             &spawn_provider,
             request.max_context_tokens,
-            request.kernel_ref.is_some() || slice_admission.slice_ids.iter().any(Option::is_some),
+            settled_kernel_ref.is_some() || slice_admission.slice_ids.iter().any(Option::is_some),
         ) {
             return self.with_session_projection_action_result(Err(error)).await;
         }
         let owner_user_id = self
             .state
             .room_member_user_id(&request.session_id, &caller_user_id);
-        let (model, effort, service_tier) = if request.kernel_ref.is_none()
-            && slice_admission.slice_ids.iter().all(Option::is_none)
-        {
+        let is_local_placement =
+            settled_kernel_ref.is_none() && slice_admission.slice_ids.iter().all(Option::is_none);
+        let (model, effort, service_tier) = if is_local_placement {
             match self
                 .state
                 .resolve_new_agent_selection(
@@ -495,7 +499,15 @@ impl SessionRuntimeStore {
             create_request
         };
         let create_request = if let Some(service_tier) = service_tier {
-            create_request.with_service_tier(service_tier)
+            create_request
+                .with_service_tier(service_tier)
+                .with_service_tier_inherited(
+                    !is_local_placement
+                        && matches!(
+                            service_tier_source,
+                            crate::runtime::state::ModelSource::Inherited
+                        ),
+                )
         } else {
             create_request
         };
@@ -563,7 +575,7 @@ impl SessionRuntimeStore {
             }
             None => None,
         };
-        let create_request = if let Some(kernel_ref) = slice_kernel_ref.or(request.kernel_ref) {
+        let create_request = if let Some(kernel_ref) = slice_kernel_ref.or(settled_kernel_ref) {
             create_request.with_kernel(kernel_ref)
         } else {
             create_request
@@ -828,34 +840,40 @@ impl SessionRuntimeStore {
                     .then(|| default_account_profile.clone())
                     .flatten()
             });
-            let (model, effort, service_tier) =
-                if slice_kernel_ref.is_none() && item.kernel_ref.is_none() {
-                    match self
-                        .state
-                        .resolve_new_agent_selection(
-                            &member_user_id,
-                            &item_provider,
-                            item_account_profile.as_deref(),
-                            model,
-                            model_source,
-                            effort,
-                            service_tier,
-                            service_tier_source,
-                        )
-                        .await
-                    {
-                        Ok(selection) => selection,
-                        Err(error) => {
-                            return self.with_session_projection_action_result(Err(error)).await;
-                        }
+            let settled_kernel_ref = match self.state.settle_kernel_ref(item.kernel_ref).await {
+                Ok(kernel_ref) => kernel_ref,
+                Err(error) => {
+                    return self.with_session_projection_action_result(Err(error)).await;
+                }
+            };
+            let is_local_placement = slice_kernel_ref.is_none() && settled_kernel_ref.is_none();
+            let (model, effort, service_tier) = if is_local_placement {
+                match self
+                    .state
+                    .resolve_new_agent_selection(
+                        &member_user_id,
+                        &item_provider,
+                        item_account_profile.as_deref(),
+                        model,
+                        model_source,
+                        effort,
+                        service_tier,
+                        service_tier_source,
+                    )
+                    .await
+                {
+                    Ok(selection) => selection,
+                    Err(error) => {
+                        return self.with_session_projection_action_result(Err(error)).await;
                     }
-                } else {
-                    (model, effort, service_tier)
-                };
+                }
+            } else {
+                (model, effort, service_tier)
+            };
             if let Err(error) = crate::agent::ensure_spawn_max_context(
                 &item_provider,
                 item.max_context_tokens,
-                item.kernel_ref.is_some() || slice_kernel_ref.is_some(),
+                settled_kernel_ref.is_some() || slice_kernel_ref.is_some(),
             ) {
                 return self.with_session_projection_action_result(Err(error)).await;
             }
@@ -875,7 +893,15 @@ impl SessionRuntimeStore {
                 create_request = create_request.with_effort(effort);
             }
             if let Some(service_tier) = service_tier {
-                create_request = create_request.with_service_tier(service_tier);
+                create_request = create_request
+                    .with_service_tier(service_tier)
+                    .with_service_tier_inherited(
+                        !is_local_placement
+                            && matches!(
+                                service_tier_source,
+                                crate::runtime::state::ModelSource::Inherited
+                            ),
+                    );
             }
             if let Some(account_profile) = item_account_profile {
                 create_request = create_request.with_account_profile(account_profile);
@@ -889,7 +915,7 @@ impl SessionRuntimeStore {
             if let Some(worktree_id) = item.worktree_id {
                 create_request = create_request.with_worktree(worktree_id);
             }
-            if let Some(kernel_ref) = slice_kernel_ref.or(item.kernel_ref) {
+            if let Some(kernel_ref) = slice_kernel_ref.or(settled_kernel_ref) {
                 create_request = create_request.with_kernel(kernel_ref);
             }
             if let Some(placement) = item.worktree_placement {

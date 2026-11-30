@@ -1152,6 +1152,8 @@ pub enum RelayPeerRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         service_tier: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier_inherited: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_level: Option<crate::provider::AgentPermissionLevel>,

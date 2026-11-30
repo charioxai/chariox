@@ -598,9 +598,10 @@ impl AgentServiceStore {
         agent_id: &str,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
     ) -> Result<AgentInstance, DaemonError> {
         self.write()
-            .set_worker_model_selection(agent_id, model, effort)
+            .set_worker_model_selection(agent_id, model, effort, service_tier)
     }
 
     pub fn bind_remote_execution(

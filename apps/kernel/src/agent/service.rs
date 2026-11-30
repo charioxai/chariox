@@ -147,6 +147,7 @@ impl AgentService {
             agent.set_peer_spawn_limit(request.peer_spawn_limit);
             agent.set_role(request.role);
             agent.set_service_tier(request.service_tier);
+            agent.set_service_tier_inherited(request.service_tier_inherited);
             agent.set_account_profile(request.account_profile);
             agent.set_execution_mode_override(request.execution_mode_override);
             agent.set_permission_level_override(request.permission_level_override);
@@ -257,6 +258,7 @@ impl AgentService {
         }
         agent.set_role(request.role);
         agent.set_service_tier(request.service_tier);
+        agent.set_service_tier_inherited(request.service_tier_inherited);
         agent.set_account_profile(request.account_profile);
         agent.set_execution_mode_override(request.execution_mode_override);
         agent.set_permission_level_override(request.permission_level_override);
@@ -1085,13 +1087,14 @@ impl AgentService {
         Ok(agent.clone())
     }
 
-    /// The model and variant the worker chose for a remote agent: the worker runs it, so its
-    /// choice is the agent's.
+    /// The model, variant, and speed tier the worker chose for a remote agent: the worker runs
+    /// it, so its choice is the agent's.
     pub fn set_worker_model_selection(
         &mut self,
         agent_id: &str,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
     ) -> Result<AgentInstance, DaemonError> {
         let agent = self
             .store
@@ -1101,6 +1104,7 @@ impl AgentService {
             })?;
         agent.set_model(model);
         agent.set_effort(effort);
+        agent.set_service_tier(service_tier);
         Ok(agent.clone())
     }
 

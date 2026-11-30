@@ -368,6 +368,7 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
             model: plan.agent.model().map(ToOwned::to_owned),
             effort: plan.agent.effort().map(ToOwned::to_owned),
             service_tier: plan.agent.service_tier().map(ToOwned::to_owned),
+            service_tier_inherited: plan.agent.service_tier_inherited().then_some(true),
             execution_mode: Some(plan.execution_mode),
             permission_level: Some(plan.permission_level),
             workspace_live_sync_mode: Some(plan.workspace_live_sync_mode),
@@ -1000,6 +1001,7 @@ impl DaemonApp {
                 model: agent.model().map(ToOwned::to_owned),
                 effort: agent.effort().map(ToOwned::to_owned),
                 service_tier: agent.service_tier().map(ToOwned::to_owned),
+                service_tier_inherited: agent.service_tier_inherited().then_some(true),
                 execution_mode: Some(effective_config.mode),
                 permission_level: Some(effective_config.permission_level),
                 workspace_live_sync_mode: Some(workspace_live_sync_mode),
@@ -1032,8 +1034,11 @@ impl DaemonApp {
             );
             return Err(error);
         }
-        let (worker_model, worker_effort) =
-            (leased_agent.model.clone(), leased_agent.effort.clone());
+        let (worker_model, worker_effort, worker_service_tier) = (
+            leased_agent.model.clone(),
+            leased_agent.effort.clone(),
+            leased_agent.service_tier.clone(),
+        );
         let leased_agent_id = leased_agent.id.clone();
         let lease_id = lease.id.clone();
         let remote_execution = RemoteAgentBinding {
@@ -1059,13 +1064,21 @@ impl DaemonApp {
                 .bind_remote_execution(agent.id(), remote_execution)
         }
         .and_then(|bound| {
-            if (bound.model(), bound.effort())
-                == (worker_model.as_deref(), worker_effort.as_deref())
+            if (bound.model(), bound.effort(), bound.service_tier())
+                == (
+                    worker_model.as_deref(),
+                    worker_effort.as_deref(),
+                    worker_service_tier.as_deref(),
+                )
             {
                 return Ok(bound);
             }
-            self.agents
-                .set_worker_model_selection(bound.id(), worker_model, worker_effort)
+            self.agents.set_worker_model_selection(
+                bound.id(),
+                worker_model,
+                worker_effort,
+                worker_service_tier,
+            )
         });
         let bound = match bound_result {
             Ok(bound) => bound,
