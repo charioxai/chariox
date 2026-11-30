@@ -2433,3 +2433,165 @@ fn row275_deferred_agent_move_settles_after_controller_turn_ends() {
         );
     });
 }
+
+#[test]
+fn row275_revoked_deferred_move_admission_releases_fence_and_promotes_queued_prompt() {
+    run_large_stack_async_test("row275-revoked-defer-promotes-queue", || async {
+        let env = TestMetaRuntimeEnv::new("row275-revoked-defer-promotes-queue");
+        let workspace = env.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, controller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let child = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub").with_alias("busy-child"),
+            )
+            .unwrap();
+        app.agents()
+            .set_parent_agent(
+                child.id(),
+                Some(crate::agent::AgentRef::local(controller.id())),
+            )
+            .unwrap();
+        let controller_attach = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                format!("metaagent:{}:commands", controller.id()),
+                crate::attachment::ClientCapabilityLevel::AutomationOnly,
+            ))
+            .unwrap();
+        let controller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            controller.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let _child_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            child.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let auth = controller_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+
+        // `launch_test_provider` already admitted one active turn on `busy-child`; queue
+        // `row275-turn-2` directly behind it so completing the active turn leaves only turn 2 queued.
+        assert!(
+            app.prompt_owner_active_prompt_for_agent(session.id(), child.id())
+                .unwrap()
+                .is_some(),
+            "busy-child starts with an active turn"
+        );
+        let queued_prompt = crate::session::PromptQueueItem::new(
+            "row275-turn-2",
+            controller_attach.id(),
+            child.id(),
+            "second queued turn",
+            crate::session::PromptStatus::Queued,
+        );
+        app.prompt_owner_submit_prepared_prompt(session.id(), queued_prompt, true)
+            .expect("second prompt queues behind active turn");
+        assert_eq!(
+            app.prompt_owner_queued_prompt_count_for_agent(session.id(), child.id())
+                .unwrap(),
+            1,
+            "exactly one prompt is queued behind the active turn"
+        );
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let mut bound = router.clone();
+        bound.runtime_state = router
+            .runtime_state
+            .with_room_provider_origin(Some(controller.id()), Some(controller_run.id()));
+
+        // Hold the app mutex so `defer_agent_move` acquires the dispatch fence and blocks while
+        // trying to publish `WaitingForTurn`.
+        let mut guard = app.lock().await;
+        let call = bound.dispatch_meta_run_command(
+            &auth,
+            serde_json::json!({"command": "agent move busy-child --local"}),
+        );
+        tokio::pin!(call);
+        assert!(
+            futures_util::poll!(call.as_mut()).is_pending(),
+            "deferred move admission must wait on the held app mutex"
+        );
+        assert!(
+            router
+                .runtime_state
+                .agent_move_dispatch_fenced(session.id(), child.id()),
+            "move admission holds the dispatch fence while awaiting app lock"
+        );
+
+        // Child finishes turn 1 while the dispatch fence is held (so turn 2 stays queued), AND
+        // the controller's provider run ends before move admission can commit.
+        guard
+            .prompt_owner_complete_active_prompt_only(session.id(), child.id())
+            .expect("child finishes first turn while fenced");
+        guard
+            .providers_mut()
+            .terminate_run_provider_only(session.id(), controller_run.id())
+            .expect("controller run ends");
+        drop(guard);
+
+        let result = call.await;
+        assert!(
+            !result.as_ref().is_ok_and(|r| r.ok),
+            "revoked controller must not admit deferred move: {result:?}"
+        );
+        assert!(
+            !router
+                .runtime_state
+                .agent_move_dispatch_fenced(session.id(), child.id()),
+            "dispatch fence must be released on authorization failure"
+        );
+        assert!(
+            app.lock()
+                .await
+                .agents()
+                .get_agent(child.id())
+                .unwrap()
+                .agent_move()
+                .is_none(),
+            "revoked deferred move must never leave a stale WaitingForTurn status"
+        );
+
+        // Queue promotion must kick turn 2 out of the queue instead of leaving it stranded idle.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let (active, queued_count) = {
+                let mut locked = app.lock().await;
+                let active = locked
+                    .prompt_owner_active_prompt_for_agent(session.id(), child.id())
+                    .unwrap();
+                let queued_count = locked
+                    .prompt_owner_queued_prompt_count_for_agent(session.id(), child.id())
+                    .unwrap();
+                (active, queued_count)
+            };
+            if active.is_some_and(|p| p.id() == "row275-turn-2") || queued_count == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queued prompt row275-turn-2 stayed idle after revoked move released the fence"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+}

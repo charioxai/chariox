@@ -118,20 +118,31 @@ impl KernelRuntimeState {
             .waiting
             .begin(crate::agent_move::wait_key(session_id, agent_id))
             .ok_or_else(|| move_error("This agent already has a Move waiting for its turn to end. Cancel it before requesting another"))?;
-        let waiting = self
-            .publish_agent_move_status(
+        let waiting = match self
+            .publish_agent_move_status_authorized(
                 agent_id,
                 Some(AgentMoveStatus::new(
                     target_ref.clone(),
                     AgentMoveStage::WaitingForTurn,
                 )),
             )
-            .await?;
-        if let Err(error) = self.authorize_current_external_command() {
-            drop(wait);
-            let _ = self.as_kernel().publish_agent_move_status(agent_id, None).await;
-            return Err(error);
-        }
+            .await
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                drop(wait);
+                if !self
+                    .owned
+                    .agent_moves
+                    .dispatch_fenced(session_id, agent_id)
+                {
+                    let _ = self
+                        .as_kernel()
+                        .spawn_agent_move_queue_promotion(session_id, agent_id);
+                }
+                return Err(error);
+            }
+        };
         // Once the Move wait has been accepted and published, the home kernel owns its deferred
         // execution so it settles after the requesting controller's provider turn ends.
         let state = self.as_kernel();

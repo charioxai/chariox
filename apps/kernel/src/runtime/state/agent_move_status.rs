@@ -3,6 +3,25 @@
 use super::*;
 use crate::agent_move::{AgentMoveStage, AgentMoveStatus};
 
+fn apply_agent_move_status(
+    app: &mut crate::DaemonApp,
+    agent_id: &str,
+    status: Option<AgentMoveStatus>,
+) -> Result<crate::agent::AgentInstance, DaemonError> {
+    let mut agent = app.agents().get_agent(agent_id)?;
+    if agent.agent_move() == status.as_ref() {
+        return Ok(agent);
+    }
+    agent.set_agent_move(status);
+    app.agents().restore_agent(agent.clone());
+    app.durable_state_store().append_event(
+        "agent.updated",
+        Some(agent.id().into()),
+        serde_json::json!({"agent": agent, "source": "agent_move_status"}),
+    )?;
+    Ok(agent)
+}
+
 impl KernelRuntimeState {
     pub(super) async fn publish_agent_move_status(
         &self,
@@ -10,20 +29,19 @@ impl KernelRuntimeState {
         status: Option<AgentMoveStatus>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         let agent = self
-            .with_app_side_effect(|app| {
-                let mut agent = app.agents().get_agent(agent_id)?;
-                if agent.agent_move() == status.as_ref() {
-                    return Ok::<_, DaemonError>(agent);
-                }
-                agent.set_agent_move(status);
-                app.agents().restore_agent(agent.clone());
-                app.durable_state_store().append_event(
-                    "agent.updated",
-                    Some(agent.id().into()),
-                    serde_json::json!({"agent": agent, "source": "agent_move_status"}),
-                )?;
-                Ok(agent)
-            })
+            .with_app_side_effect(|app| apply_agent_move_status(app, agent_id, status))
+            .await?;
+        self.owned.session_snapshot(agent.session_id())?;
+        Ok(agent)
+    }
+
+    pub(super) async fn publish_agent_move_status_authorized(
+        &self,
+        agent_id: &str,
+        status: Option<AgentMoveStatus>,
+    ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        let agent = self
+            .with_authorized_app_side_effect(|app| apply_agent_move_status(app, agent_id, status))
             .await?;
         self.owned.session_snapshot(agent.session_id())?;
         Ok(agent)
