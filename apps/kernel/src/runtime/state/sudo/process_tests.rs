@@ -1421,6 +1421,97 @@ async fn an_owners_agent_covers_end_with_its_run() {
     );
 }
 
+/// Row 776: a cover verified while its run was live and stored after the run's teardown dropped
+/// the run's covers does not bring them back: the ended run's entry stays gone.
+#[tokio::test]
+async fn a_cover_stored_after_its_runs_teardown_leaves_no_entry() {
+    let scratch = ShellDrillScratch::new();
+    let dir = scratch.path().display().to_string();
+    let script = format!(
+        "(sleep 120 & echo $! > {dir}/covered; \
+         while [ ! -e {dir}/release ]; do sleep 0.05; done) & while :; do sleep 1; done"
+    );
+    let f = fixture_with_provider(Some(&script));
+    let _turn = running(&f);
+    let covered: u32 = file(&scratch.path().join("covered"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    let _cleanup = SiblingCleanup::new(vec![covered]);
+    let run_id = f
+        .state
+        .reach_for_peer(&inspect(covered).unwrap().0)
+        .unwrap()
+        .run_id;
+    // The teardown has ended the run and dropped its covers; its process tree is still tracked,
+    // as it is until the same teardown removes it.
+    let mut ended = f.state.owned.provider_store.get_run(&run_id).unwrap();
+    ended.mark_ended();
+    f.state
+        .owned
+        .provider_store
+        .write()
+        .insert_run_for_test(ended);
+    f.state
+        .owned
+        .provider_process_tracking
+        .write()
+        .agent_covered
+        .remove(&run_id);
+
+    let refused = f.state.cover_agent_process(
+        &run_id,
+        &crate::local::CoverKernelAccessProcessRequest {
+            pid: covered,
+            start: None,
+        },
+    );
+    assert!(
+        !f.state
+            .owned
+            .provider_process_tracking
+            .snapshot()
+            .agent_covered
+            .contains_key(&run_id),
+        "the ended run's covers came back"
+    );
+    assert_eq!(
+        crate::runtime::kernel_access::Refusal::exact(&refused.unwrap_err()),
+        Some(crate::runtime::kernel_access::Refusal::Ended)
+    );
+}
+
+/// Row 776: restart recovery ends the handed-over runs no recovered prompt claimed, and with them
+/// the covers the hot reload carried for them; a claimed, running run keeps its covers.
+#[tokio::test]
+async fn restart_recovery_ends_the_covers_of_unclaimed_handed_over_runs() {
+    let f = fixture_with_provider(None);
+    let cover = inspect(std::process::id()).unwrap().0;
+    let unclaimed = "a-handed-over-run-no-prompt-claimed".to_string();
+    let covers = BTreeMap::from([
+        (f.run.id().to_string(), vec![cover.clone()]),
+        (unclaimed.clone(), vec![cover.clone()]),
+    ]);
+    f.state
+        .owned
+        .provider_process_tracking
+        .write()
+        .agent_covered = covers;
+
+    f.state.end_agent_covers_left_by_restart();
+
+    assert_eq!(
+        f.state
+            .owned
+            .provider_process_tracking
+            .snapshot()
+            .agent_covered,
+        BTreeMap::from([(f.run.id().to_string(), vec![cover])]),
+        "the unclaimed run's covers stay behind"
+    );
+}
+
 /// Row 776: a stopping kernel has copied, or is about to copy, the covers it hands to the next
 /// program, so it refuses a later cover for a retry there instead of acknowledging one it drops.
 #[tokio::test]
