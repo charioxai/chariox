@@ -218,3 +218,46 @@ fn shutdown_cleanup_preserves_sessions_and_clears_runtime_state() {
         .iter()
         .all(|event| event.kind != "session.ended"));
 }
+
+/// A launch that reaches the provider service after the stop listed its runs
+/// (a wake or recovery task still running) must not start a process the stop never ends.
+#[test]
+fn a_provider_launch_after_shutdown_began_starts_no_process() {
+    let worktree = crate::test_support::TestWorktree::new("a_provider_launch_after_shutdown_began");
+    let mut app =
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
+    let (session, _agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+
+    app.shutdown_cleanup()
+        .expect("shutdown cleanup should succeed");
+    let late_launch = app.launch_provider(LaunchProviderRequest::new(
+        session.id(),
+        "dev-stub",
+        "claude-code",
+        "default",
+        "sonnet",
+    ));
+
+    let error = match late_launch {
+        Ok(run) => {
+            // End the exact process this test started before failing.
+            let _ = crate::app::ProviderProcessTracker::new(&mut app).remove_run(run.id());
+            panic!(
+                "a launch after shutdown began started provider run {}",
+                run.id()
+            );
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("the kernel is stopping"),
+        "the refusal must say why and that a retry works later: {error}"
+    );
+    assert!(app
+        .provider_process_tracking
+        .snapshot()
+        .processes
+        .is_empty());
+}

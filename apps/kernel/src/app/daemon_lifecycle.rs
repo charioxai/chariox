@@ -18,6 +18,9 @@ impl DaemonApp {
     }
 
     pub fn shutdown_cleanup(&mut self) -> Result<(), DaemonError> {
+        // Before the runs are listed: a launch racing the stop either commits
+        // first and is ended below, or is refused.
+        self.providers.stop_launches_for_shutdown();
         let session_ids = self
             .sessions
             .list_sessions()

@@ -25,6 +25,9 @@ pub struct ProviderProcessService {
     next_run_number: u64,
     launching: std::collections::BTreeSet<(String, String)>,
     session_retirement_epochs: BTreeMap<String, u64>,
+    /// The kernel's stop ends the runs committed before it; a run committed
+    /// after it would start a provider that outlives the kernel.
+    kernel_stopping: bool,
 }
 
 impl ProviderProcessService {
@@ -61,6 +64,7 @@ impl ProviderProcessService {
             next_run_number: 0,
             launching: Default::default(),
             session_retirement_epochs: Default::default(),
+            kernel_stopping: false,
         }
     }
 
