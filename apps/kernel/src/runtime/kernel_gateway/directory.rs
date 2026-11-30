@@ -100,9 +100,12 @@ impl Directory {
             }
             // The relay gives a machine's names to its kernels in registration order, so a name
             // only a kernel that left the list carries may now belong to another one: a fresh
-            // list decides. When the list cannot be renewed, the kernel it named is still asked.
+            // list decides, even one taken a moment ago: the name may have moved since. When the
+            // list cannot be renewed, the kernel it named is still asked.
             Ok(_) => {
-                let _ = self.refresh().await;
+                if self.refresh_now().await.is_ok() {
+                    self.merge();
+                }
             }
             Err(_) => self.refresh().await?,
         }
@@ -575,10 +578,12 @@ mod tests {
         );
     }
 
-    /// An old list whose renewal shows the relay's names as they are now.
+    /// A list whose renewal shows the relay's names as they are now.
     struct Renamed {
+        fresh: bool,
         listed: Mutex<Vec<RelayKernelPresence>>,
         renewed: Mutex<Vec<RelayKernelPresence>>,
+        refreshes: std::sync::atomic::AtomicU32,
     }
 
     impl InventorySource for Renamed {
@@ -589,49 +594,60 @@ mod tests {
             self.listed.lock().unwrap().clone()
         }
         fn is_fresh(&self) -> bool {
-            false
+            self.fresh
         }
         fn refreshed_within(&self, _max_age_ms: u64) -> bool {
-            false
+            self.fresh
         }
         fn refresh(
             &self,
         ) -> Pin<Box<dyn Future<Output = Result<(), crate::error::DaemonError>> + Send + '_>>
         {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
             *self.listed.lock().unwrap() = self.renewed.lock().unwrap().clone();
             Box::pin(async { Ok(()) })
         }
     }
 
     // The first kernel of a machine disconnects and the relay gives its name `b3` to the next
-    // one (`b3-2` before). An old list still shows that one as `b3-2`: `b3` is not sent to the
-    // kernel that left, the renewed list shows both kernels carry it.
+    // one (`b3-2` before). A list, old or taken a moment ago, still shows that one as `b3-2`:
+    // `b3` is not sent to the kernel that left, the renewed list shows both kernels carry it.
     #[tokio::test]
     async fn a_name_the_relay_gave_to_another_kernel_is_asked_of_a_renewed_list() {
-        let (first, second) = (
-            kernel("k-first", Some("b3"), "ovh-b3", true),
-            kernel("k-second", Some("b3-2"), "ovh-b3", true),
-        );
-        let source = Arc::new(Renamed {
-            listed: Mutex::new(vec![first.clone(), second.clone()]),
-            renewed: Mutex::new(vec![first, second.clone()]),
-        });
-        let directory = Directory::new(source.clone());
-        assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-first");
-        *source.listed.lock().unwrap() = vec![second.clone()];
-        *source.renewed.lock().unwrap() = vec![kernel("k-second", Some("b3"), "ovh-b3", true)];
-        let ambiguous = directory.resolve("b3").await.unwrap_err();
-        assert_eq!(ambiguous.code(), "kernel_ambiguous");
-        let message = ambiguous.message();
-        assert!(
-            message.contains("k-first") && message.contains("k-second"),
-            "{message}"
-        );
-        // The kernel that left is still asked by its id, at once.
-        assert_eq!(
-            directory.resolve("k-first").await.unwrap().kernel_id,
-            "k-first"
-        );
+        for fresh in [false, true] {
+            let (first, second) = (
+                kernel("k-first", Some("b3"), "ovh-b3", true),
+                kernel("k-second", Some("b3-2"), "ovh-b3", true),
+            );
+            let source = Arc::new(Renamed {
+                fresh,
+                listed: Mutex::new(vec![first.clone(), second.clone()]),
+                renewed: Mutex::new(vec![first, second.clone()]),
+                refreshes: std::sync::atomic::AtomicU32::new(0),
+            });
+            let directory = Directory::new(source.clone());
+            assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-first");
+            // Let a renewal behind that request finish before the list changes.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            *source.listed.lock().unwrap() = vec![second.clone()];
+            *source.renewed.lock().unwrap() = vec![kernel("k-second", Some("b3"), "ovh-b3", true)];
+            let before = source.refreshes.load(Ordering::SeqCst);
+            let ambiguous = directory.resolve("b3").await.unwrap_err();
+            assert_eq!(ambiguous.code(), "kernel_ambiguous", "fresh list: {fresh}");
+            let message = ambiguous.message();
+            assert!(
+                message.contains("k-first") && message.contains("k-second"),
+                "{message}"
+            );
+            assert!(source.refreshes.load(Ordering::SeqCst) > before);
+            // The kernel that left is still asked by its id, at once.
+            assert_eq!(
+                directory.resolve("k-first").await.unwrap().kernel_id,
+                "k-first"
+            );
+        }
     }
 
     #[test]
