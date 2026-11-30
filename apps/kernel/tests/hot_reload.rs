@@ -2038,6 +2038,7 @@ fn claude_turn_across_a_hot_reload(login: Login) {
 fn claude_launch_receipts(scratch: &Path) -> std::io::Result<Vec<Value>> {
     use std::io::BufRead as _;
     let mut receipts = Vec::new();
+    let mut invalid_lines = 0;
     'files: for entry in std::fs::read_dir(scratch.join("logs"))? {
         let path = entry?.path();
         if path
@@ -2048,6 +2049,7 @@ fn claude_launch_receipts(scratch: &Path) -> std::io::Result<Vec<Value>> {
         }
         for line in std::io::BufReader::new(std::fs::File::open(path)?).lines() {
             let Ok(record) = serde_json::from_str::<Value>(&line?) else {
+                invalid_lines += 1;
                 continue;
             };
             if !matches!(
@@ -2083,6 +2085,9 @@ fn claude_launch_receipts(scratch: &Path) -> std::io::Result<Vec<Value>> {
                 break 'files;
             }
         }
+    }
+    if invalid_lines != 0 {
+        eprintln!("Claude lifecycle diagnostics could not parse {invalid_lines} log lines; receipts may be incomplete");
     }
     receipts.sort_by_key(|receipt| receipt["timestamp_ms"].as_u64());
     Ok(receipts)
