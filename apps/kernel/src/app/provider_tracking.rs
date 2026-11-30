@@ -34,6 +34,13 @@ pub(crate) struct ProviderProcessTrackingState {
 }
 
 impl ProviderProcessTrackingStore {
+    /// A starting kernel's store: the runs it adopts from a hot reload keep their covers.
+    pub(crate) fn received() -> Self {
+        let store = Self::default();
+        store.write().agent_covered = crate::hot_reload::take_agent_covered();
+        store
+    }
+
     pub(crate) fn read(&self) -> MutexGuard<'_, ProviderProcessTrackingState> {
         self.inner
             .lock()
