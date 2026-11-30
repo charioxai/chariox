@@ -2106,8 +2106,9 @@ async fn a_watched_process_lost_in_a_restart_is_reported_with_the_next_step() {
         .map(|event| event.payload.to_string())
         .find(|payload| payload.contains("process_lost"))
         .expect("the agent is told the watch was lost");
+    // No process was found: it may have done its work, so the next step is to check, not rerun.
     assert!(
-        reported.contains("start it again") && reported.contains("watch the new one"),
+        reported.contains("check its output and what it changed before"),
         "the report names what to do next: {reported}"
     );
 }
