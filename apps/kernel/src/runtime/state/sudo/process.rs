@@ -97,7 +97,13 @@ impl KernelRuntimeState {
             .tracked_provider_run(chain)
             .ok()
             .or_else(|| self.job_run_of_chain(chain))?;
-        let run = self.owned.provider_store.get_run(&run_id).ok()?;
+        self.live_run_agent(&run_id)
+            .map(|agent| (&chain[index], agent))
+    }
+
+    /// The agent a run speaks for, while it is that agent's current run and running.
+    fn live_run_agent(&self, run_id: &str) -> Option<crate::agent::AgentInstance> {
+        let run = self.owned.provider_store.get_run(run_id).ok()?;
         let agent = self
             .owned
             .agent_store
@@ -109,7 +115,22 @@ impl KernelRuntimeState {
             .get_run_for_agent(run.session_id(), agent.id())
             .is_some_and(|current| current.id() == run_id);
         (current && run.state() == crate::provider::ProviderRunState::Running && !agent.archived())
-            .then_some((&chain[index], agent))
+            .then_some(agent)
+    }
+
+    /// Whether `holder` is the own process of a running job that no longer speaks for an agent
+    /// run: the run that started it ended, or no agent run started it. Such a job outlives
+    /// the run its access came from, so a grant it holds serves it no longer.
+    pub(in crate::runtime::state) fn job_outlived_its_run(&self, holder: &ProcessIdentity) -> bool {
+        self.owned
+            .room_execs
+            .running_job_rooted_at(holder)
+            .is_some_and(|job| {
+                job.agent_run_id
+                    .as_deref()
+                    .and_then(|run_id| self.live_run_agent(run_id))
+                    .is_none()
+            })
     }
 
     /// The run that started the job `chain` runs in, and where the job's own process sits in

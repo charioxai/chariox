@@ -695,6 +695,19 @@ impl RoomExecService {
         self.running_job(&exec_id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn job_root(&self, exec_id: &str) -> Option<ProcessIdentity> {
+        self.inner
+            .records
+            .lock()
+            .expect("exec records poisoned")
+            .get(exec_id)?
+            .root
+            .lock()
+            .expect("job root poisoned")
+            .clone()
+    }
+
     pub fn start_now(&self, session_id: &str, exec_id: &str) -> Result<(), DaemonError> {
         let record = self.record(session_id, exec_id)?;
         let state = record.state.lock().expect("exec state poisoned");

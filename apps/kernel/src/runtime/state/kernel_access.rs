@@ -564,21 +564,25 @@ impl KernelRuntimeState {
 
     /// Whether the grant still serves a delivery to `peer`. A peer the OS can't read
     /// just now still does: the next confirmed answer decides.
+    /// A job's grant serves it only while the run that started it is live, as admission does.
     pub(crate) fn access_grant_live(&self, id: &str, peer: &ProcessIdentity) -> bool {
         self.sweep_kernel_access();
-        self.owned
+        let holder = self
+            .owned
             .kernel_access
             .lock()
             .expect("access state poisoned")
             .grants
             .get(id)
-            .is_some_and(|grant| {
+            .filter(|grant| {
                 grant.holder.may_contain(peer)
                     || grant
                         .covered
                         .iter()
                         .any(|process| process.may_contain(peer))
             })
+            .map(|grant| grant.holder.clone());
+        holder.is_some_and(|holder| !self.job_outlived_its_run(&holder))
     }
 
     pub(crate) fn access_grant_summary(&self, id: &str) -> Option<KernelAccessGrant> {

@@ -768,6 +768,45 @@ async fn an_agents_job_asks_for_its_kernel_access_as_the_run_that_started_it() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// Row 614: a job's local access grant serves its open connections only while the run
+/// that started the job is live. The job outlives that run, so the connection's delivery
+/// check asks about the run, as a fresh request's admission does, not only whether the
+/// grant's holder is still there.
+#[tokio::test]
+async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "echo JOB_ENV_END; exec sleep 60",
+    );
+    kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let job = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    let grant = state.insert_access_grant_held_by_for_test(job.clone());
+    let bound = std::sync::Mutex::new(Some(grant));
+    assert!(
+        crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), &bound),
+        "a job of a live run keeps its grant's deliveries"
+    );
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    assert!(
+        !crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), &bound),
+        "a job whose run ended gets no more deliveries on its grant"
+    );
+    kernel.stop().await;
+}
+
 /// Row 614: every job is marked as one, so its CLI can say the job has no kernel
 /// credential instead of "start the kernel"; a job whose agent has no live run
 /// gets the mark and no credential.
