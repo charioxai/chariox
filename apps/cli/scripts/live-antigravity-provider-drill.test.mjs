@@ -6,8 +6,8 @@ const worktree = '/tmp/chariox-ag-worktree'
 const permTarget = '/tmp/chariox-ag-worktree/perm-drill-created.txt'
 const permMarker = 'AG_DRILL_123_PERM_OK'
 
-function cardMessage(argsObj) {
-  return `Antigravity wants to run \`run_command\`:\n${JSON.stringify(argsObj, null, 2)}`
+function cardMessage(argsObj, action = 'run_command') {
+  return `Antigravity wants to run \`${action}\`:\n${JSON.stringify(argsObj, null, 2)}`
 }
 
 test('matches serialized JSON double-quoted destination to the intended target', () => {
@@ -64,6 +64,37 @@ test('rejects non-write and chained shell commands', () => {
   assert.equal(
     matchesIntendedPermissionWrite(
       cardMessage({ CommandLine: `echo OTHER_MARKER > "${permTarget}"`, Cwd: worktree }),
+      permMarker,
+      permTarget,
+      worktree,
+    ),
+    false,
+  )
+})
+
+test('rejects non-shell actions or non-CommandLine fields carrying the same command string', () => {
+  const cmd = `echo ${permMarker} > "${permTarget}"`
+  assert.equal(
+    matchesIntendedPermissionWrite(
+      cardMessage({ CommandLine: cmd, Cwd: worktree }, 'write_to_file'),
+      permMarker,
+      permTarget,
+      worktree,
+    ),
+    false,
+  )
+  assert.equal(
+    matchesIntendedPermissionWrite(
+      cardMessage({ script: cmd, Cwd: worktree }, 'other_action'),
+      permMarker,
+      permTarget,
+      worktree,
+    ),
+    false,
+  )
+  assert.equal(
+    matchesIntendedPermissionWrite(
+      cardMessage({ script: cmd, Cwd: worktree }, 'run_command'),
       permMarker,
       permTarget,
       worktree,

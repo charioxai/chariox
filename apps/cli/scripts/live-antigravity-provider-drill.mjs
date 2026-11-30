@@ -709,34 +709,26 @@ async function main() {
   }
 }
 
-function extractDecodedPermissionCommands(message) {
+const SHELL_PERMISSION_ACTIONS = new Set(['run_command'])
+
+function extractShellPermissionCommand(message) {
   const text = String(message ?? '')
   const newlineIdx = text.indexOf('\n')
-  const body = newlineIdx >= 0 ? text.slice(newlineIdx + 1).trim() : text.trim()
-  if (!body) return { commands: [], cwd: null }
+  if (newlineIdx < 0) return null
+  const header = text.slice(0, newlineIdx).trim()
+  const headerMatch = /^Antigravity wants to run `([^`]+)`:$/.exec(header)
+  if (!headerMatch || !SHELL_PERMISSION_ACTIONS.has(headerMatch[1])) return null
+  const body = text.slice(newlineIdx + 1).trim()
+  if (!body) return null
   try {
     const parsed = JSON.parse(body)
-    if (typeof parsed === 'string') return { commands: [parsed], cwd: null }
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const rawCwd = parsed.Cwd ?? parsed.cwd
-      const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? rawCwd.trim() : null
-      const commands = []
-      for (const key of ['CommandLine', 'commandLine', 'command', 'cmd', 'script']) {
-        const value = parsed[key]
-        if (typeof value === 'string') {
-          commands.push(value)
-        } else if (Array.isArray(value)) {
-          for (const item of value) {
-            if (typeof item === 'string') commands.push(item)
-          }
-        }
-      }
-      return { commands, cwd }
-    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    if (typeof parsed.CommandLine !== 'string') return null
+    const cwd = typeof parsed.Cwd === 'string' && parsed.Cwd.trim() ? parsed.Cwd.trim() : null
+    return { action: headerMatch[1], command: parsed.CommandLine, cwd }
   } catch {
-    return { commands: [], cwd: null }
+    return null
   }
-  return { commands: [], cwd: null }
 }
 
 function unquoteShellToken(token) {
@@ -751,24 +743,22 @@ function unquoteShellToken(token) {
 }
 
 export function matchesIntendedPermissionWrite(message, permMarker, permTarget, worktree) {
-  const { commands, cwd } = extractDecodedPermissionCommands(message)
+  const extracted = extractShellPermissionCommand(message)
+  if (!extracted) return false
   const expectedTarget = path.resolve(permTarget)
-  const baseDir = path.resolve(cwd || worktree || path.dirname(expectedTarget))
+  const baseDir = path.resolve(extracted.cwd || worktree || path.dirname(expectedTarget))
   const escapedMarker = String(permMarker).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const writeCommandRe = new RegExp(
     `^\\s*echo\\s+(?:"${escapedMarker}"|'${escapedMarker}'|${escapedMarker})\\s*>\\s*("[^"]+"|'[^']+'|\\S+)\\s*$`,
   )
-  for (const command of commands) {
-    const match = writeCommandRe.exec(command.trim())
-    if (!match) continue
-    const destination = unquoteShellToken(match[1])
-    if (!destination) continue
-    const resolved = path.isAbsolute(destination)
-      ? path.resolve(destination)
-      : path.resolve(baseDir, destination)
-    if (resolved === expectedTarget) return true
-  }
-  return false
+  const match = writeCommandRe.exec(extracted.command.trim())
+  if (!match) return false
+  const destination = unquoteShellToken(match[1])
+  if (!destination) return false
+  const resolved = path.isAbsolute(destination)
+    ? path.resolve(destination)
+    : path.resolve(baseDir, destination)
+  return resolved === expectedTarget
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
