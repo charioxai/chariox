@@ -234,9 +234,10 @@ pub(super) async fn read_catalog(
         message: error.to_string(),
     })
     .and_then(|loaded| loaded);
-    provider_catalog_projection
-        .record_load_outcome(&cache_key, catalog.as_ref().err().map(ToString::to_string));
+    // A waited read answers its own failure to its caller; only background discovery, which
+    // runs for the scopes agents use, keeps a failure for a later deferred change.
     let catalog = catalog?;
+    provider_catalog_projection.clear_load_failure(&cache_key);
     crate::logging::info_with_fields(
         "daemon.startup",
         "provider catalog loaded",
@@ -324,14 +325,19 @@ fn refresh_provider_catalog_in_background(
                 load_provider_catalog(config, registry, owner_user_id, request)
             })
             .await;
-        provider_catalog_projection.record_load_outcome(
-            &cache_key,
-            match &result {
-                Ok(Ok(_)) => None,
-                Ok(Err(error)) => Some(error.to_string()),
-                Err(error) => Some(error.to_string()),
-            },
-        );
+        match &result {
+            Ok(Ok(_)) => provider_catalog_projection.clear_load_failure(&cache_key),
+            Ok(Err(error)) => provider_catalog_projection.record_load_failure(
+                &cache_key,
+                error.to_string(),
+                generation,
+            ),
+            Err(error) => provider_catalog_projection.record_load_failure(
+                &cache_key,
+                error.to_string(),
+                generation,
+            ),
+        }
         match result {
             Ok(Ok(catalog)) => {
                 crate::logging::info_with_fields(

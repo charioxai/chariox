@@ -629,17 +629,26 @@ impl ProviderCatalogProjectionStore {
             .map(|cached| cached.catalog.clone())
     }
 
-    /// Records how a completed discovery of `cache_key` ended: a failure replaces the last one,
-    /// a list clears it.
-    pub(crate) fn record_load_outcome(&self, cache_key: &str, failure: Option<String>) {
+    /// Records that a background discovery of `cache_key`, started under `generation`, failed.
+    /// A discovery against settings an account change has since replaced says nothing about
+    /// the new ones, so its failure is dropped. Checked under the failures lock, which
+    /// `invalidate` also takes to clear them, so an account change never keeps an old failure.
+    pub(crate) fn record_load_failure(&self, cache_key: &str, error: String, generation: u64) {
         let mut failures = self
             .load_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match failure {
-            Some(error) => failures.insert(cache_key.to_string(), error),
-            None => failures.remove(cache_key),
-        };
+        if generation == self.invalidation_generation() {
+            failures.insert(cache_key.to_string(), error);
+        }
+    }
+
+    /// A discovery of `cache_key` produced a list: its last failure no longer applies.
+    pub(crate) fn clear_load_failure(&self, cache_key: &str) {
+        self.load_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(cache_key);
     }
 
     pub(crate) fn load_failure(&self, cache_key: &str) -> Option<String> {
@@ -786,6 +795,11 @@ impl ProviderCatalogProjectionStore {
     pub(crate) fn invalidate(&self) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        // A failure was the old settings' answer; the next discovery decides for the new ones.
+        self.load_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         // MP-08 / MP-10 / MP-11: account metadata is read fresh separately.
         // Keep scoped model metadata for the existing stale-while-refresh path,
         // so account changes do not block on provider model discovery. The
@@ -833,6 +847,31 @@ mod provider_catalog_projection_tests {
             default: Default::default(),
             connected: vec![provider.to_string()],
         }
+    }
+
+    // Review P2 on #1864: a discovery that fails against settings an account change replaced
+    // reports nothing for the new settings, and an account change ends any kept failure.
+    #[test]
+    fn a_failure_from_replaced_account_settings_is_not_reported() {
+        let store = ProviderCatalogProjectionStore::default();
+        let before = store.invalidation_generation();
+        store.record_load_failure("scope", "the account needs sign-in".into(), before);
+        assert_eq!(
+            store.load_failure("scope").as_deref(),
+            Some("the account needs sign-in")
+        );
+        store.invalidate();
+        assert_eq!(
+            store.load_failure("scope"),
+            None,
+            "the account change ends it"
+        );
+        store.record_load_failure("scope", "the account needs sign-in".into(), before);
+        assert_eq!(
+            store.load_failure("scope"),
+            None,
+            "a load started before the change reports nothing for the new settings"
+        );
     }
 
     #[test]
