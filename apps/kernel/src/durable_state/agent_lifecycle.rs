@@ -1445,7 +1445,8 @@ fn write_task(
 }
 /// Whether the payload `p` holds an obligation that still requires resolution (the SQL of
 /// `AgentObligation::requires_resolution`: open or settling, or failed after a dispatch that was
-/// not rejected), or an obligation entry that is not a readable obligation: such a task stays
+/// not rejected), or an obligation entry that is not a readable obligation (a required field that
+/// is not text, or an optional one present as neither text nor null): such a task stays
 /// swept, where reading it quarantines the row for the owner. (`json_each` hands a string element
 /// back as plain text: only an object is read, by its fields.)
 fn owes_resolution(p: &str) -> String {
@@ -1456,6 +1457,8 @@ fn owes_resolution(p: &str) -> String {
              OR json_type(o.value,'$.kind') IS NOT 'text' \
              OR json_type(o.value,'$.status') IS NOT 'text' \
              OR json_type(o.value,'$.dispatch_state') IS NOT 'text' \
+             OR json_type(o.value,'$.resource_id') NOT IN ('text','null') \
+             OR json_type(o.value,'$.completion_task_id') NOT IN ('text','null') \
              OR json_extract(o.value,'$.status') IN ('open','settling') \
              OR (json_extract(o.value,'$.status')='failed' \
                  AND json_extract(o.value,'$.dispatch_state') IS NOT 'rejected')) \
