@@ -183,3 +183,73 @@ sleep 1; exit 3"#,
         "stopping the agent's released processes left the job running"
     );
 }
+
+fn parent_of(pid: i32) -> Option<i32> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat[stat.rfind(')')? + 1..]
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        })
+}
+
+/// A replacement (settings change, workflow provider swap) ends the old provider, not the agent:
+/// a job that detached after a Stop captured the tree is the agent's, not the old provider's.
+#[test]
+fn a_replaced_provider_exits_and_its_detached_job_stays_the_agents() {
+    let worktree = crate::test_support::TestWorktree::new("pty-replaced-job");
+    // The job starts under a tool shell that returns two seconds later, leaving it detached.
+    let run = agent_run(
+        &worktree,
+        "pty-replaced-run",
+        "pty-replaced-agent",
+        &format!(
+            r#"({} </dev/null >/dev/null 2>&1 & sleep 2) &
+while IFS= read -r line; do :; done"#,
+            crate::test_support::session_job("\"$DETACHED\"", 8896),
+        ),
+    );
+    let mut manager = PtyManager::new();
+    manager
+        .spawn_for_run(&run)
+        .expect("the provider process starts");
+    wait_for_pids(&worktree, &["detached.pid"]);
+    let job = pid(&worktree, "detached.pid").unwrap();
+    let tool_shell = parent_of(job).expect("the job has a parent");
+    // A Stop captures the provider's tree while the tool shell still parents the job.
+    manager
+        .capture_prompt_abort_processes(run.id())
+        .expect("the tree is captured");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while parent_of(job) == Some(tool_shell) {
+        assert!(Instant::now() < deadline, "the tool shell did not return");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let provider = manager
+        .process_id(run.id())
+        .ok()
+        .flatten()
+        .expect("the provider process has a PID") as i32;
+    manager
+        .remove_process_retrying(run.id())
+        .expect("the old provider retires");
+    let provider_exited = !alive(provider);
+    std::thread::sleep(Duration::from_millis(600));
+    let job_alive = alive(job);
+    let (listed, stopped) = listed_then_stopped("pty-replaced-agent", job);
+    // SAFETY: the positive PID of the job this test started; never a group.
+    unsafe { libc::kill(job, libc::SIGKILL) };
+    assert!(provider_exited, "the old provider survived its replacement");
+    assert!(
+        job_alive,
+        "a job the agent detached ended with its replaced provider"
+    );
+    assert!(listed, "the detached job is not listed under its agent");
+    assert!(
+        stopped,
+        "stopping the agent's released processes left the job running"
+    );
+}
