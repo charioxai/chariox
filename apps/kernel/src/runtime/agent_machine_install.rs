@@ -236,6 +236,28 @@ impl KernelRuntimeState {
         account_id: String,
         credential: String,
     ) {
+        self.spawn_acquired_machine_install_watcher_with_intervals(
+            allocation_ref,
+            initial_state,
+            api_url,
+            account_id,
+            credential,
+            WATCH_POLL_INTERVAL,
+            TRANSFER_POLL_INTERVAL,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_acquired_machine_install_watcher_with_intervals(
+        &self,
+        allocation_ref: String,
+        initial_state: String,
+        api_url: String,
+        account_id: String,
+        credential: String,
+        watch_interval: Duration,
+        transfer_poll_interval: Duration,
+    ) {
         let Some(driver) = self.agent_install_driver() else {
             return;
         };
@@ -258,8 +280,8 @@ impl KernelRuntimeState {
                 &driver,
                 &allocation_ref,
                 &initial_state,
-                WATCH_POLL_INTERVAL,
-                TRANSFER_POLL_INTERVAL,
+                watch_interval,
+                transfer_poll_interval,
                 |allocation| {
                     let (live_api_url, live_account_id, live_credential) = state
                         .current_cloud_enrollment()
@@ -1491,6 +1513,229 @@ mod tests {
         assert!(
             runtime.pending_agent_install_ticket("env-interleave").is_none(),
             "retained ticket is cleared after source-side completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn production_watcher_uses_rotated_enrollment_credential_over_http_without_extra_inventory_read()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local control-plane fixture server");
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: api_url.clone(),
+            account_id: "acct-1".into(),
+            kernel_credential: Some("initial-grant-cred".into()),
+            ..Default::default()
+        });
+        let app = crate::DaemonApp::bootstrap(config).expect("bootstrap test app");
+        let projection = app.config_projection_store();
+        let runtime = runtime_state_from_app(app);
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let started_for_driver = Arc::clone(&started);
+        runtime.set_agent_install_driver(AgentInstallDriver {
+            start: Arc::new(move |ticket, _context| {
+                started_for_driver.fetch_add(1, Ordering::SeqCst);
+                let plan = ticket.context_plan.package_binding();
+                Ok(ManagedContextOutboundOperationStatus {
+                    context_id: plan.context_id,
+                    plan_digest: plan.plan_digest,
+                    phase: ManagedContextOutboundOperationPhase::Completed,
+                    accepted_bytes: 1,
+                    package_size_bytes: 1,
+                    receipt: None,
+                    failure_code: None,
+                    failure_message: None,
+                    retryable: false,
+                    updated_at_ms: 1,
+                })
+            }),
+            status: Arc::new(|context_id| {
+                Ok(ManagedContextOutboundOperationStatus {
+                    context_id: context_id.into(),
+                    plan_digest: format!("sha256:{}", "a".repeat(64)),
+                    phase: ManagedContextOutboundOperationPhase::Completed,
+                    accepted_bytes: 1,
+                    package_size_bytes: 1,
+                    receipt: None,
+                    failure_code: None,
+                    failure_message: None,
+                    retryable: false,
+                    updated_at_ms: 1,
+                })
+            }),
+        });
+
+        let seen_get_creds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_ticket_creds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let get_creds_srv = Arc::clone(&seen_get_creds);
+        let ticket_creds_srv = Arc::clone(&seen_ticket_creds);
+        let projection_srv = projection.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut get_calls = 0usize;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len = None;
+                let mut header_end = None;
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some(val) = line
+                                    .split_once(':')
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                    .map(|(_, v)| v.trim())
+                                {
+                                    content_len = val.parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                }
+                let body_bytes = &raw[header_end.unwrap_or(raw.len())..];
+                let payload: serde_json::Value =
+                    serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+                let cred = payload["kernelCredential"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let action = payload["request"]["action"].as_str().unwrap_or_default();
+                let (status_line, resp_body) = match action {
+                    "get" => {
+                        get_creds_srv.lock().unwrap().push(cred.clone());
+                        let current_call = get_calls;
+                        get_calls += 1;
+                        if current_call == 0 {
+                            let mut updated = projection_srv.snapshot();
+                            updated.cloud_relay.as_mut().unwrap().kernel_credential =
+                                Some("rotated-grant-cred".into());
+                            projection_srv.update(updated);
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "kind": "machine",
+                                    "request_id": "req-http-rot",
+                                    "allocation_ref": "env-http-rot",
+                                    "state": "provisioning",
+                                    "revision": 1,
+                                    "available_actions": [],
+                                    "access_state": "pending",
+                                    "access_reason": null,
+                                    "kernel_target": null
+                                })
+                                .to_string(),
+                            )
+                        } else if cred != "rotated-grant-cred" {
+                            (
+                                "403 Forbidden",
+                                serde_json::json!({
+                                    "error": {
+                                        "code": "authorization_denied",
+                                        "message": "revoked credential"
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "kind": "machine",
+                                    "request_id": "req-http-rot",
+                                    "allocation_ref": "env-http-rot",
+                                    "state": AWAITING_CONTEXT,
+                                    "revision": 1,
+                                    "available_actions": [],
+                                    "access_state": "pending",
+                                    "access_reason": null,
+                                    "kernel_target": null
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    "context_transfer" => {
+                        ticket_creds_srv.lock().unwrap().push(cred.clone());
+                        if cred != "rotated-grant-cred" {
+                            (
+                                "403 Forbidden",
+                                serde_json::json!({
+                                    "error": {
+                                        "code": "authorization_denied",
+                                        "message": "revoked credential"
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                serde_json::to_string(&ControlPlaneResponse::ContextTransfer {
+                                    ticket: Box::new(dummy_ticket("ctx-http-rot")),
+                                })
+                                .unwrap(),
+                            )
+                        }
+                    }
+                    other => panic!("unexpected /control-plane action: {other}"),
+                };
+                let http = format!(
+                    "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            }
+        });
+
+        runtime.spawn_acquired_machine_install_watcher_with_intervals(
+            "env-http-rot".into(),
+            "provisioning".into(),
+            api_url,
+            "acct-1".into(),
+            "initial-grant-cred".into(),
+            Duration::from_millis(15),
+            Duration::from_millis(15),
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "production watcher did not fetch ticket and start transfer after credential rotation"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        server_task.abort();
+
+        assert_eq!(
+            *seen_get_creds.lock().unwrap(),
+            vec!["initial-grant-cred", "rotated-grant-cred"],
+            "production watcher refreshes live enrollment credential across HTTP polls"
+        );
+        assert_eq!(
+            *seen_ticket_creds.lock().unwrap(),
+            vec!["rotated-grant-cred"],
+            "production watcher sends rotated credential to /control-plane context_transfer automatically"
         );
     }
 }

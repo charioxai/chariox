@@ -313,11 +313,13 @@ pub(crate) async fn execute(
         } = request
         {
             let prior_acquire = state.prior_agent_acquire_attempt(request_id);
-            let attempt_launch_id = if prior_acquire.is_some() {
-                format!("agent-acquire:{request_id}:retry-{:016x}", rand::random::<u64>())
-            } else {
-                format!("agent-acquire:{request_id}")
-            };
+            // Every preflight gets its own unique launch_id so two Rooms entering preflight
+            // concurrently before either posts can never overwrite each other's Vault carry-hold
+            // command; `record_agent_acquire_posting` persists the winning Room's launch_id.
+            let attempt_launch_id = format!(
+                "agent-acquire:{request_id}:{:016x}",
+                rand::random::<u64>()
+            );
             let cloud_already_accepted = match prior_acquire.as_ref() {
                 Some(attempt)
                     if attempt.state == "accepted" && attempt.allocation_ref.is_some() =>
@@ -714,58 +716,55 @@ mod tests {
 
     #[test]
     fn decodes_cloud_acquire_get_release_and_list_responses_with_request_id() {
-        let machine_payload = serde_json::json!({
-            "kind": "machine",
-            "request_id": "req-agent-582",
-            "allocation_ref": "env-582",
-            "state": "awaiting_context",
-            "revision": 2,
-            "available_actions": ["release"],
-            "access_state": "pending",
-            "access_reason": null,
-            "kernel_target": null
-        });
-        let decoded_machine = decode_cloud_control_plane_response(machine_payload)
-            .expect("machine payload carrying request_id must decode");
-        assert_eq!(
-            decoded_machine.machine_request_id.as_deref(),
-            Some("req-agent-582")
-        );
-        assert!(matches!(
-            decoded_machine.response,
-            ControlPlaneResponse::Machine { ref allocation_ref, ref state, .. }
-                if allocation_ref == "env-582" && state == "awaiting_context"
-        ));
+        // Shared wire fixture verified against Cloud's real Fastify HTTP `/control-plane` route
+        // in `chariox-cloud` (`apps/api/src/managed-environments/control-plane-http.test.ts`).
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/control-plane-agent-machine-responses.json"
+        ))
+        .expect("parse shared Cloud /control-plane response fixture");
 
-        let list_payload = serde_json::json!({
-            "kind": "machines",
-            "machines": [
-                {
-                    "allocation_ref": "env-582",
-                    "request_id": "req-agent-582",
-                    "name": "machine-1",
-                    "state": "awaiting_context",
-                    "revision": 2,
-                    "since": "2026-11-30T20:00:00.000Z",
-                    "kernel_id": null,
-                    "machine_id": null,
-                    "available_actions": ["release"]
-                }
-            ],
-            "saved_states": []
-        });
-        let decoded_list = decode_cloud_control_plane_response(list_payload)
-            .expect("list payload carrying per-row request_id must decode");
+        for (action, expected_state, expected_revision) in [
+            ("acquire", "creating", 1u64),
+            ("get", "ready", 1u64),
+            ("release", "deleted", 2u64),
+        ] {
+            let decoded = decode_cloud_control_plane_response(fixture[action].clone())
+                .unwrap_or_else(|e| panic!("HTTP {action} response must decode: {e}"));
+            assert_eq!(
+                decoded.machine_request_id.as_deref(),
+                Some("req-contract-1"),
+                "{action} response preserves agent request_id internally"
+            );
+            assert!(
+                matches!(
+                    decoded.response,
+                    ControlPlaneResponse::Machine {
+                        ref allocation_ref,
+                        ref state,
+                        revision,
+                        ..
+                    } if allocation_ref == "env-contract-1"
+                        && state == expected_state
+                        && revision == expected_revision
+                ),
+                "unexpected decoded {action} response: {:?}",
+                decoded.response
+            );
+        }
+
+        let decoded_list = decode_cloud_control_plane_response(fixture["list"].clone())
+            .expect("HTTP list response carrying per-row request_id must decode");
         assert_eq!(
             decoded_list
                 .machine_row_request_ids
-                .get("env-582")
+                .get("env-contract-1")
                 .map(String::as_str),
-            Some("req-agent-582")
+            Some("req-contract-1")
         );
         assert!(matches!(
             decoded_list.response,
-            ControlPlaneResponse::Machines { ref machines, .. } if machines.len() == 1
+            ControlPlaneResponse::Machines { ref machines, .. }
+                if machines.len() == 1 && machines[0].allocation_ref == "env-contract-1"
         ));
     }
 }

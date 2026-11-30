@@ -202,6 +202,7 @@ pub enum SeedVaultImportOutcome {
 struct SeedVaultOwnershipMarker {
     owner_id: String,
     publication_id: String,
+    kdf: VaultKdfConfig,
 }
 
 fn read_seed_ownership_marker(marker_path: &Path) -> Option<SeedVaultOwnershipMarker> {
@@ -266,16 +267,22 @@ fn write_seed_ownership_marker(
     Ok(())
 }
 
-fn vault_matches_publication(path: &Path, expected_publication_id: &str) -> bool {
+fn vault_matches_publication(
+    path: &Path,
+    expected_publication_id: &str,
+    expected_kdf: &VaultKdfConfig,
+) -> bool {
     !expected_publication_id.is_empty()
-        && read_vault_file(path)
-            .ok()
-            .is_some_and(|existing| existing.publication_id.as_deref() == Some(expected_publication_id))
+        && read_vault_file(path).ok().is_some_and(|existing| {
+            existing.publication_id.as_deref() == Some(expected_publication_id)
+                && existing.kdf == *expected_kdf
+        })
 }
 
 /// Returns true ONLY when the durable ownership marker names `owner_id` AND the on-disk Vault
-/// file carries the exact random `publication_id` written by that import. A stale marker left by
-/// a pre-rename crash never matches an owner-created Vault (even one seeded from the same source).
+/// file carries both the exact random `publication_id` and `kdf` written by that import. A stale
+/// marker left by a pre-rename crash never matches an owner-created Vault (even one seeded from
+/// the same source), and an owner-rekeyed Vault never matches rollback.
 pub fn vault_owned_by_seed(
     path: impl AsRef<Path>,
     marker_path: impl AsRef<Path>,
@@ -285,7 +292,8 @@ pub fn vault_owned_by_seed(
     let Some(marker) = read_seed_ownership_marker(marker_path.as_ref()) else {
         return false;
     };
-    marker.owner_id == owner_id && vault_matches_publication(&path, &marker.publication_id)
+    marker.owner_id == owner_id
+        && vault_matches_publication(&path, &marker.publication_id, &marker.kdf)
 }
 
 /// Atomically checks Vault absence, records seed ownership (`owner_id` + unique random
@@ -356,6 +364,7 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
             let existing = read_vault_file(&path)?;
             validate_vault_file(&existing)?;
             if existing.publication_id.as_deref() == Some(marker.publication_id.as_str())
+                && existing.kdf == marker.kdf
                 && decrypt_vault_payload(&existing, key.as_ref()).is_ok()
             {
                 let expires_at_ms = unlock_expiry_ms(lease, crate::session::unix_epoch_ms());
@@ -383,6 +392,7 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
     let marker = SeedVaultOwnershipMarker {
         owner_id: owner_id.to_string(),
         publication_id: publication_id.clone(),
+        kdf: seed.kdf.clone(),
     };
     write_seed_ownership_marker(marker_path, &marker)?;
     if let Err(error) = write_vault_file(
@@ -395,7 +405,7 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
         // Only drop the ownership marker if the Vault file was NOT published into place. If
         // `write_vault_file` returned an error after `rename` (e.g. parent dir sync failure),
         // keeping the marker preserves ownership so replay can reopen or rollback can remove it.
-        if !vault_matches_publication(&path, &publication_id) {
+        if !vault_matches_publication(&path, &publication_id, &seed.kdf) {
             let _ = fs::remove_file(marker_path);
         }
         return Err(error);
@@ -454,9 +464,9 @@ pub fn rollback_seed_owned_vault(
         let _ = fs::remove_file(marker_path);
         return Ok(false);
     }
-    if !vault_matches_publication(&path, &marker.publication_id) {
-        // Stale pre-rename marker: the Vault file on disk was created independently (even if
-        // seeded from the exact same source KDF). Clean only the stale marker and leave it intact.
+    if !vault_matches_publication(&path, &marker.publication_id, &marker.kdf) {
+        // Stale pre-rename marker or owner-rekeyed Vault: the Vault file on disk no longer belongs
+        // to this seed publication. Clean only the stale marker and leave the Vault intact.
         let _ = fs::remove_file(marker_path);
         return Ok(false);
     }
@@ -648,6 +658,7 @@ mod tests {
             &SeedVaultOwnershipMarker {
                 owner_id: "ctx-interrupted".to_string(),
                 publication_id: "pub-interrupted-1".to_string(),
+                kdf: seed.kdf.clone(),
             },
         )
         .unwrap();
@@ -691,6 +702,7 @@ mod tests {
             &SeedVaultOwnershipMarker {
                 owner_id: "ctx-interrupted-same-seed".to_string(),
                 publication_id: "pub-interrupted-2".to_string(),
+                kdf: seed.kdf.clone(),
             },
         )
         .unwrap();
@@ -805,6 +817,79 @@ mod tests {
         assert!(deleted, "rollback deletes verified seed-published Vault");
         assert!(!target.exists());
         assert!(!marker.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn owner_rekey_with_unrelated_secret_preserves_vault_during_terminal_rollback() {
+        let dir = scratch("owner-rekey-preserves-vault");
+        let (source, target, marker) = (
+            dir.join("source.json"),
+            dir.join("target.json"),
+            dir.join("target.json.chariox-seed-import"),
+        );
+        light_vault(&source, "correct horse");
+        let source_private = relay_crypto::generate_private_key_base64();
+        let target_private = relay_crypto::generate_private_key_base64();
+        let target_public =
+            relay_crypto::public_key_from_private_key_base64(&target_private).unwrap();
+        let seed =
+            export_vault_key_seed(&source, "source", &source_private, "target", &target_public)
+                .expect("seal");
+
+        let outcome = create_or_reopen_vault_from_key_seed_marked(
+            &target,
+            &marker,
+            "ctx-rekey",
+            &seed,
+            "target",
+            &target_private,
+            VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        assert_eq!(outcome, SeedVaultImportOutcome::CreatedByThisImport);
+
+        // Owner changes the passphrase on the seed-created Vault and stores an independent secret
+        // while the managed-context import is still pending Cloud completion.
+        let rotated = change_chariox_encrypted_vault_passphrase(
+            &target,
+            "correct horse",
+            "brand new owner passphrase",
+            |_| Ok(()),
+        )
+        .expect("owner rekey succeeds");
+        assert!(rotated.is_some(), "passphrase rotation matched current passphrase");
+        let store = CharioxEncryptedCredentialVaultStore::new(target.clone());
+        store
+            .set_secret("owner_svc", "independent_token", "keep-owner-secret")
+            .unwrap();
+        let rekeyed_bytes = fs::read(&target).unwrap();
+        lock_chariox_encrypted_vault(&target).unwrap();
+
+        // A later terminal import failure invokes rollback; it must NOT unlink the rekeyed Vault.
+        assert!(
+            !vault_owned_by_seed(&target, &marker, "ctx-rekey"),
+            "owner-rekeyed Vault must no longer be owned by the pending seed import"
+        );
+        let deleted = rollback_seed_owned_vault(&target, &marker, "ctx-rekey").unwrap();
+        assert!(!deleted, "terminal rollback must preserve owner-rekeyed Vault");
+        assert_eq!(fs::read(&target).unwrap(), rekeyed_bytes);
+        assert!(!marker.exists(), "stale seed marker is cleaned up");
+
+        // Owner can still unlock with the new passphrase and read their independent secret.
+        unlock_chariox_encrypted_vault(
+            &target,
+            "brand new owner passphrase",
+            VaultUnlockLease::KernelShutdown,
+        )
+        .expect("unlock with new passphrase");
+        assert_eq!(
+            store
+                .get_secret("owner_svc", "independent_token")
+                .unwrap(),
+            "keep-owner-secret"
+        );
+        lock_chariox_encrypted_vault(&target).ok();
         let _ = fs::remove_dir_all(dir);
     }
 }

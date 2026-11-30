@@ -598,7 +598,9 @@ pub fn change_chariox_encrypted_vault_passphrase(
         new_key.as_ref(),
         &plaintext,
         kdf.clone(),
-        file.publication_id.clone(),
+        // Owner passphrase rotation explicitly ends any pending managed-context seed import's
+        // whole-file ownership so a later terminal import rollback never unlinks the rekeyed Vault.
+        None,
     );
     // A write can fail after its rename, at the directory sync. The new file
     // is in use all the same, so the unlocked key follows it. If the file

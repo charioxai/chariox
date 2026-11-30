@@ -594,16 +594,21 @@ async fn acquire_from_room_drives_vault_unlock_card_and_exports_with_room_carry_
     let binding = state
         .agent_install_binding(&alloc)
         .expect("durable install binding recorded for acquired allocation");
-    let expected_launch_id = format!(
-        "agent-acquire:{}",
+    let expected_prefix = format!(
+        "agent-acquire:{}:",
         service.acquires.lock().unwrap()[0]["request_id"]
             .as_str()
             .expect("captured acquire request_id")
     );
     assert_eq!(binding.context.session_id.as_deref(), Some(session_id.as_str()));
-    assert_eq!(
-        binding.context.launch_id.as_deref(),
-        Some(expected_launch_id.as_str())
+    assert!(
+        binding
+            .context
+            .launch_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(&expected_prefix) && id.len() > expected_prefix.len()),
+        "binding launch_id must carry per-attempt unique suffix under {expected_prefix}, got {:?}",
+        binding.context.launch_id
     );
     let guard = state
         .vault_for_login_export(
@@ -800,9 +805,16 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
         list_binding.context.session_id.as_deref(),
         Some(session_id.as_str())
     );
-    assert_eq!(
-        list_binding.context.launch_id.as_deref(),
-        Some(format!("agent-acquire:{derived_request_id}").as_str())
+    let expected_prefix = format!("agent-acquire:{derived_request_id}:");
+    let recovered_launch_id = list_binding
+        .context
+        .launch_id
+        .clone()
+        .expect("recovered launch_id");
+    assert!(
+        recovered_launch_id.starts_with(&expected_prefix)
+            && recovered_launch_id.len() > expected_prefix.len(),
+        "recovered launch_id must match per-attempt prefix {expected_prefix}, got {recovered_launch_id}"
     );
 
     // Clear the binding again and verify read-only Status (`Get`) also recovers the exact Room + launch_id.
@@ -828,7 +840,7 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
     );
     assert_eq!(
         binding.context.launch_id.as_deref(),
-        Some(format!("agent-acquire:{derived_request_id}").as_str())
+        Some(recovered_launch_id.as_str())
     );
 }
 
@@ -1026,4 +1038,140 @@ async fn racing_retry_from_other_room_with_empty_inventory_preserves_first_posti
         recovered.context.launch_id.as_deref(),
         Some(room_1_launch_id.as_str())
     );
+}
+
+#[tokio::test]
+async fn concurrent_preflights_from_two_rooms_use_distinct_launch_ids_so_export_asks_posting_owner_room()
+{
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let room_1 = runs[0].session_id().to_string();
+    let agent_1 = runs[0].agent_instance_id().unwrap().to_string();
+    let (session_2, agent_2_rec) = state
+        .with_app_side_effect({
+            let req = workspace.session_request();
+            move |app| crate::app::KernelSessionService::new(app).create_session(req)
+        })
+        .await
+        .expect("create second room");
+    let room_2 = session_2.id().to_string();
+    let agent_2 = agent_2_rec.id().to_string();
+    assert_ne!(room_1, room_2);
+    let grant_1 = state.insert_access_grant_for_test(&room_1);
+    let grant_2 = state.insert_access_grant_for_test(&room_2);
+
+    let request = rent("req-concurrent-preflight", Some("small"), Some("south"));
+    let mut cmd_1 = rental_command(&request, Some(&grant_1));
+    cmd_1.session_id = Some(room_1.clone());
+    cmd_1.agent_id = Some(agent_1.clone());
+    let mut cmd_2 = rental_command(&request, Some(&grant_2));
+    cmd_2.session_id = Some(room_2.clone());
+    cmd_2.agent_id = Some(agent_2.clone());
+
+    // Both Rooms enter preflight while no posting exists yet; each must receive its own distinct launch_id.
+    let state_1 = state.clone();
+    let req_1 = request.clone();
+    let task_1 = tokio::spawn(async move {
+        let router = state_1.job_router.as_ref().unwrap();
+        crate::runtime::control_plane::execute_acquire(
+            &state_1.owned.config_projection.snapshot(),
+            &state_1,
+            &cmd_1,
+            router.kernel_gateway(),
+            &req_1,
+        )
+        .await
+    });
+    let card_1 = wait_for_vault_unlock_card(&state, &room_1, &agent_1).await;
+
+    let state_2 = state.clone();
+    let req_2 = request.clone();
+    let task_2 = tokio::spawn(async move {
+        let router = state_2.job_router.as_ref().unwrap();
+        crate::runtime::control_plane::execute_acquire(
+            &state_2.owned.config_projection.snapshot(),
+            &state_2,
+            &cmd_2,
+            router.kernel_gateway(),
+            &req_2,
+        )
+        .await
+    });
+    let card_2 = wait_for_vault_unlock_card(&state, &room_2, &agent_2).await;
+
+    // Room 1 unlocks and posts first, owning the durable posting record and allocation binding.
+    state
+        .resolve_terminal_runtime_interaction(
+            &room_1,
+            card_1.id(),
+            "unlock_once",
+            Some(&vault_pass),
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+        )
+        .await
+        .expect("resolve Room 1 unlock card");
+    let _ = task_1.await.unwrap().expect("Room 1 acquire succeeds");
+
+    // Room 2 finishes preflight AFTER Room 1 posted; because its launch_id is distinct, it must
+    // NOT replace Room 1's stored Vault carry-hold command.
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("lock vault before Room 2");
+    state
+        .resolve_terminal_runtime_interaction(
+            &room_2,
+            card_2.id(),
+            "unlock_once",
+            Some(&vault_pass),
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+        )
+        .await
+        .expect("resolve Room 2 unlock card");
+    let _ = task_2.await.unwrap().expect("Room 2 replay succeeds");
+
+    let binding = state
+        .agent_install_binding("allocation-1")
+        .expect("allocation bound to Room 1");
+    assert_eq!(binding.context.session_id.as_deref(), Some(room_1.as_str()));
+
+    // Lock the Vault so the export's next unlock must re-prompt via the stored carry-hold command;
+    // it MUST prompt Room 1 (the posting owner), never Room 2.
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("lock vault before export");
+    let export_state = state.clone();
+    let export_session = binding.context.session_id.clone();
+    let export_launch = binding.context.launch_id.clone();
+    let export_task = tokio::spawn(async move {
+        export_state
+            .vault_for_login_export(export_session.as_deref(), export_launch.as_deref())
+            .await
+    });
+
+    let export_card = wait_for_vault_unlock_card(&state, &room_1, &agent_1).await;
+    assert!(
+        state
+            .owned
+            .session_store
+            .get_session(&room_2)
+            .unwrap()
+            .active_interaction_for_agent(&agent_2)
+            .is_none(),
+        "export unlock must go to Room 1, never to Room 2"
+    );
+    state
+        .resolve_terminal_runtime_interaction(
+            &room_1,
+            export_card.id(),
+            "unlock_once",
+            Some(&vault_pass),
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+        )
+        .await
+        .expect("resolve Room 1 export unlock card");
+    let guard = export_task.await.unwrap().expect("export acquires Vault unlock from Room 1");
+    assert!(guard.still_unlocked());
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
 }
