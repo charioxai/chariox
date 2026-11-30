@@ -309,6 +309,24 @@ async fn an_adopted_command_that_ended_while_the_kernel_was_down_is_not_reported
         !told.contains("start it again"),
         "finished work is not reported as work to start again: {told}"
     );
+    // The agent is woken through its inbox: the outcome it reads there says the same.
+    let events = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap();
+    let outcome = &events
+        .iter()
+        .find(|event| event.source_id == wake.id)
+        .expect("the end is an event for the agent")
+        .payload["public_answer"];
+    assert_eq!(outcome["end"], "lost", "{outcome}");
+    let next = outcome["next"].as_str().unwrap_or_default();
+    assert!(
+        next.contains("may have finished") && next.contains("before running it again"),
+        "the inbox outcome says to check before running it again: {outcome}"
+    );
 }
 
 /// Live finding (drill): the provider's own process and its confinement wrapper carry the run's
