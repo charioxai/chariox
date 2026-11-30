@@ -70,12 +70,11 @@ pub(super) fn spawn_job(
     })
     .collect();
     environment.extend(kernel_access);
-    let launch = crate::provider::managed_isolated_utility_launch(
+    let launch = crate::provider::managed_isolated_job_launch(
         argv[0].clone(),
         argv[1..].to_vec(),
         environment,
-        Some(cwd.to_path_buf()),
-        "agent-job",
+        cwd.to_path_buf(),
     )?;
     let mut command = vec![launch
         .pty_program

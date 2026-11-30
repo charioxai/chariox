@@ -585,6 +585,10 @@ pub struct LaunchProviderRequest {
     /// Kernel-supplied local endpoint for the agent CLI. It grants no authority on its own.
     #[serde(skip)]
     pub(crate) local_access_socket: Option<PathBuf>,
+    /// A process given a kernel credential (a job) runs `chariox` by name, so its
+    /// namespace gets the command, read-only, wherever the command is installed.
+    #[serde(skip)]
+    pub(crate) chariox_command: bool,
     #[serde(
         default,
         skip_serializing_if = "ProviderWriteAccessMode::is_unrestricted"
@@ -788,6 +792,7 @@ impl LaunchProviderRequest {
             project_environment_revision: None,
             preparation_environment: None,
             local_access_socket: None,
+            chariox_command: false,
             write_access_mode: ProviderWriteAccessMode::Unrestricted,
             execution_mode: None,
             permission_level: None,
