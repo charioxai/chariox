@@ -67,4 +67,35 @@ test("row 406: /config agents-offload manages the full no-ask offload budget and
 
   await runSlash("/config agents-offload bogus")
   assert.match(errors.at(-1) ?? "", /usage: \/config agents-offload \[budget\|ask\|on\|off/)
+
+  const setsBeforeUnterminated = sets.length
+  const unsetsBeforeUnterminated = unsets.length
+  await runSlash('/config agents-offload classes "small')
+  assert.equal(errors.at(-1), "unterminated quote")
+  assert.equal(sets.length, setsBeforeUnterminated)
+  assert.equal(unsets.length, unsetsBeforeUnterminated)
+})
+
+test("row 406: /config set keeps JSON quotes intact without shell quote stripping", async () => {
+  const notices: string[] = []
+  const errors: string[] = []
+  const sets: Array<[string, string]> = []
+
+  const deps = {
+    flashFooter: (message: string, tone: "info" | "error") => {
+      if (tone === "error") errors.push(message)
+    },
+    appendNotice: (message: string) => notices.push(message),
+    setUserConfigValue: async (path: string, value: string) => {
+      sets.push([path, value])
+      return { path: "settings", config: { version: 1 } }
+    },
+  }
+
+  const parsed = parseSlashCommand('/config set web_bot_auth.projects ["project-id"]')
+  assert.equal(parsed?.kind, "config")
+  await handleConfigSlashCommand(deps, parsed)
+
+  assert.deepEqual(errors, [])
+  assert.deepEqual(sets, [["web_bot_auth.projects", '["project-id"]']])
 })

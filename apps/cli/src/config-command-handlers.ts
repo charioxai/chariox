@@ -29,6 +29,10 @@ export async function handleConfigSlashCommand(
   deps: ConfigCommandHandlerDeps,
   command: Extract<ParsedSlashCommand, { kind: "config" }>,
 ): Promise<void> {
+  if (command.error) {
+    deps.flashFooter(command.error, "error")
+    return
+  }
   const [subcommand, keyPath, ...rest] = command.args
   if (subcommand === "agents-offload") {
     const change = parseAgentsOffloadChange(keyPath, rest)
