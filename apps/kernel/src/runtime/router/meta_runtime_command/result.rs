@@ -116,6 +116,18 @@ fn summarize_meta_command_response(
             "type": "AgentSpawned",
             "agent": summarize_meta_agent(agent),
         }),
+        LocalDaemonResponse::AgentMovedToRemote { agent } => serde_json::json!({
+            "type": "AgentMovedToRemote",
+            "agent": summarize_meta_agent(agent),
+        }),
+        LocalDaemonResponse::AgentMovedToLocal { agent } => serde_json::json!({
+            "type": "AgentMovedToLocal",
+            "agent": summarize_meta_agent(agent),
+        }),
+        LocalDaemonResponse::AgentMoveAborted { agent } => serde_json::json!({
+            "type": "AgentMoveAborted",
+            "agent": summarize_meta_agent(agent),
+        }),
         LocalDaemonResponse::AgentAliased { agent, .. } => serde_json::json!({
             "type": "AgentAliased",
             "agent": summarize_meta_agent(agent),

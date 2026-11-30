@@ -302,3 +302,60 @@ fn room_admission_admits_the_settings_command() {
             .is_ok()
     );
 }
+
+#[test]
+fn row275_agent_move_parses_remote_and_local_requests_and_rejects_self_or_invalid_flags() {
+    let parent = agent("parent", None);
+    let child = agent("child", Some("parent"));
+    let agents = [parent.clone(), child.clone()];
+    let s = session();
+    let parse = |args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        super::request::meta_agent_request(&s, &parent, &owned, &agents, true)
+    };
+
+    let remote = parse(&["move", "child", "--kernel", "boat-small-1"]).expect("move to kernel");
+    assert!(matches!(
+        remote,
+        crate::local::LocalDaemonRequest::MoveAgentToRemote(req)
+            if req.session_id == s.id() && req.agent_ref == "child" && req.machine_ref == "boat-small-1"
+    ));
+
+    let remote_machine =
+        parse(&["move", "child", "--machine", "hetzner-1"]).expect("move to machine");
+    assert!(matches!(
+        remote_machine,
+        crate::local::LocalDaemonRequest::MoveAgentToRemote(req)
+            if req.agent_ref == "child" && req.machine_ref == "hetzner-1"
+    ));
+
+    let local = parse(&["move", "child", "--local"]).expect("return to local");
+    assert!(matches!(
+        local,
+        crate::local::LocalDaemonRequest::MoveAgentToLocal(req)
+            if req.session_id == s.id() && req.agent_ref == "child" && !req.abort_pending
+    ));
+
+    let abort =
+        parse(&["move", "child", "--local", "--abort-pending"]).expect("abort pending move");
+    assert!(matches!(
+        abort,
+        crate::local::LocalDaemonRequest::MoveAgentToLocal(req)
+            if req.agent_ref == "child" && req.abort_pending
+    ));
+
+    assert!(parse(&["move", "parent", "--kernel", "boat-1"]).is_err(), "self-move refused");
+    assert!(parse(&["move", "child"]).is_err(), "missing destination refused");
+    assert!(
+        parse(&["move", "child", "--kernel", "boat-1", "--local"]).is_err(),
+        "conflicting destination flags refused"
+    );
+    assert!(
+        parse(&["move", "child", "--kernel", "boat-1", "--abort-pending"]).is_err(),
+        "abort-pending with --kernel refused"
+    );
+    assert!(
+        parse(&["move", "child", "--kernel"]).is_err(),
+        "missing kernel value refused"
+    );
+}
