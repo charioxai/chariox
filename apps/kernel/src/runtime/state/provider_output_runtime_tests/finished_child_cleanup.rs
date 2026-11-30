@@ -483,8 +483,10 @@ async fn kfinish_a_handled_receipt_keeps_a_child_that_still_owes_a_terminal_outc
     assert!(child_exists(&team, &kid.child));
 }
 
+/// The end of an unrelated turn publishes the agent's older finished task at that moment (row
+/// 816), with the answer of the older task's own history, never this turn's.
 #[tokio::test]
-async fn kfinish_an_unrelated_turn_does_not_publish_an_older_tasks_answer() {
+async fn kfinish_an_unrelated_turn_publishes_an_older_task_with_its_own_answer() {
     let team = family_of("kfinish-unrelated-publication", 1, None, true, true).await;
     let kid = &team.kids[0];
     let store = &team.runtime.owned.durable_state_store;
@@ -531,16 +533,25 @@ async fn kfinish_an_unrelated_turn_does_not_publish_an_older_tasks_answer() {
         .complete_local_prompt_without_advance(&team.room, &kid.child, Some(&kid.child_run))
         .unwrap();
     team.runtime
-        .finish_agent_task_settlement(Some((current, false)), &kid.child_prompt)
+        .finish_agent_task_settlement(Some((current.clone(), false)), &kid.child_prompt)
         .await
         .unwrap();
     assert!(
-        !store.agent_task_terminal_recorded(&older).unwrap(),
-        "an unrelated native turn cannot supply the older task's public answer"
-    );
-    team.runtime.sweep_agent_lifecycle_for_test().await.unwrap();
-    assert!(
         store.agent_task_terminal_recorded(&older).unwrap(),
-        "recovery publishes the older task from its own history"
+        "the turn end publishes the older task, not a later sweep"
+    );
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    let published = |task: &str| -> Option<String> {
+        db.query_row(
+            "SELECT public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+            rusqlite::params![team.room, task, format!("task-terminal-{task}")],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let current_answer = published(&current.task_id);
+    assert!(
+        current_answer.is_none() || published(&older.task_id) != current_answer,
+        "an unrelated native turn cannot supply the older task's public answer"
     );
 }

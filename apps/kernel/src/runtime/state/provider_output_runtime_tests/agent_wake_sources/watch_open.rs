@@ -262,3 +262,78 @@ async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_anot
     expected.sort();
     assert_eq!(ended, expected, "one end for each task, none earlier");
 }
+
+/// The child's tasks a supervision pass would visit.
+fn swept_tasks_of(f: &Fixture) -> Vec<String> {
+    f.store()
+        .agent_tasks_to_sweep()
+        .unwrap()
+        .into_iter()
+        .filter(|task| task.agent_id == f.agent)
+        .map(|task| task.task_id)
+        .collect()
+}
+
+/// Row 816: the end of a turn publishes every finished task of its agent at that moment. The
+/// incident above, with no supervision sweep anywhere: the parent hears both ends when the turn
+/// ends, and the idle child has nothing left for a sweep to visit.
+#[tokio::test]
+async fn a_turn_end_publishes_every_finished_task_of_its_agent_without_a_sweep() {
+    let f = child_fixture("watch-open-turn-end").await;
+    let first = f.begin(&f.prompt_id);
+    let first_wake = f.arm(&first, "wake-first").unwrap();
+    f.wait_on(&first, &first_wake.registration_id);
+    let second = f.begin("turn-second");
+    let second_wake = f.arm(&second, "wake-second").unwrap();
+    f.wait_on(&second, &second_wake.registration_id);
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::WakeOccurred {
+            id: second_wake.id.clone(),
+            occurrence: "second-exit".into(),
+            kind: "exit".into(),
+            payload: serde_json::json!({}),
+            summary: None,
+            end: Some(WakeEnd::Succeeded),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let ended = f.store().agent_inbox(&f.room, &f.agent, 0).unwrap();
+    f.store()
+        .agent_lifecycle(Operation::MarkShown {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequences: vec![ended[0].sequence],
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::Ack {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            sequence: ended[0].sequence,
+            handled: true,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    let next = f.wake_ends(&first_wake.id, &first).await;
+    f.handle_inbox();
+    f.end_turn(&next.prompt_id).await;
+    let mut ended: Vec<String> = f
+        .child_finished()
+        .iter()
+        .map(|event| event.payload["child_task_id"].as_str().unwrap().to_owned())
+        .collect();
+    ended.sort();
+    let mut expected = vec![first.task_id.clone(), second.task_id.clone()];
+    expected.sort();
+    assert_eq!(ended, expected, "both ends are heard when the turn ends");
+    assert_eq!(
+        swept_tasks_of(&f),
+        Vec::<String>::new(),
+        "an idle agent costs a sweep nothing"
+    );
+}

@@ -3,6 +3,34 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState, Operation};
 
 impl KernelRuntimeState {
+    /// Publishes a finished task that has not published yet, with the answer from its own
+    /// history, once its agent is between turns and nothing the task started still runs. False
+    /// while that is not so: the end of the agent's turn or of the task's last wait publishes it.
+    pub(super) async fn publish_finished_task(
+        &self,
+        task: &AgentTaskExecution,
+        session: &crate::session::RuntimeSession,
+    ) -> Result<bool, DaemonError> {
+        if task.state != ExecutionState::Done
+            || self
+                .owned
+                .durable_state_store
+                .agent_task_terminal_recorded(task)?
+            || self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(session, &task.agent_id)
+                .is_some()
+            || self.owned.agent_task_resources_unsettled(task)?
+        {
+            return Ok(false);
+        }
+        let answer = self.owned.public_agent_task_answer(task)?;
+        self.publish_agent_task_completion(task, None, answer)
+            .await?;
+        Ok(true)
+    }
+
     pub(super) async fn publish_agent_task_completion(
         &self,
         task: &AgentTaskExecution,
