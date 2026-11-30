@@ -18,5 +18,5 @@ mod trash_volume_tests;
 
 pub(crate) use jobs::{Interrupted, TransferJobs};
 pub(crate) use place::Machine;
-pub(crate) use source::{list_path, serve, FileSource, PeerFiles, PeerLink};
+pub(crate) use source::{list_path, serve, unreadable_answer, FileSource, PeerFiles, PeerLink};
 pub(crate) use state_guard::StateGuard;

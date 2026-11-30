@@ -137,6 +137,18 @@ pub async fn send_peer_request_to_known_kernel_via_relay(
 }
 
 /// The request left on the connected relay and no answer came back in time.
+/// The other kernel answered, but in a form this one cannot read: another release's wire.
+/// Asking again gets the same answer.
+pub(crate) fn peer_reply_unreadable(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::LocalTransport {
+            operation: "decode relay peer response" | "decode temporary relay peer response",
+            ..
+        }
+    )
+}
+
 pub(crate) fn relay_peer_response_timed_out(response_timeout: Option<Duration>) -> DaemonError {
     DaemonError::LocalTransport {
         operation: "read relay peer response",
