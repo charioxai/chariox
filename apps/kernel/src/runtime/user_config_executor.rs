@@ -381,7 +381,7 @@ pub(crate) async fn execute_lock_credential_vault_request(
     let path = user_config.credential_vault.path.clone();
     crate::secret::lock_chariox_encrypted_vault(&path)?;
     crate::secret::clear_vault_secret_process_cache()?;
-    let status = crate::secret::chariox_encrypted_vault_status(&path)?;
+    let status = credential_vault_status(config_projection)?;
     Ok(LocalDaemonResponse::CredentialVaultLocked { status })
 }
 
@@ -410,11 +410,10 @@ fn credential_vault_status(
     config_projection: &DaemonConfigProjectionStore,
 ) -> Result<crate::secret::CharioxVaultUnlockStatus, DaemonError> {
     let vault = config_projection.snapshot().user_config.credential_vault;
-    let mut status = crate::secret::chariox_encrypted_vault_status(&vault.path)?;
-    // Only a Chariox Vault waits for a passphrase.
-    status.awaiting_passphrase &=
-        vault.backend == crate::config::CredentialVaultBackend::CharioxEncrypted;
-    Ok(status)
+    if vault.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
+        return Ok(crate::secret::process_memory_vault_status(&vault.path));
+    }
+    crate::secret::chariox_encrypted_vault_status(&vault.path)
 }
 
 #[cfg(test)]

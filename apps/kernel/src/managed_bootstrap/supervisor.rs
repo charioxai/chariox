@@ -220,11 +220,11 @@ fn spawn_kernel_with_handoff(
     release: &VerifiedRelease,
     topology: ManagedProviderTopology,
 ) -> Result<(Child, Option<i32>), DaemonError> {
-    let managed_repository_root = BootstrapReceipt::read(&config.receipt_path)?
-        .ok_or_else(|| {
-            supervisor_error("managed bootstrap receipt is missing before kernel launch")
-        })?
-        .managed_repository_root()?;
+    let receipt = BootstrapReceipt::read(&config.receipt_path)?.ok_or_else(|| {
+        supervisor_error("managed bootstrap receipt is missing before kernel launch")
+    })?;
+    let managed_repository_root = receipt.managed_repository_root()?;
+    let machine_purpose = receipt.machine_purpose();
     let (isolation_root, service_root, publication_root) = match topology {
         ManagedProviderTopology::Path1 => (None, None, None),
         ManagedProviderTopology::SharedHost => {
@@ -280,12 +280,16 @@ fn spawn_kernel_with_handoff(
         .env("CHARIOX_KERNEL_HOST", &config.kernel_host)
         .env("CHARIOX_KERNEL_PORT", config.kernel_port.to_string())
         .env(MANAGED_PROVIDER_TOPOLOGY_ENV, topology.as_str())
+        .env_remove(super::MANAGED_KERNEL_PURPOSE_ENV)
         .env_remove("CHARIOX_DAEMON_ID")
         .env_remove("CHARIOX_MACHINE_ID")
         .env_remove("CHARIOX_RELAY_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if machine_purpose == super::ManagedKernelPurpose::OffloadJob {
+        command.env(super::MANAGED_KERNEL_PURPOSE_ENV, machine_purpose.as_str());
+    }
     if let Some(provider_path) = provider_path {
         command
             .env("PATH", provider_path)
@@ -926,6 +930,7 @@ rm -f -- "$CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE"
             managed_repository_root: Some("/srv/managed workspaces".to_string()),
             confirmed_at: Some("2026-09-20T20:00:00Z".to_string()),
             context_plan: None,
+            purpose: None,
         }
         .persist(&config.receipt_path)
         .expect("managed receipt should persist");
@@ -1414,6 +1419,7 @@ rm -f -- "$CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE"
             managed_repository_root: None,
             confirmed_at: None,
             context_plan: None,
+            purpose: None,
         };
         receipt
             .persist(&config.receipt_path)
@@ -1970,6 +1976,7 @@ while :; do sleep 0.05; done
             managed_repository_root: Some("/srv/managed workspaces".to_string()),
             confirmed_at: Some("2026-09-20T20:00:00Z".to_string()),
             context_plan: None,
+            purpose: None,
         }
         .persist(&config.receipt_path)
         .unwrap();
@@ -2039,6 +2046,107 @@ while :; do sleep 0.05; done
         assert!(std::fs::read_to_string(&record)
             .unwrap()
             .ends_with("reloaded\n"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supervisor_sets_offload_kernel_purpose_only_for_offload_job_receipts() {
+        use crate::managed_bootstrap::{ManagedKernelPurpose, MANAGED_KERNEL_PURPOSE_ENV};
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        clear_test_broker_lease();
+        let root = std::env::temp_dir().join(format!(
+            "chariox-managed-supervisor-purpose-{}-{}",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        let home = root.join("home");
+        let kernel = root.join("bin/chariox-kernel");
+        let output = root.join("purpose.txt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(kernel.parent().unwrap()).unwrap();
+        std::fs::write(
+            &kernel,
+            format!(
+                "#!/bin/sh\nrm -f -- \"$CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE\"\nprintf 'purpose=%s\\n' \"${{CHARIOX_MANAGED_KERNEL_PURPOSE-<unset>}}\" > \"{}\"\n",
+                output.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&kernel, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let config = BootstrapConfig {
+            process_home: home.clone(),
+            chariox_home: home.join(".chariox"),
+            envelope_path: root.join("managed-bootstrap.json"),
+            receipt_path: root.join("bootstrap-receipt.json"),
+            manifest_path: root.join("release-manifest.json"),
+            signature_path: root.join("release-manifest.sig"),
+            public_key_path: root.join("release-public-key"),
+            kernel_binary: kernel.clone(),
+            kernel_host: "127.0.0.1".to_string(),
+            kernel_port: 43118,
+        };
+        let release = VerifiedRelease {
+            digest: format!("sha256:{}", "a".repeat(64)),
+            kernel_binary: kernel,
+        };
+        let prev_purpose = std::env::var_os(MANAGED_KERNEL_PURPOSE_ENV);
+        let prev_topology = std::env::var_os(MANAGED_PROVIDER_TOPOLOGY_ENV);
+        std::env::set_var(MANAGED_PROVIDER_TOPOLOGY_ENV, "path1");
+        std::env::set_var(MANAGED_KERNEL_PURPOSE_ENV, "offload_job");
+
+        let write_receipt = |purpose: Option<ManagedKernelPurpose>| {
+            BootstrapReceipt {
+                schema_version: 3,
+                status: BootstrapReceiptStatus::Confirmed,
+                environment_id: "managed-env-purpose".to_string(),
+                machine_id: "managed-machine-purpose".to_string(),
+                kernel_id: "managed-kernel-purpose".to_string(),
+                generation: 1,
+                relay_public_key: "managed-public-key".to_string(),
+                runtime_release_digest: format!("sha256:{}", "a".repeat(64)),
+                managed_repository_root: Some("/home/chariox".to_string()),
+                confirmed_at: Some("2026-09-20T20:00:00Z".to_string()),
+                context_plan: None,
+                purpose,
+            }
+            .persist(&config.receipt_path)
+            .unwrap();
+        };
+
+        // 1. UserMachine receipt must scrub any inherited CHARIOX_MANAGED_KERNEL_PURPOSE.
+        write_receipt(None);
+        let mut child = spawn_kernel(&config, &release, ManagedProviderTopology::Path1).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap().trim(),
+            "purpose=<unset>",
+            "user_machine must scrub inherited offload purpose env"
+        );
+
+        // 2. OffloadJob receipt must pass CHARIOX_MANAGED_KERNEL_PURPOSE=offload_job.
+        std::env::remove_var(MANAGED_KERNEL_PURPOSE_ENV);
+        write_receipt(Some(ManagedKernelPurpose::OffloadJob));
+        let mut child = spawn_kernel(&config, &release, ManagedProviderTopology::Path1).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap().trim(),
+            "purpose=offload_job",
+            "offload_job receipt must propagate offload_job purpose env"
+        );
+
+        match prev_purpose {
+            Some(v) => std::env::set_var(MANAGED_KERNEL_PURPOSE_ENV, v),
+            None => std::env::remove_var(MANAGED_KERNEL_PURPOSE_ENV),
+        }
+        match prev_topology {
+            Some(v) => std::env::set_var(MANAGED_PROVIDER_TOPOLOGY_ENV, v),
+            None => std::env::remove_var(MANAGED_PROVIDER_TOPOLOGY_ENV),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
