@@ -456,6 +456,13 @@ impl LaunchAdmission {
                         .saturating_add(disk_reserved.get(&disk.id).copied().unwrap_or(0)),
                 );
                 if !force && protection.disk && disk.below_floor() && expected_writes > free {
+                    // Memory no longer holds it: its job is told only what holds it now.
+                    if decides {
+                        pool.launch_waiting
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(id);
+                    }
                     return Err(LaunchWait {
                         reason: admission::WaitReason::Disk,
                         need_bytes: expected_writes,
