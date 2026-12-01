@@ -951,3 +951,55 @@ fn a_request_read_after_the_turn_blocked_its_task_settles_once_at_the_turns_end(
         ReplyOutcome::no_answer("peer")
     );
 }
+
+/// Reviewer P1 (#1856): the peer's turn asks the owner a question, the owner answers it while the
+/// turn still runs (the task waits again), and the turn then reads a pending request through the
+/// inbox tools. The read binds to that task, and the turn's end gives the asker one outcome.
+#[test]
+fn a_request_read_after_the_owner_answered_the_turns_question_settles_once() {
+    let f = Fixture::new();
+    let question = ask(&f);
+    f.apply(Operation::BlockForQuestion {
+        task: "pt".into(),
+        prompt: "pt".into(),
+        reason: "which dataset?".into(),
+        reply: None,
+    });
+    let revision = f.store.agent_task("pt").unwrap().unwrap().blocked_revision;
+    f.apply(Operation::AnswerTaskQuestion {
+        room: "room".into(),
+        task: "pt".into(),
+        revision,
+        reply: Some("the second".into()),
+        now: 4,
+    });
+    // Neither Working nor Blocked: the state the earlier reader binding left out.
+    assert_eq!(
+        f.store.agent_task("pt").unwrap().unwrap().state,
+        ExecutionState::Waiting
+    );
+    f.apply(Operation::MarkShown {
+        room: "room".into(),
+        agent: "peer".into(),
+        sequences: vec![question.sequence],
+        reader: Some(InboxReader {
+            task: "pt".into(),
+            prompt: "pt".into(),
+        }),
+    });
+    f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "peer".into(),
+        prompt: "pt".into(),
+        run: "peer-run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 6,
+    });
+    let results = reply_results(&f, &question);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(
+        results[0].payload["public_answer"],
+        ReplyOutcome::no_answer("peer")
+    );
+}
