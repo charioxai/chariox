@@ -12,6 +12,22 @@ fn end_turn_unpublished(
     prompt: &str,
     run: &str,
 ) -> AgentTaskExecution {
+    let task = end_ledger_turn(runtime, room, agent, prompt, run);
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room, agent, Some(run))
+        .unwrap();
+    task
+}
+
+/// Begins and ends the turn `prompt` of `agent` in the ledger only.
+fn end_ledger_turn(
+    runtime: &KernelRuntimeState,
+    room: &str,
+    agent: &str,
+    prompt: &str,
+    run: &str,
+) -> AgentTaskExecution {
     let store = &runtime.owned.durable_state_store;
     store
         .agent_lifecycle(Operation::Begin {
@@ -37,10 +53,6 @@ fn end_turn_unpublished(
     else {
         panic!("settled")
     };
-    runtime
-        .owned
-        .complete_local_prompt_without_advance(room, agent, Some(run))
-        .unwrap();
     task
 }
 
@@ -201,5 +213,91 @@ async fn a_publication_turned_away_by_full_work_starts_when_a_place_frees() {
     assert!(
         recorded.is_ok(),
         "the turned-away publication starts when a place frees up"
+    );
+}
+
+/// Row 816 review: publications turned away while every place runs, then published by their
+/// agent's turn end, hold no place back from a task still due once the places free up, with no
+/// further ledger step after the last place frees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publications_a_turn_end_made_hold_no_place_from_a_task_still_due() {
+    use super::super::task_work_flight::WORK_AT_ONCE;
+    let worktree = crate::test_support::TestWorktree::new("publish-obsolete-turns");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (room, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room.id(), agent.id());
+    let prompt = app
+        .sessions()
+        .get_session(room.id())
+        .unwrap()
+        .active_prompt_for_agent(agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let run = app
+        .providers()
+        .get_run_for_agent(room.id(), agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let (release, held) = tokio::sync::watch::channel(false);
+    for place in 0..WORK_AT_ONCE {
+        let mut held = held.clone();
+        runtime.spawn_child_task_work(format!("hold:{place}"), move |_| async move {
+            let _ = held.wait_for(|released| *released).await;
+            Ok(())
+        });
+    }
+    // One more finished task than there are places, the newest last.
+    let mut tasks = vec![end_turn_unpublished(
+        &runtime,
+        room.id(),
+        agent.id(),
+        &prompt,
+        &run,
+    )];
+    for turn in 1..=WORK_AT_ONCE {
+        tasks.push(end_ledger_turn(
+            &runtime,
+            room.id(),
+            agent.id(),
+            &format!("finished-turn-{turn}"),
+            &run,
+        ));
+    }
+    let store = &runtime.owned.durable_state_store;
+    // Every publication is turned away and takes its turn.
+    runtime.publish_due_finished_tasks(&mut Default::default());
+    let still_due = tasks.pop().unwrap();
+    let session = runtime.owned.session_store.get_session(room.id()).unwrap();
+    for task in &tasks {
+        // The turn end publishes them, not the publisher.
+        assert!(runtime.publish_finished_task(task, &session).await.unwrap());
+    }
+    assert!(!store.agent_task_terminal_recorded(&still_due).unwrap());
+    let publisher = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The places free up; nothing writes to the ledger.
+    release.send(true).unwrap();
+    let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !store.agent_task_terminal_recorded(&still_due).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    runtime.task_work_settled().await;
+    assert!(
+        recorded.is_ok(),
+        "the task still due publishes once the places free up"
     );
 }

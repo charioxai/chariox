@@ -2,6 +2,9 @@
 use super::*;
 use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState, Operation};
 
+/// The work key of a finished task's publication, before its task id.
+const PUBLISH_WORK: &str = "publish:";
+
 impl KernelRuntimeState {
     /// Row 816: a finished task publishes the moment its last wait ends, not on a later sweep.
     /// Every committed lifecycle step can be that end, so after each one the tasks that wait on
@@ -22,7 +25,9 @@ impl KernelRuntimeState {
 
     /// Starts the publication of every due task. Each runs as its own work: telling a parent
     /// can wait on that parent's provider, and one parent that does not answer must not hold the
-    /// outcomes of other agents. Its own commit asks for the next read.
+    /// outcomes of other agents. Its own commit asks for the next read. A publication turned away
+    /// earlier whose task is no longer read here was published another way (its agent's turn
+    /// ended): it gives up its turn, so it holds no place back from the tasks still due.
     pub(super) fn publish_due_finished_tasks(
         &self,
         left_to_turn_end: &mut std::collections::BTreeSet<String>,
@@ -32,30 +37,35 @@ impl KernelRuntimeState {
             Err(error) => return finished_task_retained(None, &error),
         };
         left_to_turn_end.retain(|id| due.iter().any(|task| &task.task_id == id));
+        let mut ready = Vec::new();
         for task in due {
             if left_to_turn_end.contains(&task.task_id) {
                 continue;
             }
             // A task of a deleted Room has nobody left to publish to.
-            let ready = match self.owned.session_store.get_session(&task.room_id) {
+            let now_ready = match self.owned.session_store.get_session(&task.room_id) {
                 Ok(session) => self.finished_task_ready(&task, &session),
                 Err(_) => Ok(false),
             };
-            match ready {
-                Ok(true) => self.spawn_child_task_work(
-                    format!("publish:{}", task.task_id),
-                    move |state| async move {
-                        let answer = state.finished_task_answer(&task)?;
-                        state
-                            .publish_agent_task_completion(&task, None, answer)
-                            .await
-                    },
-                ),
+            match now_ready {
+                Ok(true) => ready.push((format!("{PUBLISH_WORK}{}", task.task_id), task)),
                 Ok(false) => {
                     left_to_turn_end.insert(task.task_id);
                 }
                 Err(error) => finished_task_retained(Some(&task.task_id), &error),
             }
+        }
+        self.task_work.forget_waiting_children_except(
+            PUBLISH_WORK,
+            &ready.iter().map(|(key, _)| key.clone()).collect(),
+        );
+        for (key, task) in ready {
+            self.spawn_child_task_work(key, move |state| async move {
+                let answer = state.finished_task_answer(&task)?;
+                state
+                    .publish_agent_task_completion(&task, None, answer)
+                    .await
+            });
         }
     }
 

@@ -162,6 +162,19 @@ impl TaskWorkFlight {
         )
     }
 
+    /// Forgets the turns of the children turned away whose key starts with `kind` and that are
+    /// not in `asked`: work of that kind that was done another way (a turn's end published the
+    /// task) must not hold back a place from the work still asked for.
+    pub(super) fn forget_waiting_children_except(&self, kind: &str, asked: &BTreeSet<String>) {
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        admission
+            .children_waiting
+            .retain(|(key, _)| !key.starts_with(kind) || asked.contains(key));
+    }
+
     /// Returns when a place of the child work freed up while child work waited for one.
     pub(super) async fn child_place_freed(&self) {
         self.child_place_freed.notified().await;
