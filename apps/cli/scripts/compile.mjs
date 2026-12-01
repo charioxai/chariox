@@ -2,7 +2,7 @@
 // Compiles the CLI/TUI into one self-contained `chariox` executable with Bun.
 //
 //   pnpm --filter @chariox/cli run build
-//   bun apps/cli/scripts/compile.mjs --target linux-x64|darwin-arm64 --outfile PATH [--version VERSION]
+//   bun apps/cli/scripts/compile.mjs --target linux-x64|linux-arm64|darwin-arm64 --outfile PATH [--version VERSION]
 //
 // The executable embeds the Bun runtime, every JavaScript dependency, OpenTUI's
 // native renderer for the target (libopentui, loaded with bun:ffi) and the
@@ -20,6 +20,8 @@ import { checkCompileRuntime } from "./compile-runtime.mjs"
 export const targets = {
   // The baseline build runs on x86-64 CPUs without AVX2, like the Rust binaries.
   "linux-x64": { bun: "bun-linux-x64-baseline", os: "linux", arch: "x64" },
+  // Debian/glibc arm64 machines, such as a phone running Mobian.
+  "linux-arm64": { bun: "bun-linux-arm64", os: "linux", arch: "arm64" },
   "darwin-arm64": { bun: "bun-darwin-arm64", os: "darwin", arch: "arm64" },
 }
 
