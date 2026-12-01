@@ -2691,3 +2691,185 @@ fn row275_deferred_move_persistence_failure_leaves_agent_unmarked_and_releases_f
         );
     });
 }
+
+#[test]
+fn row275_failed_move_status_clear_recovers_after_persistence_restores_without_overwriting_newer_move(
+) {
+    run_large_stack_async_test("row275-clear-retry", || async {
+        let env = TestMetaRuntimeEnv::new("row275-clear-retry");
+        let workspace = env.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, controller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let child = app
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("busy-child"),
+            )
+            .unwrap();
+        app.agents()
+            .set_parent_agent(
+                child.id(),
+                Some(crate::agent::AgentRef::local(controller.id())),
+            )
+            .unwrap();
+        let controller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            controller.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let _child_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            child.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let auth = controller_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let mut bound = router.clone();
+        bound.runtime_state = router
+            .runtime_state
+            .with_room_provider_origin(Some(controller.id()), Some(controller_run.id()));
+
+        // 1. Accept a deferred Move while the child's turn is busy.
+        let queued = bound
+            .dispatch_meta_run_command(
+                &auth,
+                serde_json::json!({"command": "agent move busy-child --local"}),
+            )
+            .await
+            .expect("deferred move command succeeds");
+        assert!(queued.ok, "{queued:?}");
+        assert!(
+            matches!(
+                app.lock()
+                    .await
+                    .agents()
+                    .get_agent(child.id())
+                    .unwrap()
+                    .agent_move()
+                    .map(|status| &status.stage),
+                Some(crate::agent_move::AgentMoveStage::WaitingForTurn)
+            ),
+            "deferred move published WaitingForTurn"
+        );
+
+        // 2. Fail durable event persistence once while cancelling the wait.
+        app.lock()
+            .await
+            .durable_state_store()
+            .set_writer_fatal_for_test(true);
+        let first_abort = router
+            .runtime_state
+            .abort_agent_move(session.id(), child.agent_ref(), child.owner_user_id())
+            .await;
+        assert!(
+            first_abort.is_err(),
+            "initial cancel status clear must fail while durable writer is fenced"
+        );
+        assert!(
+            !router
+                .runtime_state
+                .agent_move_dispatch_fenced(session.id(), child.id()),
+            "wait fence released even when the status clear write failed transiently"
+        );
+
+        // 3. Restore persistence: the running kernel clears the canceled status without a restart.
+        app.lock()
+            .await
+            .durable_state_store()
+            .set_writer_fatal_for_test(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let cleared = app
+                .lock()
+                .await
+                .agents()
+                .get_agent(child.id())
+                .unwrap()
+                .agent_move()
+                .is_none();
+            if cleared {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "canceled Move status stayed stuck as WaitingForTurn after persistence recovered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        // 4. Start Move #1, fail its cancel clear write, then restore persistence and immediately
+        // start Move #2: Move #1's stale settlement retry must NOT overwrite Move #2's status.
+        let queued_1 = bound
+            .dispatch_meta_run_command(
+                &auth,
+                serde_json::json!({"command": "agent move busy-child --local"}),
+            )
+            .await
+            .expect("Move #1 queued");
+        assert!(queued_1.ok, "{queued_1:?}");
+        app.lock()
+            .await
+            .durable_state_store()
+            .set_writer_fatal_for_test(true);
+        assert!(router
+            .runtime_state
+            .abort_agent_move(session.id(), child.agent_ref(), child.owner_user_id())
+            .await
+            .is_err());
+
+        // Restore persistence and immediately accept Move #2 before Move #1's retry fires.
+        app.lock()
+            .await
+            .durable_state_store()
+            .set_writer_fatal_for_test(false);
+        let queued_2 = bound
+            .dispatch_meta_run_command(
+                &auth,
+                serde_json::json!({"command": "agent move busy-child --local"}),
+            )
+            .await
+            .expect("Move #2 queued");
+        assert!(queued_2.ok, "{queued_2:?}");
+
+        // Wait across multiple retry intervals and confirm Move #2's status stayed intact.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            matches!(
+                app.lock()
+                    .await
+                    .agents()
+                    .get_agent(child.id())
+                    .unwrap()
+                    .agent_move()
+                    .map(|status| &status.stage),
+                Some(crate::agent_move::AgentMoveStage::WaitingForTurn)
+            ),
+            "stale Move #1 clear retry must never overwrite Move #2's active WaitingForTurn status"
+        );
+        // Clean up Move #2 so the background task exits cleanly.
+        router
+            .runtime_state
+            .abort_agent_move(session.id(), child.agent_ref(), child.owner_user_id())
+            .await
+            .expect("abort Move #2 cleanly");
+    });
+}

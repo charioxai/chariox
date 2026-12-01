@@ -112,19 +112,21 @@ impl KernelRuntimeState {
         target_ref: Option<String>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         self.authorize_current_external_command()?;
+        let status_generation = self.owned.agent_moves.allocate_status_generation();
         let wait = self
             .owned
             .agent_moves
             .waiting
-            .begin(crate::agent_move::wait_key(session_id, agent_id))
+            .begin(
+                crate::agent_move::wait_key(session_id, agent_id),
+                status_generation,
+            )
             .ok_or_else(|| move_error("This agent already has a Move waiting for its turn to end. Cancel it before requesting another"))?;
         let waiting = match self
-            .publish_agent_move_status_authorized(
+            .publish_agent_move_status_authorized_for_wait(
                 agent_id,
-                Some(AgentMoveStatus::new(
-                    target_ref.clone(),
-                    AgentMoveStage::WaitingForTurn,
-                )),
+                AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::WaitingForTurn),
+                &wait,
             )
             .await
         {
@@ -202,14 +204,12 @@ impl KernelRuntimeState {
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         let agent_id = agent.id().to_string();
         let deferred = wait.is_some();
-        self.publish_agent_move_status(
-            &agent_id,
-            Some(AgentMoveStatus::new(
-                target_ref.clone(),
-                AgentMoveStage::Moving,
-            )),
-        )
-        .await?;
+        let (_, move_generation) = self
+            .publish_agent_move_status_with_generation(
+                &agent_id,
+                AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
+            )
+            .await?;
         // Publishing waited for the app; a revoked caller must not continue into the peers.
         let result = match self.authorize_current_external_command() {
             Ok(()) => {
@@ -232,7 +232,9 @@ impl KernelRuntimeState {
             )),
             _ => None,
         };
-        let published = self.publish_agent_move_status(&agent_id, settled).await;
+        let published = self
+            .settle_agent_move_status(&agent_id, settled, Some(move_generation))
+            .await;
         // Preflight can also queue work under its temporary transition claim.
         if !self
             .owned

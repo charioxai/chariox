@@ -18,43 +18,67 @@ impl KernelRuntimeState {
             return Err(move_error("The agent does not belong to this Room"));
         }
         // A Move that still waits for the turn holds no operation yet; ending its wait cancels it.
-        if self
+        if let Some(wait_generation) = self
             .owned
             .agent_moves
             .waiting
-            .cancel(&crate::agent_move::wait_key(session_id, agent.id()))
+            .cancel_with_generation(&crate::agent_move::wait_key(session_id, agent.id()))
         {
             // The wait held back the queue behind the turn; release it.
             self.spawn_agent_move_queue_promotion(session_id, agent.id())?;
-            return self.publish_agent_move_status(agent.id(), None).await;
+            return self
+                .settle_agent_move_status(agent.id(), None, Some(wait_generation))
+                .await;
         }
         let _operation = self
             .owned
             .agent_moves
             .operation(format!("home:{session_id}:{}", agent.id()))
             .await;
-        // A deferred Move that failed before it journalled anything has only its status left.
-        let failed = matches!(
+        // Re-read under the operation lock so a stale status left behind by a transient write
+        // failure during cancel/complete can still be cleared cleanly without a restart.
+        let agent = self.owned.agent_store.get_agent(agent.id())?;
+        if let Some(wait_generation) = self
+            .owned
+            .agent_moves
+            .waiting
+            .cancel_with_generation(&crate::agent_move::wait_key(session_id, agent.id()))
+        {
+            self.spawn_agent_move_queue_promotion(session_id, agent.id())?;
+            return self
+                .settle_agent_move_status(agent.id(), None, Some(wait_generation))
+                .await;
+        }
+        let settled_generation = self.owned.agent_moves.current_status_generation(agent.id());
+        // A settled Move (failed before journalling, cancelled wait, or completed operation whose
+        // clear write failed transiently) has no active operation left — only its stale status.
+        let has_stale_status = matches!(
             agent.agent_move().map(|status| &status.stage),
-            Some(AgentMoveStage::Failed { .. })
+            Some(
+                AgentMoveStage::Failed { .. }
+                    | AgentMoveStage::WaitingForTurn
+                    | AgentMoveStage::Moving
+            )
         );
         let Some(operation) = self
             .owned
             .agent_moves
             .for_agent(session_id, agent.id())
             .filter(|operation| {
-                !(failed && matches!(operation.phase, HomeMovePhase::Complete { .. }))
+                !(has_stale_status && matches!(operation.phase, HomeMovePhase::Complete { .. }))
             })
         else {
-            return if failed {
-                self.publish_agent_move_status(agent.id(), None).await
+            return if has_stale_status {
+                self.settle_agent_move_status(agent.id(), None, settled_generation)
+                    .await
             } else {
                 Err(move_error("This agent has no Move to abort"))
             };
         };
         self.abort_agent_move_operation(session_id, agent.id(), operation)
             .await?;
-        self.publish_agent_move_status(agent.id(), None).await
+        self.settle_agent_move_status(agent.id(), None, settled_generation)
+            .await
     }
 
     async fn abort_agent_move_operation(
