@@ -799,6 +799,26 @@ async fn make_receipt_reconciliation_fixture(
     relay_url: &str,
     suffix: &str,
 ) -> ReceiptReconciliationFixture {
+    build_receipt_reconciliation_fixture(relay_url, suffix, None).await
+}
+
+/// The queued successor is the prompt of workflow node run `node_run_id` of workflow run
+/// `workflow_run_id`, whose turn is prepared and not yet started.
+async fn make_receipt_reconciliation_fixture_with_workflow_successor(
+    relay_url: &str,
+    suffix: &str,
+    workflow_run_id: &str,
+    node_run_id: &str,
+) -> ReceiptReconciliationFixture {
+    build_receipt_reconciliation_fixture(relay_url, suffix, Some((workflow_run_id, node_run_id)))
+        .await
+}
+
+async fn build_receipt_reconciliation_fixture(
+    relay_url: &str,
+    suffix: &str,
+    workflow_successor: Option<(&str, &str)>,
+) -> ReceiptReconciliationFixture {
     let mut home_config = crate::config::DaemonConfig::for_tests();
     home_config.relay_url = Some(relay_url.to_string());
     let home_relay_token = format!("receipt-home-token-{suffix}");
@@ -884,18 +904,61 @@ async fn make_receipt_reconciliation_fixture(
     )
     .expect("home prompt should persist its uncertain Dispatching phase");
 
-    let queued = app
-        .prompt_owner_submit_prepared_prompt(
-            &session_id,
+    let successor = match workflow_successor {
+        None => crate::session::PromptQueueItem::new(
+            format!("successor-input-{suffix}"),
+            &attachment_id,
+            &agent_id,
+            "one successor must remain ordered behind the uncertain prompt",
+            crate::session::PromptStatus::Queued,
+        ),
+        Some((workflow_run_id, node_run_id)) => {
+            let workflow = app
+                .sessions_mut()
+                .create_workflow(&session_id, Some("successor-workflow".to_string()))
+                .expect("successor workflow should be created");
+            let mut node_run = crate::session::WorkflowNodeRun::new(
+                node_run_id,
+                "node-successor",
+                &agent_id,
+                1,
+                crate::session::WorkflowNodeRunStatus::Ready,
+            );
+            node_run.set_turn_envelope(Some(crate::session::WorkflowTurnEnvelope::new(
+                format!("workflow-ack:{node_run_id}"),
+                "workflow node prompt".to_string(),
+                None,
+                None,
+            )));
+            let mut workflow_run = crate::session::WorkflowRun::new(
+                workflow_run_id,
+                workflow.id(),
+                "endpoint-successor",
+                "node-successor",
+                Some("invoke".to_string()),
+                None,
+                vec![node_run],
+                Vec::new(),
+            );
+            workflow_run.set_active_node_run(node_run_id);
+            let mut session = app
+                .sessions()
+                .get_session(&session_id)
+                .expect("home session should exist");
+            session.create_workflow_run(workflow_run);
+            app.sessions_mut().restore_session(session);
             crate::session::PromptQueueItem::new(
                 format!("successor-input-{suffix}"),
-                &attachment_id,
+                crate::scheduler::runtime::workflow_prompt_source_attachment_id(workflow_run_id),
                 &agent_id,
-                "one successor must remain ordered behind the uncertain prompt",
+                "workflow node prompt",
                 crate::session::PromptStatus::Queued,
-            ),
-            true,
-        )
+            )
+            .with_workflow_context(workflow_run_id, node_run_id)
+        }
+    };
+    let queued = app
+        .prompt_owner_submit_prepared_prompt(&session_id, successor, true)
         .expect("successor should queue");
     let crate::session::PromptSubmissionOutcome::Queued {
         prompt: successor_prompt,
@@ -1751,6 +1814,151 @@ mod receipt_reconciliation {
             true,
         )
         .await;
+    }
+
+    // The interrupted admission's queued successor is a workflow node's prompt: it starts like
+    // any promoted workflow prompt, its node runs and the worker gets its workflow context.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_admissions_workflow_successor_starts_its_workflow_node() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let workflow_run_id = "workflow-run-successor";
+        let node_run_id = "node-run-successor";
+        let fixture = make_receipt_reconciliation_fixture_with_workflow_successor(
+            &relay_url,
+            "interrupted-workflow",
+            workflow_run_id,
+            node_run_id,
+        )
+        .await;
+        {
+            let owned = &fixture.runtime.owned;
+            let mut config = owned.config_projection.snapshot();
+            config.room_agent_tools = true;
+            owned.config_projection.update(config);
+        }
+
+        let worker_id = fixture.worker_id.clone();
+        let worker_machine_id = fixture.worker_machine_id.clone();
+        let worker_public_key = fixture.worker_public_key.clone();
+        let worker_private_key = fixture.worker_private_key.clone();
+        let home_public_key = fixture.home_public_key.clone();
+        let leased_agent_id = fixture.leased_agent_id.clone();
+        let prompt_id = fixture.dispatch.prompt_id.clone();
+        let successor_prompt_id = fixture.successor_prompt_id.clone();
+        let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut submitted_tx = Some(submitted_tx);
+            loop {
+                let next = receive_fake_worker_peer_request(
+                    &listener,
+                    &worker_id,
+                    &worker_machine_id,
+                    &worker_public_key,
+                    &worker_private_key,
+                    None,
+                )
+                .await;
+                let response = match &next.request {
+                    RelayPeerRequest::ReconcileLeasedPromptReceipt { home_prompt_id, .. }
+                        if home_prompt_id == &prompt_id =>
+                    {
+                        RelayPeerResponse::LeasedPromptReceiptQueried {
+                            receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
+                                home_prompt_id: prompt_id.clone(),
+                                worker_provider_run_id: String::new(),
+                                phase: crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+                                    crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+                                ),
+                                target_home_prompt_id: None,
+                                execution_lease_id: Some(
+                                    "lease-receipt-interrupted-workflow".to_string(),
+                                ),
+                            }),
+                        }
+                    }
+                    RelayPeerRequest::SubmitLeasedPrompt {
+                        workflow_context, ..
+                    } => {
+                        assert_eq!(
+                            super::lost_worker_run::submitted_home_prompt(&next.request)
+                                .map(|(_, prompt)| prompt),
+                            Some(successor_prompt_id.as_str()),
+                            "after an interrupted admission home may only submit its successor"
+                        );
+                        if let Some(tx) = submitted_tx.take() {
+                            let _ = tx.send(workflow_context.clone());
+                        }
+                        super::lost_worker_run::submitted(
+                            &successor_prompt_id,
+                            &leased_agent_id,
+                            "worker-run-workflow-successor",
+                        )
+                    }
+                    RelayPeerRequest::DrainLeasedRuntimeProjection { .. } => {
+                        RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                            event: None,
+                            projection_sequence: None,
+                        }
+                    }
+                    RelayPeerRequest::ObserveLeasedGitAfter { .. } => {
+                        RelayPeerResponse::LeasedGitObserved {
+                            provider_run_id: "worker-run-workflow-successor".to_string(),
+                            git_observations: Vec::new(),
+                            workspace_live_sync_change: None,
+                        }
+                    }
+                    other => panic!("unexpected worker request {other:?}"),
+                };
+                send_fake_worker_peer_response(
+                    next,
+                    &worker_id,
+                    &worker_private_key,
+                    &home_public_key,
+                    response,
+                )
+                .await;
+            }
+        });
+
+        assert!(fixture
+            .runtime
+            .recover_remote_prompt_after_kernel_restart(
+                &fixture.session_id,
+                &fixture.agent_id,
+                Some(crate::session::DurablePromptDeliveryPhase::Dispatching),
+                None,
+            )
+            .await
+            .expect("the interrupted admission should reconcile"));
+        let workflow_context =
+            tokio::time::timeout(std::time::Duration::from_secs(30), submitted_rx)
+                .await
+                .expect("home should submit the workflow successor")
+                .expect("fake worker should report the successor's submission");
+        server.abort();
+
+        let workflow_context =
+            workflow_context.expect("the workflow successor reaches the worker with its context");
+        assert_eq!(workflow_context.workflow_run_id, workflow_run_id);
+        assert_eq!(workflow_context.workflow_node_run_id, node_run_id);
+        let session = fixture
+            .runtime
+            .owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .expect("home session should remain available");
+        let node_status = session
+            .workflow_run(workflow_run_id)
+            .and_then(|run| run.node_runs().iter().find(|node| node.id() == node_run_id))
+            .map(|node| node.status());
+        assert_eq!(
+            node_status,
+            Some(crate::session::WorkflowNodeRunStatus::Running),
+            "the promoted workflow prompt starts its node"
+        );
     }
 
     /// `relay_error_first` is a relay error code the first query receives instead of the worker's

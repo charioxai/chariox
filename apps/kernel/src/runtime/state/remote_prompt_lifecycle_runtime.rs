@@ -503,12 +503,36 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
     ) -> Result<Option<crate::app::KernelPromptSubmission>, DaemonError> {
-        let Some(mut submission) = self
+        let Some(submission) = self
             .owned
             .advance_next_queued_remote_prompt_dispatch(session_id, agent_id)?
         else {
             return Ok(None);
         };
+        self.start_promoted_remote_prompt(submission).await
+    }
+
+    /// Starts a prompt just promoted from the remote queue: its workflow startup, then its
+    /// projection drain and worker dispatch. Boxed: a prompt whose startup fails settles through
+    /// the dispatch settlement, which may itself promote the next prompt here.
+    pub(super) fn start_promoted_remote_prompt(
+        &self,
+        submission: crate::app::KernelPromptSubmission,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<crate::app::KernelPromptSubmission>, DaemonError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(self.start_promoted_remote_prompt_inner(submission))
+    }
+
+    async fn start_promoted_remote_prompt_inner(
+        &self,
+        mut submission: crate::app::KernelPromptSubmission,
+    ) -> Result<Option<crate::app::KernelPromptSubmission>, DaemonError> {
         if let Err(error) = self
             .finish_owned_prompt_submission(&mut submission, false)
             .await

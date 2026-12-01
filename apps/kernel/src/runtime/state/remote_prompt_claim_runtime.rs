@@ -1016,8 +1016,8 @@ impl KernelRuntimeState {
     /// partly run and nothing will finish it. Like a lost accepted turn it ends failed with
     /// `outcome`, is never replayed, its task resolves, and the queued successor runs next.
     /// Home never recorded the worker's run, so the ending is keyed to the exact prompt. The
-    /// successor goes through the ordinary dispatch, which owns its acknowledgement,
-    /// reconciliation and output drain by its own id.
+    /// successor starts like any promoted queued prompt (workflow startup included), and its
+    /// ordinary dispatch owns its acknowledgement, reconciliation and output drain by its own id.
     pub(super) async fn end_interrupted_remote_prompt_admission(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
@@ -1082,7 +1082,7 @@ impl KernelRuntimeState {
             None,
         )
         .await?;
-        if let Some(mut submission) = self
+        if let Some(submission) = self
             .owned
             .advance_next_queued_remote_prompt_dispatch(&dispatch.session_id, &dispatch.agent_id)?
         {
@@ -1096,9 +1096,7 @@ impl KernelRuntimeState {
                     .agent_store
                     .clear_local_prompt_error(&dispatch.agent_id)?;
             }
-            if let Some(successor) = submission.remote_dispatch.take() {
-                self.spawn_remote_prompt_dispatch(successor);
-            }
+            self.start_promoted_remote_prompt(submission).await?;
         }
         self.schedule_agent_lifecycle_sweep();
         Ok(())
