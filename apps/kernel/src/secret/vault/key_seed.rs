@@ -280,6 +280,24 @@ fn vault_matches_publication(
         })
 }
 
+/// Checks inside the caller's Vault write lock whether `owner_id` currently owns the on-disk
+/// seed marker matching `existing`. Any other writer (ordinary Vault write or a separate import
+/// context) fails this check so its write clears `publication_id` and ends whole-file rollback
+/// ownership.
+pub(super) fn seed_marker_matches_publication(
+    marker_path: &Path,
+    owner_id: &str,
+    existing: &EncryptedVaultFile,
+) -> bool {
+    let Some(marker) = read_seed_ownership_marker(marker_path) else {
+        return false;
+    };
+    !marker.publication_id.is_empty()
+        && marker.owner_id == owner_id
+        && existing.publication_id.as_deref() == Some(marker.publication_id.as_str())
+        && existing.kdf == marker.kdf
+}
+
 /// Returns true ONLY when the durable ownership marker names `owner_id` AND the on-disk Vault
 /// file carries both the exact random `publication_id` and `kdf` written by that import. A stale
 /// marker left by a pre-rename crash never matches an owner-created Vault (even one seeded from
@@ -794,7 +812,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, SeedVaultImportOutcome::CreatedByThisImport);
-        with_seed_import_vault_writes(|| {
+        with_seed_import_vault_writes(marker.clone(), "ctx-post-rename", || {
             CharioxEncryptedCredentialVaultStore::new(target.clone())
                 .set_secret("svc", "imported_login", "secret-val")
         })

@@ -7,9 +7,9 @@ use super::*;
 #[derive(Debug)]
 pub(crate) struct VaultUnlockGuard {
     path: Option<std::path::PathBuf>,
-    lock_on_drop: bool,
-    /// Monotonic unlock generation this guard belongs to, so a superseded guard never locks a newer unlock.
-    unlock_generation: Option<u64>,
+    /// Atomically claimed monotonic unlock generation when this guard locks on drop (`None` when
+    /// the guard does not own locking the Vault).
+    lock_on_drop_generation: Option<u64>,
     /// Where the owner unlocked, when the Vault was opened by someone else's window while this call waited.
     unlocked_via: Option<crate::local::VaultUnlockSurface>,
 }
@@ -46,22 +46,18 @@ impl VaultManaged {
 }
 
 impl VaultUnlockGuard {
-    fn unlocked_for_operation(path: std::path::PathBuf) -> Self {
-        let unlock_generation = crate::secret::current_chariox_encrypted_vault_generation(&path);
+    pub(crate) fn unlocked_for_operation(path: std::path::PathBuf, unlock_generation: u64) -> Self {
         Self {
             path: Some(path),
-            lock_on_drop: true,
-            unlock_generation,
+            lock_on_drop_generation: Some(unlock_generation),
             unlocked_via: None,
         }
     }
 
     fn unlocked_until_expiry(path: std::path::PathBuf) -> Self {
-        let unlock_generation = crate::secret::current_chariox_encrypted_vault_generation(&path);
         Self {
             path: Some(path),
-            lock_on_drop: false,
-            unlock_generation,
+            lock_on_drop_generation: None,
             unlocked_via: None,
         }
     }
@@ -74,8 +70,10 @@ impl VaultUnlockGuard {
     ) -> Result<Option<Self>, DaemonError> {
         // A client "once" unlock belongs to the next operation, including an
         // agent call resumed by another window's unlock notification.
-        if crate::secret::take_chariox_vault_single_use_unlock(&path, holder)? {
-            Ok(Some(Self::unlocked_for_operation(path)))
+        if let Some(unlock_generation) =
+            crate::secret::take_chariox_vault_single_use_unlock(&path, holder)?
+        {
+            Ok(Some(Self::unlocked_for_operation(path, unlock_generation)))
         } else if crate::secret::chariox_vault_held_for_another(&path, Some(holder))? {
             Ok(None)
         } else {
@@ -86,8 +84,7 @@ impl VaultUnlockGuard {
     pub(super) fn not_required() -> Self {
         Self {
             path: None,
-            lock_on_drop: false,
-            unlock_generation: None,
+            lock_on_drop_generation: None,
             unlocked_via: None,
         }
     }
@@ -98,13 +95,17 @@ impl VaultUnlockGuard {
 
     /// Whether dropping this guard locks the Vault: it was opened for this one operation.
     pub(super) fn locks_on_drop(&self) -> bool {
-        self.lock_on_drop
+        self.lock_on_drop_generation.is_some()
     }
 
     /// Keeps the unlock this guard owns open for `hold`, so a "just this once" unlock outlasts
     /// the operation's longest step instead of running out before it.
     pub(super) fn keep_open_for(&self, hold: std::time::Duration) -> Result<(), DaemonError> {
-        match self.path.as_ref().filter(|_| self.lock_on_drop) {
+        match self
+            .path
+            .as_ref()
+            .filter(|_| self.lock_on_drop_generation.is_some())
+        {
             Some(path) => crate::secret::hold_chariox_vault_unlock_until(
                 path,
                 crate::session::unix_epoch_ms()
@@ -116,7 +117,7 @@ impl VaultUnlockGuard {
 
     /// Ends the guard without locking, for a hold whose unlock runs out on its own.
     pub(super) fn disarm(mut self) {
-        self.lock_on_drop = false;
+        self.lock_on_drop_generation = None;
     }
 
     /// No guard keeps the vault open: a lease can expire and another
@@ -124,7 +125,7 @@ impl VaultUnlockGuard {
     pub(crate) fn still_unlocked(&self) -> bool {
         self.path.as_ref().is_none_or(|path| {
             crate::secret::chariox_encrypted_vault_status(path).is_ok_and(|status| status.unlocked)
-                && self.unlock_generation.is_none_or(|expected| {
+                && self.lock_on_drop_generation.is_none_or(|expected| {
                     crate::secret::current_chariox_encrypted_vault_generation(path)
                         == Some(expected)
                 })
@@ -135,27 +136,16 @@ impl VaultUnlockGuard {
 impl VaultUnlockGuard {
     /// The person asked for the Vault to stay open (an extension): dropping the guard no longer locks it.
     fn keep_unlocked(&mut self) {
-        self.lock_on_drop = false;
+        self.lock_on_drop_generation = None;
     }
 }
 
 impl Drop for VaultUnlockGuard {
     fn drop(&mut self) {
-        if !self.lock_on_drop {
-            return;
-        }
-        if let Some(path) = self.path.as_ref() {
-            let locked_own = match self.unlock_generation {
-                Some(expected) => {
-                    crate::secret::lock_chariox_encrypted_vault_if_generation(path, expected)
-                        .unwrap_or(false)
-                }
-                None => {
-                    let _ = crate::secret::lock_chariox_encrypted_vault(path);
-                    true
-                }
-            };
-            if locked_own {
+        if let (Some(path), Some(expected)) = (self.path.as_ref(), self.lock_on_drop_generation) {
+            if crate::secret::lock_chariox_encrypted_vault_if_generation(path, expected)
+                .unwrap_or(false)
+            {
                 let _ = crate::secret::clear_vault_secret_process_cache();
             }
         }

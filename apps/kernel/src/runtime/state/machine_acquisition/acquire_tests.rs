@@ -764,9 +764,11 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
         .prior_agent_acquire_attempt(&derived_request_id)
         .expect("durable acquire attempt recorded before posting")
         .launch_id;
+    let expected_prefix = format!("agent-acquire:{derived_request_id}:");
     assert!(
-        original_launch_id.starts_with(&format!("agent-acquire:{derived_request_id}:")),
-        "durable posting must record the per-attempt launch_id, got {original_launch_id}"
+        original_launch_id.starts_with(&expected_prefix)
+            && original_launch_id.len() > expected_prefix.len(),
+        "durable posting must record a per-attempt launch_id with a non-empty suffix after {expected_prefix}, got {original_launch_id}"
     );
     assert!(
         state.agent_install_binding("allocation-1").is_none(),
@@ -1201,4 +1203,64 @@ async fn concurrent_preflights_from_two_rooms_use_distinct_launch_ids_so_export_
         "dropping Room 1's own single-use export guard locks the Vault cleanly"
     );
     crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
+}
+
+#[test]
+fn single_use_guard_captures_generation_atomically_across_unlock_replacement() {
+    let dir = std::env::temp_dir().join(format!(
+        "chariox-vault-guard-gen-race-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let vault_path = dir.join("vault.json");
+    let passphrase = "guard-generation-race-passphrase";
+    crate::secret::create_chariox_encrypted_vault_for_test(&vault_path, passphrase)
+        .expect("create vault");
+
+    // 1. Unlock once and atomically claim its single-use generation.
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        passphrase,
+        crate::secret::VaultUnlockLease::SingleUse,
+    )
+    .expect("unlock generation 1");
+    let claimed_gen_1 = crate::secret::take_chariox_vault_single_use_unlock(&vault_path, "op-1")
+        .expect("claim single-use unlock")
+        .expect("single-use unlock yields its generation atomically");
+
+    // 2. Simulate the Vault locking and reopening with a newer generation BEFORE guard construction.
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("lock generation 1");
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        passphrase,
+        crate::secret::VaultUnlockLease::SingleUse,
+    )
+    .expect("unlock generation 2");
+    let current_gen_2 = crate::secret::current_chariox_encrypted_vault_generation(&vault_path)
+        .expect("generation 2 active");
+    assert_ne!(claimed_gen_1, current_gen_2);
+
+    // 3. Guard constructed from the atomically claimed generation 1 sees it was superseded and
+    // dropping it MUST NOT close generation 2.
+    let stale_guard =
+        crate::runtime::state::VaultUnlockGuard::unlocked_for_operation(vault_path.clone(), claimed_gen_1);
+    assert!(
+        !stale_guard.still_unlocked(),
+        "guard bound to generation 1 must not treat generation 2 as its own unlock"
+    );
+    drop(stale_guard);
+    assert!(
+        crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault status after stale guard drop")
+            .unlocked,
+        "dropping a guard for generation 1 must leave generation 2 unlocked"
+    );
+    assert_eq!(
+        crate::secret::current_chariox_encrypted_vault_generation(&vault_path),
+        Some(current_gen_2)
+    );
+
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
+    let _ = std::fs::remove_dir_all(&dir);
 }

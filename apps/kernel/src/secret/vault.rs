@@ -748,24 +748,27 @@ pub fn chariox_vault_single_use_unlocked(path: impl AsRef<Path>) -> Result<bool,
         .is_some_and(|vault| vault.single_use && !vault.is_expired(now_ms)))
 }
 
-/// Transfer relocking to the operation guard once. Nested Vault use within
-/// that operation must not close the Vault before the outer operation ends.
-/// `holder` names who took it: only its own uses may share the open Vault.
+/// Transfer relocking to the operation guard once, returning the claimed unlock generation
+/// atomically under the unlock mutex. Nested Vault use within that operation must not close
+/// the Vault before the outer operation ends. `holder` names who took it: only its own uses
+/// may share the open Vault.
 pub(crate) fn take_chariox_vault_single_use_unlock(
     path: impl AsRef<Path>,
     holder: &str,
-) -> Result<bool, DaemonError> {
+) -> Result<Option<u64>, DaemonError> {
     let path = normalize_vault_path(path.as_ref().to_path_buf());
     let mut unlocked = unlocked_vaults()
         .lock()
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
     let now_ms = crate::session::unix_epoch_ms();
-    Ok(unlocked.get_mut(&path).is_some_and(|vault| {
+    Ok(unlocked.get_mut(&path).and_then(|vault| {
         let taken = !vault.is_expired(now_ms) && std::mem::take(&mut vault.single_use);
         if taken {
             vault.held_by = Some(holder.to_owned());
+            Some(vault.generation)
+        } else {
+            None
         }
-        taken
     }))
 }
 
@@ -1274,20 +1277,28 @@ fn read_vault_plaintext(path: &Path, key: &[u8]) -> Result<VaultPlaintext, Daemo
 }
 
 thread_local! {
-    static PRESERVE_SEED_VAULT_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SEED_IMPORT_VAULT_WRITE_OWNER: std::cell::RefCell<Option<(PathBuf, String)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Runs managed-context seed-import Vault writes while preserving the seed's `publication_id`.
-/// Any ordinary Vault write outside this scope clears `publication_id` so independent owner
-/// credentials saved before Cloud completion immediately end whole-file import rollback ownership.
-pub(crate) fn with_seed_import_vault_writes<T>(f: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
+/// Runs managed-context seed-import Vault writes scoped to `(marker_path, owner_id)`.
+/// Inside the Vault write lock, `write_vault_plaintext` preserves `publication_id` ONLY when
+/// `owner_id` owns the on-disk seed marker matching the Vault file. Any ordinary Vault write
+/// or write from a separate import clears `publication_id` and immediately ends whole-file
+/// seed rollback ownership.
+pub(crate) fn with_seed_import_vault_writes<T>(
+    marker_path: PathBuf,
+    owner_id: &str,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<(PathBuf, String)>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            PRESERVE_SEED_VAULT_PUBLICATION.with(|flag| flag.set(self.0));
+            SEED_IMPORT_VAULT_WRITE_OWNER.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
-    let prev = PRESERVE_SEED_VAULT_PUBLICATION.with(|flag| flag.replace(true));
+    let prev = SEED_IMPORT_VAULT_WRITE_OWNER
+        .with(|slot| slot.borrow_mut().replace((marker_path, owner_id.to_owned())));
     let _reset = Reset(prev);
     f()
 }
@@ -1298,9 +1309,12 @@ fn write_vault_plaintext(
     plaintext: &VaultPlaintext,
     kdf_profile: &VaultKdfProfile,
 ) -> Result<(), DaemonError> {
-    let preserve = PRESERVE_SEED_VAULT_PUBLICATION.with(|flag| flag.get());
+    let seed_owner = SEED_IMPORT_VAULT_WRITE_OWNER.with(|slot| slot.borrow().clone());
     let (kdf, publication_id) = if path.exists() {
         let existing = read_vault_file(path)?;
+        let preserve = seed_owner.as_ref().is_some_and(|(marker_path, owner_id)| {
+            key_seed::seed_marker_matches_publication(marker_path, owner_id, &existing)
+        });
         (
             existing.kdf,
             if preserve { existing.publication_id } else { None },
@@ -2379,7 +2393,9 @@ mod tests {
         let extended =
             extend_chariox_encrypted_vault(&minutes, VaultUnlockLease::SingleUse).unwrap();
         assert_eq!(serde_json::to_value(extended).unwrap()["single_use"], true);
-        assert!(take_chariox_vault_single_use_unlock(&single, "test").unwrap());
+        assert!(take_chariox_vault_single_use_unlock(&single, "test")
+            .unwrap()
+            .is_some());
         assert!(wire(&single).get("single_use").is_none());
         lock_chariox_encrypted_vault(&single).unwrap();
         lock_chariox_encrypted_vault(&minutes).unwrap();

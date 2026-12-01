@@ -1427,3 +1427,92 @@ fn independent_vault_write_without_rekey_preserves_vault_during_managed_context_
         "seed ownership ended when the owner wrote an independent credential"
     );
 }
+
+#[test]
+fn separate_import_commit_preserves_vault_when_seed_creator_rolls_back() {
+    crate::test_support::isolated_env_test!();
+
+    let transfer = Transfer::with_unopened_target("separate-import-rollback");
+    let profile_a = transfer
+        .source
+        .vault_login_profile("Import A token", FIRST_TOKEN);
+    let profile_b = transfer
+        .source
+        .vault_login_profile("Import B token", SECOND_TOKEN);
+    let target_vault = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    assert!(!target_vault.exists());
+
+    // 1. Import A creates the target Vault from seed and installs profile A, then waits for Cloud completion.
+    let context_a = "context-seed-creator-a";
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let exported_a = transfer.export_with_kernel_and_seed(
+        context_a,
+        &[&profile_a],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+    let receipt_a = transfer.apply(&exported_a).expect("import A seed apply");
+    assert!(target_vault.exists());
+    assert!(
+        crate::managed_context::target_vault::seed_vault_owned_by_context(
+            &transfer.target.config,
+            context_a
+        ),
+        "import A owns the seed-created Vault before any other writer touches it"
+    );
+
+    // 2. While Import A awaits Cloud completion, separate Import B (no seed, distinct context_id)
+    // installs and commits profile B into the now-open target Vault.
+    let context_b = "context-separate-import-b";
+    let exported_b = transfer.export_with_kernel_and_seed(
+        context_b,
+        &[&profile_b],
+        ManagedContextPackageKernel::Empty,
+        None,
+    );
+    transfer
+        .apply(&exported_b)
+        .expect("import B installs into open Vault");
+    assert_eq!(
+        transfer.target.vault_token(&profile_b).as_deref(),
+        Some(SECOND_TOKEN)
+    );
+    assert!(
+        !crate::managed_context::target_vault::seed_vault_owned_by_context(
+            &transfer.target.config,
+            context_a
+        ),
+        "import B's write under a different context_id ends import A's whole-file Vault ownership"
+    );
+
+    // 3. Cloud rejects Import A's completion and triggers terminal rollback for Import A.
+    // Rollback must remove Import A's profile while preserving the Vault and Import B's committed profile.
+    transfer.target.enter();
+    rollback_managed_context_package_application(
+        &receipt_a,
+        &transfer.target.config.relay_private_key,
+        Some(&transfer.target_accounts()),
+        None,
+        None,
+    )
+    .expect("import A package rollback succeeds");
+    crate::managed_context::target_vault::rollback_seed_created_target_vault_for_context(
+        &transfer.target.config,
+        context_a,
+    )
+    .expect("import A seed Vault rollback preserves Vault shared with committed import B");
+
+    assert!(
+        target_vault.exists(),
+        "Vault holding Import B's committed login must never be unlinked by Import A's rollback"
+    );
+    assert!(
+        transfer.target.vault_token(&profile_a).is_none(),
+        "Import A's login was rolled back"
+    );
+    assert_eq!(
+        transfer.target.vault_token(&profile_b).as_deref(),
+        Some(SECOND_TOKEN),
+        "Import B's committed login remains intact and readable"
+    );
+}

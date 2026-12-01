@@ -1302,7 +1302,7 @@ fn import_provider_accounts(
             }
             for login in vault_logins {
                 let binding = &request.expected_binding;
-                match crate::secret::with_seed_import_vault_writes(|| {
+                let install = || {
                     target.registry.install_vault_login_replica(
                         &target.config,
                         &target.owner_user_id,
@@ -1316,7 +1316,15 @@ fn import_provider_accounts(
                         },
                         login,
                     )
-                })
+                };
+                match match super::target_vault::seed_vault_marker_path_for_config(&target.config) {
+                    Some(seed_marker) => crate::secret::with_seed_import_vault_writes(
+                        seed_marker,
+                        &binding.plan.context_id,
+                        install,
+                    ),
+                    None => install(),
+                }
                 .and_then(|receipt| {
                         accounts.push(receipt.clone());
                         target.registry.record_transfer_origin(

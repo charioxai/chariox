@@ -83,6 +83,15 @@ pub(crate) fn seed_vault_owned_by_context(config: &DaemonConfig, context_id: &st
     crate::secret::vault_owned_by_seed(&vault_path, &marker, context_id)
 }
 
+pub(crate) fn seed_vault_marker_path_for_config(config: &DaemonConfig) -> Option<std::path::PathBuf> {
+    let vault = &config.user_config.credential_vault;
+    if vault.backend != CredentialVaultBackend::CharioxEncrypted {
+        return None;
+    }
+    let vault_path = crate::secret::normalize_vault_path(std::path::PathBuf::from(&vault.path));
+    Some(seed_vault_marker_path(&vault_path))
+}
+
 fn seed_vault_marker_path(vault_path: &std::path::Path) -> std::path::PathBuf {
     let mut os = vault_path.as_os_str().to_os_string();
     os.push(".chariox-seed-import");
