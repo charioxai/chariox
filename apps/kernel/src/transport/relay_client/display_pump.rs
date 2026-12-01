@@ -53,6 +53,9 @@ struct PumpState {
     route: Option<Arc<PumpRoute>>,
     /// A route just claimed waits for its registration response before frames flow on it.
     held: bool,
+    /// True only for paced region delivery (VideoSink sustained-motion pacer); unpaced lanes
+    /// (such as the Chrome UI band) keep the tighter wire allowance during admission.
+    paced: bool,
 }
 
 /// What the host display was last told: its source reads nothing while parked, and each hold renews its 60 s expiry.
@@ -131,11 +134,12 @@ impl PumpState {
         let interval = self
             .frame_interval
             .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
-        // At 60fps (~16.7ms interval), VideoSink's sustained-motion pacer holds up to
-        // three frames (~50ms) ahead of presentation before acknowledging; give sustained
-        // 60fps lanes 60ms of pacing headroom so the gate never spuriously drops frames,
-        // while keeping wire congestion checks on the tighter `wire_allowance()`.
-        let pacing = if interval < Duration::from_millis(22) {
+        // At 60fps (~16.7ms interval), VideoSink's sustained-motion pacer on paced region
+        // delivery holds up to three frames (~50ms) ahead of presentation before acknowledging;
+        // give sustained paced 60fps lanes 60ms of pacing headroom so the gate never spuriously
+        // drops frames, while unpaced lanes (e.g. Chrome UI band) and wire congestion checks
+        // stay on the tighter wire allowance.
+        let pacing = if self.paced && interval < Duration::from_millis(22) {
             Duration::from_millis(60)
         } else {
             interval.max(Duration::from_nanos(1_000_000_000 / 30))
@@ -339,6 +343,9 @@ impl DisplayPump {
     /// A new pump (also a re-subscription after a dropped relay socket, whose
     /// in-flight frames were lost) starts with an independent frame.
     pub(super) fn new(generation: u64, display_id: &str) -> Arc<Self> {
+        Self::new_with_pacing(generation, display_id, false)
+    }
+    pub(super) fn new_with_pacing(generation: u64, display_id: &str, paced: bool) -> Arc<Self> {
         Arc::new(Self {
             state: std::sync::Mutex::new(PumpState {
                 display: display_id
@@ -351,6 +358,7 @@ impl DisplayPump {
                     .collect(),
                 generation,
                 reset: true,
+                paced,
                 ..Default::default()
             }),
             wake: tokio::sync::Notify::new(),
@@ -1271,7 +1279,10 @@ mod tests {
     #[test]
     fn mp10_60fps_sustained_paced_receiver_hold_never_closes_the_gate() {
         let start = Instant::now();
-        let mut state = PumpState::default();
+        let mut state = PumpState {
+            paced: true,
+            ..Default::default()
+        };
         state.acknowledge(0, false, start, None);
         let mut arrivals = VecDeque::new();
         let mut closures = 0;
@@ -1297,9 +1308,35 @@ mod tests {
     }
 
     #[test]
+    fn mp10_unpaced_60fps_lane_closes_gate_on_sustained_wire_delay() {
+        let start = Instant::now();
+        let mut state = PumpState {
+            paced: false,
+            ..Default::default()
+        };
+        state.sent_frame(1, start);
+        state.acknowledge(1, false, start + Duration::from_millis(62), Some(0));
+        state.frame_interval = Some(Duration::from_millis(17));
+        assert!(
+            state.gate_allowance() < Duration::from_millis(45),
+            "unpaced 60fps lane must stay on the tighter wire allowance"
+        );
+        // Sustained 50ms wire delay (112ms age vs 62ms floor + ~38ms allowance) closes the gate.
+        state.sent_frame(2, start + Duration::from_millis(100));
+        assert!(matches!(
+            state.admit(start + Duration::from_millis(212)),
+            Gate::Closed
+        ));
+        assert_eq!(state.closes.len(), 1);
+    }
+
+    #[test]
     fn mp10_60fps_wire_congestion_closure_uses_wire_allowance_not_pacing_allowance() {
         let start = Instant::now();
-        let mut state = PumpState::default();
+        let mut state = PumpState {
+            paced: true,
+            ..Default::default()
+        };
         state.sent_frame(1, start);
         state.acknowledge(1, false, start + Duration::from_millis(62), Some(0));
         state.frame_interval = Some(Duration::from_millis(17));

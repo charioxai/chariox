@@ -166,6 +166,7 @@ pub(super) async fn handle_subscribe(
         }
     };
     let initial_credit = registration_credit(recover, &binding);
+    let paced = delivery_paced(recover, &binding);
     let (display_id, generation) = if recover {
         match resumed_delivery(&binding, &display_id) {
             Some(delivery) => delivery,
@@ -234,6 +235,7 @@ pub(super) async fn handle_subscribe(
         },
         generation,
         !recover,
+        paced,
         terminal_lease,
     )
     .await;
@@ -310,6 +312,7 @@ async fn register_delivery(
     route: super::display_pump::PumpRoute,
     generation: u64,
     takeover: bool,
+    paced: bool,
     terminal_lease: Option<crate::runtime::kernel_browser_host::TerminalLease>,
 ) -> Delivery {
     let route = Arc::new(route);
@@ -321,7 +324,8 @@ async fn register_delivery(
             Some(Delivery::Moved { pump, left })
         });
     let delivery = moved.unwrap_or_else(|| {
-        let pump = super::display_pump::DisplayPump::new(generation, &route.display_id);
+        let pump =
+            super::display_pump::DisplayPump::new_with_pacing(generation, &route.display_id, paced);
         super::display_pump::supersede(&route.key, &pump);
         pump.claim(route.clone());
         Delivery::Fresh(pump)
@@ -559,6 +563,27 @@ fn registration_credit(recover: bool, binding: &serde_json::Value) -> bool {
             .get("initial_push")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
+}
+
+/// Only paced region delivery (matching `presenter.mjs` VideoSink pacing) receives 60fps
+/// receiver-pacing headroom in `DisplayPump`; Chrome UI bands and unpaced displays stay on
+/// the tighter wire allowance.
+fn delivery_paced(recover: bool, binding: &serde_json::Value) -> bool {
+    binding
+        .get("paced")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| {
+            recover
+                && binding
+                    .get("source_kind")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("region")
+                && binding
+                    .get("target")
+                    .and_then(|target| target.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|kind| kind == "region")
+        })
 }
 
 // MP-08/MP-10/MP-11: metadata must retain the RPC's terminal actor.

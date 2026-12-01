@@ -1324,7 +1324,10 @@ export class KernelBrowserHost {
       stream.lastCreditAt=Date.now();
       stream.expires = Date.now() + 60_000;
       this.armDisplayExpiry(stream);
-      if (command.op === "display_attach") return { attached: true, generation: this.generation, ...(stream.initial_push ? { initial_push: true } : {}) };
+      if (command.op === "display_attach") {
+        const paced = stream.source_kind === 'region' && (!stream.regionTarget || stream.regionTarget.kind === 'region');
+        return { attached: true, generation: this.generation, ...(stream.initial_push ? { initial_push: true } : {}), ...(paced ? { paced: true } : {}) };
+      }
       const {displayCredit, displayPushCredit} = await import('./kernel-browser-display-credit.mjs');
       return command.push ? displayPushCredit(this, stream, command, signal) : displayCredit(this, stream, command, signal);
     }
