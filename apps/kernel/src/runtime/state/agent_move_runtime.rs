@@ -8,6 +8,17 @@ use crate::agent_move::{
 
 const AGENT_TURN_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
+fn move_claim_conflict_error(kind: crate::agent_move::MoveClaimKind) -> DaemonError {
+    match kind {
+        crate::agent_move::MoveClaimKind::Deferred => move_error(
+            "This agent already has a Move waiting for its turn to end. Cancel it before requesting another",
+        ),
+        crate::agent_move::MoveClaimKind::Immediate => move_error(
+            "This agent already has a Move in progress. Wait for it to settle before requesting another",
+        ),
+    }
+}
+
 impl KernelRuntimeState {
     pub(super) async fn recover_agent_moves_after_restart(&self) -> usize {
         self.clear_stale_agent_move_statuses().await;
@@ -121,7 +132,7 @@ impl KernelRuntimeState {
                 crate::agent_move::wait_key(session_id, agent_id),
                 status_generation,
             )
-            .ok_or_else(|| move_error("This agent already has a Move waiting for its turn to end. Cancel it before requesting another"))?;
+            .map_err(move_claim_conflict_error)?;
         let waiting = match self
             .publish_agent_move_status_authorized_for_wait(
                 agent_id,
@@ -214,10 +225,10 @@ impl KernelRuntimeState {
         let agent_id = agent.id().to_string();
         let deferred = wait.is_some();
         let wait_key = crate::agent_move::wait_key(session_id, &agent_id);
-        if !deferred && self.owned.agent_moves.waiting.has_active_claim(&wait_key) {
-            return Err(move_error(
-                "This agent already has a Move waiting for its turn to end. Cancel it before requesting another",
-            ));
+        if !deferred {
+            if let Some(existing) = self.owned.agent_moves.waiting.active_claim_kind(&wait_key) {
+                return Err(move_claim_conflict_error(existing));
+            }
         }
         // Serialize Move admission, `Moving` publication, transaction execution, and settlement
         // under the per-agent home operation lock, and acquire the shared atomic claim with
@@ -235,9 +246,7 @@ impl KernelRuntimeState {
                     .agent_moves
                     .waiting
                     .begin_immediate(wait_key)
-                    .ok_or_else(|| {
-                        move_error("This agent already has a Move waiting for its turn to end. Cancel it before requesting another")
-                    })?,
+                    .map_err(move_claim_conflict_error)?,
             )
         };
         let (wait, move_generation) = if let Some(wait) = wait {
@@ -798,5 +807,15 @@ impl KernelRuntimeState {
                 HomeMovePhase::RolledBack { reason } => return Err(move_error(reason)),
             };
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_agent_move_claim_kind_for_test(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::agent_move::MoveClaimKind> {
+        let key = crate::agent_move::wait_key(session_id, agent_id);
+        self.owned.agent_moves.waiting.active_claim_kind(&key)
     }
 }

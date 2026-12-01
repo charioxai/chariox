@@ -3475,7 +3475,8 @@ fn row275_shared_claim_serializes_immediate_and_deferred_move_admission_in_both_
 
         // Order A: Immediate Return claims the agent while idle and blocks on app.lock() before
         // publishing Moving; a new turn starts and deferred remote Move tries to register —
-        // shared claim MUST reject the deferred Move rather than accepting and silently losing it.
+        // shared claim MUST reject the deferred Move with an in-progress conflict rather than
+        // accepting and silently losing it.
         {
             let mut held_app = app.lock().await;
             let imm_bound = bound.clone();
@@ -3488,18 +3489,38 @@ fn row275_shared_claim_serializes_immediate_and_deferred_move_admission_in_both_
                     )
                     .await
             });
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let claim_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while router
+                .runtime_state
+                .active_agent_move_claim_kind_for_test(session.id(), child.id())
+                != Some(crate::agent_move::MoveClaimKind::Immediate)
+            {
+                assert!(
+                    std::time::Instant::now() < claim_deadline,
+                    "immediate Move must acquire its shared claim before competing deferred admission"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
 
             crate::test_support::admit_room_test_turn(&mut held_app, session.id(), child.id());
-            let deferred_while_immediate = bound
-                .dispatch_meta_run_command(
+            let deferred_while_immediate = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                bound.dispatch_meta_run_command(
                     &auth,
                     serde_json::json!({"command": "agent move race-child --machine missing-worker"}),
-                )
-                .await;
+                ),
+            )
+            .await
+            .expect("competing deferred Move must be rejected immediately without hanging on app lock");
             assert!(
                 !deferred_while_immediate.as_ref().is_ok_and(|r| r.ok),
                 "deferred Move must be rejected while an immediate Move holds the shared claim: {deferred_while_immediate:?}"
+            );
+            let deferred_text = format!("{deferred_while_immediate:?}");
+            assert!(
+                deferred_text.contains("already has a Move in progress")
+                    && deferred_text.contains("Wait for it to settle"),
+                "expected in-progress Move conflict wording for immediate claim: {deferred_text}"
             );
 
             drop(held_app);
@@ -3508,7 +3529,8 @@ fn row275_shared_claim_serializes_immediate_and_deferred_move_admission_in_both_
 
         // Order B: Deferred remote Move claims the agent while busy (blocking on app.lock() before
         // publishing WaitingForTurn), then the turn completes so immediate Return enters the idle
-        // path — shared claim MUST reject immediate Return and preserve the deferred remote Move.
+        // path — shared claim MUST reject immediate Return with deferred-wait conflict guidance
+        // and preserve the deferred remote Move.
         {
             let mut held_app = app.lock().await;
             let def_bound = bound.clone();
@@ -3521,20 +3543,40 @@ fn row275_shared_claim_serializes_immediate_and_deferred_move_admission_in_both_
                     )
                     .await
             });
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let claim_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while router
+                .runtime_state
+                .active_agent_move_claim_kind_for_test(session.id(), child.id())
+                != Some(crate::agent_move::MoveClaimKind::Deferred)
+            {
+                assert!(
+                    std::time::Instant::now() < claim_deadline,
+                    "deferred Move must acquire its shared claim before competing immediate admission"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
 
             held_app
                 .prompt_owner_complete_active_prompt_only(session.id(), child.id())
                 .expect("complete child turn while deferred Move holds claim");
-            let immediate_while_deferred = bound
-                .dispatch_meta_run_command(
+            let immediate_while_deferred = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                bound.dispatch_meta_run_command(
                     &auth,
                     serde_json::json!({"command": "agent move race-child --local"}),
-                )
-                .await;
+                ),
+            )
+            .await
+            .expect("competing immediate Move must be rejected immediately without hanging on app lock");
             assert!(
                 !immediate_while_deferred.as_ref().is_ok_and(|r| r.ok),
                 "immediate Move must be rejected when deferred admission won the shared claim: {immediate_while_deferred:?}"
+            );
+            let immediate_text = format!("{immediate_while_deferred:?}");
+            assert!(
+                immediate_text.contains("already has a Move waiting for its turn to end")
+                    && immediate_text.contains("Cancel it"),
+                "expected deferred-wait Move conflict wording: {immediate_text}"
             );
 
             drop(held_app);

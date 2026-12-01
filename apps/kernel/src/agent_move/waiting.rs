@@ -16,9 +16,24 @@ struct Waits {
     by_key: BTreeMap<String, WaitEntry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveClaimKind {
+    Deferred,
+    Immediate,
+}
+
 enum WaitKind {
     Deferred { status_generation: u64 },
     Immediate,
+}
+
+impl WaitKind {
+    fn claim_kind(&self) -> MoveClaimKind {
+        match self {
+            Self::Deferred { .. } => MoveClaimKind::Deferred,
+            Self::Immediate => MoveClaimKind::Immediate,
+        }
+    }
 }
 
 struct WaitEntry {
@@ -49,11 +64,15 @@ impl WaitingMoves {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// None when this agent already has a Move waiting or in immediate admission.
-    pub(crate) fn begin(&self, key: String, status_generation: u64) -> Option<MoveWait> {
+    /// Err(existing_kind) when this agent already has a Move waiting or in progress.
+    pub(crate) fn begin(
+        &self,
+        key: String,
+        status_generation: u64,
+    ) -> Result<MoveWait, MoveClaimKind> {
         let mut waits = self.lock();
-        if waits.by_key.contains_key(&key) {
-            return None;
+        if let Some(existing) = waits.by_key.get(&key) {
+            return Err(existing.kind.claim_kind());
         }
         waits.next += 1;
         let id = waits.next;
@@ -64,7 +83,7 @@ impl WaitingMoves {
                 kind: WaitKind::Deferred { status_generation },
             },
         );
-        Some(MoveWait {
+        Ok(MoveWait {
             moves: self.clone(),
             key,
             id,
@@ -72,12 +91,12 @@ impl WaitingMoves {
         })
     }
 
-    /// Atomically claims the agent for an immediate Move; fails (`None`) if a deferred Move wait
-    /// or another immediate Move already owns the agent.
-    pub(crate) fn begin_immediate(&self, key: String) -> Option<ImmediateMoveClaim> {
+    /// Atomically claims the agent for an immediate Move; fails (`Err(existing_kind)`) if a
+    /// deferred Move wait or another immediate Move already owns the agent.
+    pub(crate) fn begin_immediate(&self, key: String) -> Result<ImmediateMoveClaim, MoveClaimKind> {
         let mut waits = self.lock();
-        if waits.by_key.contains_key(&key) {
-            return None;
+        if let Some(existing) = waits.by_key.get(&key) {
+            return Err(existing.kind.claim_kind());
         }
         waits.next += 1;
         let id = waits.next;
@@ -88,7 +107,7 @@ impl WaitingMoves {
                 kind: WaitKind::Immediate,
             },
         );
-        Some(ImmediateMoveClaim {
+        Ok(ImmediateMoveClaim {
             moves: self.clone(),
             key,
             id,
@@ -103,9 +122,17 @@ impl WaitingMoves {
             .is_some_and(|entry| matches!(entry.kind, WaitKind::Deferred { .. }))
     }
 
+    /// Returns the kind of active Move claim on this agent, if any.
+    pub(crate) fn active_claim_kind(&self, key: &str) -> Option<MoveClaimKind> {
+        self.lock()
+            .by_key
+            .get(key)
+            .map(|entry| entry.kind.claim_kind())
+    }
+
     /// True when this agent has any active Move claim (deferred wait or immediate Move).
     pub(crate) fn has_active_claim(&self, key: &str) -> bool {
-        self.lock().by_key.contains_key(key)
+        self.active_claim_kind(key).is_some()
     }
 
     /// True when a waiting Move was cancelled.
@@ -185,7 +212,10 @@ mod tests {
         let waiting = WaitingMoves::default();
         let wait = waiting.begin("home:room:agent".into(), 11).unwrap();
         assert_eq!(wait.status_generation(), 11);
-        assert!(waiting.begin("home:room:agent".into(), 12).is_none());
+        assert_eq!(
+            waiting.begin("home:room:agent".into(), 12).err(),
+            Some(MoveClaimKind::Deferred)
+        );
         assert!(!wait.cancelled());
         assert_eq!(waiting.cancel_with_generation("home:room:agent"), Some(11));
         assert!(wait.cancelled());
@@ -197,6 +227,6 @@ mod tests {
             "an ended wait must not cancel the one that replaced it"
         );
         drop(newer);
-        assert!(waiting.begin("home:room:agent".into(), 14).is_some());
+        assert!(waiting.begin("home:room:agent".into(), 14).is_ok());
     }
 }
