@@ -643,7 +643,7 @@ async fn one_list_names_every_hold_when_more_targets_answer_than_it_asks_at_a_ti
 }
 
 /// Reviewer P2 (row 526): two lists at once ask a launch's kernel once between them, so a delayed
-/// answer never lands after a newer one.
+/// answer never lands after a newer one, and both name the hold that one ask found.
 #[tokio::test]
 async fn simultaneous_lists_ask_a_launchs_kernel_once_at_a_time() {
     let home = TempDir::new();
@@ -666,11 +666,80 @@ async fn simultaneous_lists_ask_a_launchs_kernel_once_at_a_time() {
         1,
         "{one:?} {two:?}"
     );
-    let after = first.list_with_placed("room").await;
-    assert!(
-        after
+    for listed in [&one, &two] {
+        assert!(
+            listed
+                .iter()
+                .any(|exec| matches!(exec.state, ExecState::Queued { .. })),
+            "{listed:?}"
+        );
+    }
+}
+
+/// Reviewer P2 (row 526): a list waits for a free ask behind slow kernels while another list
+/// confirms a later launch started. The first list does not ask that launch's kernel again.
+#[tokio::test]
+async fn a_start_confirmed_while_a_list_waits_for_an_ask_is_not_asked_again() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let mut ids = (0..=PLACED_STATE_ASKS)
+        .map(|_| open_held(&first, home.path(), "true", None))
+        .collect::<Vec<_>>();
+    for id in &ids {
+        queued(&first, id).await;
+    }
+    // The launch that starts there is last in every list's first asks.
+    ids.sort();
+    let id = ids.pop().unwrap();
+    for slow in &ids {
+        let target = Arc::new(Counted {
+            inner: Arc::new(SecondKernel {
+                service: limited(0, u64::MAX / 2),
+                cwd: away.path().to_path_buf(),
+                refuse: false,
+                silent: false,
+            }),
+            asks: Default::default(),
+            delay: Duration::from_millis(500),
+        });
+        first.place("room", slow, "kernel-a", target).unwrap();
+    }
+    let (_runs_there, inner) = second_kernel(away.path(), false);
+    let target = Arc::new(Counted {
+        inner,
+        asks: Default::default(),
+        delay: Duration::ZERO,
+    });
+    first
+        .place("room", &id, "kernel-a", target.clone())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while first
+            .list("room")
             .iter()
-            .any(|exec| matches!(exec.state, ExecState::Queued { .. })),
-        "{after:?}"
+            .any(|exec| exec.state != ExecState::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every launch is taken by its other kernel");
+    let waiting = first.list_with_placed("room");
+    let confirming = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first.list_with_placed("room").await
+    };
+    let (_, confirmed) = tokio::join!(waiting, confirming);
+    assert!(
+        first.inner.records.lock().unwrap()[&id]
+            .place
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .started_there
+            .load(std::sync::atomic::Ordering::Acquire),
+        "{confirmed:?}"
     );
+    assert_eq!(target.asks.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
