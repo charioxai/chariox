@@ -2032,6 +2032,52 @@ test('mirrorTarget preserves newer reconciled URL after same-document navigation
  assert.equal(host.tabs.get('t1').url, 'https://a.example/after#section');
 });
 
+test('navigation_preview and reset omit oversized redirect URLs (>8192 chars) so client validation succeeds', async () => {
+ const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
+ const { validateMirror2Packet } = await import('../../../../packages/kernel-client/dist/browser-mirror2-security.js');
+ const longUrl = `https://long.example/?q=${'a'.repeat(9000)}`;
+ const host = Object.create(KernelBrowserHost.prototype);
+ host.generation = 1;
+ host.tabs = new Map([['t1', { tab_id: 't1', target_id: 'target-1', document_id: 'doc-a', url: 'https://a.example/', title: 'A' }]]);
+ const conn = { isOpen: () => true };
+ const frameEntry = { connection: conn, sessionId: 's1', frame: { id: 'f1', loaderId: 'doc-long', url: longUrl } };
+ host.browser = {
+  connection: conn,
+  documentIdsByTarget: new Map([['target-1', 'doc-long']]),
+  currentPageFrame: targetId => targetId === 'target-1' ? frameEntry : null,
+ };
+ const policy = {};
+ const world = { connection: conn, sessionId: 's1', contextId: 1, ref: 'm', frame: frameEntry.frame };
+ host.protection = policy;
+ host.pageSize = pageSize;
+ host.scales = new Map([['t1', 1]]);
+ host.layoutRevisions = new Map();
+ const streams = new Map();
+ const mirror = new Mirror2({ host, streams, require: () => stream });
+ mirror.world = async () => world;
+ mirror.protectTargets = async () => {};
+ mirror.prefetchSheets = () => {};
+ mirror.snapshotOnce = async () => ({ root: 'n1', nodes: [{ id: 'n1', parent: null, kind: 'document' }], ops: [], sheets: [], resources: [], scroll: [0, 0], focused: null, selection: null, snapshot_complete: true });
+ mirror.sheetOps = async () => [];
+ mirror.markClosedHosts = async () => {};
+ mirror.askWheel = async () => false;
+ mirror.tiles = async () => [];
+ mirror.encode = async (_s, packet) => packet;
+ const stream = mirror.stream({ id: 'sub1', scope: 'scope', audience: 'owner', tab_id: 't1', expires: Date.now() + 60_000, policy, initialDocument: 'doc-a', navigationPreview: true });
+ streams.set('sub1', stream);
+ stream.document_id = 'doc-a';
+ const preview = await mirror.packet(stream, { subscription_id: 'sub1', generation: 1, after_sequence: 0 }, 'scope', undefined, Date.now(), stream.hurry);
+ assert.equal(preview.fallback, 'navigation_preview');
+ assert.equal('url' in preview, false);
+ validateMirror2Packet(preview, new Map());
+ const reset = await mirror.packet(stream, { subscription_id: 'sub1', generation: 1, after_sequence: preview.sequence }, 'scope', undefined, Date.now(), stream.hurry);
+ assert.equal(reset.reset, true);
+ assert.equal('url' in reset, false);
+ const decodedReset = { resources: [], tiles: [], ...reset, nodes: [{ id: 'n1', parent: null, kind: 'document' }] };
+ validateMirror2Packet(decodedReset, new Map());
+ assert.throws(() => validateMirror2Packet({ ...decodedReset, url: longUrl }, new Map()), /header/i);
+});
+
 test('discoverClosedHosts batches closedChecked and skips idOfNode when no closed shadow roots exist', async () => {
  const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
  const calls = [];

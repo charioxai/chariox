@@ -291,6 +291,9 @@ export class ParsedSheets {
 // Row 426 F3: what the kernel had issued when a credit arrived (the credit's after_sequence can only account for those).
 const ARRIVAL_ISSUED = Symbol('mirror credit arrival');
 const MIRROR_YIELD = Object.freeze(Object.assign(new Error('mirror credit yields to a region operation'), { code: 'mirror_yield' }));
+const MAX_MIRROR2_URL_LENGTH = 8192;
+const mirrorPacketUrl = url => typeof url === 'string' && url.length > 0 && url.length <= MAX_MIRROR2_URL_LENGTH ? url : undefined;
+
 export class Mirror2 {
   constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.fontSubsets = new FontSubsets(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
   // MP-08/MP-10/MP-11: older v2 viewers never receive an unknown operation.
@@ -548,8 +551,9 @@ export class Mirror2 {
     if (this.service.require(command.subscription_id, scope, command.generation) !== stream || this.host.generation !== command.generation) throw new Error('MP-11: stale mirror subscription');
     const sequence = ++stream.issued;
     stream.resetAt = sequence + 1; // old page epochs can no longer dispatch
+    const packetUrl = mirrorPacketUrl(url);
     const packet = { wire: 2, subscription_id: command.subscription_id, tab_id: tabId, generation: command.generation,
-      document_id: documentId, ...(typeof url === 'string' && url ? { url } : {}), sequence, base_sequence: null, reset: true, fallback: 'navigation_preview',
+      document_id: documentId, ...(packetUrl ? { url: packetUrl } : {}), sequence, base_sequence: null, reset: true, fallback: 'navigation_preview',
       snapshot_complete: false, css_width: this.host.pageSize(tabId).width, css_height: this.host.pageSize(tabId).height, device_scale_factor: this.host.scales.get(tabId) ?? 1,
       scroll: [0, 0], focused: null, focus_visible: false, selection: null, page_wheel: false, media_playing: false, resources: [], tiles: [] };
     this.remember(stream, sequence, packet, true);
@@ -838,9 +842,9 @@ export class Mirror2 {
     // Protocol 489 compact delta: the binding, base (sequence - 1) and every
     // header field equal to the base packet's are implied; empty lists omitted.
     const header = { snapshot_complete: source?.snapshot_complete === true, ...(stream.viewportFirst ? { snapshot_viewport_complete: source?.snapshot_viewport_complete === true } : {}), font_failures: source?.font_failures ?? [], scroll: source?.scroll ?? [0, 0], focused: source?.focused ?? null, focus_visible: source?.focus_visible === true, selection: source?.selection ?? null, fragment: source?.fragment ?? null, page_wheel: stream.pageWheel === true, media_playing: this.mediaPlaying(stream, source), ...(stream.layoutDelta ? { css_width: size.width, css_height: size.height } : {}) }, sent = Object.fromEntries(Object.entries(header).map(([name, value]) => [name, JSON.stringify(value)]));
-    const packetUrl = (typeof world?.frame?.url === 'string' && world.frame.url) || tab.url;
+    const packetUrl = mirrorPacketUrl((typeof world?.frame?.url === 'string' && world.frame.url) || tab.url);
     const packet = reset ? { wire: 2, subscription_id: command.subscription_id, tab_id: tab.tab_id, generation: command.generation, document_id: tab.document_id,
-      ...(typeof packetUrl === 'string' && packetUrl ? { url: packetUrl } : {}),
+      ...(packetUrl ? { url: packetUrl } : {}),
       sequence, base_sequence: null, reset, css_width: size.width, css_height: size.height, device_scale_factor: this.host.scales.get(tab.tab_id) ?? 1, ...header }
       : { wire: 2, sequence, ...Object.fromEntries(Object.entries(header).filter(([name]) => sent[name] !== stream.header?.[name])) };
     if (resources.length) packet.resources = resources;
