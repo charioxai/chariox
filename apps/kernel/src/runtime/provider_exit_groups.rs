@@ -59,7 +59,8 @@ pub(crate) fn record(witness: ProcessWitness) -> ProviderExitGroup {
 /// leader's group, other groups of the session (a terminal's foreground job)
 /// and their descendants, each by its witnessed birth (never PID 0 or 1, nor a
 /// reused or foreign process). Returns how many sessions were ended. Only for
-/// the deadline exit: it does not wait or reap.
+/// the deadline exit, which has spent its budget: the sweep's cost does not grow
+/// with the processes it ends (`owned_process_signals::end_witnessed`).
 pub(crate) fn end_all() -> usize {
     let witnesses: Vec<_> = records()
         .lock()
@@ -67,12 +68,92 @@ pub(crate) fn end_all() -> usize {
         .values()
         .cloned()
         .collect();
-    witnesses
-        .into_iter()
-        .filter(|witness| {
-            let mut signals = witness.clone().into_signals();
-            // A member that cannot be inspected must not keep the rest frozen.
-            signals.kill_owned_processes().is_ok() || signals.kill_group().unwrap_or(false)
-        })
-        .count()
+    crate::runtime::owned_process_signals::end_witnessed(witnesses)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    use crate::runtime::owned_process_signals::{censuses_on_this_thread, end_witnessed};
+
+    /// Each session leads a wide tree; the deadline sweep reads the host's
+    /// process table a fixed number of times, not once per process or signal.
+    #[test]
+    fn the_deadline_sweep_ends_large_trees_in_many_sessions_with_a_few_censuses() {
+        const SESSIONS: usize = 3;
+        const CHILDREN: &str = "40";
+        let mut leaders = Vec::new();
+        let mut members = Vec::new();
+        let mut witnesses = Vec::new();
+        for _ in 0..SESSIONS {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    "for i in $(seq \"$0\"); do sh -c 'exec sleep 302' & echo $!; done; echo ready; exec sleep 302",
+                    CHILDREN,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            let mut leader = crate::process_spawn::spawn_command(command).unwrap();
+            // As recorded at spawn: the leader alone; the sweep finds the rest.
+            witnesses.push(
+                crate::runtime::owned_process_signals::OwnedProcessSignals::for_session_child(
+                    &leader,
+                )
+                .unwrap()
+                .witness(),
+            );
+            members.push(leader.id());
+            for line in std::io::BufReader::new(leader.stdout.take().unwrap()).lines() {
+                let line = line.unwrap();
+                if line == "ready" {
+                    break;
+                }
+                members.push(line.parse().unwrap());
+            }
+            leaders.push(leader);
+        }
+        let before = censuses_on_this_thread();
+        let ended = end_witnessed(witnesses);
+        let censuses = censuses_on_this_thread() - before;
+        for leader in &mut leaders {
+            leader.wait().unwrap();
+        }
+        let running = |pid: &u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| !rest.starts_with(['Z', 'X']))
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while members.iter().any(|pid| running(pid)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let survivors: Vec<_> = members.iter().copied().filter(|pid| running(pid)).collect();
+        for pid in &survivors {
+            // Only this test's own sleepers, still running a moment ago.
+            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+        }
+        assert!(survivors.is_empty(), "{survivors:?} outlived the sweep");
+        assert_eq!(ended, SESSIONS);
+        assert!(
+            censuses <= 3,
+            "the sweep took {censuses} host-wide process censuses to end {} processes",
+            members.len()
+        );
+    }
 }

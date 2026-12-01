@@ -688,6 +688,98 @@ impl OwnedProcessSignals {
 #[derive(Default)]
 pub(crate) struct OwnedProcessHandles(BTreeMap<u32, std::os::fd::OwnedFd>);
 
+/// The deadline sweep's hold on one recorded provider session.
+#[cfg(target_os = "linux")]
+struct SweptSession<H> {
+    signals: OwnedProcessSignals,
+    frozen: BTreeMap<u32, H>,
+    unpinned: bool,
+}
+
+/// Ends what each witness still owns, for the stop's deadline exit; it does not
+/// wait or reap. One host-wide census per round serves every witness. Each
+/// member found is pinned once by its witnessed birth and frozen, and every
+/// pinned member is then killed through that same handle. A frozen member
+/// cannot fork, so a round finds new members only where one forked before it
+/// froze; discovery ends with the first round that finds none. A member that
+/// could not be pinned (no descriptor left) still ends with its group.
+/// Returns how many witnesses still had a live process.
+#[cfg(target_os = "linux")]
+pub(crate) fn end_witnessed(witnesses: Vec<ProcessWitness>) -> usize {
+    use std::os::fd::AsRawFd;
+    let sessions = sweep_witnessed(witnesses, snapshot, pin_process, |handle, signal| {
+        let signal = match signal {
+            Signal::Stop => libc::SIGSTOP,
+            Signal::Kill => libc::SIGKILL,
+        };
+        send_handle_signal(handle.as_raw_fd(), signal)
+    });
+    let mut rows = None;
+    let mut ended = 0;
+    for mut session in sessions {
+        let mut live = !session.frozen.is_empty();
+        if session.unpinned {
+            let rows = rows.get_or_insert_with(|| snapshot().unwrap_or_default());
+            live |= session
+                .signals
+                .group_with(rows, send_signal)
+                .unwrap_or(false);
+        }
+        ended += usize::from(live);
+    }
+    ended
+}
+
+#[cfg(target_os = "linux")]
+fn sweep_witnessed<H>(
+    witnesses: Vec<ProcessWitness>,
+    mut inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
+    mut pin: impl FnMut(&ProcessIdentity) -> io::Result<Option<H>>,
+    mut send: impl FnMut(&H, Signal) -> io::Result<()>,
+) -> Vec<SweptSession<H>> {
+    let mut sessions: Vec<_> = witnesses
+        .into_iter()
+        .map(|witness| SweptSession {
+            signals: witness.into_signals(),
+            frozen: BTreeMap::new(),
+            unpinned: false,
+        })
+        .collect();
+    // An unreadable census ends discovery; what is frozen by then is still killed.
+    while let Ok(rows) = inspect() {
+        let by_pid: BTreeMap<u32, &ProcessIdentity> =
+            rows.iter().map(|row| (row.pid, row)).collect();
+        let mut found = false;
+        for session in &mut sessions {
+            session.signals.refresh_from(&rows);
+            // Parents first: a frozen parent forks no further member.
+            for pid in session.signals.parents_first(&rows) {
+                if session.frozen.contains_key(&pid) {
+                    continue;
+                }
+                match pin(by_pid[&pid]) {
+                    Ok(Some(handle)) => {
+                        let _ = send(&handle, Signal::Stop);
+                        session.frozen.insert(pid, handle);
+                        found = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => session.unpinned = true,
+                }
+            }
+        }
+        if !found {
+            break;
+        }
+    }
+    for session in &sessions {
+        for handle in session.frozen.values() {
+            let _ = send(handle, Signal::Kill);
+        }
+    }
+    sessions
+}
+
 #[cfg(target_os = "linux")]
 impl OwnedProcessHandles {
     pub(crate) fn signal(&self, signal: i32) -> io::Result<()> {
@@ -950,8 +1042,21 @@ fn send_signal(_: i32, _: Signal) -> io::Result<()> {
     Err(io::Error::other("owned signals unsupported"))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static CENSUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many host-wide process censuses this thread has taken.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn censuses_on_this_thread() -> usize {
+    CENSUSES.with(std::cell::Cell::get)
+}
+
 #[cfg(target_os = "linux")]
 fn snapshot() -> io::Result<Vec<ProcessIdentity>> {
+    #[cfg(test)]
+    CENSUSES.with(|count| count.set(count.get() + 1));
     let mut rows = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
