@@ -302,7 +302,7 @@ try {
         readWidth: readSourceWidth,
         capture: () => captureTarget(roi, 'target-selkies-c9-large.png'),
         wantW: viewportW,
-        tolerancePx: 32,
+        tolerancePx: 0,
         sleep: sleepMs,
       });
       if (!largeRef) throw new Error(`C9 large reference width not settled (want=${viewportW})`);
@@ -313,7 +313,7 @@ try {
         capture: () => captureTarget(roi, 'target-selkies-c9-small.png'),
         wantW: smallTargetW,
         prevW: largeW,
-        tolerancePx: 32,
+        tolerancePx: 0,
         sleep: sleepMs,
       });
       if (!smallRef || Math.abs(largeW - smallRef.width) <= 100) {

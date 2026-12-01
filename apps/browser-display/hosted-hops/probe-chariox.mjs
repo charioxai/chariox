@@ -449,8 +449,16 @@ try {
   }
 
   const snapshotCarrierCounts = async () => page.evaluate(() => {
-    const paintMode = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface')?.dataset?.paintMode ?? null;
-    return globalThis.__cxCarrier?.snapshot(paintMode) ?? null;
+    const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
+    const paintMode = surface?.dataset?.paintMode ?? null;
+    let displaySubId = null;
+    if (paintMode === 'video') {
+      displaySubId = surface?.querySelector('canvas[data-display-sub-id]')?.dataset?.displaySubId ?? null;
+    } else {
+      const iframe = surface?.querySelector('iframe[title="Mirrored kernel browser page"]');
+      displaySubId = iframe?.contentDocument?.querySelector('[data-chariox-region-video][data-chariox-display-sub-id]')?.dataset?.charioxDisplaySubId ?? null;
+    }
+    return globalThis.__cxCarrier?.snapshot(paintMode, { displaySubId }) ?? null;
   }).catch(() => null);
 
   const cpuStartAll = await cpu.sample();
@@ -1157,27 +1165,31 @@ try {
       const smallTargetW = viewportW > 1500 ? 1440 : Math.max(900, viewportW - 320);
       const smallTargetH = viewportH > 960 ? 900 : Math.max(600, viewportH - 160);
       const roi = clampPhysicalRoi({ x: baseSurf.x + Math.min(420, Math.round(smallTargetW * 0.35)), y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
-      const maxAppliedCssW = Math.floor((Number(cfg.sourceWidth ?? viewportW * dpr)) / dpr);
-      const largeWantW = Math.min(Math.round(baseSurf.width), maxAppliedCssW);
+      const readAckWidth = async () => page.evaluate(() => {
+        const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
+        const w = Number(surface?.dataset?.resizeAckWidth);
+        return Number.isFinite(w) && w > 0 ? w : null;
+      }).catch(() => null);
       const largeRef = await captureSettledReference({
         readWidth: remoteMirrorWidth,
+        readAckWidth,
         capture: () => captureTarget(roi, 'target-chariox-c9-large.png'),
-        wantW: largeWantW,
-        tolerancePx: 32,
+        wantW: Math.round(baseSurf.width),
+        tolerancePx: 0,
         sleep: sleepMs,
       });
-      if (!largeRef) throw new Error(`C9 large reference width not settled (want=${largeWantW})`);
+      if (!largeRef) throw new Error(`C9 large reference width not settled (want=${Math.round(baseSurf.width)})`);
       const { width: largeW, file: c9LargeTarget } = largeRef;
       await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
       await page.waitForTimeout(150);
       const smallSurf = await activeSurface().boundingBox();
-      const smallWantW = Math.min(Math.round(smallSurf.width), maxAppliedCssW);
       const smallRef = await captureSettledReference({
         readWidth: remoteMirrorWidth,
+        readAckWidth,
         capture: () => captureTarget(roi, 'target-chariox-c9-small.png'),
-        wantW: smallWantW,
+        wantW: Math.round(smallSurf.width),
         prevW: largeW,
-        tolerancePx: 32,
+        tolerancePx: 0,
         sleep: sleepMs,
       });
       if (!smallRef || Math.abs(largeW - smallRef.width) <= 100) {

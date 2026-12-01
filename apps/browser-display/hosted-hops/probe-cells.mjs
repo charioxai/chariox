@@ -249,13 +249,14 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
     if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     return null;
   };
+  const wireToLogical = new Map();
   const pageDisplaySubs = new Map();
   let latestPageSubId = null;
   const isPageDisplaySub = subId => Boolean(subId) && !subId.startsWith('kb-chrome:');
-  const ensurePageSub = subId => {
-    let rec = pageDisplaySubs.get(subId);
-    if (!rec) { rec = { relay: 0, direct: 0 }; pageDisplaySubs.set(subId, rec); }
-    latestPageSubId = subId;
+  const ensurePageSub = logicalId => {
+    let rec = pageDisplaySubs.get(logicalId);
+    if (!rec) { rec = { relay: 0, direct: 0 }; pageDisplaySubs.set(logicalId, rec); }
+    latestPageSubId = logicalId;
     return rec;
   };
   const classifyText = (text, outbound = false) => {
@@ -264,26 +265,26 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
     if (kind === 'client_subscribe') {
       const scopeMatch = text.match(/"subscription_scope"\s*:\s*"([^"]+)"/);
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
+      const sessionMatch = text.match(/"session_id"\s*:\s*"([^"]+)"/);
       const scope = scopeMatch?.[1];
       if ((scope === 'kernel_browser_display' || scope === 'kernel_browser_display_resume') && subMatch && isPageDisplaySub(subMatch[1])) {
-        ensurePageSub(subMatch[1]);
+        const logicalId = sessionMatch?.[1] || subMatch[1];
+        wireToLogical.set(subMatch[1], logicalId);
+        ensurePageSub(logicalId);
       }
       // Registration control frames alone never satisfy delivered display pixel evidence.
       return null;
     }
     if (kind === 'client_unsubscribe') {
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
-      if (subMatch) {
-        pageDisplaySubs.delete(subMatch[1]);
-        if (latestPageSubId === subMatch[1]) latestPageSubId = [...pageDisplaySubs.keys()].at(-1) ?? null;
-      }
+      if (subMatch) wireToLogical.delete(subMatch[1]);
       return null;
     }
     if (kind === 'client_event' || kind === 'daemon_event') {
       if (outbound) return null;
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
-      const subId = subMatch?.[1];
-      return subId && pageDisplaySubs.has(subId) ? { lane: 'display', subId } : null;
+      const logicalId = subMatch?.[1] ? wireToLogical.get(subMatch[1]) : null;
+      return logicalId ? { lane: 'display', subId: logicalId } : null;
     }
     if (kind === 'client_request' || kind === 'client_response') {
       const m = text.match(/"request_id"\s*:\s*"([^"]+)"/);
@@ -305,8 +306,8 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
       if (hlen >= 2 && 8 + hlen <= bytes.length) {
         try {
           const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + hlen)));
-          const subId = String(header?.subscription_id ?? '');
-          return pageDisplaySubs.has(subId) ? { lane: 'display', subId } : null;
+          const logicalId = wireToLogical.get(String(header?.subscription_id ?? ''));
+          return logicalId ? { lane: 'display', subId: logicalId } : null;
         } catch {}
       }
       return null;
@@ -551,6 +552,7 @@ export function buildCellCarrierRecord(before, after, { localOnly = false, mirro
 
 export async function waitSettledWidth({
   readWidth,
+  readAckWidth = null,
   wantW,
   prevW = null,
   tolerancePx = 160,
@@ -564,10 +566,19 @@ export async function waitSettledWidth({
   let stableW = null;
   let stableSince = 0;
   while (now() < deadline) {
+    const ackW = readAckWidth ? await readAckWidth() : null;
     const curW = await readWidth();
-    const matches = Number.isFinite(curW)
-      && Math.abs(curW - wantW) <= tolerancePx
-      && (prevW === null || Math.abs(curW - prevW) > 100);
+    let matches = false;
+    if (readAckWidth) {
+      // Bind directly to the kernel-acknowledged dimensions (supporting capped panes and rejecting transient widths).
+      matches = Number.isFinite(ackW) && ackW >= 400
+        && Number.isFinite(curW) && curW === ackW
+        && (prevW === null || Math.abs(curW - prevW) > 100);
+    } else {
+      matches = Number.isFinite(curW)
+        && Math.abs(curW - wantW) <= tolerancePx
+        && (prevW === null || Math.abs(curW - prevW) > 100);
+    }
     if (matches) {
       if (stableW === curW && now() - stableSince >= settleMs) return curW;
       if (stableW !== curW) { stableW = curW; stableSince = now(); }
@@ -582,6 +593,7 @@ export async function waitSettledWidth({
 // Confirm source geometry stays identical before, during, and briefly after capturing a C9 reference PNG; recapture on delayed reflow.
 export async function captureSettledReference({
   readWidth,
+  readAckWidth = null,
   capture,
   wantW,
   prevW = null,
@@ -597,18 +609,21 @@ export async function captureSettledReference({
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     const remaining = Math.max(pollMs, deadline - now());
-    const settledW = await waitSettledWidth({ readWidth, wantW, prevW, tolerancePx, settleMs, pollMs, timeoutMs: remaining, sleep, now });
+    const settledW = await waitSettledWidth({ readWidth, readAckWidth, wantW, prevW, tolerancePx, settleMs, pollMs, timeoutMs: remaining, sleep, now });
     if (settledW === null) return null;
     if (postWaitMs > 0) await sleep(postWaitMs);
     const beforeCaptureW = await readWidth();
-    if (beforeCaptureW !== settledW) continue;
+    const beforeAckW = readAckWidth ? await readAckWidth() : settledW;
+    if (beforeCaptureW !== settledW || beforeAckW !== settledW) continue;
     const file = await capture();
     const afterCaptureW = await readWidth();
-    if (afterCaptureW !== beforeCaptureW) continue;
+    const afterAckW = readAckWidth ? await readAckWidth() : settledW;
+    if (afterCaptureW !== beforeCaptureW || afterAckW !== beforeCaptureW) continue;
     if (postConfirmMs > 0) {
       await sleep(postConfirmMs);
       const confirmedW = await readWidth();
-      if (confirmedW !== afterCaptureW) continue;
+      const confirmedAckW = readAckWidth ? await readAckWidth() : settledW;
+      if (confirmedW !== afterCaptureW || confirmedAckW !== afterCaptureW) continue;
     }
     return { width: afterCaptureW, file };
   }
