@@ -112,14 +112,14 @@ async function displayCreditOnce(host, stream, command, signal) {
   const epoch = host.inputEpochs.get(tab.tab_id) ?? 0;
   const compositor=await host.compositorFor(tab,stream);
   const regionRevision=compositor?.regionRevision;
-  const sample=compositor?.sample(),p=stream.producer;
+  const sample=compositor?.sample(),p=stream.producer,sampleW=sample?.width??sample?.raw?.width,sampleH=sample?.height??sample?.raw?.height;
   const producerCurrent=Boolean(p&&p.source===compositor&&(!p.holdsVideo||p.frames.every(f=>f.document_id===tab.document_id)&&(!p.active||p.activeDocumentId===tab.document_id)));
   const tabPFrameSafe=Boolean(
     stream.tabDisplay&&stream.dependencies&&stream.previous&&stream.compositorMasks==='[]'
     &&!(host.protection?.targets?.length||host.protection?.values?.length)
     &&stream.acceptsCredit(command.after_sequence)
     &&producerCurrent
-    &&sample&&sample.width===stream.previous.width&&sample.height===stream.previous.height
+    &&sample&&sampleW===stream.previous.width&&sampleH===stream.previous.height
     &&!(sample.raw?.[displayMaskRegions]?.length)
   );
   if(stream.compositorRegionRevision!==regionRevision){
