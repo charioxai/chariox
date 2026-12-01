@@ -594,7 +594,16 @@ export class Mirror2 {
     try { return await this.withinDeadline(stream, signal, hard ?? (deadline ?? Date.now()) + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), async limit => { await stream.abandoned; return this.build(stream, command, scope, limit, deadline, hurry); }); }
     catch (error) {
       if (error?.code !== 'browser_cdp_timeout' || !stream.navigationPreview || !stream.previewDocument || stream.previewDocument === stream.document_id) throw error;
-      return this.previewPacket(stream, command, scope, stream.tab_id, stream.previewDocument, timestamp(), this.host.tabs?.get(stream.tab_id)?.url);
+      // Prefer a newer committed URL only for the same preview loader; never substitute an older
+      // unreconciled Tab URL or an unrelated later navigation's URL.
+      const storedTab = this.host.tabs?.get(stream.tab_id);
+      const committedFrame = storedTab?.target_id ? this.host.browser?.pageFramesByTarget?.get(storedTab.target_id) : null;
+      const matchedUrl = (committedFrame?.loaderId === stream.previewDocument && committedFrame.url)
+        || (storedTab?.document_id === stream.previewDocument && storedTab.url)
+        || stream.previewUrl;
+      const boundUrl = mirrorPacketUrl(matchedUrl);
+      if (boundUrl) stream.previewUrl = boundUrl;
+      return this.previewPacket(stream, command, scope, stream.tab_id, stream.previewDocument, timestamp(), boundUrl);
     } finally { if (stream.world) stream.world.patience = null; }
   }
   // A credit that outlasts its deadline ends as a busy renderer; the abandoned build stops at its next checkpoint
@@ -634,9 +643,10 @@ export class Mirror2 {
     const previousDocument = stream.document_id ?? stream.initialDocument;
     if (stream.navigationPreview && previousDocument && stream.previewDocument !== tab.document_id && previousDocument !== tab.document_id) {
       stream.previewDocument = tab.document_id;
+      stream.previewUrl = mirrorPacketUrl(tab.url);
       this.regions.retireStream(stream);
       this.prewarmNavigation(stream, tab, patience);
-      return this.previewPacket(stream, command, scope, tab.tab_id, tab.document_id, started, tab.url);
+      return this.previewPacket(stream, command, scope, tab.tab_id, tab.document_id, started, stream.previewUrl);
     }
     // MP-08/MP-10: native preview and mirror preparation run concurrently.
     // An optional producer that never starts must not delay the usable mirror.
@@ -770,7 +780,7 @@ export class Mirror2 {
         } else ops.push(op);
       }
       const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, !this.bulkReady(stream) || this.sheetsDue(stream));
-      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...children.ops]), resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
+      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...children.ops]), childSheets: [...(delta.childSheets ?? []), ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
     let resources = [];
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
@@ -843,7 +853,7 @@ export class Mirror2 {
       else this.askWheelBackground(stream, world);
     }
     let sheets = [];
-    try { sheets = await this.sheetOps(world, source?.sheets); } catch (error) {
+    try { sheets = [...await this.sheetOps(world, source?.sheets), ...(source?.childSheets ?? [])]; } catch (error) {
       if (error?.mirrorReason !== 'css_incomplete') throw error;
       fallback = error.mirrorReason; source = null; reset = true; resources = [];
       this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
@@ -1015,9 +1025,18 @@ export class Mirror2 {
   async dueSheets(world, stream, replaced) {
     const sheets = []; let budget = this.packetBytes(stream);
     do {
-      let full = stream.deferredSheets.shift();
-      if (!full) { stream.fullPending--; full = await this.evaluate(world, `${world.ref}.fullSheet()`); }
-      if (full && !replaced.has(full.id)) { sheets.push({ op: 'css', id: full.id, css: full.css }); budget -= full.css.length; }
+      let full = stream.deferredSheets?.shift();
+      if (!full && stream.fullPending > 0) { stream.fullPending--; full = await this.evaluate(world, `${world.ref}.fullSheet()`); }
+      if (full) {
+        if (!replaced.has(full.id)) { sheets.push({ op: 'css', id: full.id, css: full.css }); budget -= full.css.length; }
+        continue;
+      }
+      if (this.frames.hasPendingSheets?.(stream)) {
+        const childOps = await this.frames.dueSheets(stream, budget);
+        for (const op of childOps) if (!replaced.has(op.id)) { sheets.push(op); budget -= op.css.length; }
+        continue;
+      }
+      break;
     } while (budget > 0 && this.sheetsDue(stream));
     return sheets;
   }
@@ -1033,10 +1052,10 @@ export class Mirror2 {
   }
   packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
-  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0) && !this.recentInput(stream) && this.bulkReady(stream); }
+  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   recentInput(stream) { return Date.now() - (stream.inputAt ?? 0) < QUIET_MS; }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
-  merge(a, b) { return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])] }; }
+  merge(a, b) { return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])] }; }
   // Unattached foreign frames are opaque regions (masked captures only).
   opaque(records, ids) {
     for (const record of records) if (record.foreign) { delete record.foreign; if (ids.includes(record.id)) { record.kind = 'tile'; record.reason = 'cross_origin_frame'; } }

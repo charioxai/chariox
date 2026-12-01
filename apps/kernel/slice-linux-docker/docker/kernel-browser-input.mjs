@@ -135,25 +135,48 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     const dispatchHistoryKey = async key => {
       const delta = key === "BrowserBack" ? -1 : 1;
       const cache = browser.navigationHistoryByTarget;
-      const cached = cache?.get(tab.target_id);
-      const revision = browser.historyRevisionByTarget?.get(tab.target_id) ?? 0;
-      const hit = Boolean(cached && cached.documentId === tab.document_id && cached.revision === revision);
-      if (cached) cache.delete(tab.target_id);
-      (browser.historyRevisionByTarget ??= new Map()).set(tab.target_id, revision + 1);
-      let entry = hit ? cached.entries?.[cached.currentIndex + delta] : undefined;
-      if (!hit) {
+      const revisions = (browser.historyRevisionByTarget ??= new Map());
+      const readLive = async () => {
         const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
-        entry = history.entries?.[history.currentIndex + delta];
+        return history.entries?.[history.currentIndex + delta];
+      };
+      const cached = cache?.get(tab.target_id);
+      const revision = revisions.get(tab.target_id) ?? 0;
+      let hit = Boolean(cached && cached.documentId === tab.document_id && cached.revision === revision);
+      if (cached) cache.delete(tab.target_id);
+      const claimedRevision = revision + 1;
+      revisions.set(tab.target_id, claimedRevision);
+      let entry = hit ? cached.entries?.[cached.currentIndex + delta] : await readLive();
+      if (!entry) return;
+      // Admit document and mirror guards first, then recheck the history revision: if a same-document
+      // history event landed during guard admission, re-read live history before dispatching.
+      await admitInput();
+      if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
+        hit = false;
+        revisions.set(tab.target_id, (revisions.get(tab.target_id) ?? 0) + 1);
+        entry = await readLive();
+        if (!entry) return;
+        await admitInput();
       }
-      if (entry) {
-        try { await sendInput("Page.navigateToHistoryEntry", { entryId: entry.id }); }
-        catch (error) {
-          // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
-          const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
-          if (!invalidEntry) throw error;
-          const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
-          const fresh = history.entries?.[history.currentIndex + delta];
-          if (fresh) await sendInput("Page.navigateToHistoryEntry", { entryId: fresh.id });
+      assertNotCancelled(signal);
+      const dispatch = async entryId => {
+        const endDispatch = onDispatch?.();
+        try {
+          const result = await connection.send("Page.navigateToHistoryEntry", { entryId }, sessionId);
+          assertNotCancelled(signal);
+          return result;
+        } finally { endDispatch?.(); }
+      };
+      try { await dispatch(entry.id); }
+      catch (error) {
+        // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
+        const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
+        if (!invalidEntry) throw error;
+        const fresh = await readLive();
+        if (fresh) {
+          await admitInput();
+          assertNotCancelled(signal);
+          await dispatch(fresh.id);
         }
       }
     };

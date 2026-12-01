@@ -2294,3 +2294,112 @@ test('holdBulk bounds child frame drain and pending fonts while still delivering
  assert.deepEqual(childHoldArgs, [true], 'child frame drain receives holdBulk=true');
  assert.equal(fontMaterialized, 0, 'pending font slice waits until bulkSeq is acknowledged');
 });
+
+test('preview timeout keeps URL bound to previewDocument before Tab reconciliation and ignores unrelated loaders', async () => {
+ const policy = { targets: [] };
+ const storedTab = { tab_id: 't', target_id: 'T', document_id: 'D_old', url: 'https://old.example/' };
+ const host = {
+  protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]),
+  tabs: new Map([['t', storedTab]]),
+  layoutRevisions: new Map(),
+  browser: { pageFramesByTarget: new Map() },
+  mirrorTarget: async () => ({ tab_id: 't', target_id: 'T', document_id: 'D_new', url: 'https://new.example/' }),
+ };
+ const stream = {
+  id: 's', scope: 'scope', tab_id: 't', issued: 1, acked: 1, document_id: 'D_old', policy, fallback: null,
+  navigationPreview: true, header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
+  frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '', chain: Promise.resolve(),
+ };
+ const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+ mirror.prewarmNavigation = () => {};
+ // First credit emits navigation_preview binding D_new -> https://new.example/.
+ const p1 = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 1 }, 'scope');
+ assert.equal(p1.fallback, 'navigation_preview');
+ assert.equal(p1.document_id, 'D_new');
+ assert.equal(p1.url, 'https://new.example/');
+
+ // Second credit times out before storedTab reconciles (storedTab still shows D_old / old.example).
+ mirror.build = async () => { throw Object.assign(new Error('timeout'), { code: 'browser_cdp_timeout' }); };
+ const p2 = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 2 }, 'scope');
+ assert.equal(p2.document_id, 'D_new');
+ assert.equal(p2.url, 'https://new.example/', 'timeout keeps URL bound to previewDocument instead of stale stored Tab URL');
+
+ // An unrelated later loader in pageFramesByTarget must not overwrite D_new's URL.
+ host.browser.pageFramesByTarget.set('T', { loaderId: 'D_other', url: 'https://unrelated.example/' });
+ const p3 = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 3 }, 'scope');
+ assert.equal(p3.url, 'https://new.example/');
+
+ // A newer committed URL for the SAME loader D_new is preferred.
+ host.browser.pageFramesByTarget.set('T', { loaderId: 'D_new', url: 'https://new.example/redirected' });
+ const p4 = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 4 }, 'scope');
+ assert.equal(p4.url, 'https://new.example/redirected');
+
+ // When no URL pairing exists for previewDocument, omit url instead of leaking old stored Tab URL.
+ stream.previewUrl = undefined;
+ host.browser.pageFramesByTarget.delete('T');
+ const p5 = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 5 }, 'scope');
+ assert.equal('url' in p5, false, 'omits url when pairing cannot be established');
+});
+
+test('actual MirrorFrames.drain holds child stylesheets while bulkSeq is unacked and releases within budget after ack', async () => {
+ const policy = { targets: [] };
+ const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.com/' };
+ const connection = { isOpen: () => true, send: async () => ({}) };
+ const world = { connection, sessionId: 'S', ref: 'parent', frame: { id: 'f0', loaderId: 'D1', url: tab.url }, cssFailed: false };
+ const childWorld = { connection, sessionId: 'S_child', ref: 'child', frame: { id: 'f1', loaderId: 'C1', url: 'https://child.example/' }, cssFailed: false };
+ const host = {
+  protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]),
+  tabs: new Map([['t', tab]]),
+  layoutRevisions: new Map(),
+  browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]), whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() {} }) },
+ };
+ const childEntry = { slot: 1, owner: 'n5', child: childWorld, loaderId: 'C1', hostSlot: 0, depth: 1, documentId: 'n1000000001', scroll: '[0,0]', fragment: null, focus: { focused: null, focus_visible: false, selection: null }, playing: false, pendingSheets: [] };
+ const stream = {
+  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, document_id: 'D1', policy, fallback: null,
+  header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
+  frames: new Map([['n5', childEntry]]), frameSlots: new Map([[1, childEntry]]), frameSlot: 1,
+  tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], loadedCount: 1, inputAt: 0,
+ };
+ const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+ mirror.frames.loaderId = async () => 'C1';
+ let childSheetReads = 0;
+ mirror.frames.sheetOps = async (_child, slot, pending) => {
+  childSheetReads += pending.length;
+  return pending.map(item => ({ op: 'css', id: `n${slot * 1e9 + Number(item.id.slice(1))}`, css: `/*${item.url}*/` + 'a'.repeat(40) }));
+ };
+ mirror.syncScriptFonts = async () => {};
+ mirror.refreshFonts = async () => {};
+ mirror.askWheelBackground = () => {};
+ mirror.tiles = async () => [];
+ let parentDrain = 0;
+ let childDrain = 0;
+ mirror.evaluate = async (w, expr) => {
+  if (w === childWorld) {
+   childDrain++;
+   const sheets = childDrain === 1 ? [{ id: 'n2', url: 'https://child.example/a.css' }, { id: 'n3', url: 'https://child.example/b.css' }] : [];
+   return { ops: [], changed: [], resources: [], sheets, scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1 };
+  }
+  parentDrain++;
+  const ops = parentDrain === 1 ? [{ op: 'attr', id: 'n1', name: 'class', value: 'echo' }] : [];
+  return { ops, changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1 };
+ };
+ const decode = pkt => pkt.packet_base64 ? JSON.parse(inflateRawSync(Buffer.from(pkt.packet_base64, 'base64'), { finishFlush: zlib.Z_SYNC_FLUSH }).toString()) : pkt;
+ // Credit 1: bulkSeq (2) > acked (1) => holdBulk=true. Echo ships without resolving child sheets.
+ const p1 = decode(await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope'));
+ assert.ok(p1.ops.some(op => op.op === 'attr' && op.value === 'echo'));
+ assert.equal(p1.ops.some(op => op.op === 'css'), false, 'child stylesheets must not bypass bulk hold ahead of echo');
+ assert.equal(childSheetReads, 0);
+ assert.equal(childEntry.pendingSheets.length, 2);
+
+ // Credit 2: ack bulkSeq (after_sequence=3), narrow packet budget so first child sheet ships and second defers.
+ mirror.packetBytes = () => 50;
+ const p2 = decode(await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 50 }, 'scope'));
+ const cssOps2 = p2.ops.filter(op => op.op === 'css');
+ assert.equal(cssOps2.length, 1, 'releases one child stylesheet within packet budget');
+ assert.equal(stream.deferredSheets.length, 1, 'overflow child stylesheet defers to stream.deferredSheets');
+
+ // Credit 3: ack p2 and receive the deferred second child stylesheet.
+ const p3 = decode(await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: p2.sequence, wait_ms: 50 }, 'scope'));
+ assert.equal(p3.ops.filter(op => op.op === 'css').length, 1);
+ assert.equal(stream.deferredSheets.length, 0);
+});

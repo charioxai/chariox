@@ -122,7 +122,7 @@ export class MirrorFrames {
     const child = await this.world(host, frame, stream.id);
     const loaderId = await this.loaderId(child);
     const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream);
-    const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true };
+    const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, pendingSheets: [] };
     stream.frames.set(owner, entry); stream.frameSlots.set(slot, entry);
     const records = snap.nodes.map(r => rebaseRecord(r, slot));
     // The child's own fragment (its header) is its document record's (protocol 503).
@@ -161,13 +161,33 @@ export class MirrorFrames {
   // The entry and everything mounted below it are gone (navigated child, lost world).
   forget(stream, entry) {
     stream.frames.delete(entry.owner); stream.frameSlots.delete(entry.slot);
+    if (stream.deferredSheets?.length) stream.deferredSheets = stream.deferredSheets.filter(op => slotOf(op.id) !== entry.slot);
     for (const nested of [...stream.frames.values()]) if (nested.hostSlot === entry.slot) this.forget(stream, nested);
+  }
+  hasPendingSheets(stream) {
+    for (const entry of stream.frames?.values() ?? []) if (entry.pendingSheets?.length) return true;
+    return false;
+  }
+  async dueSheets(stream, budget) {
+    const out = []; let remaining = budget;
+    for (const entry of [...stream.frames?.values() ?? []]) {
+      if (!entry.pendingSheets?.length || remaining <= 0) continue;
+      if (stream.frames.get(entry.owner) !== entry) { entry.pendingSheets.length = 0; continue; }
+      if (await this.loaderId(entry.child).catch(() => null) !== entry.loaderId) { entry.pendingSheets.length = 0; continue; }
+      const pending = entry.pendingSheets.splice(0);
+      const resolved = await this.sheetOps(entry.child, entry.slot, pending);
+      for (const op of resolved) {
+        if (out.length && remaining <= 0) (stream.deferredSheets ??= []).push({ op: 'css', id: op.id, css: op.css });
+        else { out.push(op); remaining -= op.css.length; }
+      }
+    }
+    return out;
   }
   // The world an entry's owner element lives in.
   hostWorld(stream, entry) { return entry.hostSlot ? stream.frameSlots.get(entry.hostSlot)?.child : this.mirror.parentWorld(stream); }
   // Deltas of attached children; a navigated child is re-snapshotted under its owner.
   async drain(stream, policy, tab, holdBulk = false) {
-    const out = { ops: [], resources: [], changed: [] };
+    const out = { ops: [], sheetOps: [], resources: [], changed: [] };
     // Each child attached when the credit began, once: a re-mounted child re-enters the map and is drained next credit.
     for (const [owner, entry] of [...stream.frames]) {
       if (stream.frames.get(owner) !== entry) continue; // forgotten with the child that hosted it
@@ -189,8 +209,18 @@ export class MirrorFrames {
           await this.nest(stream, entry, added, op.nodes, policy, tab);
           ops.push({ ...op, nodes: added.records }, ...added.ops); resources.push(...added.resources);
         }
+        if (raw.sheets?.length) {
+          const pending = (entry.pendingSheets ??= []);
+          for (const sheet of raw.sheets) {
+            const idx = pending.findIndex(item => item.id === sheet.id);
+            if (idx >= 0) pending[idx] = sheet; else pending.push(sheet);
+          }
+        }
+        const resolvedSheets = !holdBulk && entry.pendingSheets?.length
+          ? await this.sheetOps(entry.child, entry.slot, entry.pendingSheets.splice(0))
+          : [];
         // Morphed child nodes (a new page node under a viewer id) are changed input targets too.
-        out.ops.push(...ops, ...await this.sheetOps(entry.child, entry.slot, raw.sheets)); out.changed.push(...delta.changed); out.resources.push(...resources);
+        out.ops.push(...ops); out.sheetOps.push(...resolvedSheets); out.changed.push(...delta.changed); out.resources.push(...resources);
         entry.focus = { focused: delta.focused, focus_visible: delta.focus_visible === true, selection: delta.selection };
         // The child's window position is its header, not an op: forward its changes.
         if (JSON.stringify(delta.scroll) !== entry.scroll) { entry.scroll = JSON.stringify(delta.scroll); out.ops.push({ op: 'scroll', id: entry.documentId, scroll: delta.scroll }); }
