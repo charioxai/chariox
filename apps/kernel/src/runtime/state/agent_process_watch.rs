@@ -991,17 +991,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
         let args = watched.get_args().collect::<Vec<_>>();
         let managed_args = managed.get_args().collect::<Vec<_>>();
+        // It joins its run between fork and exec, so the boundary starts it.
+        assert_eq!(watched.get_program(), "/usr/bin/bwrap");
         assert_eq!(
-            watched.get_program(),
-            "/bin/sh",
-            "it joins its resource domain first"
-        );
-        assert_eq!(
-            args[args.len() - managed_args.len() - 1..],
-            [std::ffi::OsStr::new("/usr/bin/bwrap")]
-                .into_iter()
-                .chain(managed_args.iter().copied())
-                .collect::<Vec<_>>(),
+            args, managed_args,
             "a watched process gets exactly the managed command isolation boundary"
         );
         assert_eq!(watched.get_current_dir(), managed.get_current_dir());
