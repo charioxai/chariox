@@ -123,7 +123,16 @@ test('App components workflow runs on pushes to main as well as pull requests', 
   const pushPaths = triggerPaths(workflow, 'push');
   const prPaths = triggerPaths(workflow, 'pull_request');
   assert.deepEqual(pushPaths, prPaths, 'push and pull_request path filters must stay aligned');
-  for (const required of ['packages/app-package/**', 'packages/app-runtime/**', 'packages/app-wasm-worker/**', 'packages/app-wit/**', 'apps/kernel/**']) {
+  for (const required of [
+    'packages/app-package/**',
+    'packages/app-runtime/**',
+    'packages/app-wasm-worker/**',
+    'packages/app-wit/**',
+    'apps/kernel/**',
+    'fixtures/app-confirmation-protocol.json',
+    'fixtures/protocol-hash-pins.json',
+    'scripts/generate-protocol-versions.mjs',
+  ]) {
     assert.ok(pushPaths.includes(required), `push paths must include ${required}`);
     assert.ok(prPaths.includes(required), `pull_request paths must include ${required}`);
   }
