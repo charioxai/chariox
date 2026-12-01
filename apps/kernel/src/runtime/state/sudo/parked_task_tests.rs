@@ -160,7 +160,7 @@ async fn stop_of_an_idle_agent_with_several_parked_tasks_cancels_them_all() {
     let folded = store.agent_task(&first.task_id).unwrap().unwrap();
     assert_eq!(folded.state, ExecutionState::Done);
     assert!(
-        folded.reason.starts_with("adopted by task"),
+        folded.reason == "adopted by work waiting-turn-2",
         "{}",
         folded.reason
     );

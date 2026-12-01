@@ -158,7 +158,7 @@ pub(super) fn transfer(
         .map_err(sql)?;
     }
     own.extend(moved);
-    let reason = format!("adopted by work_id {}", task.task_id);
+    let reason = format!("adopted by work {}", task.task_id);
     if holder.wait.is_some() {
         settled_waits::close(tx, &mut holder, reason)?;
     } else {

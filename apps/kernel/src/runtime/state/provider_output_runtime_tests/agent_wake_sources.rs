@@ -2189,7 +2189,7 @@ async fn waitprior_adopts_two_retained_watches_and_keeps_one_receipt_each() {
         assert!(earlier.wait.is_none() && earlier.obligations.is_empty());
         assert_eq!(
             earlier.reason,
-            format!("adopted by work_id {}", task.task_id)
+            format!("adopted by work {}", task.task_id)
         );
         assert_eq!(
             f.store().agent_wake(&wake.id).unwrap().unwrap().task_id,
@@ -2266,7 +2266,7 @@ async fn event_tools_cancel_a_timer_and_block_for_the_owner() {
         "chariox.events.blocked",
         &task,
         serde_json::json!({
-            "task_id": format!("goal:{}", task.task_id),
+            "work_id": format!("goal:{}", task.task_id),
             "reason": "Need the owner to pick a branch",
         }),
     )

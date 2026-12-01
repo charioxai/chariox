@@ -707,7 +707,7 @@ async fn correction_and_resume_name_the_obligation_label_and_actual_registration
             text.contains(r#"registration_ids ["completion-wake-blk"]"#),
             "{text}"
         );
-        assert!(text.contains("task_id and origin_prompt_id"), "{text}");
+        assert!(text.contains("work_id and origin_prompt_id"), "{text}");
     }
     let resumed = owned.task_resume_text(&task, &task.reason).unwrap();
     assert!(
