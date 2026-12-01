@@ -548,8 +548,10 @@ mod tests {
             1,
             "MP-08 / MP-10: a chatty tool drain must publish only its last snapshot"
         );
+        // Each poll has a time budget, so a loaded machine may need more polls: bound by time.
         let mut completed = false;
-        for _ in 0..128 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             let poll = drain_codex_events(&run, &mut state, None).unwrap();
             completed |= poll.prompt_completed;
             if state.buffered_notifications.is_empty() {

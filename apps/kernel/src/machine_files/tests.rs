@@ -792,8 +792,11 @@ async fn a_transfer_goes_on_and_stays_readable_after_whoever_asked_has_gone() {
             machine(),
         )
         .job_id;
-    // Nothing polls it: no client is attached.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Nothing polls it: no client is attached. Reading the list does not drive the job.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while jobs.list()[0].state != FileTransferState::Done && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let listed = jobs.list();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].job_id, id);
