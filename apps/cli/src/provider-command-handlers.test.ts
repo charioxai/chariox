@@ -805,9 +805,9 @@ test("MP-08/MP-10/MP-11 Claude reauth opens OAuth without logging out", async ()
   assert.deepEqual(calls, ["oauth:default:true"])
 })
 
-// MP-08 / MP-10 / MP-11: waiting-room actions carry stable IDs, not aliases.
+// MP-08 / MP-10 / MP-11: machine inventory actions carry stable IDs, not aliases.
 for (const provider of ["claude", "claude-p", "claude-headless"]) {
-  test(`MP-08 / MP-10 / MP-11 ${provider} refresh accepts the waiting-room profile ID`, async () => {
+  test(`MP-08 / MP-10 / MP-11 ${provider} refresh accepts the inventory profile ID`, async () => {
     const profile = {
       owner_user_id: "local", provider: "claude", profile_id: "claude-1-opaque", label: "miguel",
       origin: "chariox_created" as const, is_default: true, auth_state: "authenticated" as const,
@@ -860,7 +860,7 @@ test("a login copy never selects its profile after the same kernel connection is
     listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "ma", source_label: "A", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
     copyProviderAccountFromKernel: async () => ({ operation_id: "op", provider: "claude", source_profile_id: "work", target_kernel_id: "b", account_profile: "copied" }),
     getRelayStatus: async () => ({ daemon_id: "b" }),
-    refreshWaitingRoomInventory: async () => { connection = {} },
+    refreshMachineInventory: async () => { connection = {} },
     applyAccountSelection: async () => { assert.fail("the copy belongs to the previous connection") },
   } satisfies ProviderCommandHandlerDeps, { accountCopyBinding: () => connection })
   await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider accounts copy a work", value: "accounts copy a work" })
@@ -882,7 +882,7 @@ test("a waiting login copy never selects a profile or claims installation", asyn
     listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "machine", source_label: "Source", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
     copyProviderAccountFromKernel: async () => wait,
     getRelayStatus: async () => ({ daemon_id: "b" }),
-    refreshWaitingRoomInventory: async () => { refreshes++ },
+    refreshMachineInventory: async () => { refreshes++ },
     applyAccountSelection: async profile => { selected.push(profile) },
   }
   await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider accounts copy a work", value: "accounts copy a work" })
@@ -901,7 +901,7 @@ test("a completed login copy retains selection on the same receiving connection"
     listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "machine", source_label: "Source", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
     copyProviderAccountFromKernel: async () => ({ operation_id: "operation", provider: "claude", source_profile_id: "work", target_kernel_id: "b", account_profile: "copied" }),
     getRelayStatus: async () => ({ daemon_id: "b" }),
-    refreshWaitingRoomInventory: async () => { refreshes++ },
+    refreshMachineInventory: async () => { refreshes++ },
     applyAccountSelection: async profile => { selected.push(profile) },
   }
   await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider accounts copy a work", value: "accounts copy a work" })
@@ -926,7 +926,7 @@ test("a pending login copy follows the same operation to installed on its receiv
     copyProviderAccountFromKernel: async () => wait,
     accountCopyBinding: () => connection,
     getRelayStatus: async () => ({ daemon_id: "b" }),
-    refreshWaitingRoomInventory: async () => { refreshes++ },
+    refreshMachineInventory: async () => { refreshes++ },
     applyAccountSelection: async (profile: string) => { selected.push(profile) },
   } satisfies ProviderCommandHandlerDeps, {
     followProviderAccountCopy: async (_offer: unknown, pending: typeof wait, binding: object | undefined) => {
@@ -958,7 +958,7 @@ test("a pending login copy reports the kernel's final failure without selecting 
     listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "machine", source_label: "Source", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
     copyProviderAccountFromKernel: async () => wait,
     getRelayStatus: async () => ({ daemon_id: "b" }),
-    refreshWaitingRoomInventory: async () => { refreshes++ },
+    refreshMachineInventory: async () => { refreshes++ },
     applyAccountSelection: async (profile: string) => { selected.push(profile) },
   } satisfies ProviderCommandHandlerDeps, {
     followProviderAccountCopy: async (_offer: unknown, pending: typeof wait) => {
@@ -987,7 +987,7 @@ test("a pending login copy cannot select or announce success after its connectio
     listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "machine", source_label: "Source", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
     copyProviderAccountFromKernel: async () => wait,
     getRelayStatus: async () => ({ daemon_id: "b" }),
-    refreshWaitingRoomInventory: async () => { refreshes++ },
+    refreshMachineInventory: async () => { refreshes++ },
     applyAccountSelection: async (value: string) => { selected.push(value) },
   } satisfies ProviderCommandHandlerDeps, {
     followProviderAccountCopy: async (_offer: unknown, pending: typeof wait, binding: object | undefined) => {

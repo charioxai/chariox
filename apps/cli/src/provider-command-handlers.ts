@@ -42,7 +42,7 @@ export type ProviderCommandHandlerDeps = {
   storeProviderSetupToken?: (profile: string, value: string, replace: boolean) => Promise<{ replaced: boolean }>
   logoutProvider?: (provider: string, accountProfile?: string, endEverywhere?: boolean) => Promise<ProviderLogoutOutcome>
   getRelayStatus?: () => Promise<{ daemon_id?: string }>
-  refreshWaitingRoomInventory?: () => Promise<void>
+  refreshMachineInventory?: () => Promise<void>
   applyAccountSelection?: (value: string) => Promise<void>
   listProviderAccountCopyOffers?: () => Promise<import("@chariox/kernel-client").ProviderAccountCopyOffer[]>
   copyProviderAccountFromKernel?: (offer: import("@chariox/kernel-client").ProviderAccountCopyOffer) => Promise<import("@chariox/kernel-client").ProviderAccountCopyReceipt | import("@chariox/kernel-client").ProviderAccountCopyWait>
@@ -416,7 +416,7 @@ async function handleProviderAccountsCommand(
       if (!current()) return
     }
     if ((await deps.getRelayStatus?.())?.daemon_id === receipt.target_kernel_id && current()) {
-      await deps.refreshWaitingRoomInventory?.()
+      await deps.refreshMachineInventory?.()
       if ((await deps.getRelayStatus?.())?.daemon_id === receipt.target_kernel_id && current()) await deps.applyAccountSelection?.(receipt.account_profile)
     }
     deps.appendNotice("Login copied to this machine. The source machine keeps its own login.")
