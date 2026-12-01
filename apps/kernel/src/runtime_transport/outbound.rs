@@ -55,6 +55,15 @@ impl OutboundBoundary {
             };
             if admitted {
                 if !self.replace_ending_receipt(&mut payload) {
+                    // The wait gets no answer: forgetting it lets the reader, which keeps an
+                    // ended grant's connection only for pending waits, close the connection.
+                    if let Some(request) = &request {
+                        self.connection
+                            .lock()
+                            .await
+                            .outside_wait_requests
+                            .remove(request);
+                    }
                     return false;
                 }
             } else {

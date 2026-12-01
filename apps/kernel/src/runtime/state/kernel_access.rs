@@ -447,6 +447,22 @@ impl KernelRuntimeState {
 
     fn sweep_kernel_access_at(&self, now: Instant) {
         self.sweep_sudo();
+        // A job's grant ends with the run that started the job, whether or not a wait is
+        // pending: its inbox then holds the ending receipt and follows nothing more.
+        let holders = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .grants
+            .iter()
+            .map(|(id, grant)| (id.clone(), grant.holder.clone()))
+            .collect::<Vec<_>>();
+        let run_ended = holders
+            .into_iter()
+            .filter(|(_, holder)| self.job_outlived_its_run(holder))
+            .map(|(id, _)| id)
+            .collect::<std::collections::HashSet<_>>();
         let mut state = self
             .owned
             .kernel_access
@@ -456,7 +472,12 @@ impl KernelRuntimeState {
         let expired = state
             .grants
             .iter()
-            .filter_map(|(id, grant)| Some((id.clone(), grant.ended_reason(now)?)))
+            .filter_map(|(id, grant)| {
+                let reason = grant
+                    .ended_reason(now)
+                    .or_else(|| run_ended.contains(id).then_some("run_ended"))?;
+                Some((id.clone(), reason))
+            })
             .collect::<Vec<_>>();
         let removed = expired
             .into_iter()
@@ -583,19 +604,6 @@ impl KernelRuntimeState {
             })
             .map(|grant| grant.holder.clone());
         holder.is_some_and(|holder| !self.job_outlived_its_run(&holder))
-    }
-
-    /// Whether grant `id` is held by a job whose starting run ended.
-    pub(crate) fn access_grant_outlived_its_run(&self, id: &str) -> bool {
-        let holder = self
-            .owned
-            .kernel_access
-            .lock()
-            .expect("access state poisoned")
-            .grants
-            .get(id)
-            .map(|grant| grant.holder.clone());
-        holder.is_some_and(|holder| self.job_outlived_its_run(&holder))
     }
 
     pub(crate) fn access_grant_summary(&self, id: &str) -> Option<KernelAccessGrant> {

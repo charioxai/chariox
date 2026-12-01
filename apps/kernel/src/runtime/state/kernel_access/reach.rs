@@ -218,10 +218,8 @@ impl KernelRuntimeState {
     }
 
     /// Whether the grant or reach run an inbox belongs to still lives; an ended one ends its subscription.
-    /// A job's grant ends here with the run that started the job, as the grant's deliveries do,
-    /// so a wait pending on it is told so instead of holding its connection open.
     pub(crate) fn event_source_alive(&self, id: &str) -> bool {
-        self.event_source_owner(id).is_some() && !self.access_grant_outlived_its_run(id)
+        self.event_source_owner(id).is_some()
     }
 
     /// Ends the subscriptions of reach runs that are gone, so a finished agent leaves no inbox filling up.

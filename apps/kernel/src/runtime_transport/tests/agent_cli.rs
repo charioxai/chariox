@@ -854,8 +854,9 @@ impl Drop for InstalledCli {
 }
 
 /// A job's outside-events client on the access socket the job names: once the test creates
-/// `granted` it follows the session named by its argument, prints that answer, starts a
-/// wait and prints the wait's answer and whether the kernel then closed the connection.
+/// `granted` it follows the session named by its first argument and prints that answer.
+/// Then it starts a wait and prints the wait's answer, or with `no-wait` it waits for
+/// nothing, and finally prints whether the kernel closed the connection.
 const WAIT_PAST_THE_RUN: &str = r#"
 import base64, json, os, socket, struct, sys, time
 
@@ -920,15 +921,18 @@ data = data.split(b"\r\n\r\n", 1)[1]
 send(s, "follow", {"SubscribeEvents": {"targets": [{"kernel": "local", "session_id": sys.argv[1]}]}})
 followed, data = answer(s, data, "follow")
 print("FOLLOWED=" + json.dumps(followed), flush=True)
-send(s, "wait", {"WaitEvents": {"timeout_ms": 3000}})
-print("JOB_ENV_END", flush=True)
-try:
-    waited, data = answer(s, data, "wait")
-    print("WAITED=" + json.dumps(waited), flush=True)
-except socket.timeout:
-    print("WAITED=null", flush=True)
-except EOFError:
-    print("WAITED=\"closed\"", flush=True)
+if sys.argv[2:] == ["no-wait"]:
+    print("JOB_ENV_END", flush=True)
+else:
+    send(s, "wait", {"WaitEvents": {"timeout_ms": 3000}})
+    print("JOB_ENV_END", flush=True)
+    try:
+        waited, data = answer(s, data, "wait")
+        print("WAITED=" + json.dumps(waited), flush=True)
+    except socket.timeout:
+        print("WAITED=null", flush=True)
+    except EOFError:
+        print("WAITED=\"closed\"", flush=True)
 try:
     frame(s, data)
     print("AFTER=open", flush=True)
@@ -1011,6 +1015,172 @@ async fn a_jobs_pending_wait_is_told_its_subscription_ended_with_the_run() {
     assert!(
         state.outside_ended_response(&grant).unwrap().is_some(),
         "the job's subscription ended with the run"
+    );
+    kernel.stop().await;
+}
+
+/// Row 614 review: a job follows events on its grant's socket with no wait pending when the
+/// run that started it ends. The grant ends with the run, so the subscription's inbox ends
+/// too and follows nothing more, instead of filling up while the job's process lives on.
+#[tokio::test]
+async fn a_jobs_subscription_ends_with_the_run_between_waits() {
+    let _environment = crate::env_lock::lock();
+    let _cli = InstalledCli::install();
+    let kernel = AgentCliKernel::start();
+    let socket = kernel.router.kernel_local_socket_path();
+    timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kernel serves its local access socket");
+    let room = &kernel.rooms[0];
+    let followed_room = &kernel.rooms[1];
+    std::fs::write(room.workspace.join("wait-past-run.py"), WAIT_PAST_THE_RUN).unwrap();
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        &format!(
+            "python3 wait-past-run.py {} no-wait; sleep 60",
+            followed_room.session_id
+        ),
+    );
+    let (_, cursor) = kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let root = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
+    let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
+    std::fs::write(room.workspace.join("granted"), "").unwrap();
+    let (printed, cursor) = kernel.job_printed(room, &exec_id, cursor).await;
+    let followed: Value =
+        serde_json::from_str(printed.trim().strip_prefix("FOLLOWED=").unwrap()).unwrap();
+    assert!(
+        followed["error"].is_null(),
+        "a job of a live run follows events on its grant: {followed}"
+    );
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    let (printed, _) = kernel.job_printed(room, &exec_id, cursor).await;
+    assert_eq!(
+        printed.trim(),
+        "AFTER=closed",
+        "the job's connection closes with the run"
+    );
+    let ended = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ended) = state.outside_ended_response(&grant).unwrap() {
+                return ended;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the job's subscription ends with the run although no wait was pending"
+    );
+    assert!(
+        job.alive(),
+        "the subscription ended with the run, not with the job's process"
+    );
+    kernel.stop().await;
+}
+
+/// Row 614 review: a wait's reply is ready but not yet written when the run that started the
+/// job ends. The writer sends the subscription's ending receipt in its place and forgets
+/// the wait, so the reader, which keeps the connection only for pending waits, closes it.
+#[tokio::test]
+async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
+    use futures_util::SinkExt as _;
+
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "echo JOB_ENV_END; exec sleep 60",
+    );
+    kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let job = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
+    state
+        .outside_store()
+        .outside_mutate(
+            crate::durable_state::agent_lifecycle::outside::Mutation::Subscribe {
+                open_decisions: vec![],
+                baseline: vec![],
+                id: grant.clone(),
+                home: true,
+                targets: vec![],
+            },
+        )
+        .unwrap();
+    let connection = Arc::new(Mutex::new(ConnectionState {
+        same_computer: true,
+        local_terminal_id: "job-connection".into(),
+        terminal_lifetime: Default::default(),
+        browser_terminal_contexts: Default::default(),
+        subscription: None,
+        watch_task: None,
+        outside_wait_requests: ["wait".to_string()].into(),
+    }));
+    let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
+        state.clone(),
+        Some(job),
+        Arc::new(std::sync::Mutex::new(Some(grant.clone()))),
+        connection.clone(),
+    );
+    // The wait listed no event while the run was live; its reply waits for the writer.
+    let reply = KernelOutgoingFrame::Response {
+        request_id: "wait".into(),
+        kernel: None,
+        response: Box::new(Some(serde_json::json!({
+            "EventsListed": {"events": [], "next_cursor": 0, "oldest_cursor": 0, "timed_out": true}
+        }))),
+        error: None,
+    };
+
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    let mut written = Vec::new();
+    let mut writer = (&mut written).sink_map_err(|never: std::convert::Infallible| match never {});
+    let sent = outbound
+        .send(
+            &mut writer,
+            crate::runtime_transport::outbound::Payload::Frame(reply),
+        )
+        .await;
+    let text = match written.as_slice() {
+        [Message::Text(text)] => text.to_string(),
+        other => panic!("the writer sends the wait one answer: {other:?}"),
+    };
+    assert!(sent, "the ending receipt reaches the job");
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        answer["response"]["EventsListed"]["events"][0]["type"], "subscription_ended",
+        "the queued reply becomes the subscription's ending receipt: {answer}"
+    );
+    assert!(
+        connection.lock().await.outside_wait_requests.is_empty(),
+        "no wait is left to hold the connection open"
     );
     kernel.stop().await;
 }
