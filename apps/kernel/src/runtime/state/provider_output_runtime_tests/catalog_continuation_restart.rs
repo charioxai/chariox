@@ -17,6 +17,9 @@ enum StoppedAt {
     TaskBound,
     /// The turn ended as a real settlement leaves it: prompt complete, task bound.
     TurnEnded,
+    /// A recovery admitted the continuation to the task (`BeginContinuation`) and stopped
+    /// before the Room recorded the continuation prompt.
+    ContinuationAdmitted,
 }
 
 /// The agent loads the kernel browser through its runtime tool in a running turn, which ends
@@ -137,6 +140,30 @@ async fn stop_after_the_loader_call(
                 })
                 .await
                 .unwrap();
+        }
+        if stopped_at == StoppedAt::ContinuationAdmitted {
+            runtime
+                .owned
+                .durable_state_store
+                .agent_lifecycle(
+                    crate::durable_state::agent_lifecycle::Operation::BeginContinuation {
+                        task: task.task_id.clone(),
+                        room: session_id.into(),
+                        agent: agent_id.into(),
+                        prompt: continuation.clone(),
+                        run: None,
+                        now: crate::session::unix_epoch_ms(),
+                    },
+                )
+                .unwrap();
+            let admitted = runtime
+                .owned
+                .durable_state_store
+                .agent_task(&task.task_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(admitted.prompt_id, continuation, "{admitted:?}");
+            assert_eq!(admitted.pending_prompt_id, None, "{admitted:?}");
         }
     }
     runtime
@@ -302,5 +329,22 @@ async fn row664_a_restart_after_the_bind_retires_the_loader_turn_and_continues()
         0,
         "the ended loader turn is not resumed on the provider: {summary:?}"
     );
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// Review 1882 P1 (:152): a recovery admitted the continuation to the task and the kernel
+/// stopped again before the Room recorded the continuation prompt. The next restart still
+/// starts it.
+#[tokio::test]
+async fn row664_a_second_restart_after_the_continuation_was_admitted_still_starts_it() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn =
+        loader_turn_before_a_restart("row664-admitted", &config, StoppedAt::ContinuationAdmitted)
+            .await;
+    let (router, _token) = restarted_kernel(&config, &turn).await;
+    let runtime = router.runtime_state();
+    recover_and_await_the_continuation(&runtime, &turn).await;
     runtime.shutdown_cleanup().await.unwrap();
 }

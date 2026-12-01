@@ -86,14 +86,10 @@ impl KernelRuntimeState {
             }
         };
         for task in tasks {
-            let continuation = format!("task-catalog:{}", task.prompt_id);
-            if task.state != crate::durable_state::agent_lifecycle::ExecutionState::Working
-                || task.wait.is_some()
-                || task.pending_prompt_id.as_deref() != Some(continuation.as_str())
-            {
+            let Some(owed) = OwedCatalogContinuation::of(&task) else {
                 continue;
-            }
-            if let Err(error) = self.continue_catalog_task_after_restart(&task).await {
+            };
+            if let Err(error) = self.continue_catalog_task_after_restart(&task, owed).await {
                 crate::logging::warn_with_fields(
                     "durable_state.recovery",
                     "a catalog continuation could not go on after the restart",
@@ -107,51 +103,71 @@ impl KernelRuntimeState {
     async fn continue_catalog_task_after_restart(
         &self,
         task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
+        owed: OwedCatalogContinuation<'_>,
     ) -> Result<(), DaemonError> {
+        let source = owed.source_prompt();
+        let continuation_id = format!("task-catalog:{source}");
         let session = self.owned.session_store.get_session(&task.room_id)?;
         // Already a prompt of the Room: restart recovery carries it like any other.
-        let pending = task.pending_prompt_id.as_deref();
         if session
             .active_prompt_for_agent(&task.agent_id)
-            .is_some_and(|prompt| Some(prompt.id()) == pending)
+            .is_some_and(|prompt| prompt.id() == continuation_id)
             || session
                 .queued_prompts_for_agent(&task.agent_id)
-                .is_some_and(|queued| queued.iter().any(|prompt| Some(prompt.id()) == pending))
+                .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id))
+        {
+            return Ok(());
+        }
+        let history = self
+            .owned
+            .operational_history_store
+            .load_session_events(&task.room_id, Some(&task.agent_id))?;
+        let started = |prompt: &str| {
+            history.iter().find(|event| {
+                event.kind == crate::history::HistoryEventKind::UserPrompt
+                    && event.prompt_id.as_deref() == Some(prompt)
+            })
+        };
+        // An admitted continuation that started is a turn of the Room; its end settles the task.
+        if matches!(owed, OwedCatalogContinuation::Admitted(_))
+            && started(&continuation_id).is_some()
         {
             return Ok(());
         }
         let reason = ProviderReloadReason::RuntimeToolCatalog;
         // The person's request is the turn's first prompt row; a steer into it comes later.
-        let request = self
-            .owned
-            .operational_history_store
-            .load_session_events(&task.room_id, Some(&task.agent_id))?
-            .into_iter()
-            .find(|event| {
-                event.kind == crate::history::HistoryEventKind::UserPrompt
-                    && event.prompt_id.as_deref() == Some(task.prompt_id.as_str())
-            })
-            .and_then(|event| event.content);
+        let request = started(source).and_then(|event| event.content.clone());
         let continuation = PendingMcpContinuation {
             session_id: task.room_id.clone(),
             agent_id: task.agent_id.clone(),
-            source_prompt_id: Some(task.prompt_id.clone()),
+            source_prompt_id: Some(source.to_string()),
             mcp_name: reason.label().to_string(),
             previous_prompt: request.clone().unwrap_or_default(),
             reload_reason: reason,
         };
-        if request.is_none() {
+        let Some(request) = request else {
             self.report_lost_catalog_continuation(&continuation, task.provider_run_id.clone());
             return Err(crate::durable_state::agent_lifecycle::error(
                 "the request of the loader turn is not in the Room history",
             ));
-        }
+        };
         let context = super::provider_mcp_continuation_runtime::catalog_continuation_context(
             &continuation.mcp_name,
         )?;
-        self.with_room_provider_origin(None, None)
-            .dispatch_catalog_task_continuation(continuation, None, context)
-            .await
+        let kernel = self.with_room_provider_origin(None, None);
+        match owed {
+            OwedCatalogContinuation::Bound(_) => {
+                kernel
+                    .dispatch_catalog_task_continuation(continuation, None, context)
+                    .await
+            }
+            OwedCatalogContinuation::Admitted(_) => {
+                let attachment = self.ensure_mcp_continuation_attachment(&continuation)?;
+                kernel
+                    .dispatch_admitted_task_continuation(task, &attachment, request, Some(context))
+                    .await
+            }
+        }
     }
 
     pub(super) fn report_lost_catalog_continuation(
@@ -175,5 +191,40 @@ impl KernelRuntimeState {
             &continuation.agent_id,
             message,
         );
+    }
+}
+
+/// The catalog continuation a tool-loader turn's task is still owed, by the loader turn's prompt.
+#[derive(Clone, Copy)]
+enum OwedCatalogContinuation<'a> {
+    /// Settlement bound the task to it.
+    Bound(&'a str),
+    /// A recovery admitted it to the task; the kernel may have stopped before the Room recorded
+    /// its prompt.
+    Admitted(&'a str),
+}
+
+impl<'a> OwedCatalogContinuation<'a> {
+    fn of(task: &'a crate::durable_state::agent_lifecycle::AgentTaskExecution) -> Option<Self> {
+        if task.state != crate::durable_state::agent_lifecycle::ExecutionState::Working
+            || task.wait.is_some()
+        {
+            return None;
+        }
+        match task.pending_prompt_id.as_deref() {
+            Some(pending) => (pending.strip_prefix("task-catalog:")
+                == Some(task.prompt_id.as_str()))
+            .then_some(Self::Bound(&task.prompt_id)),
+            None => task
+                .prompt_id
+                .strip_prefix("task-catalog:")
+                .map(Self::Admitted),
+        }
+    }
+
+    fn source_prompt(self) -> &'a str {
+        match self {
+            Self::Bound(source) | Self::Admitted(source) => source,
+        }
     }
 }
