@@ -1944,3 +1944,30 @@ test('posterOnly video region skips cdp_crop screenshot on reset', async () => {
  assert.deepEqual(tiles, []);
  assert.equal(shots, 0);
 });
+
+test('discoverClosedHosts batches closedChecked and skips idOfNode when no closed shadow roots exist', async () => {
+ const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
+ const calls = [];
+ const connection = {
+  async send(method, params) {
+   calls.push(method);
+   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-1' } };
+   if (method === 'Runtime.getProperties') return { result: [{ name: '0', value: { objectId: 'h0' } }, { name: '1', value: { objectId: 'h1' } }] };
+   if (method === 'DOM.describeNode') return { node: { shadowRoots: [] } };
+   if (method === 'Runtime.callFunctionOn') {
+    assert.equal(params.objectId, 'arr-1');
+    assert.ok(params.functionDeclaration.includes('closedChecked'));
+    return { result: { value: true } };
+   }
+   return {};
+  },
+ };
+ let customHostChecks = 0;
+ const mirror = { evaluate: async () => { customHostChecks++; return 2; } };
+ const published = await discoverClosedHosts(mirror, { connection, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] });
+ assert.equal(published, 0);
+ assert.equal(customHostChecks, 1);
+ assert.equal(calls.filter(c => c === 'Runtime.callFunctionOn').length, 1);
+ assert.equal(calls.filter(c => c === 'Runtime.releaseObject').length, 0);
+ assert.equal(calls.filter(c => c === 'Runtime.releaseObjectGroup').length, 1);
+});
