@@ -133,6 +133,9 @@ pub(crate) fn loop_lineage(ancestry: &[String]) -> &[String] {
 /// Prefix of the ancestry entry an agent's start adds.
 pub(crate) const AGENT_START_PREFIX: &str = "agent:";
 
+/// Transport of the envelope that carries an agent's notification lineage into its start.
+pub(crate) const AGENT_NOTIFICATION_TRANSPORT: &str = "agent_notification";
+
 /// The identity a subscription's target is checked against in an occurrence's ancestry: its
 /// workflow, or the outside agent's grant. Delivery to an agent is never a loop (row 599):
 /// what the agent does with it is its own start.

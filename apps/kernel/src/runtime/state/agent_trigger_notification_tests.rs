@@ -2139,6 +2139,95 @@ async fn an_agent_restarting_the_workflow_that_woke_it_hears_each_run_until_the_
         .any(|d| d.code == "workflow_notification_ancestry_limit"));
 }
 
+// Row 599: an agent woken by a notification may start a gated workflow from that turn. The
+// lineage the start carries is no HTTP publication call: the gate admits it as a manual entry.
+#[tokio::test]
+async fn a_notification_woken_agent_starts_a_gated_workflow() {
+    use crate::durable_state::workflow_gate::{Disposition, Operation, Outcome};
+    use chariox_app_runtime::workflow_gate as gate;
+    let rig = rig().await;
+    let pipeline = rig.workflow_with_exit("pipeline");
+    let source = rig.register(&pipeline);
+    rig.runtime
+        .create_agent_trigger(rig.request(&source), "local")
+        .await
+        .unwrap();
+    rig.complete(&pipeline, "run-0", "released");
+    rig.pass().await;
+    rig.start_the_queued_notification();
+    assert!(rig
+        .runtime
+        .owned
+        .inherit_agent_notification_ancestry(Some(&rig.agent_id), "entry", None)
+        .unwrap()
+        .is_some_and(|invocation| invocation.transport == "agent_notification"));
+
+    let component = b"journal-only test component";
+    let digest = gate::sha256(component);
+    assert!(matches!(
+        rig.runtime
+            .owned
+            .durable_state_store
+            .gate(Operation::Put {
+                owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                digest: digest.clone(),
+                component: component.to_vec(),
+            })
+            .unwrap(),
+        Outcome::Unit
+    ));
+    let (gated, endpoint) = {
+        let mut sessions = rig.runtime.owned.session_store.write();
+        let workflow = sessions
+            .create_workflow(&rig.session_id, Some("gated".into()))
+            .unwrap();
+        let node = sessions
+            .add_workflow_node(&rig.session_id, workflow.id(), &rig.agent_id)
+            .unwrap();
+        let endpoint = sessions
+            .create_workflow_endpoint(&rig.session_id, workflow.id(), node.id(), None)
+            .unwrap();
+        let mut session = sessions.get_session(&rig.session_id).unwrap();
+        session
+            .workflow_mut(workflow.id())
+            .unwrap()
+            .set_gate(Some(gate::Definition {
+                abi: gate::ABI.into(),
+                module_sha256: digest,
+                config: Default::default(),
+                config_sha256: gate::sha256(b"{}"),
+            }));
+        sessions.restore_session(session);
+        (workflow.id().to_owned(), endpoint.id().to_owned())
+    };
+    rig.runtime
+        .owned
+        .persist_workflow_runtime_session(&rig.session_id, "gate_test_baseline")
+        .unwrap();
+
+    let (response, _) = rig
+        .runtime
+        .execute_workflow_invoke_endpoint_request(
+            crate::local::InvokeWorkflowEndpointRequest {
+                session_id: rig.session_id.clone(),
+                workflow_ref: gated,
+                endpoint_ref: endpoint.clone(),
+                prompt: Some("again".into()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some(&rig.agent_id),
+            None,
+        )
+        .await;
+    let LocalDaemonResponse::WorkflowEntryAccepted { entry } = response.unwrap() else {
+        panic!("a gated start is an entry");
+    };
+    assert_eq!(entry.disposition, Disposition::Ready);
+    assert_eq!(entry.binding_id, format!("manual:{endpoint}"));
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11: an App notification steered into a running turn joins that turn's lineage.
 #[tokio::test]
 async fn an_app_notification_steered_into_a_turn_keeps_the_agent_in_its_lineage() {

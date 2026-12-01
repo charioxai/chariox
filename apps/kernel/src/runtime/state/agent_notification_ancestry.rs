@@ -42,7 +42,8 @@ impl KernelRuntimeOwnedState {
             publication_id: String::new(),
             hook_id: None,
             invocation_id: prompt.id().into(),
-            transport: "agent_notification".into(),
+            transport: crate::durable_state::workflow_notifications::AGENT_NOTIFICATION_TRANSPORT
+                .into(),
             endpoint_id: endpoint_ref.into(),
             queue_ref: None,
             input: serde_json::json!({}),
