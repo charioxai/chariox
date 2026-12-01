@@ -327,7 +327,26 @@ that names the busy turns, changes nothing (same PID, connections, Vault, turns)
 next request, which works as a fresh attempt. Once the safe point is reached the reload is
 committed and the shutdown watchdog in reload mode never abandons the handover (it logs
 `still handing over` once past the stop budget). A plain stop is unchanged: its fixed 10 s budget
-abandons provider sessions, closes them and exits.
+abandons provider sessions and ends them with the kernel (see Process containment below).
+
+#### Process containment
+
+Every provider process runs inside its run's containment, so stopping a run or the kernel needs
+no record of its processes. On Linux the kernel owns a delegated cgroup v2 (its systemd unit has
+`Delegate=yes` and `DelegateSubgroup=kernel`; a hand-started kernel gets one with
+`systemd-run --user --scope -p Delegate=yes <command>` and moves itself into its `kernel` leaf).
+Each run (a provider stream, a terminal, an account server, an MCP server, a Room job or an agent
+command) has a cgroup `runs/unit-<owner>/process-<run>`, which its child joins between fork and
+exec through a descriptor opened once per run: whatever it starts, in any session or group, is
+inside. Stopping a run freezes its cgroup, writes `cgroup.kill`, waits until it is empty and
+removes it. When the stop begins, the spawn owner takes no new spawn; a spawn already handed to it
+still runs, into its run. The stop's deadline is one write to the kernel's own `cgroup.kill`,
+opened at start: it ends every run, every child not yet in one, and the kernel (the unit counts
+that SIGKILL as a clean stop). A hot reload keeps the PID and the cgroup; the next program takes
+the previous program's runs by their paths and owns them. A kernel without a cgroup of its own
+refuses provider launches with the fix in the message. macOS has no cgroups: each run leads a
+session and process group of its own, and the stop and the deadline kill each run's group from
+the list built at spawn; a descendant that calls `setsid` or `setpgid` itself escapes them.
 
 ### 3.4 Relay Server
 
