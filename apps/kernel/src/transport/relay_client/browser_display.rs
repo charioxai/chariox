@@ -1053,6 +1053,22 @@ mod pump_move_tests {
         else {
             panic!("unpaced registration");
         };
+        // At 62ms RTT and 17ms frame cadence, a 112ms in-flight age (50ms above floor) stays open
+        // on the paced region pump (~65ms gate allowance) and closes on the unpaced pump (~38ms).
+        assert!(
+            paced_pump.admits_at_60fps_after_delay(
+                Duration::from_millis(62),
+                Duration::from_millis(112),
+            ),
+            "paced registration must wire paced=true into DisplayPump"
+        );
+        assert!(
+            !unpaced_pump.admits_at_60fps_after_delay(
+                Duration::from_millis(62),
+                Duration::from_millis(112),
+            ),
+            "unpaced registration must keep DisplayPump on tighter wire allowance"
+        );
         paced_pump.stop();
         unpaced_pump.stop();
         router.runtime_state().shutdown_cleanup().await.unwrap();

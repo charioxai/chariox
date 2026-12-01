@@ -456,6 +456,24 @@ impl DisplayPump {
     pub(super) fn is_stopped(&self) -> bool {
         self.with(|state| state.stopped)
     }
+    #[cfg(test)]
+    pub(super) fn admits_at_60fps_after_delay(
+        &self,
+        rtt: Duration,
+        in_flight_age: Duration,
+    ) -> bool {
+        let start = Instant::now();
+        self.with(|state| {
+            state.sent_frame(1, start);
+            state.acknowledge(1, false, start + rtt, Some(0));
+            state.frame_interval = Some(Duration::from_millis(17));
+            state.sent_frame(2, start + Duration::from_millis(100));
+            matches!(
+                state.admit(start + Duration::from_millis(100) + in_flight_age),
+                Gate::Open(_)
+            )
+        })
+    }
     pub(super) fn release(&self) {
         self.with(|state| state.held = false);
         self.wake.notify_one();
