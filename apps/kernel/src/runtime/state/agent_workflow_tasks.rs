@@ -51,11 +51,18 @@ impl KernelRuntimeOwnedState {
         if let Some(run) = reserved {
             return self.agent_workflow_source(session, run);
         }
-        Ok(session
+        if let Some(run) = session
             .workflow_runs()
             .iter()
             .find(|run| run.queue_item_id() == Some(source))
-            .cloned())
+        {
+            return Ok(Some(run.clone()));
+        }
+        self.durable_state_store.workflow_run_of_queue_item(
+            session.host_daemon_id(),
+            session.id(),
+            source,
+        )
     }
 
     /// A01-S01: a run an agent starts while its workflow is busy is admitted
@@ -127,13 +134,7 @@ impl KernelRuntimeOwnedState {
                 }
                 None => return Ok(None),
             },
-            None => self.agent_workflow_source(session, source)?.or_else(|| {
-                session
-                    .workflow_runs()
-                    .iter()
-                    .find(|run| run.queue_item_id() == Some(source))
-                    .cloned()
-            }),
+            None => self.agent_workflow_run_of(session, source)?,
         };
         Ok(run.map_or(Some(false), |run| match run.status() {
             crate::session::WorkflowRunStatus::Completed => Some(true),
