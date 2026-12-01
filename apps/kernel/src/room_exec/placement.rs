@@ -46,4 +46,6 @@ pub(super) struct Placed {
     pub(super) attributed_agent: Option<String>,
     /// The launch's exec id there, once that kernel took it.
     pub(super) remote_id: std::sync::OnceLock<String>,
+    /// That kernel said the launch runs (or ran): it is held there no more.
+    pub(super) started_there: std::sync::atomic::AtomicBool,
 }

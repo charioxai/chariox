@@ -208,6 +208,8 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
       if (listed?.result !== "exec_listed") return
       const state = listed.execs.find(exec => exec.exec_id === execId)?.state
       if (!state || started) return
+      // A launch only starting (placed on another kernel that has not confirmed it) may still be held there.
+      if (state.kind === "starting") return
       if (state.kind !== "queued") { started = true; return }
       held = state.wait
       if (noticing || shown === held.reason) return

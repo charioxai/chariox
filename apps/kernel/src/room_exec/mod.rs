@@ -67,8 +67,10 @@ pub enum CommandExit {
     Signaled { signal: i32 },
 }
 
-/// How long a list waits for another kernel to say how it holds a launch placed there.
+/// How long a list waits for the other kernels to say how they hold the launches placed there.
 const PLACED_STATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How many other kernels one list asks at a time.
+const PLACED_STATE_ASKS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -529,29 +531,51 @@ impl RoomExecService {
             .collect()
     }
 
-    /// [`Self::list`], with each launch placed on another kernel read as that kernel lists it while
-    /// it holds it there, so the hold and its wait are named here too. Asked only when listed; a
-    /// target that does not answer in time leaves the row as it is.
+    /// [`Self::list`], with each launch placed on another kernel read as that kernel lists it until
+    /// it says the launch runs: held there, it reads as held with that wait; not yet confirmed (no
+    /// answer in time, or still starting there), it reads as starting, never as running. The other
+    /// kernels are asked only when listed, together, within one bound.
     pub async fn list_with_placed(&self, session_id: &str) -> Vec<ExecSummary> {
+        use futures_util::StreamExt as _;
         let mut execs = self.list(session_id);
-        for exec in &mut execs {
-            if exec.state != ExecState::Running {
-                continue;
-            }
-            let Some(placed) = self
-                .record(session_id, &exec.exec_id)
-                .ok()
-                .and_then(|record| record.place.borrow().clone())
-            else {
-                continue;
-            };
-            let Some(remote_id) = placed.remote_id.get() else {
-                continue;
-            };
-            let asked =
-                tokio::time::timeout(PLACED_STATE_WAIT, placed.target.state(remote_id)).await;
-            if let Ok(Ok(Some(held @ ExecState::Queued { .. }))) = asked {
-                exec.state = held;
+        let unconfirmed = execs
+            .iter()
+            .enumerate()
+            .filter(|(_, exec)| matches!(exec.state, ExecState::Starting | ExecState::Running))
+            .filter_map(|(row, exec)| {
+                let placed = self
+                    .record(session_id, &exec.exec_id)
+                    .ok()?
+                    .place
+                    .borrow()
+                    .clone()?;
+                (!placed
+                    .started_there
+                    .load(std::sync::atomic::Ordering::Acquire))
+                .then_some((row, placed))
+            })
+            .collect::<Vec<_>>();
+        let deadline = tokio::time::Instant::now() + PLACED_STATE_WAIT;
+        let answers = futures_util::stream::iter(unconfirmed)
+            .map(|(row, placed)| async move {
+                let asked = match placed.remote_id.get() {
+                    Some(remote_id) => {
+                        tokio::time::timeout_at(deadline, placed.target.state(remote_id)).await
+                    }
+                    None => Ok(Ok(None)),
+                };
+                (row, placed, asked.ok().and_then(Result::ok).flatten())
+            })
+            .buffer_unordered(PLACED_STATE_ASKS)
+            .collect::<Vec<_>>()
+            .await;
+        for (row, placed, there) in answers {
+            match there {
+                Some(held @ ExecState::Queued { .. }) => execs[row].state = held,
+                Some(ExecState::Running | ExecState::Finished) => placed
+                    .started_there
+                    .store(true, std::sync::atomic::Ordering::Release),
+                Some(ExecState::Starting) | None => execs[row].state = ExecState::Starting,
             }
         }
         execs
@@ -808,6 +832,7 @@ impl RoomExecService {
                 .as_ref()
                 .map(|agent| format!("{origin_kernel}/{agent}")),
             remote_id: Default::default(),
+            started_there: Default::default(),
         })));
         record.changed.notify_waiters();
         Ok(())
