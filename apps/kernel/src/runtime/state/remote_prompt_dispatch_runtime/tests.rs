@@ -1774,12 +1774,12 @@ mod receipt_reconciliation {
             config.room_agent_tools = true;
             owned.config_projection.update(config);
         }
-        let _dispatch_claim = RemotePromptAgentClaim::try_acquire(
+        let dispatch_claim = RemotePromptAgentClaim::try_acquire(
             Arc::clone(&fixture.runtime.owned.remote_prompt_recoveries),
             &fixture.session_id,
             &fixture.agent_id,
         )
-        .expect("test should hold the successor dispatch claim");
+        .expect("test should hold the agent's dispatch claim");
 
         let worker_id = fixture.worker_id.clone();
         let worker_machine_id = fixture.worker_machine_id.clone();
@@ -1789,6 +1789,8 @@ mod receipt_reconciliation {
         let leased_agent_id = fixture.leased_agent_id.clone();
         let prompt_id = fixture.dispatch.prompt_id.clone();
         let successor_prompt_id = fixture.successor_prompt_id.clone();
+        let successor_session_id = fixture.session_id.clone();
+        let successor_agent_id = fixture.agent_id.clone();
         let server = tokio::spawn(async move {
             if let Some(code) = relay_error_first {
                 let request = receive_fake_worker_peer_request(
@@ -1847,33 +1849,102 @@ mod receipt_reconciliation {
             if !successor_runs {
                 return;
             }
-            let next = receive_fake_worker_peer_request(
-                &listener,
-                &worker_id,
-                &worker_machine_id,
-                &worker_public_key,
-                &worker_private_key,
-                None,
-            )
-            .await;
-            assert_eq!(
-                super::lost_worker_run::submitted_home_prompt(&next.request),
-                Some((leased_agent_id.as_str(), successor_prompt_id.as_str())),
-                "after an interrupted admission home may only submit its queued successor: {:?}",
-                next.request
-            );
-            send_fake_worker_peer_response(
-                next,
-                &worker_id,
-                &worker_private_key,
-                &home_public_key,
-                super::lost_worker_run::submitted(
-                    &successor_prompt_id,
-                    &leased_agent_id,
-                    "worker-run-successor",
-                ),
-            )
-            .await;
+            // The successor's own dispatch: its acknowledgement is lost, its exact receipt says
+            // the worker runs it, and its drain brings its end home (no worker push).
+            let completion = RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                event: Some(RelayPeerEvent::LeasedRuntimeProjection {
+                    home_session_id: successor_session_id.clone(),
+                    home_agent_id: successor_agent_id.clone(),
+                    provider_run_id: "worker-run-successor".to_string(),
+                    provider_run: None,
+                    prompts: Vec::new(),
+                    output_chunks: Vec::new(),
+                    notices: Vec::new(),
+                    completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
+                        model_usage: Vec::new(),
+                        background_notifications: Vec::new(),
+                        message_id: "successor-completion".to_string(),
+                        completed_at_ms: 1,
+                        home_prompt_id: Some(successor_prompt_id.clone()),
+                        provider_termination: None,
+                        failure: None,
+                    }],
+                }),
+                projection_sequence: Some(1),
+            };
+            let mut seen = Vec::new();
+            loop {
+                let next = receive_fake_worker_peer_request(
+                    &listener,
+                    &worker_id,
+                    &worker_machine_id,
+                    &worker_public_key,
+                    &worker_private_key,
+                    None,
+                )
+                .await;
+                let response = match &next.request {
+                    request if super::lost_worker_run::submitted_home_prompt(request).is_some() => {
+                        assert_eq!(
+                            super::lost_worker_run::submitted_home_prompt(request),
+                            Some((leased_agent_id.as_str(), successor_prompt_id.as_str())),
+                            "after an interrupted admission home may only submit its queued successor"
+                        );
+                        assert!(
+                            !seen.contains(&"submit"),
+                            "the successor is never submitted twice"
+                        );
+                        seen.push("submit");
+                        drop(next);
+                        continue;
+                    }
+                    RelayPeerRequest::ReconcileLeasedPromptReceipt { home_prompt_id, .. } => {
+                        assert_eq!(
+                            home_prompt_id, &successor_prompt_id,
+                            "the successor's lost acknowledgement is reconciled by its own id"
+                        );
+                        seen.push("receipt");
+                        RelayPeerResponse::LeasedPromptReceiptQueried {
+                            receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
+                                home_prompt_id: successor_prompt_id.clone(),
+                                worker_provider_run_id: "worker-run-successor".to_string(),
+                                phase:
+                                    crate::transport::relay_peer::LeasedPromptReceiptPhase::Active,
+                                target_home_prompt_id: None,
+                                execution_lease_id: Some("lease-receipt-rejected".to_string()),
+                            }),
+                        }
+                    }
+                    RelayPeerRequest::DrainLeasedRuntimeProjection { .. }
+                        if !seen.contains(&"drain") =>
+                    {
+                        seen.push("drain");
+                        completion.clone()
+                    }
+                    RelayPeerRequest::DrainLeasedRuntimeProjection { .. } => {
+                        RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                            event: None,
+                            projection_sequence: None,
+                        }
+                    }
+                    RelayPeerRequest::ObserveLeasedGitAfter { .. } => {
+                        RelayPeerResponse::LeasedGitObserved {
+                            provider_run_id: "worker-run-successor".to_string(),
+                            git_observations: Vec::new(),
+                            workspace_live_sync_change: None,
+                        }
+                    }
+                    other => panic!("unexpected worker request {other:?}"),
+                };
+                send_fake_worker_peer_response(
+                    next,
+                    &worker_id,
+                    &worker_private_key,
+                    &home_public_key,
+                    response,
+                )
+                .await;
+            }
         });
 
         if relay_error_first.is_some() {
@@ -1915,10 +1986,47 @@ mod receipt_reconciliation {
             )
             .await
             .expect("definitive worker rejection should reconcile"));
-        tokio::time::timeout(std::time::Duration::from_secs(10), server)
-            .await
-            .expect("fake worker should see every request home sends")
-            .expect("fake relay should serve the receipt and only the successor");
+        if successor_runs {
+            // The claim's owner goes on with whatever the settlement left queued for it.
+            fixture
+                .runtime
+                .clone()
+                .run_remote_prompt_dispatch_with_claim(dispatch_claim, None)
+                .await;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let session = fixture
+                    .runtime
+                    .owned
+                    .session_store
+                    .get_session(&fixture.session_id)
+                    .expect("home session should remain available");
+                let (active, queued) = fixture
+                    .runtime
+                    .owned
+                    .prompt_state_owner
+                    .state_parts(&session, &fixture.agent_id);
+                if active.is_none() && queued.is_empty() {
+                    break;
+                }
+                if server.is_finished() {
+                    panic!("fake worker stopped: {:?}", server.await);
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the successor's end never reached home: active {:?}",
+                    active.map(|prompt| (prompt.id().to_string(), prompt.durable_delivery_phase()))
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            server.abort();
+        } else {
+            drop(dispatch_claim);
+            tokio::time::timeout(std::time::Duration::from_secs(10), server)
+                .await
+                .expect("fake worker should see every request home sends")
+                .expect("fake relay should serve the receipt and only the successor");
+        }
 
         let session = fixture
             .runtime
@@ -1939,12 +2047,30 @@ mod receipt_reconciliation {
             .expect("failed agent should remain available")
             .state();
         if successor_runs {
-            assert_eq!(
-                active.as_ref().map(|prompt| prompt.id()),
-                Some(fixture.successor_prompt_id.as_str()),
-                "the exact queued successor runs next"
+            assert!(
+                active.is_none() && queued.is_empty(),
+                "the successor ran to its end: {active:?} {queued:?}"
             );
-            assert!(queued.is_empty(), "nothing else stays queued: {queued:?}");
+            assert!(
+                fixture
+                    .runtime
+                    .owned
+                    .operational_history_store
+                    .load_session_events_for_agent_sequence_range(
+                        &fixture.session_id,
+                        &fixture.agent_id,
+                        0,
+                        i64::MAX as u64,
+                    )
+                    .expect("durable home history should load")
+                    .iter()
+                    .any(|event| event.prompt_id.as_deref()
+                        == Some(fixture.successor_prompt_id.as_str())
+                        && event
+                            .metadata
+                            .contains_key(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)),
+                "the successor settles at home by its own id"
+            );
             assert_ne!(
                 agent_state,
                 crate::agent::AgentState::Error,

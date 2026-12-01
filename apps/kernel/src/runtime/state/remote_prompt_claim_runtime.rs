@@ -1015,14 +1015,16 @@ impl KernelRuntimeState {
     /// The worker lost this admission after binding its provider run, so the turn may have
     /// partly run and nothing will finish it. Like a lost accepted turn it ends failed with
     /// `outcome`, is never replayed, its task resolves, and the queued successor runs next.
-    /// Home never recorded the worker's run, so the ending is keyed to the exact prompt.
+    /// Home never recorded the worker's run, so the ending is keyed to the exact prompt. The
+    /// successor goes through the ordinary dispatch, which owns its acknowledgement,
+    /// reconciliation and output drain by its own id.
     pub(super) async fn end_interrupted_remote_prompt_admission(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
         outcome: crate::provider::TurnOutcome,
     ) -> Result<(), DaemonError> {
         let session = self.owned.session_store.get_session(&dispatch.session_id)?;
-        let (Some(prompt), queued) = self
+        let (Some(prompt), _) = self
             .owned
             .prompt_state_owner
             .state_parts(&session, &dispatch.agent_id)
@@ -1077,9 +1079,27 @@ impl KernelRuntimeState {
                 termination: Some(termination),
                 diagnostic: None,
             },
-            queued.front(),
+            None,
         )
         .await?;
+        if let Some(mut submission) = self
+            .owned
+            .advance_next_queued_remote_prompt_dispatch(&dispatch.session_id, &dispatch.agent_id)?
+        {
+            // As when a local turn fails with work queued: the successor runs, so the failed turn
+            // no longer holds the agent in Error.
+            if matches!(
+                submission.outcome,
+                crate::session::PromptSubmissionOutcome::Started { .. }
+            ) {
+                self.owned
+                    .agent_store
+                    .clear_local_prompt_error(&dispatch.agent_id)?;
+            }
+            if let Some(successor) = submission.remote_dispatch.take() {
+                self.spawn_remote_prompt_dispatch(successor);
+            }
+        }
         self.schedule_agent_lifecycle_sweep();
         Ok(())
     }
