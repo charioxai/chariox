@@ -352,15 +352,17 @@ fn spawn(
 }
 
 /// The child leads its own session, so the kernel owns its whole group, and
-/// joins `run`, which the caller keeps.
+/// joins `run`, which the caller keeps (on macOS joining is the `setsid`).
 fn spawn_owned_session(
-    mut command: Command,
+    command: Command,
     run: &crate::runtime::process_resources::Run,
 ) -> std::io::Result<Child> {
-    use std::os::unix::process::CommandExt;
+    #[cfg(target_os = "linux")]
+    let mut command = command;
     #[cfg(target_os = "linux")]
     // SAFETY: prctl is async-signal-safe; the child dies with the kernel.
     unsafe {
+        use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
             if libc::setsid() < 0 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(std::io::Error::last_os_error());
