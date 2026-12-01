@@ -22,7 +22,7 @@ async function freePort() {
   await new Promise(r => server.close(r))
   return port
 }
-export async function createDrill(flags, { captureLedgers = true, kernelEnvironment = {}, copyClaudeAccount = true } = {}) {
+export async function createDrill(flags, { captureLedgers = true, kernelEnvironment = {}, copyClaudeAccount = true, accounts = true } = {}) {
   const required = key => { assert(flags.get(key), `${key} is required`); return resolve(flags.get(key)) }
   const stateRoot = required("--state-root"), evidence = required("--evidence-dir")
   assert(stateRoot.startsWith("/root/.chariox/dev/"))
@@ -103,6 +103,8 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       return { dir, env: localEnv, url, client, rpc, status, passphrase, process: kernelProcess, start: () => start(required("--kernel-binary"), [], localEnv, name) }
     }
     const a = await kernel("a"), b = await kernel("b")
+    // A drill that only needs the two paired kernels (no provider account, no Room) stops here.
+    if (!accounts) return { a, b, root, evidence, record, save, cleanup }
     const provider = flags.get("--provider") ?? "codex", model = provider === "codex" ? "gpt-6-luna" : "claude-haiku-5-5"
     const work = join(a.dir, "work")
     execFileSync("git", ["init", "-q", "-b", "main", work])

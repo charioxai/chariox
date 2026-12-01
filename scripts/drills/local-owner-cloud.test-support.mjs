@@ -36,8 +36,14 @@ export async function startOwnerCloud({ token, note, realm, relayPort, onServer,
           return answer(res, {})
         }
         if (req.method === "GET" && url.pathname === "/v1/owner-managed-context-tickets/peers") return answer(res, { peers: [...kernels.values()].filter(k => k.publicKey && k.thumbprint).map(k => ({ targetId: k.kernelId, peer: { relayRealmId: realm, machineId: k.machineId, kernelId: k.kernelId, relayPublicKey: k.publicKey, keyThumbprint: k.thumbprint } })) })
+        if (url.pathname === "/kernels/gateway-client") {
+          // Cloud lists a kernel's agent gateway among the owner's clients, taking it only from that kernel's own credential.
+          if (!machineIdsByCredential.has(ask.kernelCredential)) return answer(res, { error: "unknown kernel credential" }, 403)
+          note("owner-cloud-gateway-client", { kernel: ask.kernelId, client: ask.clientId })
+          return answer(res, {})
+        }
         if (url.pathname === "/relay/token") {
-          const actions = ask.allowedActions ?? ["daemon.register", "daemon.heartbeat", "packet.route", "peer.request", "peer.event", "client.metadata.read"]
+          const actions = ask.allowedActions ?? (ask.subjectKind === "client" ? ["client.connect", "client.metadata.read", "packet.route"] : ["daemon.register", "daemon.heartbeat", "packet.route", "peer.request", "peer.event", "client.metadata.read"])
           note("owner-cloud-token", { subject: ask.subject, kind: ask.subjectKind, actions, bound: !!ask.publicKeyThumbprint, targets: ask.allowedTargets ?? null })
           return answer(res, { token: token(ask.subject, ask.subjectKind, actions, ask.publicKeyThumbprint, ask.allowedTargets), expiresAt: new Date(Date.now() + 7000 * 1000).toISOString() })
         }
