@@ -1169,7 +1169,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!out.length && list.length === previous.length && list.every((child, i) => child === previous[i])) return;
       ops.push({ op: 'children', id, children: list, nodes: out.splice(0) });
     };
-    const drain = () => {
+    const drain = (holdBulk = false) => {
       if (!snapshotted) return { resync: 'evicted' }; // a new instance for a running subscription
       if (overflow) return { resync: 'overflow' };
       if (!progressive && document.getElementsByTagName('*').length > 10000) return { resync: 'growing' };
@@ -1301,7 +1301,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const [id, last] of fragments) { const doc = nodes.get(id), now = doc ? fragmentOf(doc) : last; if (now !== last) { fragments.set(id, now); ops.push({ op: 'fragment', id, fragment: now }); } }
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // Echoes and page changes go alone for one credit; the continuation then resumes even on a busy page.
-      if (continuation && (yielded || !urgent && !ops.length)) { yielded = false; ops.push(...continuationOps(chunk())); } else if (continuation) yielded = true;
+      // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
+      // chunks so below-the-fold DOM never piles up behind the link ahead of echoes or navigations.
+      if (!holdBulk && continuation && (yielded || !urgent && !ops.length)) { yielded = false; ops.push(...continuationOps(chunk())); } else if (!holdBulk && continuation) yielded = true;
       return { ops: fontOps(ops), changed: rebound, ...take(), ...header(), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() };
     };
     const topBox = node => {
@@ -1798,15 +1800,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       wake(); return true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = () => fontsChanged() || stacksDue() || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || continuation !== null || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => fontsChanged() || stacksDue() || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. A change flagged
     // between drains (input event, scroll, load) resolves immediately.
-    const waitDrain = ms => new Promise((resolve, reject) => {
+    const waitDrain = (ms, holdBulk = false) => new Promise((resolve, reject) => {
       let settled = false;
-      const finish = () => { if (settled) return; settled = true; try { resolve(drain()); } catch (error) { reject(error); } };
-      if (changed()) return finish();
+      const finish = () => { if (settled) return; settled = true; try { resolve(drain(holdBulk)); } catch (error) { reject(error); } };
+      if (changed(holdBulk)) return finish();
       waiters.push(finish); setTimeout(finish, Math.min(Math.max(ms, 1), 2000));
     });
     // A sheet the kernel read is shared by URL across this world's documents: its viewer options load in this world's document.

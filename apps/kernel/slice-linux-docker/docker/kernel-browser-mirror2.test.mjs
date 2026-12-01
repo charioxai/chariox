@@ -2137,7 +2137,7 @@ test('large background resource batches are paced to one unacked batch in flight
  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
  assert.equal(p1.sequence, 2);
  assert.equal(p1.resources.length, 1);
- assert.equal(stream.resourceSeq, 2);
+ assert.equal(stream.bulkSeq, 2);
 
  // Credit 2 arrives before seq 2 is acked: must wait instead of stacking batch 2 into the pipe.
  let p2Done = false;
@@ -2151,5 +2151,59 @@ test('large background resource batches are paced to one unacked batch in flight
  assert.equal(p2.sequence, 3);
  assert.equal(p2.resources.length, 1);
  assert.equal(p2.resources[0].key, 'r2');
+ await p3Promise;
+});
+
+test('unacked large packet holds continuation and deferred sheets while delivering urgent mutations immediately', async () => {
+ const policy = { targets: [] }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+ const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
+ const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+ const stream = { tab_id: 't', world, issued: 1, acked: 1, resetAt: 1, document_id: 'D1', policy, fallback: null, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '', hurry: 0, chain: Promise.resolve(), deferredSheets: [{ op: 'css', id: 9, css: 'body{color:red}' }], deferredAt: Date.now(), header: { snapshot_complete: 'false', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' } };
+ const host = { protection: policy, generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]), displayTarget: async () => tab, mirrorTarget: async () => tab,
+  browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) } };
+ const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+ mirror.world = async () => world;
+ mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+ mirror.encode = async (_s, packet) => packet;
+ const baseDelta = { snapshot_complete: false, ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 };
+ const calls = [];
+ let woken = null;
+ let nextChunk = 0;
+ mirror.evaluate = async (_w, expression) => {
+  calls.push(expression);
+  if (expression.endsWith('.wake()')) { woken?.(); return null; }
+  if (expression === 'm.drain()') {
+   if (nextChunk === 0) {
+    nextChunk = 1;
+    return { ...baseDelta, ops: [{ op: 'text', id: 2, text: 'X'.repeat(40 * 1024) }] };
+   }
+   return baseDelta;
+  }
+  if (expression === 'm.drain(true)') return baseDelta;
+  if (expression.includes('waitDrain') && expression.includes(',true)')) {
+   await new Promise(resolve => { woken = resolve; setTimeout(resolve, 400); });
+   woken = null;
+   return baseDelta;
+  }
+  return baseDelta;
+ };
+ // Credit 1 sends a large (>32 KB) continuation chunk at seq 2 -> sets bulkSeq = 2.
+ const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+ assert.equal(p1.sequence, 2);
+ assert.equal(stream.bulkSeq, 2);
+ assert.equal(stream.deferredSheets.length, 1, 'deferred sheets stay queued while chunk 1 is sent');
+
+ // Credit 2 arrives with stale after_sequence=1: passes holdBulk=true to drain/waitDrain and holds deferredSheets.
+ let p2Done = false;
+ const p2Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope').then(p => { p2Done = true; return p; });
+ await new Promise(resolve => setTimeout(resolve, 40));
+ assert.equal(p2Done, false, 'deferred sheets and continuation wait while seq 2 is unacked');
+ assert.ok(calls.includes('m.drain(true)'), 'drain receives holdBulk=true while bulk packet is unacked');
+
+ // Credit 3 acks seq 2 -> wakes credit 2 immediately to deliver the deferred stylesheet.
+ const p3Promise = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+ const p2 = await p2Promise;
+ assert.equal(p2.sequence, 3);
+ assert.ok(p2.ops.some(op => op.op === 'css' && op.id === 9), 'deferred sheet is delivered right after ack');
  await p3Promise;
 });

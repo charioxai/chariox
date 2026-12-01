@@ -33,6 +33,10 @@ const TARGET_ATTRIBUTES = new Set(['type', 'contenteditable']);
 const HISTORY_BYTES = 8 * 1024 * 1024;
 // GATE-bytes: sheets from this size (normalized text) are pruned to their used rules for a first paint.
 const FIRST_PAINT_SHEET = 32 * 1024;
+// At most one bulk packet (>= 32 KB on the wire: large reset, continuation chunk, deferred sheets, or
+// resource batch) stays unacknowledged in flight so background page backfill never queues ahead of
+// user input echoes or navigations on bandwidth-limited links.
+const BULK_PACKET_BYTES = 32 * 1024;
 // The observer's own patterns: a sheet's image-set() options (loadViewerOptions) and selectors on a link's or element's value (sheetCss).
 const IMAGE_SET = /image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi;
 const VALUE_SELECTOR = { href: /\[\s*chariox-href\s*[~|^$*]?=/i, src: /\[\s*chariox-src\s*[~|^$*]?=/i };
@@ -492,11 +496,11 @@ export class Mirror2 {
     const arrival = Date.now(), wait = command.wait_ms ?? 0;
     command[ARRIVAL_ISSUED] = stream.issued ?? 0;
     // Track viewer acks at arrival so a parked credit wakes immediately once an in-flight
-    // resource batch is acknowledged, preventing multi-batch bufferbloat ahead of navigations/echoes.
+    // bulk packet is acknowledged, preventing multi-packet bufferbloat ahead of navigations/echoes.
     if (command.after_sequence > 0 && command.after_sequence <= (stream.issued ?? 0)) {
       const prevAcked = stream.acked ?? 0;
       stream.acked = Math.max(prevAcked, command.after_sequence);
-      if ((stream.resourceSeq ?? 0) > prevAcked && stream.acked >= stream.resourceSeq) this.wake(stream);
+      if ((stream.bulkSeq ?? 0) > prevAcked && stream.acked >= stream.bulkSeq) this.wake(stream);
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
@@ -666,7 +670,7 @@ export class Mirror2 {
       assertNotCancelled(signal);
     }
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
-    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.resourceSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
+    if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
     // Frame slots restart with a snapshot, so rebased child keys are re-learned.
@@ -724,7 +728,7 @@ export class Mirror2 {
         this.opaque(snap.nodes, frames.opaque);
         return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
       }
-      return processDelta(await this.evaluate(world, `${world.ref}.drain()`, false, undefined, true));
+      return processDelta(await this.evaluate(world, this.bulkReady(stream) ? `${world.ref}.drain()` : `${world.ref}.drain(true)`, false, undefined, true));
     };
     const processDelta = async delta => {
       assertDocument();
@@ -733,7 +737,7 @@ export class Mirror2 {
       if (Number.isInteger(delta.full_pending)) stream.fullPending = delta.full_pending;
       // New/upgraded custom hosts trigger trusted discovery before their final projection. Steady-state credits add no round trip.
       if (delta.closed_candidates && await this.markClosedHosts(world, delta)) {
-        delta = this.merge(delta, await this.evaluate(world, `${world.ref}.drain()`, false, undefined, true));
+        delta = this.merge(delta, await this.evaluate(world, this.bulkReady(stream) ? `${world.ref}.drain()` : `${world.ref}.drain(true)`, false, undefined, true));
       }
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const ops = [], resources = [...delta.resources];
@@ -758,23 +762,23 @@ export class Mirror2 {
       this.register(stream, source);
       // A pointer press's focus/selection alone waits for the rest of its click (the page's next frame).
       if (!reset && source.pressed > 0 && !source.ops?.length) {
-        const more = await processDelta(await this.evaluate(world, `${world.ref}.waitDrain(${source.pressed})`, true));
+        const more = await processDelta(await this.evaluate(world, this.bulkReady(stream) ? `${world.ref}.waitDrain(${source.pressed})` : `${world.ref}.waitDrain(${source.pressed},true)`, true));
         if (more.resync) { reset = true; source = await read(); this.register(stream, source); } else { this.register(stream, more); source = this.merge(source, more); }
       }
       // An opted-in viewer can prepare DOM/CSS before the font bytes arrive;
       // its positive native-font requirements still fence the paint handover.
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
-      const resourceReady = () => (stream.resourceSeq ?? 0) <= (stream.acked ?? 0);
       if (!reset) await this.refreshFonts(stream, world);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : resourceReady() && this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
         const settle = stream.movedAt + SETTLE_MS - Date.now(), refine = settle > 0 && this.refinePending(stream) ? settle + 1 : 500;
         await this.syncScriptFonts(world, tab);
-        const polled = this.evaluate(world, `${world.ref}.waitDrain(${Math.max(1, Math.min(500, refine, deadline - Date.now()))})`, true);
+        const waitMs = Math.max(1, Math.min(500, refine, deadline - Date.now()));
+        const polled = this.evaluate(world, this.bulkReady(stream) ? `${world.ref}.waitDrain(${waitMs})` : `${world.ref}.waitDrain(${waitMs},true)`, true);
         const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
         // The old document's poll may answer late (its page outlives the commit): the commit ends this credit now.
         if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
@@ -784,7 +788,7 @@ export class Mirror2 {
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
-          resources = resourceReady() ? await this.materialize(world, stream, null, more.loaded) : this.fontsDue(stream) ? await this.materialize(world, stream, 'font', more.loaded) : [];
+          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : this.fontsDue(stream) ? await this.materialize(world, stream, 'font', more.loaded) : [];
         }
         if (this.empty(stream, source)) await this.askWheel(stream, world, false);
       }
@@ -877,8 +881,7 @@ export class Mirror2 {
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
     if (packet.ops) packet.ops = packet.ops.map(op => op.op === 'children' ? { ...op, nodes: encodeMirrorRecords(op.nodes, op.id) } : op);
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
-    if (reset) { stream.resetAt = sequence; stream.resourceSeq = 0; stream.attrSequence.clear(); }
-    else if (resources.reduce((n, r) => n + (r.data_base64?.length ?? 0), 0) >= 32 * 1024) stream.resourceSeq = sequence;
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     // A position the viewer did not set has reached it: echoes count again.
     if (sent.scroll !== stream.ownScrolls.get(null)) stream.ownScrolls.delete(null);
@@ -889,7 +892,8 @@ export class Mirror2 {
       stream.policy = null; throw new Error('MP-11: stale mirror protection policy or subscription');
     }
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
-    this.remember(stream, sequence, wire, reset);
+    const wireBytes = this.remember(stream, sequence, wire, reset);
+    if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
     mark('serialize'); this.host.timing?.('mirror2_total', started);
     return wire;
   }
@@ -899,6 +903,7 @@ export class Mirror2 {
     const bytes = Buffer.byteLength(JSON.stringify(wire)); stream.history.set(sequence, { wire, bytes }); stream.historyBytes += bytes;
     this.host.timing?.event?.('mirror2_packet', { sequence, reset: Number(reset), bytes, raw_bytes: wire.packet_bytes ?? bytes });
     for (const [old, entry] of stream.history) { if (stream.history.size <= 16 && stream.historyBytes <= HISTORY_BYTES || old === sequence) break; stream.history.delete(old); stream.historyBytes -= entry.bytes; }
+    return bytes;
   }
   // A resend (protocol 501) names the packet it lacks: the one after its base, without the in-flight window.
   lost(stream, command, scope, resend = false) {
@@ -997,7 +1002,8 @@ export class Mirror2 {
     return now;
   }
   packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
-  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0) && !this.recentInput(stream); }
+  bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
+  sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0) && !this.recentInput(stream) && this.bulkReady(stream); }
   recentInput(stream) { return Date.now() - (stream.inputAt ?? 0) < QUIET_MS; }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
   merge(a, b) { return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])] }; }
