@@ -135,19 +135,41 @@ test('App components workflow runs on pushes to main as well as pull requests', 
   const prPaths = triggerPaths(workflow, 'pull_request');
   assert.deepEqual(pushPaths, prPaths, 'push and pull_request path filters must stay aligned');
   for (const required of [
+    'packages/aegs-sdk/**',
     'packages/app-package/**',
     'packages/app-runtime/**',
     'packages/app-wasm-worker/**',
     'packages/app-wit/**',
+    'packages/event-protocol/**',
     'apps/kernel/**',
+    'apps/relay/**',
     'docker/publication/Dockerfile',
     'fixtures/**',
+    'patches/**',
+    'rust-toolchain.toml',
     'scripts/generate-protocol-versions.mjs',
     'scripts/lib/protocol-hash-pins.mjs',
     'scripts/lib/protocol-versions.mjs',
   ]) {
     assert.ok(pushPaths.includes(required), `push paths must include ${required}`);
     assert.ok(prPaths.includes(required), `pull_request paths must include ${required}`);
+  }
+  for (const directInput of [
+    'patches/ureq/Cargo.toml',
+    'patches/@opentui__core@0.1.87.patch',
+    'rust-toolchain.toml',
+    'apps/relay/src/lib.rs',
+    'packages/aegs-sdk/src/lib.rs',
+    'packages/event-protocol/src/lib.rs',
+  ]) {
+    assert.ok(
+      pushPaths.some(pattern => pathMatches(pattern, directInput)),
+      `push paths must match direct build input ${directInput}`,
+    );
+    assert.ok(
+      prPaths.some(pattern => pathMatches(pattern, directInput)),
+      `pull_request paths must match direct build input ${directInput}`,
+    );
   }
   // Every input read or checked by scripts/generate-protocol-versions.mjs (--check
   // runs inside pnpm build:kernel-client in both App matrix jobs) must trigger the workflow.
