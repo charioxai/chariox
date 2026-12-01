@@ -308,7 +308,7 @@ try {
       const largeW = await waitSourceWidth(viewportW);
       await page.waitForTimeout(800);
       const baseSurf = await surface().boundingBox();
-      const roi = { x: Math.round(baseSurf.x + 260), y: Math.round(baseSurf.y + 140), width: 320, height: 160 };
+      const roi = { x: Math.round(baseSurf.x + 420), y: Math.round(baseSurf.y + 240), width: 360, height: 180 };
       const c9LargeTarget = await captureTarget(roi, 'target-selkies-c9-large.png');
       await page.setViewportSize({ width: 1440, height: 900 });
       const smallW = await waitSourceWidth(1440, largeW);
