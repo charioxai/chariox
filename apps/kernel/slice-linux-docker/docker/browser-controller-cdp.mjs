@@ -532,7 +532,7 @@ export class BrowserCdpClient {
       && (connection === undefined || connection.isOpen());
   }
 
-  async configurePageTargetSession(connection, sessionId) {
+  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false) {
     const results = await Promise.allSettled([
       ...(this.focusWorldSource ? [connection.send("Page.addScriptToEvaluateOnNewDocument", {
         source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: true,
@@ -542,6 +542,9 @@ export class BrowserCdpClient {
       connection.send("Runtime.enable", {}, sessionId),
       connection.send("Network.enable", responseBufferLimits, sessionId),
       connection.send("Inspector.enable", {}, sessionId),
+      ...(seedFrame && targetId && !this.currentPageFrame?.(targetId) && this.seedPageFrame
+        ? [connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) this.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})]
+        : []),
       // A page takes no room for scrollbars, in headless and headed Chrome and whatever scrollbar style it asks for: the
       // viewer's mirror lays the page out without a gutter (browser-mirror2-scrollbar.ts in the web app), and a page sized
       // to 100vw fits the window instead of scrolling sideways, as in the Chrome of a person on a Mac. The OverlayScrollbar
@@ -1595,8 +1598,8 @@ export class BrowserCdpClient {
     };
   }
 
-  async ensureTargetSession(connection, targetId) {
-    return this.ensureTargetSessionFor(connection, targetId, this.configurePageTargetSession.bind(this));
+  async ensureTargetSession(connection, targetId, { seedFrame = false } = {}) {
+    return this.ensureTargetSessionFor(connection, targetId, (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, seedFrame));
   }
 
   // MP-08/MP-10/MP-11: short-lived workers can exit after Target.getTargets.

@@ -493,10 +493,10 @@ export class KernelBrowserHost {
   pageSize(tabId) { const l = this.layouts.get(tabId); return l ? { width: l.width, height: l.height } : { width: geometry.width, height: geometry.height }; }
   noteLayout(tabId, before) { const now = this.pageSize(tabId); if (now.width !== before.width || now.height !== before.height) { this.layoutRevisions.set(tabId, this.layoutRevision(tabId) + 1); this.timing?.event?.('page_layout_changed', { width_delta: now.width - before.width, height_delta: now.height - before.height }); this.mirror?.v2?.layoutChanged?.(tabId); } }
   layoutRevision(tabId) { return this.layoutRevisions.get(tabId) ?? 0; }
-  async setLayout(tab, subscriptionId, layout) {
+  async setLayout(tab, subscriptionId, layout, prefetchedNative) {
     if(subscriptionId!=='resize'&&this.layouts.get(tab.tab_id)?.subscriptionId==='resize')return;
     if(this.chromium.desktop) {
-      const native=await this.browser.nativeViewport?.(tab.target_id);
+      const native=await (prefetchedNative ?? this.browser.nativeViewport?.(tab.target_id));
       if(native?.target_id!==tab.target_id||![native?.width,native?.height].every(n=>Number.isSafeInteger(n)&&n>=2))throw new UserDomainRefusal('stale_reference');
       // The shared desktop includes Chrome's band and window decorations.
       // Emulation beyond its real page produces uncapturable canvas margins.
@@ -919,8 +919,11 @@ export class KernelBrowserHost {
     try {
       // The page session is configured (no scrollbar gutter, window layout, signed first request) before the first
       // document loads: a setting that arrives after the first layout leaves that document as it was.
-      const sessionId = await browser.ensureTargetSession(connection, targetId);
-      const layoutDone = this.windowLayout && !this.restoring ? this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout).catch(() => {}) : null;
+      const nativeVp = this.windowLayout && !this.restoring && this.chromium.desktop
+        ? Promise.resolve(browser.nativeViewport?.(targetId)).catch(() => null)
+        : null;
+      const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: !this.restoring });
+      const layoutDone = this.windowLayout && !this.restoring ? this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout, nativeVp).catch(() => {}) : null;
       const frameDone = !this.restoring && !browser.currentPageFrame?.(targetId) && browser.seedPageFrame
         ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})
         : null;
