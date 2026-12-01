@@ -1003,3 +1003,51 @@ fn a_request_read_after_the_owner_answered_the_turns_question_settles_once() {
         ReplyOutcome::no_answer("peer")
     );
 }
+
+/// Reviewer P1 (#1856): after the owner answers the turn's question (the task waits again), the
+/// turn reads a pending request and then its provider fails. The failed turn still ends: the asker
+/// gets one source-lost outcome, and the task keeps waiting for the owner's continuation.
+#[test]
+fn a_request_read_after_the_owner_answered_settles_once_when_the_turn_fails() {
+    let f = Fixture::new();
+    let question = ask(&f);
+    f.apply(Operation::BlockForQuestion {
+        task: "pt".into(),
+        prompt: "pt".into(),
+        reason: "which dataset?".into(),
+        reply: None,
+    });
+    let revision = f.store.agent_task("pt").unwrap().unwrap().blocked_revision;
+    f.apply(Operation::AnswerTaskQuestion {
+        room: "room".into(),
+        task: "pt".into(),
+        revision,
+        reply: Some("the second".into()),
+        now: 4,
+    });
+    f.apply(Operation::MarkShown {
+        room: "room".into(),
+        agent: "peer".into(),
+        sequences: vec![question.sequence],
+        reader: Some(InboxReader {
+            task: "pt".into(),
+            prompt: "pt".into(),
+        }),
+    });
+    let answered = f.store.agent_task("pt").unwrap().unwrap();
+    assert_eq!(answered.state, ExecutionState::Waiting);
+    assert_eq!(
+        end_failed_turn(&f.store, &answered, "Provider run failed".into()).unwrap(),
+        None
+    );
+    let results = reply_results(&f, &question);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(
+        results[0].payload["public_answer"],
+        DelegateGoneReason::SourceLost.answer("peer")
+    );
+    let after = f.store.agent_task("pt").unwrap().unwrap();
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_eq!(after.pending_prompt_id, answered.pending_prompt_id);
+    assert_eq!(after.revision, answered.revision);
+}
