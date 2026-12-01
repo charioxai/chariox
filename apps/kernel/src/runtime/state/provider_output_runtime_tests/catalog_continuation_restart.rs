@@ -182,6 +182,16 @@ async fn restarted_kernel(
     config: &crate::config::DaemonConfig,
     turn: &LoaderTurn,
 ) -> (crate::runtime::router::CommandRouter, String) {
+    restarted_kernel_with_a_queue(config, turn, 0).await
+}
+
+/// As [`restarted_kernel`], with `queued` of the person's prompts waiting behind the loader turn
+/// before restart recovery runs.
+async fn restarted_kernel_with_a_queue(
+    config: &crate::config::DaemonConfig,
+    turn: &LoaderTurn,
+    queued: usize,
+) -> (crate::runtime::router::CommandRouter, String) {
     let mut app = crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await;
     let run = app
         .launch_provider(
@@ -196,10 +206,47 @@ async fn restarted_kernel(
         )
         .unwrap();
     let token = run.runtime_mcp_auth_token().unwrap().to_string();
+    let requester = (queued > 0).then(|| {
+        crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                &turn.session_id,
+                "queued-requester",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap()
+    });
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
         Arc::new(Mutex::new(app)),
         crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
     );
+    let runtime = router.runtime_state();
+    for index in 0..queued {
+        let outcome = runtime
+            .owned
+            .submit_local_prepared_prompt(&crate::app::KernelPreparedPromptSubmission {
+                session_id: turn.session_id.clone(),
+                prompt: crate::session::PromptQueueItem::new(
+                    format!("row664-queued-{index}"),
+                    requester.as_ref().unwrap().id(),
+                    &turn.agent_id,
+                    format!("queued request {index}"),
+                    crate::session::PromptStatus::Queued,
+                ),
+                force_queue: false,
+                refresh_projection: true,
+            })
+            .unwrap()
+            .unwrap()
+            .outcome;
+        assert!(
+            matches!(
+                outcome,
+                crate::session::PromptSubmissionOutcome::Queued { .. }
+            ),
+            "the request waits behind the loader turn"
+        );
+    }
+    drop(runtime);
     (router, token)
 }
 
@@ -346,6 +393,72 @@ async fn row664_a_second_restart_after_the_continuation_was_admitted_still_start
     let (router, _token) = restarted_kernel(&config, &turn).await;
     let runtime = router.runtime_state();
     recover_and_await_the_continuation(&runtime, &turn).await;
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// Waits until the promised continuation is a prompt of the Room, running or queued.
+async fn await_the_continuation_in_the_room(runtime: &KernelRuntimeState, turn: &LoaderTurn) {
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let in_room = |session: &crate::session::RuntimeSession| {
+        session
+            .active_prompt_for_agent(&turn.agent_id)
+            .is_some_and(|prompt| prompt.id() == continuation_id)
+            || session
+                .queued_prompts_for_agent(&turn.agent_id)
+                .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id))
+    };
+    let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let sequence = runtime
+                .owned
+                .session_projection
+                .session_change_sequence(&turn.session_id);
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            if in_room(&session) {
+                break;
+            }
+            runtime
+                .owned
+                .session_projection
+                .wait_for_session_change_after(&turn.session_id, sequence)
+                .await;
+        }
+    })
+    .await;
+    if found.is_err() {
+        let tasks = runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&turn.session_id), Some(&turn.agent_id))
+            .unwrap();
+        panic!("the promised continuation must reach the Room after the restart; tasks: {tasks:?}");
+    }
+}
+
+/// Review 1882 r2 P1 (:92): the person's queue behind the loader turn is full when restart
+/// recovery runs. Recovery first finds no room for the continuation; once it retires the
+/// loader prompt and the queue moves up, the continuation takes the freed place.
+#[tokio::test]
+async fn row664_a_full_queue_at_restart_still_gets_the_continuation_once_the_loader_retires() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn =
+        loader_turn_before_a_restart("row664-full-queue", &config, StoppedAt::TaskBound).await;
+    let (router, _token) = restarted_kernel_with_a_queue(
+        &config,
+        &turn,
+        crate::runtime::prompt_state::PROMPT_QUEUE_LIMIT,
+    )
+    .await;
+    let runtime = router.runtime_state();
+    let summary = runtime.recover_durable_runtime_after_restart().await;
+    assert_eq!(summary.handed_off_local_prompts_ended, 1, "{summary:?}");
+    await_the_continuation_in_the_room(&runtime, &turn).await;
     runtime.shutdown_cleanup().await.unwrap();
 }
 

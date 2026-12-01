@@ -473,6 +473,9 @@ impl KernelRuntimeState {
             Box::pin(self.advance_project_queued_prompt_after_settlement(session_id, agent_id))
                 .await;
         }
+        // A full queue behind the loader prompt refused its continuation before; it has room now.
+        Box::pin(self.continue_catalog_task_of_retired_loader(session_id, agent_id, prompt.id()))
+            .await;
         Box::pin(self.deliver_agent_inbox(session_id, agent_id)).await
     }
 

@@ -86,17 +86,56 @@ impl KernelRuntimeState {
             }
         };
         for task in tasks {
-            let Some(owed) = OwedCatalogContinuation::of(&task) else {
-                continue;
-            };
-            if let Err(error) = self.continue_catalog_task_after_restart(&task, owed).await {
+            self.continue_owed_catalog_task(&task).await;
+        }
+    }
+
+    /// Restart recovery retired the loader prompt of a task bound to its continuation, and the
+    /// agent's queue moved up. The continuation the first scan could not queue behind that prompt
+    /// goes on now.
+    pub(super) async fn continue_catalog_task_of_retired_loader(
+        &self,
+        room: &str,
+        agent: &str,
+        loader_prompt: &str,
+    ) {
+        let tasks = match self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))
+        {
+            Ok(tasks) => tasks,
+            Err(error) => {
                 crate::logging::warn_with_fields(
                     "durable_state.recovery",
-                    "a catalog continuation could not go on after the restart",
-                    serde_json::json!({"room_id": task.room_id, "agent_id": task.agent_id,
-                        "task_id": task.task_id, "error": error.to_string()}),
+                    "could not list the tasks waiting for a catalog continuation",
+                    serde_json::json!({"error": error.to_string()}),
                 );
+                return;
             }
+        };
+        for task in tasks.iter().filter(|task| {
+            OwedCatalogContinuation::of(task)
+                .is_some_and(|owed| owed.source_prompt() == loader_prompt)
+        }) {
+            self.continue_owed_catalog_task(task).await;
+        }
+    }
+
+    async fn continue_owed_catalog_task(
+        &self,
+        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
+    ) {
+        let Some(owed) = OwedCatalogContinuation::of(task) else {
+            return;
+        };
+        if let Err(error) = self.continue_catalog_task_after_restart(task, owed).await {
+            crate::logging::warn_with_fields(
+                "durable_state.recovery",
+                "a catalog continuation could not go on after the restart",
+                serde_json::json!({"room_id": task.room_id, "agent_id": task.agent_id,
+                    "task_id": task.task_id, "error": error.to_string()}),
+            );
         }
     }
 
