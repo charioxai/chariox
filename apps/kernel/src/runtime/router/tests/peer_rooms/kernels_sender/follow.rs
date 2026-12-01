@@ -8,6 +8,7 @@ use crate::transport::relay_peer::{
 };
 use crate::transport::relay_peer_agents::PeerEventKind;
 
+mod creator;
 pub(super) mod offline;
 mod pre_enrollment;
 

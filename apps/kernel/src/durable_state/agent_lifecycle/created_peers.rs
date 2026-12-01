@@ -36,16 +36,34 @@ pub(crate) fn spawn_follow_id(request_id: &str, task: &str) -> String {
 
 /// Whether `agent` of `room` hears the ends of `source` as the agent that created that peer on
 /// another kernel: one of its live follows of it is the one its spawn took. All its tasks then
-/// hear the same end alike, so they share one receipt.
+/// hear the same end alike, so they share one receipt. Only follows that read count: a task whose
+/// follows do not is quarantined where its sources settle, and must not stop the others.
 pub(super) fn hears_as_creator(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
     source: &str,
 ) -> Result<bool, DaemonError> {
-    for registration in super::peer_follows::held_by(tx, room, agent)? {
-        if registration.source_id == source && is_creator_follow(tx, agent, &registration)? {
-            return Ok(true);
+    let mut q = tx
+        .prepare("SELECT DISTINCT r.task_id FROM agent_registrations r JOIN agent_tasks t ON t.task_id=r.task_id WHERE t.room_id=?1 AND t.agent_id=?2 AND r.source_id=?3")
+        .map_err(sql)?;
+    let tasks = q
+        .query_map(params![room, agent, source], |r| r.get::<_, String>(0))
+        .map_err(sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql)?;
+    for task in tasks {
+        let Ok(held) = super::registrations(tx, &task) else {
+            continue;
+        };
+        for registration in held {
+            if registration.peer
+                && registration.live
+                && registration.source_id == source
+                && is_creator_follow(tx, agent, &registration)?
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
