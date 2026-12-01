@@ -13,6 +13,7 @@
 //!
 //! It runs on its own thread: the runtime it watches may be what stopped advancing.
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -216,11 +217,21 @@ fn watch(
                     token_lifetime_ms: u64::try_from(token_lifetime.as_millis())
                         .unwrap_or(u64::MAX),
                 };
-                let marker = config.private_runtime_state_root().join(MARKER_FILE);
-                match supervised_recovery(supervision, |supervisor| {
-                    try_hot_reload(supervisor, &reason, &marker)
-                }) {
-                    Some(supervisor) => {
+                let record = RestartRecord::new(
+                    config.private_runtime_state_root().join(MARKER_FILE),
+                    &reason,
+                );
+                let same_hold = || {
+                    crate::runtime::app_lock::current_holder()
+                        .is_some_and(|current| current.id == holder.id)
+                };
+                match supervised_recovery(supervision, same_hold, &record, try_hot_reload) {
+                    WedgeEnd::HoldEnded => crate::logging::warn_with_fields(
+                        "kernel.wedge_watchdog",
+                        "the operation that held the kernel finished during recovery; the kernel stays up",
+                        serde_json::json!({ "holder_operation": holder.operation }),
+                    ),
+                    WedgeEnd::Exit(supervisor) => {
                         crate::logging::error_with_fields(
                             "kernel.wedge_watchdog",
                             "the kernel exits so its supervisor starts it again",
@@ -228,7 +239,7 @@ fn watch(
                         );
                         std::process::exit(1);
                     }
-                    None => {
+                    WedgeEnd::Unsupervised => {
                         degraded = true;
                         crate::logging::error_with_fields(
                             "kernel.wedge_watchdog",
@@ -276,21 +287,48 @@ fn degraded_body(reason: &Reason) -> String {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WedgeEnd {
+    /// A supervisor would start the kernel again and the same hold still stands: exit.
+    Exit(String),
+    /// Nothing would start the kernel again: it stays up, degraded.
+    Unsupervised,
+    /// The hold ended while recovery ran (each supervisor lookup may take a while): stay up.
+    HoldEnded,
+}
+
 /// A wedge's way out: with a supervisor, one hot reload, then the supervisor that would start the
 /// kernel again, asked once more right before the exit (a unit may have stopped restarting since).
-/// `None` keeps the kernel up, degraded.
+/// Before the reload and before the exit, the same hold must still stand. The restart reason is
+/// saved before the reload (a reload that succeeds is a restart the owner is told about too) and
+/// discarded whenever the kernel stays up.
 fn supervised_recovery(
     supervision: impl Fn() -> Option<String>,
+    same_hold: impl Fn() -> bool,
+    record: &RestartRecord,
     reload: impl FnOnce(&str),
-) -> Option<String> {
-    reload(&supervision()?);
-    supervision()
+) -> WedgeEnd {
+    let Some(supervisor) = supervision() else {
+        return WedgeEnd::Unsupervised;
+    };
+    if !same_hold() {
+        return WedgeEnd::HoldEnded;
+    }
+    record.write();
+    reload(&supervisor);
+    let end = match supervision() {
+        None => WedgeEnd::Unsupervised,
+        Some(_) if !same_hold() => WedgeEnd::HoldEnded,
+        Some(supervisor) => WedgeEnd::Exit(supervisor),
+    };
+    if !matches!(end, WedgeEnd::Exit(_)) {
+        record.discard();
+    }
+    end
 }
 
 /// One try of the product's hot reload; returns when it did not replace the kernel.
-/// The reason is saved first: a reload that succeeds is a restart the owner is told about too.
-fn try_hot_reload(supervisor: &str, reason: &Reason, marker: &Path) {
-    write_marker_bounded(marker, reason);
+fn try_hot_reload(supervisor: &str) {
     crate::logging::warn_with_fields(
         "kernel.wedge_watchdog",
         "trying a hot reload of the kernel",
@@ -318,28 +356,81 @@ fn try_hot_reload(supervisor: &str, reason: &Reason, marker: &Path) {
     }
 }
 
-/// The marker tells the next start why. A stalled disk may be the wedge itself, so the write gets
-/// the stall threshold and no more: the restart matters more than its explanation.
-fn write_marker_bounded(marker: &Path, reason: &Reason) {
+/// The reason a self-restart leaves for the next start, tied to one recovery attempt. A stalled
+/// disk may be the wedge itself, so each file operation gets the stall threshold and no more: the
+/// restart matters more than its explanation. A discarded record is removed, and a write that lands
+/// after its wait removes itself, so a kernel that stayed up never reports a restart.
+struct RestartRecord {
+    path: PathBuf,
+    body: Vec<u8>,
+    discarded: Arc<AtomicBool>,
+}
+
+impl RestartRecord {
+    fn new(path: PathBuf, reason: &Reason) -> Self {
+        Self {
+            path,
+            body: serde_json::to_vec(reason).unwrap_or_default(),
+            discarded: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn write(&self) {
+        let (path, body, discarded) = (
+            self.path.clone(),
+            self.body.clone(),
+            Arc::clone(&self.discarded),
+        );
+        bounded_file_op("the restart reason could not be saved", move || {
+            write_unless_discarded(&path, &body, &discarded)
+        });
+    }
+
+    fn discard(&self) {
+        self.discarded.store(true, Ordering::SeqCst);
+        let path = self.path.clone();
+        bounded_file_op("a stale restart reason could not be removed", move || {
+            remove_if_present(&path)
+        });
+    }
+}
+
+fn write_unless_discarded(path: &Path, body: &[u8], discarded: &AtomicBool) -> std::io::Result<()> {
+    std::fs::write(path, body)?;
+    if discarded.load(Ordering::SeqCst) {
+        remove_if_present(path)?;
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn bounded_file_op(
+    failure: &'static str,
+    op: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) {
     let (done, finished) = std::sync::mpsc::channel();
-    let path = marker.to_path_buf();
-    let body = serde_json::to_vec(reason).unwrap_or_default();
     let _ = std::thread::Builder::new()
         .name("chariox-wedge-marker".into())
         .spawn(move || {
-            let _ = done.send(std::fs::write(path, body));
+            let _ = done.send(op());
         });
     match finished.recv_timeout(crate::runtime::stall_watchdog::STALL_THRESHOLD) {
         Ok(Ok(())) => {}
         Ok(Err(error)) => crate::logging::warn_with_fields(
             "kernel.wedge_watchdog",
-            "the restart reason could not be saved",
+            failure,
             serde_json::json!({ "error": error.to_string() }),
         ),
         Err(_) => crate::logging::warn_with_fields(
             "kernel.wedge_watchdog",
-            "the restart reason could not be saved in time",
-            serde_json::json!({}),
+            failure,
+            serde_json::json!({ "error": "no answer within the stall threshold" }),
         ),
     }
 }
@@ -446,6 +537,7 @@ mod tests {
 
     fn holder(held_ms: u64) -> AppLockHolder {
         AppLockHolder {
+            id: 1,
             operation: "renewal save",
             thread: "tokio-rt-worker".into(),
             held: Duration::from_millis(held_ms),
@@ -546,31 +638,106 @@ mod tests {
         }
     }
 
+    fn record(dir: &tempfile::TempDir) -> RestartRecord {
+        RestartRecord::new(
+            dir.path().join(MARKER_FILE),
+            &Reason {
+                holder_operation: "renewal save".into(),
+                held_ms: 310_000,
+                token_lifetime_ms: 300_000,
+            },
+        )
+    }
+
     #[test]
-    fn a_unit_that_stops_restarting_during_the_reload_keeps_the_kernel_up() {
+    fn a_unit_that_stops_restarting_during_the_reload_keeps_the_kernel_up_and_reports_no_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = record(&dir);
         let mut reloaded = None;
-        let exit = supervised_recovery(answers(&[Some("chariox.service"), None]), |unit| {
-            reloaded = Some(unit.to_owned())
-        });
+        let end = supervised_recovery(
+            answers(&[Some("chariox.service"), None]),
+            || true,
+            &attempt,
+            |unit| {
+                assert!(
+                    dir.path().join(MARKER_FILE).exists(),
+                    "saved before the reload"
+                );
+                reloaded = Some(unit.to_owned())
+            },
+        );
         assert_eq!(reloaded.as_deref(), Some("chariox.service"));
         assert_eq!(
-            exit, None,
+            end,
+            WedgeEnd::Unsupervised,
             "no exit once nothing would start the kernel again"
+        );
+        assert!(
+            take_marker(&dir.path().join(MARKER_FILE)).is_none(),
+            "a later normal start reports no self-restart"
         );
     }
 
     #[test]
-    fn a_failed_lookup_does_not_disable_recovery_for_later_wedges() {
-        let first = answers(&[None]);
-        let mut reloads = 0;
-        assert_eq!(supervised_recovery(&first, |_| reloads += 1), None);
-        assert_eq!(reloads, 0, "unsupervised: no reload, the kernel stays up");
-        let later = answers(&[Some("chariox.service"), Some("chariox.service")]);
-        assert_eq!(
-            supervised_recovery(&later, |_| reloads += 1).as_deref(),
-            Some("chariox.service")
+    fn a_hold_that_ends_while_the_second_lookup_runs_keeps_the_kernel_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = AtomicBool::new(true);
+        let lookups = std::sync::atomic::AtomicUsize::new(0);
+        let end = supervised_recovery(
+            || {
+                if lookups.fetch_add(1, Ordering::SeqCst) == 1 {
+                    held.store(false, Ordering::SeqCst);
+                }
+                Some("chariox.service".to_owned())
+            },
+            || held.load(Ordering::SeqCst),
+            &record(&dir),
+            |_| {},
         );
+        assert_eq!(end, WedgeEnd::HoldEnded, "no exit once the hold ended");
+        assert!(take_marker(&dir.path().join(MARKER_FILE)).is_none());
+    }
+
+    #[test]
+    fn a_hold_that_ended_before_the_reload_is_not_reloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reloads = 0;
+        let end = supervised_recovery(
+            answers(&[Some("chariox.service")]),
+            || false,
+            &record(&dir),
+            |_| reloads += 1,
+        );
+        assert_eq!((end, reloads), (WedgeEnd::HoldEnded, 0));
+        assert!(!dir.path().join(MARKER_FILE).exists());
+    }
+
+    #[test]
+    fn a_failed_lookup_does_not_disable_recovery_for_later_wedges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reloads = 0;
+        let first = supervised_recovery(answers(&[None]), || true, &record(&dir), |_| reloads += 1);
+        assert_eq!((first, reloads), (WedgeEnd::Unsupervised, 0));
+        let later = supervised_recovery(
+            answers(&[Some("chariox.service"), Some("chariox.service")]),
+            || true,
+            &record(&dir),
+            |_| reloads += 1,
+        );
+        assert_eq!(later, WedgeEnd::Exit("chariox.service".into()));
         assert_eq!(reloads, 1);
+        assert!(
+            take_marker(&dir.path().join(MARKER_FILE)).is_some(),
+            "an exit keeps its reason"
+        );
+    }
+
+    #[test]
+    fn a_restart_reason_written_after_its_discard_removes_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MARKER_FILE);
+        write_unless_discarded(&path, b"{}", &AtomicBool::new(true)).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

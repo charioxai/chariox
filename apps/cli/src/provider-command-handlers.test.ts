@@ -1026,7 +1026,11 @@ test("logout of a shared login says it only removed this machine's copy and --ev
   await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider logout codex copy", value: "logout codex copy" })
   assert.match(notices[0] ?? "", /logged out on this machine only; other machines keep their copy/)
   await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider logout codex copy --everywhere", value: "logout codex copy --everywhere" })
-  assert.doesNotMatch(notices[1] ?? "", /this machine only/)
+  const everywhere = notices[1]
+  assert.equal(notices.length, 2)
+  assert.ok(everywhere, "the --everywhere logout confirms")
+  assert.match(everywhere, / logged out$/)
+  assert.doesNotMatch(everywhere, /this machine only/)
   assert.deepEqual(requests, [
     { provider: "codex", accountProfile: "opaque-copy-id", endEverywhere: false },
     { provider: "codex", accountProfile: "opaque-copy-id", endEverywhere: true },

@@ -82,6 +82,8 @@ static HOLDER: HolderSlot = HolderSlot::new();
 /// The app lock's current holder, as seen by a watchdog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AppLockHolder {
+    /// One continuous hold: a new acquisition gets a new id.
+    pub(crate) id: u64,
     /// The function that runs under the lock (its closure's type name).
     pub(crate) operation: &'static str,
     pub(crate) thread: String,
@@ -123,6 +125,7 @@ impl HolderSlot {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|holder| AppLockHolder {
+                id: holder.id,
                 operation: holder.operation,
                 thread: holder.thread.clone(),
                 held: holder.since.elapsed(),
