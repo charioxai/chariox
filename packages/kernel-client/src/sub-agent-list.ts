@@ -27,8 +27,9 @@ export type SubAgentPanel = Omit<SubAgentRow, "children">
 export interface SubAgentStripe {
   readonly text: string
   readonly needsYou: boolean
-  /** The sub-agents in a turn now, with the Room each runs in when it is not the room agent's: what the stripe's × stops. */
-  readonly running: readonly { readonly agentId: string; readonly roomId?: string }[]
+  /** The sub-agents in a turn now, each with that turn and the Room it runs in when it is not the room agent's: what the
+   * stripe's × stops, turn by turn. A child the kernel names no turn for has nothing the × could stop exactly. */
+  readonly running: readonly { readonly agentId: string; readonly promptId: string; readonly roomId?: string }[]
 }
 
 const wordOf = (node: AgentTreeNode): Exclude<SubAgentWord, "needs you"> => {
@@ -101,13 +102,23 @@ export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
   const text = parts.filter(([n]) => n > 0)
     .map(([n, word], index) => index === 0 ? `${n} ${n === 1 ? "sub-agent" : "sub-agents"} ${word === "needs you" && n > 1 ? "need you" : word}` : `${n} ${word}`)
     .join(" · ")
-  const running = tree.nodes.filter(node => wordOf(node) === "running")
-    .map(node => node.room_id ? { agentId: node.agent_id, roomId: node.room_id } : { agentId: node.agent_id })
+  const running = tree.nodes.flatMap(node => wordOf(node) === "running" && node.active_prompt_id
+    ? [{ agentId: node.agent_id, promptId: node.active_prompt_id, ...node.room_id ? { roomId: node.room_id } : {} }] : [])
   return { text, needsYou: needsYou > 0, running }
 }
 
-/** The stripe's ×: one Stop per running sub-agent, the same `CancelActivePrompt` a Stop of that agent sends, each in
- * the Room the sub-agent runs in. The kernel checks each against the owner as for any Stop. */
-export function cancelRunningSubAgentsRequests(stripe: SubAgentStripe, sessionId: string, attachmentId: string) {
-  return stripe.running.map(node => cancelActivePromptRequest(node.roomId ?? sessionId, attachmentId, node.agentId))
+/** The stripe's ×: one Stop per counted turn, the same `CancelActivePrompt` a Stop of that agent sends, fenced on that turn
+ * (`expected_prompt_id`): a turn that ended before the click never cancels its successor or the sub-agent's parked work.
+ * Each Stop goes through an attachment of the Room the sub-agent runs in; `attachmentFor` gives the caller's attachment of
+ * a Room, and a sub-agent in a Room the caller is not attached to is returned in `unreachable`, never sent another Room's. */
+export function cancelRunningSubAgentsRequests(stripe: SubAgentStripe, sessionId: string, attachmentFor: (roomId: string) => string | null) {
+  const requests: ReturnType<typeof cancelActivePromptRequest>[] = []
+  const unreachable: string[] = []
+  for (const node of stripe.running) {
+    const room = node.roomId ?? sessionId
+    const attachment = attachmentFor(room)
+    if (attachment) requests.push(cancelActivePromptRequest(room, attachment, node.agentId, node.promptId))
+    else unreachable.push(node.agentId)
+  }
+  return { requests, unreachable }
 }

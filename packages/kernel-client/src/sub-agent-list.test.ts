@@ -30,10 +30,10 @@ test("AO-UI-01 one agent running reads singular, six over three depths read plai
 
 test("AO-UI-01 needs you leads, then running, waiting and done; plural of need", () => {
   const mixed = tree([
-    node("a1", null, "running"), node("a2", null, "running"), node("a3", null, "waiting", { needs_user: true }),
+    node("a1", null, "running", { active_prompt_id: "p1" }), node("a2", null, "running", { active_prompt_id: "p2" }), node("a3", null, "waiting", { needs_user: true }),
     node("a4", null, "waiting"), node("a5", null, "ended"), node("a6", null, "idle"),
   ])
-  assert.deepEqual(subAgentStripe(mixed), { text: "1 sub-agent needs you · 2 running · 1 waiting · 2 done", needsYou: true, running: [{ agentId: "a1" }, { agentId: "a2" }] })
+  assert.deepEqual(subAgentStripe(mixed), { text: "1 sub-agent needs you · 2 running · 1 waiting · 2 done", needsYou: true, running: [{ agentId: "a1", promptId: "p1" }, { agentId: "a2", promptId: "p2" }] })
   const two = tree([node("a1", null, "waiting", { needs_user: true }), node("a2", null, "waiting", { needs_user: true })])
   assert.equal(subAgentStripe(two)!.text, "2 sub-agents need you")
   assert.equal(subAgentStripe(tree([node("a1", null, "ended"), node("a2", null, "error"), node("a3", null, "idle")]))!.text, "3 sub-agents done")
@@ -99,16 +99,23 @@ test("row 524 rows and panels carry the wait status; an idle node is idle, a nee
   assert.deepEqual(flat(subAgentPanels(t, now)).slice(1), ["a2:waiting", "a3:idle", "a4:stalled: no provider activity for 15 min"])
 })
 
-test("row 816: the stripe's × stops every running sub-agent through Stop, each in its own Room, and nothing else", () => {
+// Review 1868 P1 #1/#2: each Stop goes through an attachment of the sub-agent's own Room (the kernel refuses another Room's)
+// and names the turn the row counted, so a settled turn never cancels a successor or parked work.
+test("row 816: the stripe's × stops exactly the counted turns, each through its own Room's attachment", () => {
   const t = tree([
-    node("a1", null, "running"), node("a2", null, "starting", { room_id: "other-room" }), node("a3", null, "waiting"),
-    node("a4", null, "waiting", { needs_user: true }), node("a5", null, "ended"),
+    node("a1", null, "running", { active_prompt_id: "p1" }), node("a2", null, "starting", { room_id: "other-room", active_prompt_id: "p2" }),
+    node("a3", null, "waiting"), node("a4", null, "waiting", { needs_user: true }), node("a5", null, "ended"),
+    node("a6", null, "running", { room_id: "unattached-room", active_prompt_id: "p6" }),
   ])
   const stripe = subAgentStripe(t)!
-  assert.equal(stripe.text, "1 sub-agent needs you · 2 running · 1 waiting · 1 done")
-  assert.deepEqual(cancelRunningSubAgentsRequests(stripe, "room", "terminal"), [
-    { CancelActivePrompt: { session_id: "room", attachment_id: "terminal", target_agent_id: "a1" } },
-    { CancelActivePrompt: { session_id: "other-room", attachment_id: "terminal", target_agent_id: "a2" } },
-  ])
-  assert.deepEqual(cancelRunningSubAgentsRequests(subAgentStripe(tree([node("a1", null, "waiting")]))!, "room", "terminal"), [])
+  assert.equal(stripe.text, "1 sub-agent needs you · 3 running · 1 waiting · 1 done")
+  const attachments: Record<string, string> = { room: "terminal", "other-room": "other-terminal" }
+  assert.deepEqual(cancelRunningSubAgentsRequests(stripe, "room", room => attachments[room] ?? null), {
+    requests: [
+      { CancelActivePrompt: { session_id: "room", attachment_id: "terminal", target_agent_id: "a1", expected_prompt_id: "p1" } },
+      { CancelActivePrompt: { session_id: "other-room", attachment_id: "other-terminal", target_agent_id: "a2", expected_prompt_id: "p2" } },
+    ],
+    unreachable: ["a6"],
+  })
+  assert.deepEqual(cancelRunningSubAgentsRequests(subAgentStripe(tree([node("a1", null, "waiting")]))!, "room", () => "terminal"), { requests: [], unreachable: [] })
 })

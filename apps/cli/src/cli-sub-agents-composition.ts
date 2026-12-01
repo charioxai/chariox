@@ -84,10 +84,12 @@ export function createCliSubAgentsComposition(deps: {
           const attachment = deps.attachmentId()
           if (!deps.attached() || !attachment) return
           // The Room is read at the click, so a stripe drawn before the person left cannot stop another Room's agents.
-          void Promise.all(cancelRunningSubAgentsRequests(stripe, deps.session().id, attachment).map(async request => {
+          const room = deps.session().id
+          const { requests, unreachable } = cancelRunningSubAgentsRequests(stripe, room, id => id === room ? attachment : null)
+          void Promise.all(requests.map(async request => {
             const reply = await deps.client.send<Record<string, unknown>>(request)
             if (!("PromptCancelled" in reply) && !("NothingToStop" in reply)) throw Error("The kernel did not confirm the Stop.")
-          })).catch(deps.failed)
+          })).then(() => { if (unreachable.length) throw Error(`Open the Room of ${unreachable.join(", ")} to stop it.`) }).catch(deps.failed)
         },
       }
     },
