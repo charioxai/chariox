@@ -437,7 +437,8 @@ pub(crate) fn kernel_event_trace_payload(event_id: u64, event: &KernelEvent) -> 
         }),
         KernelEvent::AgentTaskUpdated { session_id, task } => serde_json::json!({
             "event_id": event_id, "event": "agent_work_updated", "session_id": session_id,
-            "work_id": task.task_id, "revision": task.revision, "state": task.state,
+            "work_id": task.task_id, "revision": task.revision,
+            "state": crate::durable_state::agent_lifecycle::work_state(&task.state),
         }),
         KernelEvent::AgentActivityChanged {
             session_id,

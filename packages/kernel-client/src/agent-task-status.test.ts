@@ -13,7 +13,7 @@ function task(state: AgentTaskExecution["state"]): AgentTaskExecution {
     last_progress_at_ms: 0, correction_used: false, pending_prompt_id: null }
 }
 test("rejected dispatch does not remain outstanding in the footer", () => {
-  const done = task("done")
+  const done = task("completed")
   done.wait = null
   done.obligations[0]!.status = "failed"
   done.obligations[0]!.dispatch_state = "rejected"
@@ -23,7 +23,7 @@ test("rejected dispatch does not remain outstanding in the footer", () => {
   assert.equal(agentTaskStatus({ agent_work: [done] }, "agent")!.label, "WORKING (1 obligations)")
 })
 test("completed refusal goal has zero outstanding obligations", () => {
-  const done = { ...task("done"), wait: null, goal: { id: "goal:done", objective: "report the refusal", paused: false,
+  const done = { ...task("completed"), wait: null, goal: { id: "goal:done", objective: "report the refusal", paused: false,
     active_elapsed_ms: 1, waiting_elapsed_ms: 0, state_since_ms: 1, check_in_minutes: 10,
     next_check_in_ms: null, check_count: 1, evaluation: null } } as unknown as AgentTaskExecution
   done.obligations[0]!.status = "failed"
@@ -31,7 +31,7 @@ test("completed refusal goal has zero outstanding obligations", () => {
   assert.match(sessionAgentTaskStatus({ agent_work: [done] } as RuntimeSession, "agent", 1)!.label, /0 obligations/)
 })
 test("MP-08/MP-10/MP-11 A02 newer done cannot hide older waiting task", () => {
-  const session = { agent_work: [task("waiting"), { ...task("done"), obligations: [] }] } as RuntimeSession
+  const session = { agent_work: [task("waiting"), { ...task("completed"), obligations: [] }] } as RuntimeSession
   assert.match(sessionAgentTaskStatus(session, "agent")!.label, /^WAITING ON delegate result UNTIL .*\(1 obligations\)$/)
 })
 test("MP-08/MP-10/MP-11 A02 blocked takes priority and retained obligations remain visible", () => {
@@ -74,7 +74,7 @@ test("MP-08/MP-09/MP-10/MP-11 G13 deadline countdown advances without settling t
   assert.match(sessionFocusedStatusBadge({ ...options, nowMs: 60001 }).label, /WAITING due now UNTIL /)
 })
 // MP-08 / MP-09 / MP-10 / MP-11 #971 R3: current ordinary work wins over history.
-for (const terminal of ["done", "cancelled"] as const) {
+for (const terminal of ["completed", "cancelled"] as const) {
   for (const current of ["working", "blocked"] as const) {
     test(`terminal ${terminal} Goal cannot hide current ${current} ordinary task`, () => {
       const history = { ...task(terminal), obligations: [], goal: { id:"goal:history", objective:"old", paused:false, active_elapsed_ms:0, waiting_elapsed_ms:0, state_since_ms:0, check_in_minutes:10, next_check_in_ms:null, check_count:1, evaluation:null } } as unknown as AgentTaskExecution
@@ -104,4 +104,11 @@ test("cancelled work reads CANCELLED, never DONE", () => {
   const cancelled = { ...task("cancelled"), obligations: [], wait: null }
   assert.equal(agentTaskStatus({ agent_work: [cancelled] }, "agent")!.label, "CANCELLED")
   assert.equal(agentTaskStatus({ agent_work: [{ ...cancelled, state: "blocked", reason: "needs a key" }] }, "agent")!.label, "BLOCKED: needs a key")
+})
+
+// Row 816: the kernel says finished work is completed (never done to an agent); the person's pane keeps DONE.
+test("completed work shows DONE to the person and is no unfinished work", () => {
+  const completed = { ...task("completed"), obligations: [], wait: null }
+  assert.equal(agentTaskStatus({ agent_work: [completed] }, "agent")!.label, "DONE")
+  assert.equal(agentTaskStatus({ agent_work: [{ ...completed, state: "done" } as never] }, "agent"), null, "the old word is not a state")
 })

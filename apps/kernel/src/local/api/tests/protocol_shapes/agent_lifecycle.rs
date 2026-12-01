@@ -374,3 +374,57 @@ fn wakes_and_inbox_events_name_their_work_work_id() {
         })
     );
 }
+
+/// Row 816: nothing an agent or a client reads says "done": finished work reads `completed` in the Room's work,
+/// in `session work`, in a work reply, in an inbox event and in an outside event; the store keeps `done`.
+#[test]
+fn finished_work_reads_completed_and_the_store_keeps_done() {
+    let stored = serde_json::json!({"task_id":"w","room_id":"room","owner_user_id":"owner","agent_id":"agent","prompt_id":"w","provider_run_id":null,"revision":3,"blocked_revision":0,"state":"done","reason":"","obligations":[],"wait":null,"last_progress_at_ms":1,"correction_used":false,"pending_prompt_id":null});
+    let task: AgentTaskExecution = serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(task.state, ExecutionState::Done);
+    assert_eq!(serde_json::to_value(&task).unwrap(), stored);
+    let mut session = room_session();
+    session.set_agent_tasks(vec![task.clone()]);
+    assert_eq!(
+        serde_json::to_value(&session).unwrap()["agent_work"][0]["state"],
+        "completed"
+    );
+    let finished = serde_json::to_value(LocalDaemonResponse::FinishedRoomWork {
+        work: vec![AgentWork(task.clone())],
+        next_before: None,
+    })
+    .unwrap();
+    assert_eq!(
+        finished["FinishedRoomWork"]["work"][0]["state"],
+        "completed"
+    );
+    let read: LocalDaemonResponse = serde_json::from_value(finished).unwrap();
+    let LocalDaemonResponse::FinishedRoomWork { work, .. } = read else {
+        panic!()
+    };
+    assert_eq!(work[0].0.state, ExecutionState::Done);
+    let updated = serde_json::to_value(LocalDaemonResponse::AgentTaskUpdated {
+        session_id: "room".into(),
+        task: Box::new(task),
+    })
+    .unwrap();
+    assert_eq!(updated["AgentWorkUpdated"]["work"]["state"], "completed");
+    let payload = crate::durable_state::agent_lifecycle::work_payload(serde_json::json!({
+        "task_state": "done", "value": {"task_state": "done"}, "refs": {"task_id": "w"},
+    }));
+    assert_eq!(
+        payload,
+        serde_json::json!({"work_state": "completed", "value": {"work_state": "completed"}, "refs": {"work_id": "w"}})
+    );
+    let outside = crate::local::OutsideEventValue::Agent {
+        run_state: None,
+        task_state: Some(ExecutionState::Done),
+        reason: None,
+        prompt_id: None,
+        turn_id: None,
+        outcome: None,
+    };
+    let wire = serde_json::to_value(&outside).unwrap();
+    assert_eq!(wire["value"]["work_state"], "completed");
+    assert!(!wire.to_string().contains("done"));
+}

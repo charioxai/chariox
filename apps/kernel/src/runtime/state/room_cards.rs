@@ -310,7 +310,7 @@ impl KernelRuntimeState {
             .agent_tasks(Some(target.id()), None)?;
         let agents = target.agents().iter().filter(|agent| agent.parent_agent_id().is_none() && agent.visible_in_freeform()).map(|agent| {
             let task = tasks.iter().filter(|task| task.agent_id == agent.id()).max_by_key(|task| task.last_progress_at_ms)
-                .map(|task| serde_json::json!({"work_id":task.task_id,"prompt_id":task.prompt_id,"state":task.state}));
+                .map(|task| serde_json::json!({"work_id":task.task_id,"prompt_id":task.prompt_id,"state":crate::durable_state::agent_lifecycle::work_state(&task.state)}));
             serde_json::json!({
                 "id":agent.id(),"agent_ref":agent.agent_ref(),"alias":agent.alias(),
                 "state":agent.state(),"is_processing":agent.is_processing(),

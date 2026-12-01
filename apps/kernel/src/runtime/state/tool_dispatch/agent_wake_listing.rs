@@ -183,7 +183,7 @@ pub(super) fn wait_row(task: &AgentTaskExecution) -> Value {
     json!({
         "work_id": task.task_id,
         "prompt_id": task.prompt_id,
-        "state": task.state,
+        "state": crate::durable_state::agent_lifecycle::work_state(&task.state),
         "reason": task.reason,
         "registration_ids": task.wait.as_ref().map(|w| &w.registration_ids),
         "deadline_ms": task.wait.as_ref().and_then(|w| w.deadline_ms),

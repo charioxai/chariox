@@ -179,7 +179,8 @@ pub(super) fn task_listing_row(
         row["obligations_omitted"] = json!(obligations);
         if row.to_string().len() + 3 > budget {
             row = json!({
-                "work_id": task.task_id, "agent_id": task.agent_id, "state": task.state,
+                "work_id": task.task_id, "agent_id": task.agent_id,
+                "state": ledger::work_state(&task.state),
                 "obligations": [], "obligations_omitted": obligations, "details_omitted": true,
             });
         }

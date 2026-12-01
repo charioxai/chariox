@@ -471,7 +471,8 @@ export type AgentTaskExecution = {
   /** Local 1023 (row 816): the work is named `work_id` on the wire; the kernel's store keeps `task_id`. */
   work_id: string; room_id: string; owner_user_id: string; agent_id: string; prompt_id: string
   provider_run_id: string | null; revision: number; blocked_revision: number
-  state: "working" | "waiting" | "blocked" | "done" | "cancelled"
+  /** Local 1023 (row 816): finished work is `completed`. */
+  state: "working" | "waiting" | "blocked" | "completed" | "cancelled"
   reason: string
   obligations: { id: string; kind: string; resource_id: string | null; completion_work_id: string | null; status: string; dispatch_state: string }[]
   wait: { registration_ids: string[]; deadline_ms: number | null; started_at_ms: number; inbox_cursor: number; long_wait_notified: boolean; last_checked_at_ms: number } | null

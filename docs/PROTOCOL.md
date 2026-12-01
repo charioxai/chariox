@@ -6268,7 +6268,10 @@ additive; no client minimum is raised, and an old client simply ignores them.
   `summary`, proof of life (`verified_at_ms`), `next_due_ms`, and the receipts of the
   last occurrence (`last_fired_at_ms`, `last_delivery`, `last_delivered_at_ms`,
   `last_acknowledged_at_ms`). A client shows them and never decides them. Each row,
-  like each `agent_work` row, names its work `work_id` (local 1023).
+  like each `agent_work` row, names its work `work_id` (local 1023). A work row's `state` is
+  `working`, `waiting`, `blocked`, `completed` or `cancelled` (local 1023: finished work is
+  `completed`, never `done`, wherever an agent or a client reads it; an outside event says
+  `work_state` and `refs.work_id`).
 - Both lists follow agent trace visibility: a caller who cannot see an agent's
   trace does not receive its tasks or wakes. Empty lists are omitted.
 - Kernel event `agent_work_updated` (`session_id`, `work`; `agent_task_updated` before local 1023) carries one changed

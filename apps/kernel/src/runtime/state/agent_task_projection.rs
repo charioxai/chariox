@@ -196,7 +196,7 @@ pub(super) fn task_status_notice(task: &AgentTaskExecution, name: &str) -> Strin
     let state = match task.state {
         ExecutionState::Working => "Working",
         ExecutionState::Waiting => "Waiting",
-        ExecutionState::Done => "Done",
+        ExecutionState::Done => "completed",
         ExecutionState::Blocked => "Needs your help",
         ExecutionState::Cancelled => "Stopped",
     };
@@ -425,7 +425,10 @@ mod tests {
             "Researcher: Working."
         );
         task.state = ExecutionState::Done;
-        assert_eq!(task_status_notice(&task, "Researcher"), "Researcher: Done.");
+        assert_eq!(
+            task_status_notice(&task, "Researcher"),
+            "Researcher: completed."
+        );
     }
     #[test]
     fn correction_with_no_open_obligation_asks_only_for_the_final_answer() {

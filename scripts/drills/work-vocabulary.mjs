@@ -2,7 +2,8 @@
 // provider: the Room snapshot carries `agent_work`, the agent tools take `work_id` and answer the renamed keys, the shared
 // shell's `session work` and `stop work` reach the kernel, every work entry an agent or `session work` reads is named
 // `work_id` (never `task_id`, never under `tasks`), and the cancelled agent reads `work_cancelled`. The Room snapshot's
-// work and wakes, a timer's inbox event and a sub-agent's child_finished event say work_id too, never a task key.
+// work and wakes, a timer's inbox event and a sub-agent's child_finished event say work_id too, never a task key; finished
+// work and its Room notice say completed, never done.
 // Usage: node scripts/drills/work-vocabulary.mjs <kernel binary> <expected host> <private state parent> [evidence dir]
 // Run on a dedicated test host with the shared kernel client built.
 import assert from 'node:assert/strict'
@@ -225,6 +226,28 @@ try {
   assert.deepEqual(taskKeys(finishedChild.payload), [], 'child_finished names the work child_work_id, never a task key')
   shown.child = finishedChild
   console.log('W6 PASS: the room agent reads child_finished with child_work_id and no task key.')
+
+  // The room agent's turn completes: its finished work reads completed, never done, and so does its Room notice.
+  await rpc({ FocusAgent: { session_id: room, agent_id: agent.id } })
+  await rpc({ CompletePrompt: { session_id: room } })
+  const completed = await until(async () => {
+    const snapshot = (await rpc({ GetSessionState: { session_id: room } })).SessionState
+    return (snapshot.session.agent_work ?? []).find(w => w.work_id === next.work_id && w.state !== 'working')
+  }, 'the finished work in the Room snapshot')
+  assert.equal(completed.state, 'completed', JSON.stringify(completed))
+  const finishedWork = await shell(context, 'session work')
+  const finishedPage = JSON.parse(finishedWork.message)
+  assert.equal(finishedPage.work.find(w => w.work_id === next.work_id)?.state, 'completed', finishedWork.message)
+  assert.doesNotMatch(finishedWork.message, /"done"/, 'session work never says done')
+  let outline = null
+  const roomNotice = await until(async () => {
+    outline = await rpc(requests.getSessionHistoryOutlineRequest(room, [agent.id], 8, null, true))
+    const text = JSON.stringify(outline)
+    return text.includes(': completed.') && text
+  }, 'the Room notice that the work completed').catch(error => { throw Error(`${error.message}: ${JSON.stringify(outline).slice(-1500)}`) })
+  assert.doesNotMatch(roomNotice, /: Done\./, 'the Room notice never says Done')
+  shown.completed = { work: completed, notice: roomNotice.match(/[^"]*: completed\./)?.[0] }
+  console.log('W7 PASS: finished work reads completed in the Room snapshot and session work, and the Room notice says completed, never done.')
   if (evidence) {
     await mkdir(evidence, { recursive: true })
     await writeFile(join(evidence, 'cli-session-work-stop-work.txt'), transcript.join('\n'))
@@ -235,6 +258,7 @@ try {
       '', '3) Its inbox event as the agent reads it (chariox.events.inbox):', JSON.stringify(shown.timer, null, 1),
       '', '4) child_finished in the room agent\'s inbox after its sub-agent was stopped (chariox.events.inbox):', JSON.stringify(shown.child, null, 1),
       '', '5) Session work (shared shell):', transcript.join('\n'),
+      '', '6) Finished work (Room snapshot) and its Room notice:', JSON.stringify(shown.completed, null, 1),
     ].join('\n') + '\n')
   }
 } finally {

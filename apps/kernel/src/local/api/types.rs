@@ -722,4 +722,6 @@ pub use workspace::*;
 /// Stored rows and events keep `task_id`. An `AgentTreeNode` names the prompt it runs now (`active_prompt_id`).
 /// `CancelAgentTask {task_id}` is `CancelAgentWork {work_id}`, `CancelAgentWait` takes `work_id`, and the reply and kernel
 /// event `AgentTaskUpdated {task}` / `agent_task_updated` are `AgentWorkUpdated {work}` / `agent_work_updated`.
+/// Finished work reads `completed` (never `done`) in every work row, inbox event and outside event (`work_state`,
+/// `refs.work_id`); the store keeps `done`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;

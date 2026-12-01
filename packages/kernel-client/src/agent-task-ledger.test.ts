@@ -49,7 +49,7 @@ test("a waiting task shows its deadline and next wake; working and finished task
   assert.equal(status?.deadline_ms, DEADLINE)
   assert.match(status!.label, /^WAITING ON build UNTIL 2026-10-19T12:30:15.000Z · NEXT WAKE tick AT /)
   assert.equal(sessionAgentLedgerStatus(session({ agent_work: [task()] }), "a1"), null)
-  assert.equal(sessionAgentLedgerStatus(session({ agent_work: [task({ state: "done" }), task({ work_id: "t2", state: "cancelled" })] }), "a1"), null)
+  assert.equal(sessionAgentLedgerStatus(session({ agent_work: [task({ state: "completed" }), task({ work_id: "t2", state: "cancelled" })] }), "a1"), null)
   assert.equal(sessionAgentLedgerStatus(session({ agent_work: [waiting] }), "other"), null)
 })
 
@@ -81,7 +81,7 @@ test("the pane badge shows the wait with a static clock and otherwise stays the 
   const agent = { id: "a1", state: "Idle" } as never
   const badge = (value: RuntimeSession) => sessionAgentPaneStatusBadgeForSession({ session: value, agent, activeLabel: null })
   assert.equal(badge(waitingSession).label, "WAITING UNTIL 12:30:15Z")
-  assert.equal(badge(session({ agent_work: [task({ state: "done" })] })).label, "IDLE")
+  assert.equal(badge(session({ agent_work: [task({ state: "completed" })] })).label, "IDLE")
   assert.equal(badge(session()).label, "IDLE")
 })
 
@@ -151,7 +151,7 @@ test("a task update applies once by revision and only to known agents of its roo
   const base = session({ agent_work: [task()] })
   const updated = withAgentTaskUpdate(base, "room", task({ revision: 2, state: "waiting" }))
   assert.deepEqual(updated.agent_work?.map((item) => [item.work_id, item.revision]), [["t1", 2]])
-  assert.equal(withAgentTaskUpdate(updated, "room", task({ revision: 2, state: "done" })), updated)
+  assert.equal(withAgentTaskUpdate(updated, "room", task({ revision: 2, state: "completed" })), updated)
   assert.equal(withAgentTaskUpdate(base, "room", task({ agent_id: "stranger", revision: 9 })), base)
   assert.equal(withAgentTaskUpdate(base, "other", task({ room_id: "other", revision: 9 })), base)
   const added = withAgentTaskUpdate(base, "room", task({ work_id: "t2", revision: 1 }))

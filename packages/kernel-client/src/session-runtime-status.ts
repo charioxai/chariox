@@ -360,9 +360,9 @@ function promptStateHasActivePrompt(state: SessionAgentPromptStateLike | null | 
 function sessionAgentStatusTask(session: RuntimeSession | null | undefined, agentId: string): { task: AgentTaskExecution; open: number } | null {
   const tasks = (session?.agent_work ?? []).filter((task) => task.agent_id === agentId)
   if (!tasks.length) return null
-  const unfinished = tasks.filter((task) => task.state !== "done" && task.state !== "cancelled")
+  const unfinished = tasks.filter((task) => task.state !== "completed" && task.state !== "cancelled")
   const goals = tasks.filter((task) => task.goal)
-  const task = goals.find((task) => task.state !== "done" && task.state !== "cancelled")
+  const task = goals.find((task) => task.state !== "completed" && task.state !== "cancelled")
     ?? unfinished.find((task) => task.state === "blocked")
     ?? unfinished.find((task) => task.state === "working")
     ?? unfinished[0] ?? goals[goals.length - 1] ?? tasks[tasks.length - 1]!
@@ -398,7 +398,7 @@ export function sessionAgentLedgerStatus(session: RuntimeSession | null | undefi
   const selected = sessionAgentStatusTask(session, agentId)
   if (!selected) return null
   const { task, open } = selected
-  const plain = !task.goal && (task.state === "done" || task.state === "cancelled" || (task.state === "working" && open === 0))
+  const plain = !task.goal && (task.state === "completed" || task.state === "cancelled" || (task.state === "working" && open === 0))
   return plain ? null : sessionAgentTaskStatus(session, agentId, nowMs)
 }
 

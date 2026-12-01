@@ -184,7 +184,7 @@ impl KernelRuntimeOwnedState {
             return self.goal_continuation_context(&task);
         }
         let mut context = format!(
-            "<chariox-work-context>For chariox.events and chariox.jobs tools use work_id `{}` and origin_prompt_id `{prompt}`. Final answers are done candidates; finish tracked obligations or yield on live sources. If owner action is required call chariox.events.blocked. Message events request no courtesy reply unless explicitly opted in.</chariox-work-context>",
+            "<chariox-work-context>For chariox.events and chariox.jobs tools use work_id `{}` and origin_prompt_id `{prompt}`. Final answers are completion candidates; finish tracked obligations or yield on live sources. If owner action is required call chariox.events.blocked. Message events request no courtesy reply unless explicitly opted in.</chariox-work-context>",
             task.task_id
         );
         // Unrelated inbox receipts remain deferred during task-bound sudo work.

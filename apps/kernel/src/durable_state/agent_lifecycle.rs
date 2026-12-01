@@ -102,8 +102,9 @@ pub use types::{
 };
 mod wake_receipts;
 pub(crate) use types::{
-    unresolved_source_outcome, work_one, work_payload, work_row, work_rows, CancelInitiator,
-    InboxEvent, Operation, Outcome, Registration, UndeliveredDelegateEnd, WakeEnd,
+    unresolved_source_outcome, work_one, work_payload, work_row, work_rows, work_state,
+    work_state_wire, CancelInitiator, InboxEvent, Operation, Outcome, Registration,
+    UndeliveredDelegateEnd, WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
