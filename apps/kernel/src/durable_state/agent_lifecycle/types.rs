@@ -172,8 +172,9 @@ pub(crate) fn work_payload(mut payload: serde_json::Value) -> serde_json::Value 
             return;
         };
         rename_work_keys(fields);
-        // A child's answer and its turn's outcome (answered in another turn) are the kernel's too.
-        for key in ["answer", "outcome", "answered_in_turn"] {
+        // A source's public answer, a child's answer and its turn's outcome (answered in another turn) are the
+        // kernel's too.
+        for key in ["public_answer", "answer", "outcome", "answered_in_turn"] {
             if let Some(inner) = fields.get_mut(key) {
                 kernel_keys(inner);
             }

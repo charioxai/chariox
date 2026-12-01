@@ -356,6 +356,7 @@ fn wakes_and_inbox_events_name_their_work_work_id() {
         "child_agent_id": "child", "child_task_id": "work-2", "task_id": "work-1",
         "answer": {"task_id": "work-2", "excerpt": "ok"},
         "outcome": {"kind": "answered_in_turn", "answered_in_turn": {"task_id": "work-3"}},
+        "public_answer": {"task_id": "work-1", "end": "succeeded"},
         "detail": {"task_id": "from-the-source"},
     }));
     assert_eq!(
@@ -364,6 +365,7 @@ fn wakes_and_inbox_events_name_their_work_work_id() {
             "child_agent_id": "child", "child_work_id": "work-2", "work_id": "work-1",
             "answer": {"work_id": "work-2", "excerpt": "ok"},
             "outcome": {"kind": "answered_in_turn", "answered_in_turn": {"work_id": "work-3"}},
+            "public_answer": {"work_id": "work-1", "end": "succeeded"},
             "detail": {"task_id": "from-the-source"},
         })
     );

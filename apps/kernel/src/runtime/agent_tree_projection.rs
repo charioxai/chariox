@@ -565,7 +565,7 @@ mod tests {
             "waits" => Some(liveness_json(serde_json::json!({
                 "waiting_on": {"kind": "timer", "detail": "check review", "since_ms": 5, "due_at_ms": 99},
                 "waiting_events": [{"id": "w", "kind": "timer", "label": "timer check review", "since_ms": 5,
-                    "due_at_ms": 99, "task_id": "t", "wait_started_at_ms": 5}]
+                    "due_at_ms": 99, "work_id": "t", "wait_started_at_ms": 5}]
             }))),
             "stalled" => Some(liveness_json(serde_json::json!({
                 "last_activity_at_ms": 1000, "stalled": true,

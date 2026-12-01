@@ -4337,9 +4337,18 @@ fn a_cancellation_notice_stored_before_the_rename_stays_passive_after_a_reload()
     .unwrap();
     stored["kind"] = "task_cancelled".into();
     let db = rusqlite::Connection::open(f.root.join("state.sqlite")).unwrap();
+    // A stored row's payload names its own sequence, as the kernel writes it.
+    let sequence: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM agent_inbox",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    stored["sequence"] = sequence.into();
     db.execute(
-        "INSERT INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload) VALUES('room','parent','owner','task-cancelled-old',?1)",
-        rusqlite::params![stored.to_string()],
+        "INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,'room','parent','owner','task-cancelled-old',?2)",
+        rusqlite::params![sequence, stored.to_string()],
     )
     .unwrap();
     drop(db);
