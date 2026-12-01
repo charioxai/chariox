@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 const workflow = readFileSync(new URL('../.github/workflows/apps-components.yml', import.meta.url), 'utf8');
@@ -256,6 +259,70 @@ test('restricting swap setup to native-cli is detected in the matrix plan', () =
   );
   assert.notEqual(wrong, workflow);
   assert.throws(() => protocolJobs(wrong));
+});
+
+function runRoutingStepWithStubCargo(t, source, failFilter) {
+  const step = jobs(source)
+    .find(job => job.platform === 'ubuntu-latest' && job.check === 'components')
+    ?.steps.find(candidate => candidate.name === 'Test kernel App routing and durable writer');
+  assert.ok(step, 'Linux components job must contain Test kernel App routing and durable writer');
+  const script = step.run
+    .split('\n')
+    .slice(1)
+    .map(line => (line.startsWith('          ') ? line.slice(10) : line))
+    .join('\n');
+  const dir = mkdtempSync(join(tmpdir(), 'app-routing-step-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'bin');
+  const log = join(dir, 'cargo-calls.jsonl');
+  mkdirSync(bin);
+  const cargoStub = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CI_TEST_CARGO_LOG, JSON.stringify(args) + '\\n');
+if (process.env.CI_TEST_CARGO_FAIL_FILTER && args.includes(process.env.CI_TEST_CARGO_FAIL_FILTER)) {
+  process.exit(101);
+}
+`;
+  writeFileSync(join(bin, 'cargo'), cargoStub, { mode: 0o755 });
+  const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      CI_TEST_CARGO_LOG: log,
+      CI_TEST_CARGO_FAIL_FILTER: failFilter,
+    },
+    encoding: 'utf8',
+  });
+  const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  return { result, calls };
+}
+
+test('a failing filtered kernel test exits nonzero after running remaining filters', t => {
+  const { result, calls } = runRoutingStepWithStubCargo(t, workflow, 'runtime::app_control::');
+  assert.notEqual(result.status, 0, 'a failing App routing filter must fail the workflow step');
+  assert.ok(calls[0].includes('--no-run'), 'first cargo call compiles libtest once');
+  const filtersRun = calls.slice(1).map(args => args[args.indexOf('--lib') + 1]);
+  const failedIndex = filtersRun.indexOf('runtime::app_control::');
+  assert.ok(failedIndex >= 0, 'stub must observe the failing filter');
+  assert.ok(
+    failedIndex < filtersRun.length - 1,
+    'remaining kernel App filters must still execute after an earlier filter fails',
+  );
+  assert.ok(filtersRun.includes('durable_state::'), 'later durable_state filter must still run');
+});
+
+test('masking filtered kernel test failures with || true is detected', t => {
+  const target = 'if ! cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then';
+  const wrong = workflow.replace(
+    target,
+    'if ! (cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1 || true); then',
+  );
+  assert.notEqual(wrong, workflow);
+  const { result } = runRoutingStepWithStubCargo(t, wrong, 'runtime::app_control::');
+  assert.equal(result.status, 0, 'the mutated workflow silently masks failure');
+  const { result: realResult } = runRoutingStepWithStubCargo(t, workflow, 'runtime::app_control::');
+  assert.notEqual(realResult.status, 0, 'the real workflow fails nonzero on the same failing filter');
 });
 
 test('emptying the App routing and durable-writer step is detected', () => {
