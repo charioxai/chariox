@@ -654,12 +654,12 @@ impl KernelRuntimeState {
                 current
             }
             other => {
-                let refusal = match other {
+                let refusal = sender_turn_refusal(match &other {
                     Some(current) if current.status() == crate::session::PromptStatus::Running => {
-                        format!("stale sender turn. The current turn is `{}`. Retry send_agent_message with origin_prompt_id set to `{}`.", current.id(), current.id())
+                        Some(current.id())
                     }
-                    _ => "sender has no running turn. Send the message from a running turn using the origin_prompt_id supplied for that turn.".into(),
-                };
+                    _ => None,
+                });
                 let tool_args = serde_json::json!({"origin_prompt_id": args.origin_prompt_id});
                 self.log_refused_turn_tool(
                     session,
@@ -2259,5 +2259,14 @@ impl KernelRuntimeState {
         now: u64,
     ) -> Result<(), DaemonError> {
         self.sweep_agent_lifecycle_at(now).await
+    }
+}
+
+/// Row 30: why an agent message from a turn that is not its sender's running one was not sent,
+/// and how to send it. `current_running_turn` is the sender's running turn, if it has one.
+pub(super) fn sender_turn_refusal(current_running_turn: Option<&str>) -> String {
+    match current_running_turn {
+        Some(current) => format!("stale sender turn. The current turn is `{current}`. Retry send_agent_message with origin_prompt_id set to `{current}`."),
+        None => "sender has no running turn. Send the message from a running turn using the origin_prompt_id supplied for that turn.".into(),
     }
 }
