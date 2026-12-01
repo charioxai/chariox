@@ -25,15 +25,11 @@ fn question(wake: &AgentWake) -> Result<RuntimeInteraction, DaemonError> {
 }
 
 fn question_type(interaction: &RuntimeInteraction) -> &'static str {
-    if super::vault_use::is_vault_payment_decision(interaction.id()) {
-        "vault_payment_approval"
-    } else if interaction.secret_request().is_some() {
-        "vault_secret_request"
-    } else if interaction.view().is_some() {
-        "popup_browser_region"
-    } else {
-        "Question"
-    }
+    crate::session::task_question_card_type(
+        interaction.id(),
+        interaction.secret_request().is_some(),
+        interaction.view().is_some(),
+    )
 }
 
 impl WakeDriver for InteractionWakeDriver {

@@ -1,6 +1,7 @@
 import {
   attachToSessionRequest, cancelActivePromptRequest, createSessionRequest, destroyAgentRequest, endSessionRequest, getSessionStateRequest,
-  listProjectsRequest, listSessionsRequest, respondToInteractionRequest, searchWorkspaceDirectoriesRequest, spawnAgentRequest, submitPromptRequest,
+  listProjectsRequest, listSessionsRequest, respondToInteractionRequest, runCommandRequest, searchWorkspaceDirectoriesRequest, spawnAgentRequest,
+  submitPromptRequest,
 } from "./ipc-requests.js"
 
 type Flag = { name: string; value?: string; required?: true; repeat?: true }
@@ -88,7 +89,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   {
     name: "request", brief: "Send a JSON request to a kernel",
     flags: [KERNEL, { name: "--command-id", value: "ID" }, { name: "--no-subscribe" }, TIMEOUT, SOCKET],
-    summary: "send the one JSON request on stdin; prints the JSON response. --timeout SECONDS (default 30) is how long to wait: a RunShellCommand with timeout_ms needs timeout_ms/1000 + 30",
+    summary: "send the one JSON request on stdin; prints the JSON response. --timeout SECONDS (default 30) is how long to wait: an exec_read with wait_ms needs wait_ms/1000 + 30",
   },
   {
     name: "watch",
@@ -199,8 +200,8 @@ export const REQUEST_EXAMPLES: readonly { body: object; note: string }[] = [
   { body: cancelActivePromptRequest("SESSION_ID", "ATTACHMENT_ID", null), note: "stops the running prompt" },
   { body: destroyAgentRequest("SESSION_ID", "AGENT_ID"), note: "removes that agent and EVERY agent below it, running or not (the owner's Delete); AgentDestroyed. `chariox agent delete` lists the subtree first and sends it" },
   {
-    body: { RunShellCommand: { session_id: "SESSION_ID", attachment_id: "ATTACHMENT_ID", command: "ls", args: ["-la"], working_directory: "/PATH", timeout_ms: 60000 } },
-    note: "runs on that machine; ShellCommandCompleted.result has exit_code, stdout, stderr",
+    body: runCommandRequest({ kind: "room_workspace", session_id: "SESSION_ID" }, { operation: "exec_open", command: ["ls", "-la"], timeout_ms: 60000 }),
+    note: "starts it in that Room's workspace; RunCommand.result.exec_id. Read its output and exit with exec_read (exec_id, after_cursor), then exec_close; `chariox exec` does all of this",
   },
   { body: endSessionRequest("SESSION_ID"), note: "SessionEnded" },
   {
@@ -315,7 +316,7 @@ export function guideText(): string {
     "Requests for chariox request (replace the UPPERCASE values; ids come from earlier answers):",
     ...REQUEST_EXAMPLES.map(({ body, note }) => `  ${JSON.stringify(body)}  | ${note}`),
     "If the kernel cannot parse a request, read its message naming the expected variants and fields.",
-    "Give every request that changes state (CreateSession, AttachToSession, SpawnAgent, DestroyAgent, SubmitPrompt, RunShellCommand, EndSession, RequestKernelSudo) its own --command-id ID; reuse one only to retry.",
+    "Give every request that changes state (CreateSession, AttachToSession, SpawnAgent, DestroyAgent, SubmitPrompt, RunCommand, EndSession, RequestKernelSudo) its own --command-id ID; reuse one only to retry.",
     "An AttachToSession you make on another kernel is kept alive for you while your access lasts; send DetachFromSession when you are done with it.",
     "Exec streams raw binary stdout and stderr and returns the remote command's exit code (128 + signal). Requests print one JSON document on stdout. Errors are JSON on stderr: {\"error\":{\"code\",\"message\",\"kernel\"}}.",
     "Exit codes:",

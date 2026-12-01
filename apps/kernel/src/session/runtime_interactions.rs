@@ -23,6 +23,41 @@ pub(crate) fn is_blocked_task_decision(interaction_id: &str) -> bool {
     interaction_id.starts_with(BLOCKED_TASK_DECISION_PREFIX)
 }
 
+/// Every card payment decision's id starts with this.
+pub(crate) const VAULT_PAYMENT_DECISION_PREFIX: &str = "vault-card-";
+
+/// The card a task-owned question opens as, by what it carries.
+pub(crate) fn task_question_card_type(id: &str, secret_request: bool, view: bool) -> &'static str {
+    if id.starts_with(VAULT_PAYMENT_DECISION_PREFIX) {
+        "vault_payment_approval"
+    } else if secret_request {
+        "vault_secret_request"
+    } else if view {
+        "popup_browser_region"
+    } else {
+        "Question"
+    }
+}
+
+/// The card a provider-native permission opens as, by its producer's id.
+pub(crate) fn native_permission_card_type(id: &str) -> &'static str {
+    if id.starts_with("opencode-permission-") {
+        "opencode_permission"
+    } else if id.starts_with("codex-command-approval-")
+        || id.starts_with("codex-exec-command-approval-")
+    {
+        "codex_command_approval"
+    } else if id.starts_with("codex-file-change-approval-")
+        || id.starts_with("codex-apply-patch-approval-")
+    {
+        "codex_file_change_approval"
+    } else if id.starts_with("claude-permission-") {
+        "claude_permission_hook"
+    } else {
+        "provider_native_permission"
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeInteractionKind {
@@ -284,7 +319,39 @@ enum RuntimeInteractionPresentation {
     Hidden,
 }
 
+impl RuntimeInteractionPresentation {
+    /// Kernels before Landing 16 stored interactions without `surface`. Such a record gets the
+    /// presentation this kernel gives a new interaction of its kind; never Hidden, so a pending
+    /// card is still a card after the upgrade.
+    fn of_unmarked(record: &serde_json::Map<String, serde_json::Value>) -> Self {
+        let id = record
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let card = |card_type: &str| Self::Card {
+            card_type: card_type.to_owned(),
+        };
+        if record.contains_key("asking_task_id") {
+            card(task_question_card_type(
+                id,
+                record.contains_key("secret_request"),
+                record.contains_key("view"),
+            ))
+        } else if is_blocked_task_decision(id) {
+            // As `agent_task_owner_interactions` opens it: an interrupted task's is pane status.
+            if record.get("level").and_then(serde_json::Value::as_str) == Some("critical") {
+                Self::PaneStatus
+            } else {
+                card("Question")
+            }
+        } else {
+            card(native_permission_card_type(id))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct RuntimeInteraction {
     #[serde(flatten)]
     presentation: RuntimeInteractionPresentation,
@@ -439,6 +506,30 @@ pub struct RuntimeProviderLogin {
     pub kernel_id: String,
     pub login: crate::provider::ProviderLoginStart,
     pub terminal_output_base64: String,
+}
+
+impl Serialize for RuntimeInteraction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RuntimeInteraction::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RuntimeInteraction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut record = serde_json::Value::deserialize(deserializer)?;
+        if let Some(fields) = record.as_object_mut() {
+            if !fields.contains_key("surface") {
+                let presentation = RuntimeInteractionPresentation::of_unmarked(fields);
+                if let serde_json::Value::Object(marked) =
+                    serde_json::to_value(presentation).map_err(D::Error::custom)?
+                {
+                    fields.extend(marked);
+                }
+            }
+        }
+        RuntimeInteraction::deserialize(record).map_err(D::Error::custom)
+    }
 }
 
 impl std::fmt::Debug for RuntimeProviderLogin {

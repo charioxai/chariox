@@ -37,22 +37,9 @@ impl InteractionSurface {
         if interaction.kind() == crate::session::RuntimeInteractionKind::Choice {
             require_registered_type(interaction)?;
         }
-        let id = interaction.id();
-        Ok(if id.starts_with("opencode-permission-") {
-            Self::named("opencode_permission")
-        } else if id.starts_with("codex-command-approval-")
-            || id.starts_with("codex-exec-command-approval-")
-        {
-            Self::named("codex_command_approval")
-        } else if id.starts_with("codex-file-change-approval-")
-            || id.starts_with("codex-apply-patch-approval-")
-        {
-            Self::named("codex_file_change_approval")
-        } else if id.starts_with("claude-permission-") {
-            Self::named("claude_permission_hook")
-        } else {
-            Self::named("provider_native_permission")
-        })
+        Ok(Self::named(crate::session::native_permission_card_type(
+            interaction.id(),
+        )))
     }
 
     pub(super) const fn name(self) -> &'static str {

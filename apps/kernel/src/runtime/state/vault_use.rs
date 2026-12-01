@@ -4,15 +4,13 @@ use super::*;
 use crate::config::{PaymentCardField, UserCredentialConfig, VaultUseTarget, VaultValueKind};
 use crate::runtime::kernel_access::error;
 use crate::runtime::state::runtime_vault_unlock_state::VaultUnlockGuard;
+use crate::session::VAULT_PAYMENT_DECISION_PREFIX;
 
 /// The longest an approved card payment lasts; the asking task ending ends it sooner.
 const VAULT_PAYMENT_APPROVAL_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 /// How long a card payment decision waits for its owner while the asking task lives.
 const VAULT_PAYMENT_DECISION_SECONDS: u64 = 24 * 60 * 60;
-
-/// Every card payment decision's id starts with this.
-const VAULT_PAYMENT_DECISION_PREFIX: &str = "vault-card-";
 
 /// Whether a decision is a card payment's: only the owner answers it, and Allow always needs the
 /// typed passkey, under any remember window, unlocked Vault or sudo.

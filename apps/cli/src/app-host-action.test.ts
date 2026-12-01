@@ -62,7 +62,7 @@ test("typed host command accepts empty text and requires an attached session bef
 
 test("no-ID acceptance resolves only a sole trusted host interaction in the attached session", async () => {
   const operation = "0123456789abcdef0123456789abcdef"
-  const interaction = { id: `app_host_${operation}`, kernel_operation_id: `host_action:${operation}`, kind: "permission", level: "warning", requested_at_ms: 1, title: "Copy text", message: "text", choices: [{ id: "decline", label: "Decline", reply: "deny" }] }
+  const interaction = { surface: "card", card_type: "app_clipboard_write", id: `app_host_${operation}`, kernel_operation_id: `host_action:${operation}`, kind: "permission", level: "warning", requested_at_ms: 1, title: "Copy text", message: "text", choices: [{ id: "decline", label: "Decline", reply: "deny" }] }
   const ids = appHostOperationIds({ id: "s", agents: [], active_interactions: [interaction, { ...interaction, id: "wrong" }, { ...interaction, agent_id: "agent" }, { ...interaction, kernel_operation_id: "file_export:other" }] } as any)
   assert.deepEqual(ids, [operation])
   let sent = 0
