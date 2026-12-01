@@ -523,7 +523,9 @@ export class Mirror2 {
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; this.wake(stream); }
   wake(stream) { if (stream.world) this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); }
 
-  // Overlap isolated-world setup, stylesheet prefetch, and initial snapshot with the navigation_preview round trip.
+  // Overlap lightweight isolated-world setup and stylesheet prefetch with the navigation_preview round trip.
+  // Do not run the heavy synchronous DOM snapshot before Chrome's first paint, or it blocks the renderer main
+  // thread and delays the Tab display's first painted preview frame.
   prewarmNavigation(stream, tab, patience) {
     if (stream.prewarm?.documentId === tab.document_id) return;
     const docId = tab.document_id;
@@ -536,7 +538,6 @@ export class Mirror2 {
       await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
       if (stream.previewDocument !== docId) return null;
       this.prefetchSheets(world);
-      this.startSnapshot(world, policy, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
       return { world, documentId: docId };
     })().catch(() => null);
     stream.prewarm = { documentId: docId, promise };
@@ -1328,6 +1329,9 @@ export class Mirror2 {
       else if (!b.distorted || b.distorted === 'canvas') shots.push(b);
     }
     if (!shots.length) return out;
+    // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
+    // capture the crop on the immediately following credit once the page copy is already painted.
+    if (reset && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     boxes = shots;
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
     const area = b => b.ink ?? b.box;
