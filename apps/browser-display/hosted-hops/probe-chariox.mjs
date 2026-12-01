@@ -692,15 +692,15 @@ try {
     const wikiUrl = 'https://en.wikipedia.org/wiki/Web_browser';
     const mdnUrl = 'https://developer.mozilla.org/en-US/docs/Web/JavaScript';
 
-    // Capture settled reference targets for Wiki and MDN
+    // Capture settled reference targets for Wiki and MDN (wait for settled Mirror2, matching Selkies's settled page).
     let wikiTarget, mdnTarget;
     try {
-      await navigateViaBar(wikiUrl, 'en.wikipedia.org');
+      await navigateViaBar(wikiUrl, 'en.wikipedia.org', true);
       await dismissWikiBanner();
       await page.waitForTimeout(1200);
       wikiTarget = await captureTarget(headRoi, 'target-chariox-wiki.png');
 
-      await navigateViaBar(mdnUrl, 'developer.mozilla.org');
+      await navigateViaBar(mdnUrl, 'developer.mozilla.org', true);
       await page.waitForTimeout(1200);
       mdnTarget = await captureTarget(headRoi, 'target-chariox-mdn.png');
     } catch (e) { report.errors.push(`targets: ${e.message}`); }
@@ -887,11 +887,13 @@ try {
             await page.waitForTimeout(1000);
 
             const closeBtn = page.locator('.kernel-browser-tab[data-selected] .kernel-browser-tab-close').first();
+            for (let w = 0; w < 20 && (await tabs.count()) < 2; w++) await page.waitForTimeout(100);
             await armPixels(headRoi, 'latency', { target_file: c5CloseWikiTarget, threshold: 20, columns: 4 }, 'click');
             await closeBtn.click();
             const cRes = await pixels.result();
             if (Number.isFinite(cRes.latency_ms)) closeTabSamples.push(cRes.latency_ms);
             else report.errors.push(`C5c trial ${i}: ${cRes.reason ?? 'null'}`);
+            for (let w = 0; w < 20 && (await tabs.count()) > 1; w++) await page.waitForTimeout(100);
             await page.waitForTimeout(700);
           }
         }
