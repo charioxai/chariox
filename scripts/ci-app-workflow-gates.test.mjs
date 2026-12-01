@@ -117,6 +117,17 @@ function triggerPaths(source, event) {
   return entries;
 }
 
+function pathMatches(pattern, filePath) {
+  if (pattern.endsWith('/**')) {
+    const prefix = pattern.slice(0, -3);
+    return filePath === prefix || filePath.startsWith(`${prefix}/`);
+  }
+  const regex = new RegExp(
+    `^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*')}$`,
+  );
+  return regex.test(filePath);
+}
+
 test('App components workflow runs on pushes to main as well as pull requests', () => {
   assert.match(workflow, /^  push:\n    branches:\n      - main\n    paths:/m);
   assert.match(workflow, /^  pull_request:\n    paths:/m);
@@ -129,12 +140,41 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     'packages/app-wasm-worker/**',
     'packages/app-wit/**',
     'apps/kernel/**',
-    'fixtures/app-confirmation-protocol.json',
-    'fixtures/protocol-hash-pins.json',
+    'docker/publication/Dockerfile',
+    'fixtures/**',
     'scripts/generate-protocol-versions.mjs',
+    'scripts/lib/protocol-hash-pins.mjs',
+    'scripts/lib/protocol-versions.mjs',
   ]) {
     assert.ok(pushPaths.includes(required), `push paths must include ${required}`);
     assert.ok(prPaths.includes(required), `pull_request paths must include ${required}`);
+  }
+  // Every input read or checked by scripts/generate-protocol-versions.mjs (--check
+  // runs inside pnpm build:kernel-client in both App matrix jobs) must trigger the workflow.
+  const generatorSource = readFileSync(new URL('./generate-protocol-versions.mjs', import.meta.url), 'utf8');
+  const checkedPaths = new Set([
+    'scripts/generate-protocol-versions.mjs',
+    'scripts/lib/protocol-versions.mjs',
+    'scripts/lib/protocol-hash-pins.mjs',
+    'fixtures/protocol-versions.json',
+    'fixtures/protocol-hash-pins.json',
+    'docker/publication/Dockerfile',
+    'packages/kernel-client/src/kernel-types.ts',
+    'apps/kernel/src/local/api/types.rs',
+    'apps/kernel/src/transport/relay_peer.rs',
+  ]);
+  for (const match of generatorSource.matchAll(/"((?:fixtures|apps\/kernel|packages\/kernel-client|docker)\/[^"]+)"/g)) {
+    checkedPaths.add(match[1]);
+  }
+  for (const checkedPath of checkedPaths) {
+    assert.ok(
+      pushPaths.some(pattern => pathMatches(pattern, checkedPath)),
+      `push paths must match protocol check input ${checkedPath}`,
+    );
+    assert.ok(
+      prPaths.some(pattern => pathMatches(pattern, checkedPath)),
+      `pull_request paths must match protocol check input ${checkedPath}`,
+    );
   }
 });
 
