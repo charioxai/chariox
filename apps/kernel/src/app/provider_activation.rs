@@ -200,31 +200,70 @@ impl ProviderRunActivationState {
     pub(super) fn restore_provider_launch_predecessor(
         app: &mut DaemonApp,
         failed: &RuntimeProviderRun,
-        previous_id: &str,
+        previous_id: Option<&str>,
     ) -> Result<Option<RuntimeProviderRun>, DaemonError> {
-        let (previous, _) =
-            Self::provider_run_for_activation(app, failed.session_id(), previous_id)?;
-        if previous.state() == ProviderRunState::Ended {
+        let previous = match previous_id
+            .map(|id| Self::provider_run_for_activation(app, failed.session_id(), id))
+            .transpose()
+        {
+            Ok(previous) => previous,
+            Err(error) => {
+                Self::hand_back_failed_launch(app, failed, None)?;
+                return Err(error);
+            }
+        };
+        let previous = previous
+            .filter(|(previous, _)| previous.state() != ProviderRunState::Ended)
+            .map(|(previous, locally_owned)| {
+                let resume = locally_owned
+                    && previous.state() == ProviderRunState::Parked
+                    && previous.agent_instance_id() == failed.agent_instance_id();
+                (previous, resume)
+            });
+        Self::hand_back_failed_launch(app, failed, previous)
+    }
+
+    /// Hands the Room from the failed launch `failed` back to `previous`, or to no run, and
+    /// resumes `previous` when asked. The pointer moves only while `failed` still holds it, in
+    /// one step under the session lock a new launch publishes its own pointer with: a launch
+    /// that took the Room over keeps it, and no other run is parked or ended here.
+    pub(super) fn hand_back_failed_launch(
+        app: &mut DaemonApp,
+        failed: &RuntimeProviderRun,
+        previous: Option<(RuntimeProviderRun, bool)>,
+    ) -> Result<Option<RuntimeProviderRun>, DaemonError> {
+        let session_id = failed.session_id();
+        if !app.sessions.hand_back_active_provider_run(
+            session_id,
+            failed.id(),
+            previous
+                .as_ref()
+                .map(|(previous, _)| previous.id().to_owned()),
+        )? {
             return Ok(None);
         }
-        if previous.state() != ProviderRunState::Parked
-            || previous.agent_instance_id() != failed.agent_instance_id()
-        {
-            app.sessions
-                .set_active_provider_run(failed.session_id(), Some(previous.id().into()))?;
+        let Some((previous, resume)) = previous else {
+            return Ok(None);
+        };
+        if !resume {
             app.update_provider_run_projection(previous);
             return Ok(None);
         }
-        Self::resume_provider_run_for_session(app, failed.session_id(), previous_id).map(Some)
+        let run = app
+            .providers
+            .resume_run_provider_only(session_id, previous.id())?
+            .into_run();
+        app.update_provider_run_projection(run.clone());
+        Ok(Some(run))
     }
 
-    pub(super) fn resume_provider_run_for_session(
-        app: &mut DaemonApp,
+    /// The run `run_id` and whether this kernel owns it, if it can take its Room back: a local
+    /// run must be Parked, a projected one still Starting or Running.
+    pub(super) fn resumable_provider_run(
+        app: &DaemonApp,
         session_id: &str,
         run_id: &str,
-    ) -> Result<RuntimeProviderRun, DaemonError> {
-        // The target is checked before any other run changes: a run that cannot take the Room
-        // back (another agent's process still starting) leaves the Room's current run alone.
+    ) -> Result<(RuntimeProviderRun, bool), DaemonError> {
         let (target_run, locally_owned) =
             Self::provider_run_for_activation(app, session_id, run_id)?;
         let (resumable, operation) = if locally_owned {
@@ -245,6 +284,17 @@ impl ProviderRunActivationState {
                 operation,
             });
         }
+        Ok((target_run, locally_owned))
+    }
+
+    pub(super) fn resume_provider_run_for_session(
+        app: &mut DaemonApp,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        // The target is checked before any other run changes: a run that cannot take the Room
+        // back (another agent's process still starting) leaves the Room's current run alone.
+        let (target_run, locally_owned) = Self::resumable_provider_run(app, session_id, run_id)?;
         let active_run_id = app
             .sessions
             .get_session(session_id)?

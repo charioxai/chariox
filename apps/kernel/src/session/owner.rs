@@ -722,6 +722,16 @@ impl SessionStateStore {
             .set_active_provider_run(session_id, provider_run_id)
     }
 
+    pub(crate) fn hand_back_active_provider_run(
+        &self,
+        session_id: &str,
+        from: &str,
+        to: Option<String>,
+    ) -> Result<bool, DaemonError> {
+        self.write()
+            .hand_back_active_provider_run(session_id, from, to)
+    }
+
     pub(crate) fn mirror_agent_prompt_state(
         &self,
         session_id: &str,

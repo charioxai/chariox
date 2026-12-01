@@ -106,6 +106,159 @@ async fn a_spawn_failure_keeps_another_agents_running_pointer_without_resuming_i
     );
 }
 
+/// Review P1 on #1854: a launch whose handshake failed still holds the Room, and the Room's
+/// previous run is another agent's parked process. A third agent's launch takes the Room over
+/// before the failed launch's cleanup hands the Room back: the new launch keeps the Room, its
+/// process stays alive and its handshake completes, and the parked process stays parked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_that_takes_the_room_during_a_failed_launchs_cleanup_keeps_it() {
+    let worktree = crate::test_support::TestWorktree::new("pump-selection-hand-back-takeover");
+    let mut app =
+        DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, parked_agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let failed_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("failed"),
+        )
+        .expect("failed agent should spawn");
+    let newer_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("newer"),
+        )
+        .expect("newer agent should spawn");
+    let session_id = session.id().to_string();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let launch = |agent: &str| {
+        crate::provider::LaunchProviderRequest::new(
+            &session_id,
+            "dev-stub",
+            "dev-stub",
+            "default",
+            "default",
+        )
+        .with_agent_id(agent)
+    };
+    let state_of = |run: &str| runtime.owned.provider_store.get_run(run).unwrap().state();
+    let active_run = || {
+        runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap()
+            .active_provider_run_id()
+            .map(str::to_owned)
+    };
+    // The Room's previous run: the first agent's process, parked.
+    let parked = runtime
+        .owned
+        .start_provider_launch(launch(parked_agent.id()))
+        .expect("first agent launches")
+        .run;
+    runtime
+        .owned
+        .provider_store
+        .mark_run_running(parked.id())
+        .unwrap();
+    runtime
+        .owned
+        .provider_store
+        .park_run_provider_only(&session_id, parked.id())
+        .unwrap();
+    let failed = runtime
+        .owned
+        .start_provider_launch(launch(failed_agent.id()))
+        .expect("failed agent launches");
+    assert_eq!(failed.previous_active_run_id.as_deref(), Some(parked.id()));
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *super::super::provider_launch_failure_runtime::HAND_BACK_PAUSE
+        .lock()
+        .unwrap() = Some((
+        (session_id.clone(), failed.run.id().to_owned()),
+        reached_tx,
+        release_rx,
+    ));
+    let cleanup = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
+            runtime
+                .fail_provider_launch(
+                    &failed,
+                    &DaemonError::LocalTransport {
+                        operation: "provider launch",
+                        message: "handshake failed".into(),
+                    },
+                )
+                .await
+        })
+    };
+    reached
+        .await
+        .expect("the cleanup reaches its hand-back of the Room");
+    // Another agent's launch takes the Room over meanwhile.
+    let ProviderLaunchStartOutcome::Started(newer, _) = runtime
+        .start_provider_launch_with_grant(
+            crate::local::LaunchProviderRunRequest {
+                session_id: session_id.clone(),
+                agent_id: Some(newer_agent.id().to_string()),
+                adapter_key: "dev-stub".into(),
+                provider: "dev-stub".into(),
+                account_profile: "default".into(),
+                model: "default".into(),
+                variant: None,
+                structured_endpoint: None,
+                provider_session_id: None,
+                native_tui: false,
+                native_checkpoint_binding: None,
+            },
+            "local".to_string(),
+            None,
+        )
+        .await
+        .expect("the newer agent launches")
+    else {
+        panic!("the newer agent needs a new process");
+    };
+    assert_eq!(active_run().as_deref(), Some(newer.run.id()));
+    release.send(()).unwrap();
+    cleanup.await.unwrap();
+
+    assert_eq!(
+        state_of(newer.run.id()),
+        crate::provider::ProviderRunState::Starting,
+        "the failed launch's cleanup leaves the new launch starting"
+    );
+    assert_eq!(
+        active_run().as_deref(),
+        Some(newer.run.id()),
+        "the new launch keeps the Room"
+    );
+    assert_eq!(
+        state_of(parked.id()),
+        crate::provider::ProviderRunState::Parked,
+        "the Room is not handed back to the parked process"
+    );
+    let (run, credentials) = (newer.run.clone(), newer.provider_credential_env.clone());
+    let binding = tokio::task::spawn_blocking(move || {
+        crate::provider::ProviderProcessService::initialize_runtime_binding_with_credentials(
+            &run,
+            &credentials,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("the new launch's handshake answers");
+    runtime.finish_provider_launch(&newer, binding).await;
+    assert_eq!(
+        state_of(newer.run.id()),
+        crate::provider::ProviderRunState::Running,
+        "the new launch's handshake completes"
+    );
+}
+
 #[tokio::test]
 async fn owned_prompt_mirror_refreshes_projected_external_active_prompt() {
     let worktree = crate::test_support::TestWorktree::new("pump-selection-external-mirror");

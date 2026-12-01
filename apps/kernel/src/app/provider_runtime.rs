@@ -190,44 +190,37 @@ impl DaemonApp {
                     .providers
                     .terminate_run_provider_only(run.session_id(), run.id())
                 {
-                    clear_active_provider_run_session_pointer(
-                        self,
-                        run.session_id(),
-                        outcome.run().id(),
-                    )?;
                     self.update_provider_run_projection(outcome.into_run());
                 }
-                if let Some(previous_active_run_id) = started.previous_active_run_id.as_deref() {
-                    match ProviderRunActivationState::restore_provider_launch_predecessor(
-                        self,
-                        &run,
-                        previous_active_run_id,
-                    ) {
-                        Ok(Some(resumed_run)) => {
-                            self.record_notice(
+                match ProviderRunActivationState::restore_provider_launch_predecessor(
+                    self,
+                    &run,
+                    started.previous_active_run_id.as_deref(),
+                ) {
+                    Ok(Some(resumed_run)) => {
+                        self.record_notice(
+                            run.session_id(),
+                            Some(resumed_run.id()),
+                            recipients,
+                            format!(
+                                "Provider switch failed for session `{}`. Chariox resumed the previous provider run `{}` automatically.",
                                 run.session_id(),
-                                Some(resumed_run.id()),
-                                recipients,
-                                format!(
-                                    "Provider switch failed for session `{}`. Chariox resumed the previous provider run `{}` automatically.",
-                                    run.session_id(),
-                                    resumed_run.id()
-                                ),
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(resume_error) => {
-                            self.record_notice(
+                                resumed_run.id()
+                            ),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(resume_error) => {
+                        self.record_notice(
+                            run.session_id(),
+                            None,
+                            recipients,
+                            format!(
+                                "Provider switch failed for session `{}` and Chariox could not resume the previous provider run: {}",
                                 run.session_id(),
-                                None,
-                                recipients,
-                                format!(
-                                    "Provider switch failed for session `{}` and Chariox could not resume the previous provider run: {}",
-                                    run.session_id(),
-                                    resume_error
-                                ),
-                            );
-                        }
+                                resume_error
+                            ),
+                        );
                     }
                 }
                 return Err(error);
@@ -348,35 +341,20 @@ impl DaemonApp {
         }
         let _ = ProviderProcessTracker::new(self).remove_run(started.run.id());
         self.providers.clear_runtime(started.run.id());
-        // Only a launch that still holds the Room's active run hands it back to its predecessor:
-        // a later launch in the Room (another agent's recovery) has taken it over and keeps it.
-        let holds_room = self
-            .sessions
-            .get_session(started.run.session_id())
-            .is_ok_and(|session| session.active_provider_run_id() == Some(started.run.id()));
         if let Ok(outcome) = self
             .providers
             .terminate_run_provider_only(started.run.session_id(), started.run.id())
         {
-            clear_active_provider_run_session_pointer(
-                self,
-                started.run.session_id(),
-                outcome.run().id(),
-            )
-            .ok();
             self.update_provider_run_projection(outcome.into_run());
         }
-        if let Some(previous_active_run_id) = started
-            .previous_active_run_id
-            .as_deref()
-            .filter(|_| holds_room)
-        {
-            let _ = ProviderRunActivationState::resume_provider_run_for_session(
-                self,
-                started.run.session_id(),
-                previous_active_run_id,
-            );
-        }
+        // Only a launch that still holds the Room's active run hands it back to its predecessor:
+        // a later launch in the Room (another agent's recovery) has taken it over and keeps it,
+        // with its process.
+        let previous = started.previous_active_run_id.as_deref().and_then(|id| {
+            ProviderRunActivationState::resumable_provider_run(self, started.run.session_id(), id)
+                .ok()
+        });
+        let _ = ProviderRunActivationState::hand_back_failed_launch(self, &started.run, previous);
         let _ = crate::app::KernelSessionReadService::new(self)
             .session_snapshot(started.run.session_id());
     }

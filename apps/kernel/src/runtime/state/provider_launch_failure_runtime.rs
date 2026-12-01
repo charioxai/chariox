@@ -341,33 +341,23 @@ impl KernelRuntimeState {
                 .unwrap_or((false, None));
             owned.remove_provider_process_tracking_for_run(started.run.id(), process_key);
             owned.provider_store.clear_runtime(started.run.id());
-            // Only a launch that still holds the Room's active run hands it back to its
-            // predecessor: a later launch in the Room (another agent's recovery) has taken it
-            // over and keeps it.
-            let holds_room = owned
-                .session_store
-                .get_session(started.run.session_id())
-                .is_ok_and(|session| session.active_provider_run_id() == Some(started.run.id()));
             if let Ok(outcome) = owned
                 .provider_store
                 .terminate_run_provider_only(started.run.session_id(), started.run.id())
             {
-                let _ = owned.clear_active_provider_run_session_pointer(
-                    started.run.session_id(),
-                    outcome.run().id(),
-                );
                 owned.provider_run_projection.update(outcome.into_run());
             }
-            if let Some(previous_active_run_id) = started
-                .previous_active_run_id
-                .as_deref()
-                .filter(|_| holds_room)
-            {
-                let _ = owned.resume_provider_run_for_session(
-                    started.run.session_id(),
-                    previous_active_run_id,
-                );
-            }
+            #[cfg(test)]
+            pause_before_hand_back(started.run.session_id(), started.run.id()).await;
+            // Only a launch that still holds the Room's active run hands it back to its
+            // predecessor: a later launch in the Room (another agent's recovery) has taken it
+            // over and keeps it, with its process.
+            let previous = started.previous_active_run_id.as_deref().and_then(|id| {
+                owned
+                    .resumable_provider_run(started.run.session_id(), id)
+                    .ok()
+            });
+            let _ = owned.hand_back_failed_launch(&started.run, previous);
             if advance_workflow_queue {
                 self.spawn_workflow_prompt_dispatches(
                     owned.workflow_maybe_start_next_queued_prompt(started.run.session_id()),
@@ -375,6 +365,29 @@ impl KernelRuntimeState {
             }
             let _ = owned.session_snapshot(started.run.session_id());
         }
+    }
+}
+
+/// Test hook: the cleanup of a failed run (named by its Room and run) waits here, before it hands
+/// the Room back, until the test that paused it lets it go.
+#[cfg(test)]
+pub(super) static HAND_BACK_PAUSE: std::sync::Mutex<
+    Option<(
+        (String, String),
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn pause_before_hand_back(session_id: &str, failed_run: &str) {
+    let pause = HAND_BACK_PAUSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_if(|((session, run), ..)| session == session_id && run == failed_run);
+    if let Some((_, reached, release)) = pause {
+        let _ = reached.send(());
+        let _ = release.await;
     }
 }
 

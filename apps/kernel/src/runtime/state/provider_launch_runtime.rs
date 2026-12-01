@@ -514,42 +514,39 @@ impl KernelRuntimeState {
                     .provider_store
                     .terminate_run_provider_only(run.session_id(), run.id())
                 {
-                    let _ = owned.clear_active_provider_run_session_pointer(
-                        run.session_id(),
-                        outcome.run().id(),
-                    );
                     owned.provider_run_projection.update(outcome.into_run());
                 }
-                if let Some(previous_active_run_id) = started.previous_active_run_id.as_deref() {
-                    let recipients = owned
-                        .attachment_store
-                        .list_session_attachment_ids(run.session_id());
-                    match owned.restore_provider_launch_predecessor(&run, previous_active_run_id) {
-                        Ok(Some(resumed_run)) => {
-                            owned.record_notice(
+                let recipients = owned
+                    .attachment_store
+                    .list_session_attachment_ids(run.session_id());
+                match owned.restore_provider_launch_predecessor(
+                    &run,
+                    started.previous_active_run_id.as_deref(),
+                ) {
+                    Ok(Some(resumed_run)) => {
+                        owned.record_notice(
+                            run.session_id(),
+                            Some(resumed_run.id()),
+                            recipients,
+                            format!(
+                                "Provider switch failed for session `{}`. Chariox resumed the previous provider run `{}` automatically.",
                                 run.session_id(),
-                                Some(resumed_run.id()),
-                                recipients,
-                                format!(
-                                    "Provider switch failed for session `{}`. Chariox resumed the previous provider run `{}` automatically.",
-                                    run.session_id(),
-                                    resumed_run.id()
-                                ),
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(resume_error) => {
-                            owned.record_notice(
+                                resumed_run.id()
+                            ),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(resume_error) => {
+                        owned.record_notice(
+                            run.session_id(),
+                            None,
+                            recipients,
+                            format!(
+                                "Provider switch failed for session `{}` and Chariox could not resume the previous provider run: {}",
                                 run.session_id(),
-                                None,
-                                recipients,
-                                format!(
-                                    "Provider switch failed for session `{}` and Chariox could not resume the previous provider run: {}",
-                                    run.session_id(),
-                                    resume_error
-                                ),
-                            );
-                        }
+                                resume_error
+                            ),
+                        );
                     }
                 }
                 return Err(error);

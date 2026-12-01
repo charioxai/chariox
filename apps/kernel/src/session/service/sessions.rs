@@ -249,6 +249,22 @@ impl SessionService {
         Ok(session.clone())
     }
 
+    /// Moves the session's active provider run from `from` to `to` only while `from` still is
+    /// the active run, and returns whether it moved. A launch publishes its own active run
+    /// under the same lock, so a launch that took the session over is never displaced.
+    pub fn hand_back_active_provider_run(
+        &mut self,
+        session_id: &str,
+        from: &str,
+        to: Option<String>,
+    ) -> Result<bool, DaemonError> {
+        if self.get_session(session_id)?.active_provider_run_id() != Some(from) {
+            return Ok(false);
+        }
+        self.set_active_provider_run(session_id, to)?;
+        Ok(true)
+    }
+
     pub fn set_focused_agent(
         &mut self,
         session_id: &str,
