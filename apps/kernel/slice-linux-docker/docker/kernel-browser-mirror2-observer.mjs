@@ -1040,16 +1040,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     let reportedPlaying = false;
     const mediaPlaying = () => { for (const id of opaque) { const node = nodes.get(id); if (node?.isConnected && node.namespaceURI === HTML && (node.localName === 'video' || node.localName === 'audio') && !node.paused && !node.ended && node.readyState > 2) return true; } return false; };
     const reportedRequirements = new Map(), absentKeys = new Map(), absentOf = new Map(), installedFamilies = new Map();
-    const fontOps = (ops, force = false) => {
-      const due = stacksDue();
-      if (due || force) { stacksDirty = false; stacksScannedAt = performance.now(); }
+    const fontOps = (ops, force = false, scanAbsent = true) => {
+      const due = scanAbsent && stacksDue();
+      if (due || (force && scanAbsent)) { stacksDirty = false; stacksScannedAt = performance.now(); }
+      else if (force && !scanAbsent) { stacksDirty = true; stacksMarkedAt = performance.now() - 350; armStacks(); }
       for (const [id, root] of roots) {
         if (root.nodeType !== 9) continue;
         const required = fontRequirements(root, fontDescriptor, sha256), signature = JSON.stringify(required);
         // The stacks in use only settle with the document: sweep again when the requirements or completeness change.
         const key = `${signature}|${complete()}`; let changed = false;
-        if (force || due || absentKeys.get(id) !== key) { absentKeys.set(id, key); const absent = absentFonts(root, installedFamilies); changed = JSON.stringify(absent) !== JSON.stringify(absentOf.get(id) ?? []); absentOf.set(id, absent); }
-        if (force || changed || reportedRequirements.get(id) !== signature) { reportedRequirements.set(id, signature); const absent = absentOf.get(id); ops.push(absent.length ? { op: 'fonts', id, required, absent } : { op: 'fonts', id, required }); }
+        if (scanAbsent && (force || due || absentKeys.get(id) !== key)) { absentKeys.set(id, key); const absent = absentFonts(root, installedFamilies); changed = JSON.stringify(absent) !== JSON.stringify(absentOf.get(id) ?? []); absentOf.set(id, absent); }
+        if (force || changed || reportedRequirements.get(id) !== signature) { reportedRequirements.set(id, signature); const absent = absentOf.get(id) ?? []; ops.push(absent.length ? { op: 'fonts', id, required, absent } : { op: 'fonts', id, required }); }
       }
       return ops;
     };
@@ -1088,7 +1089,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // by time after 256 visits, with the same byte/document bounds.
       const root = idOf(document), out = chunk(1024, 1024);
       adoptedDirty = false;
-      return { root, nodes: out, ops: fontOps([], true), ...take(), ...header(), document_mode: documentMode() };
+      return { root, nodes: out, ops: fontOps([], true, false), ...take(), ...header(), document_mode: documentMode() };
     };
     const svgImageKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'); return href && !href.startsWith('#') ? resource(href, node.baseURI, 'image') : null; };
     // Protocol 501: `<use href="sprite.svg#icon">` names a symbol in another document (no fragment: nothing).

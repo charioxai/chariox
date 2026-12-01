@@ -322,15 +322,25 @@ export class Mirror2 {
     const installAt = timestamp();
     const world = await this.host.browser.ensureFocusWorld(connection, sessionId, tab.target_id, frameTree.frame, { timeoutMs: patience?.() });
     if (!Number.isSafeInteger(world.contextId) || world.contextId <= 0) throw new Error('MP-11: mirror isolated world unavailable');
+    let precheckedLarge;
     if (!world.mirror2Installed) {
-      const installed = await connection.send('Runtime.evaluate', { expression: `typeof globalThis.__charioxMirror2?.get === "function" || ${mirror2ObserverExpression()}`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
-      if (installed.exceptionDetails || installed.result?.value !== true) throw new Error('MP-11: mirror observer unavailable');
-      world.mirror2Installed = true;
+      // focusWorldSource pre-installs __charioxMirror2 on new documents; probe with a tiny expression and combine
+      // watchCss's size check to avoid re-sending and re-parsing the observer source on every navigation.
+      const probed = await connection.send('Runtime.evaluate', { expression: `({ ok: typeof globalThis.__charioxMirror2?.get === "function", large: document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000 })`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
+      const value = !probed.exceptionDetails && probed.result?.value && typeof probed.result.value === 'object' ? probed.result.value : null;
+      if (value?.ok === true) {
+        world.mirror2Installed = true;
+        precheckedLarge = Boolean(value.large);
+      } else {
+        const installed = await connection.send('Runtime.evaluate', { expression: `typeof globalThis.__charioxMirror2?.get === "function" || ${mirror2ObserverExpression()}`, ...worldContext(world), returnByValue: true }, sessionId, { timeoutMs: patience?.() });
+        if (installed.exceptionDetails || installed.result?.value !== true) throw new Error('MP-11: mirror observer unavailable');
+        world.mirror2Installed = true;
+      }
     }
     this.host.timing?.('mirror2_world_install', installAt);
     const out = { connection, sessionId, contextId: world.contextId, uniqueContextId: world.uniqueContextId, navigatedAt: cached?.navigatedAt, frame: frameTree.frame, ref: observerRef(stream) };
     const cssAt = timestamp();
-    await this.watchCss(out, frameTree.frame.id, stream.id, patience);
+    await this.watchCss(out, frameTree.frame.id, stream.id, patience, precheckedLarge);
     this.host.timing?.('mirror2_world_css', cssAt);
     return out;
   }
@@ -342,8 +352,8 @@ export class Mirror2 {
     await this.evaluate(world, `globalThis.__charioxMirror2.scriptFonts(${fonts.serial},${JSON.stringify(fonts.css)})`);
     world.scriptFontsSerial = fonts.serial;
   }
-  async watchCss(world, frameId, streamId, patience) {
-    const large = await this.evaluate(world, "document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000", false, patience?.());
+  async watchCss(world, frameId, streamId, patience, precheckedLarge) {
+    const large = typeof precheckedLarge === 'boolean' ? precheckedLarge : await this.evaluate(world, "document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000", false, patience?.());
     world.holdInitialPaint = large;
     const cssAt = timestamp();
     // Activation re-reads sheet owners; ordinary pages need not await resource
@@ -412,17 +422,21 @@ export class Mirror2 {
   // Fields the kernel filled from the Vault, by node identity: top-level refs
   // are `backend:N`, child-frame refs `frame:<id>:<loader>:backend:N` (prefix).
   async protectTargets(world, tab, policy, prefix = '', patience) {
+    const matching = policy.display_masked === false ? [] : policy.targets.filter(target =>
+      target.kind === 'browser' && target.target_id === tab.target_id && typeof target.node_ref === 'string' &&
+      !(prefix ? !target.node_ref.startsWith(prefix) : target.node_ref.startsWith('frame:') || target.document_id && target.document_id !== tab.document_id) &&
+      /^backend:([1-9][0-9]*)$/.test(target.node_ref.slice(prefix.length))
+    );
+    if (!world.hasProtectedTargets && !matching.length) return;
     await this.evaluate(world, `${world.ref}.resetTargets()`, false, patience?.());
-    if (policy.display_masked === false) return;
-    for (const target of policy.targets) {
-      if (target.kind !== 'browser' || target.target_id !== tab.target_id || typeof target.node_ref !== 'string') continue;
-      if (prefix ? !target.node_ref.startsWith(prefix) : target.node_ref.startsWith('frame:') || target.document_id && target.document_id !== tab.document_id) continue;
+    world.hasProtectedTargets = false;
+    for (const target of matching) {
       const match = /^backend:([1-9][0-9]*)$/.exec(target.node_ref.slice(prefix.length));
-      if (!match) continue;
       try {
         const { object } = await world.connection.send('DOM.resolveNode', { backendNodeId: Number(match[1]), executionContextId: world.contextId }, world.sessionId);
         const marked = await world.connection.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){return ${world.ref}.protect.call(this,${JSON.stringify(target.value_hash ?? null)},${JSON.stringify(target.fill_revision ?? null)})}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
         if (marked.exceptionDetails || marked.result?.value !== true) throw new Error('MP-11: protected target unavailable');
+        world.hasProtectedTargets = true;
         await world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
       } catch (error) {
         if (/No node with given id|Could not find node/.test(error?.message ?? '')) continue; // departed node: no pixels
