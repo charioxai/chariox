@@ -19,7 +19,7 @@ pub use linux::{end_runs, establish};
 #[cfg(target_os = "macos")]
 pub use macos::end_runs;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{end_everything, RunGroup};
+pub(crate) use macos::{end_everything, group_members, process, Process, RunGroup};
 
 /// Why a kernel without its own cgroup starts no provider, and what fixes it.
 pub const REFUSAL: &str = "This kernel has no cgroup of its own to contain provider processes, so it starts none. Start it with its systemd unit (Delegate=yes), or start a hand-run kernel with: systemd-run --user --scope -p Delegate=yes <command>";
@@ -179,51 +179,145 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
+    use std::io;
     use std::sync::{Mutex, PoisonError};
 
-    /// The groups of the runs that are running, built at spawn. The lock is
-    /// held only to add, drop or copy entries.
-    static GROUPS: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+    /// The groups of the runs that are running, each with its leader's start,
+    /// built at spawn. The lock is held only to add, drop or copy entries.
+    static GROUPS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
 
-    /// A run's process group: its first process leads a session of its own.
+    /// What macOS reports of one process, a zombie included.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Process {
+        pub(crate) group: u32,
+        /// Microseconds since the epoch: with the PID it tells this process
+        /// from a later one that got the same PID.
+        pub(crate) start: u64,
+        pub(crate) exited: bool,
+    }
+
+    /// `pid`'s group and start; ESRCH once it is reaped.
+    pub(crate) fn process(pid: u32) -> io::Result<Process> {
+        let pid = libc::c_int::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 1)
+            .ok_or_else(|| io::Error::other("reserved process target"))?;
+        // SAFETY: proc_bsdinfo is plain data, and the kernel writes at most `size` bytes into it.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            )
+        };
+        if read != size {
+            return Err(if read <= 0 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::other("short process identity")
+            });
+        }
+        Ok(Process {
+            group: info.pbi_pgid,
+            start: info
+                .pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec),
+            exited: info.pbi_status == libc::SZOMB,
+        })
+    }
+
+    /// The PIDs in process group `group`, zombies included.
+    pub(crate) fn group_members(group: u32) -> io::Result<Vec<u32>> {
+        // sys/proc_info.h
+        const PROC_PGRP_ONLY: u32 = 2;
+        let mut capacity = 64;
+        loop {
+            let mut pids = vec![0 as libc::c_int; capacity];
+            let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice()))
+                .map_err(io::Error::other)?;
+            // SAFETY: the kernel writes at most `bytes` into `pids`.
+            let filled = unsafe {
+                libc::proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), bytes)
+            };
+            let Ok(filled) = usize::try_from(filled) else {
+                return Err(io::Error::last_os_error());
+            };
+            let count = filled / std::mem::size_of::<libc::c_int>();
+            if count < capacity {
+                return Ok(pids[..count]
+                    .iter()
+                    .filter_map(|pid| u32::try_from(*pid).ok())
+                    .filter(|pid| *pid > 0)
+                    .collect());
+            }
+            capacity *= 2;
+        }
+    }
+
+    /// A run's process group: its first process leads a session of its own,
+    /// recorded with its start so a later process with its PID is never taken
+    /// for it.
     #[derive(Default)]
-    pub(crate) struct RunGroup(Mutex<Option<i32>>);
+    pub(crate) struct RunGroup(Mutex<Option<(u32, u64)>>);
 
     impl RunGroup {
-        /// `leader` was spawned as the leader of a new session.
+        /// `leader` was spawned as the leader of a new session; the caller
+        /// still holds it unreaped, so this reads the process it started.
         pub(crate) fn record(&self, leader: u32) {
-            let Ok(group) = i32::try_from(leader) else {
+            let Ok(found) = process(leader) else {
                 return;
             };
-            if group <= 1 {
+            if found.group != leader {
                 return;
             }
             GROUPS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(group);
-            if let Some(previous) = self
+                .insert(leader, found.start);
+            if let Some((previous, _)) = self
                 .0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .replace(group)
+                .replace((leader, found.start))
             {
-                forget(previous);
+                if previous != leader {
+                    forget(previous);
+                }
             }
+        }
+
+        /// A run whose leader was recorded with `start`.
+        #[cfg(test)]
+        pub(crate) fn recorded(leader: u32, start: u64) -> Self {
+            Self(Mutex::new(Some((leader, start))))
         }
 
         /// Kills every process still in the run's group.
         pub(crate) fn end(&self) {
-            if let Some(group) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
-                kill(group);
+            if let Some((group, start)) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+                kill(group, start);
+            }
+        }
+
+        /// Kills the run's group when `leader` leads it.
+        pub(crate) fn end_tree_of(&self, leader: u32) {
+            if let Some((group, start)) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+                if group == leader {
+                    kill(group, start);
+                }
             }
         }
     }
 
     impl Drop for RunGroup {
         fn drop(&mut self) {
-            if let Some(group) = self
+            if let Some((group, _)) = self
                 .0
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -234,17 +328,40 @@ mod macos {
         }
     }
 
-    fn forget(group: i32) {
+    fn forget(group: u32) {
         GROUPS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&group);
     }
 
-    fn kill(group: i32) {
-        if group > 1 {
+    /// Whether `group` is still the run's group whose leader started at
+    /// `start`. While the leader runs (or waits unreaped) its PID is that
+    /// process's, so a start that differs means the PID was reused and the run's
+    /// group is gone. Once the leader is reaped, members it left keep the group
+    /// ID, and macOS gives no new process a PID that names a living group; the
+    /// members must all have started after the leader. Only a group ID reused
+    /// after a full PID wrap, whose new leader has also exited, would pass.
+    fn still_the_run(group: u32, start: u64) -> bool {
+        match process(group) {
+            Ok(leader) => leader.start == start && leader.group == group,
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => group_members(group)
+                .is_ok_and(|members| {
+                    members
+                        .iter()
+                        .all(|pid| process(*pid).is_ok_and(|member| member.start >= start))
+                }),
+            Err(_) => false,
+        }
+    }
+
+    fn kill(group: u32, start: u64) {
+        let Ok(target) = libc::pid_t::try_from(group) else {
+            return;
+        };
+        if target > 1 && still_the_run(group, start) {
             // SAFETY: a negative PID other than -1 names exactly one process group.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+            unsafe { libc::kill(-target, libc::SIGKILL) };
         }
     }
 
@@ -260,8 +377,8 @@ mod macos {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        for group in groups {
-            kill(group);
+        for (group, start) in groups {
+            kill(group, start);
         }
     }
 }
@@ -272,43 +389,103 @@ mod tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
+    use super::macos::{process, RunGroup};
+    use crate::runtime::process_resources::Run;
     use std::io::BufRead;
     use std::process::Stdio;
 
-    /// A run is its own session and process group: stopping it kills its
-    /// leader and every member still in the group.
-    #[test]
-    fn stopping_a_run_ends_its_process_group() {
-        let run = crate::runtime::process_resources::Run::new("macos-group").unwrap();
+    /// A run's leader, which starts one child in its group and one that
+    /// calls setsid itself, and their PIDs, read once both run.
+    fn leader_with_two_children(run: &Run) -> (std::process::Child, u32, u32) {
         let mut command = std::process::Command::new("/bin/sh");
         command
-            .args(["-c", "sleep 301 & echo $!; wait"])
+            .args([
+                "-c",
+                "sleep 301 & echo $!; /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); $|=1; print \"$$\\n\"; sleep 301' & wait",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut leader = crate::process_spawn::spawn_command(command, &run).unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(leader.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let member: i32 = line.trim().parse().unwrap();
-        assert_eq!(unsafe { libc::getpgid(member) }, leader.id() as i32);
+        let mut leader = crate::process_spawn::spawn_command(command, run).unwrap();
+        let mut lines = std::io::BufReader::new(leader.stdout.take().unwrap()).lines();
+        let mut next = || {
+            lines
+                .next()
+                .unwrap()
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+        };
+        let (member, escaped) = (next(), next());
+        (leader, member, escaped)
+    }
+
+    fn running(pid: u32) -> bool {
+        process(pid).is_ok_and(|found| !found.exited)
+    }
+
+    /// Ends one of this test's own children by its exact PID.
+    fn end_own(pid: u32) {
+        if pid > 1 && running(pid) {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+    }
+
+    /// A run is its own session and process group: stopping it kills its
+    /// leader and every member still in the group. A child that calls setsid
+    /// itself leaves the group and outlives the stop: the stated macOS limit.
+    #[test]
+    fn stopping_a_run_ends_its_process_group_and_a_setsid_child_escapes() {
+        let run = Run::new("macos-group").unwrap();
+        let (mut leader, member, escaped) = leader_with_two_children(&run);
+        assert_eq!(
+            process(member).unwrap().group,
+            leader.id(),
+            "the child is in the run's group"
+        );
+        assert_eq!(
+            process(escaped).unwrap().group,
+            escaped,
+            "the setsid child leads a group of its own"
+        );
         run.end();
         leader.wait().unwrap();
+        // Gone, or a zombie launchd has yet to reap.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        // Gone, or a zombie launchd has yet to reap: its group is empty.
-        while unsafe { libc::kill(-(leader.id() as i32), 0) } == 0
-            && std::time::Instant::now() < deadline
-        {
+        while running(member) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let survived = unsafe { libc::kill(member, 0) } == 0
-            && unsafe { libc::getpgid(member) } == leader.id() as i32
-            && unsafe { libc::kill(-(leader.id() as i32), 0) } == 0;
-        if survived {
-            // Only this test's own sleeper, still in the run's group.
-            unsafe { libc::kill(member, libc::SIGKILL) };
-        }
+        let (survived, escaped_runs) = (running(member), running(escaped));
+        end_own(member);
+        end_own(escaped);
         assert!(!survived, "a member of the run's group outlived its stop");
+        assert!(
+            escaped_runs,
+            "a setsid child leaves the group: the stop does not reach it"
+        );
+    }
+
+    /// A recorded group is signalled only while its leader is the process
+    /// recorded at spawn: a PID that now names a later process (another start)
+    /// is never signalled.
+    #[test]
+    fn a_group_whose_leader_started_at_another_time_is_never_signalled() {
+        let run = Run::new("macos-reused").unwrap();
+        let (mut leader, member, escaped) = leader_with_two_children(&run);
+        end_own(escaped);
+        let start = process(leader.id()).unwrap().start;
+        let reused = RunGroup::recorded(leader.id(), start + 1);
+        reused.end();
+        reused.end_tree_of(leader.id());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let untouched = running(leader.id()) && running(member);
+        run.end();
+        leader.wait().unwrap();
+        end_own(member);
+        assert!(
+            untouched,
+            "a group recorded with another start was signalled"
+        );
     }
 }
