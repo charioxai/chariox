@@ -91,6 +91,25 @@ function protocolJobs(source) {
     } else {
       const kernelIndex = job.steps.findIndex(step => step.name === 'Test kernel App routing and durable writer');
       assert.ok(kernelIndex >= 0);
+      const kernelCommands = activeCommands(job.steps[kernelIndex]);
+      assert.ok(
+        kernelCommands.includes('cargo test --locked -p chariox-kernel --lib --no-run'),
+        `${job.platform} must compile kernel libtest in the App routing step`,
+      );
+      assert.ok(
+        kernelCommands.some(line => line.includes('cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1')),
+        `${job.platform} must execute each filtered kernel App routing and durable-writer suite`,
+      );
+      for (const filter of ['runtime::app_control::', 'runtime::app_files_broker::tests::', 'durable_state::']) {
+        assert.ok(
+          kernelCommands.some(line => line.includes(filter)),
+          `${job.platform} App routing step must include filter ${filter}`,
+        );
+      }
+      assert.ok(
+        kernelCommands.includes('app_kernel_failures=1') && kernelCommands.includes('exit "$app_kernel_failures"'),
+        `${job.platform} App routing step must propagate filtered test failures`,
+      );
       if (job.platform === 'ubuntu-latest') {
         const swapIndex = job.steps.findIndex(step => step.name === 'Add swap for the kernel test build');
         assert.ok(swapIndex >= 0 && swapIndex < kernelIndex, 'Linux components job must add swap before kernel libtest');
@@ -235,6 +254,20 @@ test('restricting swap setup to native-cli is detected in the matrix plan', () =
     "      - name: Add swap for the kernel test build\n        if: runner.os == 'Linux'",
     "      - name: Add swap for the kernel test build\n        if: runner.os == 'Linux' && matrix.check == 'native-cli'",
   );
+  assert.notEqual(wrong, workflow);
+  assert.throws(() => protocolJobs(wrong));
+});
+
+test('emptying the App routing and durable-writer step is detected', () => {
+  const stepStart = workflow.indexOf('      - name: Test kernel App routing and durable writer\n');
+  const nextStep = workflow.indexOf('\n      - name: Test native CLI developer dispatch\n', stepStart);
+  assert.ok(stepStart >= 0 && nextStep > stepStart);
+  const replacement = [
+    '      - name: Test kernel App routing and durable writer',
+    "        if: matrix.check == 'components'",
+    '        run: echo skipped',
+  ].join('\n');
+  const wrong = `${workflow.slice(0, stepStart)}${replacement}${workflow.slice(nextStep)}`;
   assert.notEqual(wrong, workflow);
   assert.throws(() => protocolJobs(wrong));
 });
