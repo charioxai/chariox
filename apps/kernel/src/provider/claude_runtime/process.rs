@@ -307,7 +307,7 @@ static PAUSE_AFTER_SPAWN: Mutex<Option<SpawnPause>> = Mutex::new(None);
 /// The next Claude child stops right after its OS spawn and record, before its
 /// setup, says so, and goes on when released. Only for a test run in a process
 /// of its own: every spawn of the process consults it.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn pause_next_spawn_after_start_for_test() -> (Receiver<()>, mpsc::Sender<()>) {
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
