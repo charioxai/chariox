@@ -2394,7 +2394,7 @@ mod tests {
         }
         let workflow = app
             .sessions_mut()
-            .create_workflow(session_id, Some("restart-publication".to_string()))
+            .create_workflow(session_id, Some(format!("restart-{agent_id}")))
             .expect("workflow should create");
         let node = app
             .sessions_mut()
@@ -5569,6 +5569,113 @@ mod tests {
         );
         assert_eq!(summary.accepted_local_redispatched, 2, "{summary:?}");
         assert_eq!(summary.failed_reconciliations, 0, "{summary:?}");
+    }
+
+    /// Agents of one Room, each with an accepted workflow node turn lost by a restart.
+    fn runtime_with_workflow_prompts(count: usize) -> (KernelRuntimeState, String, Vec<String>) {
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+        let workspace = std::env::current_dir().expect("test workspace should resolve");
+        let (session, first) = KernelSessionService::new(&mut app)
+            .create_session(
+                CreateSessionRequest::new(workspace.to_string_lossy(), workspace.to_string_lossy())
+                    .with_agent_defaults(crate::session::SessionAgentDefaults {
+                        provider: "dev-stub".into(),
+                        ..Default::default()
+                    }),
+            )
+            .expect("session should create");
+        let mut agents = vec![first];
+        for _ in 1..count {
+            agents.push(
+                KernelSessionService::new(&mut app)
+                    .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub"))
+                    .expect("agent should spawn"),
+            );
+        }
+        let mut session_with_agents = app.sessions().get_session(session.id()).unwrap();
+        session_with_agents.set_agents(agents.clone());
+        app.sessions_mut().restore_session(session_with_agents);
+        let _attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "attachment-restart-prompt-queue",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should attach");
+        for (index, agent) in agents.iter().enumerate() {
+            let (workflow_run_id, node_run_id) =
+                start_restart_workflow_node(&mut app, session.id(), agent, false);
+            let prompt = PromptQueueItem::new(
+                format!("pending-restart-workflow-{index}"),
+                crate::scheduler::runtime::workflow_prompt_source_attachment_id(&workflow_run_id),
+                agent.id(),
+                "resume queued work",
+                PromptStatus::Queued,
+            )
+            .with_workflow_context(&workflow_run_id, &node_run_id)
+            .with_durable_operation(
+                format!("workflow-restart-{index}"),
+                format!("workflow-restart-{index}"),
+            );
+            let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+                .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+                .expect("workflow prompt should be admitted")
+            else {
+                panic!("workflow prompt should start");
+            };
+            app.mark_active_prompt_delivery(
+                session.id(),
+                agent.id(),
+                prompt.id(),
+                crate::session::DurablePromptDeliveryPhase::Accepted,
+                None,
+                None,
+            )
+            .expect("accepted delivery should persist");
+        }
+        let session_id = session.id().to_string();
+        let agent_ids = agents.iter().map(|agent| agent.id().to_string()).collect();
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        );
+        (router.runtime_state(), session_id, agent_ids)
+    }
+
+    /// Review P1 on #1854: two workflow agents of one Room need new workflow-capable processes
+    /// after a restart, and the first one's handshake does not answer. The second one's launch
+    /// leaves the first one's starting process alone: both turns reach their providers, each on
+    /// the process launched for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_workflow_launch_in_the_room_keeps_the_first_ones_starting_process() {
+        let (runtime, session_id, agents) = runtime_with_workflow_prompts(2);
+
+        let (delivered_while_held, summary) =
+            recover_with_a_held_handshake(&runtime, &agents[0], &session_id, &agents[1]).await;
+
+        assert!(
+            delivered_while_held,
+            "the second agent's turn should reach its provider while the first launch is held"
+        );
+        assert_eq!(summary.accepted_local_redispatched, 2, "{summary:?}");
+        assert_eq!(summary.failed_reconciliations, 0, "{summary:?}");
+        let ended: Vec<_> = runtime
+            .owned
+            .provider_store
+            .list_runs()
+            .into_iter()
+            .filter(|run| run.state() == crate::provider::ProviderRunState::Ended)
+            .map(|run| {
+                (
+                    run.agent_instance_id().map(str::to_owned),
+                    run.id().to_owned(),
+                )
+            })
+            .collect();
+        assert!(
+            ended.is_empty(),
+            "no launch ends another agent's starting process: {ended:?}"
+        );
     }
 
     /// Row 361: a workflow node's turn needs a new workflow-capable process after a restart, and

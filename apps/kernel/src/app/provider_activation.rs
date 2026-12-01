@@ -78,8 +78,12 @@ impl ProviderRunActivationState {
                         app.sessions.set_active_provider_run(&session_id, None)?;
                         app.providers.clear_runtime(active_run_id);
                     }
+                    // Another agent's process that is still starting belongs to that agent's own
+                    // launch (a recovery handshake runs without the app): it is left to finish.
                     ProviderRunState::Starting => {
-                        if active_run.client_interface().is_chariox() {
+                        if active_run.client_interface().is_chariox()
+                            && active_run.agent_instance_id() == request.agent_id.as_deref()
+                        {
                             let outcome = app
                                 .providers
                                 .terminate_run_provider_only(&session_id, active_run_id)?;

@@ -182,7 +182,6 @@ impl DaemonApp {
             Some(&agent),
             request,
         )?;
-        let mut replace_environment = false;
         // Its agent's settings changed while it ran and it is between turns now: the turn that
         // starts runs on the new settings, in a new process.
         if let Some(stale_run) = self
@@ -262,15 +261,9 @@ impl DaemonApp {
             // Codex holds a native thread writer for the life of its app-server.
             // Settle the idle process before resuming that same native conversation.
             self.end_agent_provider_run(session_id, agent_id)?;
-            replace_environment = true;
         }
 
-        // Replacement uses normal activation after settling the previous process.
-        if replace_environment {
-            return Ok(PromptProviderRun::Ready(
-                self.launch_provider(request)?.id().to_string(),
-            ));
-        }
+        // A replacement's handshake also runs without the app, like any new process's.
         self.start_detached_provider_launch(request, false)
             .map(PromptProviderRun::Started)
     }
@@ -359,10 +352,17 @@ mod tests {
             .save(session.project_id(), 1, record("APP_LABEL=second"))
             .unwrap();
         // The idle process is replaced; the new one waits out its predecessor's retirement.
-        let changed = crate::test_support::retry_while_retiring(&mut app, |app| {
-            app.ensure_prompt_provider_run_for_agent(session.id(), agent.id())
+        // Review P2 on #1854: the replacement's handshake runs without the app, like any new
+        // process's, so a caller that lets the app go meanwhile holds back no other agent.
+        let started = crate::test_support::retry_while_retiring(&mut app, |app| {
+            app.start_prompt_provider_run_for_agent(session.id(), agent.id())
         })
         .unwrap();
+        assert!(
+            matches!(started, PromptProviderRun::Started(_)),
+            "the replacement process is started with its handshake still to come"
+        );
+        let changed = app.initialize_prompt_provider_run(started).unwrap();
         assert_ne!(first, changed);
         assert_eq!(
             app.providers.get_run(&first).unwrap().state(),
