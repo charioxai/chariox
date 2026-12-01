@@ -447,9 +447,9 @@ try {
     return file;
   }
 
-  // Dismiss Wikipedia fundraising banner if present
+  // Dismiss Wikipedia fundraising banner if present (symmetric with Selkies).
   async function dismissWikiBanner() {
-    const closeBox = await boxInPage('.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i]');
+    const closeBox = await boxInPage('.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button');
     if (closeBox) {
       await page.mouse.click(closeBox.x + closeBox.width / 2, closeBox.y + closeBox.height / 2);
       await page.waitForTimeout(800);
@@ -518,6 +518,7 @@ try {
 
   // --- C7: Scrolling (first-frame latency + sustained 120@20, 120@60, 16@60 + fling) ---
   console.error('[cx] C7');
+  await dismissWikiBanner();
   {
     const firstSamples = [];
     const surf = await activeSurface().boundingBox();

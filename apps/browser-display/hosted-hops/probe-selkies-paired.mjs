@@ -276,7 +276,7 @@ try {
   }
 
   async function dismissWikiBanner() {
-    const close = await pageControl('.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i]');
+    const close = await pageControl('.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button');
     if (close) {
       await page.mouse.click(close.cx, close.cy);
       await page.waitForTimeout(800);
@@ -371,6 +371,7 @@ try {
   // --- C7: Scrolling ---
   if (!cfg.onlyResize) {
     console.error('[sk] C7');
+    await dismissWikiBanner();
     const firstSamples = [];
     const surf = await surface().boundingBox();
     const scrollRoi = { x: Math.round(surf.x + surf.width * 0.35), y: Math.round(surf.y + surf.height * 0.35), width: 140, height: 140 };
