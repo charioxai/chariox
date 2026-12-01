@@ -72,7 +72,9 @@ impl KernelRuntimeOwnedState {
             .find(|task| {
                 task.prompt_id == prompt || task.pending_prompt_id.as_deref() == Some(prompt)
             });
-        if let Some(task) = task {
+        // The worker's word that a stop settled is no new Stop: a task already stopped on purpose
+        // keeps that stop as recorded, a handover a pending move will finish included.
+        if let Some(task) = task.filter(|task| !task.cancelled_on_purpose()) {
             let initiator = task.recorded_cancel_initiator();
             self.durable_state_store
                 .agent_lifecycle(initiator.cancel_task(task.task_id, owner, task.revision))?;
