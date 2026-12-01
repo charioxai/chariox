@@ -28,6 +28,31 @@
       "effect": "write"
     },
     {
+      "name": "open_pull_request",
+      "description": "Open a pull request after owner approval.",
+      "effect": "approval",
+      "approvalReason": "Opens a pull request in the name of the service account",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "repo",
+          "title"
+        ]
+      }
+    },
+    {
       "name": "approve_pull_request",
       "description": "Approve a pull request after owner approval.",
       "effect": "approval",

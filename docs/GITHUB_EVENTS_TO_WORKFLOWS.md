@@ -85,9 +85,10 @@ without the leading slash. Example names below (`github`, `review-workflow`,
 
 ### 1. Install the App
 
-Build the standalone App from `charioxai/chariox-app-github` into an external directory
-(the raw checkout has no built `bundle/ui/index.html` or bundled icon), then install it
-as described in [Kernel App development](APPS_DEV_PUSH.md):
+Build the standalone App from `charioxai/chariox-app-github` into a **new** (non-existent)
+absolute directory outside the checkout (the raw checkout has no built `bundle/ui/index.html`
+or bundled icon, and the build script refuses existing paths so it never deletes existing files),
+then install it as described in [Kernel App development](APPS_DEV_PUSH.md):
 
 ```sh
 pnpm --dir /path/to/chariox-app-github --ignore-workspace install --frozen-lockfile

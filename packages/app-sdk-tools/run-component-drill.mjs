@@ -61,8 +61,15 @@ path = ${tomlEscape(drillPath)}
   writeFileSync(join(drillDir, 'Cargo.toml'), manifest);
   const env = {
     ...process.env,
-    CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || join(ossRoot, 'target'),
+    CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(ossRoot, 'target'),
   };
+  // Preserve caller-relative component paths before running Cargo in ossRoot
+  // (where rust-toolchain.toml pins the workspace Rust toolchain).
+  for (const [key, value] of Object.entries(env)) {
+    if (/^CHARIOX_[A-Z0-9_]+_COMPONENT$/.test(key) && value) {
+      env[key] = resolve(value);
+    }
+  }
   const cargoArgs = [
     'test',
     '--manifest-path',
@@ -71,7 +78,7 @@ path = ${tomlEscape(drillPath)}
     stem,
     ...extraArgs,
   ];
-  const result = spawnSync('cargo', cargoArgs, { stdio: 'inherit', env });
+  const result = spawnSync('cargo', cargoArgs, { stdio: 'inherit', env, cwd: ossRoot });
   process.exitCode = result.error ? 1 : (result.status ?? 1);
 } finally {
   rmSync(tempRoot, { recursive: true, force: true });
