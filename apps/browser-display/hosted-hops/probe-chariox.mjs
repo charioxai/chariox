@@ -386,7 +386,7 @@ try {
   {
     const samples = [];
     try {
-      await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
+      await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org', true);
       await dismissWikiBanner();
       const readThemeBoxes = async () => ({
         dayBox: (await boxInPage('label[for="skin-client-pref-skin-theme-value-day"]')) ?? (await boxInPage('#skin-client-pref-skin-theme-value-day')),
@@ -922,7 +922,7 @@ try {
   {
     const samples = [];
     try {
-      await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
+      await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org', true);
       await dismissWikiBanner();
       await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
