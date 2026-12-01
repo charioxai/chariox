@@ -1207,7 +1207,11 @@ impl PtyManager {
         let _exit_group = process_group.and_then(|leader| {
             let leader = u32::try_from(leader).ok()?;
             let start = crate::runtime::owned_process_signals::linux_start(leader).ok()??;
-            Some(crate::runtime::provider_exit_groups::record(leader, start))
+            Some(crate::runtime::provider_exit_groups::record(
+                crate::runtime::owned_process_signals::ProcessWitness::session_leader(
+                    leader, start,
+                ),
+            ))
         });
         self.processes.insert(
             process_key.clone(),

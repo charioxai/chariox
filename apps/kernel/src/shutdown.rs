@@ -290,6 +290,9 @@ pub(crate) mod deadline_exit_test {
     /// (a terminal's foreground job) that records itself too.
     pub(crate) const LEADER_WITH_FOREGROUND_JOB: &str = "echo $$ >> \"$0\"; python3 -c 'import os, sys, time; os.setpgid(0, 0); open(sys.argv[1], \"a\").write(str(os.getpid()) + \"\\n\"); time.sleep(301)' \"$0\" & exec sleep 301";
     pub(crate) const LEADER: &str = "echo $$ >> \"$0\"; exec sleep 301";
+    /// Starts a helper in a session of its own on the first line of its stdin,
+    /// then exits once its stdin closes.
+    pub(crate) const LAUNCHER_OF_A_HELPER: &str = "read _; python3 -c 'import os, sys, time; os.setsid(); open(sys.argv[1], \"a\").write(str(os.getpid()) + \"\\n\"); time.sleep(301)' \"$0\" & read _";
 
     /// Set only in the re-run child: where its provider processes write their PIDs.
     pub(crate) fn pid_file() -> Option<PathBuf> {
@@ -304,8 +307,8 @@ pub(crate) mod deadline_exit_test {
             .collect()
     }
 
-    /// In the child: once `count` provider processes run, the stop's deadline exits it.
-    pub(crate) fn exit_at_the_deadline(pid_file: &Path, count: usize) -> ! {
+    /// In the child: returns once `count` provider processes run.
+    pub(crate) fn wait_for_providers(pid_file: &Path, count: usize) {
         let started = Instant::now();
         while pids(pid_file).len() < count {
             assert!(
@@ -314,6 +317,11 @@ pub(crate) mod deadline_exit_test {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// In the child: once `count` provider processes run, the stop's deadline exits it.
+    pub(crate) fn exit_at_the_deadline(pid_file: &Path, count: usize) -> ! {
+        wait_for_providers(pid_file, count);
         let watchdog = super::ShutdownWatchdog::start(Duration::from_millis(100)).unwrap();
         let mut state = watchdog.shared.state.lock().unwrap();
         state.started = Some(Instant::now());
