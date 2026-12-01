@@ -403,6 +403,9 @@ try {
         if (settled.dayBox && settled.nightBox) ({ dayBox, nightBox } = settled);
         const bgRoi = { x: Math.round(surf.x + 12), y: Math.round(surf.y + 120), width: 32, height: 32 };
         for (let i = 0; i < clickTrials; i++) {
+          await dismissWikiBanner();
+          const cur = await readThemeBoxes();
+          if (cur.dayBox && cur.nightBox) ({ dayBox, nightBox } = cur);
           const dark = i % 2 === 0;
           const target = dark ? nightBox : dayBox;
           const g = await armPixels(bgRoi, 'latency', { luminance: dark ? [0, 110] : [180, 255] }, 'click');
@@ -415,6 +418,9 @@ try {
           }
           await page.waitForTimeout(350);
         }
+        await dismissWikiBanner();
+        const finalBoxes = await readThemeBoxes();
+        if (finalBoxes.dayBox) dayBox = finalBoxes.dayBox;
         await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
         await page.waitForTimeout(800);
       } else {
@@ -697,6 +703,7 @@ try {
           const destTarget = await captureTarget(headRoi, 'target-chariox-linkdest.png');
           await backBtn.click();
           await page.waitForTimeout(2000);
+          await dismissWikiBanner();
           const c6WikiTarget = await captureTarget(headRoi, 'target-chariox-c6-wiki.png');
           await fwdBtn.click();
           await page.waitForTimeout(1500);

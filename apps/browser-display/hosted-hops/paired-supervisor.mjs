@@ -152,9 +152,11 @@ async function runCharioxArm(runIndex, runDir) {
     await new Promise(r => setTimeout(r, 500));
 
     const kernelHome = path.join(stateDir, 'chariox-home');
+    const kernelXdgConfig = path.join(stateDir, 'xdg-config');
     await mkdir(kernelHome, { recursive: true, mode: 0o700 });
+    await mkdir(kernelXdgConfig, { recursive: true, mode: 0o700 });
     const kernelChild = spawnLogged(suite.kernelBin, [], {
-      ...(suite.preserveHome ? {} : { HOME: path.join(stateDir, 'home') }),
+      ...(suite.preserveHome ? { XDG_CONFIG_HOME: kernelXdgConfig, GTK_THEME: 'Adwaita' } : { HOME: path.join(stateDir, 'home') }),
       CHARIOX_HOME: kernelHome,
       CHARIOX_LOG_DIR: logsDir,
       CHARIOX_KERNEL_HOST: '127.0.0.1',
@@ -341,7 +343,7 @@ async function runSelkiesArm(runIndex, runDir, { resizeMode = false } = {}) {
       '--disable-backgrounding-occluded-windows',
       ...(resizeMode ? ['--start-maximized'] : ['--window-position=0,0', `--window-size=${viewportW},${viewportH}`]),
       'https://en.wikipedia.org/wiki/Web_browser',
-    ], { ...xenv, HOME: homeDir, TMPDIR: shortChromeProfile }, 'selkies-chrome');
+    ], { ...xenv, HOME: homeDir, XDG_CONFIG_HOME: path.join(homeDir, '.config'), GTK_THEME: 'Adwaita', TMPDIR: shortChromeProfile }, 'selkies-chrome');
 
     const selkiesArgs = [
       '-m', 'selkies',

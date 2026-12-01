@@ -332,9 +332,17 @@ try {
         await page.mouse.click(day.cx, day.cy);
         await page.waitForTimeout(1200);
         const bgRoi = { x: Math.round(bg.x), y: Math.round(bg.y), width: 32, height: 32 };
+        const readTheme = async () => ({
+          day: (await pageControl('label[for="skin-client-pref-skin-theme-value-day"]')) ?? (await pageControl('#skin-client-pref-skin-theme-value-day')),
+          night: (await pageControl('label[for="skin-client-pref-skin-theme-value-night"]')) ?? (await pageControl('#skin-client-pref-skin-theme-value-night')),
+        });
+        let curDay = day, curNight = night;
         for (let i = 0; i < clickTrials; i++) {
+          await dismissWikiBanner();
+          const cur = await readTheme();
+          if (cur.day && cur.night) ({ day: curDay, night: curNight } = cur);
           const dark = i % 2 === 0;
-          const target = dark ? night : day;
+          const target = dark ? curNight : curDay;
           const g = await armPixels(bgRoi, 'latency', { luminance: dark ? [0, 110] : [180, 255] }, 'click');
           await page.mouse.click(target.cx, target.cy);
           const res = await pixels.result();
@@ -342,7 +350,10 @@ try {
           else report.errors.push(`C1 trial ${i}: ${res.reason ?? 'null'} base=${g.baseline_mean?.toFixed?.(1)}`);
           await page.waitForTimeout(350);
         }
-        await page.mouse.click(day.cx, day.cy);
+        await dismissWikiBanner();
+        const finalTheme = await readTheme();
+        if (finalTheme.day) curDay = finalTheme.day;
+        await page.mouse.click(curDay.cx, curDay.cy);
         await page.waitForTimeout(800);
       } else {
         report.errors.push('C1: day/night toggle not found');
@@ -620,6 +631,7 @@ try {
           const destTarget = await captureTarget(headRoi, 'target-selkies-linkdest.png');
           await page.keyboard.press('Alt+ArrowLeft');
           await page.waitForTimeout(2000);
+          await dismissWikiBanner();
           const c6WikiTarget = await captureTarget(headRoi, 'target-selkies-c6-wiki.png');
           await page.keyboard.press('Alt+ArrowRight');
           await page.waitForTimeout(1500);
