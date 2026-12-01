@@ -257,3 +257,22 @@ test('skipDraw retains cloned VideoFrame and sizes canvas without 2D drawImage',
  assert.equal(outcome.drawn,true);assert.equal(draws,0);assert.equal(canvas.width,640);assert.equal(canvas.height,360);assert.equal(sink.last.n,7);
  sink.close();assert.equal(closed,1);
 });
+test('skipDraw materializes the last decoded VideoFrame onto the driver canvas before a partial tiles repair',async()=>{
+ const draws=[];let closed=0;
+ const canvas={isConnected:false,width:0,height:0,ownerDocument:{hidden:false},getContext:()=>({drawImage:(img,x,y,w,h)=>draws.push({n:img.n,x,y,w,h})})};
+ const image={n:42,clone(){return {n:42,close(){closed++}}}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true,skipDraw:true});
+ await sink.commit({image,decodedAt:1},{width:640,height:360});
+ assert.equal(draws.length,0);
+ // First partial repair after skipped video frame materializes the full base before tiles draw on top.
+ sink.overlay({width:640,height:360},true);
+ assert.deepEqual(draws,[{n:42,x:0,y:0,w:640,h:360}]);
+ // A subsequent partial repair does not redraw the stale video base over the prior tiles.
+ sink.overlay({width:640,height:360},true);
+ assert.equal(draws.length,1);
+ // Snapshot also reads the retained video frame if no repair materialized it yet.
+ await sink.commit({image:{n:43,clone(){return {n:43,close(){closed++}}}},decodedAt:2},{width:640,height:360});
+ const snap=[];sink.snapshot({globalCompositeOperation:'source-over',drawImage:(img)=>snap.push(img.n)});
+ assert.deepEqual(snap,[43]);
+ sink.close();assert.equal(closed,2);
+});

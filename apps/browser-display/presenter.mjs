@@ -189,7 +189,7 @@ export class BrowserDisplayPresenter {
       this.didDraw=this.outcomes.get(frame)?.drawn??true;
       this.prediction?.restore();
       const presented = performance.timeOrigin + performance.now();
-      if(patch)this.videoSink.overlay(frame);
+      if(patch)this.videoSink.overlay(frame,true);
       if (stripes){
         if(this.canvas.width!==frame.width)this.canvas.width=frame.width;
         if(this.canvas.height!==frame.height)this.canvas.height=frame.height;
