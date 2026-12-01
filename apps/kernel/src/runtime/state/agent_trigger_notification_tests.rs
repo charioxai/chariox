@@ -2228,6 +2228,96 @@ async fn a_notification_woken_agent_starts_a_gated_workflow() {
     assert_eq!(entry.binding_id, format!("manual:{endpoint}"));
 }
 
+// Row 599: an agent that started a run and follows it is woken once by that run's end: its
+// notification wakes it, and the start's receipt of the same end arrives handled, whichever of
+// the two the kernel reaches first.
+#[tokio::test]
+async fn an_agent_that_started_a_run_it_follows_is_woken_once_by_its_end() {
+    use crate::durable_state::agent_lifecycle::Operation;
+    for sweep_first in [true, false] {
+        let rig = rig().await;
+        let mut config = rig.runtime.owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        rig.runtime.owned.config_projection.update(config);
+        let workflow = rig.workflow_with_exit("pipeline");
+        let source = rig.register(&workflow);
+        rig.runtime
+            .create_agent_trigger(rig.request(&source), "local")
+            .await
+            .unwrap();
+        let store = &rig.runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: "local".into(),
+                room: rig.session_id.clone(),
+                agent: rig.agent_id.clone(),
+                prompt: "starter-599".into(),
+                run: Some(rig.run_id.clone()),
+                now,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::RegisterObligation {
+                owner: "local".into(),
+                room: rig.session_id.clone(),
+                agent: rig.agent_id.clone(),
+                prompt: "starter-599".into(),
+                run: Some(rig.run_id.clone()),
+                id: "start-599".into(),
+                kind: "workflow_run".into(),
+                resource: Some(workflow.clone()),
+                now,
+            })
+            .unwrap();
+        store
+            .agent_lifecycle(Operation::DispatchReceipt {
+                id: "start-599".into(),
+                accepted: true,
+                resource: Some("run-599".into()),
+            })
+            .unwrap();
+        rig.complete(&workflow, "run-599", "done");
+        if sweep_first {
+            rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        }
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+
+        assert_eq!(
+            rig.notification_inbox().len(),
+            1,
+            "sweep_first={sweep_first}"
+        );
+        assert_eq!(
+            rig.queued_prompts().len(),
+            1,
+            "the notification is the wake (sweep_first={sweep_first})"
+        );
+        let receipts: Vec<_> = store
+            .agent_work_inbox(&rig.session_id, &rig.agent_id, 0, None)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.source_id == "run-599")
+            .collect();
+        assert_eq!(receipts.len(), 1, "sweep_first={sweep_first}: {receipts:?}");
+        assert_eq!(
+            receipts[0].state, "handled",
+            "the start's receipt wakes nobody (sweep_first={sweep_first})"
+        );
+        let task = store
+            .agent_tasks(Some(&rig.session_id), Some(&rig.agent_id))
+            .unwrap()
+            .into_iter()
+            .find(|task| task.task_id == "starter-599")
+            .unwrap();
+        assert_eq!(
+            task.obligations[0].status, "satisfied",
+            "sweep_first={sweep_first}"
+        );
+    }
+}
+
 // MP-08 / MP-09 / MP-10 / MP-11: an App notification steered into a running turn joins that turn's lineage.
 #[tokio::test]
 async fn an_app_notification_steered_into_a_turn_keeps_the_agent_in_its_lineage() {

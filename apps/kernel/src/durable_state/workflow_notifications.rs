@@ -1368,6 +1368,35 @@ impl DurableKernelStateStore {
     }
 
     /// The prompt already admitted for a receipt that is still waiting for settlement.
+    /// Row 599: a notification of `run`'s end is on its way to `agent` and not yet in its
+    /// inbox: one of its subscriptions has the occurrence in transit, neither paused nor parked.
+    pub(crate) fn agent_run_end_notification_pending(
+        &self,
+        room: &str,
+        agent: &str,
+        run: &str,
+    ) -> Result<bool, DaemonError> {
+        let db = self.lock_connection("workflow.notifications.run_end_pending")?;
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_outbox o JOIN app_automations s
+               ON s.automation_id=o.automation_id AND s.source_kind='workflow_completion'
+             WHERE o.source_kind='workflow_completion' AND o.occurrence_id=?3
+               AND o.state IN ('retryable','accepted') AND o.expires_at_ms>?4
+               AND s.status='active'
+               AND json_extract(s.notification_json,'$.target_kind')='agent'
+               AND json_extract(s.notification_json,'$.session_id')=?1
+               AND json_extract(s.notification_json,'$.endpoint_id')=?2
+               AND NOT EXISTS(SELECT 1 FROM notification_subscription_settings x
+                 WHERE x.subscription_id=s.automation_id AND (x.paused<>0 OR x.parked_reason IS NOT NULL))
+               AND NOT EXISTS(SELECT 1 FROM agent_inbox i
+                 WHERE i.room_id=?1 AND i.agent_id=?2 AND i.occurrence_id=?3
+                   AND json_extract(i.payload,'$.kind')='notification'))",
+            params![room, agent, run, crate::session::unix_epoch_ms() as i64],
+            |row| row.get(0),
+        )
+        .map_err(sql)
+    }
+
     pub(crate) fn admitted_agent_notification_prompt(
         &self,
         receipt_id: &str,

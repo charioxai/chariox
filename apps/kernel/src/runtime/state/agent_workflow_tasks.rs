@@ -33,6 +33,31 @@ impl KernelRuntimeOwnedState {
         }
     }
 
+    /// The run an obligation's source names: the run itself, or the run its queued item
+    /// became.
+    pub(super) fn agent_workflow_run_of(
+        &self,
+        session: &crate::session::RuntimeSession,
+        source: &str,
+    ) -> Result<Option<crate::session::WorkflowRun>, DaemonError> {
+        if let Some(run) = self.agent_workflow_source(session, source)? {
+            return Ok(Some(run));
+        }
+        let reserved = session
+            .workflow_queued_prompts()
+            .iter()
+            .find(|queued| queued.id() == source)
+            .and_then(|queued| queued.workflow_run_id());
+        if let Some(run) = reserved {
+            return self.agent_workflow_source(session, run);
+        }
+        Ok(session
+            .workflow_runs()
+            .iter()
+            .find(|run| run.queue_item_id() == Some(source))
+            .cloned())
+    }
+
     /// A01-S01: a run an agent starts while its workflow is busy is admitted
     /// as a queued prompt and its obligation names that queue item. It stays
     /// open while queued, then follows the run promoted from it.

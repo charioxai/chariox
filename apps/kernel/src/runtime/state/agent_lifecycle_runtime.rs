@@ -2050,10 +2050,25 @@ impl KernelRuntimeState {
                     .transpose()?
                     .flatten();
                 let workflow_source = if obligation.tracks_workflow_run() {
-                    self.owned.agent_workflow_source(&session, source)?
+                    self.owned.agent_workflow_run_of(&session, source)?
                 } else {
                     None
                 };
+                // Row 599: an agent that also follows this run is told its end once, by the
+                // run's notification. This receipt waits for it, then arrives handled.
+                if let Some(run) = workflow_source.as_ref() {
+                    if self
+                        .owned
+                        .durable_state_store
+                        .agent_run_end_notification_pending(
+                            &task.room_id,
+                            &task.agent_id,
+                            run.id(),
+                        )?
+                    {
+                        continue;
+                    }
+                }
                 let public_answer = public_answer.or_else(|| {
                     workflow_source
                         .as_ref()
@@ -2078,7 +2093,9 @@ impl KernelRuntimeState {
                     .unwrap_or_else(|| {
                         if let Some(run) = workflow_source.as_ref() {
                             format!(
-                                "source-terminal-{source}-{}",
+                                "{}{}-{}",
+                                ledger::RUN_END_OCCURRENCE,
+                                run.id(),
                                 run.completed_at_ms().unwrap_or(0)
                             )
                         } else {
