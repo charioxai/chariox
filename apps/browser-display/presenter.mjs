@@ -64,7 +64,7 @@ export class BrowserDisplayPresenter {
     this.onTiming = onTiming;
     // MP-08/MP-10/MP-11: request the low-latency compositor path before the
     // first crop/Chrome UI draw. Full-page and desktop streams retain their sink.
-    if(videoOptions.direct)canvas.getContext?.('2d',{desynchronized:true});
+    if(videoOptions.direct&&!videoOptions.skipDraw)canvas.getContext?.('2d',{desynchronized:true});
     this.videoSink=new VideoSink(canvas,onTiming,videoOptions);this.prepared=new WeakMap();this.outcomes=new WeakMap();this.deferredVideo=new WeakMap();
     // Start the single module fetch while source navigation/capture is pending.
     if(warmDecoder&&!warmDecoder.closed)this.workerDecoder=warmDecoder;
@@ -322,7 +322,8 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
   const presenter = new BrowserDisplayPresenter(canvas, binding, onTiming, warmDecoder,
     {direct:!options.desktop&&(Boolean(options.tabDisplay)||binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
      // The Chrome UI band keeps its immediate draw (keyboard echo); only the page crop is paced.
-     paced:!options.desktop&&(options.target?options.target.kind==='region':binding.source_kind==='region')});
+     paced:!options.desktop&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
+     skipDraw:options.skipDraw===true});
   if(options.scrollPredictionRegion)presenter.prediction=new ScrollPrediction(canvas,options.scrollPredictionRegion,context=>presenter.videoSink.snapshot(context));
   let pending = null, stopped = false, creditOutstanding = false, predictionEpoch=0;
   let running = false, failure = null, active = new Set();

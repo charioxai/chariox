@@ -3,8 +3,8 @@
 // No producer or protection-policy changes.
 const SUSTAINED_FRAMES=8,SUSTAINED_MS=250,SUSTAINED_WAITING=3,FIRST_PRESENT_MS=250;
 export class VideoSink {
- constructor(canvas,onTiming,{direct=false,paced=false}={}){
-  this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
+ constructor(canvas,onTiming,{direct=false,paced=false,skipDraw=false}={}){
+  this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.skipDraw=Boolean(skipDraw);this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
   this.visibility=()=>{if(canvas.ownerDocument?.hidden){if(this.raf!==undefined)this.cancelRaf?.(this.raf);this.endFrame();this.commitPending(false);}};
   canvas.ownerDocument?.addEventListener?.('visibilitychange',this.visibility);
  }
@@ -161,7 +161,7 @@ export class VideoSink {
    const {image,frame}=latest,target=this.video??this.canvas;
    if(target.width!==frame.width)target.width=frame.width;
    if(target.height!==frame.height)target.height=frame.height;
-   target.getContext('2d').drawImage(image,0,0,frame.width,frame.height);
+   if(!this.skipDraw)target.getContext('2d').drawImage(image,0,0,frame.width,frame.height);
    // Row 487: the first frame of a new sink canvas is drawn now but composited on a later frame (desynchronized): the overlay
    // (the frozen previous picture) retires two animation frames later, or FIRST_PRESENT_MS after this draw at most.
    if(this.awaitingFirst&&target!==this.canvas){

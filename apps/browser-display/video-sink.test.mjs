@@ -248,3 +248,12 @@ test('Row 487 grey frame: a new canvas sink keeps the overlay until its first fr
  {const {canvas,sink}=make();const job=sink.commit({image:image(),decodedAt:0},{width:1280,height:800});run();await job;sink.overlay({width:1280,height:800});
   run();run();assert.equal(sink.overlayActive,true,'a repair drawn meanwhile is newer and stays');assert.notEqual(canvas.style.opacity,'0');sink.close();}
 });
+test('skipDraw retains cloned VideoFrame and sizes canvas without 2D drawImage',async()=>{
+ let draws=0,closed=0;
+ const canvas={isConnected:false,width:0,height:0,ownerDocument:{hidden:false},getContext:()=>({drawImage(){draws++}})};
+ const image={n:7,clone(){return {n:7,close(){closed++}}}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true,skipDraw:true});
+ const outcome=await sink.commit({image,decodedAt:1},{width:640,height:360});
+ assert.equal(outcome.drawn,true);assert.equal(draws,0);assert.equal(canvas.width,640);assert.equal(canvas.height,360);assert.equal(sink.last.n,7);
+ sink.close();assert.equal(closed,1);
+});
