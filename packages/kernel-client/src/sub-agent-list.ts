@@ -4,7 +4,7 @@ import { cancelActivePromptRequest } from "./ipc-terminal-runtime-requests.js"
 import type { AgentTree, AgentTreeNode } from "./kernel-types-runtime.js"
 import { agentStatusLine } from "./wait-reason.js"
 
-export type SubAgentWord = "running" | "waiting" | "needs you" | "done"
+export type SubAgentWord = "running" | "waiting" | "needs you" | "idle" | "done"
 
 export interface SubAgentRow {
   readonly id: string
@@ -36,7 +36,9 @@ const wordOf = (node: AgentTreeNode): Exclude<SubAgentWord, "needs you"> => {
   switch (node.state) {
     case "starting": case "running": return "running"
     case "waiting": case "unreachable": return "waiting"
-    case "idle": case "ended": case "error": case "time_limit_ended": return "done"
+    // Idle is between turns or not yet started: it takes the next message, so it is not finished.
+    case "idle": return "idle"
+    case "ended": case "error": case "time_limit_ended": return "done"
   }
 }
 
@@ -86,7 +88,7 @@ export function subAgentPanels(tree: AgentTree, now: number = Date.now()): SubAg
   return all(subAgentRows(tree, now)).map(({ children: _children, word, status, ...row }) => ({ ...row, word: word === "needs you" ? "waiting" : word, status: status === "needs you" ? "waiting" : status }))
 }
 
-/** "6 sub-agents running"; with waits, "1 sub-agent needs you · 2 running · 1 waiting · 1 done". */
+/** "6 sub-agents running"; with waits, "1 sub-agent needs you · 2 running · 1 waiting · 1 idle · 1 done". */
 export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
   if (!tree || tree.nodes.length === 0) return null
   const words = tree.nodes.map(wordOf)
@@ -97,6 +99,7 @@ export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
     [needsYou, "needs you"],
     [words.filter(word => word === "running").length, "running"],
     [waiting - needsYou, "waiting"],
+    [words.filter(word => word === "idle").length, "idle"],
     [words.filter(word => word === "done").length, "done"],
   ]
   const text = parts.filter(([n]) => n > 0)

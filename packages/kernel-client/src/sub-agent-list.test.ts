@@ -28,15 +28,15 @@ test("AO-UI-01 one agent running reads singular, six over three depths read plai
   assert.equal(subAgentStripe(six)!.needsYou, false)
 })
 
-test("AO-UI-01 needs you leads, then running, waiting and done; plural of need", () => {
+test("AO-UI-01 needs you leads, then running, waiting, idle and done; plural of need", () => {
   const mixed = tree([
     node("a1", null, "running", { active_prompt_id: "p1" }), node("a2", null, "running", { active_prompt_id: "p2" }), node("a3", null, "waiting", { needs_user: true }),
     node("a4", null, "waiting"), node("a5", null, "ended"), node("a6", null, "idle"),
   ])
-  assert.deepEqual(subAgentStripe(mixed), { text: "1 sub-agent needs you · 2 running · 1 waiting · 2 done", needsYou: true, running: [{ agentId: "a1", promptId: "p1" }, { agentId: "a2", promptId: "p2" }] })
+  assert.deepEqual(subAgentStripe(mixed), { text: "1 sub-agent needs you · 2 running · 1 waiting · 1 idle · 1 done", needsYou: true, running: [{ agentId: "a1", promptId: "p1" }, { agentId: "a2", promptId: "p2" }] })
   const two = tree([node("a1", null, "waiting", { needs_user: true }), node("a2", null, "waiting", { needs_user: true })])
   assert.equal(subAgentStripe(two)!.text, "2 sub-agents need you")
-  assert.equal(subAgentStripe(tree([node("a1", null, "ended"), node("a2", null, "error"), node("a3", null, "idle")]))!.text, "3 sub-agents done")
+  assert.equal(subAgentStripe(tree([node("a1", null, "ended"), node("a2", null, "error"), node("a3", null, "time_limit_ended")]))!.text, "3 sub-agents done")
 })
 
 test("AO-UI-01 needs you comes from the node flag only: an ancestor-held wait reads waiting", () => {
@@ -53,7 +53,7 @@ test("AO-UI-02 rows nest under their parent at every depth, in creation order, f
   const rows = subAgentRows(t)
   assert.deepEqual(rows.map(r => r.id), ["a1", "a2"])
   assert.deepEqual(rows[0]!.children.map(r => r.id), ["a3"])
-  assert.deepEqual(rows[0]!.children[0]!.children.map(r => [r.id, r.word, r.dimmed]), [["a4", "done", true]])
+  assert.deepEqual(rows[0]!.children[0]!.children.map(r => [r.id, r.word, r.dimmed]), [["a4", "idle", false]])
   assert.deepEqual(rows.map(r => [r.word, r.dimmed]), [["running", false], ["done", true]])
   const flat = visibleSubAgentRows(rows, new Set())
   assert.deepEqual(flat.map(r => [r.id, r.depth]), [["a1", 0], ["a3", 1], ["a4", 2], ["a2", 0]])
@@ -97,6 +97,14 @@ test("row 524 rows and panels carry the wait status; an idle node is idle, a nee
   assert.ok(subAgentRows(t, now)[0]!.status.startsWith("waiting: timer 'check' (due "))
   assert.deepEqual(flat(subAgentRows(t, now)).slice(1), ["a2:needs you", "a3:idle", "a4:stalled: no provider activity for 15 min"])
   assert.deepEqual(flat(subAgentPanels(t, now)).slice(1), ["a2:waiting", "a3:idle", "a4:stalled: no provider activity for 15 min"])
+})
+
+// Review 1868 P2: an idle child has no turn now but takes the next message: it is not finished.
+test("row 816: an idle sub-agent, also one never started, reads idle, undimmed, and is not counted done", () => {
+  const t = tree([node("a1", null, "idle", { created_at_ms: 1 }), node("a2", null, "ended", { created_at_ms: 2 })])
+  assert.deepEqual(subAgentRows(t).map(r => [r.id, r.word, r.status, r.dimmed]), [["a1", "idle", "idle", false], ["a2", "done", "ended", true]])
+  assert.deepEqual(subAgentPanels(t).map(r => [r.id, r.word, r.dimmed]), [["a1", "idle", false], ["a2", "done", true]])
+  assert.equal(subAgentStripe(t)!.text, "1 sub-agent idle · 1 done")
 })
 
 // Review 1868 P1 #1/#2: each Stop goes through an attachment of the sub-agent's own Room (the kernel refuses another Room's)
