@@ -3158,3 +3158,260 @@ fn row275_deferred_handoff_cancelled_and_replaced_before_moving_preserves_replac
             .expect("abort replacement Move #2 cleanly");
     });
 }
+
+#[test]
+fn row275_immediate_move_while_deferred_wait_is_active_preserves_wait_and_promotes_queued_prompt() {
+    run_large_stack_async_test("row275-immediate-vs-wait", || async {
+        let env = TestMetaRuntimeEnv::new("row275-immediate-vs-wait");
+        let workspace = env.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, controller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let child = app
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("busy-child"),
+            )
+            .unwrap();
+        app.agents()
+            .set_parent_agent(
+                child.id(),
+                Some(crate::agent::AgentRef::local(controller.id())),
+            )
+            .unwrap();
+        let controller_attach = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                format!("metaagent:{}:commands", controller.id()),
+                crate::attachment::ClientCapabilityLevel::AutomationOnly,
+            ))
+            .unwrap();
+        let controller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            controller.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let _child_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            child.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let auth = controller_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+        let prompt = crate::session::PromptQueueItem::new(
+            "row275-queued-behind-wait",
+            controller_attach.id(),
+            child.id(),
+            "follow-up turn",
+            crate::session::PromptStatus::Queued,
+        );
+        app.prompt_owner_submit_prepared_prompt(session.id(), prompt, true)
+            .expect("enqueue prompt behind waiting Move");
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let mut bound = router.clone();
+        bound.runtime_state = router
+            .runtime_state
+            .with_room_provider_origin(Some(controller.id()), Some(controller_run.id()));
+
+        // 1. Accept deferred Move #1 while child's turn is busy (with follow-up prompt queued behind).
+        let queued = bound
+            .dispatch_meta_run_command(
+                &auth,
+                serde_json::json!({"command": "agent move busy-child --machine missing-worker"}),
+            )
+            .await
+            .expect("deferred move #1 accepted");
+        assert!(queued.ok, "{queued:?}");
+
+        // 2. End child's active turn while holding app.lock() so the idle path is open before the
+        // deferred task wakes. A second Move (`--local`) takes the idle path and must be rejected
+        // rather than overwriting Move #1's generation or dropping its wait without queue promotion.
+        let mut held_app = app.lock().await;
+        held_app
+            .prompt_owner_complete_active_prompt_only(session.id(), child.id())
+            .expect("complete child turn");
+        let competing = bound
+            .dispatch_meta_run_command(
+                &auth,
+                serde_json::json!({"command": "agent move busy-child --local"}),
+            )
+            .await;
+        assert!(
+            !competing.as_ref().is_ok_and(|r| r.ok),
+            "idle-path Move must reject while an accepted deferred Move wait is still active: {competing:?}"
+        );
+        let competing_text = format!("{competing:?}");
+        assert!(
+            competing_text.contains("already has a Move waiting"),
+            "expected existing-wait rejection, got: {competing_text}"
+        );
+
+        assert_eq!(
+            held_app
+                .prompt_owner_queued_prompt_count_for_agent(session.id(), child.id())
+                .unwrap(),
+            1,
+            "queued prompt must remain queued while Move #1 still holds the wait fence"
+        );
+
+        // 3. Release app.lock(): Move #1 executes to settlement (Failed on missing-worker),
+        // releases its fence, and promotes the queued prompt cleanly (activating or completing it).
+        drop(held_app);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let (stage_failed, prompt_promoted) = {
+                let mut app_guard = app.lock().await;
+                let failed = matches!(
+                    app_guard
+                        .agents()
+                        .get_agent(child.id())
+                        .unwrap()
+                        .agent_move()
+                        .map(|status| &status.stage),
+                    Some(crate::agent_move::AgentMoveStage::Failed { .. })
+                );
+                let active_id = app_guard
+                    .prompt_owner_active_prompt_for_agent(session.id(), child.id())
+                    .unwrap()
+                    .map(|p| p.id().to_string());
+                let queued_count = app_guard
+                    .prompt_owner_queued_prompt_count_for_agent(session.id(), child.id())
+                    .unwrap();
+                (
+                    failed,
+                    active_id.as_deref() == Some("row275-queued-behind-wait") || queued_count == 0,
+                )
+            };
+            if stage_failed && prompt_promoted {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Move #1 must settle and promote queued prompt (stage_failed={stage_failed}, prompt_promoted={prompt_promoted})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+}
+
+#[test]
+fn row275_fallback_abort_cannot_clear_live_immediate_move_that_still_proceeds() {
+    run_large_stack_async_test("row275-abort-vs-immediate", || async {
+        let env = TestMetaRuntimeEnv::new("row275-abort-vs-immediate");
+        let workspace = env.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, controller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let child = app
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("idle-child"),
+            )
+            .unwrap();
+        app.agents()
+            .set_parent_agent(
+                child.id(),
+                Some(crate::agent::AgentRef::local(controller.id())),
+            )
+            .unwrap();
+        let controller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            controller.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let _child_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            child.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        // Make child idle so Move takes the immediate path.
+        app.prompt_owner_complete_active_prompt_only(session.id(), child.id())
+            .expect("make child idle");
+        let auth = controller_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let mut bound = router.clone();
+        bound.runtime_state = router
+            .runtime_state
+            .with_room_provider_origin(Some(controller.id()), Some(controller_run.id()));
+
+        // Hold app.lock() and start an immediate Move so it acquires the operation lock and
+        // waits on app.lock() to publish Moving; then start Abort concurrently.
+        let held_app = app.lock().await;
+        let move_bound = bound.clone();
+        let move_auth = auth.clone();
+        let move_task = tokio::spawn(async move {
+            move_bound
+                .dispatch_meta_run_command(
+                    &move_auth,
+                    serde_json::json!({"command": "agent move idle-child --local"}),
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let abort_state = router.runtime_state.clone();
+        let abort_session = session.id().to_string();
+        let abort_ref = child.agent_ref().to_string();
+        let abort_owner = child.owner_user_id().to_string();
+        let abort_task = tokio::spawn(async move {
+            abort_state
+                .abort_agent_move(&abort_session, &abort_ref, &abort_owner)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        drop(held_app);
+
+        let _ = move_task.await.unwrap();
+        let abort_result = abort_task.await.unwrap();
+        assert!(
+            abort_result.is_err(),
+            "Abort serialized behind a live immediate Move must not falsely report that it aborted the Move: {abort_result:?}"
+        );
+        assert!(
+            app.lock()
+                .await
+                .agents()
+                .get_agent(child.id())
+                .unwrap()
+                .agent_move()
+                .is_none(),
+            "settled immediate Move leaves no stale status behind"
+        );
+    });
+}

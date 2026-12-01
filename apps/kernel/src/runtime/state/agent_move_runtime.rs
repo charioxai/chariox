@@ -191,6 +191,15 @@ impl KernelRuntimeState {
                 serde_json::json!({"agent_id": agent_id, "error": error.to_string()}),
             );
         }
+        // Any exit path from the deferred task has dropped its `MoveWait`; resume queued work if
+        // the agent is no longer fenced.
+        if !self
+            .owned
+            .agent_moves
+            .dispatch_fenced(session_id, agent_id)
+        {
+            let _ = self.spawn_agent_move_queue_promotion(session_id, agent_id);
+        }
     }
 
     /// A deferred Move passes its `wait`: no request waits for the result, so a failure is published as
@@ -204,29 +213,57 @@ impl KernelRuntimeState {
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         let agent_id = agent.id().to_string();
         let deferred = wait.is_some();
-        let move_generation = if let Some(ref wait) = wait {
+        let wait_key = crate::agent_move::wait_key(session_id, &agent_id);
+        if !deferred && self.owned.agent_moves.waiting.contains(&wait_key) {
+            return Err(move_error(
+                "This agent already has a Move waiting for its turn to end. Cancel it before requesting another",
+            ));
+        }
+        // Serialize Move admission, `Moving` publication, transaction execution, and settlement
+        // under the per-agent home operation lock so an immediate Move cannot race with fallback
+        // `abort_agent_move` or overwrite an already-accepted deferred Move wait.
+        let _operation = self
+            .owned
+            .agent_moves
+            .operation(format!("home:{session_id}:{agent_id}"))
+            .await;
+        if !deferred && self.owned.agent_moves.waiting.contains(&wait_key) {
+            return Err(move_error(
+                "This agent already has a Move waiting for its turn to end. Cancel it before requesting another",
+            ));
+        }
+        let (wait, move_generation) = if let Some(wait) = wait {
             match self
                 .publish_agent_move_status_for_wait_transition(
                     &agent_id,
                     AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
-                    wait,
+                    &wait,
                 )
                 .await?
             {
-                Some((_, generation)) => generation,
+                Some((_, generation)) => (Some(wait), generation),
                 None => {
-                    // The wait was cancelled or superseded by a replacement Move before `Moving`
-                    // could take effect; exit without touching the replacement Move's status.
+                    // The wait was cancelled or superseded before `Moving` took effect; drop the
+                    // wait and promote queued work if the agent is now unfenced.
+                    drop(wait);
+                    if !self
+                        .owned
+                        .agent_moves
+                        .dispatch_fenced(session_id, &agent_id)
+                    {
+                        let _ = self.spawn_agent_move_queue_promotion(session_id, &agent_id);
+                    }
                     return self.owned.agent_store.get_agent(&agent_id);
                 }
             }
         } else {
-            self.publish_agent_move_status_with_generation(
-                &agent_id,
-                AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
-            )
-            .await?
-            .1
+            let (_, generation) = self
+                .publish_agent_move_status_with_generation(
+                    &agent_id,
+                    AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
+                )
+                .await?;
+            (None, generation)
         };
         // Publishing waited for the app; a revoked caller must not continue into the peers.
         let result = match self.authorize_current_external_command() {
@@ -274,11 +311,6 @@ impl KernelRuntimeState {
         target_ref: Option<String>,
         wait: Option<MoveWait>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let _operation = self
-            .owned
-            .agent_moves
-            .operation(format!("home:{session_id}:{}", agent.id()))
-            .await;
         let agent = self.owned.agent_store.get_agent(agent.id())?;
         if let Some(previous) = self.owned.agent_moves.for_agent(session_id, agent.id()) {
             if matches!(previous.phase, HomeMovePhase::Complete { .. })
