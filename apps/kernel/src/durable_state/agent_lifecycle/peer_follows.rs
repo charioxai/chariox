@@ -137,9 +137,10 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 _ => {}
             }
-            // A spawn's follow stays its creator's when the follower subscribes it again.
+            // A spawn's follow stays its creator's when the follower subscribes the same peer
+            // again; moved to another agent, it is the follow the new request asks for.
             tx.execute(
-                "INSERT INTO peer_agent_followers VALUES(?1,?2,?3,?4,?5,?6,1,?7) ON CONFLICT(subscription_id) DO UPDATE SET target_room=excluded.target_room,target_agent=excluded.target_agent,generation=excluded.generation,live=1,creator=MAX(creator,excluded.creator)",
+                "INSERT INTO peer_agent_followers VALUES(?1,?2,?3,?4,?5,?6,1,?7) ON CONFLICT(subscription_id) DO UPDATE SET target_room=excluded.target_room,target_agent=excluded.target_agent,generation=excluded.generation,live=1,creator=CASE WHEN target_room=excluded.target_room AND target_agent=excluded.target_agent THEN MAX(creator,excluded.creator) ELSE excluded.creator END",
                 params![subscription, kernel, owner, room, agent, sql_integer(generation)?, creator],
             )
             .map_err(sql)?;
