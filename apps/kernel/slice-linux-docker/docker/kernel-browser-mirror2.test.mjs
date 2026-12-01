@@ -2239,3 +2239,18 @@ test('v2 mirror_subscribe adopts a newly committed document during subscribe ins
  assert.equal('initial_packet' in sub, false, 'mirror_subscribe preserves its protocol shape');
  assert.equal(service.streams.get(sub.subscription_id)?.initialDocument, 'D_home', 'adopts the live committed document');
 });
+
+test('mirrorTarget supplies pendingNavigationByTarget url when displayTarget still reports previous url before frameNavigated', async () => {
+ const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
+ const host = Object.create(KernelBrowserHost.prototype);
+ host.generation = 1;
+ host.tabs = new Map([['t1', { tab_id: 't1', target_id: 'T1', document_id: 'doc-old', url: 'https://mdn.example/' }]]);
+ host.browser = {
+  currentPageFrame: () => null,
+  pendingNavigationByTarget: new Map([['T1', { document_id: 'doc-new', url: 'https://wiki.example/' }]]),
+ };
+ host.displayTarget = async () => ({ tab_id: 't1', target_id: 'T1', document_id: 'doc-new', url: 'https://mdn.example/' });
+ const resolved = await host.mirrorTarget({ tab_id: 't1', generation: 1 });
+ assert.equal(resolved.document_id, 'doc-new');
+ assert.equal(resolved.url, 'https://wiki.example/', 'pending destination url fills stale displayTarget url');
+});

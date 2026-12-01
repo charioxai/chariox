@@ -150,6 +150,8 @@ export class BrowserCdpClient {
     this.pageFramesByTarget = new Map();
     // Records that loading start retired until a same-document navigation proves the document unchanged.
     this.suspendedPageFrames = new Map();
+    // Destination URL reported by Page.navigate before Page.frameNavigated seeds pageFramesByTarget.
+    this.pendingNavigationByTarget = new Map();
     this.focusWorldsByTarget = new Map();
     this.snapshotStateByTarget = new Map();
     this.protectedValues = new Set();
@@ -417,7 +419,7 @@ export class BrowserCdpClient {
     this.downloadCancellationReasons.clear();
     this.downloadDiskCheckPending = false;
     this.downloadDiskCheckRequested = false;
-    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear();
+    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.pendingNavigationByTarget.clear();
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();
@@ -693,7 +695,7 @@ export class BrowserCdpClient {
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
-    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId);
+    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
     this.focusWorldsByTarget.delete(targetId);
     this.snapshotStateByTarget.delete(targetId);
     this.pagePermissions?.dropTarget(targetId);
@@ -1265,6 +1267,11 @@ export class BrowserCdpClient {
         signal,
       });
       this.documentIdsByTarget.set(targetId, result.document_id);
+      if (result.document_id !== documentId && typeof result.url === "string" && result.url) {
+        this.pendingNavigationByTarget.set(targetId, { document_id: result.document_id, url: result.url });
+        const waiters = this.commitWaiters.get(targetId);
+        if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
+      }
       this.snapshotStateByTarget.delete(targetId);
       return {
         browser_generation: this.browserGeneration,
@@ -1290,6 +1297,11 @@ export class BrowserCdpClient {
         signal,
       });
       this.documentIdsByTarget.set(targetId, result.document_id);
+      if (result.document_id !== documentId && typeof result.url === "string" && result.url) {
+        this.pendingNavigationByTarget.set(targetId, { document_id: result.document_id, url: result.url });
+        const waiters = this.commitWaiters.get(targetId);
+        if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
+      }
       this.snapshotStateByTarget.delete(targetId);
       return {
         browser_generation: this.browserGeneration,
@@ -1723,6 +1735,7 @@ export class BrowserCdpClient {
       const entry = this.suspendedPageFrames.get(targetId) ?? this.pageFramesByTarget.get(targetId);
       if (entry?.frame.id === message.params?.frameId) {
         this.suspendedPageFrames.delete(targetId);
+        this.pendingNavigationByTarget.delete(targetId);
         const url = typeof message.params?.url === "string" && message.params.url ? message.params.url : entry.frame.url;
         // Update the cached frame's URL in place so in-flight document-owner checks preserve entry identity.
         if (url !== entry.frame.url) entry.frame = { ...entry.frame, url };
@@ -1735,6 +1748,7 @@ export class BrowserCdpClient {
       if (targetId && typeof documentId === "string" && documentId) {
         this.documentIdsByTarget.set(targetId, documentId);
         this.suspendedPageFrames.delete(targetId);
+        this.pendingNavigationByTarget.delete(targetId);
         this.navigationHistoryByTarget?.delete(targetId);
         (this.historyRevisionByTarget ??= new Map()).set(targetId, (this.historyRevisionByTarget?.get(targetId) ?? 0) + 1);
         const navigatedAt = performance.timeOrigin + performance.now();

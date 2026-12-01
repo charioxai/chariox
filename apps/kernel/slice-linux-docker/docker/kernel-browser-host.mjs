@@ -1003,7 +1003,12 @@ export class KernelBrowserHost {
       if (frameUrl && (!sameDocument || !copy.url)) copy.url = frameUrl;
       return copy;
     }
-    return this.displayTarget(command);
+    const resolved = await this.displayTarget(command);
+    const pending = this.browser.pendingNavigationByTarget?.get(stored.target_id);
+    if (pending?.document_id === resolved.document_id && typeof pending.url === "string" && pending.url && (!resolved.url || resolved.url === stored.url)) {
+      return { ...resolved, url: pending.url };
+    }
+    return resolved;
   }
   displayTarget(command, native = false, wait = 0) { return resolveDisplayTarget(this, command, native, wait); }
 

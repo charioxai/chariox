@@ -594,7 +594,7 @@ export class Mirror2 {
     try { return await this.withinDeadline(stream, signal, hard ?? (deadline ?? Date.now()) + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), async limit => { await stream.abandoned; return this.build(stream, command, scope, limit, deadline, hurry); }); }
     catch (error) {
       if (error?.code !== 'browser_cdp_timeout' || !stream.navigationPreview || !stream.previewDocument || stream.previewDocument === stream.document_id) throw error;
-      return this.previewPacket(stream, command, scope, stream.tab_id, stream.previewDocument, timestamp());
+      return this.previewPacket(stream, command, scope, stream.tab_id, stream.previewDocument, timestamp(), this.host.tabs?.get(stream.tab_id)?.url);
     } finally { if (stream.world) stream.world.patience = null; }
   }
   // A credit that outlasts its deadline ends as a busy renderer; the abandoned build stops at its next checkpoint
