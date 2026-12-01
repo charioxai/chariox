@@ -2214,7 +2214,7 @@ pub(in crate::runtime::state) mod tests {
         assert_eq!(tracking.processes.len(), 1);
 
         runtime
-            .finish_provider_process_retirement(&run_id)
+            .finish_provider_process_retirement(run_id)
             .await
             .expect("managed provider process should clean up");
     }
