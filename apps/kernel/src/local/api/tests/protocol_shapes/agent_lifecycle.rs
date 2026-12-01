@@ -60,9 +60,13 @@ fn agent_task_projection_shape_is_bound_to_protocol452() {
     let mut session = room_session();
     session.set_agent_tasks(vec![task.clone()]);
     let value = serde_json::to_value(task).unwrap();
-    // A client reads the Room's work as `work_id`; the stored row keeps `task_id` (row 816).
+    // A client reads the Room's work and each obligation's work with work keys; the stored row keeps `task_id`
+    // (row 816).
     let mut wire = value.clone();
     wire["work_id"] = wire.as_object_mut().unwrap().remove("task_id").unwrap();
+    let obligation = wire["obligations"][0].as_object_mut().unwrap();
+    let completion = obligation.remove("completion_task_id").unwrap();
+    obligation.insert("completion_work_id".into(), completion);
     assert_eq!(
         serde_json::to_value(&session).unwrap()["agent_work"],
         serde_json::json!([wire])

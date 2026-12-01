@@ -124,19 +124,49 @@ impl Serialize for AgentWork {
 }
 impl<'de> Deserialize<'de> for AgentWork {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut row = serde_json::Value::deserialize(deserializer)?;
-        if let Some(id) = row.as_object_mut().and_then(|row| row.remove("work_id")) {
-            row["task_id"] = id;
-        }
+        let row = task_row(serde_json::Value::deserialize(deserializer)?);
         serde_json::from_value(row)
             .map(Self)
             .map_err(serde::de::Error::custom)
     }
 }
 /// A row an agent or a client reads about one piece of work names it `work_id`.
-pub(crate) fn work_row(mut row: serde_json::Value) -> serde_json::Value {
-    if let Some(id) = row.as_object_mut().and_then(|row| row.remove("task_id")) {
-        row["work_id"] = id;
+pub(crate) fn work_row(row: serde_json::Value) -> serde_json::Value {
+    rename_row(
+        row,
+        ("task_id", "work_id"),
+        ("completion_task_id", "completion_work_id"),
+    )
+}
+/// The stored form of a row a client sent with work keys.
+fn task_row(row: serde_json::Value) -> serde_json::Value {
+    rename_row(
+        row,
+        ("work_id", "task_id"),
+        ("completion_work_id", "completion_task_id"),
+    )
+}
+/// A row and each of its obligations name their work with the given keys.
+fn rename_row(
+    mut row: serde_json::Value,
+    (id_from, id_to): (&str, &str),
+    (completion_from, completion_to): (&str, &str),
+) -> serde_json::Value {
+    let Some(fields) = row.as_object_mut() else {
+        return row;
+    };
+    if let Some(id) = fields.remove(id_from) {
+        fields.insert(id_to.into(), id);
+    }
+    let obligations = fields
+        .get_mut("obligations")
+        .and_then(serde_json::Value::as_array_mut);
+    for obligation in obligations.into_iter().flatten() {
+        if let Some(fields) = obligation.as_object_mut() {
+            if let Some(id) = fields.remove(completion_from) {
+                fields.insert(completion_to.into(), id);
+            }
+        }
     }
     row
 }
@@ -199,10 +229,7 @@ pub(crate) mod work_one {
     pub(crate) fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<T, D::Error> {
-        let mut row = serde_json::Value::deserialize(deserializer)?;
-        if let Some(id) = row.as_object_mut().and_then(|row| row.remove("work_id")) {
-            row["task_id"] = id;
-        }
+        let row = super::task_row(serde_json::Value::deserialize(deserializer)?);
         serde_json::from_value(row).map_err(serde::de::Error::custom)
     }
 }
@@ -226,12 +253,7 @@ pub(crate) mod work_rows {
     ) -> Result<Arc<Vec<T>>, D::Error> {
         Vec::<serde_json::Value>::deserialize(deserializer)?
             .into_iter()
-            .map(|mut row| {
-                if let Some(id) = row.as_object_mut().and_then(|row| row.remove("work_id")) {
-                    row["task_id"] = id;
-                }
-                serde_json::from_value(row)
-            })
+            .map(|row| serde_json::from_value(super::task_row(row)))
             .collect::<Result<Vec<_>, _>>()
             .map(Arc::new)
             .map_err(serde::de::Error::custom)

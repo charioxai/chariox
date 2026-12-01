@@ -8,7 +8,7 @@ import { agentTaskStatus } from "@chariox/tool-display/agent-task-status"
 function task(state: AgentTaskExecution["state"]): AgentTaskExecution {
   return { work_id: state, room_id: "room", owner_user_id: "owner", agent_id: "agent", prompt_id: state,
     provider_run_id: null, revision: 1, blocked_revision: 0, state, reason: "delegate result",
-    obligations: [{ id: "child", kind: "delegate", resource_id: "child", completion_task_id: null, status: "open", dispatch_state: "accepted" }],
+    obligations: [{ id: "child", kind: "delegate", resource_id: "child", completion_work_id: null, status: "open", dispatch_state: "accepted" }],
     wait: { registration_ids: ["reg"], deadline_ms: 60000, started_at_ms: 0, inbox_cursor: 0, long_wait_notified: false, last_checked_at_ms: 0 },
     last_progress_at_ms: 0, correction_used: false, pending_prompt_id: null }
 }

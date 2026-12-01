@@ -473,7 +473,7 @@ export type AgentTaskExecution = {
   provider_run_id: string | null; revision: number; blocked_revision: number
   state: "working" | "waiting" | "blocked" | "done" | "cancelled"
   reason: string
-  obligations: { id: string; kind: string; resource_id: string | null; completion_task_id: string | null; status: string; dispatch_state: string }[]
+  obligations: { id: string; kind: string; resource_id: string | null; completion_work_id: string | null; status: string; dispatch_state: string }[]
   wait: { registration_ids: string[]; deadline_ms: number | null; started_at_ms: number; inbox_cursor: number; long_wait_notified: boolean; last_checked_at_ms: number } | null
   last_progress_at_ms: number
   correction_used: boolean; pending_prompt_id: string | null

@@ -56,7 +56,7 @@ test("a waiting task shows its deadline and next wake; working and finished task
 test("a blocked task wins over a waiting one and counts open obligations", () => {
   const blocked = task({
     work_id: "t2", state: "blocked", reason: "needs owner",
-    obligations: [{ id: "o", kind: "wake", resource_id: null, completion_task_id: null, status: "open", dispatch_state: "accepted" }],
+    obligations: [{ id: "o", kind: "wake", resource_id: null, completion_work_id: null, status: "open", dispatch_state: "accepted" }],
   })
   const status = sessionAgentLedgerStatus(session({ agent_work: [waiting, blocked] }), "a1")
   assert.deepEqual(status, { label: "BLOCKED: needs owner (1 obligations)", tone: "error" })

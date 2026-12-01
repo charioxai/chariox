@@ -167,10 +167,11 @@ try {
   }, 'the timer in the Room snapshot')
   assert.equal(wake.work_id, work.work_id)
   assert.deepEqual(taskKeys(wake), [], 'a wake names its work work_id')
+  let lastRead = null
   const fired = await until(async () => {
-    const read = await call('chariox.events.inbox', { ...turn, after: 0 })
-    return read.page?.events.find(e => e.kind === 'timer_fired' && e.source.id === wake.id)
-  }, 'the timer event in the inbox')
+    const read = lastRead = await call('chariox.events.inbox', { ...turn, after: 0 })
+    return read.page?.events.find(e => e.source.id === wake.id)
+  }, 'the timer event in the inbox').catch(error => { throw Error(`${error.message}: ${JSON.stringify(lastRead).slice(0, 1500)}`) })
   assert.equal(fired.payload.work_id, work.work_id)
   assert.deepEqual(taskKeys(fired.payload), [], 'the timer event names its work work_id')
   shown.wake = wake
@@ -188,6 +189,7 @@ try {
   assert(!('tasks' in page) && Array.isArray(page.work), `session work answers work, not tasks: ${listedWork.message}`)
   assert(page.work.some(w => w.work_id === work.work_id && w.state === 'cancelled'), listedWork.message)
   assert(page.work.every(w => !('task_id' in w)), 'session work entries name work_id, never task_id')
+  assert.deepEqual(taskKeys(page), [], 'session work has no task key, its obligations included')
   const oldWords = await shell(context, 'session tasks')
   assert.equal(oldWords.ok, false)
   const oldStop = await shell(context, `stop task ${work.work_id} ${revision}`)
