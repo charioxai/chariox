@@ -286,3 +286,42 @@ async fn the_end_of_a_placed_childs_room_settles_its_bound_delegation_once() {
     let events = placed.delegate_events();
     assert_eq!(events.len(), 1, "{events:?}");
 }
+
+/// Row 790: the owner stops a parent whose delegate runs in another Room. The stop reaches the
+/// child there; it was refused as a changed creator binding and left the child running.
+#[tokio::test]
+async fn stopping_a_parent_stops_its_child_placed_in_another_room() {
+    let placed = placed_child("lost-delegate-placed-stop").await;
+    let store = &placed.runtime.owned.durable_state_store;
+    let owner = placed
+        .runtime
+        .owned
+        .session_store
+        .get_session(&placed.room)
+        .unwrap()
+        .owner_user_id()
+        .to_owned();
+    let parent = store.agent_task("parent-task").unwrap().unwrap();
+    let Outcome::Task(cancelled) = store
+        .agent_lifecycle(Operation::CancelTask {
+            task: parent.task_id,
+            owner,
+            revision: parent.revision,
+        })
+        .unwrap()
+    else {
+        panic!("the parent's task is cancelled")
+    };
+    placed
+        .runtime
+        .cancel_agent_task_resources(&cancelled)
+        .await
+        .expect("the stop reaches the child in its own Room");
+    let child = store
+        .agent_tasks(Some(&placed.destination), Some(&placed.child))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id == placed.child_task)
+        .expect("the child keeps its task");
+    assert_eq!(child.state, ExecutionState::Cancelled, "{child:?}");
+}
