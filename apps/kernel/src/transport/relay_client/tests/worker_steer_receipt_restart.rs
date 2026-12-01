@@ -38,12 +38,13 @@ fn leased_prompt_submission_request(
 fn isolate_test_config(
     mut config: DaemonConfig,
     root: &std::path::Path,
+    socket_root: &std::path::Path,
     name: &str,
 ) -> DaemonConfig {
     let state_root = root.join(name);
     std::fs::create_dir_all(&state_root).expect("isolated daemon state root should be created");
     config.user_config_path = state_root.join("config.toml");
-    config.local_socket_path = state_root.join("daemon.sock");
+    config.local_socket_path = socket_root.join(format!("{name}.sock"));
     config.user_config.state.path = Some(state_root.join("state.db").display().to_string());
     config.user_config.history.operational.path = Some(
         state_root
@@ -78,12 +79,13 @@ fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_replay(
 async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_replay_async() {
     let _relay_test_guard = relay_client_test_guard().await;
     let _test_home = RelayTestHome::new();
-    let test_root = std::env::temp_dir().join(format!(
-        "steer-restart-{}-{}",
-        std::process::id(),
-        crate::session::unix_epoch_ms(),
-    ));
-    std::fs::create_dir(&test_root).expect("isolated restart test root should be created");
+    let test_root = crate::test_temp_dir::TestTempDir::new("steer-restart");
+    #[cfg(unix)]
+    let sockets = crate::test_support::TestSocketDirectory::new();
+    #[cfg(unix)]
+    let socket_root = sockets.path();
+    #[cfg(not(unix))]
+    let socket_root = test_root.path();
     let listener = RelayServer::new(RelayConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
@@ -112,7 +114,12 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
         })
     };
 
-    let mut home_config = isolate_test_config(DaemonConfig::for_tests(), &test_root, "home");
+    let mut home_config = isolate_test_config(
+        DaemonConfig::for_tests(),
+        test_root.path(),
+        socket_root,
+        "home",
+    );
     home_config.daemon_id = "steer-restart-home".to_string();
     home_config.host_machine_id = "steer-restart-home-machine".to_string();
     home_config.relay_url = Some(format!("ws://{}:{}", addr.ip(), addr.port()));
@@ -129,7 +136,12 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
         shutdown_home_rx,
     ));
 
-    let mut worker_config = isolate_test_config(DaemonConfig::for_tests(), &test_root, "worker");
+    let mut worker_config = isolate_test_config(
+        DaemonConfig::for_tests(),
+        test_root.path(),
+        socket_root,
+        "worker",
+    );
     worker_config.daemon_id = "steer-restart-worker".to_string();
     worker_config.host_machine_id = "steer-restart-worker-machine".to_string();
     worker_config.relay_url = Some(format!("ws://{}:{}", addr.ip(), addr.port()));
@@ -362,10 +374,10 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
         Some(lease.id.as_str())
     );
     assert!(rejection.target_home_prompt_id.is_none());
-    assert_eq!(
-        rejection.phase,
-        crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerRejected
+    let rejected_phase = crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+        crate::transport::relay_peer::LeasedPromptRejection::Other,
     );
+    assert_eq!(rejection.phase, rejected_phase);
     assert!(matches!(
         send_peer_request_via_relay(
             &app_home,
@@ -449,8 +461,12 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
     ));
     wait_for_daemon_registration(registry.clone(), &worker_config.daemon_id).await;
 
-    let mut other_home_config =
-        isolate_test_config(DaemonConfig::for_tests(), &test_root, "other-home");
+    let mut other_home_config = isolate_test_config(
+        DaemonConfig::for_tests(),
+        test_root.path(),
+        socket_root,
+        "other-home",
+    );
     other_home_config.daemon_id = "steer-restart-other-home".to_string();
     other_home_config.host_machine_id = "steer-restart-other-machine".to_string();
     other_home_config.relay_url = Some(format!("ws://{}:{}", addr.ip(), addr.port()));
@@ -577,11 +593,7 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
             crate::transport::relay_peer::LeasedPromptReceiptPhase::Active,
             worker_provider_run_id.as_str(),
         ),
-        (
-            rejected_prompt_id,
-            crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerRejected,
-            "",
-        ),
+        (rejected_prompt_id, rejected_phase, ""),
     ] {
         let result = send_peer_request_via_relay(
             &app_home,
@@ -640,5 +652,4 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
     drop(restarted_worker);
     drop(state_other_home);
     drop(app_other_home);
-    std::fs::remove_dir_all(test_root).expect("isolated restart test artifacts should clean up");
 }

@@ -698,7 +698,7 @@ async fn review976_history_read_failure_keeps_scrubbed_existing_context() {
     let connection = rusqlite::Connection::open(history.path()).unwrap();
     connection
         .execute(
-            "UPDATE history_events SET event_json = 'broken-json' WHERE agent_id = ?1",
+            "UPDATE history_events SET event_json = '{}' WHERE agent_id = ?1",
             [agent.id()],
         )
         .unwrap();

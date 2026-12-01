@@ -1,6 +1,6 @@
 {
-  "local_protocol": 1016,
-  "peer_protocol": 453,
+  "local_protocol": 1022,
+  "peer_protocol": 459,
   "subscription_scope": "room_terminal",
   "attachment_id": ["term-1a2b", "term-1a2b@agent-w"],
   "output_header": {
@@ -17,6 +17,16 @@
   "listed": {
     "event": "room_terminals_listed",
     "terminals": []
+  },
+  "listed_unavailable": {
+    "event": "room_terminals_listed",
+    "terminals": [],
+    "unavailable": [
+      {
+        "host_agent": "agent-w",
+        "message": "the machine that runs this agent could not be reached"
+      }
+    ]
   },
   "heartbeat": {
     "event": "heartbeat"

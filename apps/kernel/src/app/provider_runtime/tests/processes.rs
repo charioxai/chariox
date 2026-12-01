@@ -52,6 +52,7 @@ fn provider_processes_list_and_teardown_safe_idle_managed_runs() {
         .teardown_provider_processes(None, false)
         .expect("safe teardown should succeed");
     assert_eq!(torn_down.len(), 1);
+    crate::test_support::finish_provider_retirements(&mut app);
     assert!(app
         .list_provider_processes(None)
         .expect("provider processes should relist")
@@ -138,10 +139,28 @@ fn removing_claude_native_process_cleans_hook_files() {
         .spawn_for_launch(&run)
         .expect("Claude native process should start");
 
-    crate::app::ProviderLaunchProcessRuntime::new(&mut app)
-        .remove_run(run.id())
-        .expect("Claude native process should stop");
+    // Removal is one attempt under the app lock; the hook root stays while it is pending.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match crate::app::ProviderLaunchProcessRuntime::new(&mut app).remove_run(run.id()) {
+            Ok(_) => break,
+            Err(error) if crate::pty::cleanup_retained_for_retry(&error) => {
+                assert!(
+                    app.pty().has_process(run.id()),
+                    "a pending removal keeps the live PTY"
+                );
+                assert!(root.exists(), "the hook root outlives a pending removal");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Claude native process should stop: {error}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("Claude native process should stop: {error}"),
+        }
+    }
 
+    assert!(!app.pty().has_process(run.id()));
     assert!(!root.exists(), "Claude native hook root should be removed");
 }
 
@@ -173,6 +192,7 @@ fn provider_process_gc_reaps_idle_managed_run() {
         .expect("provider process gc should succeed");
 
     assert_eq!(summary.tracked_processes_reaped, 1);
+    crate::test_support::finish_provider_retirements(&mut app);
     assert!(app
         .provider_process_tracking
         .snapshot()
@@ -955,6 +975,7 @@ fn provider_processes_do_not_teardown_when_session_is_attached() {
         .teardown_provider_processes(None, true)
         .expect("forced teardown should succeed without active prompts");
     assert_eq!(torn_down.len(), 1);
+    crate::test_support::finish_provider_retirements(&mut app);
     assert!(app
         .list_provider_processes(None)
         .expect("provider processes should relist")
@@ -989,6 +1010,7 @@ fn ending_session_clears_tracked_provider_processes() {
     let _ = crate::app::KernelSessionService::new(&mut app)
         .end_session(session.id())
         .expect("session should end");
+    crate::test_support::finish_provider_retirements(&mut app);
 
     assert!(app
         .provider_process_tracking

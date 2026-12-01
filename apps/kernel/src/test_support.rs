@@ -20,6 +20,7 @@ pub(crate) use claude_executable::TestClaudeExecutable;
 pub(crate) use detached_job::{detached_job, detached_sleeper_running, process_alive, session_job};
 #[cfg(unix)]
 mod pre_exec_child;
+mod provider_retirement;
 mod room_turn;
 mod runtime_mcp;
 pub(crate) mod secret_scan;
@@ -35,6 +36,9 @@ pub(crate) use environment::end_claimed_descendants;
 pub(crate) use environment::{environment_test_isolated, isolate_environment_test};
 #[cfg(unix)]
 pub(crate) use pre_exec_child::PreExecChild;
+pub(crate) use provider_retirement::{
+    finish_provider_retirements, finish_provider_retirements_shared, retry_while_retiring,
+};
 pub(crate) use room_turn::admit_room_test_turn;
 pub(crate) use runtime_mcp::TestRuntimeMcp;
 pub(crate) use skill_catalog::install_skill_through_requests;
@@ -276,6 +280,69 @@ pub(crate) fn authenticate_provider_account(
         None,
         None,
         Some(usage),
+    )
+}
+
+/// An authenticated account whose provider reports every allowance used up until `resets_at_ms`.
+pub(crate) fn exhaust_provider_account(
+    registry: &ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    provider: &str,
+    profile_id: &str,
+    resets_at_ms: u64,
+) -> Result<ProviderAccountProfile, DaemonError> {
+    use crate::account_profile::{
+        ProviderAccountUsageAvailability, ProviderAccountUsageMeter, ProviderAccountUsageMeterKind,
+        ProviderAccountUsageMeterScope, ProviderAccountUsageMeterState,
+    };
+    authenticate_provider_account(registry, owner_user_id, provider, profile_id)?;
+    let now_ms = crate::session::unix_epoch_ms();
+    let weekly = ProviderAccountUsageMeter {
+        meter_id: "rolling/10080".to_string(),
+        label: "Weekly".to_string(),
+        service_id: None,
+        kind: ProviderAccountUsageMeterKind::RollingLimit,
+        scope: ProviderAccountUsageMeterScope::Account,
+        used_percent: Some(100.0),
+        used: None,
+        remaining: None,
+        total: None,
+        unit: None,
+        window_duration_minutes: Some(10080),
+        resets_at_ms: Some(resets_at_ms),
+        state: ProviderAccountUsageMeterState::Exhausted,
+        source: "test.fixture".to_string(),
+        observed_at_ms: now_ms,
+    };
+    // Codex draws credits once its allowance is gone, so it is blocked only
+    // when its credits are used up too.
+    let credits = ProviderAccountUsageMeter {
+        meter_id: "credits".to_string(),
+        label: "Credits".to_string(),
+        kind: ProviderAccountUsageMeterKind::CreditBalance,
+        used_percent: None,
+        window_duration_minutes: None,
+        resets_at_ms: None,
+        ..weekly.clone()
+    };
+    let meters = if provider == "codex" {
+        vec![weekly, credits]
+    } else {
+        vec![weekly]
+    };
+    registry.update_usage(
+        owner_user_id,
+        provider,
+        profile_id,
+        ProviderAccountUsageSnapshot {
+            profile_id: profile_id.to_string(),
+            provider: provider.to_string(),
+            availability: ProviderAccountUsageAvailability::Available,
+            meters,
+            observed_at_ms: Some(now_ms),
+            source: "test.fixture".to_string(),
+            management_url: None,
+        },
     )
 }
 

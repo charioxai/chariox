@@ -14,6 +14,40 @@ pub(super) const CODEX_EVENT_DRAIN_MAX_LIVE_NOTIFICATIONS: usize = 64;
 pub(super) const CODEX_EVENT_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(10);
 const CODEX_MANAGED_BACKFILL_QUIET_GRACE: Duration = Duration::from_millis(250);
 
+fn context_was_compacted(
+    notification: &crate::provider::CodexNotification,
+    active_turn_id: Option<&str>,
+) -> bool {
+    use crate::provider::CodexNotification;
+    match notification {
+        CodexNotification::TurnScoped {
+            turn_id,
+            notification,
+        } => {
+            active_turn_id == Some(turn_id.as_str())
+                && context_was_compacted(notification, active_turn_id)
+        }
+        CodexNotification::ItemCompleted { item } => {
+            item.get("type").and_then(serde_json::Value::as_str) == Some("contextCompaction")
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn context_compaction_matches_thread(
+    notification: &crate::provider::CodexNotification,
+    thread_id: &str,
+    active_turn_id: Option<&str>,
+) -> bool {
+    match notification {
+        // A provider compaction can own a separate turn in the same thread.
+        crate::provider::CodexNotification::ContextCompacted {
+            thread_id: observed,
+        } => observed == thread_id,
+        _ => context_was_compacted(notification, active_turn_id),
+    }
+}
+
 pub fn drain_codex_events(
     run: &RuntimeProviderRun,
     state: &mut CodexRuntimeState,
@@ -83,6 +117,9 @@ pub fn drain_codex_events(
             drained_to_quiet = true;
             break;
         };
+        if !usage_matches_thread(&notification, &thread_id) {
+            continue;
+        }
         if let crate::provider::CodexNotification::AccountRateLimitsUpdated { rate_limits } =
             notification
         {
@@ -116,6 +153,7 @@ pub fn drain_codex_events(
             notification,
             crate::provider::CodexNotification::StreamClosed { .. }
         );
+        state.observe_context_compaction(&notification);
         apply_notification_with_manifest(
             notification,
             &mut state.active_turn_id,
@@ -224,6 +262,13 @@ pub fn drain_codex_events(
         std::time::Instant::now(),
         &state.output_notifier,
     );
+    if let Some(usage) = resolved_usage.as_mut() {
+        usage.turn_accounting = usage
+            .accounting
+            .zip(state.usage_baseline)
+            .and_then(|(total, baseline)| total.difference(baseline));
+        state.usage_total = usage.accounting;
+    }
     Ok(CodexPollResult {
         chunks,
         completions,
@@ -271,6 +316,23 @@ pub(super) fn codex_turn_should_backfill(
     .is_some()
 }
 
+// MP-08 / MP-10 / MP-11: another thread cannot contribute accounting counters.
+fn usage_matches_thread(
+    notification: &crate::provider::CodexNotification,
+    thread_id: &str,
+) -> bool {
+    match notification {
+        crate::provider::CodexNotification::TokenUsageUpdated {
+            thread_id: observed,
+            ..
+        } => observed == thread_id,
+        crate::provider::CodexNotification::TurnScoped { notification, .. } => {
+            usage_matches_thread(notification, thread_id)
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -291,6 +353,31 @@ mod tests {
 
     use super::super::state::CodexRuntimeState;
     use super::drain_codex_events;
+
+    #[test]
+    fn compaction_forgets_the_base_only_for_the_current_turn() {
+        use crate::provider::CodexNotification;
+        let completed = || CodexNotification::ItemCompleted {
+            item: json!({"type": "contextCompaction", "id": "compact-1"}),
+        };
+        assert!(super::context_was_compacted(&completed(), None));
+        for (turn_id, expected) in [("current", true), ("previous", false)] {
+            let scoped = CodexNotification::TurnScoped {
+                turn_id: turn_id.into(),
+                notification: Box::new(completed()),
+            };
+            assert_eq!(
+                super::context_was_compacted(&scoped, Some("current")),
+                expected
+            );
+        }
+        assert!(!super::context_was_compacted(
+            &CodexNotification::ItemCompleted {
+                item: json!({"type": "agentMessage"})
+            },
+            Some("current"),
+        ));
+    }
 
     #[test]
     fn provider_failure_reason_distinguishes_stream_close_from_a_completed_turn() {

@@ -9,11 +9,15 @@ use super::JsonRpcMessage;
 
 // Serialized only into a hot reload's handover, read by the next program.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum CodexNotification {
     /// Provider-local correlation, never serialized in the Chariox protocol.
     TurnScoped {
         turn_id: String,
         notification: Box<CodexNotification>,
+    },
+    ContextCompacted {
+        thread_id: String,
     },
     AgentMessageDelta {
         item_id: String,
@@ -162,9 +166,20 @@ pub(super) fn parse_notification(message: JsonRpcMessage) -> Option<CodexNotific
         "item/started" => Some(CodexNotification::ItemStarted {
             item: params.get("item").cloned().unwrap_or(Value::Null),
         }),
-        "item/completed" => Some(CodexNotification::ItemCompleted {
-            item: params.get("item").cloned().unwrap_or(Value::Null),
-        }),
+        "item/completed" => {
+            let item = params.get("item").cloned().unwrap_or(Value::Null);
+            match (
+                item.get("type").and_then(Value::as_str),
+                params.get("threadId").and_then(Value::as_str),
+            ) {
+                (Some("contextCompaction"), Some(thread_id)) if !thread_id.is_empty() => {
+                    Some(CodexNotification::ContextCompacted {
+                        thread_id: thread_id.to_string(),
+                    })
+                }
+                _ => Some(CodexNotification::ItemCompleted { item }),
+            }
+        }
         "codex/event/exec_command_begin" => {
             let msg = params.get("msg").unwrap_or(&Value::Null);
             Some(CodexNotification::ExecCommandStarted {
@@ -283,6 +298,25 @@ pub(super) fn parse_notification(message: JsonRpcMessage) -> Option<CodexNotific
         }),
         "thread/tokenUsage/updated" => {
             let token_usage = params.get("tokenUsage")?;
+            // MP-08 / MP-10 / MP-11: numeric official counters only. Never log
+            // an arbitrary provider payload, prompt, or account material.
+            if let Some(total) = token_usage.get("total") {
+                let counters = [
+                    "inputTokens",
+                    "cachedInputTokens",
+                    "outputTokens",
+                    "reasoningOutputTokens",
+                    "totalTokens",
+                ]
+                .into_iter()
+                .filter_map(|key| total.get(key).and_then(Value::as_u64).map(|n| (key, n)))
+                .collect::<std::collections::BTreeMap<_, _>>();
+                crate::logging::debug_with_fields(
+                    "daemon.provider.codex",
+                    "official cumulative usage counters",
+                    serde_json::json!({"counters": counters}),
+                );
+            }
             Some(CodexNotification::TokenUsageUpdated {
                 thread_id: params
                     .get("threadId")
@@ -316,6 +350,10 @@ pub(super) fn parse_notification(message: JsonRpcMessage) -> Option<CodexNotific
                     };
 
                     ProviderRunTokenUsage {
+                        accounting: token_usage
+                            .get("total")
+                            .and_then(crate::usage_accounting::codex_usage),
+                        turn_accounting: None,
                         total_tokens,
                         last_tokens,
                         context_tokens,
@@ -377,6 +415,7 @@ pub(super) fn parse_notification(message: JsonRpcMessage) -> Option<CodexNotific
             | CodexNotification::TurnCompleted { .. }
             | CodexNotification::TaskComplete { .. }
             | CodexNotification::TokenUsageUpdated { .. }
+            | CodexNotification::ContextCompacted { .. }
             | CodexNotification::AccountRateLimitsUpdated { .. },
             _,
         )

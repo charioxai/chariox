@@ -368,7 +368,7 @@ async fn sudo_task_consent_covers_three_operations_and_another_session_without_a
 // MP-08 / MP-10 / MP-11: one sudo task can create an ordinary session in its workspace without a second passkey.
 #[tokio::test]
 async fn sudo_task_creates_a_same_workspace_session_without_another_passkey() {
-    let f = fixture_with_options(None, true);
+    let f = fixture_with_options(Some("exec /bin/cat"), true);
     let state = f.state.clone();
     let request = f.request.clone();
     let starting = tokio::spawn(async move {
@@ -429,21 +429,58 @@ async fn sudo_task_creates_a_same_workspace_session_without_another_passkey() {
         "new session must not inherit elevation"
     );
 
-    f.state
-        .revoke_sudo(Some("local"), Some(&window.entry_id), "explicit_revoke")
-        .unwrap();
-    let denied = tokio::time::timeout(
-        Duration::from_secs(5),
+    assert_eq!(
+        f.state
+            .revoke_sudo(Some("local"), Some(&window.entry_id), "explicit_revoke")
+            .unwrap(),
+        1
+    );
+    assert!(f.state.sudo_window_bound(&window.entry_id).is_err());
+    // Use a fresh alias so a name conflict cannot satisfy the authority check.
+    let after_revoke =
+        crate::session::CreateSessionRequest::new(session.workspace_id(), session.worktree_id())
+            .with_alias("after-task-revoke");
+    // The revoked window itself admits the same request no more.
+    assert!(f
+        .state
+        .authorize_sudo_request(
+            &window.entry_id,
+            &LocalDaemonRequest::CreateSession(after_revoke.clone())
+        )
+        .is_err());
+    super::tests::assert_revoked_run_refused(
+        &f,
+        &window,
+        serde_json::json!({ "CreateSession": after_revoke }),
+    )
+    .await;
+    // A fresh active run of the same agent, without the window, makes the same request with the
+    // owner's authority (row 405): no passkey, and the new session is not elevated.
+    let next = super::tests::launch_next_run(&f, &window).await;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(60),
         f.router.dispatch_authenticated_runtime_tool_call(
-            "sudo-fixture-bearer",
+            next.runtime_mcp_auth_token().unwrap(),
             "chariox_kernel_request",
-            serde_json::json!({"request":{"CreateSession": request}}),
+            serde_json::json!({"request":{"CreateSession": after_revoke}}),
         ),
     )
     .await
-    .expect("revoked work must refuse immediately")
-    .unwrap_err();
-    assert!(denied.to_string().contains("sudo"));
+    .expect("the fresh run's request finishes")
+    .unwrap();
+    let created = reply.payload["SessionCreated"]["session"]["id"]
+        .as_str()
+        .expect("created session");
+    assert_eq!(
+        f.state
+            .owned
+            .session_store
+            .get_session(created)
+            .unwrap()
+            .workspace_id(),
+        session.workspace_id()
+    );
+    assert!(f.state.list_sudo_turns("local").is_empty());
     assert!(f.state.passkey_prompts_for("local").is_empty());
 }
 

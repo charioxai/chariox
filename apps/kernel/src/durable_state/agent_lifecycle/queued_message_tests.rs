@@ -223,3 +223,73 @@ fn a_wake_is_admitted_past_the_queued_message_before_it_and_carries_the_ones_aft
     );
     assert_eq!(queued(&f), vec![before.sequence]);
 }
+
+#[test]
+fn explicitly_read_deferred_urgent_message_waits_only_for_acknowledgement() {
+    for reply_requested in [false, true] {
+        let f = Fixture::new();
+        f.begin("p");
+        let event = message(&f, "deferred-read", true, reply_requested);
+        f.apply(Operation::Defer {
+            room: ROOM.into(),
+            agent: AGENT.into(),
+            sequence: event.sequence,
+            now: 2,
+        });
+        assert_eq!(front(&f), Some(event.sequence));
+        f.apply(Operation::MarkShown {
+            room: ROOM.into(),
+            agent: AGENT.into(),
+            sequences: vec![event.sequence],
+        });
+        assert_eq!(
+            front(&f),
+            Some(event.sequence),
+            "staged text is not an explicit read"
+        );
+        f.apply(Operation::MarkRead {
+            room: ROOM.into(),
+            agent: AGENT.into(),
+            sequences: vec![event.sequence],
+        });
+        let (read, _) = f.store.agent_inbox_event(event.sequence).unwrap().unwrap();
+        assert_eq!(read.state, "accepted");
+        assert!(read.urgent);
+        assert_eq!(read.reply_requested, reply_requested);
+        assert!(read.prompt_id.is_none());
+        assert!(f.store.agent_inbox_was_read(event.sequence).unwrap());
+        assert_eq!(
+            front(&f),
+            None,
+            "the read message must not start another turn"
+        );
+        assert!(f
+            .store
+            .agent_urgent_delivery_front(ROOM, AGENT)
+            .unwrap()
+            .is_none());
+        let timer = wake(&f, "after-read");
+        assert_eq!(front(&f), Some(timer.sequence));
+        assert!(f
+            .store
+            .agent_delivery_batch(&timer, false, None)
+            .unwrap()
+            .is_empty());
+        assert!(
+            f.store
+                .agent_lifecycle(Operation::Attempt {
+                    room: ROOM.into(),
+                    agent: AGENT.into(),
+                    sequence: event.sequence,
+                    prompt: "duplicate".into(),
+                    target: None,
+                    run: None,
+                    now: 3,
+                    work: None,
+                    through: 0,
+                })
+                .is_err(),
+            "a stale delivery selection must not admit the read message"
+        );
+    }
+}

@@ -2,6 +2,7 @@
 //! kernel are siblings, just as an external agent and a laptop kernel are.
 use super::*;
 use std::io::BufRead;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
 use tokio_tungstenite::{client_async, MaybeTlsStream, WebSocketStream};
 
@@ -526,6 +527,39 @@ struct Client {
     child: Child,
     input: std::process::ChildStdin,
     output: std::io::BufReader<std::process::ChildStdout>,
+    result_line: Vec<u8>,
+}
+
+struct NonblockingOutput {
+    fd: OwnedFd,
+    flags: libc::c_int,
+}
+
+impl NonblockingOutput {
+    fn new(output: &std::process::ChildStdout) -> std::io::Result<Self> {
+        let fd = output.as_fd().try_clone_to_owned()?;
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { fd, flags })
+    }
+}
+
+impl Drop for NonblockingOutput {
+    fn drop(&mut self) {
+        if unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_SETFL, self.flags) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if std::thread::panicking() {
+                eprintln!("could not restore grant fixture stdout flags: {error}");
+            } else {
+                panic!("could not restore grant fixture stdout flags: {error}");
+            }
+        }
+    }
 }
 impl Client {
     fn start(root: &Path) -> Self {
@@ -548,6 +582,7 @@ impl Client {
             child,
             input,
             output,
+            result_line: Vec::new(),
         };
         loop {
             let mut line = String::new();
@@ -564,15 +599,54 @@ impl Client {
     fn command(&mut self, command: &str) {
         writeln!(self.input, "{command}").unwrap();
     }
+    fn read_result_chunk(&mut self) -> std::io::Result<Option<Value>> {
+        let bytes = self.output.fill_buf()?;
+        if bytes.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "grant fixture holder closed stdout before replying",
+            ));
+        }
+        let newline = bytes.iter().position(|&byte| byte == b'\n');
+        let count = newline.map_or(bytes.len(), |index| index + 1);
+        self.result_line.extend_from_slice(&bytes[..count]);
+        self.output.consume(count);
+        if newline.is_none() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.result_line);
+        Ok(line
+            .strip_prefix(b"ACCESS ")
+            .map(|result| serde_json::from_slice(result).unwrap()))
+    }
+
     fn result(&mut self) -> Value {
         loop {
-            let mut line = String::new();
-            assert_ne!(self.output.read_line(&mut line).unwrap(), 0);
-            if let Some(result) = line.strip_prefix("ACCESS ") {
-                return serde_json::from_str(result).unwrap();
+            if let Some(reply) = self.read_result_chunk().unwrap() {
+                return reply;
             }
         }
     }
+
+    async fn early_grant_result(&mut self) -> Value {
+        // The duplicate shares the original pipe's open-file flags. Restore
+        // them when the popup wins, while keeping any partial line in Client.
+        let _nonblocking = NonblockingOutput::new(self.output.get_ref()).unwrap();
+        loop {
+            match self.read_result_chunk() {
+                Ok(Some(reply)) => return reply,
+                Ok(None) => tokio::task::yield_now().await,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("could not observe the grant fixture holder: {error}"),
+            }
+        }
+    }
+
     fn request(&mut self, request: Value) -> Value {
         self.send(request);
         self.result()
@@ -1000,7 +1074,13 @@ async fn grant(kernel: &mut Kernel, holder: &mut Client) -> String {
 
 async fn grant_for_holder(kernel: &mut Kernel, holder: &mut Client, holder_pid: u32) -> String {
     holder.send(serde_json::json!({"RequestKernelAccess":{"holder_pid":holder_pid}}));
-    let prompt = kernel.access_popup("-grant").await;
+    let prompt = tokio::select! {
+        biased;
+        prompt = kernel.access_popup("-grant") => prompt,
+        result = holder.early_grant_result() => {
+            panic!("grant request returned before owner approval: {}", result["error"]);
+        }
+    };
     let id = prompt["interaction_id"].as_str().unwrap().to_owned();
     // Owner copy is short: no pid, path, scope or lifetime; those stay in the
     // structured requester and the audit record.
@@ -1805,12 +1885,17 @@ async fn a_grant_holder_moves_a_file_in_chunks_and_a_bad_request_says_what_to_do
     grant(&mut kernel, &mut holder).await;
     let target = kernel.root.join("moved.bin");
     let path = target.display().to_string();
-    let first = holder.request(serde_json::json!({"WriteKernelFile":{"path":path,"offset":0,"data_base64":"aGVsbG8g","total_size":11}}));
+    let upload_id = uuid::Uuid::new_v4();
+    let first = holder.request(serde_json::json!({"WriteKernelFile":{
+        "upload_id":upload_id,"path":path,"offset":0,"data_base64":"aGVsbG8g","total_size":11
+    }}));
     assert_eq!(
         first["response"]["KernelFileWritten"]["complete"], false,
         "{first}"
     );
-    let skipped = holder.request(serde_json::json!({"WriteKernelFile":{"path":path,"offset":3,"data_base64":"d29ybGQ=","total_size":11}}));
+    let skipped = holder.request(serde_json::json!({"WriteKernelFile":{
+        "upload_id":upload_id,"path":path,"offset":3,"data_base64":"d29ybGQ=","total_size":11
+    }}));
     assert_eq!(
         skipped["error"]["code"], "file_offset_mismatch",
         "{skipped}"
@@ -1822,7 +1907,9 @@ async fn a_grant_holder_moves_a_file_in_chunks_and_a_bad_request_says_what_to_do
             .contains("continue at offset 6"),
         "{skipped}"
     );
-    let last = holder.request(serde_json::json!({"WriteKernelFile":{"path":path,"offset":6,"data_base64":"d29ybGQ=","total_size":11}}));
+    let last = holder.request(serde_json::json!({"WriteKernelFile":{
+        "upload_id":upload_id,"path":path,"offset":6,"data_base64":"d29ybGQ=","total_size":11
+    }}));
     assert_eq!(
         last["response"]["KernelFileWritten"]["complete"], true,
         "{last}"
@@ -2003,7 +2090,17 @@ async fn a_malformed_request_explains_itself_to_the_grant_holder() {
     assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
     let message = refused["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("CreateSessoin") && message.contains("CreateSession"),
+        message.contains("unknown request type `CreateSessoin`")
+            && message.contains("update the Chariox client or kernel"),
+        "{message}"
+    );
+    assert_eq!(refused["error"]["retryable"], false);
+
+    let malformed = holder.request(serde_json::json!({"CreateSession": {}}));
+    assert_eq!(malformed["error"]["code"], "invalid_request", "{malformed}");
+    let message = malformed["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("CreateSession") && message.contains("missing field"),
         "{message}"
     );
 }

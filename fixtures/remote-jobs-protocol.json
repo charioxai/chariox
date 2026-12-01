@@ -110,8 +110,11 @@
     {
       "kind": "request",
       "wire": {
-        "RoomTerminal": {
-          "session_id": "room",
+        "RunCommand": {
+          "target": {
+            "kind": "room_workspace",
+            "session_id": "room"
+          },
           "acting_agent": "agent",
           "operation": {
             "operation": "exec_open_job",
@@ -125,7 +128,7 @@
           }
         }
       },
-      "sha256": "d445e121e49c6179391291d125bf820c7bde354752b4ce801cd7cdb41b85e775"
+      "sha256": "deb960cf3ed8ab5443b819ff613c1c656271f2947a5b27a9a2805339cdb749cb"
     },
     {
       "kind": "response",
@@ -236,7 +239,7 @@
     {
       "kind": "response",
       "wire": {
-        "RoomTerminal": {
+        "RunCommand": {
           "result": {
             "result": "exec_output",
             "output": {
@@ -250,7 +253,7 @@
           }
         }
       },
-      "sha256": "4440c4fa6038df9c2491edded15c3f1079badfd3faa0939ad8fc1bf06fd99b1a"
+      "sha256": "78017d424b02209d42750486ebd507d8b0ac14c756a048f04b96c2e4067d3356"
     },
     {
       "kind": "response",

@@ -1262,6 +1262,10 @@ pub(crate) struct ProcessDomain {
     started: u64,
 }
 impl ProcessDomain {
+    pub(crate) fn is_released(&self) -> bool {
+        self.released
+    }
+
     /// The workload's own process ended and its owner swept what it still
     /// owns; `opened_by` is the agent that opened a terminal owner. Processes that left on purpose (`setsid nohup job &`) are not
     /// ended with it: the memory watch stays until the last of them exits.

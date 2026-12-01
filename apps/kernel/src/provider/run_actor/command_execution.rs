@@ -10,7 +10,9 @@ use crate::provider::{
 };
 
 use super::super::{
-    claude_runtime::{abort_claude_turn, drain_claude_events, submit_claude_prompt},
+    claude_runtime::{
+        abort_claude_turn, drain_claude_events, end_claude_runtime, submit_claude_prompt,
+    },
     codex_runtime::CodexPollResult,
     codex_runtime::{abort_codex_turn, drain_codex_events, submit_codex_prompt},
     opencode_binding::{
@@ -55,6 +57,11 @@ pub(super) fn execute_submit_command(
                 operation: "acknowledge structured prompt",
                 message: "connection closed after the prompt was written".into(),
             });
+        }
+        // The receipt regression holds acceptance beyond the sender's 750 ms wait.
+        #[cfg(test)]
+        if run.process_label() == "receipt-held" {
+            thread::sleep(Duration::from_millis(750));
         }
         thread::sleep(Duration::from_millis(750));
         return Ok(ProviderPromptSubmitAcknowledgement {
@@ -360,6 +367,7 @@ pub(super) fn execute_terminate_command(
         match crate::provider::hand_over_claude_runtime(state) {
             Ok(handover) => {
                 crate::hot_reload::hand_over_claude(&run, handover);
+                runtime_registry.release_handed_over_claude(&run_id);
                 return Ok(());
             }
             Err(state) => {
@@ -399,6 +407,16 @@ pub(super) fn execute_terminate_command(
         let result = crate::provider::OpenCodeClient::new(&run_id, state.base_url())
             .and_then(|client| client.abort_session(state.session_id()));
         state.stop();
+        return result;
+    }
+    if run.adapter_key() == "claude" {
+        if !run.client_interface().is_chariox() {
+            return Ok(());
+        }
+        // The run ends: stop its process without starting the next one.
+        let (slot, mut state) = runtime_registry.take_claude_runtime(&run_id)?;
+        let result = end_claude_runtime(&run, &mut state);
+        runtime_registry.restore_claude_runtime_if_live(&run_id, &slot, state);
         return result;
     }
     execute_abort_command(runtime_registry, run)
@@ -468,6 +486,7 @@ pub(super) fn execute_output_poll_command(
         state.acknowledge_output_poll();
         let resolved_resume_state =
             completed_codex_turn_resume_state(state.thread_id(), poll.as_ref().ok());
+        let accounting_model = state.reported_model(run.model()).map(str::to_string);
         runtime_registry.restore_codex_runtime_if_live(run_id, &slot, state);
         let poll = poll?;
         let explicit_provider_error = poll.terminal_failure.is_some();
@@ -528,6 +547,7 @@ pub(super) fn execute_output_poll_command(
             terminal_failure: poll.terminal_failure,
             explicit_provider_error,
             notices: poll.notices,
+            accounting_model,
             resolved_model: None,
             resolved_model_source: None,
             resolved_variant: None,
@@ -553,12 +573,39 @@ pub(super) fn execute_output_poll_command(
         if crate::hot_reload::handing_over() {
             return Ok(None);
         }
+        #[cfg(test)]
+        let delay_process = runtime_registry.claude_owned_process(run_id);
         let (slot, mut state) = match runtime_registry.take_claude_runtime(run_id) {
             Ok((slot, state)) => (slot, state),
             Err(_) => return Ok(None),
         };
         if !output_poll_delay.is_zero() {
+            #[cfg(not(test))]
             thread::sleep(output_poll_delay);
+            #[cfg(test)]
+            {
+                if let Some(gate) = delay_process
+                    .as_ref()
+                    .and_then(|p| p.poll_lease_gate_for_test())
+                {
+                    gate.entered
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    let until = std::time::Instant::now() + output_poll_delay;
+                    while !gate.released.load(std::sync::atomic::Ordering::Acquire) {
+                        let remaining = until.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        thread::sleep(remaining.min(Duration::from_millis(10)));
+                    }
+                    eprintln!(
+                        "Claude actor lease gate returned: run={run_id}, explicit_release={}",
+                        gate.released.load(std::sync::atomic::Ordering::Acquire)
+                    );
+                } else {
+                    thread::sleep(output_poll_delay);
+                }
+            }
         }
         let drain = drain_claude_events(run, &mut state);
         runtime_registry.restore_claude_runtime_if_live(run_id, &slot, state);
@@ -635,6 +682,7 @@ pub(super) fn execute_output_poll_command(
         terminal_failure: drain.terminal_failure,
         explicit_provider_error,
         notices: drain.notices,
+        accounting_model: None,
         resolved_model: drain.resolved_model,
         resolved_model_source: drain.resolved_model_source,
         resolved_variant: drain.resolved_variant,
@@ -714,3 +762,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "command_execution/accounting_tests.rs"]
+mod accounting_tests;
+
+#[cfg(test)]
+pub(crate) use accounting_tests::codex_accounting_runs_for_test;

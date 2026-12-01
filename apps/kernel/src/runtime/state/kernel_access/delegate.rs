@@ -60,6 +60,9 @@ impl KernelRuntimeState {
                 } else {
                     self.owner_card(owner, &id, &pending)?
                 };
+                if interaction.is_pane_status() {
+                    return None;
+                }
                 let reply_choice = interaction.custom_choice().filter(|custom| {
                     custom.input_kind() == crate::session::RuntimeInteractionInputKind::Text
                 });

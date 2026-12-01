@@ -431,7 +431,9 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
         .find(|event| event.prompt_id.as_deref() == Some(prompt.id()))
         .expect("prompt history event should exist")
         .timestamp_ms;
-    let completed_at_ms = started_at_ms.saturating_add(9_000);
+    // A turn never completes before its last visible output, which the projection records now:
+    // the worker's completion time is after it, however long the host took to get here.
+    let completed_at_ms = crate::session::unix_epoch_ms().saturating_add(9_000);
     let projected_completion = RelayProjectedCompletion {
         model_usage: Vec::new(),
         background_notifications: Vec::new(),
@@ -882,4 +884,445 @@ fn native_completion_correlation_distinguishes_durable_and_native_prompts() {
         .drain_completion_records(session.id(), attachment.id());
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0].message_id, "native-completion");
+}
+
+#[test]
+fn mp08_mp10_mp11_leased_completion_persists_home_bound_usage() {
+    assert_leased_usage_model("managed-dev-stub", "default", "provider-resolved-model");
+}
+
+#[test]
+fn leased_claude_accounting_model_does_not_change_second_turn_profile() {
+    assert_leased_usage_model("claude", "claude-sonnet-4-6", "claude/claude-sonnet-4-6");
+}
+
+fn assert_leased_usage_model(provider: &str, selected_model: &str, accounted_model: &str) {
+    assert_leased_usage_model_with_runs(provider, selected_model, accounted_model, None);
+}
+
+#[test]
+fn leased_codex_accounting_metadata_preserves_second_task_admission() {
+    let runs = crate::provider::codex_accounting_runs_for_test();
+    assert_leased_usage_model_with_runs("codex", "codex/gpt-6.1-sol", "gpt-6.1-sol", Some(runs));
+}
+
+fn assert_leased_usage_model_with_runs(
+    provider: &str,
+    selected_model: &str,
+    accounted_model: &str,
+    mut measured_runs: Option<Vec<RuntimeProviderRun>>,
+) {
+    let worktree = crate::test_support::TestWorktree::new("mp08-leased-usage");
+    let mut config =
+        DaemonConfig::for_tests().with_session_history_root(worktree.path().join("history"));
+    config.user_config_path = worktree.path().join("config.toml");
+    config.user_config.history.operational.path =
+        Some(worktree.path().join("history.db").display().to_string());
+    config.user_config.artifacts.operational.root =
+        Some(worktree.path().join("artifacts").display().to_string());
+    config.user_config.artifacts.operational.index_path =
+        Some(worktree.path().join("artifacts.db").display().to_string());
+    config.user_config.state.path = Some(worktree.path().join("state.db").display().to_string());
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults::new("dev-stub")),
+        )
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(AttachRequest::new(
+            session.id(),
+            "client",
+            ClientCapabilityLevel::InteractiveStructured,
+        ))
+        .unwrap();
+    let PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            attachment.id(),
+            Some(agent.id()),
+            "usage task",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("prompt starts")
+    };
+    // Home selects the profile before admitting worker projections; a worker
+    // cannot switch the home agent from the stub used to start this fixture.
+    app.agents()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            provider,
+            Some(selected_model.into()),
+            None,
+            Some("default".into()),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        app.agents().get_agent(agent.id()).unwrap().provider(),
+        provider
+    );
+    assert_eq!(
+        app.agents().get_agent(agent.id()).unwrap().model(),
+        Some(selected_model)
+    );
+    bind_projection_test_worker(&app, agent.id(), "worker-run");
+    let request = LaunchProviderRequest::new(
+        "worker-session",
+        provider,
+        provider,
+        "default",
+        selected_model,
+    )
+    .with_agent_id("worker-agent");
+    let mut run = RuntimeProviderRun::new(
+        "worker-run",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "usage-fixture".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let usage = crate::usage_accounting::codex_usage(&serde_json::json!({"inputTokens":30,"cachedInputTokens":10,"outputTokens":7,"reasoningOutputTokens":2})).unwrap();
+    run.set_turn_accounting_model(Some(accounted_model.into()));
+    run.set_usage(crate::provider::ProviderRunTokenUsage {
+        accounting: Some(usage),
+        turn_accounting: Some(usage),
+        ..Default::default()
+    });
+    if let Some(runs) = &mut measured_runs {
+        run = runs.remove(0).projected_for_home_agent_with_id(
+            "worker-run",
+            "worker-session",
+            "worker-agent",
+        );
+    }
+    let event = crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+        home_session_id: session.id().into(),
+        home_agent_id: agent.id().into(),
+        provider_run_id: "worker-run".into(),
+        provider_run: Some(run),
+        prompts: Vec::new(),
+        output_chunks: Vec::new(),
+        notices: Vec::new(),
+        completions: vec![RelayProjectedCompletion {
+            model_usage: Vec::new(),
+            background_notifications: Vec::new(),
+            failure: None,
+            message_id: "usage-completion".into(),
+            completed_at_ms: 1234,
+            home_prompt_id: Some(prompt.id().into()),
+            provider_termination: None,
+        }],
+    };
+    RemoteLeaseRuntime::new(&mut app)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("foreign-worker"),
+            event.clone(),
+        )
+        .unwrap();
+    assert!(
+        crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
+            .unwrap()
+            .turns
+            .iter()
+            .all(|t| t.provider_run_id
+                != crate::provider::projected_leased_provider_run_id(agent.id(), "worker-run"))
+    );
+    RemoteLeaseRuntime::new(&mut app)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            event.clone(),
+        )
+        .unwrap();
+    let report =
+        crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
+            .unwrap();
+    let turn = report
+        .turns
+        .iter()
+        .find(|t| {
+            t.prompt_id == prompt.id()
+                && t.provider_run_id
+                    == crate::provider::projected_leased_provider_run_id(agent.id(), "worker-run")
+        })
+        .expect("home usage must be measured");
+    assert_eq!(turn.session_id, session.id());
+    assert_eq!(turn.agent_id, agent.id());
+    assert!(turn.completed);
+    assert_eq!(turn.usage, Some(usage));
+    assert_eq!(turn.provider, provider);
+    assert_eq!(turn.model, accounted_model);
+    assert_eq!(
+        app.agents().get_agent(agent.id()).unwrap().model(),
+        Some(selected_model)
+    );
+    if measured_runs.is_some() {
+        // Use the benchmark's actual next-task admission check over Home's
+        // post-completion profile and retained worker binding.
+        let current = app.agents().get_agent(agent.id()).unwrap();
+        let payload = serde_json::json!({
+            "snapshot": {"session": {"id": session.id(), "agents": [{
+                "id": current.id(), "provider": current.provider(), "model": current.model(),
+                "remoteExecution": {"workerKernelId": current.remote_execution().unwrap().worker_kernel_id}
+            }]}},
+            "request": {"home_session_ref": session.id(), "home_agent_id": agent.id(),
+                "worker_kernel_id": "worker-kernel", "provider": provider, "model": selected_model}
+        });
+        let mut gate = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import json,sys; from contract import leased_target; x=json.load(sys.stdin); leased_target(x['snapshot'],x['request'])")
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/scripts/benchmarks/evals-phase1"))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        {
+            let mut input = gate.stdin.take().unwrap();
+            std::io::Write::write_all(&mut input, payload.to_string().as_bytes()).unwrap();
+        }
+        let result = gate.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "second leased task admission: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let before = report.clone();
+    RemoteLeaseRuntime::new(&mut app)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            event.clone(),
+        )
+        .unwrap();
+    assert_eq!(
+        crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
+            .unwrap(),
+        before
+    );
+    let second = crate::session::PromptQueueItem::new(
+        "second-home-prompt",
+        attachment.id(),
+        agent.id(),
+        "next task",
+        crate::session::PromptStatus::Queued,
+    );
+    let PromptSubmissionOutcome::Started { prompt: second } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), second, false)
+        .unwrap()
+    else {
+        panic!("second leased prompt starts")
+    };
+    let mut second_event = event;
+    let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+        completions,
+        provider_run,
+        ..
+    } = &mut second_event;
+    {
+        completions[0].home_prompt_id = Some(second.id().into());
+        completions[0].message_id = "second-usage-completion".into();
+        if let Some(runs) = &mut measured_runs {
+            *provider_run = Some(runs.remove(0).projected_for_home_agent_with_id(
+                "worker-run",
+                "worker-session",
+                "worker-agent",
+            ));
+            assert!(runs.is_empty());
+        }
+    }
+    let before_second_projection =
+        crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
+            .unwrap();
+    assert_eq!(
+        app.agents()
+            .get_agent(agent.id())
+            .unwrap()
+            .remote_execution()
+            .unwrap()
+            .active_worker_provider_run_id,
+        None
+    );
+    let refused = RemoteLeaseRuntime::new(&mut app)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            second_event.clone(),
+        )
+        .unwrap();
+    assert!(
+        !refused.accepted,
+        "a completed run must be admitted for the next prompt"
+    );
+    assert_eq!(
+        crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
+            .unwrap(),
+        before_second_projection
+    );
+    assert_eq!(
+        app.prompt_owner_active_prompt_for_agent(session.id(), agent.id())
+            .unwrap()
+            .unwrap()
+            .id(),
+        second.id()
+    );
+    // This projection fixture models the dispatch acknowledgement separately:
+    // completion retired the previous admission, even when the worker reuses its run.
+    app.agents()
+        .set_remote_execution_active_worker_provider_run_id(agent.id(), Some("worker-run".into()))
+        .expect("second dispatch acknowledgement binds its worker run");
+    let accepted = RemoteLeaseRuntime::new(&mut app)
+        .project_remote_runtime_projection(
+            crate::runtime::relay_peer_authority::test_projection_authority("worker-kernel"),
+            second_event,
+        )
+        .unwrap();
+    assert!(accepted.accepted);
+    let second_report =
+        crate::usage_accounting::report::load(&app.operational_history_store(), session.id())
+            .unwrap();
+    let second_usage = second_report
+        .turns
+        .iter()
+        .find(|turn| turn.prompt_id == second.id())
+        .expect("second bound accounting turn");
+    assert_eq!(second_usage.model, accounted_model);
+    assert_eq!(second_usage.usage, Some(usage));
+    assert_eq!(
+        app.agents().get_agent(agent.id()).unwrap().model(),
+        Some(selected_model)
+    );
+}
+
+#[test]
+fn mp08_context_only_update_preserves_only_its_own_measured_prompt() {
+    let scratch = crate::test_support::TestTempDir::new("accounting-context-receipt");
+    let store =
+        crate::history::OperationalHistoryStore::open(scratch.join("history.sqlite")).unwrap();
+    let mut agent = crate::agent::AgentInstance::new(
+        "agent",
+        "agent-ref",
+        "room",
+        None,
+        "claude",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(0, 0, 1, 1),
+    );
+    agent.set_parent_agent(Some(crate::agent::AgentRef::local("parent")));
+    let request =
+        LaunchProviderRequest::new("room", "claude", "claude", "default", "claude-sonnet-4-6")
+            .with_agent_id(agent.id());
+    let run = RuntimeProviderRun::new(
+        "run",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "context-receipt-fixture".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let first = crate::session::PromptQueueItem::new(
+        "first",
+        "attachment",
+        agent.id(),
+        "first",
+        crate::session::PromptStatus::Running,
+    );
+    let second = crate::session::PromptQueueItem::new(
+        "second",
+        "attachment",
+        agent.id(),
+        "second",
+        crate::session::PromptStatus::Running,
+    );
+    let usage = crate::usage_accounting::claude_usage(&serde_json::json!({
+        "input_tokens": 20, "output_tokens": 5, "cache_read_input_tokens": 6,
+        "cache_creation_input_tokens": 4,
+        "cache_creation": {"ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": 0},
+    }))
+    .unwrap();
+    store
+        .save_model_usage(
+            "room",
+            agent.id(),
+            first.id(),
+            run.id(),
+            "claude",
+            &[crate::provider::ModelTurnUsage {
+                model: "claude-sonnet-4-6".into(),
+                tokens: crate::provider::ModelTokenCounts {
+                    input_tokens: 30,
+                    output_tokens: 5,
+                    cached_input_tokens: 6,
+                    cache_write_input_tokens: 4,
+                },
+            }],
+        )
+        .unwrap();
+    let measured = crate::provider::ProviderPromptSignalBatch {
+        resolved_model: Some("claude-sonnet-4-6".into()),
+        resolved_usage: Some(crate::provider::ProviderRunTokenUsage {
+            accounting: Some(usage),
+            turn_accounting: Some(usage),
+            ..Default::default()
+        }),
+        prompt_completed: true,
+        ..Default::default()
+    };
+    crate::usage_accounting::record::provider_batch(&store, &run, &agent, &first, &measured)
+        .unwrap();
+    let before = crate::usage_accounting::report::latest(&store, "room", first.id(), run.id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.usage, Some(usage));
+    assert_eq!(before.parent_agent_id.as_deref(), Some("parent"));
+    let context = crate::provider::ProviderPromptSignalBatch {
+        resolved_usage: Some(crate::provider::ProviderRunTokenUsage {
+            accounting: Some(usage),
+            turn_accounting: None,
+            context_tokens: Some(12),
+            context_window: Some(1_000_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    crate::usage_accounting::record::provider_batch(&store, &run, &agent, &first, &context)
+        .unwrap();
+    assert_eq!(
+        crate::usage_accounting::report::latest(&store, "room", first.id(), run.id())
+            .unwrap()
+            .unwrap(),
+        before,
+        "context without new turn authority preserves the exact measured prompt receipt"
+    );
+    crate::usage_accounting::record::provider_batch(&store, &run, &agent, &second, &context)
+        .unwrap();
+    let successor = crate::usage_accounting::report::latest(&store, "room", second.id(), run.id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(successor.usage, None);
+    assert!(serde_json::to_value(&successor)
+        .unwrap()
+        .get("api_equivalent_nanodollars")
+        .is_none());
+    assert_eq!(successor.parent_agent_id.as_deref(), Some("parent"));
 }

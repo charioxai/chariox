@@ -344,13 +344,23 @@ impl ProviderLoginProcessRecord {
     }
 
     pub fn status(&self) -> ProviderLoginStatus {
+        let kind = match self.operation {
+            ProviderAuthProcessOperation::Login => {
+                crate::runtime::state::InteractionSurface::named("provider_account_login")
+            }
+            ProviderAuthProcessOperation::Logout => {
+                crate::runtime::state::InteractionSurface::named("provider_account_logout")
+            }
+        };
         ProviderLoginStatus {
             provider: self.provider.clone(),
             account_profile: self.account_profile.clone(),
             login_id: self.login_id.clone(),
             state: self.state,
             message: self.message.clone(),
-            interaction: self.interaction(),
+            interaction: self
+                .interaction()
+                .map(|interaction| kind.present(interaction)),
             terminal_output_base64: base64::engine::general_purpose::STANDARD
                 .encode(&self.output[..self.output.len() - self.pending_secret_tail()]),
             started_at_ms: self.started_at_ms,
@@ -1365,6 +1375,70 @@ mod tests {
             None,
             "a late completion cannot overwrite the cancel"
         );
+    }
+
+    #[test]
+    fn public_auth_status_has_registered_presentation_on_every_input_phase() {
+        for (index, (operation, prompt, card_type)) in [
+            (
+                ProviderAuthProcessOperation::Login,
+                None,
+                "provider_account_login",
+            ),
+            (
+                ProviderAuthProcessOperation::Logout,
+                None,
+                "provider_account_logout",
+            ),
+            (
+                ProviderAuthProcessOperation::Login,
+                Some(ClaudeSetupTokenVaultPrompt::Unlock),
+                "provider_account_login",
+            ),
+            (
+                ProviderAuthProcessOperation::Login,
+                Some(ClaudeSetupTokenVaultPrompt::Create),
+                "provider_account_login",
+            ),
+            (
+                ProviderAuthProcessOperation::Login,
+                Some(ClaudeSetupTokenVaultPrompt::ConfirmCreate),
+                "provider_account_login",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let store = ProviderLoginProcessStore::default();
+            let id = format!("status-{index}");
+            let mut login = record("owner-a", &id);
+            login.operation = operation;
+            login.setup_token = prompt.map(|_| ClaudeSetupTokenLogin::default());
+            store.insert(login).unwrap();
+            let status = match prompt {
+                Some(prompt) => store
+                    .await_vault_passphrase(
+                        "owner-a",
+                        &id,
+                        prompt,
+                        "Enter the Vault passphrase.",
+                        2,
+                    )
+                    .unwrap(),
+                None => store.record_for_owner("owner-a", &id).unwrap().status(),
+            };
+            let wire = serde_json::to_value(&status).unwrap();
+            assert_eq!(wire["interaction"]["surface"], "card");
+            assert_eq!(wire["interaction"]["card_type"], card_type);
+            assert_eq!(
+                crate::session::runtime_card_class(card_type),
+                Some("person action or answer")
+            );
+            let decoded: ProviderLoginStatus = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+            assert_eq!(status.state, ProviderLoginProcessState::Running);
+            assert!(store.record_for_owner("owner-b", &id).is_err());
+        }
     }
 
     #[test]

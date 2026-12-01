@@ -86,6 +86,10 @@ pub(crate) use account_credential::{
 };
 pub(crate) use claude::claude_provider_catalog_with_environment;
 pub(crate) use claude::{
+    claude_native_permission_interaction_id, is_claude_native_permission,
+    CLAUDE_PANE_STATUS_FILE_ENV, CLAUDE_TERMINAL_MODEL_FILE_ENV, CLAUDE_TERMINAL_MODE_FILE_ENV,
+};
+pub(crate) use claude::{
     prepare_claude_launch_state, trusted_workspace_notice, CLAUDE_START_BUDGET,
 };
 
@@ -165,8 +169,8 @@ pub(crate) use managed_isolation::{
     managed_isolated_utility_command, managed_isolated_utility_launch,
     managed_provider_control_env_remove, managed_provider_isolation_required,
     managed_provider_parent_credential_env_remove, provider_account_environment_on_kernel,
-    provider_reported_transcript_on_kernel, MANAGED_SLICE_PUBLICATION_ROOT_ENV,
-    MANAGED_SLICE_SERVICE_ROOT_ENV,
+    provider_reported_transcript_location, provider_reported_transcript_on_kernel,
+    MANAGED_SLICE_PUBLICATION_ROOT_ENV, MANAGED_SLICE_SERVICE_ROOT_ENV,
 };
 #[cfg(test)]
 pub(crate) use managed_isolation::{
@@ -204,12 +208,14 @@ pub use prompt_signals::{
     ProviderPromptChunk, ProviderPromptSignalBatch,
 };
 pub use registry::{AgentEndpointAdapter, ProviderRegistry};
+#[cfg(test)]
+pub(crate) use run_actor::codex_accounting_runs_for_test;
 pub(crate) use run_actor::{
     run_room_commands_on_fresh_claude, setup_turn_origin, CodexApprovalHandover,
     CodexApprovalOutcome, FinishedProviderOutputPollJob, FinishedProviderPromptAbortJob,
-    FinishedProviderPromptSubmitJob, NativeApprovalGoal, ProviderNativeInteractionBridge,
-    ProviderNativeInteractionResolution, ProviderOutputPromptIdentity,
-    ProviderPromptSubmitAcknowledgement, ProviderPromptSubmitReceipt,
+    FinishedProviderPromptSubmitJob, NativeApprovalGoal, OutputPublicationClaim,
+    ProviderNativeInteractionBridge, ProviderNativeInteractionResolution,
+    ProviderOutputPromptIdentity, ProviderPromptSubmitAcknowledgement, ProviderPromptSubmitReceipt,
     ProviderRunActorCompletionSignal, ProviderRunActorMailbox, ProviderRunOperationLanes,
     ProviderRunOperationPermit,
 };

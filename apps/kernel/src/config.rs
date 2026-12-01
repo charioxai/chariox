@@ -69,7 +69,7 @@ use persisted_daemon::{upsert_client_pairing, upsert_machine_registration};
 pub use persisted_daemon::{
     PersistedClientPairing, PersistedCloudRelayProfile, PersistedMachineRegistration,
 };
-pub(crate) use private_file::write_private_file;
+pub(crate) use private_file::{write_private_file, PrivateFilePublication};
 pub use provider::{UserProviderConfig, WorkspaceLiveSyncConfig, WorkspaceLiveSyncMode};
 pub use room_environment::RoomEnvironmentWorkerBinding;
 pub use secret_link::UserSecretLinkConfig;
@@ -157,6 +157,8 @@ pub(crate) enum ListenPort {
 pub struct DaemonConfig {
     pub user_config_path: PathBuf,
     pub user_config: CharioxUserConfig,
+    #[cfg(all(test, unix))]
+    pub(crate) test_no_ask_directory_sync_error: bool,
     /// Publication control state survives container replacement. Provider homes,
     /// account registries and managed-context transfers must not use this root.
     pub publication_control_state_root: Option<PathBuf>,
@@ -276,6 +278,8 @@ impl DaemonConfig {
         Self {
             user_config_path: Self::default_user_config_path(),
             user_config: CharioxUserConfig::default(),
+            #[cfg(all(test, unix))]
+            test_no_ask_directory_sync_error: false,
             publication_control_state_root: None,
             local_socket_path: Self::default_local_socket_path(&daemon_id),
             kernel_websocket_host: "127.0.0.1".to_string(),
@@ -497,6 +501,53 @@ impl DaemonConfig {
         Ok(())
     }
 
+    /// Validate the complete no-ask transition before its single private-file replacement.
+    pub(crate) fn apply_no_ask_settings(
+        &mut self,
+        changes: Vec<(&'static str, Option<String>)>,
+    ) -> Result<PrivateFilePublication, DaemonError> {
+        let mut candidate = self.user_config.clone();
+        for (path, value) in changes {
+            if !matches!(
+                path,
+                "agents.offload_without_asking"
+                    | "agents.offload_classes"
+                    | "agents.offload_max_machines"
+                    | "agents.offload_daily_cap_micros"
+            ) {
+                return Err(DaemonError::InvalidConfig {
+                    field: "agents",
+                    message: "expected a no-ask limit setting",
+                });
+            }
+            match value {
+                Some(value) => candidate.set_value(path, value)?,
+                None => candidate.unset_value(path)?,
+            }
+        }
+        let payload = user_config_payload(&self.user_config_path, &candidate)?;
+        #[cfg(all(test, unix))]
+        let publication = if self.test_no_ask_directory_sync_error {
+            private_file::write_private_file_with_directory_sync_error(
+                &self.user_config_path,
+                payload.as_bytes(),
+            )
+        } else {
+            private_file::write_private_file_publication(&self.user_config_path, payload.as_bytes())
+        };
+        #[cfg(not(all(test, unix)))]
+        let publication = private_file::write_private_file_publication(
+            &self.user_config_path,
+            payload.as_bytes(),
+        );
+        let publication = publication.map_err(|error| DaemonError::LocalTransport {
+            operation: "persist user config",
+            message: error.to_string(),
+        })?;
+        self.user_config = candidate;
+        Ok(publication)
+    }
+
     pub fn user_config_schema() -> Vec<UserConfigSchemaEntry> {
         user_config_schema::entries()
     }
@@ -504,6 +555,30 @@ impl DaemonConfig {
     fn apply_live_user_config_value(&mut self, key_path: &str) {
         if key_path == "relay.accept_remote_leases" {
             self.accept_remote_leases = self.user_config.relay.accept_remote_leases.unwrap_or(true);
+        }
+    }
+}
+
+pub(crate) fn no_ask_setting_path(path: &str) -> Option<&'static str> {
+    match path.trim() {
+        "agents.offload_without_asking" => Some("agents.offload_without_asking"),
+        "agents.offload_classes" => Some("agents.offload_classes"),
+        "agents.offload_max_machines" => Some("agents.offload_max_machines"),
+        "agents.offload_daily_cap_micros" => Some("agents.offload_daily_cap_micros"),
+        _ => None,
+    }
+}
+
+pub(crate) fn finish_no_ask_publication(
+    publication: PrivateFilePublication,
+) -> Result<(), DaemonError> {
+    match publication {
+        PrivateFilePublication::Durable => Ok(()),
+        PrivateFilePublication::PublishedDurabilityUnconfirmed { source } => {
+            Err(DaemonError::MachineRequest {
+                code: "config_published_durability_unconfirmed".into(),
+                message: format!("The new settings were published, but the filesystem could not confirm durability ({source}). Read Settings before deciding what to do next."),
+            })
         }
     }
 }
@@ -856,6 +931,14 @@ fn load_user_config_from_path(path: &PathBuf) -> CharioxUserConfig {
 }
 
 fn persist_user_config(path: &PathBuf, config: &CharioxUserConfig) -> Result<(), DaemonError> {
+    let payload = user_config_payload(path, config)?;
+    write_private_file(path, payload.as_bytes()).map_err(|error| DaemonError::LocalTransport {
+        operation: "persist user config",
+        message: error.to_string(),
+    })
+}
+
+fn user_config_payload(path: &PathBuf, config: &CharioxUserConfig) -> Result<String, DaemonError> {
     reject_test_persistence_paths_for_persist(path, config)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| DaemonError::LocalTransport {
@@ -883,10 +966,7 @@ fn persist_user_config(path: &PathBuf, config: &CharioxUserConfig) -> Result<(),
             operation: "persist user config",
             message: error.to_string(),
         })?;
-    write_private_file(path, payload.as_bytes()).map_err(|error| DaemonError::LocalTransport {
-        operation: "persist user config",
-        message: error.to_string(),
-    })
+    Ok(payload)
 }
 
 fn clamp_operational_history_config(config: &mut CharioxUserConfig) {

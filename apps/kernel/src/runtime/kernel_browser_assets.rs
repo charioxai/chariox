@@ -587,8 +587,16 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/browser-lifecycle.py"),
     ),
     (
+        "browser-controller-room-card-region.mjs",
+        include_bytes!("../../slice-linux-docker/docker/browser-controller-room-card-region.mjs"),
+    ),
+    (
         "browser-controller.mjs",
         include_bytes!("../../slice-linux-docker/docker/browser-controller.mjs"),
+    ),
+    (
+        "browser-controller-page-display.mjs",
+        include_bytes!("../../slice-linux-docker/docker/browser-controller-page-display.mjs"),
     ),
     (
         "kernel-browser-popup-evidence.mjs",
@@ -653,6 +661,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "kernel-browser-card-verification.mjs",
         include_bytes!("../../slice-linux-docker/docker/kernel-browser-card-verification.mjs"),
+    ),
+    (
+        "kernel-browser-card-frame.mjs",
+        include_bytes!("../../slice-linux-docker/docker/kernel-browser-card-frame.mjs"),
     ),
     (
         "kernel-browser-card-region.mjs",

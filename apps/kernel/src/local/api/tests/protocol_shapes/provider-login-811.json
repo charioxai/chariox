@@ -21,6 +21,8 @@
         "interaction": {
           "id": "login",
           "agent_id": "agent",
+          "surface": "card",
+          "card_type": "provider_account_login",
           "kind": "choice",
           "level": "warning",
           "message": "The code could not be read. Copy the whole code and try again.",

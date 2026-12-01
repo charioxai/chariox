@@ -244,8 +244,22 @@ pub(crate) struct RoomBrowserImportBinding {
 }
 
 /// Physical controller operations only. The home retains Room/tab authority.
+/// Only a region in the kernel's existing bound Room Tab; never browser selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoomPopupRegionCommand {
+    pub card_id: String,
+    pub tab_id: String,
+    pub node_ref: String,
+    pub previous: Option<crate::session::RuntimeInteractionBrowserRegion>,
+    pub verification: Option<crate::session::RuntimeInteractionBrowserVerification>,
+    pub done_text: Option<String>,
+    pub rebind: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RoomBrowserControllerCommand {
     NoteObservation {
         target_id: String,
@@ -265,6 +279,20 @@ pub(crate) enum RoomBrowserControllerCommand {
     Snapshot {
         target_id: String,
         document_id: String,
+    },
+    PopupRegion {
+        target_id: String,
+        document_id: String,
+        request: RoomPopupRegionCommand,
+    },
+    ReleasePopupRegion {
+        card_id: String,
+        tab_id: String,
+    },
+    PageDisplay {
+        target_id: String,
+        document_id: String,
+        viewport: CanonicalViewport,
     },
     Tab {
         execution_id: String,
@@ -425,6 +453,8 @@ pub(crate) enum SecretObservationDisposition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RoomBrowserControllerResult {
+    PopupRegion { observation: serde_json::Value },
+    PageDisplay { display: BrowserPageDisplay },
     NoteObservation { observation: Option<crate::runtime::notes::observation::BrowserNoteObservation> },
     RecoveryRequired {
         process: BrowserControllerProcessSnapshot,
@@ -509,4 +539,15 @@ pub(crate) enum RoomBrowserControllerResult {
     Reconciled {
         reconciliation: Option<BrowserControllerReconciliation>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BrowserPageDisplay {
+    pub target_id: String,
+    pub browser_generation: u64,
+    pub document_id: String,
+    pub css_width: u32,
+    pub css_height: u32,
+    pub content_rect: crate::local::RoomEnvironmentContentRect,
 }

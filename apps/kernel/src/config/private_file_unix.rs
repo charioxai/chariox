@@ -1,4 +1,5 @@
 //! Parent-relative private publication; paths are never reopened after admission.
+use super::PrivateFilePublication;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -17,6 +18,40 @@ fn write_before_publish(
     contents: &[u8],
     before_publish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    publish_with_sync(path, parent, contents, before_publish, File::sync_all)?.require_durable()
+}
+
+pub(super) fn publish(
+    path: &Path,
+    parent: &Path,
+    contents: &[u8],
+) -> io::Result<PrivateFilePublication> {
+    publish_with_sync(path, parent, contents, || Ok(()), File::sync_all)
+}
+
+#[cfg(test)]
+pub(super) fn publish_with_directory_sync_error(
+    path: &Path,
+    parent: &Path,
+    contents: &[u8],
+) -> io::Result<PrivateFilePublication> {
+    // Controlled stage error only: the real private write, file sync and rename run first.
+    publish_with_sync(
+        path,
+        parent,
+        contents,
+        || Ok(()),
+        |_| Err(io::Error::other("controlled fixture directory-sync error")),
+    )
+}
+
+fn publish_with_sync(
+    path: &Path,
+    parent: &Path,
+    contents: &[u8],
+    before_publish: impl FnOnce() -> io::Result<()>,
+    sync_parent: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<PrivateFilePublication> {
     let parent = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -62,7 +97,10 @@ fn write_before_publish(
         {
             return Err(io::Error::last_os_error());
         }
-        parent.sync_all()
+        Ok(match sync_parent(&parent) {
+            Ok(()) => PrivateFilePublication::Durable,
+            Err(source) => PrivateFilePublication::PublishedDurabilityUnconfirmed { source },
+        })
     })();
     // MP-11: stat device/inode typedef widths differ across Unix targets.
     #[allow(clippy::unnecessary_cast)]
@@ -90,6 +128,28 @@ fn write_before_publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn published_directory_sync_error_is_distinct_from_unpublished_error() {
+        let root = crate::test_temp_dir::TestTempDir::new("private-published-sync-error");
+        let path = root.join("config.toml");
+        write(&path, root.path(), b"original").unwrap();
+        let outcome =
+            publish_with_directory_sync_error(&path, root.path(), b"complete candidate").unwrap();
+        let PrivateFilePublication::PublishedDurabilityUnconfirmed { source } = outcome else {
+            panic!("a controlled sync-stage failure must report the actual publication point");
+        };
+        assert_eq!(
+            source.to_string(),
+            "controlled fixture directory-sync error"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete candidate");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn mp11_interrupted_config_publication_preserves_deny_and_always_security_policy() {
         let root = std::env::temp_dir().join(format!(

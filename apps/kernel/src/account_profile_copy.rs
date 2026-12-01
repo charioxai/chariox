@@ -41,6 +41,51 @@ enum AccountCopyPhase {
 }
 
 impl ProviderAccountProfileRegistry {
+    /// Read a committed operation fact, without opening a credential or reinstalling a profile.
+    pub(crate) fn committed_account_copy_receipt(
+        &self,
+        owner: &str,
+        binding: &ProviderAccountCopyBinding,
+        credential: Option<&ProviderAccountCopyCredential>,
+    ) -> Result<Option<ProviderAccountCopyReceipt>, DaemonError> {
+        binding.validate()?;
+        let guard = self
+            .read_document()
+            .map_err(|_| failure("provider_account_copy_install_failed"))?;
+        let Some(recorded) = guard.account_copies.iter().find(|copy| {
+            copy.binding.source_kernel_id == binding.source_kernel_id
+                && copy.binding.source_key_thumbprint == binding.source_key_thumbprint
+                && copy.binding.operation_id == binding.operation_id
+        }) else {
+            return Ok(None);
+        };
+        if recorded.binding != *binding {
+            return Err(recorded_operation_conflict(&recorded.binding, binding));
+        }
+        if recorded.phase != AccountCopyPhase::Installed {
+            return Ok(None);
+        }
+        if !guard.profiles.iter().any(|stored| {
+            stored.public.owner_user_id == owner
+                && stored.public.provider == binding.provider
+                && stored.public.profile_id == binding.target_profile_id()
+        }) {
+            return Err(failure("provider_account_copy_conflict"));
+        }
+        // A normal non-native Install proves the original transfer digest without
+        // opening today's Vault value. The receipt-only request carries no value.
+        // Native installed receipts already survive official-tool credential refresh.
+        if native_copy_credential_path(&binding.provider).is_none() {
+            if let Some(credential) = credential {
+                let digest = format!("{:x}", Sha256::digest(credential.value().as_bytes()));
+                if digest != recorded.credential_sha256 {
+                    return Err(failure("provider_account_copy_conflict"));
+                }
+            }
+        }
+        Ok(Some(ProviderAccountCopyReceipt::installed(binding)))
+    }
+
     pub(crate) fn export_account_copy_credential(
         &self,
         config: &crate::config::DaemonConfig,
@@ -48,11 +93,23 @@ impl ProviderAccountProfileRegistry {
         provider: &str,
         profile_id: &str,
     ) -> Result<ProviderAccountCopyCredential, DaemonError> {
+        let copy_logout_gate =
+            self.copy_logout_gate(owner, provider, profile_id, super::CopyLogoutRole::Export)?;
+        let _copy_logout_guard = copy_logout_gate
+            .as_ref()
+            .map(|gate| gate.lock(self))
+            .transpose()?;
         let source = self.credential_source_profile_id(owner, provider, profile_id)?;
         if let Some(path) = native_copy_credential_path(provider) {
             let materialization = self
                 .export_managed_context_materialization(owner, provider, &source)
-                .map_err(|_| failure("provider_account_copy_profile"))?;
+                .map_err(|_error| {
+                    #[cfg(test)]
+                    if let Some(gate) = &copy_logout_gate {
+                        gate.source_read_failure_for_test(&_error);
+                    }
+                    failure("provider_account_copy_profile")
+                })?;
             let file = materialization
                 .files
                 .iter()
@@ -69,7 +126,15 @@ impl ProviderAccountProfileRegistry {
             if value.len() > MAX_COPY_CREDENTIAL_BYTES {
                 return Err(failure("provider_account_copy_credential_too_large"));
             }
-            return Ok(ProviderAccountCopyCredential::new(value));
+            let credential = ProviderAccountCopyCredential::new(value);
+            #[cfg(test)]
+            if let Some(gate) = &copy_logout_gate {
+                gate.phase_for_test(super::CopyLogoutPhase::ExportRead);
+            }
+            // Persist source provenance before renewable bytes can leave this kernel.
+            // A lost handoff reply cannot prove that no other holder received them.
+            self.record_credential_issued(owner, &materialization)?;
+            return Ok(credential);
         }
         let selected =
             crate::provider::resolve_provider_account_credentials(config, owner, provider, &source)
@@ -368,22 +433,12 @@ impl ProviderAccountProfileRegistry {
     ) -> Result<String, DaemonError> {
         let document = self.read_document()?;
         let provider = normalize_provider(provider)?;
-        let mut source = resolve_stored_profile(&document, owner, provider, profile_id)?;
-        let mut visited = std::collections::BTreeSet::new();
-        while let Some(source_id) = &source.local_credential_source {
-            if !visited.insert(source.public.profile_id.as_str()) {
-                return Err(registry_error(
-                    "resolve linked account",
-                    "the linked account forms a cycle; remove the link and create it again",
-                ));
-            }
-            source = find_stored_profile(&document, owner, provider, source_id)
-                .filter(|candidate| candidate.locator.same_credential_scope(&source.locator))
-                .ok_or_else(|| registry_error("resolve linked account", format!(
-                    "source account `{}` is unavailable; sign in again to that account on this machine, or remove this link and create it again", source_id,
-                )))?;
-        }
-        Ok(source.public.profile_id.clone())
+        Ok(
+            credential_source_in_document(&document, owner, provider, profile_id)?
+                .public
+                .profile_id
+                .clone(),
+        )
     }
 }
 
@@ -440,4 +495,28 @@ fn installed_receipt(
         return Err(failure("provider_account_copy_conflict"));
     }
     Ok(ProviderAccountCopyReceipt::installed(binding))
+}
+
+pub(super) fn credential_source_in_document<'a>(
+    document: &'a RegistryDocument,
+    owner: &str,
+    provider: &str,
+    profile_id: &str,
+) -> Result<&'a StoredProviderAccountProfile, DaemonError> {
+    let mut source = resolve_stored_profile(document, owner, provider, profile_id)?;
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(source_id) = &source.local_credential_source {
+        if !visited.insert(source.public.profile_id.as_str()) {
+            return Err(registry_error(
+                "resolve linked account",
+                "the linked account forms a cycle; remove the link and create it again",
+            ));
+        }
+        source = find_stored_profile(document, owner, provider, source_id)
+                .filter(|candidate| candidate.locator.same_credential_scope(&source.locator))
+                .ok_or_else(|| registry_error("resolve linked account", format!(
+                    "source account `{}` is unavailable; sign in again to that account on this machine, or remove this link and create it again", source_id,
+                )))?;
+    }
+    Ok(source)
 }

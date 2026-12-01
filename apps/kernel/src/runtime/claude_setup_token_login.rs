@@ -133,7 +133,10 @@ pub(super) async fn reconcile(
         }
     ) {
         let _ = runtime_state
-            .with_app_side_effect(|app| app.pty_mut().remove_process(&record.login_id))
+            .retry_process_retirement({
+                let login_id = record.login_id.clone();
+                move |app| app.pty_mut().remove_process(&login_id)
+            })
             .await;
         return fail(
             runtime_state,
@@ -153,7 +156,10 @@ pub(super) async fn reconcile(
         crate::session::unix_epoch_ms(),
     )?;
     let _ = runtime_state
-        .with_app_side_effect(|app| app.pty_mut().remove_process(&record.login_id))
+        .retry_process_retirement({
+            let login_id = record.login_id.clone();
+            move |app| app.pty_mut().remove_process(&login_id)
+        })
         .await;
     let token = match store.capture_setup_token(owner_user_id, &record.login_id, true)? {
         SetupTokenScan::Found(token) => token,

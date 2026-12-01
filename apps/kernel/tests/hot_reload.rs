@@ -1080,10 +1080,12 @@ fn work_that_is_not_handed_over_stops_as_for_a_restart() {
             .to_string();
         // A Room exec has no PTY to hand over.
         let script = format!("echo $$ > {}; exec sleep 120", pid_file.display());
-        terminal(
+        request(
             &mut socket,
-            &session_id,
-            json!({"operation": "exec_open", "command": ["/bin/sh", "-c", script]}),
+            json!({"RunCommand": {
+                "target": {"kind": "room_workspace", "session_id": session_id},
+                "operation": {"operation": "exec_open", "command": ["/bin/sh", "-c", script]}
+            }}),
         )
         .await;
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1707,7 +1709,10 @@ fi
 # The kernel's model discovery runs Claude Code as a bare print run; only the turn's own process counts.
 [[ " $* " == *" --no-session-persistence "* ]] && exit 0
 record="$CHARIOX_FAKE_CLAUDE_RECORD"
-echo "start $$ token=${CLAUDE_CODE_OAUTH_TOKEN:+set}" >> "$record/starts"
+session_mode=default
+[[ " $* " == *" --session-id "* ]] && session_mode=new
+[[ " $* " == *" --resume "* ]] && session_mode=resume
+echo "start $$ parent=$PPID at=$EPOCHREALTIME run=${CHARIOX_PROVIDER_RUN_ID:-unbound} session=$session_mode token=${CLAUDE_CODE_OAUTH_TOKEN:+set}" >> "$record/starts"
 # The tool servers the kernel names, with the token this process calls them with.
 prev=""
 for arg in "$@"; do [[ "$prev" == "--mcp-config" ]] && cp "$arg" "$record/mcp.json" 2>/dev/null; prev="$arg"; done
@@ -2030,6 +2035,64 @@ fn claude_turn_across_a_hot_reload(login: Login) {
     assert_runs(kernel.child.id(), &scratch.join("bin/chariox-kernel"));
 }
 
+fn claude_launch_receipts(scratch: &Path) -> std::io::Result<Vec<Value>> {
+    use std::io::BufRead as _;
+    let mut receipts = Vec::new();
+    let mut invalid_lines = 0;
+    'files: for entry in std::fs::read_dir(scratch.join("logs"))? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_none_or(|extension| extension != "ndjson")
+        {
+            continue;
+        }
+        for line in std::io::BufReader::new(std::fs::File::open(path)?).lines() {
+            let Ok(record) = serde_json::from_str::<Value>(&line?) else {
+                invalid_lines += 1;
+                continue;
+            };
+            if !matches!(
+                record["component"].as_str(),
+                Some(
+                    "daemon.provider.claude_process"
+                        | "daemon.provider_process_gc"
+                        | "hot_reload.claude"
+                )
+            ) {
+                continue;
+            }
+            // Retain lifecycle identifiers, never argv, credentials or unrelated log fields.
+            let mut receipt = serde_json::Map::new();
+            for key in [
+                "timestamp_ms",
+                "component",
+                "message",
+                "pid",
+                "claude_pid",
+                "provider_run_id",
+                "operation",
+                "error_kind",
+                "os_error",
+            ] {
+                if let Some(value) = record.get(key) {
+                    receipt.insert(key.into(), value.clone());
+                }
+            }
+            receipts.push(Value::Object(receipt));
+            if receipts.len() == 64 {
+                eprintln!("Claude lifecycle diagnostics reached the 64-record bound; receipts may be incomplete");
+                break 'files;
+            }
+        }
+    }
+    if invalid_lines != 0 {
+        eprintln!("Claude lifecycle diagnostics could not parse {invalid_lines} log lines; receipts may be incomplete");
+    }
+    receipts.sort_by_key(|receipt| receipt["timestamp_ms"].as_u64());
+    Ok(receipts)
+}
+
 /// The reviewer's case: an agent's earlier Claude process ended leaving a
 /// detached build, and the agent's current turn is handed over.
 #[cfg(target_os = "linux")]
@@ -2097,6 +2160,7 @@ fn a_hot_reload_keeps_a_job_an_ended_claude_process_left_and_it_stays_controllab
             assert!(Instant::now() < deadline, "the first turn did not end");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        let starts_after_first_result = lines(&record.join("starts"));
         let pid = std::fs::read_to_string(record.join("job.pid"))
             .expect("the job started")
             .trim()
@@ -2124,6 +2188,8 @@ fn a_hot_reload_keeps_a_job_an_ended_claude_process_left_and_it_stays_controllab
             },
             &installed,
         );
+        let starts_before_swap = lines(&record.join("starts"));
+
         let kernel_pid = kernel.child.id() as i32;
         assert!(kernel_pid > 1);
         unsafe { libc::kill(kernel_pid, libc::SIGUSR2) };
@@ -2140,6 +2206,13 @@ fn a_hot_reload_keeps_a_job_an_ended_claude_process_left_and_it_stays_controllab
             .expect("the reloaded kernel lists the agent's job again");
         assert_eq!(after["process_id"], before.as_str(), "{after}");
         assert_eq!(after["owner"], listed["owner"], "{after}");
+        let starts_after_swap = lines(&record.join("starts"));
+        if starts_after_swap.len() != 2 {
+            eprintln!(
+                "Claude launch phases: after_first_result={starts_after_first_result:?}; before_swap={starts_before_swap:?}; after_swap={starts_after_swap:?}"
+            );
+            eprintln!("Claude lifecycle receipts: {:?}", claude_launch_receipts(&scratch));
+        }
         assert_eq!(lines(&record.join("starts")).len(), 2, "the turn restarted");
         let stopped = request(
             &mut socket,

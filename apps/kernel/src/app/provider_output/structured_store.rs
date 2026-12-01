@@ -5,6 +5,12 @@ use crate::provider::ProviderPromptSignalBatch;
 use crate::terminal::TerminalOutputRecord;
 
 pub(crate) const STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS: u64 = 500;
+/// A run holding no prompt and no background work is read again this long after
+/// an empty poll (5 s, approved by the owner 11-24). Its provider tells the pump
+/// the moment it writes anything (the output notifier), so the poll is only a
+/// safety net; at the busy rate a Room of idle agents polls twice a second each,
+/// forever.
+pub(crate) const STRUCTURED_OUTPUT_IDLE_POLL_BACKOFF_MS: u64 = 5_000;
 pub(crate) const STRUCTURED_OUTPUT_POLL_FAILURE_RETRY_LIMIT: u8 = 3;
 
 #[derive(Debug, Clone)]
@@ -13,9 +19,19 @@ struct PollFailureState {
     prompt_id: Option<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct DeferredProviderTerminalOutcome {
+    pub(crate) message: String,
+    pub(crate) termination: Option<crate::provider::ProviderRunTermination>,
+    pub(crate) outcome: Option<crate::provider::TurnOutcome>,
+}
+
+type TerminalOutcomes = BTreeMap<(String, Option<String>), DeferredProviderTerminalOutcome>;
+
 #[derive(Clone, Default)]
 pub(crate) struct StructuredOutputRecordStore {
     records: Arc<Mutex<BTreeMap<String, Vec<TerminalOutputRecord>>>>,
+    terminal_outcomes: Arc<Mutex<TerminalOutcomes>>,
     output_ready: Arc<Mutex<BTreeSet<String>>>,
     next_poll_due_at_ms: Arc<Mutex<BTreeMap<String, u64>>>,
     in_flight_prompt_ids: Arc<Mutex<BTreeMap<String, Option<String>>>>,
@@ -23,6 +39,44 @@ pub(crate) struct StructuredOutputRecordStore {
 }
 
 impl StructuredOutputRecordStore {
+    pub(crate) fn retain_terminal_outcome(
+        &self,
+        run: &str,
+        prompt: Option<String>,
+        message: String,
+        termination: Option<crate::provider::ProviderRunTermination>,
+        outcome: Option<crate::provider::TurnOutcome>,
+    ) {
+        self.terminal_outcomes
+            .lock()
+            .expect("structured terminal outcomes poisoned")
+            .entry((run.into(), prompt))
+            .or_insert(DeferredProviderTerminalOutcome {
+                message,
+                termination,
+                outcome,
+            });
+    }
+
+    pub(crate) fn terminal_outcome(
+        &self,
+        run: &str,
+        prompt: &Option<String>,
+    ) -> Option<DeferredProviderTerminalOutcome> {
+        self.terminal_outcomes
+            .lock()
+            .expect("structured terminal outcomes poisoned")
+            .get(&(run.into(), prompt.clone()))
+            .cloned()
+    }
+
+    pub(crate) fn finish_terminal_outcome(&self, run: &str, prompt: &Option<String>) {
+        self.terminal_outcomes
+            .lock()
+            .expect("structured terminal outcomes poisoned")
+            .remove(&(run.into(), prompt.clone()));
+    }
+
     pub(crate) fn take(&self, provider_run_id: &str) -> Vec<TerminalOutputRecord> {
         self.records
             .lock()
@@ -216,6 +270,19 @@ impl StructuredOutputRecordStore {
             .expect("structured output poll schedule poisoned")
             .remove(provider_run_id);
         self.clear_poll_failures(provider_run_id);
+    }
+
+    /// Moves a run's next poll up to `due_at_ms` when it is scheduled later: a run that
+    /// took a prompt leaves the idle rate at once.
+    pub(crate) fn cap_next_poll(&self, provider_run_id: &str, due_at_ms: u64) {
+        if let Some(due) = self
+            .next_poll_due_at_ms
+            .lock()
+            .expect("structured output poll schedule poisoned")
+            .get_mut(provider_run_id)
+        {
+            *due = (*due).min(due_at_ms);
+        }
     }
 
     pub(crate) fn schedule_after_empty_poll(

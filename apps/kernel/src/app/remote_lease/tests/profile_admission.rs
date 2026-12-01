@@ -407,7 +407,9 @@ async fn failed_leased_prompt_admission_after_run_assignment_settles_its_receipt
         Some(crate::transport::relay_peer::LeasedPromptReceipt {
             home_prompt_id: home_prompt_id.to_string(),
             worker_provider_run_id: String::new(),
-            phase: crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerRejected,
+            phase: crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+                crate::transport::relay_peer::LeasedPromptRejection::Other
+            ),
             target_home_prompt_id: None,
             execution_lease_id: Some(lease.lease_id.clone()),
         }),
@@ -745,6 +747,8 @@ fn assert_leased_project_launch_and_refresh() {
         .provider_credential_env
         .iter()
         .any(|(name, value)| name == "APP_LABEL" && value == "second"));
+    // The changed values ended the first process; its target is free once its retirement finished.
+    crate::test_support::finish_provider_retirements(&mut app);
     let second = app.launch_provider_detached(request).unwrap();
     assert_ne!(
         first.project_environment_revision(),

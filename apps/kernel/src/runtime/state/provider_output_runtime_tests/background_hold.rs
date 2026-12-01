@@ -343,7 +343,7 @@ async fn a_native_notification_turn_that_executes_beyond_the_grace_is_held_until
     let child_run = team.child_run.clone();
     team.runtime
         .with_app_side_effect(move |app| {
-            let _ = app.pty_mut().remove_process(&child_run);
+            let _ = app.pty_mut().remove_process_retrying(&child_run);
         })
         .await;
     let _ = std::fs::remove_dir_all(dir);
@@ -572,7 +572,7 @@ async fn kwait_native_helpers_keep_the_child_working_through_interim_notificatio
     let child_run = team.child_run.clone();
     team.runtime
         .with_app_side_effect(move |app| {
-            let _ = app.pty_mut().remove_process(&child_run);
+            let _ = app.pty_mut().remove_process_retrying(&child_run);
         })
         .await;
     std::fs::remove_dir_all(dir).unwrap();

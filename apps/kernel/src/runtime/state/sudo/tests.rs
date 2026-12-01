@@ -16,7 +16,7 @@ async fn a12_owner_sudo_reaches_passkey_when_agent_decisions_fill_the_cap() {
         receivers.push(
             f.state
                 .create_kernel_operation_interaction(
-                    crate::runtime::state::CardKind::NativePermissionInput,
+                    crate::runtime::state::InteractionSurface::named("provider_native_permission"),
                     &f.request.session_id,
                     "local",
                     RuntimeInteraction::for_kernel_operation(
@@ -68,7 +68,9 @@ async fn a12_external_sudo_still_asks_the_owner_with_many_agent_decisions_pendin
             receivers.push(
                 f.state
                     .create_kernel_operation_interaction(
-                        crate::runtime::state::CardKind::NativePermissionInput,
+                        crate::runtime::state::InteractionSurface::named(
+                            "provider_native_permission",
+                        ),
                         &f.request.session_id,
                         "local",
                         RuntimeInteraction::for_kernel_operation(
@@ -349,7 +351,7 @@ pub(super) fn fixture_for_owner(
 // MP-08 / MP-11, P2: exercise the actual MCP router with room tools enabled.
 #[tokio::test]
 async fn sudo_room_tools_keep_approvals_and_elevation_with_the_person() {
-    let f = fixture_with_options(None, true);
+    let f = fixture_with_options(Some("exec /bin/cat"), true);
     assert!(
         f.router
             .dispatch_authenticated_runtime_tool_call(
@@ -379,7 +381,7 @@ async fn sudo_room_tools_keep_approvals_and_elevation_with_the_person() {
     let responder = f
         .state
         .create_kernel_operation_interaction(
-            crate::runtime::state::CardKind::NativePermissionInput,
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
             other.id(),
             "local",
             RuntimeInteraction::for_kernel_operation(
@@ -453,19 +455,36 @@ async fn sudo_room_tools_keep_approvals_and_elevation_with_the_person() {
             .await
             .is_err());
     }
-    f.state
-        .revoke_sudo(Some("local"), Some(&turn.entry_id), "explicit_revoke")
-        .unwrap();
+    assert_eq!(
+        f.state
+            .revoke_sudo(Some("local"), Some(&turn.entry_id), "explicit_revoke")
+            .unwrap(),
+        1
+    );
+    assert!(f.state.list_sudo_turns("local").is_empty());
+    // The revoked window admits nothing more.
+    assert!(f
+        .state
+        .authorize_sudo_request(
+            &turn.entry_id,
+            &LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest)
+        )
+        .is_err());
+    // Revocation stops the bound owned run, and its token with it.
+    assert_revoked_run_refused(&f, &turn, serde_json::json!({"ListSessions":null})).await;
+    let next_run = launch_next_run(&f, &turn).await;
+    // The same agent keeps ordinary owner authority on a fresh run of its own, without the window.
+    let result = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            next_run.runtime_mcp_auth_token().unwrap(),
+            "chariox_kernel_request",
+            serde_json::json!({"request":{"ListSessions":null}}),
+        )
+        .await;
     assert!(
-        f.router
-            .dispatch_authenticated_runtime_tool_call(
-                "sudo-fixture-bearer",
-                "chariox_kernel_request",
-                serde_json::json!({"request":{"ListSessions":null}}),
-            )
-            .await
-            .is_ok_and(|result| result.ok),
-        "row 405: revoking a window leaves the owner's authority"
+        result.as_ref().is_ok_and(|result| result.ok),
+        "row 405: revoking a window leaves the owner's authority: {result:?}"
     );
 }
 
@@ -530,6 +549,79 @@ async fn an_owners_agent_archives_and_deletes_a_project() {
         .is_err());
 }
 
+/// Revocation settles the cancelled turn and ends its run; then, and only then, the stopped
+/// run's bearer is refused as a token without a running turn, before any authority check.
+pub(super) async fn assert_revoked_run_refused(
+    f: &Fixture,
+    turn: &KernelSudoTurn,
+    request: serde_json::Value,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let session = f
+                .state
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            if f.state
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &turn.agent_id)
+                .is_none()
+                && f.state
+                    .owned
+                    .provider_store
+                    .get_run(f.run.id())
+                    .unwrap()
+                    .state()
+                    == crate::provider::ProviderRunState::Ended
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("revocation should settle the cancelled turn and end its run");
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.router.dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({ "request": request }),
+        ),
+    )
+    .await
+    .expect("the stopped run's bearer is refused at once")
+    .unwrap_err();
+    assert!(
+        matches!(&stopped, DaemonError::LocalTransport { operation: "kernel access", message }
+            if message == "kernel_request needs the agent's own running turn"),
+        "the stopped run loses its token: {stopped}"
+    );
+}
+
+/// The same agent's next run, which carries no window.
+pub(super) async fn launch_next_run(f: &Fixture, turn: &KernelSudoTurn) -> RuntimeProviderRun {
+    let mut app = f.app.lock().await;
+    let next = app
+        .launch_provider(
+            LaunchProviderRequest::new(
+                &turn.session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(&turn.agent_id),
+        )
+        .unwrap();
+    app.update_provider_run_projection(next.clone());
+    assert_ne!(next.id(), f.run.id());
+    next
+}
+
 pub(super) fn running(f: &Fixture) -> KernelSudoTurn {
     let agent = f.request.target_agent_id.as_deref().unwrap();
     let session = f
@@ -551,6 +643,7 @@ pub(super) fn running(f: &Fixture) -> KernelSudoTurn {
         .submit_prepared_prompt_with_queue_policy(&session, prompt, false, false)
         .unwrap();
     let turn = KernelSudoTurn {
+        limit_grant: None,
         entry_id: "sudo:fixture".into(),
         session_id: session.id().into(),
         agent_id: agent.into(),
@@ -585,6 +678,7 @@ pub(super) fn running(f: &Fixture) -> KernelSudoTurn {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Ok(mut app) = self.app.try_lock() {
+            let _ = app.pty_mut().remove_process_retrying(self.run.id());
             let _ = crate::app::ProviderProcessTracker::new(&mut app).remove_run(self.run.id());
         }
     }
@@ -685,7 +779,7 @@ async fn sudo_cannot_mint_authority_answer_sudo_popup_or_submit_passkeys() {
     let _responder = f
         .state
         .create_kernel_operation_interaction(
-            crate::runtime::state::CardKind::NativePermissionInput,
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
             &turn.session_id,
             "local",
             RuntimeInteraction::for_kernel_operation(
@@ -1013,6 +1107,7 @@ async fn sudo_rotation_cancels_authorized_queue_before_idle_dispatch() {
 async fn sudo_restart_discards_queue_and_records_notice_without_prompt_content() {
     let f = fixture();
     let entry = KernelSudoTurn {
+        limit_grant: None,
         entry_id: "sudo:restart-pending".into(),
         session_id: f.request.session_id.clone(),
         agent_id: f.request.target_agent_id.clone().unwrap(),
@@ -1838,7 +1933,7 @@ async fn sudo_admission_waiting_for_grants_does_not_block_an_owner_decision() {
     let responder = f
         .state
         .create_kernel_operation_interaction(
-            crate::runtime::state::CardKind::NativePermissionInput,
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
             &f.request.session_id,
             "local",
             RuntimeInteraction::for_kernel_operation(
@@ -1973,6 +2068,9 @@ async fn sudo_bound_turn_refuses_queued_steering_from_terminals_and_external_gra
             .err()
             .expect("sudo steering must be refused");
         assert!(error.to_string().contains("sudo"), "{error}");
+        let projected = crate::transport::kernel_protocol::map_kernel_error(&error);
+        assert_eq!(projected.code, "prompt_steer_rejected");
+        assert!(!projected.retryable, "the admission refusal is definitive");
         let (active, queued) = f
             .state
             .owned

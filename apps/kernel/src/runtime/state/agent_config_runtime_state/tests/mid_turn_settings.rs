@@ -195,7 +195,26 @@ async fn assert_deferred_provider_change(cancelled: bool) {
     turn.runtime
         .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
         .await
-        .expect("the old turn settles and starts the queued turn");
+        .expect("the old turn settles and schedules the queued turn");
+
+    if cancelled {
+        // Structured abort settlement dispatches deferred queue promotions separately.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let (Some(next), Some(run)) = (turn.active_prompt(), turn.live_run()) {
+                    if next.id() != turn.prompt_id
+                        && run.id() != turn.failed_run_id
+                        && next.durable_delivery_provider_run_id() == Some(run.id())
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancellation dispatches the queued turn on its replacement run");
+    }
 
     let selected = turn
         .runtime

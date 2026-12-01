@@ -30,6 +30,27 @@ pub(crate) struct DrainedLeasedProjection {
 }
 
 impl RemoteLeaseRuntime<'_> {
+    /// Reuse the ordinary delivery acknowledgement without consuming another batch.
+    pub(crate) fn acknowledge_leased_runtime_projection(
+        &mut self,
+        leased_agent_id: &str,
+        acknowledged: u64,
+    ) {
+        let delivery = self
+            .app
+            .leased_projection_deliveries
+            .entry(leased_agent_id.to_string())
+            .or_default();
+        delivery.last_sequence = delivery.last_sequence.max(acknowledged);
+        if delivery
+            .unacknowledged
+            .as_ref()
+            .is_some_and(|retained| retained.sequence <= acknowledged)
+        {
+            delivery.unacknowledged = None;
+        }
+    }
+
     /// `acknowledged` is the last sequence the home applied for this leased agent.
     pub(crate) fn drain_acknowledged_leased_runtime_projection(
         &mut self,
@@ -39,21 +60,12 @@ impl RemoteLeaseRuntime<'_> {
         replay_settled_completion: bool,
         acknowledged: u64,
     ) -> Result<Option<DrainedLeasedProjection>, DaemonError> {
+        self.acknowledge_leased_runtime_projection(leased_agent_id, acknowledged);
         let delivery = self
             .app
             .leased_projection_deliveries
-            .entry(leased_agent_id.to_string())
-            .or_default();
-        // A restarted worker numbers from zero again; continuing after the home's
-        // acknowledgement keeps a fresh projection from counting as already applied.
-        delivery.last_sequence = delivery.last_sequence.max(acknowledged);
-        if delivery
-            .unacknowledged
-            .as_ref()
-            .is_some_and(|retained| retained.sequence <= acknowledged)
-        {
-            delivery.unacknowledged = None;
-        }
+            .get(leased_agent_id)
+            .expect("acknowledgement retains delivery state");
         // A projection of another run is from a turn the home has already settled
         // without it; the home only applies projections for the run it asks about.
         if let Some(retained) = delivery

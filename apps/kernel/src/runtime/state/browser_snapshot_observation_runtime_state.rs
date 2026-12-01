@@ -86,3 +86,94 @@ impl KernelRuntimeState {
             })
     }
 }
+
+impl KernelRuntimeState {
+    pub(crate) async fn capture_room_page_display_binding(
+        &self,
+        snapshot: &crate::runtime::browser_controller_snapshot::RoomBrowserStructuredSnapshot,
+    ) -> Result<crate::local::RoomEnvironmentTabDisplayBinding, DaemonError> {
+        let room = &snapshot.session_id;
+        let tab = &snapshot.tab_id;
+        let before = self
+            .room_environment_snapshot(room)
+            .map_err(|_| controller_route_error("Room page binding is unavailable"))?;
+        let target = self
+            .room_environment_controller_tab_binding(room, tab)
+            .map_err(|_| controller_route_error("Room page Tab is unavailable"))?;
+        if before.environment_id != snapshot.environment_id
+            || before.runtime_generation != snapshot.runtime_generation
+            || target.document_revision != snapshot.document_revision
+        {
+            return Err(controller_route_error(
+                "Room page snapshot changed before measurement",
+            ));
+        }
+        let RoomBrowserControllerResult::PageDisplay { display } = self
+            .room_browser_controller_command(
+                room,
+                RoomBrowserControllerCommand::PageDisplay {
+                    target_id: target.runtime_target_id.clone(),
+                    document_id: target.document_id.clone(),
+                    viewport: before.viewport.clone(),
+                },
+            )
+            .await?
+        else {
+            return Err(controller_route_error(
+                "Room browser did not return a measured page binding",
+            ));
+        };
+        let now = self
+            .room_environment_snapshot(room)
+            .map_err(|_| controller_route_error("Room page binding ended during measurement"))?;
+        let current = self
+            .room_environment_controller_tab_binding(room, tab)
+            .map_err(|_| controller_route_error("Room page Tab ended during measurement"))?;
+        if now.environment_id != before.environment_id
+            || now.runtime_generation != before.runtime_generation
+            || now.viewport.revision != before.viewport.revision
+            || current.document_revision != target.document_revision
+            || current.document_id != target.document_id
+            || display.target_id != target.runtime_target_id
+            || display.document_id != target.document_id
+            || display.browser_generation != snapshot.browser_generation
+            || display.css_width == 0
+            || display.css_height == 0
+            || display.content_rect.width == 0
+            || display.content_rect.height == 0
+            || display
+                .content_rect
+                .x
+                .checked_add(display.content_rect.width)
+                .is_none_or(|right| right > now.viewport.desktop_pixel_width)
+            || display
+                .content_rect
+                .y
+                .checked_add(display.content_rect.height)
+                .is_none_or(|bottom| bottom > now.viewport.desktop_pixel_height)
+            || display
+                .css_width
+                .checked_mul(now.viewport.device_scale_factor)
+                != Some(display.content_rect.width)
+            || display
+                .css_height
+                .checked_mul(now.viewport.device_scale_factor)
+                != Some(display.content_rect.height)
+        {
+            return Err(controller_route_error(
+                "Room page binding changed during measurement",
+            ));
+        }
+        Ok(crate::local::RoomEnvironmentTabDisplayBinding {
+            environment_id: now.environment_id,
+            runtime_generation: now.runtime_generation,
+            viewport_revision: now.viewport.revision,
+            document_revision: current.document_revision,
+            browser_generation: display.browser_generation,
+            document_id: display.document_id,
+            css_width: display.css_width,
+            css_height: display.css_height,
+            content_rect: display.content_rect,
+        })
+    }
+}

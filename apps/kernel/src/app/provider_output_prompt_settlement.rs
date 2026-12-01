@@ -1166,7 +1166,7 @@ mod tests {
         }
 
         app.pty
-            .remove_process(run.id())
+            .remove_process_retrying(run.id())
             .expect("legacy provider PTY should stop");
     }
 }

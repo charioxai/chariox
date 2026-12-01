@@ -4,8 +4,8 @@ use crate::execution_lease::{ExecutionLease, LeasedAgent, RemoteWorkflowTurnCont
 use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
 use crate::skill::CharioxSkillPackage;
 use crate::transport::relay_peer::{
-    RelayPeerEvent, RelayPromptAttachment, RemoteGitObservation, RemoteGitTurnContext,
-    RemoteMcpAvailability, RemoteMcpCheckContext, RemoteSkillMaterialization,
+    LeasedPromptRejection, RelayPeerEvent, RelayPromptAttachment, RemoteGitObservation,
+    RemoteGitTurnContext, RemoteMcpAvailability, RemoteMcpCheckContext, RemoteSkillMaterialization,
     RemoteSkillSyncContext, RequiredRemoteMcp,
 };
 
@@ -193,12 +193,24 @@ impl KernelRuntimeState {
         lease_id: &str,
     ) -> Result<(), DaemonError> {
         let lease_id = lease_id.to_string();
-        self.with_app_side_effect(move |app| {
-            let mut runtime = RemoteLeaseRuntime::new(app);
-            runtime.consume_execution_lease_authorization(&lease_id)?;
-            runtime.destroy_execution_lease(&lease_id)
-        })
-        .await
+        let consumed = lease_id.clone();
+        let result = self
+            .with_app_side_effect(move |app| {
+                let mut runtime = RemoteLeaseRuntime::new(app);
+                runtime.consume_execution_lease_authorization(&consumed)?;
+                runtime.destroy_execution_lease(&consumed)
+            })
+            .await;
+        match result {
+            // The phased cleanup resumes where it stopped; only the reap was pending.
+            Err(error) if crate::pty::cleanup_retained_for_retry(&error) => {
+                self.retry_process_retirement(move |app| {
+                    RemoteLeaseRuntime::new(app).destroy_execution_lease(&lease_id)
+                })
+                .await
+            }
+            result => result,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,13 +290,24 @@ impl KernelRuntimeState {
         leased_agent_id: &str,
     ) -> Result<(), DaemonError> {
         let leased_agent_id = leased_agent_id.to_string();
-        self.with_app_side_effect(move |app| {
-            let mut runtime = RemoteLeaseRuntime::new(app);
-            runtime.consume_leased_agent_authorization(&leased_agent_id)?;
-            runtime.destroy_leased_agent(&leased_agent_id)
-        })
-        .await?;
-        Ok(())
+        let consumed = leased_agent_id.clone();
+        let result = self
+            .with_app_side_effect(move |app| {
+                let mut runtime = RemoteLeaseRuntime::new(app);
+                runtime.consume_leased_agent_authorization(&consumed)?;
+                runtime.destroy_leased_agent(&consumed)
+            })
+            .await;
+        match result {
+            // The phased cleanup resumes where it stopped; only the reap was pending.
+            Err(error) if crate::pty::cleanup_retained_for_retry(&error) => {
+                self.retry_process_retirement(move |app| {
+                    RemoteLeaseRuntime::new(app).destroy_leased_agent(&leased_agent_id)
+                })
+                .await
+            }
+            result => result,
+        }
     }
 
     /// The backing agent's settings before a change that arrives while its turn runs: the worker
@@ -665,7 +688,7 @@ impl KernelRuntimeState {
             self.update_relay_leased_prompt_admission_receipt(
                 leased_agent_id,
                 home_prompt_id,
-                WorkerPromptReceiptPhase::Rejected,
+                WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(&error)),
                 None,
             )
             .await?;
@@ -757,7 +780,7 @@ impl KernelRuntimeState {
                             .to_string(),
                     });
                 }
-                WorkerPromptReceiptPhase::Rejected => {
+                WorkerPromptReceiptPhase::Rejected(_) => {
                     return Err(DaemonError::LocalTransport {
                         operation: "submit remote leased prompt",
                         message: "worker rejection receipt fences this home prompt from retry"
@@ -815,31 +838,17 @@ impl KernelRuntimeState {
                         runtime.update_leased_prompt_receipt(
                             &replay_leased_agent_id,
                             home_prompt_id,
-                            WorkerPromptReceiptPhase::Rejected,
+                            WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(&error)),
                             None,
                         )?;
                     }
                     return Err(error);
                 }
-                let replayed = runtime.replay_active_leased_prompt_submission(
+                runtime.replay_and_accept_leased_prompt(
                     &replay_leased_agent_id,
                     replay_git_context.as_ref(),
-                )?;
-                if profile_receipt_is_new {
-                    if let (Some(home_prompt_id), Some((worker_provider_run_id, _))) =
-                        (profile_home_prompt_id.as_deref(), replayed.as_ref())
-                    {
-                        runtime
-                            .begin_leased_prompt_receipt(&replay_leased_agent_id, home_prompt_id)?;
-                        runtime.update_leased_prompt_receipt(
-                            &replay_leased_agent_id,
-                            home_prompt_id,
-                            WorkerPromptReceiptPhase::Accepted,
-                            Some(worker_provider_run_id.as_str()),
-                        )?;
-                    }
-                }
-                Ok(replayed)
+                    profile_receipt_is_new,
+                )
             })
             .await?;
         if let Some(replayed) = profile_replay {
@@ -885,7 +894,9 @@ impl KernelRuntimeState {
                     self.update_relay_leased_prompt_admission_receipt(
                         &leased_agent_id,
                         home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected,
+                        WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(
+                            &error,
+                        )),
                         None,
                     )
                     .await?;
@@ -921,7 +932,7 @@ impl KernelRuntimeState {
                 self.update_relay_leased_prompt_admission_receipt(
                     &leased_agent_id,
                     home_prompt_id,
-                    WorkerPromptReceiptPhase::Rejected,
+                    WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(&error)),
                     None,
                 )
                 .await?;
@@ -963,7 +974,9 @@ impl KernelRuntimeState {
                             self.update_relay_leased_prompt_admission_receipt(
                                 &leased_agent_id,
                                 home_prompt_id,
-                                WorkerPromptReceiptPhase::Rejected,
+                                WorkerPromptReceiptPhase::Rejected(
+                                    LeasedPromptRejection::from_error(&error),
+                                ),
                                 None,
                             )
                             .await?;
@@ -1029,7 +1042,9 @@ impl KernelRuntimeState {
                     self.update_relay_leased_prompt_admission_receipt(
                         &finish_leased_agent_id,
                         home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected,
+                        WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(
+                            &error,
+                        )),
                         None,
                     )
                     .await?;
@@ -1497,7 +1512,7 @@ impl KernelRuntimeState {
             .iter()
             .any(|chunk| crate::app::is_work_of_a_turn(&chunk.kind, &chunk.bytes));
         let outcome = self
-            .with_app_side_effect(move |app| {
+            .with_app_side_effect_blocking(move |app| {
                 RemoteLeaseRuntime::new(app).project_remote_runtime_projection(authority, event)
             })
             .await?;

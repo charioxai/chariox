@@ -817,8 +817,16 @@ impl<'a> KernelSessionService<'a> {
                     .set_active_provider_run(session_id, None)?;
             }
             let run = outcome.into_run();
-            crate::app::provider_runtime::ProviderProcessTracker::new(self.app)
-                .remove_run(run.id())?;
+            // One attempt under the app lock: a retirement still pending stays fenced and
+            // tracked, and the provider process sweep finishes it.
+            match crate::app::provider_runtime::ProviderProcessTracker::new(self.app)
+                .remove_run(run.id())
+            {
+                Err(error) if crate::pty::cleanup_retained_for_retry(&error) => {}
+                result => {
+                    result?;
+                }
+            }
         }
 
         let removed_agents = self.app.agents.remove_session_agents(session_id);

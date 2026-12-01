@@ -587,7 +587,7 @@ pub(super) fn remote_prompt_error_is_reconciliation_pending(error: &DaemonError)
     )
 }
 
-fn remote_prompt_error_is_account_missing(error: &DaemonError) -> bool {
+pub(super) fn remote_prompt_error_is_account_missing(error: &DaemonError) -> bool {
     matches!(
         error,
         DaemonError::RelayTransport { operation, code, .. }
@@ -752,6 +752,8 @@ pub(super) fn remote_prompt_error_is_definitely_pre_send_after_transport_start(
     )
 }
 
+pub(super) const UNAVAILABLE_SLICE_OPERATION: &str = "submit remote prompt to unavailable slice";
+
 pub(super) fn remote_prompt_unavailable_slice_error(
     slice_store: &crate::slice::SliceStore,
     remote_execution: &crate::agent::RemoteAgentBinding,
@@ -776,7 +778,7 @@ pub(super) fn remote_prompt_unavailable_slice_error(
     }
     let status = format!("{:?}", slice.status).to_ascii_lowercase();
     Some(DaemonError::LocalTransport {
-        operation: "submit remote prompt to unavailable slice",
+        operation: UNAVAILABLE_SLICE_OPERATION,
         message: format!(
             "agent `{agent_id}` is deployed in {status} slice `{}`; start the slice before sending a prompt (worker kernel `{}` is unreachable)",
             slice.name, remote_execution.worker_kernel_id

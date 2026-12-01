@@ -342,7 +342,10 @@ impl KernelRuntimeState {
         };
         let feature = match &command {
             Command::NoteObservation { .. } => Some("Room Notes"),
-            Command::Snapshot { .. } => Some("Browser observations"),
+            Command::Snapshot { .. } | Command::PageDisplay { .. } => Some("Browser observations"),
+            Command::PopupRegion { .. } | Command::ReleasePopupRegion { .. } => {
+                Some("Browser observations")
+            }
             Command::AppView {
                 request:
                     crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Agent { .. }
@@ -844,6 +847,12 @@ async fn execute_local(
     };
     let session_id = session_id.to_string();
     let recovery_processes = processes.clone();
+    let room_card_state_path = state
+        .owned
+        .config_projection
+        .snapshot()
+        .private_runtime_state_root()
+        .join("browser/room-card-regions.json");
     let result = authorized_controller_task(state, move || match command {
         Command::CancelAction { execution_id } => {
             let accepted = computer_input_executions.cancel(&session_id, &execution_id)
@@ -880,6 +889,29 @@ async fn execute_local(
         } => processes
             .capture_browser_snapshot(&session_id, &target_id, &document_id)
             .map(|snapshot| Response::Snapshot { snapshot }),
+        Command::PopupRegion {
+            target_id,
+            document_id,
+            request,
+        } => processes
+            .observe_popup_region(
+                &session_id,
+                &target_id,
+                &document_id,
+                &request,
+                &room_card_state_path,
+            )
+            .map(|observation| Response::PopupRegion { observation }),
+        Command::PageDisplay {
+            target_id,
+            document_id,
+            viewport,
+        } => processes
+            .capture_page_display(&session_id, &target_id, &document_id, &viewport)
+            .map(|display| Response::PageDisplay { display }),
+        Command::ReleasePopupRegion { card_id, tab_id } => processes
+            .release_popup_region(&session_id, &card_id, &tab_id, &room_card_state_path)
+            .map(|observation| Response::PopupRegion { observation }),
         Command::Tab {
             execution_id,
             target_id,

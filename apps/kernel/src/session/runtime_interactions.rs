@@ -13,12 +13,49 @@ mod subject;
 pub use subject::RuntimeInteractionSubject;
 
 #[cfg(test)]
+mod main_era_tests;
+#[cfg(test)]
 mod subject_tests;
 
 pub(crate) const BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
 
 pub(crate) fn is_blocked_task_decision(interaction_id: &str) -> bool {
     interaction_id.starts_with(BLOCKED_TASK_DECISION_PREFIX)
+}
+
+/// Every card payment decision's id starts with this.
+pub(crate) const VAULT_PAYMENT_DECISION_PREFIX: &str = "vault-card-";
+
+/// The card a task-owned question opens as, by what it carries.
+pub(crate) fn task_question_card_type(id: &str, secret_request: bool, view: bool) -> &'static str {
+    if id.starts_with(VAULT_PAYMENT_DECISION_PREFIX) {
+        "vault_payment_approval"
+    } else if secret_request {
+        "vault_secret_request"
+    } else if view {
+        "popup_browser_region"
+    } else {
+        "Question"
+    }
+}
+
+/// The card a provider-native permission opens as, by its producer's id.
+pub(crate) fn native_permission_card_type(id: &str) -> &'static str {
+    if id.starts_with("opencode-permission-") {
+        "opencode_permission"
+    } else if id.starts_with("codex-command-approval-")
+        || id.starts_with("codex-exec-command-approval-")
+    {
+        "codex_command_approval"
+    } else if id.starts_with("codex-file-change-approval-")
+        || id.starts_with("codex-apply-patch-approval-")
+    {
+        "codex_file_change_approval"
+    } else if id.starts_with("claude-permission-") {
+        "claude_permission_hook"
+    } else {
+        "provider_native_permission"
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,7 +312,49 @@ impl NativeInteractionOrigin {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "surface", rename_all = "snake_case")]
+enum RuntimeInteractionPresentation {
+    Card { card_type: String },
+    PaneStatus,
+    Hidden,
+}
+
+impl RuntimeInteractionPresentation {
+    /// Kernels before Landing 16 stored interactions without `surface`. Such a record gets the
+    /// presentation this kernel gives a new interaction of its kind; never Hidden, so a pending
+    /// card is still a card after the upgrade.
+    fn of_unmarked(record: &serde_json::Map<String, serde_json::Value>) -> Self {
+        let id = record
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let card = |card_type: &str| Self::Card {
+            card_type: card_type.to_owned(),
+        };
+        if record.contains_key("asking_task_id") {
+            card(task_question_card_type(
+                id,
+                record.contains_key("secret_request"),
+                record.contains_key("view"),
+            ))
+        } else if is_blocked_task_decision(id) {
+            // As `agent_task_owner_interactions` opens it: an interrupted task's is pane status.
+            if record.get("level").and_then(serde_json::Value::as_str) == Some("critical") {
+                Self::PaneStatus
+            } else {
+                card("Question")
+            }
+        } else {
+            card(native_permission_card_type(id))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct RuntimeInteraction {
+    #[serde(flatten)]
+    presentation: RuntimeInteractionPresentation,
     /// Kernel-resolved presentation; agents supply only the observed element reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view: Option<RuntimeInteractionView>,
@@ -348,7 +427,17 @@ pub struct RuntimeInteraction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInteractionView {
+    /// Kernel-validated Room authority for both the region and its later controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_browser: Option<RuntimeInteractionRoomBrowser>,
     pub browser_region: RuntimeInteractionBrowserRegion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeInteractionRoomBrowser {
+    pub session_id: String,
+    pub environment_id: String,
 }
 
 /// CSS pixels in the existing Tab display. No page text or pixel bytes are copied into the card.
@@ -419,6 +508,30 @@ pub struct RuntimeProviderLogin {
     pub terminal_output_base64: String,
 }
 
+impl Serialize for RuntimeInteraction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RuntimeInteraction::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RuntimeInteraction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut record = serde_json::Value::deserialize(deserializer)?;
+        if let Some(fields) = record.as_object_mut() {
+            if !fields.contains_key("surface") {
+                let presentation = RuntimeInteractionPresentation::of_unmarked(fields);
+                if let serde_json::Value::Object(marked) =
+                    serde_json::to_value(presentation).map_err(D::Error::custom)?
+                {
+                    fields.extend(marked);
+                }
+            }
+        }
+        RuntimeInteraction::deserialize(record).map_err(D::Error::custom)
+    }
+}
+
 impl std::fmt::Debug for RuntimeProviderLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeProviderLogin")
@@ -449,6 +562,9 @@ impl RuntimeInteraction {
         default_on_timeout: Option<String>,
     ) -> Self {
         Self {
+            presentation: RuntimeInteractionPresentation::Card {
+                card_type: String::new(),
+            },
             view: None,
             asking_task_id: None,
             related_agent_id: None,
@@ -616,6 +732,48 @@ impl RuntimeInteraction {
         self
     }
 
+    pub(crate) fn with_level(mut self, level: RuntimeInteractionLevel) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn card_type(&self) -> &str {
+        match &self.presentation {
+            RuntimeInteractionPresentation::Card { card_type } => card_type,
+            RuntimeInteractionPresentation::PaneStatus | RuntimeInteractionPresentation::Hidden => {
+                ""
+            }
+        }
+    }
+
+    pub fn is_pane_status(&self) -> bool {
+        matches!(
+            self.presentation,
+            RuntimeInteractionPresentation::PaneStatus
+        )
+    }
+
+    pub(crate) fn is_hidden(&self) -> bool {
+        matches!(self.presentation, RuntimeInteractionPresentation::Hidden)
+    }
+
+    pub(crate) fn with_card_type(mut self, card_type: &str) -> Self {
+        self.presentation = RuntimeInteractionPresentation::Card {
+            card_type: card_type.to_owned(),
+        };
+        self
+    }
+
+    pub(crate) fn with_pane_status(mut self) -> Self {
+        self.presentation = RuntimeInteractionPresentation::PaneStatus;
+        self
+    }
+
+    pub(crate) fn hidden(mut self) -> Self {
+        self.presentation = RuntimeInteractionPresentation::Hidden;
+        self
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -693,6 +851,9 @@ impl RuntimeInteraction {
         choices: Vec<RuntimeInteractionChoice>,
     ) -> Self {
         Self {
+            presentation: RuntimeInteractionPresentation::Card {
+                card_type: String::new(),
+            },
             view: None,
             asking_task_id: None,
             related_agent_id: None,

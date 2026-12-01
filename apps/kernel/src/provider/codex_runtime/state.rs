@@ -34,10 +34,22 @@ pub struct CodexAssistantCompletion {
     pub completed_at_ms: u64,
 }
 
+struct CodexReportedModel {
+    requested: Option<String>,
+    reported: String,
+}
+
+impl CodexReportedModel {
+    fn matches(&self, requested: Option<&str>) -> bool {
+        self.requested.as_deref() == requested || Some(self.reported.as_str()) == requested
+    }
+}
+
 pub struct CodexRuntimeState {
     endpoint: String,
     thread_id: String,
     thread_ready: bool,
+    reported_model: Option<CodexReportedModel>,
     /// Read-only discovery must keep its permission and MCP policy when the
     /// event drain reconstructs a client for server requests.
     read_only_discovery_permissions: bool,
@@ -50,12 +62,15 @@ pub struct CodexRuntimeState {
     pub(super) next_request_id: u64,
     pub(super) buffered_notifications: Vec<CodexNotification>,
     pub(super) active_turn_id: Option<String>,
+    pub(super) usage_total: Option<crate::usage_accounting::Usage>,
+    pub(super) usage_baseline: Option<crate::usage_accounting::Usage>,
     pub(crate) native_approval_origin: Option<crate::session::NativeInteractionOrigin>,
     pub(super) unavailable_workspace_sandbox:
         Option<super::super::codex_client::UnavailableWorkspaceSandbox>,
     pub(super) turn_tracker: CodexTurnTracker,
     pub(super) usage_tracker: super::model_usage::CodexUsageTracker,
     pub(super) selected_model: Option<String>,
+    pub(super) delivered_hidden_base: Option<String>,
     pub(super) authoritative_backfill_gate: CodexAuthoritativeBackfillGate,
     pub(super) text_items: BTreeMap<String, CodexTextTranscriptState>,
     pub(super) tool_items: BTreeMap<String, CodexToolTranscriptState>,
@@ -118,6 +133,7 @@ impl CodexRuntimeState {
             endpoint,
             thread_id,
             thread_ready: true,
+            reported_model: None,
             read_only_discovery_permissions: false,
             ephemeral: false,
             metadata_only_discovery: false,
@@ -128,11 +144,14 @@ impl CodexRuntimeState {
             next_request_id,
             buffered_notifications: Vec::new(),
             active_turn_id: None,
+            usage_total: None,
+            usage_baseline: None,
             native_approval_origin: None,
             unavailable_workspace_sandbox: None,
             turn_tracker: CodexTurnTracker::default(),
             usage_tracker: Default::default(),
             selected_model: None,
+            delivered_hidden_base: None,
             authoritative_backfill_gate: CodexAuthoritativeBackfillGate::default(),
             text_items: BTreeMap::new(),
             tool_items: BTreeMap::new(),
@@ -149,12 +168,16 @@ impl CodexRuntimeState {
         socket: CodexSocket,
         next_request_id: u64,
     ) -> Self {
+        let usage_total = thread_id
+            .is_none()
+            .then(crate::usage_accounting::Usage::zero);
         let mut state = Self::new(
             endpoint,
             thread_id.unwrap_or_default(),
             socket,
             next_request_id,
         );
+        state.usage_total = usage_total;
         state.thread_ready = false;
         state
     }
@@ -180,12 +203,66 @@ impl CodexRuntimeState {
         }
     }
 
+    pub(crate) fn reported_model(&self, selection: &str) -> Option<&str> {
+        let requested = super::run_config::normalize_codex_model(selection);
+        self.reported_model
+            .as_ref()
+            .filter(|model| model.matches(requested.as_deref()))
+            .map(|model| model.reported.as_str())
+    }
+
+    pub(super) fn retain_reported_model_for(&mut self, requested: Option<&str>) {
+        if self
+            .reported_model
+            .as_ref()
+            .is_some_and(|model| !model.matches(requested))
+        {
+            self.reported_model = None;
+        }
+    }
+
+    pub(super) fn note_reported_model(&mut self, requested: Option<&str>, reported: &str) {
+        self.reported_model = (!reported.trim().is_empty()).then(|| CodexReportedModel {
+            requested: requested.map(str::to_string),
+            reported: reported.trim().to_string(),
+        });
+    }
+
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
     pub fn thread_id(&self) -> &str {
         &self.thread_id
+    }
+
+    pub(super) fn observe_context_compaction(&mut self, notification: &CodexNotification) {
+        if super::drain::context_compaction_matches_thread(
+            notification,
+            &self.thread_id,
+            self.active_turn_id.as_deref(),
+        ) {
+            self.delivered_hidden_base = None;
+        }
+    }
+
+    pub(super) fn observe_buffered_context_compactions(&mut self) -> bool {
+        let compacted = self.buffered_notifications.iter().any(|notification| {
+            super::drain::context_compaction_matches_thread(
+                notification,
+                &self.thread_id,
+                self.active_turn_id.as_deref(),
+            )
+        });
+        if compacted {
+            self.delivered_hidden_base = None;
+        }
+        // These events affect the cache only; an idle cleanup must not replay
+        // an old compaction after a later prompt delivered a fresh base.
+        self.buffered_notifications.retain(|notification| {
+            !matches!(notification, CodexNotification::ContextCompacted { .. })
+        });
+        compacted
     }
 
     pub(super) fn pending_thread_id(&self) -> Option<&str> {
@@ -209,6 +286,7 @@ impl CodexRuntimeState {
     }
 
     pub(super) fn mark_thread_ready(&mut self, thread_id: impl Into<String>) {
+        self.delivered_hidden_base = None;
         self.thread_id = thread_id.into();
         self.thread_ready = true;
     }

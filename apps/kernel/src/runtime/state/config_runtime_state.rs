@@ -101,28 +101,56 @@ impl KernelRuntimeState {
         path: String,
         value: String,
     ) -> Result<crate::config::DaemonConfig, DaemonError> {
-        let config = self
-            .with_authorized_app_side_effect(move |app| {
-                app.set_user_config_value(path, value)?;
-                Ok(app.config().clone())
-            })
-            .await?;
-        self.owned.config_projection.update(config.clone());
-        Ok(config)
+        if let Some(no_ask_path) = crate::config::no_ask_setting_path(&path) {
+            let projection = self.owned.config_projection.clone();
+            let (config, publication) = self
+                .with_authorized_app_side_effect(move |app| {
+                    let publication =
+                        app.apply_no_ask_settings(vec![(no_ask_path, Some(value))], &projection)?;
+                    Ok((app.config().clone(), publication))
+                })
+                .await?;
+            crate::config::finish_no_ask_publication(publication)?;
+            return Ok(config);
+        }
+        let projection = self.owned.config_projection.clone();
+        self.with_authorized_app_side_effect(move |app| {
+            app.set_user_config_value(path, value)?;
+            let config = app.config().clone();
+            if !app.config_projection_store().is_same_store_as(&projection) {
+                projection.update(config.clone());
+            }
+            Ok(config)
+        })
+        .await
     }
 
     pub(crate) async fn unset_user_config_value(
         &self,
         path: String,
     ) -> Result<crate::config::DaemonConfig, DaemonError> {
-        let config = self
-            .with_authorized_app_side_effect(move |app| {
-                app.unset_user_config_value(path)?;
-                Ok(app.config().clone())
-            })
-            .await?;
-        self.owned.config_projection.update(config.clone());
-        Ok(config)
+        if let Some(no_ask_path) = crate::config::no_ask_setting_path(&path) {
+            let projection = self.owned.config_projection.clone();
+            let (config, publication) = self
+                .with_authorized_app_side_effect(move |app| {
+                    let publication =
+                        app.apply_no_ask_settings(vec![(no_ask_path, None)], &projection)?;
+                    Ok((app.config().clone(), publication))
+                })
+                .await?;
+            crate::config::finish_no_ask_publication(publication)?;
+            return Ok(config);
+        }
+        let projection = self.owned.config_projection.clone();
+        self.with_authorized_app_side_effect(move |app| {
+            app.unset_user_config_value(path)?;
+            let config = app.config().clone();
+            if !app.config_projection_store().is_same_store_as(&projection) {
+                projection.update(config.clone());
+            }
+            Ok(config)
+        })
+        .await
     }
 
     pub(crate) async fn configure_relay(
@@ -131,17 +159,19 @@ impl KernelRuntimeState {
         relay_token: Option<String>,
         invalidate_provider_catalog: bool,
     ) -> Result<crate::config::DaemonConfig, DaemonError> {
-        let config = self
-            .with_authorized_app_side_effect(move |app| {
-                app.configure_relay(relay_url, relay_token)?;
-                if invalidate_provider_catalog {
-                    app.invalidate_provider_catalog_cache();
-                }
-                Ok(app.config().clone())
-            })
-            .await?;
-        self.owned.config_projection.update(config.clone());
-        Ok(config)
+        let projection = self.owned.config_projection.clone();
+        self.with_authorized_app_side_effect(move |app| {
+            app.configure_relay(relay_url, relay_token)?;
+            if invalidate_provider_catalog {
+                app.invalidate_provider_catalog_cache();
+            }
+            let config = app.config().clone();
+            if !app.config_projection_store().is_same_store_as(&projection) {
+                projection.update(config.clone());
+            }
+            Ok(config)
+        })
+        .await
     }
 
     pub(crate) async fn configure_managed_slice_relay(
@@ -151,33 +181,37 @@ impl KernelRuntimeState {
         recovery_token: String,
         owner_public_key: String,
     ) -> Result<crate::config::DaemonConfig, DaemonError> {
-        let config = self
-            .with_authorized_app_side_effect(move |app| {
-                app.configure_managed_slice_relay(
-                    relay_url,
-                    relay_token,
-                    recovery_token,
-                    owner_public_key,
-                )?;
-                Ok(app.config().clone())
-            })
-            .await?;
-        self.owned.config_projection.update(config.clone());
-        Ok(config)
+        let projection = self.owned.config_projection.clone();
+        self.with_authorized_app_side_effect(move |app| {
+            app.configure_managed_slice_relay(
+                relay_url,
+                relay_token,
+                recovery_token,
+                owner_public_key,
+            )?;
+            let config = app.config().clone();
+            if !app.config_projection_store().is_same_store_as(&projection) {
+                projection.update(config.clone());
+            }
+            Ok(config)
+        })
+        .await
     }
 
     pub(crate) async fn persist_cloud_relay_profile(
         &self,
         profile: Option<crate::config::PersistedCloudRelayProfile>,
     ) -> Result<crate::config::DaemonConfig, DaemonError> {
-        let config = self
-            .with_authorized_app_side_effect(move |app| {
-                app.persist_cloud_relay_profile(profile)?;
-                Ok(app.config().clone())
-            })
-            .await?;
-        self.owned.config_projection.update(config.clone());
-        Ok(config)
+        let projection = self.owned.config_projection.clone();
+        self.with_authorized_app_side_effect(move |app| {
+            app.persist_cloud_relay_profile(profile)?;
+            let config = app.config().clone();
+            if !app.config_projection_store().is_same_store_as(&projection) {
+                projection.update(config.clone());
+            }
+            Ok(config)
+        })
+        .await
     }
 
     pub(crate) async fn configure_relay_with_cloud_profile(
@@ -187,18 +221,20 @@ impl KernelRuntimeState {
         profile: Option<crate::config::PersistedCloudRelayProfile>,
         invalidate_provider_catalog: bool,
     ) -> Result<crate::config::DaemonConfig, DaemonError> {
-        let config = self
-            .with_authorized_app_side_effect(move |app| {
-                app.configure_relay(relay_url, relay_token)?;
-                app.persist_cloud_relay_profile(profile)?;
-                if invalidate_provider_catalog {
-                    app.invalidate_provider_catalog_cache();
-                }
-                Ok(app.config().clone())
-            })
-            .await?;
-        self.owned.config_projection.update(config.clone());
-        Ok(config)
+        let projection = self.owned.config_projection.clone();
+        self.with_authorized_app_side_effect(move |app| {
+            app.configure_relay(relay_url, relay_token)?;
+            app.persist_cloud_relay_profile(profile)?;
+            if invalidate_provider_catalog {
+                app.invalidate_provider_catalog_cache();
+            }
+            let config = app.config().clone();
+            if !app.config_projection_store().is_same_store_as(&projection) {
+                projection.update(config.clone());
+            }
+            Ok(config)
+        })
+        .await
     }
 }
 

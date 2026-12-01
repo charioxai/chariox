@@ -309,12 +309,61 @@ impl<'a> ProviderProcessTracker<'a> {
         Ok(safe_processes)
     }
 
+    /// Retirements a single-attempt teardown left pending (Room end, a manual teardown, a
+    /// cancel whose finisher moved on) get one more attempt each, through their runs so
+    /// tracking and state directories go with the process. Kernel maintenance calls it.
+    pub(crate) fn finish_pending_retirements(&mut self) {
+        for (process_key, stop_retiring) in self.app.pty.retiring_process_keys() {
+            let runs: Vec<_> = self
+                .app
+                .provider_process_tracking
+                .read()
+                .run_processes
+                .iter()
+                .filter(|(_, key)| **key == process_key)
+                .map(|(run, _)| run.clone())
+                .collect();
+            // A Stop settlement keeps its retirement, and the run identity it ends, until the
+            // run is ended or is no longer its agent's latest run (the finisher moved on).
+            if stop_retiring
+                && self
+                    .app
+                    .pty
+                    .process_run_ids(&process_key)
+                    .iter()
+                    .any(|run| self.stop_settlement_owns(run))
+            {
+                continue;
+            }
+            if runs.is_empty() {
+                let _ = self.app.pty.remove_process_by_key(&process_key, None);
+            }
+            for run in runs {
+                let _ = self.remove_run(&run);
+            }
+        }
+    }
+
+    fn stop_settlement_owns(&self, run_id: &str) -> bool {
+        let Ok(run) = self.app.providers.get_run(run_id) else {
+            return false;
+        };
+        run.state() != ProviderRunState::Ended
+            && run.agent_instance_id().is_some_and(|agent| {
+                self.app
+                    .providers
+                    .get_latest_run_for_agent(run.session_id(), agent)
+                    .is_some_and(|latest| latest.id() == run.id())
+            })
+    }
+
     pub(crate) fn reap_idle_processes(
         &mut self,
         now_ms: u64,
         idle_ttl_ms: u64,
     ) -> Result<ProviderProcessReapSummary, DaemonError> {
         let mut summary = ProviderProcessReapSummary::default();
+        self.finish_pending_retirements();
         let safe_processes = Self::snapshot(self.app)
             .into_iter()
             .filter(|process| process.teardown_safe)
@@ -322,8 +371,11 @@ impl<'a> ProviderProcessTracker<'a> {
             .collect::<Vec<_>>();
 
         for process in safe_processes {
-            self.reap_tracked_process(&process)?;
-            summary.tracked_processes_reaped += 1;
+            match self.reap_tracked_process(&process) {
+                // Begun: a later sweep or kernel maintenance finishes a pending reap.
+                Err(error) if !crate::pty::cleanup_retained_for_retry(&error) => return Err(error),
+                _ => summary.tracked_processes_reaped += 1,
+            }
         }
 
         summary.orphan_processes_reaped = stop_processes_left_by_dead_kernels();
@@ -402,6 +454,10 @@ impl<'a> ProviderProcessTracker<'a> {
         }
 
         let removed_by_key = self.app.pty.remove_process_by_key(&process_key, None)?;
+        // A run whose first removal waited on the reap drops its tracking with the process.
+        for run_id in &run_ids {
+            let _ = self.remove_run(run_id);
+        }
         if !removed_by_key {
             if let Some(pid) = pid {
                 let _ = crate::runtime::process_health::terminate_process_tree(pid);
@@ -633,6 +689,17 @@ impl DaemonApp {
         force: bool,
     ) -> Result<Vec<ProviderProcessInfo>, DaemonError> {
         ProviderProcessTracker::new(self).teardown_safe_processes(provider, force)
+    }
+
+    /// One kernel maintenance pass over the retirements still pending.
+    pub fn finish_pending_provider_retirements(&mut self) {
+        ProviderProcessTracker::new(self).finish_pending_retirements();
+    }
+
+    /// Whether a single-attempt removal left a provider process retiring.
+    #[cfg(test)]
+    pub(crate) fn provider_retirements_pending(&self) -> bool {
+        !self.pty.retiring_process_keys().is_empty()
     }
 
     pub(crate) fn reap_idle_provider_processes(

@@ -27,6 +27,7 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
     protobuf-compiler \
   && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+COPY docs/runtime-card-types.json docs/card-decisions.json docs/
 COPY fixtures fixtures
 COPY patches/ureq patches/ureq
 COPY adapters/rust adapters/rust
@@ -38,6 +39,7 @@ COPY deploy/local-linux deploy/local-linux
 COPY examples/workflow-code examples/workflow-code
 COPY packages/aegs-sdk packages/aegs-sdk
 COPY packages/event-protocol packages/event-protocol
+COPY packages/kernel-release-tests packages/kernel-release-tests
 COPY packages/app-package packages/app-package
 COPY packages/app-runtime packages/app-runtime
 COPY packages/app-wit packages/app-wit
@@ -318,6 +320,8 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controlle
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-permissions.mjs /opt/chariox-slice/browser-controller-permissions.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-snapshot.mjs /opt/chariox-slice/browser-controller-snapshot.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller.mjs /opt/chariox-slice/browser-controller.mjs
+COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-page-display.mjs /opt/chariox-slice/browser-controller-page-display.mjs
+COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-room-card-region.mjs /opt/chariox-slice/browser-controller-room-card-region.mjs
 COPY --chown=slice:slice apps/browser-session-import/chrome-cookie-batch.mjs /opt/chariox-slice/browser-session-import/chrome-cookie-batch.mjs
 COPY --chown=slice:slice apps/browser-session-import/controller-cookie-import.mjs /opt/chariox-slice/browser-session-import/controller-cookie-import.mjs
 COPY --chown=slice:slice apps/browser-session-import/cookie-import-completion.mjs /opt/chariox-slice/browser-session-import/cookie-import-completion.mjs
@@ -371,6 +375,8 @@ RUN chmod +x /opt/chariox-slice/browser-cdp.mjs \
     /opt/chariox-slice/browser-controller-permissions.mjs \
     /opt/chariox-slice/browser-controller-snapshot.mjs \
     /opt/chariox-slice/browser-controller.mjs \
+    /opt/chariox-slice/browser-controller-page-display.mjs \
+    /opt/chariox-slice/browser-controller-room-card-region.mjs \
     /opt/chariox-slice/managed-provider-isolation-probe.mjs \
     /opt/chariox-slice/managed-provider-isolation-probe-wrapper.sh \
     /opt/chariox-slice/provider-port-bridge.mjs \
@@ -421,6 +427,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/kernel-browser-cd
      apps/kernel/slice-linux-docker/docker/kernel-browser-header.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-host.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-payment.mjs \
+     apps/kernel/slice-linux-docker/docker/kernel-browser-card-frame.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-card-region.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-card-verification.mjs \
      apps/kernel/slice-linux-docker/docker/kernel-browser-recovery.mjs \

@@ -2795,7 +2795,12 @@ mod tests {
             .filter(|record| record.kind == crate::terminal::TerminalOutputKind::ProviderError)
             .collect::<Vec<_>>();
         assert_eq!(errors.len(), 1, "live trace must show the rejection once");
-        assert!(String::from_utf8_lossy(&errors[0].bytes).contains("stopped slice `stopped-slice`"));
+        let visible_error = String::from_utf8_lossy(&errors[0].bytes);
+        assert!(
+            visible_error.contains("stopped slice `stopped-slice`"),
+            "{visible_error}"
+        );
+        assert!(visible_error.contains("start the slice before sending a prompt"));
         let durable_events = runtime
             .owned
             .operational_history_store
@@ -3010,6 +3015,10 @@ mod tests {
 #[cfg(test)]
 #[path = "remote_prompt_owned_state/skill_delivery_tests.rs"]
 mod skill_delivery_tests;
+
+#[cfg(test)]
+#[path = "remote_prompt_owned_state/queued_skill_failure_tests.rs"]
+mod queued_skill_failure_tests;
 
 #[cfg(test)]
 #[path = "remote_prompt_owned_state/typed_claude_tests.rs"]

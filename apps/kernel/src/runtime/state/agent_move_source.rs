@@ -92,11 +92,7 @@ impl KernelRuntimeState {
             }
         }
         for run_id in terminated {
-            let (_, key) = self
-                .with_app_side_effect(|app| {
-                    crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&run_id)
-                })
-                .await?;
+            let (_, key) = self.finish_provider_process_retirement(&run_id).await?;
             self.owned
                 .remove_provider_process_tracking_for_run(&run_id, key);
             self.owned.provider_store.clear_runtime(&run_id);

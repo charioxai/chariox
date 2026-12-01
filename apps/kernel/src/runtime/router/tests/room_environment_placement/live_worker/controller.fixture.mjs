@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { deflateSync, crc32 } from "node:zlib";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from 'node:vm';
 import { fixtureUploadBrowser } from "./upload-browser.fixture.mjs";
 
 const [directory, pidFile] = process.argv.slice(2);
@@ -178,6 +179,7 @@ const chromium = {
         executionContextId: sessionId === "worker-popup-session" ? 8 : 7,
       };
       case "Runtime.evaluate":
+        if (params.expression === 'document.baseURI') return { result: { value: state.url } };
         if (String(params.expression).includes("innerWidth")) return { result: { value: { width: 1280, height: 800 } } };
         return { result: { value:
         state.focusedTarget === (sessionId === "worker-popup-session" ? "worker-popup" : "worker-tab")
@@ -214,7 +216,7 @@ const chromium = {
         properties: [{ name: "focused", value: { value: state.focused === "worker-note" } }],
       }] };
       case "DOMSnapshot.captureSnapshot": return {
-        strings: ["#document", "BUTTON", "", "Save on worker", "https://worker.test/", "INPUT", "type", existsSync(join(dirname(pidFile), "secret-input-mode")) ? "password" : "file", "IFRAME", "DIV", "#document-fragment", "open", "https://frame.worker.test/", "worker-frame", "worker-child-frame"],
+        strings: ["#document", "BUTTON", "", "Save on worker", state.url, "INPUT", "type", existsSync(join(dirname(pidFile), "secret-input-mode")) ? "password" : "file", "IFRAME", "DIV", "#document-fragment", "open", "https://frame.worker.test/", "worker-frame", "worker-child-frame"],
         documents: [{ documentURL: 4, frameId: 13, nodes: {
           parentIndex: [-1, 0, 0, 0, 0, 4, 5], nodeType: [9, 1, 1, 1, 1, 11, 1], nodeName: [0, 1, 5, 8, 9, 10, 1],
           nodeValue: [2, 3, 2, 2, 2, 2, 2], backendNodeId: [100, 103, 104, 105, 106, 107, 108], attributes: [[], [], [6, 7], [], [], [], []],
@@ -227,15 +229,34 @@ const chromium = {
           }, layout: { nodeIndex: [1], bounds: [[20, 110, 100, 30]] },
         }],
       };
+      case "DOM.getDocument": return {root:{nodeId:1}};
+      case "DOM.querySelector": if (params.selector === 'body') return {nodeId:2}; throw new Error('unexpected fixture selector');
+      case "DOM.describeNode": return {node:{backendNodeId:109}};
       case "DOM.resolveNode": {
-        if (![103, 104, 108, 201].includes(params.backendNodeId)) throw new Error("wrong worker node");
+        if (![109, 103, 104, 108, 201].includes(params.backendNodeId)) throw new Error("wrong worker node");
         const objectId = new Map([
-          [103, "worker-save"], [104, "worker-note"],
+          [109, "worker-body"], [103, "worker-save"], [104, "worker-note"],
           [108, "worker-shadow"], [201, "worker-frame"],
         ]).get(params.backendNodeId);
         return { object: { objectId } };
       }
       case "Runtime.callFunctionOn": {
+        if (params.functionDeclaration.includes('function bindVerificationInput')) return {result:{objectId:'verification-cleanup'}};
+        if (params.objectId === 'verification-cleanup') return {result:{value:null}};
+        if (String(params.objectId).startsWith('card-resolver:')) return {result:{objectId:params.objectId.slice(14)}};
+        if (params.functionDeclaration.includes('function trackCardElement')) return {result:{objectId:`card-resolver:${params.objectId}`}};
+        // Only external page/CDP replies are synthetic. The production card geometry function runs unchanged.
+        if (params.functionDeclaration.includes('function watchBox') || params.functionDeclaration.includes("document.elementFromPoint")) {
+          const document = {querySelectorAll:()=>[],elementFromPoint:()=>null};
+          const node = {isConnected:true,ownerDocument:document,innerText:state.note,localName:'button',querySelector:()=>null,
+            getBoundingClientRect:()=>params.objectId === 'worker-body' ? ({left:0,top:0,right:1280,bottom:800}) : ({left:10,top:20,right:110,bottom:50})};
+          const context = {document,innerWidth:1280,innerHeight:800,setTimeout,clearTimeout,
+            requestAnimationFrame:callback=>setTimeout(callback,5),cancelAnimationFrame:clearTimeout};
+          const value = await runInNewContext(`(${params.functionDeclaration})`,context).call(node,
+            params.arguments?.[0]?.value ?? null, params.arguments?.[1]?.value ?? null,
+            params.arguments?.[2]?.objectId ? ()=>node : undefined);
+          return {result:{value:JSON.parse(JSON.stringify(value))}};
+        }
         if (!["worker-save", "worker-note", "worker-shadow", "worker-frame"].includes(params.objectId)) throw new Error("wrong worker object");
         if (params.functionDeclaration.includes('return "detached"') && params.functionDeclaration.includes('this.type')) {
           if (existsSync(join(dirname(pidFile), "hold-upload"))) {

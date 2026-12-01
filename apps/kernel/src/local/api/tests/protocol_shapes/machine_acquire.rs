@@ -7,7 +7,7 @@ fn machine_acquire_snapshot_and_hash() {
     let bytes = include_bytes!("machine-acquire-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "5c3782fc4e5763d4e2b6313b6d911f17ef4831dee459e8982a7b8dcacb4a46ce"
+        "2b8d05b8ce99d17ca9d4cce1cdf3f706d03a7e871bfd2a0801051d357975f8c8"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -79,5 +79,38 @@ fn machine_acquire_answer_keeps_named_option_apart_from_service_default() {
             .extend(extra.as_object().unwrap().clone());
         let answer = serde_json::json!({"MachineAcquisition": {"result": result}});
         assert!(serde_json::from_value::<LocalDaemonResponse>(answer).is_err());
+    }
+}
+
+#[test]
+fn service_machine_reasons_are_opaque_and_rows_remain_strict() {
+    for (reason, state) in [
+        ("copy_failed", "failed"),
+        ("hard_stop", "stopped"),
+        ("rental_failed", "failed"),
+        ("service_capacity_unavailable", "failed"),
+    ] {
+        let input = serde_json::json!({"allocation_ref":"machine", "name":"Build box", "state":state,
+            "revision":3,"since":"2026-11-22T08:00:00Z","kernel_id":null,"machine_id":null,
+            "available_actions":["delete"],"class_id":"small","region":"eu",
+            "created_at":"2026-11-22T07:00:00Z","hard_stop_at":null,"reason":reason});
+        let row: crate::local::ControlPlaneMachineRow =
+            serde_json::from_value(input.clone()).unwrap();
+        let output = serde_json::to_value(row).unwrap();
+        assert_eq!(output["reason"], reason);
+        assert_eq!(output["state"], state);
+        assert_eq!(output["class_id"], "small");
+        assert_eq!(output["available_actions"], serde_json::json!(["delete"]));
+        // The service owns reason codes; the row shape and reason value type stay strict.
+        let mut extra = input.clone();
+        extra["unrecognized_field"] = "value".into();
+        assert!(serde_json::from_value::<crate::local::ControlPlaneMachineRow>(extra).is_err());
+        for invalid in [serde_json::json!(1), serde_json::json!({"code": "failed"})] {
+            let mut malformed = input.clone();
+            malformed["reason"] = invalid;
+            assert!(
+                serde_json::from_value::<crate::local::ControlPlaneMachineRow>(malformed).is_err()
+            );
+        }
     }
 }

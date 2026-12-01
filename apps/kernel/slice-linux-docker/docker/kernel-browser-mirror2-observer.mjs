@@ -46,11 +46,29 @@ export function sanitizeMirrorCss(text, base, resource) {
     const key = resource(value, base, fontFaces.some(([start, end]) => at >= start && at < end) ? 'font' : 'image');
     return key ? `url("mr:${key}")` : 'none';
   });
-  // `:target` follows the document fragment (protocol 492 `fragment` header): the viewer marks that element.
-  if (/:target/i.test(out)) out = out.replace(/(?<!:):target(?![\w-])/gi, '[chariox-target]');
-  // `:defined` follows the kernel's definition state (protocol 492 `state.defined`): the viewer marks undefined
-  // custom elements instead of registering tags in a registry its next document would reuse.
-  if (/:defined/i.test(out)) out = out.replace(/(?<!:):defined(?![\w-])/gi, ':not([chariox-undefined])');
+  // Native pseudo state belongs to selectors, not escaped class names or page strings.
+  // Keep candidate replacements until an opening block proves this segment is a selector.
+  if (/:(?:target|defined)/i.test(out)) {
+    const pseudo = /:(target|defined)(?![\w-])/iy, changes = [];
+    let pending = [], brackets = 0;
+    for (let i = 0; i < out.length; i++) {
+      const c = out[i];
+      if (c === '\\') i++;
+      else if (c === '"' || c === "'") { for (i++; i < out.length && out[i] !== c && out[i] !== '\n'; i++) if (out[i] === '\\') i++; }
+      else if (c === '/' && out[i + 1] === '*') { const end = out.indexOf('*/', i + 2); i = end < 0 ? out.length : end + 1; }
+      else if (c === '[') brackets++;
+      else if (c === ']') brackets = Math.max(0, brackets - 1);
+      else if (c === ':' && !brackets && out[i - 1] !== ':') {
+        pseudo.lastIndex = i;
+        const match = pseudo.exec(out);
+        if (match) pending.push({ at: i, length: match[0].length, value: match[1].toLowerCase() === 'target' ? '[chariox-target]' : ':not([chariox-undefined])' });
+      } else if (c === '{') { changes.push(...pending); pending = []; }
+      else if (c === ';' || c === '}') pending = [];
+    }
+    let from = 0; const parts = [];
+    for (const change of changes) { parts.push(out.slice(from, change.at), change.value); from = change.at + change.length; }
+    parts.push(out.slice(from)); out = parts.join('');
+  }
   // A link travels with href `#` (it never navigates) and its own value as inert `chariox-href`: a selector on the value
   // (`a[href*="cookie" i]`, `:not([href^="#"])`) reads that one, a presence test still the href. Only a selector changes:
   // a `[href=` in a string, a comment, another attribute's value or a declaration (a style attribute has only those)
@@ -380,7 +398,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Row 489: a document's body with no box of its own whose closed root paints (Chromium's PDF document: a 0-high body, its
     // viewer iframe absolute in the root) is laid out in the viewer at what it paints: a 0-high tile never gets a region there.
     // Only the body: any other host keeps its layout size (its painted overflow must not push the content after it).
-    const tileSize = node => { const size = layoutSize(node); if (size[0] > 0 && size[1] > 0 || !closedRoots.has(node) || node !== node.ownerDocument.body) return size; const own = box(node), ink = closedInk(node, own); return ink && ink[0] === own[0] && ink[1] === own[1] ? [Math.round(ink[2]), Math.round(ink[3])] : size; };
+    const tileSize = node => {
+      let size = layoutSize(node);
+      if (node.nodeType === 1 && node.offsetWidth !== undefined) {
+        // offsetWidth rounds CSS pixels: an inward native crop can extend past
+        // that smaller mirror surface when the real border box is fractional.
+        const style = getComputedStyle(node);
+        size = [['width', 'paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'], ['height', 'paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth']].map(([axis, ...edges], index) => {
+          const value = parseFloat(style[axis]);
+          return Number.isFinite(value) ? value + (style.boxSizing === 'border-box' ? 0 : edges.reduce((total, edge) => total + parseFloat(style[edge]), 0)) : size[index];
+        });
+      }
+      if (size[0] > 0 && size[1] > 0 || !closedRoots.has(node) || node !== node.ownerDocument.body) return size;
+      const own = box(node), ink = closedInk(node, own);
+      return ink && ink[0] === own[0] && ink[1] === own[1] ? [ink[2], ink[3]] : size;
+    };
     const textBox = node => { const range = node.ownerDocument.createRange(); range.selectNodeContents(node); const r = range.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
     // Every non-password input counts, as on the pixel path (a filled month/date shows its value too).
     const plainText = node => node.localName === 'input' ? node.type !== 'password' : node.localName === 'textarea' || node.isContentEditable;

@@ -35,11 +35,15 @@ pub use api::{
 pub use api::{
     ListNotificationSubscriptionsRequest, NotificationSubscriptionChange,
     NotificationSubscriptionHealth, NotificationSubscriptionRow, NotificationTraceLine,
-    NotificationTraceTurn, PersonInboxFlag, PersonInboxWorkflowRun, PersonResponsibilityRow,
-    ReadNotificationTraceRequest, RemoveNotificationSubscriptionRequest,
-    TestNotificationSubscriptionRequest, UpdateNotificationSubscriptionRequest,
+    NotificationTraceTurn, PersonResponsibilityRow, ReadNotificationTraceRequest,
+    RemoveNotificationSubscriptionRequest, TestNotificationSubscriptionRequest,
+    UpdateNotificationSubscriptionRequest,
 };
-pub use api::{OwnerViewRequest, OwnerViewRows, OwnerViewWatcher};
+pub use api::{
+    OwnerViewBrowser, OwnerViewLatency, OwnerViewPane, OwnerViewPaneTotals, OwnerViewPath,
+    OwnerViewRequest, OwnerViewRows, OwnerViewSnapshot, OwnerViewSnapshotSource, OwnerViewViewer,
+    OwnerViewViewerKind, OwnerViewWatcher,
+};
 mod api;
 #[doc(hidden)]
 pub use api::PeerSpawnOrigin;
@@ -86,7 +90,7 @@ pub use api::{
     CaptureScreenshotCapabilityRequest, CheckProjectEnvironmentRequest,
     ClearWorkflowPromptQueueRequest, ClearWorkflowRunAttentionRequest, ClientCatalogRevisions,
     ClientCatalogSnapshot, CloudRelayLoginPoll, CloudRelayLoginPollStatus, CloudRelayLoginStart,
-    CloudRelayProfile, CloudRelayRuntimeToken, CloudRelayStatusRequest,
+    CloudRelayProfile, CloudRelayRuntimeToken, CloudRelayStatusRequest, CommandTarget,
     CommitWorkspaceChangesRequest, CompletePromptRequest, ConfigureRelayIssuerRequest,
     ConfigureRelayRequest, ConnectCloudRelayRequest, ControlRoomWorkflowRunsRequest,
     ControlWorkflowPublicationRuntimeRequest, CopyProviderAccountFromKernelRequest,
@@ -132,10 +136,10 @@ pub use api::{
     GetRoomEnvironmentStateRequest, GetRoomEnvironmentTabAccessibilityRequest,
     GetRoomListSnapshotRequest, GetScriptRequest, GetSessionHistoryBlobContentRequest,
     GetSessionHistoryBlobContentsRequest, GetSessionHistoryOutlineRequest, GetSessionStateRequest,
-    GetSliceDisplayEndpointRequest, GetSliceLogsRequest, GetTerminalCommandCatalogRequest,
-    GetUserConfigRequest, GetUserConfigSchemaRequest, GetWorkflowCodeArtifactRequest,
-    GetWorkflowPublicationRequest, GetWorkflowRegistryEntryRequest, GetWorkflowRunRequest,
-    GetWorkspaceFileContentRequest, GetWorkspaceGitOverviewRequest,
+    GetSessionUsageRequest, GetSliceDisplayEndpointRequest, GetSliceLogsRequest,
+    GetTerminalCommandCatalogRequest, GetUserConfigRequest, GetUserConfigSchemaRequest,
+    GetWorkflowCodeArtifactRequest, GetWorkflowPublicationRequest, GetWorkflowRegistryEntryRequest,
+    GetWorkflowRunRequest, GetWorkspaceFileContentRequest, GetWorkspaceGitOverviewRequest,
     GetWorkspaceLiveSyncStatusRequest, GrantAgentExtensionRequest, HideAgentRequest,
     ImportExternalProviderAgentRequest, ImportExternalProviderSessionRequest,
     ImportMcpServersRequest, ImportProjectEnvironmentEntriesRequest,
@@ -212,17 +216,18 @@ pub use api::{
     ResumeWorkflowRunRequest, RetryRoomEnvironmentRequest, RetryRoomSetupRequest,
     RevokeAgentExtensionRequest, RevokePairedClientRequest, RevokeSessionInviteRequest,
     RoomEnvironmentAccessibilityNode, RoomEnvironmentBrowserHistoryAction,
-    RoomEnvironmentBrowserTabAction, RoomEnvironmentClipboardText, RoomEnvironmentHumanAction,
-    RoomEnvironmentHumanBrowserAction, RoomEnvironmentKeyboardInput, RoomEnvironmentPointerButton,
-    RoomEnvironmentPointerPositionRequest, RoomEnvironmentResourceInventory,
-    RoomEnvironmentTabAccessibility, RoomEnvironmentViewportRequest, RoomListAgentRuntimePlacement,
-    RoomListAgentSummary, RoomListGitCredentialSummary, RoomListItemActivitySummary,
-    RoomListLaunchTarget, RoomListProjectSummary, RoomListSessionActivitySummary,
-    RoomListSessionPage, RoomListSessionSummary, RoomListSnapshot, RoomListWorkflowEdgeSummary,
-    RoomListWorkflowEndpointSummary, RoomListWorkflowNodeSummary, RoomListWorkflowSummary,
-    RoomWorkflowRunAction, RoomWorkflowRunControlOutcome, RoomWorkflowRunControlResult,
-    RunAgentUtilityRequest, RunProjectEnvironmentSetupRequest,
-    RunRemoteProjectEnvironmentSetupRequest, RunShellCapabilityRequest,
+    RoomEnvironmentBrowserTabAction, RoomEnvironmentClipboardText, RoomEnvironmentContentRect,
+    RoomEnvironmentHumanAction, RoomEnvironmentHumanBrowserAction, RoomEnvironmentKeyboardInput,
+    RoomEnvironmentPointerButton, RoomEnvironmentPointerPositionRequest,
+    RoomEnvironmentResourceInventory, RoomEnvironmentTabAccessibility,
+    RoomEnvironmentTabDisplayBinding, RoomEnvironmentViewportRequest,
+    RoomListAgentRuntimePlacement, RoomListAgentSummary, RoomListGitCredentialSummary,
+    RoomListItemActivitySummary, RoomListLaunchTarget, RoomListProjectSummary,
+    RoomListSessionActivitySummary, RoomListSessionPage, RoomListSessionSummary, RoomListSnapshot,
+    RoomListWorkflowEdgeSummary, RoomListWorkflowEndpointSummary, RoomListWorkflowNodeSummary,
+    RoomListWorkflowSummary, RoomWorkflowRunAction, RoomWorkflowRunControlOutcome,
+    RoomWorkflowRunControlResult, RunAgentUtilityRequest, RunCommandOperation, RunCommandRequest,
+    RunCommandResult, RunProjectEnvironmentSetupRequest, RunRemoteProjectEnvironmentSetupRequest,
     RunWorkflowCodeArtifactRequest, RunWorkflowCodeRequest, RunWorkflowRegistryEntryRequest,
     SaveProjectEnvironmentRequest, SealCredentialVaultKeyRequest,
     SearchEventGeneratorCatalogRequest, SearchMetaagentCommandsRequest, SearchRecallRequest,
@@ -324,13 +329,14 @@ pub use api::{
     BindRoomEnvironmentSliceRequest, CaptureRoomEnvironmentScreenshotRequest,
     KernelTerminalRequest, ReadRoomEnvironmentScreenshotChunkRequest, RoomBrowserArtifactRequest,
     RoomEnvironmentScreenshotArtifact, RoomEnvironmentScreenshotChunk, RoomEnvironmentSliceBinding,
-    RoomTerminalOperation, RoomTerminalRequest, RoomTerminalResult,
+    RoomTerminalOperation, RoomTerminalRequest, RoomTerminalResult, UnavailableTerminals,
 };
 pub use api::{
     CoverKernelAccessProcessRequest, CoveredProcess, ExtendKernelSudoRequest, FileTransferConflict,
     FileTransferEndpoint, FileTransferJob, FileTransferRef, FileTransferState,
-    ForgetGatewayKernelRequest, GatewayAttachmentRef, GatewayKernel, GatewayKernelStatus,
-    GatewayKernelVia, GetKernelAccessStatusRequest, GetVaultSecretStatusRequest,
+    ForgetGatewayKernelRequest, GatewayAttachmentRef, GatewayCommandResult, GatewayCommandStatus,
+    GatewayKernel, GatewayKernelStatus, GatewayKernelUpdate, GatewayKernelVia,
+    GetGatewayCommandStatusRequest, GetKernelAccessStatusRequest, GetVaultSecretStatusRequest,
     HeartbeatAttachmentsRequest, JoinKernelLinkRequest, KernelAccessGrant, KernelAccessHolderState,
     KernelAccessStatus, KernelAccessStatusReason, KernelDirectoryEntry, KernelFileFailure,
     KernelFileKind, KernelFileStat, KernelSudoTurn, ListGatewayKernelsRequest,
@@ -384,6 +390,11 @@ pub use api::{
     EventSubscription, EventTarget, EventsBatch, GetEventSubscriptionRequest, ListEventsRequest,
     ListNotificationSourcesRequest, OutsideEvent, OutsideEventValue, SubscribeEventsRequest,
     UnsubscribeEventsRequest, WaitEventsRequest,
+};
+
+pub use api::{
+    AccountLimitValues, AccountLimitsReading, AccountMachines, AccountSpend, LimitApproval,
+    LimitApprovalKind, LimitScope, MachineLimitsReading, NoAskLimitsReading,
 };
 
 pub use api::{

@@ -84,6 +84,26 @@ impl DaemonApp {
         Ok(())
     }
 
+    pub(crate) fn apply_no_ask_settings(
+        &mut self,
+        changes: Vec<(&'static str, Option<String>)>,
+        owned_projection: &crate::runtime::projection::DaemonConfigProjectionStore,
+    ) -> Result<crate::config::PrivateFilePublication, DaemonError> {
+        let publication = self.config.apply_no_ask_settings(changes)?;
+        let shared = self.config_projection.is_same_store_as(owned_projection);
+        self.config_projection.update(self.config.clone());
+        if !shared {
+            // The caller still holds the app lock: a newer owner edit cannot be replayed over.
+            owned_projection.update(self.config.clone());
+        }
+        Ok(publication)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_fail_no_ask_directory_sync(&mut self) {
+        self.config.test_no_ask_directory_sync_error = true;
+    }
+
     pub(crate) fn set_user_config_value(
         &mut self,
         path: impl AsRef<str>,

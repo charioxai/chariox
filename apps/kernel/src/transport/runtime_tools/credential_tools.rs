@@ -164,6 +164,9 @@ pub struct RequestPopupArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestPopupViewArgs {
+    /// Explicitly use this already-bound home Room environment, never a user-domain tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_environment_id: Option<String>,
     pub browser_region: RequestPopupBrowserRegionArgs,
 }
 
@@ -569,27 +572,27 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: REQUEST_POPUP_TOOL.to_string(),
-            description: "Ask a question through the shared Chariox interaction card. To get your supervisor or the person to look at something while you keep working, ask with wait:false: your parent, or else the person and whoever follows them, is woken with your title and message and the answer comes back to you; a line like `FOR <name>:` in your reply wakes nobody. Use wait:false for questions you can keep working without: returns interaction_id and registration_id at once; the attributed answer arrives in your event inbox and wakes you after you yield or finish this turn. Supply at least one fixed choice; the card always adds a Cancel choice, and a cancel reads as status cancelled with choice_id cancel (not a timeout). Set default_on_timeout to an existing choice id to return that reply on timeout; omit it for status timed_out with no choice_id or reply. Omit wait (or use true) only when work cannot continue without the answer: it blocks until an answer or timeout, and the provider cuts a blocking call after about 5 minutes and withdraws its card, so for a step a person must do (CAPTCHA, login, approval, anything slow) use wait:false and yield on the registration_id. Each choice carries the exact reply returned; a blocking notice may use one acknowledgement choice, such as OK. When a browser card becomes unavailable, verification has not succeeded: continue the owner's current request (ask for browser access if needed, take a fresh snapshot, show a new card) and follow any later instruction to pause or stop.".to_string(),
+            description: "Ask a Question with free text and optional fixed choices; use choices:[] for a free-text-only Question. custom_choice sets its label and limits. Use wait:false when other work can continue, especially slow person steps (login, CAPTCHA, approval): returns interaction_id and registration_id; your parent, or else the person and their followers, gets your title and message. After you yield or end the turn, attributed answers arrive in your inbox and wake you. A `FOR <name>:` reply wakes nobody. wait:true blocks until answer or timeout; providers cut a blocking call after about 5 minutes and withdraw its card. With fixed choices or a browser region, Cancel returns status cancelled and choice_id cancel. Each choice returns its exact reply. default_on_timeout must name an existing choice; otherwise timeout returns status timed_out without choice_id or reply. An unavailable browser card is not successful verification: continue the owner's request, regain access, take a fresh snapshot and show a new card; honor later pause or stop instructions.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["message", "choices"],
                 "properties": {
                     "wait": {"type": "boolean", "default": true},
                     "title": {"type": "string"},
-                    "message": {"type": "string", "description": "Instructions written directly to the person; for a browser verification, their steps (press Send Code, then enter the code from their email). Keep agent scheduling, tools and bookkeeping out of the card."},
+                    "message": {"type": "string", "description": "Tell the person what to do (for example, press Send Code and enter the email code). Leave scheduling and bookkeeping out."},
                     "level": {
                         "type": "string",
                         "enum": ["info", "warning", "critical"]
                     },
                     "timeout_sec": {"type": "integer", "minimum": 1},
                     "default_on_timeout": {"type": "string"},
-                    "idempotency_key": {"type": "string", "minLength": 1, "description": "With wait:false only. Retrying with the same key in this turn returns the same interaction_id with deduplicated:true. Reuse in a later turn opens a new card."},
+                    "idempotency_key": {"type": "string", "minLength": 1, "description": "wait:false only. The same key in this turn returns the same interaction_id and deduplicated:true. A later turn opens a new card."},
                     "view": {
                         "type": "object", "required": ["browser_region"], "additionalProperties": false,
-                        "properties": {"browser_region": {
+                        "properties": {"room_environment_id": {"type":"string","minLength":1,"description":"Bound home Room environment ID. Omit for user-domain browser."}, "browser_region": {
                             "type": "object", "required": ["tab_id", "ref"], "additionalProperties": false,
                             "properties": {"tab_id": {"type": "string", "minLength": 1}, "ref": {"type": "string", "minLength": 1},
-                                "done_text": {"type":"string","minLength":1,"maxLength":200,"description":"Short text not on the element yet that appears in it once the person's step is done (for example the name of the field that reveals the token); the card then closes by itself and you continue. Use it when the element does not disappear when the step is done and no verification applies."},
+                                "done_text": {"type":"string","minLength":1,"maxLength":200,"description":"Short new text that appears inside the element after the person's step (e.g. a field label). It closes the card and lets you continue. Use when the element stays and no verification applies."},
                                 "verification": {"type":"object", "required":["challenge_id","url","accepted_json_pointer"], "additionalProperties":false,
                                     "properties":{"challenge_id":{"type":"string","minLength":1,"maxLength":128},"url":{"type":"string"},"accepted_json_pointer":{"type":"string","minLength":2,"maxLength":128}},
                                     "description":"For an actual site verification: one unique challenge id, exact same-origin POST URL without query/credentials, and JSON pointer to a boolean true on acceptance. Use wait:false and only Cancel, with no until or custom reply. The card remains on rejection, records only delivery/HTTP status/classification, and closes only on a positive response from this document. Show the card before requesting a fresh code; the person types inside its live region while you wait. Never infer acceptance from disappearance."}}
@@ -608,7 +611,7 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                         "required": ["request"],
                         "properties": {"request": {"type": "object"}},
                         "additionalProperties": false,
-                        "description": "A card that asks for one specific action. request is one kernel request (the shape chariox_kernel_request takes). The card shows the kernel's own description of exactly that request (your title and message are ignored) and asks for the Chariox passkey. On approval the kernel runs it at once and returns its result; on Cancel nothing runs and status is cancelled. Blocks until decided (wait is ignored). A request that only reads your own Room (ListAgents, GetSessionState and the like, with this Room's session_id) asks nobody: it runs at once and the result carries ran true and its response. Reads of other Rooms or the daemon wait for the card."
+                        "description": "A card that asks for one specific action. request is one kernel request (the shape chariox_kernel_request takes). The card shows the kernel's own description of exactly that request (your title and message are ignored) and asks for the Chariox passkey. The person decides: nothing runs before they approve; on approval the kernel runs it and returns its result; on Cancel nothing runs (status cancelled). Blocks until decided (wait is ignored). A read of your own Room (ListAgents, GetSessionState and the like, with this Room's session_id) asks nobody: it runs at once with ran true. To act without asking, use chariox_kernel_request."
                     },
                     "custom_choice": {
                         "type": "object",
@@ -624,7 +627,7 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                     },
                     "choices": {
                         "type": "array",
-                        "minItems": 1,
+                        "minItems": 0,
                         "items": {
                             "type": "object",
                             "required": ["id", "label", "reply"],

@@ -192,8 +192,10 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         }
         RelayPeerRequest::ResizeLeasedProviderTerminal { .. } => "resize_leased_provider_terminal",
         RelayPeerRequest::RoomTerminal { .. } => "room_terminal",
+        RelayPeerRequest::RunAgentCommand { .. } => "run_agent_command",
         RelayPeerRequest::SubmitLeasedPrompt { .. } => "submit_leased_prompt",
         RelayPeerRequest::UpdateLeasedSudo { .. } => "update_leased_sudo",
+        RelayPeerRequest::GetLeasedTurnAccounting { .. } => "get_leased_turn_accounting",
         RelayPeerRequest::GetLeasedPromptReceipt { .. } => "get_leased_prompt_receipt",
         RelayPeerRequest::ReconcileLeasedPromptSteerReceipt { .. } => {
             "reconcile_leased_prompt_steer_receipt"
@@ -248,6 +250,9 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
             "read_leased_skill_native_inventory"
         }
         RelayPeerRequest::RequestProviderAccountCopy { .. } => "request_provider_account_copy",
+        RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {
+            "read_provider_account_copy_receipt"
+        }
         RelayPeerRequest::InstallProviderAccountCopy { .. } => "install_provider_account_copy",
         RelayPeerRequest::EnsureRemoteProviderAccount { .. } => "ensure_remote_provider_account",
         RelayPeerRequest::CheckRemoteMcpAvailability { .. } => "check_remote_mcp_availability",
@@ -268,6 +273,9 @@ fn browser_operation(command: &RoomBrowserControllerCommand) -> &'static str {
         RoomBrowserControllerCommand::Reconcile { .. } => "reconcile",
         RoomBrowserControllerCommand::Artifact { .. } => "artifact",
         RoomBrowserControllerCommand::Snapshot { .. } => "snapshot",
+        RoomBrowserControllerCommand::PageDisplay { .. } => "page_display",
+        RoomBrowserControllerCommand::PopupRegion { .. } => "popup_region",
+        RoomBrowserControllerCommand::ReleasePopupRegion { .. } => "release_popup_region",
         RoomBrowserControllerCommand::Tab { .. } => "tab",
         RoomBrowserControllerCommand::History { .. } => "history",
         RoomBrowserControllerCommand::Navigate { .. } => "navigate",

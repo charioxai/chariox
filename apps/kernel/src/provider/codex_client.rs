@@ -1134,6 +1134,14 @@ mod tests {
                     },
                 )),
                 usage: ProviderRunTokenUsage {
+                    accounting: Some(crate::usage_accounting::Usage {
+                        input: Some(40000),
+                        cached_input: Some(12000),
+                        output: Some(2100),
+                        reasoning: Some(800),
+                        ..Default::default()
+                    }),
+                    turn_accounting: None,
                     total_tokens: Some(42100),
                     last_tokens: Some(8900),
                     context_tokens: Some(8900),
@@ -1168,6 +1176,8 @@ mod tests {
                 turn_id: "turn-2".to_string(),
                 counters: None,
                 usage: ProviderRunTokenUsage {
+                    accounting: None,
+                    turn_accounting: None,
                     total_tokens: Some(36_000_000),
                     last_tokens: Some(36_000_000),
                     context_tokens: None,

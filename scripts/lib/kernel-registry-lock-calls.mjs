@@ -36,7 +36,8 @@ export const registryLockCalls = [
   { call: 'observe', form: 'method', receiver: 'permit', defined: launch, via: 'samples_for_key(' },
   { call: 'release_exited_process_jobs', form: 'method', defined: ptyManager, via: 'release(' },
   { call: 'remove_process_with_reaps', form: 'method', defined: ptyManager, via: 'unbind_key(' },
-  { call: 'remove_process', form: 'method', defined: ptyManager, via: 'remove_process_with_reaps(' },
+  { call: 'remove_process', form: 'method', defined: ptyManager, via: 'remove_process_by_key(' },
+  { call: 'remove_process_by_key', form: 'method', defined: ptyManager, via: 'unbind_key(' },
   { call: 'remove_provider_pty_process', form: 'function', defined: providerProcesses, via: 'remove_process_with_reaps(' },
   { call: 'remove_run_with_reaps', form: 'method', defined: providerProcesses, via: 'remove_provider_pty_process(' },
   // Two types define `remove_run`: the adapter reaches the helper directly, the tracker through `remove_run_with_reaps`; every definition must take one of them.
@@ -55,17 +56,42 @@ const spansOf = (code, pattern) => [...code.matchAll(pattern)]
 
 // Code that runs on a runtime (async) thread: async fn bodies, async blocks, and the closure given to
 // `with_app_side_effect`, which runs inline under the async app lock. The closure given to `spawn_blocking`,
-// `block_in_place`, `with_app_side_effect_blocking` or a new thread runs on a blocking thread, where the wait is
-// safe. The innermost span wins.
+// `block_in_place`, `with_app_side_effect_blocking` or a new thread runs on a blocking thread, where the wait is safe;
+// so does the body of the attempt closure given to `retry_process_retirement` (each attempt runs through
+// `with_app_side_effect_blocking`; checked below), but not the setup an argument block runs before returning it.
+// The innermost span wins.
+const retryDefined = 'apps/kernel/src/runtime/state/local_prompt_dispatch_runtime.rs'
 function runtimeSpans(code) {
   const runtime = [
     ...spansOf(code, /\basync\s+fn\s+\w+\b[^{;]*\{/g),
     ...spansOf(code, /\basync\s+(?:move\s+)?\{/g),
     ...spansOf(code, /\bwith_app_side_effect\s*\(/g),
   ].map(span => ({ span, runtime: true }))
-  const blocking = spansOf(code, /\b(?:spawn_blocking|block_in_place|with_app_side_effect_blocking|thread::spawn)\s*\(/g)
-    .map(span => ({ span, runtime: false }))
+  const blocking = [
+    ...spansOf(code, /\b(?:spawn_blocking|block_in_place|with_app_side_effect_blocking|thread::spawn)\s*\(/g),
+    ...retryAttemptSpans(code),
+  ].map(span => ({ span, runtime: false }))
   return [...runtime, ...blocking]
+}
+
+// The attempt closure's body: the argument itself, or the expression an argument block ends with.
+function retryAttemptSpans(code) {
+  const spans = []
+  for (const [open, end] of spansOf(code, /\bretry_process_retirement\s*\(/g)) {
+    let from = open + 1
+    const block = code.slice(from, end).search(/\S/) + from
+    if (code[block] === '{') {
+      from = block + 1
+      for (let i = from, depth = 0; i < closing(code, block); i++) {
+        if ('({['.includes(code[i])) depth++
+        else if (')}]'.includes(code[i])) depth--
+        else if (code[i] === ';' && depth === 0) from = i + 1
+      }
+    }
+    const head = code.slice(from, end).match(/^\s*(?:move\s+)?\|[^|]*\|/)
+    if (head) spans.push([from + head[0].length - 1, end])
+  }
+  return spans
 }
 
 function enclosingFn(code, at) {
@@ -98,6 +124,10 @@ export function registryLockOnRuntime(code, path, allowed) {
 // and the callers would pass silently.
 export function registryLockTable(code, path) {
   const hits = []
+  if (path === retryDefined) {
+    const at = code.search(/\bfn\s+retry_process_retirement\b[^{;]*\{/), open = code.indexOf('{', at)
+    if (at < 0 || !code.slice(open, closing(code, open)).includes('with_app_side_effect_blocking(')) hits.push({ path, line: 1, rule: '`retry_process_retirement` no longer runs its attempt through `with_app_side_effect_blocking`: update lib/kernel-registry-lock-calls.mjs' })
+  }
   for (const entry of registryLockCalls.filter(row => row.defined === path)) {
     const bodies = [...code.matchAll(new RegExp(`\\bfn\\s+${entry.call}\\b[^{;]*\\{`, 'g'))]
       .map(match => code.slice(match.index + match[0].length - 1, closing(code, match.index + match[0].length - 1)))

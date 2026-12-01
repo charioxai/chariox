@@ -160,6 +160,7 @@ fn detached_provider_launch_profile_persistence_failure_cleans_up_runtime() {
         agent_before_launch,
         "the failed durable profile write must restore the prior agent state",
     );
+    crate::test_support::finish_provider_retirements(&mut app);
     assert!(app
         .list_provider_processes(None)
         .expect("provider processes should list")

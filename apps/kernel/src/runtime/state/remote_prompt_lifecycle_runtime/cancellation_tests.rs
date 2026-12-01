@@ -647,9 +647,18 @@ async fn cancel_response_wait_keeps_home_app_lock_available(cancel_parent: Optio
         .await
         .expect("temporary relay should receive cancellation before timeout")
         .expect("fake relay should signal the cancellation request");
-    let app_lock = app.try_lock();
-    let app_lock_available = app_lock.is_ok();
-    drop(app_lock);
+    // Short holders (kernel maintenance, projections) may hold the lock for a moment. Held across
+    // the pending response, it stays taken: the probe ends well before the 2 s relay timeout.
+    let probe_until = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    let app_lock_available = loop {
+        if app.try_lock().is_ok() {
+            break true;
+        }
+        if tokio::time::Instant::now() >= probe_until {
+            break false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
     release_response_tx
         .send(())
         .expect("fake relay should still be holding the response");

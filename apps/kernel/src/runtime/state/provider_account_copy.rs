@@ -1,9 +1,12 @@
 //! Explicit account copy admission and the encrypted transport adapter.
-use super::runtime_vault_unlock_state::{expand_vault_path, vault_unlock_request_lock};
+use super::runtime_vault_unlock_state::{
+    expand_vault_path, vault_unlock_request_lock, VaultUnlockGuard,
+};
 use super::*;
 use crate::provider_account_copy::{
     failure, AccountCopyInstall, ProviderAccountCopyBinding, ProviderAccountCopyCredential,
-    ProviderAccountCopyReceipt, MAX_COPY_CREDENTIAL_BYTES, PROVIDER_ACCOUNT_COPY_CAPABILITY,
+    ProviderAccountCopyOutcome, ProviderAccountCopyReceipt, ProviderAccountCopyWait,
+    MAX_COPY_CREDENTIAL_BYTES, PROVIDER_ACCOUNT_COPY_CAPABILITY,
 };
 
 pub(super) fn unlocked(config: &crate::config::DaemonConfig) -> Result<(), DaemonError> {
@@ -40,12 +43,45 @@ pub(super) fn receiver_enrolled(
     kernel || machine_enrolled
 }
 
+#[derive(Clone, Copy)]
+enum CopyCompletion {
+    Installed,
+    MayWait,
+}
+
 impl KernelRuntimeState {
+    /// Internal admission callers need a completed install, never a pending copy.
     pub(crate) async fn copy_provider_account_to_kernel(
         &self,
         caller: &str,
         request: crate::local::CopyProviderAccountToKernelRequest,
     ) -> Result<ProviderAccountCopyReceipt, DaemonError> {
+        match self
+            .copy_account(caller, request, CopyCompletion::Installed)
+            .await?
+        {
+            ProviderAccountCopyOutcome::Installed(receipt) => Ok(receipt),
+            ProviderAccountCopyOutcome::Waiting(_) => {
+                Err(failure("provider_account_copy_target_vault_locked"))
+            }
+        }
+    }
+
+    pub(crate) async fn begin_provider_account_copy_to_kernel(
+        &self,
+        caller: &str,
+        request: crate::local::CopyProviderAccountToKernelRequest,
+    ) -> Result<ProviderAccountCopyOutcome, DaemonError> {
+        self.copy_account(caller, request, CopyCompletion::MayWait)
+            .await
+    }
+
+    async fn copy_account(
+        &self,
+        caller: &str,
+        request: crate::local::CopyProviderAccountToKernelRequest,
+        completion: CopyCompletion,
+    ) -> Result<ProviderAccountCopyOutcome, DaemonError> {
         let config = self.config_snapshot().await;
         if caller != crate::session::DEFAULT_LOCAL_USER_ID
             && config
@@ -96,7 +132,7 @@ impl KernelRuntimeState {
             self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
                 .await;
             self.record_room_list_change();
-            return Ok(receipt);
+            return Ok(ProviderAccountCopyOutcome::Installed(receipt));
         }
         if binding.provider == "claude"
             && !crate::provider::provider_account_credential_uses_vault(
@@ -156,6 +192,25 @@ impl KernelRuntimeState {
         {
             return Err(failure("provider_account_copy_unauthorized"));
         }
+        use super::provider_account_copy_wait::AccountCopyReuse;
+        let reuse = match self.existing_account_copy(&owner, &binding) {
+            Err(error)
+                if !matches!(
+                    &error,
+                    DaemonError::ProviderAccountCopy {
+                        code: "provider_account_copy_cancelled",
+                        ..
+                    }
+                ) =>
+            {
+                return Err(error)
+            }
+            other => other,
+        };
+        if let Ok(AccountCopyReuse::Cached(ProviderAccountCopyOutcome::Installed(receipt))) = &reuse
+        {
+            return Ok(ProviderAccountCopyOutcome::Installed(receipt.clone()));
+        }
         if !peer
             .capabilities
             .iter()
@@ -176,11 +231,56 @@ impl KernelRuntimeState {
             RelayPeerRequest::Ping { value: "provider-account-copy".into() }, Duration::from_secs(10),
         ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
         if !matches!(probe, RelayPeerResponse::Pong { daemon_id, relay_peer_protocol_version: Some(version), .. }
-            if daemon_id == binding.target_kernel_id && version >= 215)
+            if daemon_id == binding.target_kernel_id && version == crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION)
         {
             return Err(failure("provider_account_copy_unsupported"));
         }
+        let read_receipt = {
+            let state = self.clone();
+            let original = config.clone();
+            let binding = binding.clone();
+            let key = peer.public_key.clone();
+            move || {
+                let state = state.clone();
+                let original = original.clone();
+                let binding = binding.clone();
+                let key = key.clone();
+                async move {
+                    state
+                        .read_copy_receipt_from_peer(&original, &binding, &key)
+                        .await
+                }
+            }
+        };
+        if let Some(receipt) = read_receipt().await? {
+            self.remember_committed_account_copy_receipt(&owner, &binding, &receipt)?;
+            return Ok(ProviderAccountCopyOutcome::Installed(receipt));
+        }
+        // Re-read the reservation after the network await. A known reservation that
+        // expired or was collected cannot fall through to a fresh install.
+        let was_reserved = !matches!(&reuse, Ok(AccountCopyReuse::Fresh));
+        reuse?;
+        match self.existing_account_copy(&owner, &binding)? {
+            AccountCopyReuse::Cached(copy) => {
+                if matches!(
+                    (&completion, &copy),
+                    (
+                        CopyCompletion::Installed,
+                        ProviderAccountCopyOutcome::Waiting(_)
+                    )
+                ) {
+                    return Err(failure("provider_account_copy_target_vault_locked"));
+                }
+                return Ok(copy);
+            }
+            AccountCopyReuse::Retry => {}
+            AccountCopyReuse::Fresh if was_reserved => {
+                return Err(failure("provider_account_copy_cancelled"))
+            }
+            AccountCopyReuse::Fresh => {}
+        }
         let credential = {
+            let owner = owner.clone();
             let _unlock = vault_unlock_request_lock(&expand_vault_path(
                 &config.user_config.credential_vault.path,
             ))
@@ -203,57 +303,93 @@ impl KernelRuntimeState {
             .await
             .map_err(|_| failure("provider_account_copy_install_failed"))??
         };
-        let response = crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
-            &config, &self.owned.relay_state,
-            ClientTarget { daemon_id: Some(peer.kernel_id), daemon_alias: None }, &peer.public_key,
-            RelayPeerRequest::InstallProviderAccountCopy { binding: binding.clone(), credential },
-            Duration::from_secs(90),
-        ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
-        match response {
+        let target_label = peer
+            .kernel_alias
+            .or(peer.relay_alias)
+            .unwrap_or_else(|| peer.kernel_id.clone());
+        let send_copy = {
+            let state = self.clone();
+            let binding = binding.clone();
+            move |resume_after_unlock| {
+                let state = state.clone();
+                let config = config.clone();
+                let public_key = peer.public_key.clone();
+                let binding = binding.clone();
+                let credential = credential.clone();
+                async move {
+                    if resume_after_unlock {
+                        let current = state.config_snapshot().await;
+                        if current.relay_public_key != config.relay_public_key
+                            || current
+                                .cloud_relay
+                                .as_ref()
+                                .map(|p| (&p.user_id, &p.realm_id))
+                                != config
+                                    .cloud_relay
+                                    .as_ref()
+                                    .map(|p| (&p.user_id, &p.realm_id))
+                        {
+                            return Err(failure("provider_account_copy_unauthorized"));
+                        }
+                        crate::managed_context::owner_authority::authorize_account_copy_peer(
+                            &current, &binding,
+                        )
+                        .await?;
+                    }
+                    crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
+                        &config, &state.owned.relay_state,
+                        ClientTarget { daemon_id: Some(binding.target_kernel_id.clone()), daemon_alias: None }, &public_key,
+                        RelayPeerRequest::InstallProviderAccountCopy { binding, credential, resume_after_unlock },
+                        Duration::from_secs(90),
+                    ).await.map_err(|_| failure("provider_account_copy_unavailable"))
+                }
+            }
+        };
+        let result = match send_copy(false).await? {
             RelayPeerResponse::ProviderAccountCopyInstalled { receipt }
                 if receipt == ProviderAccountCopyReceipt::installed(&binding) =>
             {
-                Ok(receipt)
+                Ok(ProviderAccountCopyOutcome::Installed(receipt))
+            }
+            RelayPeerResponse::ProviderAccountCopyTargetVaultLocked { expires_at_ms } => {
+                if matches!(completion, CopyCompletion::Installed) {
+                    Err(failure("provider_account_copy_target_vault_locked"))
+                } else {
+                    let wait = ProviderAccountCopyWait {
+                        operation_id: binding.operation_id.clone(),
+                        source_kernel_id: binding.source_kernel_id.clone(),
+                        target_kernel_id: binding.target_kernel_id.clone(),
+                        target_label,
+                        expires_at_ms,
+                    };
+                    let result = self.wait_for_account_copy(
+                        owner.clone(),
+                        binding.clone(),
+                        wait,
+                        move || send_copy(true),
+                        read_receipt,
+                    );
+                    self.notify_account_copy_progress();
+                    result
+                }
             }
             RelayPeerResponse::ProviderAccountCopyFailed { code } => {
-                Err(failure(match code.as_str() {
-                    "provider_account_copy_unauthorized" => "provider_account_copy_unauthorized",
-                    // The target answered, so the Vault that is closed is the receiving one.
-                    "provider_account_copy_vault_locked" => {
-                        "provider_account_copy_target_vault_locked"
-                    }
-                    "provider_account_copy_vault_unreadable" => {
-                        "provider_account_copy_target_vault_unreadable"
-                    }
-                    "provider_account_copy_credential_unreadable" => {
-                        "provider_account_copy_target_credential_unreadable"
-                    }
-                    "provider_account_copy_cli_missing" => "provider_account_copy_cli_missing",
-                    "provider_account_copy_replace_differs" => {
-                        "provider_account_copy_replace_differs"
-                    }
-                    "provider_account_copy_conflict" => "provider_account_copy_conflict",
-                    "provider_account_copy_rejected" => "provider_account_copy_rejected",
-                    "provider_account_copy_verification_failed" => {
-                        "provider_account_copy_verification_failed"
-                    }
-                    _ => "provider_account_copy_install_failed",
-                }))
+                Err(install_peer_failure(&code))
             }
             _ => Err(failure("provider_account_copy_unsupported")),
-        }
+        };
+        self.remember_account_copy_retry(&owner, &binding, &result);
+        result
     }
 
-    pub(crate) async fn install_provider_account_copy(
-        &self,
+    fn admitted_copy_receiver_owner(
+        config: &crate::config::DaemonConfig,
         source_kernel: &str,
         source_key: &str,
         identity: &chariox_relay::protocol::RelayCallerIdentity,
-        binding: ProviderAccountCopyBinding,
-        credential: ProviderAccountCopyCredential,
-    ) -> Result<ProviderAccountCopyReceipt, DaemonError> {
+        binding: &ProviderAccountCopyBinding,
+    ) -> Result<String, DaemonError> {
         binding.validate()?;
-        let config = self.config_snapshot().await;
         let profile = config
             .cloud_relay
             .as_ref()
@@ -276,21 +412,182 @@ impl KernelRuntimeState {
         {
             return Err(failure("provider_account_copy_unauthorized"));
         }
+        Ok(profile.user_id.clone())
+    }
+
+    pub(crate) async fn read_provider_account_copy_receipt(
+        &self,
+        source_kernel: &str,
+        source_key: &str,
+        identity: &chariox_relay::protocol::RelayCallerIdentity,
+        binding: ProviderAccountCopyBinding,
+    ) -> Result<RelayPeerResponse, DaemonError> {
+        let config = self.config_snapshot().await;
+        let enrolled_owner = Self::admitted_copy_receiver_owner(
+            &config,
+            source_kernel,
+            source_key,
+            identity,
+            &binding,
+        )?;
+        let owner = self.provider_account_authority_owner_user_id(&enrolled_owner);
+        self.check_account_copy_receipt_binding(&owner, &binding)?;
+        let receipt = self
+            .provider_account_profile_registry()
+            .committed_account_copy_receipt(&owner, &binding, None)?;
+        Ok(RelayPeerResponse::ProviderAccountCopyReceiptRead { receipt })
+    }
+
+    async fn authorize_copy_receipt_source(
+        &self,
+        original: &crate::config::DaemonConfig,
+        binding: &ProviderAccountCopyBinding,
+        target_key: &str,
+    ) -> Result<(), DaemonError> {
+        let same_source = |current: &crate::config::DaemonConfig| {
+            current.daemon_id == original.daemon_id
+                && current.host_machine_id == original.host_machine_id
+                && current.relay_public_key == original.relay_public_key
+                && current.cloud_relay.as_ref().map(|p| {
+                    (
+                        &p.user_id,
+                        &p.realm_id,
+                        &p.machine_id,
+                        &p.kernel_id,
+                        &p.kernel_public_key_thumbprint,
+                    )
+                }) == original.cloud_relay.as_ref().map(|p| {
+                    (
+                        &p.user_id,
+                        &p.realm_id,
+                        &p.machine_id,
+                        &p.kernel_id,
+                        &p.kernel_public_key_thumbprint,
+                    )
+                })
+        };
+        let current = self.config_snapshot().await;
+        if !same_source(&current) {
+            return Err(failure("provider_account_copy_unauthorized"));
+        }
+        let peer =
+            crate::managed_context::owner_authority::authorize_account_copy_peer(&current, binding)
+                .await?;
+        // The directory lookup awaits: recheck enrollment identity before accepting it.
+        let rechecked = self.config_snapshot().await;
+        if !same_source(&rechecked) || peer.relay_public_key != target_key {
+            return Err(failure("provider_account_copy_unauthorized"));
+        }
+        Ok(())
+    }
+
+    async fn read_copy_receipt_from_peer(
+        &self,
+        config: &crate::config::DaemonConfig,
+        binding: &ProviderAccountCopyBinding,
+        target_key: &str,
+    ) -> Result<Option<ProviderAccountCopyReceipt>, DaemonError> {
+        self.authorize_copy_receipt_source(config, binding, target_key)
+            .await?;
+        let response = crate::transport::relay_client::send_peer_request_to_known_kernel_via_relay_with_timeout(
+            config, &self.owned.relay_state,
+            ClientTarget { daemon_id: Some(binding.target_kernel_id.clone()), daemon_alias: None },
+            target_key, RelayPeerRequest::ReadProviderAccountCopyReceipt { binding: binding.clone() },
+            Duration::from_secs(10),
+        ).await.map_err(|_| failure("provider_account_copy_unavailable"))?;
+        self.authorize_copy_receipt_source(config, binding, target_key)
+            .await?;
+        match response {
+            RelayPeerResponse::ProviderAccountCopyReceiptRead { receipt }
+                if receipt
+                    .as_ref()
+                    .is_none_or(|r| r == &ProviderAccountCopyReceipt::installed(binding)) =>
+            {
+                Ok(receipt)
+            }
+            RelayPeerResponse::ProviderAccountCopyFailed { code } => {
+                Err(install_peer_failure(&code))
+            }
+            _ => Err(failure("provider_account_copy_unsupported")),
+        }
+    }
+
+    pub(crate) async fn install_provider_account_copy(
+        &self,
+        source_kernel: &str,
+        source_key: &str,
+        identity: &chariox_relay::protocol::RelayCallerIdentity,
+        binding: ProviderAccountCopyBinding,
+        credential: ProviderAccountCopyCredential,
+        resume_after_unlock: bool,
+    ) -> Result<RelayPeerResponse, DaemonError> {
+        let config = self.config_snapshot().await;
+        let enrolled_owner = Self::admitted_copy_receiver_owner(
+            &config,
+            source_kernel,
+            source_key,
+            identity,
+            &binding,
+        )?;
         if credential.value().is_empty() || credential.value().len() > MAX_COPY_CREDENTIAL_BYTES {
             return Err(failure("invalid_request"));
         }
-        let owner = self.provider_account_authority_owner_user_id(&profile.user_id);
+        let owner = self.provider_account_authority_owner_user_id(&enrolled_owner);
         let profiles = self.provider_account_profile_registry().clone();
-        let unlock = vault_unlock_request_lock(&expand_vault_path(
-            &config.user_config.credential_vault.path,
-        ))
-        .lock_owned()
-        .await;
+        let vault_path = expand_vault_path(&config.user_config.credential_vault.path);
+        let unlock = vault_unlock_request_lock(&vault_path).lock_owned().await;
+        self.check_account_copy_receipt_binding(&owner, &binding)?;
+        if let Some(receipt) =
+            profiles.committed_account_copy_receipt(&owner, &binding, Some(&credential))?
+        {
+            return Ok(RelayPeerResponse::ProviderAccountCopyInstalled { receipt });
+        }
         // An OpenCode login lives only in its native store: its copy neither needs
         // nor changes the Vault.
         let uses_vault = binding.provider != "opencode";
+        let lease = if uses_vault {
+            let encrypted = config.user_config.credential_vault.backend
+                == crate::config::CredentialVaultBackend::CharioxEncrypted;
+            let locked = match unlocked(&config) {
+                Ok(()) => {
+                    encrypted
+                        && crate::secret::chariox_vault_held_for_another(&vault_path, None)
+                            .map_err(|_| failure("provider_account_copy_vault_unreadable"))?
+                }
+                Err(DaemonError::ProviderAccountCopy {
+                    code: "provider_account_copy_vault_locked",
+                    ..
+                }) => true,
+                Err(error) => return Err(error),
+            };
+            if let Some(expires_at_ms) = self
+                .account_copy_unlock_gate(&enrolled_owner, &binding, locked, resume_after_unlock)
+                .await?
+            {
+                return Ok(RelayPeerResponse::ProviderAccountCopyTargetVaultLocked {
+                    expires_at_ms,
+                });
+            }
+            if encrypted {
+                VaultUnlockGuard::for_existing_unlock(
+                    vault_path,
+                    &format!("account-copy:{}", binding.operation_id),
+                )
+                .map_err(|_| failure("provider_account_copy_vault_unreadable"))?
+                .ok_or_else(|| failure("provider_account_copy_vault_locked"))?
+            } else {
+                VaultUnlockGuard::not_required()
+            }
+        } else {
+            VaultUnlockGuard::not_required()
+        };
+        if uses_vault {
+            self.claim_account_copy_unlock(&binding, resume_after_unlock)
+                .await?;
+        }
         let result = tokio::task::spawn_blocking(move || {
             let _unlock = unlock;
+            let _lease = lease;
             if uses_vault {
                 unlocked(&config)?;
             }
@@ -309,6 +606,7 @@ impl KernelRuntimeState {
                 }
                 return Ok(installed);
             }
+
             // "Ask every time": the owner's unlock covered this one copy.
             let vault = &config.user_config.credential_vault;
             if vault.backend == crate::config::CredentialVaultBackend::CharioxEncrypted
@@ -322,7 +620,9 @@ impl KernelRuntimeState {
         .await
         .map_err(|_| failure("provider_account_copy_install_failed"))?;
         let receipt = match result? {
-            AccountCopyInstall::Replay(receipt) => return Ok(receipt),
+            AccountCopyInstall::Replay(receipt) => {
+                return Ok(RelayPeerResponse::ProviderAccountCopyInstalled { receipt })
+            }
             AccountCopyInstall::Fresh(receipt) => receipt,
         };
         self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
@@ -336,7 +636,22 @@ impl KernelRuntimeState {
             &receipt.account_profile,
         )?;
         self.notify_provider_account_sign_in(&profile, true).await?;
-        Ok(receipt)
+        Ok(RelayPeerResponse::ProviderAccountCopyInstalled { receipt })
+    }
+}
+
+pub(super) fn install_peer_failure(code: &str) -> DaemonError {
+    match code {
+        "provider_account_copy_vault_locked" => {
+            failure("provider_account_copy_target_vault_locked")
+        }
+        "provider_account_copy_vault_unreadable" => {
+            failure("provider_account_copy_target_vault_unreadable")
+        }
+        "provider_account_copy_credential_unreadable" => {
+            failure("provider_account_copy_target_credential_unreadable")
+        }
+        _ => super::provider_account_copy_offer::copy_peer_failure(code),
     }
 }
 

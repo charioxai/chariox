@@ -33,7 +33,7 @@ const FILLER_SETTLE: Duration = Duration::from_secs(2);
 /// Miguel 11-24: 5 s to full. A volume that its free space says is within this many seconds
 /// of full at the rate it is losing room is short of room now, whatever its floor: a
 /// runaway copy fills gigabytes in seconds (docs/PROCESS_RESOURCES.md).
-const FILL_HORIZON_SECONDS: u64 = 5;
+pub(super) const FILL_HORIZON_SECONDS: u64 = 5;
 /// Miguel 11-24: 128 MiB/s. An agent command writing this fast is a runaway (the memory
 /// runaway rate): within the fill horizon the fastest of them is stopped, and no slower
 /// writer is.
@@ -138,6 +138,11 @@ pub(super) struct Entry {
     /// the wait, and these lines are what the command, its agent and its pane
     /// are told in place of the generic wait lines.
     pub exhaustion: Option<ExhaustionNote>,
+    /// The system's count of OS out-of-memory kills when it arrived. When the
+    /// count has grown by the time it ends, the OS may have killed it: the
+    /// peak it reached is where it was cut off, not a size to start it from.
+    /// `None` when unknown (arrived before a hot reload, or not Linux).
+    os_oom_kills: Option<u64>,
 }
 
 /// What an exhaustion pause tells, now and when it ends.
@@ -159,6 +164,14 @@ pub(super) struct Filling {
     pub full_in: Option<u64>,
 }
 impl Entry {
+    /// The OS's out-of-memory killer killed something since this run began, so
+    /// the peak it reached may be where it was cut off, not what it needs.
+    fn os_may_have_cut_it_off(&self) -> bool {
+        self.os_oom_kills
+            .zip(os_oom_kills())
+            .is_some_and(|(arrived, now)| now > arrived)
+    }
+
     /// It waits from now on, for the reason `wait` names.
     fn wait_for(&mut self, wait: Wait) {
         if self.wait.is_none() {
@@ -708,6 +721,22 @@ impl Ledger {
                 }
                 continue;
             };
+            // Row 541 (2026-11-26): the OS killed a 72.9 GB run, and the next run
+            // was started because that peak "fitted". A peak the OS cut off is
+            // a lower bound; the next run starts unknown, and only a pause or
+            // the runaway horizon can stop its growth.
+            if entry.os_may_have_cut_it_off() {
+                if heavy {
+                    entry.decision(
+                        pid,
+                        "forgot",
+                        WaitReason::Memory,
+                        "it ended while the system was killing processes for lack of memory, so the peak it reached is not a size to start it from",
+                        serde_json::json!({"peak_bytes": entry.peak.memory}),
+                    );
+                }
+                continue;
+            }
             let kept = self.peaks.record(
                 &seen.key,
                 Peak {
@@ -779,6 +808,7 @@ impl Ledger {
                         vacant.insert(Entry {
                             arrived: self.arrivals,
                             holdable,
+                            os_oom_kills: os_oom_kills(),
                             ..Entry::default()
                         })
                     }
@@ -798,16 +828,18 @@ impl Ledger {
                         && inspect(seen.pid).is_err()
                 })
             {
-                let kept = entry.seen.as_ref().is_some_and(|seen| {
-                    self.peaks.record(
-                        &seen.key,
-                        Peak {
-                            exact: seen.exact,
-                            ..entry.peak.clone()
-                        },
-                        light,
-                    )
-                });
+                let cut_off = entry.os_may_have_cut_it_off();
+                let kept = !cut_off
+                    && entry.seen.as_ref().is_some_and(|seen| {
+                        self.peaks.record(
+                            &seen.key,
+                            Peak {
+                                exact: seen.exact,
+                                ..entry.peak.clone()
+                            },
+                            light,
+                        )
+                    });
                 if entry.peak.memory >= light {
                     entry.decision(
                         command.pid,
@@ -815,6 +847,8 @@ impl Ledger {
                         WaitReason::Memory,
                         if kept {
                             "its run ended at the shell's prompt; its peak is kept, so the next run waits when the pool cannot fit it"
+                        } else if cut_off {
+                            "its run ended at the shell's prompt while the system was killing processes for lack of memory, so the peak it reached is not a size to start it from"
                         } else {
                             "its run ended at the shell's prompt; its peak was not kept"
                         },
@@ -825,6 +859,7 @@ impl Ledger {
                 *entry = Entry {
                     arrived: self.arrivals,
                     holdable: entry.holdable,
+                    os_oom_kills: os_oom_kills(),
                     ..Entry::default()
                 };
             }
@@ -969,6 +1004,7 @@ impl Ledger {
             return None;
         }
         let lost = self.free_loss(members, room);
+        // Free-space loss identifies pressure, never an unobserved writer.
         let writers = writers(members);
         let mut chosen: Option<((bool, u64), &Writer, Filling)> = None;
         for writer in &writers {
@@ -979,7 +1015,7 @@ impl Ledger {
                 continue;
             };
             // The rate the volume is really being filled at: what its free space lost.
-            let observed = lost.get(&writer.volume).copied().unwrap_or_default();
+            let observed = lost.get(&writer.volume).map_or(0, |(rate, _)| *rate);
             let below = disk.free < disk.floor / 2;
             let near_full =
                 observed > 0 && disk.free < observed.saturating_mul(FILL_HORIZON_SECONDS);
@@ -1028,9 +1064,9 @@ impl Ledger {
         &mut self,
         members: &[Arc<Mutex<Observation>>],
         room: &Room,
-    ) -> BTreeMap<u64, u64> {
+    ) -> BTreeMap<u64, (u64, PathBuf)> {
         let now = Instant::now();
-        let mut seen = BTreeMap::<u64, u64>::new();
+        let mut seen = BTreeMap::<u64, (u64, PathBuf)>::new();
         for member in members {
             let observation = member.lock().unwrap_or_else(|e| e.into_inner());
             for output in observation.disk_writes.values().flatten() {
@@ -1040,7 +1076,7 @@ impl Ledger {
                 if let Some(disk) =
                     disk_room(room.volume, &output.path).filter(|disk| disk.id == output.id)
                 {
-                    seen.insert(output.id, disk.free);
+                    seen.insert(output.id, (disk.free, output.path.clone()));
                 }
             }
             // The volume each command works in is watched from the moment the command is
@@ -1051,13 +1087,14 @@ impl Ledger {
                 .filter_map(|entry| entry.seen.as_ref()?.cwd.as_deref())
             {
                 if let Some(disk) = disk_room(room.volume, cwd) {
-                    seen.entry(disk.id).or_insert(disk.free);
+                    seen.entry(disk.id)
+                        .or_insert_with(|| (disk.free, cwd.to_path_buf()));
                 }
             }
         }
         self.free_seen.retain(|id, _| seen.contains_key(id));
         let mut lost = BTreeMap::new();
-        for (id, free) in seen {
+        for (id, (free, path)) in seen {
             let history = self.free_seen.entry(id).or_default();
             history.push_back((now, free));
             while history
@@ -1075,7 +1112,7 @@ impl Ledger {
             } else {
                 0
             };
-            lost.insert(id, rate);
+            lost.insert(id, (rate, path));
         }
         lost
     }
@@ -1828,6 +1865,34 @@ fn number(
             };
         }
     }
+}
+
+/// How many processes the OS's out-of-memory killer has killed so far
+/// (`oom_kill` of `/proc/vmstat`).
+#[cfg(all(target_os = "linux", not(test)))]
+fn os_oom_kills() -> Option<u64> {
+    std::fs::read_to_string("/proc/vmstat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+#[cfg(all(not(target_os = "linux"), not(test)))]
+fn os_oom_kills() -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_OS_OOM_KILLS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn os_oom_kills() -> Option<u64> {
+    TEST_OS_OOM_KILLS.with(std::cell::Cell::get)
 }
 
 pub(super) fn light(ceiling: u64) -> u64 {

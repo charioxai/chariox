@@ -101,14 +101,18 @@ async fn running_step(label: &str) -> Step {
         .launch_provider(
             crate::provider::LaunchProviderRequest::new(
                 &room,
-                "dev-stub",
-                "claude-code",
-                "default",
-                "sonnet",
+                agent.provider(),
+                agent.provider(),
+                agent.provider_account_profile(),
+                agent.model().unwrap_or("default"),
             )
             .with_agent_id(&agent_id),
         )
         .expect("the stub run launches");
+    let provider_run = app
+        .providers()
+        .enable_workflow_tools(provider_run.id())
+        .unwrap();
     app.update_provider_run_projection(provider_run);
     let prompt = crate::session::PromptQueueItem::new(
         format!("workflow-step:{run_id}:{node_run}"),
@@ -186,7 +190,16 @@ async fn resume_sends_a_stalled_workflow_step_again_inside_its_run() {
         .expect("a stalled workflow step resumes");
 
     let after = step.prompts();
-    assert!(!after.is_empty(), "the step runs again");
+    assert!(
+        after.len() == 1,
+        "exactly one retry of the step runs: {:?}",
+        step.runtime
+            .owned
+            .session_store
+            .read()
+            .resolve_workflow_run_ref(&step.room, &step.run)
+            .unwrap()
+    );
     assert!(
         after.iter().all(|prompt| prompt.id() != original.id()
             && prompt.workflow_run_id() == Some(step.run.as_str())

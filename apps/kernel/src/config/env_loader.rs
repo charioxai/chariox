@@ -100,6 +100,8 @@ impl DaemonConfig {
             ),
             user_config_path,
             user_config,
+            #[cfg(all(test, unix))]
+            test_no_ask_directory_sync_error: false,
             publication_control_state_root: env::var_os("CHARIOX_PUBLICATION_CONTROL_STATE_DIR")
                 .map(PathBuf::from),
             // Clients discover the retained endpoint identity in the kernel registry,

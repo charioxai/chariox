@@ -1065,6 +1065,20 @@ impl KernelRuntimeState {
                 Ok((_, process_key)) => self
                     .owned
                     .remove_provider_process_tracking_for_run(&provider_run_id, process_key),
+                Err(error) if crate::pty::cleanup_retained_for_retry(&error) => {
+                    let state = self.clone();
+                    tokio::spawn(async move {
+                        if let Ok((_, process_key)) = state
+                            .finish_provider_process_retirement(&provider_run_id)
+                            .await
+                        {
+                            state.owned.remove_provider_process_tracking_for_run(
+                                &provider_run_id,
+                                process_key,
+                            );
+                        }
+                    });
+                }
                 Err(error) => crate::logging::error_with_fields(
                     "daemon.provider_process_gc",
                     "failed to remove provider process for destroyed agent",
@@ -1110,9 +1124,7 @@ impl KernelRuntimeState {
         let notification_availability = self.sync_agent_notification_trigger_availability();
         for provider_run_id in terminated_run_ids {
             let (_, process_key) = self
-                .with_app_side_effect(|app| {
-                    crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&provider_run_id)
-                })
+                .finish_provider_process_retirement(&provider_run_id)
                 .await
                 .unwrap_or((false, None));
             owned.remove_provider_process_tracking_for_run(&provider_run_id, process_key);
@@ -1194,9 +1206,7 @@ impl KernelRuntimeState {
         }
         for provider_run_id in terminated_run_ids {
             let (_, process_key) = self
-                .with_app_side_effect(|app| {
-                    crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&provider_run_id)
-                })
+                .finish_provider_process_retirement(&provider_run_id)
                 .await
                 .unwrap_or((false, None));
             owned.remove_provider_process_tracking_for_run(&provider_run_id, process_key);

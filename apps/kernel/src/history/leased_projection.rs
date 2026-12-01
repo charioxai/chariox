@@ -19,6 +19,36 @@ pub(crate) struct LeasedProjectionCursor {
     pub(crate) output_prompt_key: Option<String>,
 }
 
+/// Durable Home retry identity, captured only while accepting an admitted completion.
+/// Relay credentials are deliberately absent; reconnects use the current same-lease binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingLeasedAccounting {
+    pub session_id: String,
+    pub agent_id: String,
+    pub home_prompt_id: String,
+    pub worker_kernel_id: String,
+    pub worker_machine_id: String,
+    pub execution_lease_id: String,
+    pub leased_agent_id: String,
+    pub provider_run_id: String,
+    pub provider: String,
+}
+impl PendingLeasedAccounting {
+    pub(crate) fn matches(
+        &self,
+        session: &str,
+        agent: &str,
+        binding: &crate::agent::RemoteAgentBinding,
+    ) -> bool {
+        self.session_id == session
+            && self.agent_id == agent
+            && self.worker_kernel_id == binding.worker_kernel_id
+            && self.worker_machine_id == binding.worker_machine_id
+            && self.execution_lease_id == binding.execution_lease_id
+            && self.leased_agent_id == binding.leased_agent_id
+    }
+}
+
 pub(crate) struct ProjectedHistoryKeys {
     pub(crate) event_id: String,
     pub(crate) stream_key: Option<String>,
@@ -102,6 +132,13 @@ pub(super) fn migrate(connection: &mut rusqlite::Connection) -> Result<(), Daemo
          CREATE TABLE IF NOT EXISTS leased_projection_pending_keys (key TEXT PRIMARY KEY, projection_id TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS leased_projection_tools (stream_key TEXT PRIMARY KEY, projection_id TEXT NOT NULL, state_json TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS remote_projection_acknowledgements (delivery_key TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS pending_leased_accounting (
+             session_id TEXT NOT NULL, agent_id TEXT NOT NULL, home_prompt_id TEXT NOT NULL,
+             worker_kernel_id TEXT NOT NULL, worker_machine_id TEXT NOT NULL,
+             execution_lease_id TEXT NOT NULL, leased_agent_id TEXT NOT NULL, provider_run_id TEXT NOT NULL,
+             retry_json TEXT NOT NULL,
+             PRIMARY KEY(session_id, agent_id, home_prompt_id, worker_kernel_id, worker_machine_id, execution_lease_id, leased_agent_id, provider_run_id));
+         CREATE INDEX IF NOT EXISTS idx_pending_leased_accounting_target ON pending_leased_accounting(session_id, agent_id, worker_kernel_id, worker_machine_id, execution_lease_id, leased_agent_id);
          DROP TRIGGER IF EXISTS history_projection_prune;
          CREATE TRIGGER history_projection_prune BEFORE DELETE ON history_events BEGIN
              INSERT OR IGNORE INTO leased_projection_pending_keys
@@ -222,7 +259,119 @@ impl OperationalHistoryStore {
             .map_err(|e| operational_history_error("lookup leased projection key", e))
     }
 
-    /// The last projection sequence this home applied from a leased agent (0 when none).
+    /// Retain the exact admitted completion while its accounting is unavailable.
+    pub(crate) fn save_pending_leased_accounting(
+        &self,
+        pending: &PendingLeasedAccounting,
+    ) -> Result<(), DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let json = serde_json::to_string(pending)
+            .map_err(|e| operational_history_error("encode pending leased accounting", e))?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|e| operational_history_error("lock pending leased accounting", e))?;
+        connection.execute("INSERT INTO pending_leased_accounting VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT DO NOTHING",
+            params![pending.session_id,pending.agent_id,pending.home_prompt_id,pending.worker_kernel_id,pending.worker_machine_id,pending.execution_lease_id,pending.leased_agent_id,pending.provider_run_id,json])
+            .map_err(|e| operational_history_error("save pending leased accounting", e))?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_leased_accounting(
+        &self,
+        session: &str,
+        agent: &str,
+        binding: &crate::agent::RemoteAgentBinding,
+    ) -> Result<Vec<PendingLeasedAccounting>, DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let connection = self.lock_read_connection(Some(session))?;
+        let mut statement = connection.prepare("SELECT retry_json FROM pending_leased_accounting WHERE session_id=?1 AND agent_id=?2 AND worker_kernel_id=?3 AND worker_machine_id=?4 AND execution_lease_id=?5 AND leased_agent_id=?6 ORDER BY rowid")
+            .map_err(|e| operational_history_error("read pending leased accounting", e))?;
+        let rows = statement
+            .query_map(
+                params![
+                    session,
+                    agent,
+                    binding.worker_kernel_id,
+                    binding.worker_machine_id,
+                    binding.execution_lease_id,
+                    binding.leased_agent_id
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|e| operational_history_error("query pending leased accounting", e))?;
+        rows.map(|row| {
+            let json =
+                row.map_err(|e| operational_history_error("read pending leased accounting", e))?;
+            let pending: PendingLeasedAccounting = serde_json::from_str(&json)
+                .map_err(|e| operational_history_error("decode pending leased accounting", e))?;
+            if !pending.matches(session, agent, binding) {
+                return Err(operational_history_error(
+                    "bind pending leased accounting",
+                    "foreign retry identity",
+                ));
+            }
+            Ok(pending)
+        })
+        .collect()
+    }
+
+    pub(crate) fn pending_leased_accounting_exact(
+        &self,
+        pending: &PendingLeasedAccounting,
+    ) -> Result<Option<PendingLeasedAccounting>, DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let connection = self.lock_read_connection(Some(&pending.session_id))?;
+        let json: Option<String> = connection.query_row(
+            "SELECT retry_json FROM pending_leased_accounting WHERE session_id=?1 AND agent_id=?2 AND home_prompt_id=?3 AND worker_kernel_id=?4 AND worker_machine_id=?5 AND execution_lease_id=?6 AND leased_agent_id=?7 AND provider_run_id=?8",
+            params![pending.session_id,pending.agent_id,pending.home_prompt_id,pending.worker_kernel_id,pending.worker_machine_id,pending.execution_lease_id,pending.leased_agent_id,pending.provider_run_id],
+            |row| row.get(0),
+        ).optional().map_err(|e| operational_history_error("read exact pending leased accounting", e))?;
+        json.map(|json| {
+            let current: PendingLeasedAccounting = serde_json::from_str(&json).map_err(|e| {
+                operational_history_error("decode exact pending leased accounting", e)
+            })?;
+            if current != *pending {
+                return Err(operational_history_error(
+                    "bind exact pending leased accounting",
+                    "retry payload differs from its exact identity",
+                ));
+            }
+            Ok(current)
+        })
+        .transpose()
+    }
+
+    pub(crate) fn remove_pending_leased_accounting(
+        &self,
+        pending: &PendingLeasedAccounting,
+    ) -> Result<(), DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|e| operational_history_error("lock pending leased accounting", e))?;
+        connection.execute("DELETE FROM pending_leased_accounting WHERE session_id=?1 AND agent_id=?2 AND home_prompt_id=?3 AND worker_kernel_id=?4 AND worker_machine_id=?5 AND execution_lease_id=?6 AND leased_agent_id=?7 AND provider_run_id=?8",
+            params![pending.session_id,pending.agent_id,pending.home_prompt_id,pending.worker_kernel_id,pending.worker_machine_id,pending.execution_lease_id,pending.leased_agent_id,pending.provider_run_id])
+            .map_err(|e| operational_history_error("remove pending leased accounting", e))?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_leased_accounting_agents(
+        &self,
+    ) -> Result<Vec<(String, String)>, DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let connection = self.lock_read_connection(None)?;
+        let mut statement = connection
+            .prepare("SELECT DISTINCT session_id,agent_id FROM pending_leased_accounting")
+            .map_err(|e| operational_history_error("list pending leased accounting", e))?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| operational_history_error("query pending leased accounting agents", e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| operational_history_error("read pending leased accounting agents", e))
+    }
+
     pub(crate) fn load_remote_projection_acknowledgement(
         &self,
         delivery_key: &str,
@@ -285,6 +434,12 @@ impl OperationalHistoryStore {
                 )
                 .map_err(|e| operational_history_error("delete leased projection state", e))?;
         }
+        transaction
+            .execute(
+                "DELETE FROM pending_leased_accounting WHERE session_id=?1 AND agent_id=?2",
+                params![session_id, agent_id],
+            )
+            .map_err(|e| operational_history_error("delete pending leased accounting", e))?;
         transaction
             .commit()
             .map_err(|e| operational_history_error("commit projection cleanup", e))

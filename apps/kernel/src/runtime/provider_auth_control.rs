@@ -167,7 +167,10 @@ async fn reconcile_running_terminal_provider_auth(
             .is_err()
         {
             let _ = runtime_state
-                .with_app_side_effect(|app| app.pty_mut().remove_process(&record.login_id))
+                .retry_process_retirement({
+                    let login_id = record.login_id.clone();
+                    move |app| app.pty_mut().remove_process(&login_id)
+                })
                 .await;
             runtime_state.provider_login_process_store().set_state(
                 owner_user_id,
@@ -267,7 +270,7 @@ async fn start_terminal_provider_auth(
         let owner = owner_user_id.to_string();
         let profile_id = profile.profile_id.clone();
         tokio::task::spawn_blocking(move || {
-            registry.discard_copied_login(&owner, "claude", &profile_id)
+            registry.discard_shared_login(&owner, "claude", &profile_id)
         })
         .await
         .map_err(|error| provider_auth_task_error("discard copied Claude login", error))??;
@@ -430,7 +433,10 @@ pub(crate) async fn execute_get_provider_login_status_request(
             }
         } else {
             let _ = runtime_state
-                .with_app_side_effect(|app| app.pty_mut().remove_process(&request.login_id))
+                .retry_process_retirement({
+                    let login_id = request.login_id.clone();
+                    move |app| app.pty_mut().remove_process(&login_id)
+                })
                 .await;
         }
         runtime_state.provider_login_process_store().append_note(
@@ -732,7 +738,10 @@ pub(crate) async fn execute_get_provider_login_status_request(
                 .await;
         }
         let _ = runtime_state
-            .with_app_side_effect(|app| app.pty_mut().remove_process(&request.login_id))
+            .retry_process_retirement({
+                let login_id = request.login_id.clone();
+                move |app| app.pty_mut().remove_process(&login_id)
+            })
             .await;
     }
     Ok(LocalDaemonResponse::ProviderLoginStatus { login: status })
@@ -938,7 +947,10 @@ pub(crate) async fn execute_cancel_provider_login_request(
         .await?;
     } else {
         let _ = runtime_state
-            .with_app_side_effect(|app| app.pty_mut().remove_process(&request.login_id))
+            .retry_process_retirement({
+                let login_id = request.login_id.clone();
+                move |app| app.pty_mut().remove_process(&login_id)
+            })
             .await?;
     }
     let login = runtime_state.provider_login_process_store().set_state(
@@ -1009,7 +1021,7 @@ pub(super) async fn execute_start_provider_login_with_overwrite(
     }
     let owner = owner_user_id.to_string();
     let session = tokio::task::spawn_blocking(move || {
-        if registry.discard_copied_login(&owner, "codex", &profile.profile_id)? {
+        if registry.discard_shared_login(&owner, "codex", &profile.profile_id)? {
             crate::provider::invalidate_codex_account_endpoint(&owner, &profile.profile_id);
         }
         let environment = registry.resolve_environment(&owner, "codex", &profile.profile_id)?;
@@ -1157,11 +1169,35 @@ pub(crate) async fn execute_logout_provider_request(
     }
     let config = runtime_state.config_snapshot().await;
     let response = tokio::task::spawn_blocking(move || {
-        let response = if registry.discard_copied_login(
+        let request = if profile.provider == "codex" {
+            LogoutProviderRequest {
+                account_profile: profile.profile_id.clone(),
+                ..request
+            }
+        } else {
+            request
+        };
+        let copy_logout_gate = registry.copy_logout_gate(
             &owner_user_id,
             &profile.provider,
             &profile.profile_id,
-        )? {
+            crate::account_profile::CopyLogoutRole::Logout,
+        )?;
+        let _copy_logout_guard = copy_logout_gate
+            .as_ref()
+            .map(|gate| gate.lock(&registry))
+            .transpose()?;
+        let local_only = !request.end_everywhere
+            && registry.discard_shared_login(
+                &owner_user_id,
+                &profile.provider,
+                &profile.profile_id,
+            )?;
+        #[cfg(test)]
+        if let Some(gate) = &copy_logout_gate {
+            gate.phase_for_test(crate::account_profile::CopyLogoutPhase::LogoutChoice);
+        }
+        let response = if local_only {
             if profile.provider == "codex" {
                 crate::provider::invalidate_codex_account_endpoint(
                     &owner_user_id,
@@ -1185,6 +1221,7 @@ pub(crate) async fn execute_logout_provider_request(
             LocalDaemonResponse::ProviderLoggedOut {
                 provider: profile.provider.clone(),
                 account_profile: profile.profile_id.clone(),
+                local_only: true,
             }
         } else {
             logout_provider_response(&registry, &owner_user_id, request)?

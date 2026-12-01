@@ -860,9 +860,7 @@ impl KernelRuntimeState {
     async fn remove_terminated_provider_processes(&self, terminated_run_ids: Vec<String>) {
         for provider_run_id in terminated_run_ids {
             let (_, process_key) = self
-                .with_app_side_effect(|app| {
-                    crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&provider_run_id)
-                })
+                .finish_provider_process_retirement(&provider_run_id)
                 .await
                 .unwrap_or((false, None));
             self.owned
@@ -1394,12 +1392,8 @@ impl KernelRuntimeState {
                 selections,
             )?;
             for provider_run_id in update.terminated_run_ids {
-                let run_to_remove = provider_run_id.clone();
                 let (_, process_key) = self
-                    .with_app_side_effect_blocking(move |app| {
-                        crate::app::ProviderLaunchProcessRuntime::new(app)
-                            .remove_run(&run_to_remove)
-                    })
+                    .finish_provider_process_retirement(&provider_run_id)
                     .await
                     .unwrap_or((false, None));
                 self.owned

@@ -57,6 +57,15 @@ export class RoomNativeAccessibility {
     surface.renderProcesses=async()=>{await this.prepare();if(this.surface!==surface)throw new UserDomainRefusal('stale_reference');const processes=await sliceProcesses();return {processes,browser_processes:processes.filter(p=>p.browser)}};
     return surface;
   }
+  async browserPageGeometry(page,viewport,browser,{signal}={}) {
+    const binding=await this.displayBinding(viewport,browser);
+    const processes=await sliceProcesses();
+    const result=await this.native.execute({op:'browser_page_geometry',processes,
+      browser_pid:page.browser_pid,window:page.window,css_width:page.css_width,css_height:page.css_height,dpr:page.dpr},binding.environment,signal);
+    await this.prepare();
+    if(signal?.aborted || this.surface!==binding)throw new UserDomainRefusal('stale_reference');
+    return result;
+  }
   async request(params,{signal}={}) {
     await this.prepare();
     if(!params || typeof params.observer!=='string' || !params.observer || params.observer.length>256 || !params.policy || params.policy.unknown)throw new UserDomainRefusal('not_granted');

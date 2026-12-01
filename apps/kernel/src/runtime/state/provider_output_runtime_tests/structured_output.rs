@@ -702,6 +702,8 @@ async fn assert_owned_output_pump_drains_pending_record_after_run_state_change(
         pending_recipient_attachment_ids: vec![attachment.id().to_string()],
         bytes: b"completed output".to_vec(),
         external_observation_metadata: None,
+        replaces: false,
+        continues_replacement: false,
     };
     let output_store = app.structured_output_record_store();
     output_store.append(run.id().to_string(), vec![expected.clone()]);
@@ -1715,7 +1717,7 @@ async fn pty_output_pump_batches_chunks_with_one_terminal_notification() {
     );
 
     let mut app = app.lock().await;
-    let _ = app.pty_mut().remove_process(run.id());
+    let _ = app.pty_mut().remove_process_retrying(run.id());
 }
 
 #[tokio::test]
@@ -1824,7 +1826,7 @@ async fn idle_claude_native_tui_projects_startup_terminal_without_history() {
         history_count,
         "transient terminal paint must stay out of semantic history"
     );
-    let _ = app.pty_mut().remove_process(run.id());
+    let _ = app.pty_mut().remove_process_retrying(run.id());
 }
 
 // MP-08 / MP-10 / MP-11: observed account usage is advisory, so a leased run's
@@ -2259,4 +2261,462 @@ async fn model_usage_write_failure_does_not_discard_a_claude_reply() {
             .is_none(),
         "the reply must settle the prompt"
     );
+}
+
+/// A Room of idle agents must not be read twice a second each: a run that holds no prompt is
+/// read again at the idle rate after an empty poll (its provider announces any output).
+#[tokio::test]
+async fn an_idle_run_is_polled_at_the_idle_rate_after_an_empty_poll() {
+    let worktree = crate::test_support::TestWorktree::new("structured-output-idle-poll");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "codex",
+        "codex",
+        "default",
+        "gpt-5.6-luna",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "provider-run-structured-idle-poll",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "test-codex-structured-idle-poll".to_string(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: Some("test-codex-runtime".to_string()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.sessions
+        .set_active_provider_run(session.id(), Some(run.id().to_string()))
+        .expect("active provider run should be set");
+    app.update_provider_run_projection(run.clone());
+    let output_store = app.structured_output_record_store();
+    output_store.mark_poll_enqueued(run.id(), None);
+    app.providers_mut()
+        .push_finished_structured_output_poll_for_test(run.id().to_string(), Ok(None));
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let before = crate::session::unix_epoch_ms();
+    runtime
+        .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+        .await
+        .expect("an empty poll should be settled");
+
+    let due = output_store
+        .poll_due_at_ms(run.id())
+        .expect("the live run stays scheduled");
+    assert!(
+        due >= before + crate::app::provider_output::STRUCTURED_OUTPUT_IDLE_POLL_BACKOFF_MS,
+        "an idle run was scheduled {} ms after its empty poll",
+        due.saturating_sub(before)
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_failure_survives_a_pending_publication_and_an_empty_followup() {
+    assert_received_output_survives_publication_deferral(PublicationDeferral::Terminal).await;
+}
+
+#[tokio::test]
+async fn cancellation_keeps_every_final_batch_after_the_first_publication_fails() {
+    assert_received_output_survives_publication_deferral(PublicationDeferral::FailedFirstWrite)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_cancel_captured_before_stop_cannot_take_the_cancellation_owner() {
+    assert_received_output_survives_publication_deferral(PublicationDeferral::CancelAfterCapture)
+        .await;
+}
+
+enum PublicationDeferral {
+    Terminal,
+    FailedFirstWrite,
+    CancelAfterCapture,
+}
+
+async fn assert_received_output_survives_publication_deferral(case: PublicationDeferral) {
+    let fail_first_write = matches!(case, PublicationDeferral::FailedFirstWrite);
+    let worktree = crate::test_support::TestWorktree::new("received-publication-deferral");
+    let mut app =
+        crate::test_support::bootstrap_authenticated_app(crate::DaemonConfig::for_tests()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    app.providers_mut().use_manual_output_polls_for_tests();
+    let agent = app
+        .agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "codex",
+            Some("default".into()),
+            None,
+            Some("default".into()),
+            Default::default(),
+        )
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "publication-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "codex",
+        "codex",
+        "default",
+        "default",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "publication-deferral-run",
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "publication-fixture".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: vec![],
+            pty_env: Default::default(),
+            pty_env_remove: vec![],
+            working_directory: None,
+            structured_endpoint: Some("test-codex-runtime".into()),
+        },
+    );
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.update_provider_run_projection(run.clone());
+    let prompt = crate::session::PromptQueueItem::new(
+        "publication-prompt",
+        attachment.id(),
+        agent.id(),
+        "finish the received result",
+        crate::session::PromptStatus::Queued,
+    );
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .unwrap()
+    else {
+        panic!("publication prompt should start immediately");
+    };
+    let prompt_id = prompt.id().to_string();
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        prompt_id.as_str(),
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run.id().into()),
+        None,
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    if matches!(case, PublicationDeferral::CancelAfterCapture) {
+        let probe = runtime.observe_provider_history_write_for_test(run.id());
+        struct ReleaseWrite(Arc<tokio::sync::Notify>);
+        impl Drop for ReleaseWrite {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _release = ReleaseWrite(probe.resume.clone());
+        app.lock()
+            .await
+            .prompt_owner_submit_prepared_prompt(
+                session.id(),
+                crate::session::PromptQueueItem::new(
+                    "cancel-successor",
+                    attachment.id(),
+                    agent.id(),
+                    "after physical Stop",
+                    crate::session::PromptStatus::Queued,
+                ),
+                false,
+            )
+            .unwrap();
+        runtime
+            .apply_owned_structured_output_batch(
+                session.id(),
+                run.id(),
+                vec![attachment.id().into()],
+                crate::provider::ProviderPromptSignalBatch {
+                    chunks: vec![crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                        merge_key: Some("before-cancel-capture".into()),
+                        bytes: b"received before Stop".to_vec(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), probe.reached.notified())
+            .await
+            .unwrap();
+        let (go, start) = tokio::sync::oneshot::channel();
+        let failure = tokio::spawn({
+            let state = runtime.clone();
+            let room = session.id().to_string();
+            let run = run.id().to_string();
+            let prompt_id = prompt_id.clone();
+            async move {
+                start.await.unwrap();
+                state
+                    .fail_owned_provider_prompt_with_termination_if_matches(
+                        &room,
+                        &run,
+                        "message_aborted",
+                        false,
+                        Some(prompt_id.as_str()),
+                        None,
+                        Some(crate::provider::TurnOutcome::cancelled()),
+                    )
+                    .await
+            }
+        });
+        *probe.finisher_task_id.lock().unwrap() = Some(failure.id());
+        go.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), probe.flush_selected.notified()).await
+            .expect("the actual failure handler must capture the running prompt and await its selected history tail");
+        assert!(probe
+            .selected_blocked_tail
+            .load(std::sync::atomic::Ordering::Acquire));
+        let cancelling = runtime
+            .owned
+            .cancel_local_prompt(session.id(), agent.id(), attachment.id())
+            .unwrap()
+            .unwrap();
+        assert!(cancelling.dispatch.is_some());
+        probe.resume.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(3), failure)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let snapshot = runtime.owned.session_snapshot(session.id()).unwrap();
+        assert_eq!(
+            snapshot
+                .active_prompt_for_agent(agent.id())
+                .map(|prompt| prompt.status()),
+            Some(crate::session::PromptStatus::Cancelling),
+            "a provider-reported Cancelled result captured before Stop stole its physical owner"
+        );
+        assert_eq!(
+            snapshot
+                .queued_prompts_for_agent(agent.id())
+                .map_or(0, |q| q.len()),
+            1,
+            "the exact successor must remain queued for physical settlement"
+        );
+        return;
+    }
+    if fail_first_write {
+        let dispatch = runtime
+            .owned
+            .cancel_local_prompt(session.id(), agent.id(), attachment.id())
+            .unwrap()
+            .unwrap()
+            .dispatch
+            .unwrap();
+        let connection =
+            rusqlite::Connection::open(runtime.owned.durable_state_store.path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_tail_resume BEFORE INSERT ON durable_state_events
+            WHEN NEW.kind='agent.runtime_profile_updated'
+            BEGIN SELECT RAISE(FAIL, 'injected final batch profile write failure'); END;",
+            )
+            .unwrap();
+        let completion = runtime.owned.provider_store.run_actor_completion_signal();
+        let before_received = completion.sequence();
+        for id in ["first-final-tool", "second-final-tool"] {
+            let mut batch = crate::provider::ProviderPromptSignalBatch::default();
+            if id == "first-final-tool" {
+                batch.resolved_resume_state =
+                    Some(crate::provider::ProviderResumeState::from_codex_thread_id(
+                        "final-retry-thread",
+                    ));
+            }
+            batch.chunks.push(crate::provider::ProviderPromptChunk {
+                kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                merge_key: Some(id.into()),
+                bytes: serde_json::to_vec(&serde_json::json!({
+                    "id":id,"tool":"bash","status":"completed"}))
+                .unwrap(),
+            });
+            runtime
+                .owned
+                .provider_store
+                .schedule_finished_structured_output_poll_retry(
+                    crate::provider::FinishedProviderOutputPollJob {
+                        provider_run_id: run.id().into(),
+                        prompt_identity: crate::provider::ProviderOutputPromptIdentity::Captured(
+                            dispatch.prompt_id.clone(),
+                        ),
+                        result: Ok(Some(batch)),
+                        publication: None,
+                        settlement_retry_attempt: 0,
+                    },
+                );
+        }
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while completion.sequence() < before_received + 2 {
+            assert!(
+                tokio::time::Instant::now() < until,
+                "both real final jobs must enter their publication queue"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(runtime
+            .owned
+            .provider_store
+            .output_publication_pending(run.id()));
+        assert!(
+            runtime
+                .finish_owned_prompt_abort(&dispatch, false)
+                .await
+                .is_err(),
+            "the actual first publication must hit the injected durable failure"
+        );
+        connection
+            .execute_batch("DROP TRIGGER fail_tail_resume;")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match runtime.finish_owned_prompt_abort(&dispatch, false).await {
+                    Ok(()) => break,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let history = runtime
+            .owned
+            .operational_history_store
+            .query_events(crate::history::HistoryEventQuery {
+                session_id: Some(session.id().into()),
+                kind: Some("provider_tool".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        for id in ["first-final-tool", "second-final-tool"] {
+            assert!(
+                history.iter().any(
+                    |event| event.prompt_id.as_deref() == Some(prompt_id.as_str())
+                        && event
+                            .content
+                            .as_deref()
+                            .is_some_and(|text| text.contains(id) && text.contains("completed"))
+                ),
+                "the failed first publication discarded received final batch {id}"
+            );
+        }
+        assert!(!runtime
+            .owned
+            .provider_store
+            .output_publication_pending(run.id()));
+    } else {
+        runtime
+            .owned
+            .provider_store
+            .write()
+            .push_finished_structured_output_poll_for_test(
+                run.id().into(),
+                Ok(Some(crate::provider::ProviderPromptSignalBatch::default())),
+            );
+        let held = runtime
+            .owned
+            .provider_store
+            .drain_finished_structured_output_poll_jobs_for_run(run.id())
+            .pop()
+            .unwrap();
+        runtime
+            .owned
+            .structured_output_records
+            .mark_poll_enqueued(run.id(), Some(prompt_id.as_str().into()));
+        runtime
+            .owned
+            .provider_store
+            .write()
+            .push_finished_structured_output_poll_for_test(
+                run.id().into(),
+                Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                    terminal_failure: Some("model_not_found".into()),
+                    explicit_provider_error: true,
+                    ..Default::default()
+                })),
+            );
+        runtime
+            .pump_owned_structured_provider_output(
+                session.id(),
+                run.id(),
+                vec![attachment.id().into()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .owned
+                .session_snapshot(session.id())
+                .unwrap()
+                .active_prompt_for_agent(agent.id())
+                .is_some(),
+            "the terminal result must wait for the other publication"
+        );
+        drop(held);
+        runtime
+            .owned
+            .structured_output_records
+            .mark_poll_enqueued(run.id(), Some(prompt_id.as_str().into()));
+        runtime
+            .owned
+            .provider_store
+            .write()
+            .push_finished_structured_output_poll_for_test(
+                run.id().into(),
+                Ok(Some(crate::provider::ProviderPromptSignalBatch::default())),
+            );
+        runtime
+            .pump_owned_structured_provider_output(
+                session.id(),
+                run.id(),
+                vec![attachment.id().into()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .owned
+                .session_snapshot(session.id())
+                .unwrap()
+                .active_prompt_for_agent(agent.id())
+                .is_none(),
+            "an empty follow-up erased the terminal outcome instead of settling its exact prompt"
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .agent_store
+                .get_agent(agent.id())
+                .unwrap()
+                .state(),
+            crate::agent::AgentState::Error
+        );
+    }
 }

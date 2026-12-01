@@ -1522,6 +1522,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parent_prompt_keeps_pending_delegated_work_with_workers() {
+        let dir = temp_prompt_root("delegation-ownership");
+        let registry = PromptTemplateRegistry::new(dir.to_path_buf());
+        registry.materialize_bundled_defaults().unwrap();
+        let service = PromptAssemblyService::new(registry);
+        let prompt = |sub_agent| {
+            let run = provider_run("codex", "gpt-5.4", sub_agent);
+            assert_eq!(run.is_sub_agent(), sub_agent);
+            service
+                .assemble_provider_turn(
+                    &run,
+                    "Research the source",
+                    Some("current task context"),
+                    Vec::new(),
+                    PromptAssemblyMode::NormalProviderTurn,
+                )
+                .unwrap()
+        };
+        let parent = prompt(false);
+        let worker = prompt(true);
+        let guidance = "While workers run, do only unassigned work; wait if none remains.";
+        assert_eq!(parent.hidden_base.matches(guidance).count(), 1);
+        assert!(parent
+            .hidden_base
+            .contains("An unfinished call still owns the delegated work."));
+        assert!(parent
+            .hidden_base
+            .contains("verify with targeted checks instead of redoing their research"));
+        assert!(!worker.hidden_base.contains(guidance));
+        assert_eq!(parent.hidden_turn_context(), "current task context");
+        assert!(RUNTIME_BASE.len() <= 4_866, "{} bytes", RUNTIME_BASE.len());
+    }
+
     fn claude_run(sub_agent: bool) -> RuntimeProviderRun {
         provider_run("claude", "sonnet", sub_agent)
     }

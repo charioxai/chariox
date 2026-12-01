@@ -88,12 +88,8 @@ impl KernelRuntimeState {
                         .provider_run_projection
                         .update(outcome.into_run());
                 }
-                let remove_run_id = run.id().to_string();
                 let process_key = self
-                    .with_app_side_effect(move |app| {
-                        crate::app::ProviderLaunchProcessRuntime::new(app)
-                            .remove_run(&remove_run_id)
-                    })
+                    .finish_provider_process_retirement(run.id())
                     .await
                     .ok()
                     .and_then(|(_, process_key)| process_key);

@@ -531,7 +531,12 @@ fn fire_one(
     // coalesce into this one occurrence with an explicit count.
     let missed = wake.interval_ms.map_or(0, |i| (now - due) / i.max(1));
     let occurrence_id = format!("{}-fire-{}", wake.id, wake.fire_count + 1);
-    let payload = serde_json::json!({"task_id":t.task_id,"wake_id":wake.id,"kind":"timer","label":wake.label,"due_at_ms":due,"fired_at_ms":now,"late_ms":now-due,"missed_fires":missed,"fire":wake.fire_count+1});
+    let mut payload = serde_json::json!({"task_id":t.task_id,"wake_id":wake.id,"kind":"timer","label":wake.label,"due_at_ms":due,"fired_at_ms":now,"late_ms":now-due,"missed_fires":missed,"fire":wake.fire_count+1});
+    // The durable delivery outlives the bounded wake/receipt history. Only
+    // this kernel-owned source detail can supply its origin, never its label.
+    if wake.detail["kernel_origin"] == "stated_wait_backstop" {
+        payload["kernel_origin"] = serde_json::json!("stated_wait_backstop");
+    }
     wake.missed_fires += missed;
     if let Some(interval) = wake.interval_ms {
         wake.next_due_ms = Some(due + (missed + 1) * interval.max(1));

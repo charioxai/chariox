@@ -146,6 +146,8 @@ impl KernelRuntimeState {
         )
         .await;
         progress.stage("provider process maintenance", MAINTENANCE_STALL_THRESHOLD);
+        // A retirement left pending gets its next attempt here; a busy app lock waits a tick.
+        let _ = self.try_with_app_side_effect(|app| app.finish_pending_provider_retirements());
         self.schedule_due_provider_launch_failure_retries(now_ms);
         if self.claim_provider_process_gc(now_ms) {
             if let Err(error) = self.reap_idle_provider_processes(now_ms).await {
@@ -263,7 +265,7 @@ impl KernelRuntimeState {
         let idle_ttl_ms = config.provider_process_idle_ttl_ms;
         self.owned.end_runs_whose_idle_process_exited(None);
         let summary = self
-            .with_app_side_effect_blocking(move |app| {
+            .retry_process_retirement(move |app| {
                 app.reap_idle_provider_processes(now_ms, idle_ttl_ms)
             })
             .await?;
@@ -498,6 +500,10 @@ impl KernelRuntimeState {
     }
 
     pub(crate) async fn shutdown_cleanup(&self) -> Result<(), DaemonError> {
+        // First, before any waiter's card is withdrawn: what ends under them is the stop.
+        self.owned
+            .kernel_stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         // Before the browser host stops, which clears it.
         #[cfg(unix)]
         {

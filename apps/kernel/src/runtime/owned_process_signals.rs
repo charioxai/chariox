@@ -13,7 +13,7 @@ struct ProcessIdentity {
     group: u32,
     session: u32,
     start: String,
-    #[cfg(target_os = "linux")]
+    /// A zombie: gone, though its PID and birth stay until it is reaped.
     exited: bool,
 }
 
@@ -22,6 +22,8 @@ pub(crate) struct OwnedProcessSignals {
     exclusive_session: Option<u32>,
     owned: BTreeMap<u32, String>,
     claim: Claim,
+    /// Set once retirement has stopped anything: from then on no member is handed off.
+    retiring: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -46,6 +48,7 @@ impl ProcessWitness {
                 marker: self.marker,
                 unmarked: Default::default(),
             },
+            retiring: false,
         }
     }
 }
@@ -91,6 +94,27 @@ impl OwnedProcessSignals {
     /// Its identity is only as good as the moment of this snapshot.
     pub(crate) fn for_pid(pid: u32) -> io::Result<Self> {
         Self::capture_pid(pid, false, None)
+    }
+
+    /// The retained PTY child reserves this PID until its manager reaps it.
+    pub(crate) fn for_pty_child(child: &dyn portable_pty::Child) -> io::Result<Self> {
+        let pid = child
+            .process_id()
+            .ok_or_else(|| io::Error::other("PTY child PID unavailable"))?;
+        Self::capture_pid(pid, false, None)
+    }
+
+    pub(crate) fn has_running_owned_processes(&self) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        return self.all_exited().map(|exited| !exited);
+        #[cfg(not(target_os = "linux"))]
+        Ok(snapshot()?.iter().any(|row| {
+            !row.exited
+                && self
+                    .owned
+                    .get(&row.pid)
+                    .is_some_and(|start| !start.is_empty() && row.start == *start)
+        }))
     }
 
     fn capture(
@@ -149,6 +173,7 @@ impl OwnedProcessSignals {
                 marker: claim.map(|claim| format!("{CLAIM_VARIABLE}={claim}").into_bytes()),
                 unmarked: Default::default(),
             },
+            retiring: false,
         };
         guard.refresh_from(&rows);
         Ok(guard)
@@ -229,6 +254,61 @@ impl OwnedProcessSignals {
         Ok(())
     }
 
+    /// After the resource domain transfers detached jobs to their agent, the
+    /// old provider must no longer signal those jobs through its saved witnesses.
+    pub(crate) fn release_detached_jobs(&mut self) -> io::Result<()> {
+        self.release_detached_from(&snapshot()?)
+    }
+
+    fn release_detached_from(&mut self, rows: &[ProcessIdentity]) -> io::Result<()> {
+        // A member retirement may have stopped stays its to end, even if it is orphaned since.
+        if self.retiring {
+            return Ok(());
+        }
+        if self.claim.marker.is_some() {
+            return Err(io::Error::other(
+                "a claimed process tree cannot release its launch claim",
+            ));
+        }
+        self.refresh_from(rows);
+        let mut retained = std::collections::BTreeSet::from([self.root]);
+        for (pid, start) in &self.owned {
+            let readable = rows
+                .iter()
+                .find(|row| row.pid == *pid && !row.start.is_empty() && row.start == *start);
+            if readable.is_none_or(|row| {
+                row.group <= 1
+                    || row.session <= 1
+                    || row.parent == 0
+                    || self.exclusive_session == Some(row.session)
+                    || (row.parent > 1
+                        && !rows
+                            .iter()
+                            .any(|parent| parent.pid == row.parent && !parent.start.is_empty()))
+            }) {
+                // Missing or unreadable metadata never authorizes dropping a witness.
+                retained.insert(*pid);
+            }
+        }
+        loop {
+            let added: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    self.matches(row)
+                        && retained.contains(&row.parent)
+                        && !retained.contains(&row.pid)
+                })
+                .map(|row| row.pid)
+                .collect();
+            if added.is_empty() {
+                break;
+            }
+            retained.extend(added);
+        }
+        self.owned.retain(|pid, _| retained.contains(pid));
+        Ok(())
+    }
+
     fn group_with(
         &mut self,
         rows: &[ProcessIdentity],
@@ -304,6 +384,114 @@ impl OwnedProcessSignals {
             self.signal_current(pid, Signal::Kill, &mut inspect, &mut send)?;
         }
         Ok(())
+    }
+
+    /// One attempt to end a retiring provider's tree that never waits: callers hold the
+    /// kernel's app lock and poll again. Ok(true): every member has exited (a zombie has).
+    /// Ok(false): not yet; every witness stays, and members already frozen stay frozen.
+    pub(crate) fn retire_owned_processes(&mut self) -> io::Result<bool> {
+        Ok(
+            self.retire_with(snapshot, send_process_signal, member_settled)?
+                && !self.has_running_owned_processes()?,
+        )
+    }
+
+    /// Teardown with nobody to poll again: keeps retiring through recoverable errors until the
+    /// tree has ended or `deadline` passes, then ends what is left of the retained tree
+    /// without the stop confirmation.
+    pub(crate) fn end_for_teardown(&mut self, deadline: std::time::Instant) {
+        if retry_until(|| self.retire_owned_processes(), deadline) {
+            return;
+        }
+        let unresolved = self.end_retained_with(member_state, send_process_signal);
+        if !unresolved.is_empty() {
+            // They carry this kernel's owner marker: the next kernel's dead-kernel sweep ends them.
+            crate::logging::warn_with_fields(
+                "daemon.provider",
+                "retiring provider processes left for the dead-kernel leftovers sweep",
+                serde_json::json!({ "root": self.root, "pids": unresolved }),
+            );
+        }
+    }
+
+    /// The teardown deadline fallback, from the retained identities alone: each member is read
+    /// by its own birth, and only one confirmed stopped is killed. A member still running gets
+    /// SIGSTOP and, like one that cannot be read or signalled, is returned unresolved.
+    fn end_retained_with(
+        &self,
+        mut state: impl FnMut(u32, &str) -> io::Result<Option<bool>>,
+        mut send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
+    ) -> Vec<u32> {
+        let mut unresolved = Vec::new();
+        for (pid, start) in &self.owned {
+            let row = ProcessIdentity {
+                pid: *pid,
+                parent: 0,
+                group: 0,
+                session: 0,
+                start: start.clone(),
+                exited: false,
+            };
+            let ended = match state(*pid, start) {
+                Ok(None) => true,
+                Ok(Some(true)) => send(&row, Signal::Kill).is_ok(),
+                Ok(Some(false)) => {
+                    let _ = send(&row, Signal::Stop);
+                    false
+                }
+                Err(_) => false,
+            };
+            if !ended {
+                unresolved.push(*pid);
+            }
+        }
+        unresolved
+    }
+
+    /// Freezes every member, then kills nothing until each is confirmed stopped or gone by its
+    /// birth and a following read admits no new member: a stopped tree cannot fork, so no child
+    /// is missed. Stops just sent are read back once; Ok(false) when that read still finds a
+    /// member running, and nothing was killed.
+    fn retire_with(
+        &mut self,
+        mut inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
+        mut send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
+        mut settled: impl FnMut(&ProcessIdentity) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        self.retiring = true;
+        let mut stopped_now = false;
+        let mut confirmed = None;
+        // A frozen tree only shrinks, so the reads are few.
+        for _ in 0..8 {
+            let rows = inspect()?;
+            self.refresh_from(&rows);
+            let members = self.parents_first(&rows);
+            let mut all_settled = true;
+            for row in members
+                .iter()
+                .filter_map(|pid| rows.iter().find(|row| row.pid == *pid))
+            {
+                if !settled(row)? {
+                    all_settled = false;
+                    send(row, Signal::Stop)?;
+                }
+            }
+            if !all_settled {
+                if stopped_now {
+                    return Ok(false);
+                }
+                stopped_now = true;
+                confirmed = None;
+            } else if confirmed.as_ref() == Some(&members) {
+                for pid in members.into_iter().rev() {
+                    self.signal_current(pid, Signal::Kill, &mut inspect, &mut send)?;
+                }
+                return Ok(true);
+            } else {
+                confirmed = Some(members);
+            }
+        }
+        Ok(false)
     }
 
     #[cfg(target_os = "linux")]
@@ -466,6 +654,7 @@ impl OwnedProcessSignals {
                 .map(|leader| leader.pid),
             owned,
             claim: Claim::default(),
+            retiring: false,
         };
         guard.kill_owned_with(inspect, send)?;
         Ok(false)
@@ -839,6 +1028,109 @@ pub(crate) fn linux_ancestors() -> io::Result<std::collections::BTreeSet<u32>> {
     Ok(ancestors)
 }
 
+/// Repeats `attempt` until it reports done or `deadline` passes; an error is retried too.
+fn retry_until(
+    mut attempt: impl FnMut() -> io::Result<bool>,
+    deadline: std::time::Instant,
+) -> bool {
+    loop {
+        if matches!(attempt(), Ok(true)) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Whether every thread of `pid` is stopped or gone, so it cannot fork any more. A process
+/// that already exited counts as stopped.
+#[cfg(target_os = "linux")]
+fn tasks_stopped(pid: u32) -> io::Result<bool> {
+    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(tasks) => tasks,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    for task in tasks {
+        let stat = match std::fs::read(task?.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let state = stat
+            .iter()
+            .rposition(|byte| *byte == b')')
+            .and_then(|end| stat.get(end + 2));
+        if !matches!(state, Some(b'T' | b't' | b'Z' | b'X')) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the member `row` read is stopped or gone, by its birth: a stopped member cannot
+/// fork, and a gone one never will.
+fn member_settled(row: &ProcessIdentity) -> io::Result<bool> {
+    Ok(member_state(row.pid, &row.start)?.unwrap_or(true))
+}
+
+/// A retained member read by its own birth, without a full inventory: None when it is gone
+/// (exited, a zombie, or its PID reused), else whether every thread has stopped.
+#[cfg(target_os = "linux")]
+fn member_state(pid: u32, start: &str) -> io::Result<Option<bool>> {
+    if witnessed_exit(start, witnessed_row(pid)?)? {
+        return Ok(None);
+    }
+    let stopped = tasks_stopped(pid)?;
+    // The PID may have been reused while its threads were read.
+    if witnessed_exit(start, witnessed_row(pid)?)? {
+        return Ok(None);
+    }
+    Ok(Some(stopped))
+}
+
+#[cfg(target_os = "macos")]
+fn member_state(pid: u32, start: &str) -> io::Result<Option<bool>> {
+    // Public Darwin proc.h process states.
+    const SSTOP: u32 = 4;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    // arg=1 includes zombie metadata.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            1,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if read != size {
+        let error = io::Error::last_os_error();
+        if read == 0 && error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        return Err(io::Error::other("member state unavailable"));
+    }
+    if format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec) != start
+        || info.pbi_status == SZOMB
+    {
+        return Ok(None);
+    }
+    Ok(Some(info.pbi_status == SSTOP))
+}
+
+/// Public Darwin proc.h zombie state.
+#[cfg(target_os = "macos")]
+const SZOMB: u32 = 5;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn member_state(_: u32, _: &str) -> io::Result<Option<bool>> {
+    Err(io::Error::other("owned process inspection unsupported"))
+}
+
 /// A stopped process pinned to its recorded birth. Each orphan must carry its
 /// own launch witness, because a descendant can belong to another kernel.
 #[cfg(target_os = "linux")]
@@ -878,21 +1170,7 @@ impl FrozenLinuxProcess {
             if std::fs::read_link(root.join("ns/pid"))? != namespace {
                 return Err(io::Error::other("stopped process changed PID namespace"));
             }
-            for task in std::fs::read_dir(root.join("task"))? {
-                let stat = match std::fs::read(task?.path().join("stat")) {
-                    Ok(stat) => stat,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                };
-                let state = stat
-                    .iter()
-                    .rposition(|byte| *byte == b')')
-                    .and_then(|end| stat.get(end + 2));
-                if !matches!(state, Some(b'T' | b't' | b'Z' | b'X')) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            tasks_stopped(self.pid)
         })();
         // A process can exit while the namespace and threads are being read.
         if witnessed_exit(&self.start, witnessed_row(self.pid)?)? {
@@ -986,6 +1264,7 @@ fn snapshot() -> io::Result<Vec<ProcessIdentity>> {
                     group: parse(fields[2])?,
                     session: 0,
                     start: String::new(),
+                    exited: false,
                 });
                 continue;
             }
@@ -1012,6 +1291,7 @@ fn snapshot() -> io::Result<Vec<ProcessIdentity>> {
             group: info.pbi_pgid,
             session,
             start: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+            exited: info.pbi_status == SZOMB,
         });
     }
     Ok(rows)
@@ -1047,10 +1327,336 @@ mod tests {
             group,
             session: 0,
             start: start.into(),
-            #[cfg(target_os = "linux")]
             exited: false,
         }
     }
+    #[test]
+    fn releasing_detached_jobs_retains_the_provider_tree_and_session() {
+        let mut rows = vec![
+            row(42, 1, 42, "root"),
+            row(43, 42, 43, "attached-tool"),
+            row(44, 1, 44, "detached-job"),
+            row(45, 44, 44, "detached-child"),
+            row(46, 1, 46, "same-session"),
+        ];
+        for entry in &mut rows {
+            entry.session = entry.group;
+        }
+        rows[4].session = 42;
+        let mut signals = OwnedProcessSignals {
+            root: 42,
+            exclusive_session: Some(42),
+            owned: rows
+                .iter()
+                .map(|row| (row.pid, row.start.clone()))
+                .collect(),
+            claim: Claim::default(),
+            retiring: false,
+        };
+        signals.release_detached_from(&rows).unwrap();
+        assert_eq!(
+            signals.owned.keys().copied().collect::<Vec<_>>(),
+            [42, 43, 46]
+        );
+        signals.refresh_from(&rows);
+        assert_eq!(
+            signals.owned.keys().copied().collect::<Vec<_>>(),
+            [42, 43, 46],
+            "the next cleanup must not recapture transferred jobs"
+        );
+    }
+
+    fn tree(rows: &[ProcessIdentity]) -> OwnedProcessSignals {
+        OwnedProcessSignals {
+            root: 42,
+            exclusive_session: None,
+            owned: rows
+                .iter()
+                .map(|row| (row.pid, row.start.clone()))
+                .collect(),
+            claim: Claim::default(),
+            retiring: false,
+        }
+    }
+
+    #[test]
+    fn a_child_published_while_its_parent_stops_is_frozen_and_ended_too() {
+        let rows = vec![row(42, 1, 42, "root"), row(43, 42, 42, "tool")];
+        let mut signals = tree(&rows);
+        // The tool's SIGSTOP is queued while it finishes a fork: the child shows only once the
+        // tool has actually stopped.
+        let checks = std::cell::RefCell::new(BTreeMap::<u32, u32>::new());
+        let mut sent = Vec::new();
+        let mut attempts = Vec::new();
+        for _ in 0..3 {
+            let ended = signals
+                .retire_with(
+                    || {
+                        let mut current = rows.clone();
+                        if checks.borrow().get(&43).is_some_and(|n| *n >= 3) {
+                            current.push(row(44, 43, 42, "forked"));
+                        }
+                        Ok(current)
+                    },
+                    |row, signal| {
+                        sent.push((row.pid, signal));
+                        Ok(())
+                    },
+                    |row| {
+                        let mut checks = checks.borrow_mut();
+                        let n = checks.entry(row.pid).or_default();
+                        *n += 1;
+                        Ok(match row.pid {
+                            43 => *n > 2,
+                            44 => *n > 1,
+                            _ => true,
+                        })
+                    },
+                )
+                .unwrap();
+            attempts.push(ended);
+            if ended {
+                break;
+            }
+        }
+        // The tool is read back once after its stop, still running: pending, nothing killed.
+        assert_eq!(attempts, [false, true]);
+        use Signal::{Kill, Stop};
+        assert_eq!(
+            sent,
+            [
+                (43, Stop),
+                (43, Stop),
+                (44, Stop),
+                (44, Kill),
+                (43, Kill),
+                (42, Kill)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_never_seen_stopped_keeps_retirement_pending_and_a_late_child_is_ended() {
+        let rows = vec![row(42, 1, 42, "root"), row(43, 42, 42, "tool")];
+        let mut signals = tree(&rows);
+        let mut sent = Vec::new();
+        let reads = std::cell::Cell::new(0);
+        let ended = signals
+            .retire_with(
+                || {
+                    reads.set(reads.get() + 1);
+                    Ok(rows.clone())
+                },
+                |row, signal| {
+                    sent.push((row.pid, signal));
+                    Ok(())
+                },
+                |row| Ok(row.pid != 43),
+            )
+            .unwrap();
+        assert!(!ended);
+        // One attempt freezes and reads back once; it never waits for the member.
+        assert_eq!(reads.get(), 2);
+        assert!(sent.iter().all(|(_, signal)| *signal == Signal::Stop));
+        assert_eq!(signals.owned.keys().copied().collect::<Vec<_>>(), [42, 43]);
+        // The tool finished a fork after that attempt; the next one freezes the
+        // child before anything is killed.
+        let mut later = rows.clone();
+        later.push(row(44, 43, 42, "late"));
+        let checks = std::cell::Cell::new(0);
+        sent.clear();
+        let ended = signals
+            .retire_with(
+                || Ok(later.clone()),
+                |row, signal| {
+                    sent.push((row.pid, signal));
+                    Ok(())
+                },
+                |row| {
+                    checks.set(checks.get() + 1);
+                    Ok(row.pid != 44 || checks.get() > 3)
+                },
+            )
+            .unwrap();
+        assert!(ended);
+        use Signal::{Kill, Stop};
+        assert_eq!(sent, [(44, Stop), (44, Kill), (43, Kill), (42, Kill)]);
+    }
+
+    #[test]
+    fn a_stopped_command_orphaned_after_a_failed_read_stays_retirements_to_end() {
+        // The tool shell 43 runs a command 44 in its own session.
+        let mut rows = vec![
+            row(42, 1, 42, "root"),
+            row(43, 42, 42, "tool"),
+            row(44, 43, 44, "command"),
+        ];
+        rows[0].session = 42;
+        rows[1].session = 42;
+        rows[2].session = 44;
+        let mut signals = tree(&rows);
+        signals.exclusive_session = Some(42);
+        signals.release_detached_from(&rows).unwrap();
+        assert_eq!(
+            signals.owned.len(),
+            3,
+            "an attached command is not detached"
+        );
+        let reads = std::cell::Cell::new(0);
+        let mut sent = Vec::new();
+        let failed = signals.retire_with(
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() > 1 {
+                    return Err(io::Error::other("process table unreadable"));
+                }
+                Ok(rows.clone())
+            },
+            |row, signal| {
+                sent.push((row.pid, signal));
+                Ok(())
+            },
+            |row| Ok(row.pid != 44),
+        );
+        assert!(failed.is_err());
+        assert_eq!(sent, [(44, Signal::Stop)]);
+        // The tool exits and its stopped command is reparented before the retry.
+        let orphaned = vec![rows[0].clone(), row(44, 1, 44, "command")];
+        signals.release_detached_from(&orphaned).unwrap();
+        assert!(signals.owned.contains_key(&44));
+        sent.clear();
+        assert!(signals
+            .retire_with(
+                || Ok(orphaned.clone()),
+                |row, signal| {
+                    sent.push((row.pid, signal));
+                    Ok(())
+                },
+                |_| Ok(true),
+            )
+            .unwrap());
+        assert_eq!(sent, [(44, Signal::Kill), (42, Signal::Kill)]);
+    }
+
+    #[test]
+    fn teardown_retries_an_attempt_that_failed_after_its_stop_and_its_deadline_ends_only_stopped_members(
+    ) {
+        let rows = vec![row(42, 1, 42, "root"), row(43, 42, 42, "tool")];
+        let mut signals = tree(&rows);
+        let mut sent = Vec::new();
+        let mut attempts = 0;
+        let ended = retry_until(
+            || {
+                attempts += 1;
+                let mut reads = 0;
+                signals.retire_with(
+                    || {
+                        reads += 1;
+                        if attempts == 1 && reads > 1 {
+                            return Err(io::Error::other("process table unreadable"));
+                        }
+                        Ok(rows.clone())
+                    },
+                    |row, signal| {
+                        sent.push((row.pid, signal));
+                        Ok(())
+                    },
+                    |row| Ok(row.pid != 43 || attempts > 1),
+                )
+            },
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        assert!(ended);
+        assert_eq!(attempts, 2);
+        use Signal::{Kill, Stop};
+        assert_eq!(sent, [(43, Stop), (43, Kill), (42, Kill)]);
+        let mut failing = 0;
+        assert!(!retry_until(
+            || {
+                failing += 1;
+                Err(io::Error::other("process table unreadable"))
+            },
+            std::time::Instant::now() + std::time::Duration::from_millis(20),
+        ));
+        assert!(failing > 1, "a failed teardown attempt is retried");
+        // At the deadline only retained identities are used: the stopped member is killed, the
+        // one still running is stopped and left, as is one that cannot be read.
+        let mut signals = tree(&rows);
+        signals.owned.insert(44, "gone".into());
+        signals.owned.insert(45, "unreadable".into());
+        let mut sent = Vec::new();
+        let unresolved = signals.end_retained_with(
+            |pid, _| match pid {
+                42 => Ok(Some(true)),
+                43 => Ok(Some(false)),
+                44 => Ok(None),
+                _ => Err(io::Error::other("process unreadable")),
+            },
+            |row, signal| {
+                sent.push((row.pid, signal));
+                Ok(())
+            },
+        );
+        assert_eq!(sent, [(42, Kill), (43, Stop)]);
+        assert_eq!(unresolved, [43, 45]);
+    }
+
+    #[test]
+    fn releasing_detached_jobs_preserves_unknown_and_reused_birth_witnesses() {
+        let mut rows = vec![
+            row(42, 1, 42, "root"),
+            row(43, 1, 43, ""),
+            row(44, 43, 44, "unknown-parent-child"),
+            row(46, 1, 46, "new-birth"),
+            row(47, 46, 47, "reused-parent-child"),
+            row(48, 999, 48, "missing-parent"),
+            row(49, 1, 49, "detached-job"),
+            row(50, 1, 50, ""),
+            row(51, 0, 51, "unknown-parent-namespace"),
+        ];
+        for entry in &mut rows {
+            entry.session = entry.group;
+        }
+        let mut signals = OwnedProcessSignals {
+            root: 42,
+            exclusive_session: Some(42),
+            owned: rows
+                .iter()
+                .map(|row| (row.pid, row.start.clone()))
+                .collect(),
+            claim: Claim::default(),
+            retiring: false,
+        };
+        signals.owned.insert(43, "unreadable-birth".into());
+        signals.owned.insert(45, "missing-row".into());
+        signals.owned.insert(46, "old-birth".into());
+        signals.release_detached_from(&rows).unwrap();
+        assert_eq!(
+            signals.owned.keys().copied().collect::<Vec<_>>(),
+            [42, 43, 44, 45, 46, 47, 48, 50, 51]
+        );
+        assert_eq!(signals.owned[&43], "unreadable-birth");
+        assert_eq!(signals.owned[&46], "old-birth");
+    }
+
+    #[test]
+    fn releasing_detached_jobs_never_discards_a_launch_claim() {
+        let mut signals = OwnedProcessSignals {
+            root: 42,
+            exclusive_session: Some(42),
+            owned: BTreeMap::from([(42, "root".into()), (43, "detached".into())]),
+            claim: Claim {
+                marker: Some(b"claim".to_vec()),
+                ..Default::default()
+            },
+            retiring: false,
+        };
+        let before = signals.owned.clone();
+        assert!(signals.release_detached_from(&[]).is_err());
+        assert_eq!(signals.owned, before);
+        assert_eq!(signals.claim.marker.as_deref(), Some(b"claim".as_slice()));
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn witnessed_exit_distinguishes_zombies_reuse_and_unknown_identity() {
@@ -1154,6 +1760,7 @@ mod tests {
         assert_eq!(hidden.group, unsafe { libc::getpgrp() } as u32);
         let mut guard = OwnedProcessSignals {
             claim: Claim::default(),
+            retiring: false,
             root: hidden.group,
             exclusive_session: None,
             owned: BTreeMap::from([(hidden.group, "root".into())]),
@@ -1179,6 +1786,7 @@ mod tests {
         let rows = [leader, orphan];
         let mut guard = OwnedProcessSignals {
             claim: Claim::default(),
+            retiring: false,
             root: 41,
             exclusive_session: Some(41), // retained setsid launch witness
             owned: BTreeMap::from([(41, rows[0].start.clone())]),
@@ -1198,6 +1806,7 @@ mod tests {
             .is_err());
         let mut lost = OwnedProcessSignals {
             claim: Claim::default(),
+            retiring: false,
             root: 41,
             exclusive_session: Some(41),
             owned: BTreeMap::from([(41, rows[0].start.clone())]),
@@ -1220,6 +1829,7 @@ mod tests {
     fn mp11_review_failed_group_cleanup_signals_only_current_owned_births() {
         let mut guard = OwnedProcessSignals {
             claim: Claim::default(),
+            retiring: false,
             root: 41,
             exclusive_session: None,
             owned: BTreeMap::from([
@@ -1432,6 +2042,7 @@ mod tests {
             let rows = [row(root, 9, root, "birth")];
             let mut guard = OwnedProcessSignals {
                 claim: Claim::default(),
+                retiring: false,
                 root,
                 exclusive_session: None,
                 owned: BTreeMap::from([(root, "birth".into())]),
@@ -1451,6 +2062,7 @@ mod tests {
         ];
         let mut guard = OwnedProcessSignals {
             claim: Claim::default(),
+            retiring: false,
             root: 41,
             exclusive_session: None,
             owned: BTreeMap::from([(41, "root".into())]),
@@ -1482,6 +2094,7 @@ mod tests {
     fn mp11_signal_guard_refuses_reused_and_foreign_members() {
         let mut guard = OwnedProcessSignals {
             claim: Claim::default(),
+            retiring: false,
             root: 41,
             exclusive_session: None,
             owned: BTreeMap::from([(41, "original".into())]),

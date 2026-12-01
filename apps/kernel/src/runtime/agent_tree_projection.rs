@@ -12,28 +12,32 @@
 //! or not started) is done to a client, which closes its Sub-agents view when none is live.
 use crate::agent::AgentInstance;
 use crate::local::{AgentTree, AgentTreeNode, AgentTreeState, AgentTreeTotals};
-use crate::provider::TurnOutcomeKind;
+use crate::provider::TurnOutcome;
 use crate::session::{
     effective_agent_execution_config_with_parents, CollaborationLevel, PromptStatus, RuntimeSession,
 };
 
 /// Live provider activity and the state of the latest durable task.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct NodeTurn {
     pub(crate) active: bool,
     pub(crate) parked: bool,
     pub(crate) blocked: bool,
-    pub(crate) outcome: Option<TurnOutcomeKind>,
+    pub(crate) outcome: Option<TurnOutcome>,
 }
 
 fn node_state(
     room: &RuntimeSession,
     agent: &AgentInstance,
     pending: bool,
-    turn: NodeTurn,
+    turn: &NodeTurn,
+    deadline_reached: bool,
 ) -> AgentTreeState {
     if agent.archived() {
         return AgentTreeState::Ended;
+    }
+    if deadline_reached {
+        return AgentTreeState::TimeLimitEnded;
     }
     if agent.state() == crate::agent::AgentState::Error {
         return AgentTreeState::Error;
@@ -62,7 +66,10 @@ fn totals_of(nodes: &[AgentTreeNode]) -> AgentTreeTotals {
             .filter(|node| {
                 !matches!(
                     node.state,
-                    AgentTreeState::Idle | AgentTreeState::Ended | AgentTreeState::Error
+                    AgentTreeState::Idle
+                        | AgentTreeState::Ended
+                        | AgentTreeState::Error
+                        | AgentTreeState::TimeLimitEnded
                 )
             })
             .count() as u32,
@@ -168,7 +175,7 @@ pub(crate) fn project_agent_tree(
     agents: &[AgentInstance],
     root: &str,
     held_by_agent: &dyn Fn(&RuntimeSession, &str) -> bool,
-    deadline_ms: &dyn Fn(&AgentInstance) -> Option<u64>,
+    deadline_of: &dyn Fn(&AgentInstance) -> Option<(u64, crate::local::AgentDeadlineState)>,
     turn_of: &dyn Fn(&AgentInstance) -> Option<NodeTurn>,
     liveness_of: &dyn Fn(&AgentInstance) -> Option<crate::runtime::projection::AgentLiveness>,
     find_room: &dyn Fn(&str) -> Option<RuntimeSession>,
@@ -218,7 +225,10 @@ pub(crate) fn project_agent_tree(
             .any(|interaction| !held_by_agent(room, interaction.id()));
         let turn = turn_of(agent).unwrap_or_default();
         let liveness = liveness_of(agent).and_then(node_liveness);
-        let mut state = node_state(room, agent, !pending.is_empty(), turn);
+        let deadline = deadline_of(agent);
+        let deadline_reached =
+            deadline.is_some_and(|(_, state)| state == crate::local::AgentDeadlineState::Reached);
+        let mut state = node_state(room, agent, !pending.is_empty(), &turn, deadline_reached);
         // A live process, job or timer outlives its turn (the task settled, the agent is idle): the node is waiting
         // on it, and a client that counts live nodes keeps the node.
         if state == AgentTreeState::Idle
@@ -239,6 +249,15 @@ pub(crate) fn project_agent_tree(
                 .and_then(find_agent)
                 .map(|parent| parent.alias().unwrap_or(parent.agent_ref()).to_owned())
         });
+        let outcome = turn.outcome;
+        let reason = (state == AgentTreeState::Error)
+            .then(|| {
+                outcome
+                    .as_ref()
+                    .filter(|outcome| outcome.is_error() && !outcome.reason.is_empty())
+                    .map(|outcome| outcome.reason.clone())
+            })
+            .flatten();
         nodes.push(AgentTreeNode {
             agent_id: agent.id().to_owned(),
             parent_agent_id: agent.parent_agent_id().map(str::to_owned),
@@ -273,10 +292,14 @@ pub(crate) fn project_agent_tree(
                 .map(|remote| remote.worker_kernel_id.clone()),
             depth,
             state,
-            outcome: turn.outcome,
+            outcome: outcome.as_ref().map(|outcome| outcome.kind),
+            reason,
             needs_user: user_holds
-                && !matches!(state, AgentTreeState::Ended | AgentTreeState::Error),
-            deadline_ms: deadline_ms(agent),
+                && !matches!(
+                    state,
+                    AgentTreeState::Ended | AgentTreeState::Error | AgentTreeState::TimeLimitEnded
+                ),
+            deadline_ms: deadline.map(|(ms, _)| ms),
             created_at_ms: agent.created_at_ms(),
             usage_limit_stop: agent.usage_limit_wait().cloned(),
             liveness,
@@ -306,7 +329,9 @@ mod tests {
             agents,
             root,
             &|_, interaction| held_by_agent(interaction),
-            &|agent| deadline_ms(agent.id()),
+            &|agent| {
+                deadline_ms(agent.id()).map(|ms| (ms, crate::local::AgentDeadlineState::Armed))
+            },
             &|agent| turn_of(agent.id()),
             &|_| None,
             &|_| None,
@@ -315,7 +340,7 @@ mod tests {
 
     use super::*;
     use crate::agent::{AgentRef, GridPosition};
-    use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
+    use crate::provider::{AgentExecutionMode, AgentPermissionLevel, TurnOutcomeKind};
 
     fn agent(id: &str, parent: Option<&str>, at: u64) -> AgentInstance {
         let mut agent = AgentInstance::new(
@@ -760,7 +785,7 @@ mod tests {
             agent("parked", Some("root"), 5),
         ]);
         let finished = |outcome| NodeTurn {
-            outcome: Some(outcome),
+            outcome: Some(TurnOutcome::new(outcome, false, "")),
             ..NodeTurn::default()
         };
         let tree = project_agent_tree(
@@ -999,6 +1024,114 @@ mod tests {
         assert!(node.usage_limit_stop.is_none());
     }
 
+    #[test]
+    fn error_nodes_preserve_the_failed_turn_reason_and_kind() {
+        let mut failed = agent("failed", Some("root"), 2);
+        failed.set_state(crate::agent::AgentState::Error);
+        let session = session(vec![agent("root", None, 1), failed]);
+        for kind in [
+            TurnOutcomeKind::ModelRefused,
+            TurnOutcomeKind::Network,
+            TurnOutcomeKind::Other,
+        ] {
+            let outcome = TurnOutcome::new(kind, false, "The provider declined this request.");
+            let tree = project_agent_tree(
+                &session,
+                session.agents(),
+                "root",
+                &|_| false,
+                &|_| None,
+                &|_| {
+                    Some(NodeTurn {
+                        outcome: Some(outcome.clone()),
+                        ..NodeTurn::default()
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(tree.nodes[0].state, AgentTreeState::Error);
+            assert_eq!(tree.nodes[0].outcome, Some(kind));
+            assert_eq!(
+                tree.nodes[0].reason.as_deref(),
+                Some(outcome.reason.as_str())
+            );
+            assert_eq!(
+                serde_json::to_value(&tree).unwrap()["nodes"][0]["reason"],
+                outcome.reason
+            );
+        }
+    }
+
+    #[test]
+    fn only_error_nodes_with_a_failed_outcome_publish_a_reason() {
+        let mut failed = agent("failed", Some("root"), 2);
+        failed.set_state(crate::agent::AgentState::Error);
+        let session = session(vec![
+            agent("root", None, 1),
+            failed,
+            agent("idle", Some("root"), 3),
+        ]);
+        for outcome in [
+            TurnOutcome::completed(),
+            TurnOutcome::cancelled(),
+            TurnOutcome::new(TurnOutcomeKind::ModelRefused, false, ""),
+        ] {
+            let tree = project_agent_tree(
+                &session,
+                session.agents(),
+                "root",
+                &|_| false,
+                &|_| None,
+                &|_| {
+                    Some(NodeTurn {
+                        outcome: Some(outcome.clone()),
+                        ..NodeTurn::default()
+                    })
+                },
+            )
+            .unwrap();
+            assert!(tree.nodes.iter().all(|node| node.reason.is_none()));
+            assert!(serde_json::to_value(&tree).unwrap()["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| node.get("reason").is_none()));
+        }
+        let outcome = TurnOutcome::new(
+            TurnOutcomeKind::ModelRefused,
+            false,
+            "The provider declined this request.",
+        );
+        let tree = project_agent_tree(
+            &session,
+            session.agents(),
+            "root",
+            &|_| false,
+            &|_| None,
+            &|_| {
+                Some(NodeTurn {
+                    outcome: Some(outcome.clone()),
+                    ..NodeTurn::default()
+                })
+            },
+        )
+        .unwrap();
+        assert!(tree
+            .nodes
+            .iter()
+            .find(|node| node.agent_id == "failed")
+            .unwrap()
+            .reason
+            .is_some());
+        assert!(tree
+            .nodes
+            .iter()
+            .find(|node| node.agent_id == "idle")
+            .unwrap()
+            .reason
+            .is_none());
+    }
+
     // The client controller tests read this file as the kernel's answer once every child finished.
     #[test]
     fn the_tree_of_finished_children_is_the_shared_client_fixture() {
@@ -1016,9 +1149,9 @@ mod tests {
             &|id| {
                 Some(NodeTurn {
                     outcome: Some(if id == "done" {
-                        TurnOutcomeKind::Completed
+                        TurnOutcome::completed()
                     } else {
-                        TurnOutcomeKind::Cancelled
+                        TurnOutcome::cancelled()
                     }),
                     ..NodeTurn::default()
                 })

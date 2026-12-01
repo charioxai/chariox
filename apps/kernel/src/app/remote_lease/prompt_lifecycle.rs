@@ -58,13 +58,18 @@ fn leased_prompt_admission_receipt_projection(
         WorkerPromptReceiptPhase::WaitingForMemory => LeasedPromptReceiptPhase::WaitingForMemory,
         WorkerPromptReceiptPhase::Dispatching => LeasedPromptReceiptPhase::SteerDispatching,
         WorkerPromptReceiptPhase::Accepted => LeasedPromptReceiptPhase::Active,
-        WorkerPromptReceiptPhase::Rejected => LeasedPromptReceiptPhase::SteerRejected,
+        WorkerPromptReceiptPhase::Rejected(reason) => {
+            LeasedPromptReceiptPhase::AdmissionRejected(reason)
+        }
     };
     LeasedPromptReceipt {
         home_prompt_id: receipt.receipt.home_prompt_id.clone(),
         // An assigned process is not an admitted prompt. Preserve its durable
         // binding, but a definitive rejection exposes no admitted run to home.
-        worker_provider_run_id: if receipt.receipt.phase == WorkerPromptReceiptPhase::Rejected {
+        worker_provider_run_id: if matches!(
+            receipt.receipt.phase,
+            WorkerPromptReceiptPhase::Rejected(_)
+        ) {
             String::new()
         } else {
             receipt
@@ -688,6 +693,38 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 prompt: active_prompt,
             },
         )))
+    }
+
+    /// MP-08 / MP-10: a fresh receipt for an already active home prompt
+    /// accepts the replayed worker submission and binds its accounting prompt.
+    pub(crate) fn replay_and_accept_leased_prompt(
+        &mut self,
+        leased_agent_id: &str,
+        git_context: Option<&RemoteGitTurnContext>,
+        new_receipt: bool,
+    ) -> Result<Option<(String, PromptSubmissionOutcome)>, DaemonError> {
+        let replayed = self.replay_active_leased_prompt_submission(leased_agent_id, git_context)?;
+        if let (true, Some(context), Some((worker_provider_run_id, outcome))) =
+            (new_receipt, git_context, replayed.as_ref())
+        {
+            let (PromptSubmissionOutcome::Started { prompt }
+            | PromptSubmissionOutcome::Queued { prompt }) = outcome;
+            self.begin_leased_prompt_receipt(leased_agent_id, &context.home_prompt_id)?;
+            let mut record = self
+                .app
+                .worker_prompt_receipts
+                .get(leased_agent_id, &context.home_prompt_id)
+                .cloned()
+                .ok_or_else(|| DaemonError::LocalTransport {
+                    operation: "accept replayed leased prompt",
+                    message: "worker prompt admission receipt is missing".to_string(),
+                })?;
+            record.receipt.phase = WorkerPromptReceiptPhase::Accepted;
+            record.receipt.worker_provider_run_id = Some(worker_provider_run_id.clone());
+            record.backing_prompt_id = Some(prompt.id().to_string());
+            self.app.worker_prompt_receipts.persist(record)?;
+        }
+        Ok(replayed)
     }
 
     /// The worker refuses a leased prompt whose account cannot start work here

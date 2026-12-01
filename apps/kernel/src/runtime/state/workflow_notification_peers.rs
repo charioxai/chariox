@@ -74,7 +74,7 @@ impl KernelRuntimeState {
         self.authenticated_owner_of(identity)
     }
 
-    pub(super) fn authenticated_owner_of(
+    pub(crate) fn authenticated_owner_of(
         &self,
         identity: &chariox_relay::protocol::RelayCallerIdentity,
     ) -> Option<String> {
@@ -554,11 +554,20 @@ impl KernelRuntimeState {
                                 return Err(store::error("notification target changed"));
                             }
                         }
-                        match self.owned.notify_traced(NotificationOperation::Accept {
+                        let agent_subscription = sub.target_kind == WorkflowNotificationTargetKind::Agent;
+                        let projection = agent_subscription.then(|| sub.clone());
+                        let outcome = self.owned.notify_traced(NotificationOperation::Accept {
                             subscription: sub,
                             envelope,
-                        })? {
+                        })?;
+                        drop(sessions);
+                        match outcome {
                             NotificationOutcome::Ack(ack) => {
+                                if let Some(sub) = projection.filter(|_| ack == WorkflowNotificationAck::LoopDropped) {
+                                    if let Err(error) = self.owned.project_notification_loop_stop(&sub) {
+                                        tracing::warn!(%error, "subscription status projection deferred to inventory reconciliation");
+                                    }
+                                }
                                 Ok(RelayPeerResponse::WorkflowNotificationAccepted { ack })
                             }
                             _ => Err(store::error("notification admission failed")),

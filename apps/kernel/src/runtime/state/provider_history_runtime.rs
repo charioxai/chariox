@@ -9,6 +9,147 @@ type HistoryJob = JoinHandle<Result<(), DaemonError>>;
 type HistoryRun = Arc<tokio::sync::Mutex<Option<HistoryJob>>>;
 const MAX_PENDING_HISTORY_BATCHES: usize = 64;
 
+#[cfg(test)]
+type HistoryWriteProbeKey = (std::path::PathBuf, String);
+#[cfg(test)]
+static HISTORY_WRITE_PROBES: std::sync::OnceLock<
+    StdMutex<BTreeMap<HistoryWriteProbeKey, std::sync::Weak<ProviderHistoryWriteProbe>>>,
+> = std::sync::OnceLock::new();
+#[cfg(test)]
+pub(super) struct ProviderHistoryWriteProbe {
+    key: HistoryWriteProbeKey,
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) resume: Arc<tokio::sync::Notify>,
+    enabled: std::sync::atomic::AtomicBool,
+    pub(super) entered: std::sync::atomic::AtomicBool,
+    pub(super) released: std::sync::atomic::AtomicBool,
+    pub(super) released_signal: tokio::sync::Notify,
+    writer_job_id: StdMutex<Option<tokio::task::Id>>,
+    dependent_job_ids: StdMutex<Vec<tokio::task::Id>>,
+    selected_tail: StdMutex<Option<(tokio::task::Id, tokio::task::Id)>>,
+    pump_abort: StdMutex<Option<PumpAbortObservation>>,
+    pub(super) finisher_task_id: StdMutex<Option<tokio::task::Id>>,
+    pub(super) flush_selected: tokio::sync::Notify,
+    pub(super) selected_blocked_tail: std::sync::atomic::AtomicBool,
+}
+#[cfg(test)]
+struct PumpAbortObservation {
+    task_id: tokio::task::Id,
+    prompt_id: String,
+    flushing: bool,
+}
+
+#[cfg(test)]
+pub(super) struct ObservedPumpAbort(Arc<ProviderHistoryWriteProbe>);
+
+#[cfg(test)]
+impl Drop for ObservedPumpAbort {
+    fn drop(&mut self) {
+        if let Some(pump) = self.0.pump_abort.lock().unwrap().as_mut() {
+            pump.flushing = false;
+        }
+    }
+}
+
+#[cfg(test)]
+impl ProviderHistoryWriteProbe {
+    pub(super) fn bind_pump_abort(&self, task_id: tokio::task::Id, prompt_id: &str) {
+        *self.pump_abort.lock().unwrap() = Some(PumpAbortObservation {
+            task_id,
+            prompt_id: prompt_id.into(),
+            flushing: false,
+        });
+    }
+
+    pub(super) fn selected_history_tail(
+        &self,
+    ) -> Option<(tokio::task::Id, tokio::task::Id, tokio::task::Id)> {
+        let writer = (*self.writer_job_id.lock().unwrap())?;
+        let (finisher, tail) = (*self.selected_tail.lock().unwrap())?;
+        Some((writer, finisher, tail))
+    }
+}
+#[cfg(test)]
+impl Drop for ProviderHistoryWriteProbe {
+    fn drop(&mut self) {
+        let mut probes = HISTORY_WRITE_PROBES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if probes
+            .get(&self.key)
+            .is_some_and(|probe| std::ptr::eq(probe.as_ptr(), self))
+        {
+            probes.remove(&self.key);
+        }
+    }
+}
+#[cfg(test)]
+fn history_write_probe_for_test(
+    owned: &KernelRuntimeOwnedState,
+    entries: &PreparedHistory,
+) -> Option<Arc<ProviderHistoryWriteProbe>> {
+    let probes = HISTORY_WRITE_PROBES.get()?;
+    let run = entries.first()?.context.provider_run_id.as_deref()?;
+    let key = (
+        owned.operational_history_store.path().to_path_buf(),
+        run.to_string(),
+    );
+    probes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .and_then(std::sync::Weak::upgrade)
+}
+
+#[cfg(test)]
+fn observe_selected_history_tail_for_test(job: &HistoryJob) {
+    let Some(task_id) = tokio::task::try_id() else {
+        return;
+    };
+    let Some(probes) = HISTORY_WRITE_PROBES.get() else {
+        return;
+    };
+    // Drop the registry guard before upgrading/dropping a probe: its Drop unregisters itself.
+    let probes: Vec<_> = probes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    for weak in probes {
+        let Some(probe) = weak.upgrade() else {
+            continue;
+        };
+        let expected_task = *probe
+            .finisher_task_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waits_on_blocked_writer = probe
+            .dependent_job_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&job.id());
+        let bound_pump_is_finishing = probe
+            .pump_abort
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|pump| pump.task_id == task_id && pump.flushing);
+        if (expected_task == Some(task_id) || bound_pump_is_finishing)
+            && waits_on_blocked_writer
+            && probe.entered.load(std::sync::atomic::Ordering::Acquire)
+            && !probe.released.load(std::sync::atomic::Ordering::Acquire)
+        {
+            *probe.selected_tail.lock().unwrap() = Some((task_id, job.id()));
+            probe
+                .selected_blocked_tail
+                .store(true, std::sync::atomic::Ordering::Release);
+            probe.flush_selected.notify_one();
+        }
+    }
+}
 #[derive(Clone)]
 pub(super) struct ProviderHistoryAppends {
     tails: Arc<StdMutex<BTreeMap<String, HistoryRun>>>,
@@ -49,13 +190,36 @@ impl ProviderHistoryAppends {
         entries: PreparedHistory,
         mut lease: ProviderHistoryLease,
     ) {
+        #[cfg(test)]
+        let write_probe = history_write_probe_for_test(&owned, &entries);
         let previous = lease.tail.take();
+        #[cfg(test)]
+        let previous_job_id = previous.as_ref().map(|previous| previous.id());
         let permit = lease.permit;
+        #[cfg(test)]
+        let job_probe = write_probe.clone();
         let job = tokio::spawn(async move {
             let previous_error = match previous {
                 Some(mut previous) => await_history_job(&mut previous).await.err(),
                 None => None,
             };
+            #[cfg(test)]
+            if let Some(probe) = write_probe {
+                if probe
+                    .enabled
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    probe
+                        .entered
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    probe.reached.notify_one();
+                    probe.resume.notified().await;
+                    probe
+                        .released
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    probe.released_signal.notify_one();
+                }
+            }
             let current =
                 tokio::task::spawn_blocking(move || owned.append_prepared_history_entries(entries))
                     .await
@@ -64,6 +228,25 @@ impl ProviderHistoryAppends {
             current?;
             previous_error.map_or(Ok(()), Err)
         });
+        #[cfg(test)]
+        if let Some(probe) = job_probe {
+            let mut writer_job = probe
+                .writer_job_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut dependent_jobs = probe
+                .dependent_job_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if writer_job.is_none() {
+                *writer_job = Some(job.id());
+                dependent_jobs.push(job.id());
+            } else if previous_job_id.is_some_and(|previous| dependent_jobs.contains(&previous)) {
+                // The selected tail may await an earlier gated append. Retain
+                // its actual enqueue dependency; never count an unrelated job.
+                dependent_jobs.push(job.id());
+            }
+        }
         *lease.tail = Some(job);
     }
     async fn flush_run(&self, run_id: &str) -> Result<(), DaemonError> {
@@ -109,6 +292,8 @@ impl ProviderHistoryAppends {
     }
 }
 async fn await_history_job(job: &mut HistoryJob) -> Result<(), DaemonError> {
+    #[cfg(test)]
+    observe_selected_history_tail_for_test(job);
     job.await.map_err(|e| history_task_error(e.to_string()))?
 }
 fn history_task_error(message: String) -> DaemonError {
@@ -118,6 +303,76 @@ fn history_task_error(message: String) -> DaemonError {
     }
 }
 impl KernelRuntimeState {
+    #[cfg(test)]
+    pub(super) fn observe_provider_history_write_for_test(
+        &self,
+        run_id: &str,
+    ) -> Arc<ProviderHistoryWriteProbe> {
+        let key = (
+            self.owned.operational_history_store.path().to_path_buf(),
+            run_id.to_string(),
+        );
+        let probe = Arc::new(ProviderHistoryWriteProbe {
+            key: key.clone(),
+            reached: tokio::sync::Notify::new(),
+            resume: Arc::new(tokio::sync::Notify::new()),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            released_signal: tokio::sync::Notify::new(),
+            writer_job_id: StdMutex::new(None),
+            dependent_job_ids: StdMutex::new(Vec::new()),
+            selected_tail: StdMutex::new(None),
+            pump_abort: StdMutex::new(None),
+            finisher_task_id: StdMutex::new(None),
+            flush_selected: tokio::sync::Notify::new(),
+            selected_blocked_tail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut probes = HISTORY_WRITE_PROBES
+            .get_or_init(|| StdMutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            probes
+                .get(&key)
+                .is_none_or(|probe| probe.strong_count() == 0),
+            "one history-write gate per runtime and exact run"
+        );
+        probes.insert(key, Arc::downgrade(&probe));
+        probe
+    }
+    #[cfg(test)]
+    pub(super) fn observe_pump_abort_flush(
+        &self,
+        dispatch: &crate::app::KernelPromptAbortDispatch,
+    ) -> Option<ObservedPumpAbort> {
+        let task_id = tokio::task::try_id()?;
+        let key = (
+            self.owned.operational_history_store.path().to_path_buf(),
+            dispatch.provider_run_id.clone(),
+        );
+        let weak = HISTORY_WRITE_PROBES
+            .get()?
+            .lock()
+            .unwrap()
+            .get(&key)?
+            .clone();
+        let probe = weak.upgrade()?;
+        {
+            let mut binding = probe.pump_abort.lock().unwrap();
+            let pump = binding
+                .as_mut()
+                .filter(|pump| pump.task_id == task_id && pump.prompt_id == dispatch.prompt_id)?;
+            self.owned.cancelling_prompt_for_abort(
+                &dispatch.session_id,
+                &dispatch.provider_run_id,
+                &dispatch.prompt_id,
+            )?;
+            pump.flushing = true;
+        }
+        Some(ObservedPumpAbort(probe))
+    }
+
     pub(super) async fn reserve_provider_history(
         &self,
         run_id: &str,

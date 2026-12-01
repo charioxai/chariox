@@ -40,12 +40,13 @@ export type ProviderCommandHandlerDeps = {
   cancelProviderLogin?: (loginId: string) => Promise<ProviderLoginStatus>
   readSecret?: (prompt: string) => Promise<string>
   storeProviderSetupToken?: (profile: string, value: string, replace: boolean) => Promise<{ replaced: boolean }>
-  logoutProvider?: (provider: string, accountProfile?: string) => Promise<ProviderLogoutOutcome>
+  logoutProvider?: (provider: string, accountProfile?: string, endEverywhere?: boolean) => Promise<ProviderLogoutOutcome>
   getRelayStatus?: () => Promise<{ daemon_id?: string }>
-  refreshWaitingRoomInventory?: () => Promise<void>
+  refreshMachineInventory?: () => Promise<void>
   applyAccountSelection?: (value: string) => Promise<void>
   listProviderAccountCopyOffers?: () => Promise<import("@chariox/kernel-client").ProviderAccountCopyOffer[]>
-  copyProviderAccountFromKernel?: (offer: import("@chariox/kernel-client").ProviderAccountCopyOffer) => Promise<import("@chariox/kernel-client").ProviderAccountCopyReceipt>
+  copyProviderAccountFromKernel?: (offer: import("@chariox/kernel-client").ProviderAccountCopyOffer) => Promise<import("@chariox/kernel-client").ProviderAccountCopyReceipt | import("@chariox/kernel-client").ProviderAccountCopyWait>
+  followProviderAccountCopy?: (offer: import("@chariox/kernel-client").ProviderAccountCopyOffer, wait: import("@chariox/kernel-client").ProviderAccountCopyWait, binding: object | undefined) => Promise<import("@chariox/kernel-client").ProviderAccountCopyReceipt>
   accountCopyBinding?: () => object
   listProviderAccountProfiles?: (provider?: string | null) => Promise<ProviderAccountProfile[]>
   createProviderAccountProfile?: (provider: string, label: string) => Promise<ProviderAccountProfile>
@@ -147,7 +148,8 @@ export async function handleProviderSlashCommand(
     return
   }
   if (action === "logout") {
-    await logoutProvider(deps, maybeProvider ?? deps.currentProviderId(), maybeProfile)
+    const [logoutTarget, logoutProfile] = rest.slice(1).filter((value) => value !== "--everywhere")
+    await logoutProvider(deps, logoutTarget ?? deps.currentProviderId(), logoutProfile, parts.includes("--everywhere"))
     return
   }
   if (action === "reauth") {
@@ -332,6 +334,7 @@ async function logoutProvider(
   deps: ProviderCommandHandlerDeps,
   provider: string,
   accountProfile?: string,
+  endEverywhere = false,
 ): Promise<void> {
   if (!deps.logoutProvider) {
     deps.flashFooter("provider logout is not available in this daemon", "error")
@@ -339,9 +342,9 @@ async function logoutProvider(
   }
   const resolvedAccount = await resolveProviderAccountReference(deps, provider, accountProfile)
   if (resolvedAccount === null) return
-  const outcome = await deps.logoutProvider(provider, resolvedAccount)
+  const outcome = await deps.logoutProvider(provider, resolvedAccount, endEverywhere)
   const message = outcome.kind === "logged_out"
-    ? `${providerAccountSubject(outcome.result.provider, await providerAccountPublicLabel(deps, outcome.result.provider, outcome.result.account_profile))} logged out`
+    ? `${providerAccountSubject(outcome.result.provider, await providerAccountPublicLabel(deps, outcome.result.provider, outcome.result.account_profile))} logged out${outcome.result.local_only ? " on this machine only; other machines keep their copy (use --everywhere to end it on all)" : ""}`
     : formatProviderLoginNotice(outcome.workflow, "logout started", await providerAccountPublicLabel(deps, outcome.workflow.provider, outcome.workflow.account_profile))
   deps.appendNotice(message)
   deps.flashFooter(message, "info")
@@ -396,9 +399,24 @@ async function handleProviderAccountsCommand(
     if (!offer) throw new Error("This login is no longer offered by the source machine. Open /provider accounts copy again.")
     if (!current()) throw new Error("The kernel connection changed. Open /provider accounts copy again.")
     deps.flashFooter(`Copying ${offer.label} from ${offer.source_label}; answer the kernel approval`, "info")
-    const receipt = await deps.copyProviderAccountFromKernel(offer)
+    let receipt = await deps.copyProviderAccountFromKernel(offer)
+    if (!("account_profile" in receipt)) {
+      if (!current()) return
+      deps.appendNotice(`Waiting for the Vault on ${receipt.target_label}. Unlock it there to finish the login copy.`)
+      try {
+        if (!deps.followProviderAccountCopy) throw new Error("Update this client to follow the waiting login copy")
+        receipt = await deps.followProviderAccountCopy(offer, receipt, binding)
+      } catch (error) {
+        if (!current()) return
+        const message = error instanceof Error ? error.message : String(error)
+        deps.appendNotice(message)
+        deps.flashFooter(message, "error")
+        return
+      }
+      if (!current()) return
+    }
     if ((await deps.getRelayStatus?.())?.daemon_id === receipt.target_kernel_id && current()) {
-      await deps.refreshWaitingRoomInventory?.()
+      await deps.refreshMachineInventory?.()
       if ((await deps.getRelayStatus?.())?.daemon_id === receipt.target_kernel_id && current()) await deps.applyAccountSelection?.(receipt.account_profile)
     }
     deps.appendNotice("Login copied to this machine. The source machine keeps its own login.")

@@ -562,7 +562,7 @@ test("provider login and reauth pass a --method enrollment selection to the kern
     }],
     logoutProvider: async () => ({
       kind: "logged_out",
-      result: { provider: "codex", account_profile: "opaque-secondary-id" },
+      result: { provider: "codex", account_profile: "opaque-secondary-id", local_only: false },
     }),
     startProviderLogin: async (provider, accountProfile, method) => {
       starts.push({
@@ -798,16 +798,16 @@ test("MP-08/MP-10/MP-11 Claude reauth opens OAuth without logging out", async ()
   const calls: string[] = []
   await handleProviderSlashCommand({
     currentProviderId: () => "claude", flashFooter: () => {}, appendNotice: () => {},
-    logoutProvider: async () => { calls.push("logout"); return {kind: "logged_out", result: {provider: "claude", account_profile: "default"}} },
+    logoutProvider: async () => { calls.push("logout"); return {kind: "logged_out", result: {provider: "claude", account_profile: "default", local_only: false}} },
     startProviderLogin: async () => { calls.push("legacy"); return {provider: "claude", account_profile: "default", login_kind: "terminal", login_id: "legacy", auth_url: null, verification_url: null, user_code: null} },
     runProviderSetupToken: async (profile, replace) => { calls.push(`oauth:${profile}:${replace}`); return {provider: "claude", account_profile: profile, login_kind: "terminal_setup_token", login_id: "login-1", auth_url: null, verification_url: null, user_code: null} },
   }, {kind: "provider", raw: "/provider reauth claude", value: "reauth claude"})
   assert.deepEqual(calls, ["oauth:default:true"])
 })
 
-// MP-08 / MP-10 / MP-11: waiting-room actions carry stable IDs, not aliases.
+// MP-08 / MP-10 / MP-11: machine inventory actions carry stable IDs, not aliases.
 for (const provider of ["claude", "claude-p", "claude-headless"]) {
-  test(`MP-08 / MP-10 / MP-11 ${provider} refresh accepts the waiting-room profile ID`, async () => {
+  test(`MP-08 / MP-10 / MP-11 ${provider} refresh accepts the inventory profile ID`, async () => {
     const profile = {
       owner_user_id: "local", provider: "claude", profile_id: "claude-1-opaque", label: "miguel",
       origin: "chariox_created" as const, is_default: true, auth_state: "authenticated" as const,
@@ -860,7 +860,7 @@ test("a login copy never selects its profile after the same kernel connection is
     listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "ma", source_label: "A", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
     copyProviderAccountFromKernel: async () => ({ operation_id: "op", provider: "claude", source_profile_id: "work", target_kernel_id: "b", account_profile: "copied" }),
     getRelayStatus: async () => ({ daemon_id: "b" }),
-    refreshWaitingRoomInventory: async () => { connection = {} },
+    refreshMachineInventory: async () => { connection = {} },
     applyAccountSelection: async () => { assert.fail("the copy belongs to the previous connection") },
   } satisfies ProviderCommandHandlerDeps, { accountCopyBinding: () => connection })
   await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider accounts copy a work", value: "accounts copy a work" })
@@ -870,4 +870,169 @@ test("session process command opens the live read-only view", async () => {
   let opened = false
   await handleProviderSlashCommand({ currentProviderId: () => "codex", flashFooter: () => {}, appendNotice: () => {}, openSessionProcesses: () => { opened = true } }, { kind: "provider", raw: "/processes", value: "session-processes" })
   assert.equal(opened, true)
+})
+
+test("a waiting login copy never selects a profile or claims installation", async () => {
+  const notices: string[] = []
+  const selected: string[] = []
+  let refreshes = 0
+  const wait = { operation_id: "operation", source_kernel_id: "a", target_kernel_id: "b", target_label: "Receiving machine", expires_at_ms: Date.now() + 600_000 }
+  const deps: ProviderCommandHandlerDeps = {
+    currentProviderId: () => "claude", flashFooter() {}, appendNotice: value => notices.push(value),
+    listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "machine", source_label: "Source", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
+    copyProviderAccountFromKernel: async () => wait,
+    getRelayStatus: async () => ({ daemon_id: "b" }),
+    refreshMachineInventory: async () => { refreshes++ },
+    applyAccountSelection: async profile => { selected.push(profile) },
+  }
+  await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider accounts copy a work", value: "accounts copy a work" })
+  assert.deepEqual(selected, [], "a pending copy has no installed profile to select")
+  assert.equal(refreshes, 0, "a pending response does not confirm installation")
+  assert.match(notices.join("\n"), /[Ww]aiting.*Vault.*Receiving machine/)
+  assert.doesNotMatch(notices.join("\n"), /Login copied/)
+})
+
+test("a completed login copy retains selection on the same receiving connection", async () => {
+  const notices: string[] = []
+  const selected: string[] = []
+  let refreshes = 0
+  const deps: ProviderCommandHandlerDeps = {
+    currentProviderId: () => "claude", flashFooter() {}, appendNotice: value => notices.push(value),
+    listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "machine", source_label: "Source", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
+    copyProviderAccountFromKernel: async () => ({ operation_id: "operation", provider: "claude", source_profile_id: "work", target_kernel_id: "b", account_profile: "copied" }),
+    getRelayStatus: async () => ({ daemon_id: "b" }),
+    refreshMachineInventory: async () => { refreshes++ },
+    applyAccountSelection: async profile => { selected.push(profile) },
+  }
+  await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider accounts copy a work", value: "accounts copy a work" })
+  assert.deepEqual(selected, ["copied"])
+  assert.equal(refreshes, 1)
+  assert.match(notices.join("\n"), /Login copied/)
+})
+
+
+test("a pending login copy follows the same operation to installed on its receiving connection", async () => {
+  const notices: string[] = [], selected: string[] = []
+  let refreshes = 0
+  const wait = { operation_id: "pending-operation", source_kernel_id: "a", target_kernel_id: "b", target_label: "Receiving machine", expires_at_ms: Date.now() + 600_000 }
+  const receipt = { operation_id: wait.operation_id, provider: "claude", source_profile_id: "work", target_kernel_id: "b", account_profile: "copied" }
+  let resolve!: (value: typeof receipt) => void
+  const completion = new Promise<typeof receipt>(done => { resolve = done })
+  const followed: string[] = []
+  const connection = {}
+  const deps = Object.assign({
+    currentProviderId: () => "claude", flashFooter() {}, appendNotice: (value: string) => notices.push(value),
+    listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "machine", source_label: "Source", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
+    copyProviderAccountFromKernel: async () => wait,
+    accountCopyBinding: () => connection,
+    getRelayStatus: async () => ({ daemon_id: "b" }),
+    refreshMachineInventory: async () => { refreshes++ },
+    applyAccountSelection: async (profile: string) => { selected.push(profile) },
+  } satisfies ProviderCommandHandlerDeps, {
+    followProviderAccountCopy: async (_offer: unknown, pending: typeof wait, binding: object | undefined) => {
+      assert.equal(binding, connection)
+      followed.push(pending.operation_id)
+      return completion
+    },
+  })
+  const command = handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider accounts copy a work", value: "accounts copy a work" })
+  await new Promise<void>(done => setImmediate(done))
+  assert.deepEqual(selected, [], "pending cannot select an installed profile")
+  assert.equal(refreshes, 0)
+  assert.match(notices.join("\n"), /Waiting.*Vault.*Receiving machine/)
+  assert.doesNotMatch(notices.join("\n"), /Login copied/)
+  resolve(receipt)
+  await command
+  assert.deepEqual(selected, ["copied"], "unlock settlement must select the installed profile without a second copy command")
+  assert.equal(refreshes, 1)
+  assert.deepEqual(followed, [wait.operation_id])
+  assert.equal(notices.filter(notice => notice.includes("Login copied")).length, 1)
+})
+
+test("a pending login copy reports the kernel's final failure without selecting a profile", async () => {
+  const notices: string[] = [], errors: string[] = [], selected: string[] = [], followed: string[] = []
+  let refreshes = 0
+  const wait = { operation_id: "failed-operation", source_kernel_id: "a", target_kernel_id: "b", target_label: "Receiving machine", expires_at_ms: Date.now() + 600_000 }
+  const deps = Object.assign({
+    currentProviderId: () => "claude", flashFooter: (value: string, tone: "info" | "error") => { if (tone === "error") errors.push(value) }, appendNotice: (value: string) => notices.push(value),
+    listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "machine", source_label: "Source", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
+    copyProviderAccountFromKernel: async () => wait,
+    getRelayStatus: async () => ({ daemon_id: "b" }),
+    refreshMachineInventory: async () => { refreshes++ },
+    applyAccountSelection: async (profile: string) => { selected.push(profile) },
+  } satisfies ProviderCommandHandlerDeps, {
+    followProviderAccountCopy: async (_offer: unknown, pending: typeof wait) => {
+      followed.push(pending.operation_id)
+      throw Object.assign(new Error("Receiving CLI missing; install it there, then retry the copy"), { code: "provider_account_copy_cli_missing" })
+    },
+  })
+  await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider accounts copy a work", value: "accounts copy a work" })
+  assert.match(errors.join("\n"), /Receiving CLI missing/)
+  assert.deepEqual(followed, [wait.operation_id])
+  assert.deepEqual(selected, [])
+  assert.equal(refreshes, 0)
+  assert.doesNotMatch(notices.join("\n"), /Login copied/)
+})
+
+
+test("a pending login copy cannot select or announce success after its connection changes", async () => {
+  let connection = {}
+  const original = connection
+  const selected: string[] = [], notices: string[] = []
+  let refreshes = 0
+  const wait = { operation_id: "operation", source_kernel_id: "a", target_kernel_id: "b", target_label: "Target", expires_at_ms: Date.now() + 600_000 }
+  const deps = Object.assign({
+    currentProviderId: () => "claude", flashFooter() {}, appendNotice: (value: string) => notices.push(value),
+    accountCopyBinding: () => connection,
+    listProviderAccountCopyOffers: async () => [{ source_kernel_id: "a", source_machine_id: "machine", source_label: "Source", source_key_thumbprint: "pin", target_kernel_id: "b", provider: "claude", account_profile: "work", label: "Work" }],
+    copyProviderAccountFromKernel: async () => wait,
+    getRelayStatus: async () => ({ daemon_id: "b" }),
+    refreshMachineInventory: async () => { refreshes++ },
+    applyAccountSelection: async (value: string) => { selected.push(value) },
+  } satisfies ProviderCommandHandlerDeps, {
+    followProviderAccountCopy: async (_offer: unknown, pending: typeof wait, binding: object | undefined) => {
+      assert.equal(binding, original)
+      assert.equal(pending.operation_id, wait.operation_id)
+      connection = {}
+      return { operation_id: wait.operation_id, provider: "claude", source_profile_id: "work", target_kernel_id: "b", account_profile: "installed" }
+    },
+  })
+  await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider accounts copy a work", value: "accounts copy a work" })
+  assert.deepEqual(selected, [])
+  assert.equal(refreshes, 0)
+  assert.doesNotMatch(notices.join("\n"), /Login copied/)
+})
+
+test("logout of a shared login says it only removed this machine's copy and --everywhere is explicit", async () => {
+  const notices: string[] = []
+  const requests: Array<{ provider: string; accountProfile: string | undefined; endEverywhere: boolean | undefined }> = []
+  const deps: ProviderCommandHandlerDeps = {
+    currentProviderId: () => "codex",
+    flashFooter: () => {},
+    appendNotice: (message) => notices.push(message),
+    listProviderAccountProfiles: async () => [{
+      owner_user_id: "owner-a", provider: "codex", profile_id: "opaque-copy-id", label: "copy",
+      origin: "chariox_created", is_default: false, auth_state: "authenticated", materializations: [],
+      usage: { profile_id: "opaque-copy-id", provider: "codex", availability: "unavailable", meters: [], source: "provider_not_observed" },
+    }],
+    logoutProvider: async (provider, accountProfile, endEverywhere) => {
+      requests.push({ provider, accountProfile, endEverywhere })
+      return {
+        kind: "logged_out",
+        result: { provider, account_profile: "opaque-copy-id", local_only: !endEverywhere },
+      }
+    },
+  }
+  await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider logout codex copy", value: "logout codex copy" })
+  assert.match(notices[0] ?? "", /logged out on this machine only; other machines keep their copy/)
+  await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider logout codex copy --everywhere", value: "logout codex copy --everywhere" })
+  const everywhere = notices[1]
+  assert.equal(notices.length, 2)
+  assert.ok(everywhere, "the --everywhere logout confirms")
+  assert.match(everywhere, / logged out$/)
+  assert.doesNotMatch(everywhere, /this machine only/)
+  assert.deepEqual(requests, [
+    { provider: "codex", accountProfile: "opaque-copy-id", endEverywhere: false },
+    { provider: "codex", accountProfile: "opaque-copy-id", endEverywhere: true },
+  ])
 })

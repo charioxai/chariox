@@ -120,7 +120,40 @@ pub(super) async fn handle_daemon_peer_request(
             )),
         };
         let response = match result {
-            Ok(receipt) => RelayPeerResponse::ProviderAccountCopyInstalled { receipt },
+            Ok(crate::provider_account_copy::ProviderAccountCopyOutcome::Installed(receipt)) => {
+                RelayPeerResponse::ProviderAccountCopyInstalled { receipt }
+            }
+            Ok(crate::provider_account_copy::ProviderAccountCopyOutcome::Waiting(wait)) => {
+                RelayPeerResponse::ProviderAccountCopyWaiting { wait }
+            }
+            Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
+                code: map_relay_error(&error).code,
+            },
+        };
+        return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
+    }
+    if let RelayPeerRequest::ReadProviderAccountCopyReceipt { binding } = request {
+        let result = match require_bound_managed_context_sender(
+            caller_identity.as_ref(),
+            &encrypted_request,
+        ) {
+            Ok(identity) => {
+                router
+                    .runtime_state()
+                    .read_provider_account_copy_receipt(
+                        stable_peer_daemon_id(from_daemon_id),
+                        &requester_public_key,
+                        identity,
+                        binding,
+                    )
+                    .await
+            }
+            Err(_) => Err(crate::provider_account_copy::failure(
+                "provider_account_copy_unauthorized",
+            )),
+        };
+        let response = match result {
+            Ok(response) => response,
             Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
                 code: map_relay_error(&error).code,
             },
@@ -130,6 +163,7 @@ pub(super) async fn handle_daemon_peer_request(
     if let RelayPeerRequest::InstallProviderAccountCopy {
         binding,
         credential,
+        resume_after_unlock,
     } = request
     {
         let result = match require_bound_managed_context_sender(
@@ -145,6 +179,7 @@ pub(super) async fn handle_daemon_peer_request(
                         identity,
                         binding,
                         credential,
+                        resume_after_unlock,
                     )
                     .await
             }
@@ -153,7 +188,7 @@ pub(super) async fn handle_daemon_peer_request(
             )),
         };
         let response = match result {
-            Ok(receipt) => RelayPeerResponse::ProviderAccountCopyInstalled { receipt },
+            Ok(response) => response,
             Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
                 code: map_relay_error(&error).code,
             },
@@ -532,6 +567,15 @@ pub(super) async fn handle_daemon_peer_request(
                         .pinned_peer_public_key(stable_peer_daemon_id(from_daemon_id))
                         .as_deref()
                         == Some(requester_public_key.as_str()),
+                owners_kernel: require_bound_daemon_sender(
+                    caller_identity.as_ref(),
+                    &encrypted_request,
+                )
+                .is_ok()
+                    && caller_identity.as_ref().is_some_and(|identity| {
+                        router
+                            .peer_is_owners_kernel(identity, stable_peer_daemon_id(from_daemon_id))
+                    }),
             },
         ),
     );
@@ -847,7 +891,8 @@ pub(super) async fn handle_daemon_peer_request(
             }
         }
         RelayPeerRequest::InstallProviderAccountCopy { .. }
-        | RelayPeerRequest::RequestProviderAccountCopy { .. } => {
+        | RelayPeerRequest::RequestProviderAccountCopy { .. }
+        | RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {
             unreachable!("account copy is admitted before generic peer dispatch")
         }
         RelayPeerRequest::Ping { value } => RelayPeerResponse::Pong {
@@ -1353,6 +1398,23 @@ pub(super) async fn handle_daemon_peer_request(
                 };
             }
         },
+        RelayPeerRequest::RunAgentCommand {
+            leased_agent_id,
+            actor,
+            operation,
+        } => match router
+            .relay_agent_command(&leased_agent_id, actor, operation)
+            .await
+        {
+            Ok(result) => RelayPeerResponse::RunAgentCommand { result },
+            Err(error) => {
+                return RelayRequestOutcome {
+                    display_event: None,
+                    encrypted_response: None,
+                    error: Some(map_relay_error(&error)),
+                };
+            }
+        },
         RelayPeerRequest::SubmitLeasedPrompt {
             leased_agent_id,
             expected_profile,
@@ -1507,6 +1569,34 @@ pub(super) async fn handle_daemon_peer_request(
                         encrypted_response: None,
                         error: Some(map_relay_error(&error)),
                     };
+                }
+            }
+        }
+        RelayPeerRequest::GetLeasedTurnAccounting {
+            leased_agent_id,
+            home_prompt_id,
+            provider_run_id,
+            acknowledged_projection_sequence,
+        } => {
+            let accounting = router
+                .runtime_state()
+                .with_app_side_effect_blocking(move |app| {
+                    crate::app::RemoteLeaseRuntime::new(app).leased_turn_accounting(
+                        &leased_agent_id,
+                        &home_prompt_id,
+                        &provider_run_id,
+                        acknowledged_projection_sequence,
+                    )
+                })
+                .await;
+            match accounting {
+                Ok(accounting) => RelayPeerResponse::LeasedTurnAccountingRead { accounting },
+                Err(error) => {
+                    return RelayRequestOutcome {
+                        display_event: None,
+                        encrypted_response: None,
+                        error: Some(map_relay_error(&error)),
+                    }
                 }
             }
         }
@@ -2640,10 +2730,16 @@ fn lease_resource(request: &RelayPeerRequest) -> Option<LeaseResource<'_>> {
         | RelayPeerRequest::RoomTerminal {
             leased_agent_id, ..
         }
+        | RelayPeerRequest::RunAgentCommand {
+            leased_agent_id, ..
+        }
         | RelayPeerRequest::SubmitLeasedPrompt {
             leased_agent_id, ..
         }
         | RelayPeerRequest::LeasedWatchedProcess {
+            leased_agent_id, ..
+        }
+        | RelayPeerRequest::GetLeasedTurnAccounting {
             leased_agent_id, ..
         }
         | RelayPeerRequest::GetLeasedPromptReceipt {
@@ -3177,6 +3273,191 @@ mod tests {
 
     /// MP-08 / MP-09 / MP-10 / MP-11: `chariox.file.copy` slices reach a leased agent's workspace
     /// only from the home that holds its lease, through the real encrypted peer handler.
+
+    // Review of the L15 squash (P1): a forwarding peer counts as one of the owner's own kernels
+    // (row 405 owner reach for leased agents) only when its bound relay identity is this kernel's
+    // Cloud user in the same realm; another user, another realm, a slice, a Kernel identity of
+    // another sender, or a kernel with no Cloud owner never does.
+    #[test]
+    fn only_a_peer_of_the_same_cloud_owner_is_the_owners_kernel() {
+        let _env = crate::env_lock::lock();
+        let router = |cloud: bool| {
+            let mut config = lease_worker_config();
+            config.kernel_runtime_role = crate::config::KernelRuntimeRole::General;
+            config.remote_lease_capacity = None;
+            if !cloud {
+                config.cloud_relay = None;
+            }
+            CommandRouter::with_interactive_capacity(
+                Arc::new(Mutex::new(
+                    DaemonApp::bootstrap(config).expect("kernel should boot"),
+                )),
+                1,
+            )
+        };
+        let identity =
+            |kind: RelaySubjectKind, subject: &str, realm: &str, user: &str| RelayCallerIdentity {
+                realm_id: realm.to_string(),
+                subject: subject.to_string(),
+                subject_kind: kind,
+                expires_at_ms: u64::MAX,
+                token_id: Some("token-1".to_string()),
+                user_id: Some(user.to_string()),
+                public_key_thumbprint: None,
+            };
+        let home = router(true);
+        let sender = "kernel-worker";
+        for (case, peer, expected) in [
+            (
+                "same owner, machine identity",
+                identity(RelaySubjectKind::Machine, "machine-2", "realm-1", "user-1"),
+                true,
+            ),
+            (
+                "same owner, its own kernel identity",
+                identity(RelaySubjectKind::Kernel, sender, "realm-1", "user-1"),
+                true,
+            ),
+            (
+                "another user",
+                identity(RelaySubjectKind::Machine, "machine-2", "realm-1", "user-2"),
+                false,
+            ),
+            (
+                "another realm",
+                identity(RelaySubjectKind::Machine, "machine-2", "realm-2", "user-1"),
+                false,
+            ),
+            (
+                "a kernel identity of another sender",
+                identity(RelaySubjectKind::Kernel, "kernel-else", "realm-1", "user-1"),
+                false,
+            ),
+            (
+                "a slice",
+                identity(RelaySubjectKind::Kernel, "slice:one", "realm-1", "user-1"),
+                false,
+            ),
+        ] {
+            let subject_sender = if peer.subject.starts_with("slice:") {
+                peer.subject.clone()
+            } else {
+                sender.to_string()
+            };
+            assert_eq!(
+                home.peer_is_owners_kernel(&peer, &subject_sender),
+                expected,
+                "{case}"
+            );
+        }
+        assert!(
+            !router(false).peer_is_owners_kernel(
+                &identity(RelaySubjectKind::Machine, "machine-2", "realm-1", "user-1"),
+                sender,
+            ),
+            "a kernel with no Cloud owner treats no peer as its owner's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bound_same_owner_worker_reaches_kernel_requests_through_the_encrypted_handler() {
+        let _env = crate::env_lock::lock();
+        let worktree =
+            crate::test_support::TestWorktree::new("same-owner-encrypted-kernel-request");
+        let mut config = lease_worker_config();
+        config.kernel_runtime_role = crate::config::KernelRuntimeRole::General;
+        config.remote_lease_capacity = None;
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request().with_owner_user_id("user-1"))
+            .unwrap();
+        app.agents()
+            .bind_remote_execution(
+                agent.id(),
+                crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: "owner-worker".into(),
+                    worker_machine_id: "owner-machine".into(),
+                    execution_lease_id: "owner-lease".into(),
+                    leased_agent_id: "owner-leased-agent".into(),
+                    active_worker_provider_run_id: Some("owner-worker-run".into()),
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
+                    worker_worktree_id: None,
+                },
+            )
+            .unwrap();
+        let router = Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            4,
+        ));
+        let state = Arc::new(RwLock::new(RelayClientState::default()));
+        let private = relay_crypto::generate_private_key_base64();
+        let public = relay_crypto::public_key_from_private_key_base64(&private).unwrap();
+        let identity =
+            scoped_machine_identity("owner-machine", Some(public_key_thumbprint(&public)));
+        let context = crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext {
+            home_kernel_id: config.daemon_id.clone(),
+            home_session_id: session.id().into(),
+            home_agent_id: agent.id().into(),
+            home_prompt_id: None,
+            leased_agent_id: "owner-leased-agent".into(),
+            worker_kernel_id: "owner-worker".into(),
+            worker_machine_id: "owner-machine".into(),
+            worker_provider_run_id: "owner-worker-run".into(),
+            worker_worktree_path: worktree.path().display().to_string(),
+            worker_workspace_identity: crate::io::WorkspaceIdentity::local(
+                worktree.path().display().to_string(),
+            ),
+        };
+        let ask = |identity| {
+            let (router, state, private, context) = (
+                router.clone(),
+                state.clone(),
+                private.clone(),
+                context.clone(),
+            );
+            let target = config.relay_public_key.clone();
+            async move {
+                send_authenticated_peer_request_for_test(
+                    &router,
+                    &state,
+                    "owner-worker",
+                    identity,
+                    &private,
+                    &target,
+                    RelayPeerRequest::ForwardMetaRuntimeTool {
+                        context,
+                        tool_name: "chariox_kernel_request".into(),
+                        arguments: serde_json::json!({"request":{"ListSessions":null}}),
+                    },
+                )
+                .await
+            }
+        };
+        let first = ask(identity.clone()).await;
+        assert!(matches!(&first, Ok(RelayPeerResponse::MetaRuntimeToolHandled { result })
+            if result.ok && result.payload.to_string().contains("SessionsListed")),
+            "the real encrypted handler must compose the bound same-owner identity with home reach: {first:?}");
+        let mut unbound = identity.clone();
+        unbound.public_key_thumbprint = Some("not-the-encrypted-sender".into());
+        assert!(
+            ask(unbound).await.is_err(),
+            "same-owner metadata without sender binding must not grant owner reach"
+        );
+        let mut foreign = identity.clone();
+        foreign.user_id = Some("another-owner".into());
+        assert!(
+            ask(foreign).await.is_err(),
+            "the same authenticated sender of another owner still needs its own sudo authority"
+        );
+        let after = ask(identity).await;
+        assert!(
+            matches!(after, Ok(RelayPeerResponse::MetaRuntimeToolHandled { result }) if result.ok),
+            "refused peers must not change the current owner's successful encrypted path"
+        );
+    }
 
     // MP-08 / MP-09 / MP-10 / MP-11 (files r1): the files of this machine answer a kernel of the
     // same Cloud owner and nobody else, and never from the kernel's own state.

@@ -188,7 +188,7 @@ impl Worker {
             .unwrap()
             .id()
             .to_string();
-        self.app.pty.remove_process(run.id()).unwrap();
+        self.app.pty.remove_process_retrying(run.id()).unwrap();
         (delivered, prompt_id)
     }
 

@@ -1,6 +1,10 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 AM-ASK: authenticated non-blocking questions.
 use super::*;
 
+#[cfg(unix)]
+#[path = "async_popup/local_card_factory.rs"]
+mod local_card_factory;
+
 fn browser_region() -> crate::session::RuntimeInteractionBrowserRegion {
     crate::session::RuntimeInteractionBrowserRegion {
         tab_id: "tab-one".into(),
@@ -39,6 +43,7 @@ async fn async_popup_browser_region_preserves_equal_timestamp_card_order() {
         let mut second = serde_json::to_value(second).unwrap();
         second["requested_at_ms"] = first.requested_at_ms().into();
         session.add_interaction_fixture(first.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: region.clone(),
         }));
         session.add_interaction_fixture(serde_json::from_value(second).unwrap());
@@ -125,6 +130,7 @@ async fn async_popup_browser_region_projects_movement_and_closes_exactly_once_on
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: initial.clone(),
         }));
         sessions.restore_session(session);
@@ -186,6 +192,7 @@ async fn a_browser_region_card_is_bound_again_to_the_page_a_restart_brought_back
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: initial.clone(),
         }));
         sessions.restore_session(session);
@@ -239,6 +246,7 @@ async fn a_restarted_card_whose_tab_cannot_be_restored_ends_with_a_plain_reason(
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(&id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: region,
         }));
         sessions.restore_session(session);
@@ -347,6 +355,7 @@ async fn a_browser_region_card_is_raised_answered_by_the_owner_and_closed() {
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: browser_region(),
         }));
         sessions.restore_session(session);
@@ -621,6 +630,17 @@ async fn answer_choice_through_router(
     user: &str,
     client: &str,
 ) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
+    answer_reply_through_router(f, id, choice, None, user, client).await
+}
+
+async fn answer_reply_through_router(
+    f: &Fixture,
+    id: &str,
+    choice: &str,
+    reply: Option<&str>,
+    user: &str,
+    client: &str,
+) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
     use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity(f.app.clone(), 8);
     let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)
@@ -633,7 +653,7 @@ async fn answer_choice_through_router(
             session_id: f.room.clone(),
             interaction_id: id.into(),
             choice_id: choice.into(),
-            custom_reply: None,
+            custom_reply: reply.map(str::to_owned),
             passkey: None,
             passkey_remember_minutes: None,
         },
@@ -901,7 +921,7 @@ async fn async_popup_keeps_multiple_questions_and_prioritizes_a_blocking_card() 
     let receiver = f
         .runtime
         .create_runtime_interaction(
-            crate::runtime::state::CardKind::NativePermissionInput,
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
             &f.room,
             blocking,
         )
@@ -1512,6 +1532,13 @@ async fn async_popup_reconciles_source_ended_during_card_registration() {
         None,
         None,
     )
+    .with_question_reply(crate::session::RuntimeInteractionCustomChoice::new(
+        "reply",
+        "Reply",
+        None,
+        Some(1),
+        None,
+    ))
     .closing_with_wake(source.id);
     f.runtime
         .arm_interaction_wake(&f.room, &f.agent, card)
@@ -1660,7 +1687,7 @@ async fn answering_a_card_on_a_managed_kernel_does_not_wait_for_itself() {
     let receiver = f
         .runtime
         .create_runtime_interaction(
-            crate::runtime::state::CardKind::NativePermissionInput,
+            crate::runtime::state::InteractionSurface::named("provider_native_permission"),
             &f.room,
             card,
         )
@@ -1708,6 +1735,7 @@ async fn async_popup_browser_verification_requires_this_cards_positive_receipt()
         let mut session = sessions.get_session(&f.room).unwrap();
         let card = session.remove_active_interaction(id).unwrap();
         session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
             browser_region: region.clone(),
         }));
         sessions.restore_session(session);
@@ -1824,6 +1852,7 @@ async fn row655_a_cancel_choice_with_another_id_leaves_one_cancel() {
 fn row655_a_card_on_an_element_without_visible_area_tells_the_agent_it_is_not_open() {
     let mut region = browser_region();
     let visible = crate::session::RuntimeInteractionView {
+        room_browser: None,
         browser_region: region.clone(),
     };
     assert_eq!(
@@ -1837,6 +1866,7 @@ fn row655_a_card_on_an_element_without_visible_area_tells_the_agent_it_is_not_op
         height: 0,
     };
     let hidden = crate::session::RuntimeInteractionView {
+        room_browser: None,
         browser_region: region,
     };
     let note = super::super::tool_dispatch::hidden_region_note(Some(&hidden)).unwrap();
@@ -1850,6 +1880,7 @@ fn row655_a_card_on_an_element_without_visible_area_tells_the_agent_it_is_not_op
 #[test]
 fn row574_a_plain_browser_card_gets_a_done_choice_and_a_self_closing_one_does_not() {
     let view = |done_text: Option<&str>| crate::transport::runtime_tools::RequestPopupViewArgs {
+        room_environment_id: None,
         browser_region: crate::transport::runtime_tools::RequestPopupBrowserRegionArgs {
             tab_id: "tab-one".into(),
             reference: "backend:42".into(),
@@ -1899,4 +1930,221 @@ fn row574_a_plain_browser_card_gets_a_done_choice_and_a_self_closing_one_does_no
         ["cancel"],
         "a question without a page gets no Done"
     );
+}
+
+/// Row 655 (one card per Tab, Mac 11-26): the agent's newer plain card on the same Tab replaces its open plain card
+/// (the older one ends unavailable, so card and durable wake stay one record); a page-text, verification or
+/// condition-bound card is never replaced.
+#[tokio::test]
+async fn row655_a_newer_card_on_the_same_tab_replaces_the_open_one_but_never_a_special_card() {
+    let f = fixture("async-popup-one-card-per-tab", true).await;
+    f.begin(&f.prompt_id);
+    let first = seed_card(&f, browser_region()).await;
+    let agent = f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_interactions()[0]
+        .agent_id()
+        .unwrap()
+        .to_owned();
+    let request = |region: crate::session::RuntimeInteractionBrowserRegion| {
+        crate::session::RuntimeInteraction::new(
+            format!("interaction-new-{:x}", rand::random::<u64>()),
+            &agent,
+            crate::session::RuntimeInteractionKind::Choice,
+            crate::session::RuntimeInteractionLevel::Info,
+            None,
+            "Now type the code from the email".to_owned(),
+            vec![crate::session::RuntimeInteractionChoice::new(
+                "cancel", "Cancel", "cancel", None,
+            )],
+            None,
+            None,
+            None,
+        )
+        .with_view(crate::session::RuntimeInteractionView {
+            room_browser: None,
+            browser_region: region,
+        })
+    };
+    let replaced = f
+        .runtime
+        .one_card_per_tab(&f.room, &agent, &request(browser_region()))
+        .unwrap();
+    assert_eq!(
+        replaced.as_deref(),
+        Some(first.as_str()),
+        "the open plain card on the Tab is replaced"
+    );
+    let open = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    assert!(
+        open.active_interactions()
+            .iter()
+            .all(|card| card.id() != first),
+        "the older card is closed"
+    );
+    let told = answers(&f, &first);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["status"], "unavailable");
+    assert_eq!(
+        told[0]["reply"],
+        "Replaced by the agent's newer card on the same page"
+    );
+    // A page-text card on the Tab keeps its own lifecycle; so does a new request that waits for page text.
+    let mut waiting = browser_region();
+    waiting.done_text = Some("Signed in".into());
+    let text_card = seed_card(&f, waiting.clone()).await;
+    assert_eq!(
+        f.runtime
+            .one_card_per_tab(&f.room, &agent, &request(browser_region()))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        f.runtime
+            .one_card_per_tab(&f.room, &agent, &request(waiting))
+            .unwrap(),
+        None
+    );
+    assert!(f
+        .runtime
+        .owned
+        .session_store
+        .get_session(&f.room)
+        .unwrap()
+        .active_interactions()
+        .iter()
+        .any(|card| card.id() == text_card));
+}
+
+async fn seed_card(f: &Fixture, region: crate::session::RuntimeInteractionBrowserRegion) -> String {
+    let id = ask(f, serde_json::json!({})).await["interaction_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut sessions = f.runtime.owned.session_store.write();
+    let mut session = sessions.get_session(&f.room).unwrap();
+    let card = session.remove_active_interaction(&id).unwrap();
+    session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+        room_browser: None,
+        browser_region: region,
+    }));
+    sessions.restore_session(session);
+    id
+}
+
+#[tokio::test]
+async fn taxonomy_question_both_answer_shapes_use_one_type_and_deliver_exact_free_text() {
+    for (label, extra, fixed_count) in [
+        ("taxonomy-question-choices", serde_json::json!({}), 2),
+        (
+            "taxonomy-question-text-only",
+            serde_json::json!({"choices":[]}),
+            0,
+        ),
+    ] {
+        let f = fixture(label, true).await;
+        f.begin(&f.prompt_id);
+        let result = ask(&f, extra).await;
+        let id = result["interaction_id"].as_str().unwrap();
+        let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+        let card = session
+            .active_interactions()
+            .iter()
+            .find(|card| card.id() == id)
+            .unwrap();
+        assert_eq!(card.card_type(), "Question");
+        assert_eq!(
+            crate::session::runtime_card_class(card.card_type()),
+            Some("person action or answer")
+        );
+        assert_eq!(card.choices().len(), fixed_count);
+        let reply = card.custom_choice().expect("both shapes offer free text");
+        answer_reply_through_router(
+            &f,
+            id,
+            reply.id(),
+            Some("Something else exactly"),
+            "local",
+            "owner-client",
+        )
+        .await
+        .unwrap();
+        assert_eq!(answers(&f, id)[0]["reply"], "Something else exactly");
+        assert!(f
+            .runtime
+            .owned
+            .session_store
+            .get_session(&f.room)
+            .unwrap()
+            .active_interactions()
+            .is_empty());
+    }
+}
+
+// Internal view-state mutation only; the A/B controller fixture proves admission/factory authority.
+#[tokio::test]
+async fn room_popup_observation_and_rebind_preserve_the_original_room_authority() {
+    let f = fixture("room-popup-preserve-binding", true).await;
+    f.begin(&f.prompt_id);
+    let region = browser_region();
+    let id = seed_card(&f, region.clone()).await;
+    let authority = crate::session::RuntimeInteractionRoomBrowser {
+        session_id: f.room.clone(),
+        environment_id: "reserved-room-environment".into(),
+    };
+    {
+        let mut sessions = f.runtime.owned.session_store.write();
+        let mut session = sessions.get_session(&f.room).unwrap();
+        let card = session.remove_active_interaction(&id).unwrap();
+        session.add_interaction_fixture(card.with_view(crate::session::RuntimeInteractionView {
+            room_browser: Some(authority.clone()),
+            browser_region: region.clone(),
+        }));
+        sessions.restore_session(session);
+    }
+    let current_view = || {
+        f.runtime
+            .owned
+            .session_store
+            .get_session(&f.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .find(|card| card.id() == id)
+            .unwrap()
+            .view()
+            .unwrap()
+            .clone()
+    };
+    let mut moved = region.clone();
+    moved.rect.y += 1;
+    f.runtime
+        .owned
+        .update_browser_region_card(&f.room, &id, &region, moved.clone())
+        .unwrap();
+    assert_eq!(current_view().room_browser.as_ref(), Some(&authority));
+    assert_eq!(current_view().browser_region, moved);
+    let mut navigated = moved.clone();
+    navigated.document_id = "next-document".into();
+    navigated.reference = "next-room-reference".into();
+    navigated.generation += 1;
+    f.runtime
+        .owned
+        .rebind_browser_region_card(&f.room, &id, &moved, navigated.clone())
+        .unwrap();
+    assert_eq!(current_view().room_browser.as_ref(), Some(&authority));
+    assert_eq!(current_view().browser_region, navigated);
+    let mut other_tab = navigated.clone();
+    other_tab.tab_id = "another-tab".into();
+    assert!(f
+        .runtime
+        .owned
+        .rebind_browser_region_card(&f.room, &id, &navigated, other_tab)
+        .is_err());
+    assert_eq!(current_view().room_browser.as_ref(), Some(&authority));
+    assert_eq!(current_view().browser_region, navigated);
 }

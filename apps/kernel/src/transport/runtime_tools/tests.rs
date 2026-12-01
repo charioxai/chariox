@@ -908,13 +908,14 @@ fn computer_credential_description_matches_target_bound_approval() {
     }
 }
 
-// MP-08/MP-10: both advertised names allow acknowledgement-only notices.
+// One Question type accepts choices plus free text, or free text alone.
 #[test]
-fn popup_notice_schema_accepts_one_fixed_choice() {
+fn popup_question_schema_accepts_free_text_only() {
     let specs = credential_runtime_tool_specs();
     for name in [REQUEST_POPUP_TOOL, REQUEST_POPUP_TOOL_ALIAS] {
         let spec = specs.iter().find(|spec| spec.name == name).unwrap();
-        assert_eq!(spec.input_schema["properties"]["choices"]["minItems"], 1);
+        assert_eq!(spec.input_schema["properties"]["choices"]["minItems"], 0);
+        assert!(spec.description.contains("free-text-only Question"));
     }
 }
 
@@ -943,7 +944,12 @@ fn vflag_popup_tool_tells_agents_to_use_wait_false_for_human_steps() {
         .into_iter()
         .find(|spec| spec.name == REQUEST_POPUP_TOOL)
         .expect("popup tool is advertised");
-    assert!(spec.description.contains("use wait:false and yield"));
+    assert!(spec
+        .description
+        .contains("Use wait:false when other work can continue, especially slow person steps"));
+    assert!(spec.description.contains(
+        "After you yield or end the turn, attributed answers arrive in your inbox and wake you."
+    ));
     assert!(spec.description.contains("about 5 minutes"));
 }
 
@@ -955,6 +961,6 @@ fn popup_tool_tells_agents_a_reply_line_wakes_nobody() {
         .expect("popup tool is advertised");
     assert!(spec
         .description
-        .contains("`FOR <name>:` in your reply wakes nobody"));
+        .contains("A `FOR <name>:` reply wakes nobody."));
     assert!(spec.input_schema["properties"]["idempotency_key"].is_object());
 }

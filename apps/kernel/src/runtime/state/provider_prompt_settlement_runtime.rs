@@ -440,6 +440,33 @@ impl KernelRuntimeState {
                     started_next_prompt: false,
                 });
             }
+            if owned
+                .provider_store
+                .run_uses_structured_prompt_io(&provider_run)
+            {
+                self.finish_owned_prompt_abort(
+                    &crate::app::KernelPromptAbortDispatch {
+                        session_id: session_id.into(),
+                        provider_run_id: provider_run_id.into(),
+                        prompt_id: active_prompt.id().into(),
+                        source_attachment_id: active_prompt.source_attachment_id().into(),
+                        pty_input: b"\x03",
+                    },
+                    false,
+                )
+                .await?;
+                return Ok(crate::app::ProviderRunExitSessionSummary {
+                    had_active_prompt: true,
+                    cancelled_prompt: true,
+                    started_next_prompt: owned
+                        .prompt_state_owner
+                        .active_prompt_for_agent(
+                            &owned.session_store.get_session(session_id)?,
+                            &agent_id,
+                        )
+                        .is_some(),
+                });
+            }
             let task_settlement = owned.settle_agent_task(
                 session_id,
                 &agent_id,
@@ -890,13 +917,25 @@ impl KernelRuntimeState {
                         &retired_provider_run_id,
                     );
                     owned.provider_run_projection.update(outcome.into_run());
-                    let (_, process_key) = self
+                    let removal = self
                         .with_app_side_effect(|app| {
                             crate::app::ProviderLaunchProcessRuntime::new(app)
                                 .remove_run(&retired_provider_run_id)
                         })
-                        .await
-                        .unwrap_or((false, None));
+                        .await;
+                    if removal
+                        .as_ref()
+                        .is_err_and(crate::pty::cleanup_retained_for_retry)
+                    {
+                        // A pending reap keeps the shared PTY target retiring; finish it so the
+                        // next workflow turn launches a fresh process instead of waiting on it.
+                        let state = self.clone();
+                        let retired = retired_provider_run_id.clone();
+                        tokio::spawn(async move {
+                            let _ = state.finish_provider_process_retirement(&retired).await;
+                        });
+                    }
+                    let (_, process_key) = removal.unwrap_or((false, None));
                     owned.remove_provider_process_tracking_for_run(
                         &retired_provider_run_id,
                         process_key,
@@ -926,12 +965,19 @@ impl KernelRuntimeState {
             owned.prepare_turn_substitute_return_handoff(&provider_run);
         }
         let started_next_on_run = completion.completion.started_next.is_some();
-        if let Some(dispatch) = completion.dispatch {
-            if let Err(error) = self
-                .enqueue_prompt_dispatch_after_liveness(&dispatch, owned)
-                .await
-            {
-                let _ = self.fail_prompt_dispatch(dispatch, error).await;
+        if let Some(next) = completion.dispatch {
+            match next {
+                super::owned::NextPromptDispatch::Submit(dispatch) => {
+                    if let Err(error) = self
+                        .enqueue_prompt_dispatch_after_liveness(&dispatch, owned)
+                        .await
+                    {
+                        let _ = self.fail_prompt_dispatch(dispatch, error).await;
+                    }
+                }
+                super::owned::NextPromptDispatch::Failed(dispatch, error) => {
+                    let _ = self.fail_unprepared_prompt(dispatch, error).await;
+                }
             }
         } else if let Some(workflow_run_id) = settling_workflow_run_id.as_deref() {
             owned
