@@ -235,7 +235,6 @@ fn an_earlier_lifes_watcher_run_ends_by_its_recorded_path() {
     // The earlier life ends without its destructors.
     std::mem::forget(earlier);
     super::run::end_run_left_by_an_earlier_life(&record);
-    script.wait().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while crate::test_support::process_alive(job) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -243,6 +242,7 @@ fn an_earlier_lifes_watcher_run_ends_by_its_recorded_path() {
     let survived = crate::test_support::process_alive(job);
     // SAFETY: the positive PID of the job this test started; never a group.
     unsafe { libc::kill(job, libc::SIGKILL) };
+    script.wait().unwrap();
     assert!(
         !survived,
         "the earlier life's job outlived the next run's start"
