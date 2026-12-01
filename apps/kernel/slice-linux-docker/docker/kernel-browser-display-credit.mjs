@@ -21,6 +21,7 @@ const frameKinds={video:1,stripes:2,tiles:3,png:4};
 // never stops changing (an animation) video is always in hand, and the canvas would never become exact again.
 const SETTLING_MS=1000;
 export function nativePatchable(stream,sample,producer=stream.producer,now=performance.now()){
+ if(stream.tabDisplay)return false;
  return !(producer?.holdsVideo&&now-(stream.keyAt??-Infinity)<SETTLING_MS)&&stream.canPatchNative(sample);
 }
 // Row 341 (A): the exact still at the viewer's density, once per page picture (the native raster's signature), document,

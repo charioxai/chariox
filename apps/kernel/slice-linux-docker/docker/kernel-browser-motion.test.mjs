@@ -286,6 +286,7 @@ test('MP-08/MP-10 small damage of a settling page continues the video chain in h
   assert.equal(nativePatchable(stream,{serial:12,raw:{...raw,serial:12,base_serial:10}}),false,'queued video work of a settling page keeps the chain');
   assert.equal(nativePatchable(stream,{serial:11,raw},{holdsVideo:false}),true);
   assert.equal(nativePatchable(stream,{serial:12,raw:{...raw,serial:12,base_serial:10}},f.m,stream.keyAt+1001),true,'a second after the key an animated page patches again: its canvas becomes exact');
+  assert.equal(nativePatchable({...stream,tabDisplay:true},{serial:11,raw},{holdsVideo:false}),false,'a navigation preview Tab display keeps its H.264 chain instead of emitting DPB-breaking patches');
   f.hold();f.offer(12);assert.equal(f.m.holdsVideo,true,'an encode in flight holds video too');f.release();await f.m.active;
  }finally{await stream.close()}
 });
