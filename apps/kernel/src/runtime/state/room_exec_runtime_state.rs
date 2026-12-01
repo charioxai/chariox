@@ -13,6 +13,11 @@ use crate::runtime::command::{KernelCaller, KernelCallerKind};
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
 impl KernelRuntimeState {
+    /// Whether this Room's launch `exec_id` was placed on another kernel.
+    pub(crate) fn room_exec_is_placed(&self, session_id: &str, exec_id: &str) -> bool {
+        self.owned.room_execs.is_placed(session_id, exec_id)
+    }
+
     pub(crate) fn authorize_queued_exec(
         &self,
         intent: &crate::room_exec::LaunchIntent,
@@ -161,7 +166,7 @@ impl KernelRuntimeState {
         };
         Ok(match operation {
             Operation::ExecList => ResultData::ExecListed {
-                execs: service.list(scope),
+                execs: service.list_with_placed(scope).await,
             },
             Operation::ExecOpen {
                 command,

@@ -66,6 +66,9 @@ pub enum CommandExit {
     Signaled { signal: i32 },
 }
 
+/// How long a list waits for another kernel to say how it holds a launch placed there.
+const PLACED_STATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExecState {
@@ -499,6 +502,39 @@ impl RoomExecService {
             .collect()
     }
 
+    /// [`Self::list`], with each launch placed on another kernel read as that kernel lists it while
+    /// it holds it there, so the hold and its wait are named here too. Asked only when listed; a
+    /// target that does not answer in time leaves the row as it is.
+    pub async fn list_with_placed(&self, session_id: &str) -> Vec<ExecSummary> {
+        let mut execs = self.list(session_id);
+        for exec in &mut execs {
+            if exec.state != ExecState::Running {
+                continue;
+            }
+            let Some(placed) = self
+                .record(session_id, &exec.exec_id)
+                .ok()
+                .and_then(|record| record.place.borrow().clone())
+            else {
+                continue;
+            };
+            let Some(remote_id) = placed.remote_id.get() else {
+                continue;
+            };
+            let asked =
+                tokio::time::timeout(PLACED_STATE_WAIT, placed.target.state(remote_id)).await;
+            if let Ok(Ok(Some(held @ ExecState::Queued { .. }))) = asked {
+                exec.state = held;
+            }
+        }
+        execs
+    }
+
+    pub(crate) fn is_placed(&self, session_id: &str, exec_id: &str) -> bool {
+        self.record(session_id, exec_id)
+            .is_ok_and(|record| record.place.borrow().is_some())
+    }
+
     fn record(&self, session_id: &str, exec_id: &str) -> Result<Arc<Record>, DaemonError> {
         self.inner
             .records
@@ -690,6 +726,7 @@ impl RoomExecService {
                 .acting_agent
                 .as_ref()
                 .map(|agent| format!("{origin_kernel}/{agent}")),
+            remote_id: Default::default(),
         })));
         record.changed.notify_waiters();
         Ok(())
