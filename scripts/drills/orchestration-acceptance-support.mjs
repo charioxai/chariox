@@ -1,6 +1,6 @@
 // Private real kernels, encrypted relay, provider account enrollment and shipped TUI.
 import assert from "node:assert/strict"
-import { spawn, execFileSync } from "node:child_process"
+import { spawn, spawnSync, execFileSync } from "node:child_process"
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, rmSync } from "node:fs"
 import { createServer, createConnection } from "node:net"
@@ -36,24 +36,19 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
   }
   const save = (name, value) => writeFileSync(join(evidence, name), JSON.stringify(value, null, 2))
   const env = { PATH: process.env.PATH, NODE_OPTIONS: "--max-old-space-size=3072", IS_SANDBOX: "1", SHELL: "/bin/bash" }
+  // Each started process runs in its own transient scope (systemd-run --scope execs it in place, so the
+  // handle is the process itself). Cleanup stops the scopes: everything a process left behind ends with
+  // its scope, and no PID is ever signalled from a process listing.
+  const scopes = []
   function start(binary, args, extra, label, cwd) {
     const fd = openSync(join(evidence, `${label}.log`), "a", 0o600)
-    const child = spawn(binary, args, { env: { ...env, ...extra }, cwd, stdio: ["ignore", fd, fd] })
+    const scope = `drill-${process.pid}-${label}-${scopes.length + 1}.scope`
+    const child = spawn("systemd-run", ["--scope", "--quiet", "--collect", "-p", "TimeoutStopSec=5", `--unit=${scope}`, binary, ...args], { env: { ...env, ...extra }, cwd, stdio: ["ignore", fd, fd] })
     assert(Number.isSafeInteger(child.pid) && child.pid > 1)
-    processes.push(child); record("started", { label, pid: child.pid }); return child
+    scopes.push(scope); processes.push(child); record("started", { label, pid: child.pid, scope }); return child
   }
   let cloud, tui
   const cleanup = async () => {
-    // A PID is bound to its Linux start time when collected and signalled only while it still has it,
-    // so a PID reused by another process (a restarted kernel's old process, or a child that exited
-    // during cleanup) is never signalled. Only children Node has not reaped are roots.
-    const startOf = pid => { try { const stat = readFileSync(`/proc/${pid}/stat`, "utf8"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] } catch { return null } }
-    const roots = processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid)
-    const owned = new Map(roots.map(pid => [pid, startOf(pid)]).filter(([, start]) => start !== null))
-    const parents = execFileSync("ps", ["-eo", "pid=,ppid="]).toString().trim().split("\n").map(line => line.trim().split(/\s+/).map(Number))
-    for (let n = 0; n < parents.length; n++) for (const [pid, parent] of parents) if (owned.has(parent) && !owned.has(pid)) { const start = startOf(pid); if (start !== null) owned.set(pid, start) }
-    const alive = pid => startOf(pid) === owned.get(pid)
-    const signal = (pid, value) => { try { process.kill(pid, value) } catch (e) { if (e.code !== "ESRCH") throw e } }
     for (const name of captureLedgers ? ["a", "b"] : []) {
       const db = join(root, name, "chariox/history/operational.db")
       if (existsSync(db)) save(`public-history-${name}.json`, JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", db, "SELECT sequence,session_id,agent_id,kind,text,document_json FROM public_history ORDER BY sequence"]).toString() || "[]"))
@@ -68,12 +63,10 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       try { await until(() => p.exitCode !== null || p.signalCode !== null, `exit ${p.pid}`, 15000) }
       catch { p.kill("SIGKILL"); await until(() => p.exitCode !== null || p.signalCode !== null, `kill ${p.pid}`, 5000) }
     }
-    for (const pid of owned.keys()) if (Number.isSafeInteger(pid) && pid > 1 && alive(pid)) signal(pid, "SIGTERM")
-    await delay(500)
-    for (const pid of owned.keys()) if (Number.isSafeInteger(pid) && pid > 1 && alive(pid)) signal(pid, "SIGKILL")
+    for (const scope of scopes) spawnSync("systemctl", ["stop", scope], { stdio: "ignore" })
     cloud?.closeAllConnections(); cloud?.close()
     rmSync(root, { recursive: true, force: true })
-    record("cleanup", { stateRemoved: !existsSync(root), liveChildren: processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid) })
+    record("cleanup", { stateRemoved: !existsSync(root), liveChildren: processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid), liveScopes: scopes.filter(scope => spawnSync("systemctl", ["is-active", "--quiet", scope]).status === 0) })
   }
   try {
     const secret = randomBytes(32).toString("base64url"), realm = `ao-${randomUUID()}`
