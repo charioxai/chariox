@@ -527,7 +527,12 @@ export class DisplayStream {
     const was = this.parked;
     this[watch ? 'watchParked' : 'viewParked'] = Boolean(parked);
     if (this.parked === was) return;
-    this.invalidate(true,'park'); this.regionSource?.park?.(this.parked);
+    // Keep the continuous H.264 reference chain across viewer park/unpark on an unprotected Tab display
+    // when no encoded frame is discarded (same DPB as the live viewer VideoDecoder).
+    if (this.tabDisplay && !watch && this.dependencies && this.previous && this.compositorMasks === '[]' && this.producer && !this.producer.holdsVideo) {
+      this.producer.dropPending(); this.refiner?.invalidate();
+    } else this.invalidate(true,'park');
+    this.regionSource?.park?.(this.parked);
     if (!this.parked) { for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null; }
   }
   waitUnparked(ms) {

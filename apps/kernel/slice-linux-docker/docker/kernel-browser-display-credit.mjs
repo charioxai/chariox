@@ -112,6 +112,16 @@ async function displayCreditOnce(host, stream, command, signal) {
   const epoch = host.inputEpochs.get(tab.tab_id) ?? 0;
   const compositor=await host.compositorFor(tab,stream);
   const regionRevision=compositor?.regionRevision;
+  const sample=compositor?.sample(),p=stream.producer;
+  const producerCurrent=Boolean(p&&p.source===compositor&&(!p.holdsVideo||p.frames.every(f=>f.document_id===tab.document_id)&&(!p.active||p.activeDocumentId===tab.document_id)));
+  const tabPFrameSafe=Boolean(
+    stream.tabDisplay&&stream.dependencies&&stream.previous&&stream.compositorMasks==='[]'
+    &&!(host.protection?.targets?.length||host.protection?.values?.length)
+    &&stream.acceptsCredit(command.after_sequence)
+    &&producerCurrent
+    &&sample&&sample.width===stream.previous.width&&sample.height===stream.previous.height
+    &&!(sample.raw?.[displayMaskRegions]?.length)
+  );
   if(stream.compositorRegionRevision!==regionRevision){
     // MP-11: no pixels may leave during the metadata fence. Keep only the
     // local canvas bookkeeping until a fresh capture decides whether its
@@ -126,6 +136,7 @@ async function displayCreditOnce(host, stream, command, signal) {
     // Unsent old frames still retire; unknown/new geometry takes a key.
     const stable=nativeRegionBaseCurrent(stream,compositor,tab.document_id,host.protection);
     if(stable){stream.producer.retireUnsent(undefined,'region_stable');stream.refiner?.invalidate();}
+    else if(tabPFrameSafe){stream.refiner?.invalidate();if(!p.holdsVideo){p.dropPending();p.lastSerial=-1;p.offer(sample);}}
     else{
       // Keep an already-encoded or in-flight post-fence independent keyframe for this exact sample instead of re-encoding it.
       const ready=compositor?.sample?.(),p=stream.producer,freshKey=Boolean(ready&&p?.source===compositor&&(
@@ -136,7 +147,6 @@ async function displayCreditOnce(host, stream, command, signal) {
     }
     stream.compositorRegionRevision=regionRevision;
   }
-  const sample=compositor?.sample();
   let source;
   // MP-08/MP-10/MP-11: an admitted native source refreshing its masks
   // must not put an exact CDP capture in front of the next input credit.
@@ -148,7 +158,7 @@ async function displayCreditOnce(host, stream, command, signal) {
     // Admit recovery before selecting a native patch or taking an encoded
     // packet. A lost canvas base also reoffers any skipped patchable source.
     // Once retired, empty credits must let the pending recovery key finish.
-    if(stream.previous&&(stream.document_id!==tab.document_id||!stream.acceptsCredit(command.after_sequence)))stream.invalidate(true,stream.document_id!==tab.document_id?'document':'credit_lag');
+    if(stream.previous&&(!stream.acceptsCredit(command.after_sequence)||stream.document_id!==tab.document_id&&!tabPFrameSafe))stream.invalidate(true,stream.document_id!==tab.document_id?'document':'credit_lag');
     if(!stream.refiner||stream.refinerDocument!==tab.document_id){await stream.refiner?.close();stream.refiner=new NativeRefiner(async binding=>(binding.pixels!==undefined?await displayCreditViewerStill(host,tab,stream,binding):null)??(binding.native?binding.sample:region&&stream.regionSource.exactCapture?await stream.regionSource.exactCapture():await host.displayScreenshot(tab,null,false)),{now:()=>performance.now(),prepareTiles:true,...(stream.tabDisplay?{quietNativeMs:1200}:{}),timing:host.timing});stream.refinerDocument=tab.document_id;}
     // Row 341 (A): while a still at the viewer's density is pending, refinement follows the page's pixels, not the source's
     // frame serial: the clip-scale capture itself repaints the page, and a new serial for the

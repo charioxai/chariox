@@ -87,7 +87,7 @@ export class BrowserDisplayPresenter {
       if(!validMoves(frame))throw Error('MD-DISPLAY: move geometry');
       if(frame.kind!=='video'||!videoCodecs.includes(frame.codec)||typeof frame.key!=='boolean')throw Error('MD-DISPLAY: unsupported frame');
       const sequence=this.decodeSequence??this.sequence,documentId=this.decodeDocumentId??this.documentId;
-      if(!frame.key&&(this.videoSequence===null||sequence!==frame.sequence-1||documentId!==frame.document_id))throw Error('MD-DISPLAY: video base lost; subscribe afresh');
+      if(!frame.key&&(this.videoSequence===null||sequence!==frame.sequence-1||!this.binding.tab_display&&documentId!==frame.document_id))throw Error('MD-DISPLAY: video base lost; subscribe afresh');
       this.decodeSequence=frame.sequence;this.decodeDocumentId=frame.document_id;
       if(!globalThis.Worker)return null;
       this.prediction?.restore();
