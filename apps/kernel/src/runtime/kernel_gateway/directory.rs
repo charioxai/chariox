@@ -33,9 +33,9 @@ pub(super) struct Directory {
     refreshing: Arc<AtomicBool>,
     /// Renewals asked for a name only a departed kernel carried: one runs at a time, and a
     /// request that waited for one uses its list instead of asking the relay again.
-    renewal: tokio::sync::Mutex<()>,
+    renewal: Arc<tokio::sync::Mutex<()>>,
     /// Renewals of that kind finished so far.
-    renewals: AtomicU64,
+    renewals: Arc<AtomicU64>,
 }
 
 impl Directory {
@@ -45,8 +45,8 @@ impl Directory {
             seen: Mutex::new(BTreeMap::new()),
             refused: Mutex::new(BTreeMap::new()),
             refreshing: Arc::new(AtomicBool::new(false)),
-            renewal: tokio::sync::Mutex::new(()),
-            renewals: AtomicU64::new(0),
+            renewal: Arc::new(tokio::sync::Mutex::new(())),
+            renewals: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -175,10 +175,17 @@ impl Directory {
     /// list, so the kernel it named is still asked.
     async fn renew_for_departed_name(&self) {
         let finished = self.renewals.load(Ordering::Acquire);
-        let _turn = self.renewal.lock().await;
+        let turn = Arc::clone(&self.renewal).lock_owned().await;
         if self.renewals.load(Ordering::Acquire) == finished {
-            let _ = self.refresh_now().await;
-            self.renewals.fetch_add(1, Ordering::AcqRel);
+            let (source, renewals) = (Arc::clone(&self.source), Arc::clone(&self.renewals));
+            // The directory runs the renewal, not the request: the gateway cancels requests in
+            // normal use, and the requests waiting on this renewal must get its list.
+            let _ = tokio::spawn(async move {
+                let _ = refresh_source(source.as_ref()).await;
+                renewals.fetch_add(1, Ordering::AcqRel);
+                drop(turn);
+            })
+            .await;
         }
         self.merge();
     }
@@ -192,15 +199,7 @@ impl Directory {
     }
 
     async fn refresh_now(&self) -> Result<(), GatewayError> {
-        tokio::time::timeout(REFRESH_TIMEOUT, self.source.refresh())
-            .await
-            .map_err(|_| unreachable_inventory("the kernel list did not refresh in time".into()))?
-            .map_err(|error| {
-                unreachable_inventory(super::error::plain_cause(
-                    "the relay did not answer the request for the kernel list",
-                    &error,
-                ))
-            })
+        refresh_source(self.source.as_ref()).await
     }
 
     /// Takes the source's latest list as what is live now.
@@ -243,6 +242,18 @@ impl Directory {
             );
         }
     }
+}
+
+async fn refresh_source(source: &dyn InventorySource) -> Result<(), GatewayError> {
+    tokio::time::timeout(REFRESH_TIMEOUT, source.refresh())
+        .await
+        .map_err(|_| unreachable_inventory("the kernel list did not refresh in time".into()))?
+        .map_err(|error| {
+            unreachable_inventory(super::error::plain_cause(
+                "the relay did not answer the request for the kernel list",
+                &error,
+            ))
+        })
 }
 
 /// What the list knows of a kernel the relay refused: where it is and the protocol it reported.
@@ -732,6 +743,42 @@ mod tests {
         for answer in [one, two] {
             assert_eq!(answer.unwrap_err().code(), "kernel_ambiguous");
         }
+    }
+
+    // Review P2 on #1853: the gateway cancels lookups in normal use. A request waiting on a
+    // renewal that a cancelled request started uses that renewal instead of starting another.
+    #[tokio::test]
+    async fn a_renewal_outlives_the_cancelled_request_that_started_it() {
+        let (first, second) = (
+            kernel("k-first", Some("b3"), "ovh-b3", true),
+            kernel("k-second", Some("b3-2"), "ovh-b3", true),
+        );
+        let source = Arc::new(HeldRenewal {
+            listed: Mutex::new(vec![first.clone(), second.clone()]),
+            renewed: Mutex::new(vec![kernel("k-second", Some("b3"), "ovh-b3", true)]),
+            refreshes: std::sync::atomic::AtomicU32::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let directory = Directory::new(source.clone());
+        assert_eq!(directory.resolve("b3").await.unwrap().kernel_id, "k-first");
+        *source.listed.lock().unwrap() = vec![second];
+        let mut initiating = Box::pin(directory.resolve("b3"));
+        let mut waiting = Box::pin(directory.resolve("b3"));
+        for _ in 0..20 {
+            assert!(futures_util::poll!(initiating.as_mut()).is_pending());
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
+        drop(initiating);
+        source.release.add_permits(8);
+        let answer = waiting.await;
+        assert_eq!(
+            source.refreshes.load(Ordering::SeqCst),
+            1,
+            "the waiting request uses the renewal the cancelled one started"
+        );
+        assert_eq!(answer.unwrap_err().code(), "kernel_ambiguous");
     }
 
     #[test]
