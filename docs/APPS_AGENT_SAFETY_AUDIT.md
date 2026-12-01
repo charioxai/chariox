@@ -1,7 +1,7 @@
 # Apps & Agent Safety Audit (Queue #686)
 
 **Status:** Read-only code & contract audit (zero runtime code changes; baseline `origin/main` Landing 16 `b280e25cec`).
-**Scope:** Verifies the current kernel enforcement boundaries between installed Apps, Chariox agents, Vault secrets, and human approval surfaces against owner policy (`AGENTS.md`, "Secrets and agents"; `docs/APPS_V2_CONTRACTS.md`; `docs/APPS_V2_STAGE1_COMPLETION_PLAN.md`).
+**Scope:** Verifies the current kernel enforcement boundaries between installed Apps, Chariox agents, Vault secrets, and human approval surfaces against owner policy (`AGENTS.md`, "Secrets and agents"; `docs/APPS_V2_CONTRACTS.md`).
 
 ---
 
@@ -19,17 +19,22 @@
 - **Risk:** An agent calling a backend App tool directly could attempt to bypass human confirmation cards (`person_confirmed`) or approval prompts (`approval`).
 - **Verified enforcement:**
   - `apps/kernel/src/runtime/state/tool_dispatch/app/invocation.rs:19–50` (`needs_view_path` / `gated_backend_tool`) inspects the signed manifest's `uiActions` declarations and blocks direct backend invocation for every action declared `UiActionEffect::Approval` or `UiActionEffect::PersonConfirmed`, forcing execution through the kernel-owned view/confirmation interaction path (`USE_APP_VIEW_INVOKE`) with unit coverage at lines `52–90`.
+  - Backend-served `person_confirmed` previews are already implemented in the kernel: `apps/kernel/src/runtime/state/tool_dispatch/app/view_agent/backend.rs:127–142` calls the signed `confirmationView` tool for `ViewAgentCallKind::PrepareConfirmation`, and `apps/kernel/src/runtime/state/tool_dispatch/app/view_agent/confirmation.rs:155–200` validates the returned preview rows (`checked_preview`) and opens the kernel-owned `app-confirm-*` interaction card (`ask_person_to_confirm`) without needing a browser region.
   - Standing grants and `/sudo` remain kernel-evaluated rather than App-controlled.
-- **Tracked Stage 1 follow-up (L18):** When `RUNTIME-V1-DELETED` removes the legacy kernel-Chromium App Tab bridge, `person_confirmed` actions must route through the backend `confirmationView` tool (`{rows: [{label, value}]}`) and kernel-owned `app-confirm-*` trusted Desktop chrome card before deletion (`docs/APPS_V2_STAGE1_COMPLETION_PLAN.md`, §4.2).
+- **Remaining migration & verification checks (before deleting the legacy App Tab path):**
+  - Ensure every `person_confirmed` action still using the legacy page-region confirmation branch (`confirmation.rs:200–210`) migrates to the backend `confirmationView` tool path and is verified end-to-end on the Chariox Desktop client (`app-confirm-*` trusted chrome card, approval, decline, and turn-cancellation cleanup) before removing the legacy kernel-Chromium App Tab bridge.
 
 ## 3. Vault Secret Boundary & Model-Observation Masking
 
 - **Design policy (`AGENTS.md`, "Secrets and agents"):** Agents are benign and act for the user; the product guards one invariant — never hand a Vault value to the model on its own (keep Vault-filled fields masked in frames, accessibility, and DOM text seen by the model, and never echo Vault values in tool results, history, logs, or traces).
-- **Verified enforcement:**
-  - `apps/kernel/src/secret_redaction.rs:1–80` implements a linear, regex-free, non-backtracking redactor covering vendor token prefixes (`sk-ant-`, `sk-`, `ghp_`/`github_pat_`, `xox*`, `AKIA`/`ASIA`, `AIza`, Stripe keys, JWTs, PEM blocks, `Bearer`/`Authorization`, URL passwords, and secret-named keys) applied to App logs, wake summaries, and outside-caller event projections.
-  - Credentialed App HTTP routes inject credentials solely inside the kernel HTTP broker (`packages/app-runtime/`), never handing raw Vault secrets to App workers or agents.
-  - `scripts/checks/no-kernel-credential-fetch.mjs` enforces that no peer message carries or fetches credentials per launch, prompt, or tool call.
-- **Tracked Stage 1 follow-up (L18):** Complete `AV6` (App Vault field-handle registration, owner-only fill delivery with submission, filling-agent actor attribution, and kernel model-observation masking) on the production Chariox Desktop path before deleting the legacy App Tab runtime.
+- **Verified enforcement on the audited baseline:**
+  - **Known-value scrubbing on App view answers and errors:** `apps/kernel/src/runtime/state/tool_dispatch/app/view_agent.rs:982–1025` (`view_call` / `scrub_answer`) scrubs every App view answer and App error message against the kernel's known-value secret registry (`apps/kernel/src/runtime/state/room_secret_observation.rs`, `room_secret_observations` for Room/Backend views and `kernel_browser_secret_observations` for User views), failing closed (`withheld`) if secret protection is unavailable.
+  - **Vault fill and model-bound observation masking (legacy kernel-Chromium browser/App Tab path):** `apps/kernel/slice-linux-docker/docker/browser-controller-actions.mjs:455–515` (`fillSecret`) registers Vault fill identity before dispatch without altering native page appearance, while model-bound DOM/accessibility extraction and compositor surfaces exclude protected/Vault-filled fields (`apps/kernel/slice-linux-docker/docker/browser-controller-notes.mjs:9,35`, `kernel-browser-mirror-observer.mjs:187–254`, `browser-app-drafts.mjs:10`, covered by `browser-controller-notes-vault.test.mjs`, `kernel-browser-protected-display.test.mjs`, and `kernel-browser-frames.browser-test.mjs`).
+  - **Supplemental pattern redaction (not sufficient alone):** `apps/kernel/src/secret_redaction.rs:1–80` provides a linear, regex-free pattern redactor for App logs and diagnostics. As documented at `secret_redaction.rs:24–29`, it intentionally leaves bare high-entropy values (without a vendor prefix or secret-named key) untouched; therefore it supplements, and never replaces, the known-value observation registry above.
+  - **Credentialed App HTTP broker:** `packages/app-runtime/` injects Vault-backed credentials solely inside the kernel HTTP broker without exposing raw credential bytes to App workers or agents, and `scripts/checks/no-kernel-credential-fetch.mjs` prevents peer messages from fetching or carrying credentials per launch, prompt, or tool call.
+- **Verification status & remaining checks for model-bound frames, accessibility, and page text after Vault fill:**
+  - **Legacy App Tab / kernel-Chromium path:** Implemented and covered by the kernel browser observation tests cited above.
+  - **Self-contained client-view / Chariox Desktop path (NOT YET VERIFIED — required gate before deleting the legacy App Tab runtime):** End-to-end verification of `AV6` (App Vault field-handle registration, owner-only fill delivery with submission, filling-agent actor attribution, and proof that a bare high-entropy Vault value filled into an App view stays masked in model-bound frames, accessibility trees, DOM/page text reads, tool results, history, logs, and traces) remains open and must pass live on Chariox Desktop before removing legacy App Tabs.
 
 ## 4. App-to-Agent Authority Boundary
 
@@ -37,10 +42,10 @@
 - **Verified enforcement:**
   - External-agent local kernel access explicitly refuses requests originating from Apps (`docs/CHARIOX_KERNEL_ACCESS_PLAN.md`).
   - App outgoing events (`events.emit`) and wakes (`schedule.set`) traverse kernel-validated schemas and owner-configured automation bindings (`apps/kernel/src/runtime/state/app_inbox_runtime.rs`, `app_event_pump_runtime`).
-- **Tracked Stage 1 follow-ups (L18–L19):**
-  - **L18 (`#803`, P2):** Replace silent `LimitExceeded` App inbox drops with explicit backpressure/retry signaling and prove drain + redeliver-once.
-  - **L19:** Brokered in-app harnesses (`capabilities.harnesses`) run official provider CLIs scoped strictly to `app_data` or owner-approved `approved_folders` (`FILES-FOLDER-01`) with per-grant pre-`exec` revocation barriers and guaranteed process termination on close/uninstall/revocation; App workers themselves never receive direct host paths or mounts.
+- **Remaining hardening checks (tracked separately):**
+  - **App inbox backpressure (`#803`, P2):** Replace silent `LimitExceeded` App inbox drops with explicit backpressure/retry signaling and prove drain + redeliver-once under overflow.
+  - **In-app harnesses & folder grants (when added):** Scope brokered official provider CLIs strictly to `app_data` or owner-approved folders with pre-`exec` revocation barriers and guaranteed process termination on close, uninstall, or revocation; App workers must never receive direct host paths or mounts.
 
 ## 5. Audit Conclusion
 
-No unmitigated P0/P1 safety bypass was found in the current `origin/main` App/agent boundary. All four remaining Stage 1 hardening items (`#803` inbox backpressure, `AV6` Desktop Vault masking, backend `confirmationView` before v1 Tab deletion, and `FILES-FOLDER-01` / `capabilities.harnesses` containment + revocation) are scheduled with explicit live drills in `docs/APPS_V2_STAGE1_COMPLETION_PLAN.md` (L18–L19).
+No unmitigated P0/P1 safety bypass was found in the audited `origin/main` (`b280e25cec`) App/agent enforcement boundary: on-demand tool loading, owner passkey install gating, `approval`/`person_confirmed` backend dispatch blocking, backend `confirmationView` preview cards, credentialed HTTP brokering, and known-value scrubbing of App answers (`view_agent.rs:982–1025`) are all enforced in code. The open verification and hardening items spelled out above — Desktop `AV6` Vault masking across model-bound frames/accessibility/page text, migrating remaining page-region `person_confirmed` flows to backend `confirmationView` on Desktop, `#803` inbox backpressure, and containment/revocation for any future in-app harness feature — remain explicit gates prior to removing legacy App Tabs or shipping those capabilities.
