@@ -207,7 +207,8 @@ mod tests {
         let session = "handover-domain-room";
         let owner = SessionProcessOwner::Agent("handover-domain-agent".into());
         let prepared =
-            PreparedDomain::in_pool("handover-domain-unit", None, super::super::tests::roomy());
+            PreparedDomain::in_pool("handover-domain-unit", None, super::super::tests::roomy())
+                .unwrap();
         assert!(prepared.cgroup.is_some(), "cgroup delegation required");
         let (program, args) = prepared.command(
             "/bin/sh".into(),
@@ -216,7 +217,8 @@ mod tests {
                 "read go; sleep 60 </dev/null >/dev/null 2>&1 & echo $!".into(),
             ],
         );
-        let mut workload = std::process::Command::new(program)
+        let mut workload = prepared
+            .joined(std::process::Command::new(program))
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

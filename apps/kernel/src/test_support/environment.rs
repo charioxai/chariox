@@ -107,9 +107,8 @@ pub(crate) fn isolate_environment_test(timeout: Duration) -> bool {
         assert!(pid > 1, "refusing to signal a reserved isolated child PID");
         #[cfg(unix)]
         if let Some(signals) = signals.as_mut() {
+            // Detached descendants end with the claimed tree below.
             let _ = signals.kill_group();
-            // Detached descendants may survive even a successful group signal.
-            let _ = signals.kill_owned_processes();
         }
         // The std Child handle still owns this unreaped, validated positive PID.
         let _ = child.kill();

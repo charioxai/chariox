@@ -120,12 +120,7 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
                 operation: "adopt_claude_runtime",
                 message: format!("failed to set up inherited Claude Code output: {error}"),
             })?;
-            let child = process::ClaudeOwnedChild::new(child).map_err(|error| {
-                DaemonError::LocalTransport {
-                    operation: "claude_capture_process_ownership",
-                    message: error.to_string(),
-                }
-            })?;
+            let child = process::ClaudeOwnedChild::new(child, resources.run());
             (
                 ClaudeRuntimeProcess::new(child),
                 stdin,
@@ -377,7 +372,8 @@ pub(crate) fn end_claude_runtime(
     state: &mut ClaudeRuntimeState,
 ) -> Result<(), DaemonError> {
     interrupt_claude_turn(run, state)?;
-    stop_claude_process(run, state, "claude_end_on_terminate")
+    stop_claude_process(run, state);
+    Ok(())
 }
 
 pub(crate) fn drain_claude_events(
@@ -751,11 +747,11 @@ fn release_detached_jobs(
     run: &RuntimeProviderRun,
     state: &mut ClaudeRuntimeState,
     identity: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
-) -> Option<crate::runtime::process_resources::ProcessDomain> {
+) {
     let (Some(mut resources), Some(agent_id), Some(identity)) =
         (state.resources.take(), run.agent_instance_id(), identity)
     else {
-        return None;
+        return;
     };
     // Claude leads its own session (setsid at spawn). Sweep it only while that
     // exact process still holds its PID, so no other process has the session id.
@@ -771,7 +767,6 @@ fn release_detached_jobs(
         crate::runtime::process_resources::SessionProcessOwner::Agent(agent_id.to_string()),
         None,
     );
-    resources.is_released().then_some(resources)
 }
 
 /// A restart ends the turn a compaction was running in: its row settles as failed under its own key.
@@ -800,28 +795,15 @@ pub(crate) fn take_closing_compaction_chunks(
 }
 
 /// Ends the current process; the jobs its tools detached stay the agent's.
-fn stop_claude_process(
-    run: &RuntimeProviderRun,
-    state: &mut ClaudeRuntimeState,
-    operation: &'static str,
-) -> Result<(), DaemonError> {
+fn stop_claude_process(run: &RuntimeProviderRun, state: &mut ClaudeRuntimeState) {
     settle_running_compaction(run.id(), state);
     let identity = state
         .process_identity
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some(resources) = release_detached_jobs(run, state, identity) {
-        state
-            .child
-            .release_detached_jobs(&resources)
-            .map_err(|error| DaemonError::LocalTransport {
-                operation,
-                message: format!("failed to transfer detached Claude jobs: {error}"),
-            })?;
-    }
+    release_detached_jobs(run, state, identity);
     state.child.stop();
-    Ok(())
 }
 
 fn restart_claude_runtime(
@@ -829,7 +811,7 @@ fn restart_claude_runtime(
     state: &mut ClaudeRuntimeState,
     operation: &'static str,
 ) -> Result<(), DaemonError> {
-    stop_claude_process(run, state, operation)?;
+    stop_claude_process(run, state);
     state.runtime_tools_unavailable = None;
     state.turn_watchdog.record_process_spawn();
     // A new process may start a new conversation: it needs the run base again.
@@ -1031,10 +1013,10 @@ mod tests {
             .spawn()
             .expect("fixture child should spawn");
         let stdin = child.stdin.take().expect("fixture stdin should exist");
-        let child = ClaudeRuntimeProcess::new(
-            super::process::ClaudeOwnedChild::new(super::process::ClaudeChild::Started(child))
-                .unwrap(),
-        );
+        let child = ClaudeRuntimeProcess::new(super::process::ClaudeOwnedChild::new(
+            super::process::ClaudeChild::Started(child),
+            None,
+        ));
         let output = super::process::ClaudeOutput::detached();
         (
             ClaudeRuntimeState {

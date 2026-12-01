@@ -198,25 +198,6 @@ fn open_master_endpoints(
 }
 
 /// Resource refusals name the recovery; descriptor numbers and run ids stay in logs.
-/// The PTY child leads the session portable-pty made for it.
-fn record_session_leader(
-    child: &dyn Child,
-) -> Option<crate::runtime::provider_exit_groups::ProviderExitGroup> {
-    #[cfg(target_os = "linux")]
-    {
-        let leader = child.process_id()?;
-        let start = crate::runtime::owned_process_signals::linux_start(leader).ok()??;
-        Some(crate::runtime::provider_exit_groups::record(
-            crate::runtime::owned_process_signals::ProcessWitness::session_leader(leader, start),
-        ))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = child;
-        None
-    }
-}
-
 fn spawn_failed(provider_run_id: &str, error: &(dyn std::error::Error + 'static)) -> DaemonError {
     let shortage = std::iter::successors(Some(error), |error| error.source())
         .filter_map(|error| error.downcast_ref::<std::io::Error>())
@@ -410,19 +391,17 @@ pub struct PtyManager {
 
 impl Drop for PtyManager {
     fn drop(&mut self) {
-        // A retiring tree may still be frozen and pending its kill: end it, then reap the child
-        // so it never outlives its owner as a zombie.
+        // A retiring tree may still be pending its end: end it, then reap the child so it never
+        // outlives its owner as a zombie.
         for process in self
             .processes
             .values_mut()
             .filter(|process| process.retirement_requested)
         {
-            #[cfg(unix)]
-            if let Some(signals) = process.abort_owned_processes.as_mut() {
-                signals.end_for_teardown(
-                    std::time::Instant::now() + std::time::Duration::from_secs(1),
-                );
+            if process.abort_captured {
+                let _ = end_pty_run(process);
             }
+            let _ = process.child.kill();
             let _ = process.child.bounded_wait();
         }
     }
@@ -578,9 +557,9 @@ struct PtyProcess {
     stop_retiring: bool,
     #[cfg(test)]
     retirement_hold: Option<Arc<RetirementHoldState>>,
-    #[cfg(unix)]
-    abort_owned_processes: Option<crate::runtime::owned_process_signals::OwnedProcessSignals>,
-    _exit_group: Option<crate::runtime::provider_exit_groups::ProviderExitGroup>,
+    /// A prompt abort ends the whole run on removal, the jobs its tools
+    /// detached included; an ordinary end hands those to the agent.
+    abort_captured: bool,
 }
 
 impl PtyProcess {
@@ -767,6 +746,19 @@ fn cache_pty_process_exit(process: &mut PtyProcess, status: portable_pty::ExitSt
     process.exit_code = exit.exit_code;
     process.signal = exit.signal;
     process.process_group = None;
+}
+
+/// Ends a PTY's run: its child by its PID first, while it is unreaped (a stop
+/// before the child's shell joined the run would miss it), then all the run
+/// holds. Whether nothing runs there any more.
+fn end_pty_run(process: &mut PtyProcess) -> Result<bool, String> {
+    if process.exit_code.is_none()
+        && process.signal.is_none()
+        && try_wait_pty_process(process)?.is_none()
+    {
+        process.child.kill().map_err(|error| error.to_string())?;
+    }
+    Ok(process.resources.end_processes())
 }
 
 fn try_wait_pty_process(
@@ -1040,6 +1032,9 @@ impl PtyManager {
         .map_err(|error| spawn_failed(&request.provider_run_id, &error))?;
         #[cfg(unix)]
         let inner_program = request.program.clone();
+        let run = prepared
+            .run()
+            .map_err(|error| spawn_failed(&request.provider_run_id, &error))?;
         let (program, args) = prepared.command(request.program, request.args);
         let mut command = CommandBuilder::new(program);
         for arg in args {
@@ -1076,16 +1071,10 @@ impl PtyManager {
         )
         .map_err(|error| spawn_failed(&request.provider_run_id, &error))?;
 
-        // The child runs on its own from here, while the setup below can stall:
-        // it is recorded for the stop's deadline exit before anything else.
-        let admission = crate::runtime::provider_exit_groups::admit()?;
         // portable-pty calls setsid before exec on Unix, including sandbox
         // wrappers. Keep its controlling-terminal and isolation setup intact.
-        let mut child = crate::process_spawn::spawn_pty(pair.slave, command)
+        let mut child = crate::process_spawn::spawn_pty(pair.slave, command, &run)
             .map_err(|error| spawn_failed(&request.provider_run_id, &error))?;
-        let recording = admission.spawned();
-        let exit_group = record_session_leader(child.as_ref());
-        drop(recording);
 
         let resources = match child
             .process_id()
@@ -1107,7 +1096,6 @@ impl PtyManager {
             request.agent,
             pair.master,
             child,
-            exit_group,
             resources,
             output_filter,
         )
@@ -1125,7 +1113,6 @@ impl PtyManager {
         agent: Option<PtyAgent>,
         master: Box<dyn MasterPty + Send>,
         mut child: Box<dyn Child + Send + Sync>,
-        exit_group: Option<crate::runtime::provider_exit_groups::ProviderExitGroup>,
         resources: crate::runtime::process_resources::ProcessDomain,
         mut output_filter: Option<PtyOutputFilter>,
     ) -> Result<(), DaemonError> {
@@ -1249,9 +1236,7 @@ impl PtyManager {
                 stop_retiring: false,
                 #[cfg(test)]
                 retirement_hold: None,
-                #[cfg(unix)]
-                abort_owned_processes: None,
-                _exit_group: exit_group,
+                abort_captured: false,
             },
         );
         self.process_aliases.insert(provider_run_id, process_key);
@@ -1376,14 +1361,12 @@ impl PtyManager {
         .map_err(|e| failed(e.to_string()))?;
         resources.bind_key(&process_key);
         let child = AdoptedChild::new(handover.pid);
-        let exit_group = record_session_leader(&child);
         self.attach(
             process_key.clone(),
             process_key,
             handover.agent.clone(),
             Box::new(master),
             Box::new(child),
-            exit_group,
             resources,
             None,
         )
@@ -1714,12 +1697,12 @@ impl PtyManager {
             .is_some_and(|process| process.reference_count > 1)
     }
 
-    /// Retain detached descendants before an interrupt can orphan them.
+    /// An interrupt ends the whole run on removal, the jobs its tools
+    /// detached included.
     pub(crate) fn capture_prompt_abort_processes(
         &mut self,
         provider_run_id: &str,
     ) -> Result<(), DaemonError> {
-        #[cfg(unix)]
         if let Some(process) = self
             .process_aliases
             .get(provider_run_id)
@@ -1729,27 +1712,15 @@ impl PtyManager {
                 // This run owns an alias; another run retains the endpoint.
                 return Ok(());
             }
-            if let Some(signals) = process.abort_owned_processes.as_mut() {
-                signals.refresh().map_err(|error| DaemonError::PtyCleanup {
-                    provider_run_id: provider_run_id.into(),
-                    message: error.to_string(),
-                })?;
-            } else if process.exit_code.is_none() && process.signal.is_none() {
-                process.abort_owned_processes = Some(
-                    crate::runtime::owned_process_signals::OwnedProcessSignals::for_pty_child(
-                        process.child.as_ref(),
-                    )
-                    .map_err(|error| DaemonError::PtyCleanup {
-                        provider_run_id: provider_run_id.into(),
-                        message: error.to_string(),
-                    })?,
-                );
+            if process.exit_code.is_none() && process.signal.is_none() {
+                process.abort_captured = true;
             }
         }
         Ok(())
     }
 
-    /// Tools can create their own sessions, outside the provider's PTY group.
+    /// Tools can create their own sessions, outside the provider's PTY group:
+    /// the run holds them all.
     pub(crate) fn terminate_owned_processes(
         &mut self,
         provider_run_id: &str,
@@ -1769,15 +1740,12 @@ impl PtyManager {
         // later attempt still finds it unshared. The Stop settlement owns this retirement.
         process.retirement_requested = true;
         process.stop_retiring = true;
-        #[cfg(unix)]
-        if let Some(signals) = process.abort_owned_processes.as_mut() {
-            let cleanup_error = |error: std::io::Error| DaemonError::PtyCleanup {
+        if process.abort_captured {
+            let ended = end_pty_run(process).map_err(|message| DaemonError::PtyCleanup {
                 provider_run_id: provider_run_id.into(),
-                message: error.to_string(),
-            };
-            // One attempt that never waits under the app lock: pending until every member is
-            // confirmed stopped, then gone; the finisher polls again and the turn stays cancelling.
-            if !signals.retire_owned_processes().map_err(cleanup_error)? {
+                message,
+            })?;
+            if !ended {
                 return Err(DaemonError::PtyCleanup {
                     provider_run_id: provider_run_id.into(),
                     message:
@@ -2034,61 +2002,28 @@ impl PtyManager {
             provider_run_id: provider_run_id.unwrap_or(process_key).to_string(),
             message: error,
         };
-        // Capture this retained child and its live descendants before ending
-        // the leader can orphan tool commands outside the PTY process group.
-        #[cfg(unix)]
-        if process.abort_owned_processes.is_none()
-            && process.exit_code.is_none()
-            && process.signal.is_none()
-            && try_wait_pty_process(process)
-                .map_err(cleanup_error)?
-                .is_none()
-        {
-            process.abort_owned_processes = Some(
-                crate::runtime::owned_process_signals::OwnedProcessSignals::for_pty_child(
-                    process.child.as_ref(),
-                )
-                .map_err(|error| cleanup_error(error.to_string()))?,
-            );
-        }
-        // A restart is not the agent's end: the jobs its tools detached become the agent's
-        // before anything is signalled, and leave the provider's witnesses unsignalled; only
-        // the rest of its tree ends. An owner already gone for good (Room end, agent deleted)
-        // accepts nothing, so its whole witnessed tree ends.
-        process.hand_jobs_to_agent();
-        #[cfg(unix)]
-        if let Some(signals) = process.abort_owned_processes.as_mut() {
-            if process.resources.is_released() {
-                signals
-                    .release_detached_jobs()
-                    .map_err(|error| cleanup_error(error.to_string()))?;
+        // A Stop captured the whole run: it ends with every job the agent detached.
+        let ended = !process.abort_captured || end_pty_run(process).map_err(cleanup_error)?;
+        #[cfg(test)]
+        if let Some(hold) = &process.retirement_hold {
+            hold.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            hold.entered
+                .store(true, std::sync::atomic::Ordering::Release);
+            hold.notification.notify_one();
+            if hold.fails.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(cleanup_error("process table unreadable".into()));
             }
-            // One attempt that never waits under the app lock: pending until every member is
-            // confirmed stopped, then gone; nothing is killed sooner.
-            let ended = signals
-                .retire_owned_processes()
-                .map_err(|error| cleanup_error(error.to_string()))?;
-            #[cfg(test)]
-            if let Some(hold) = &process.retirement_hold {
-                hold.attempts
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                hold.entered
-                    .store(true, std::sync::atomic::Ordering::Release);
-                hold.notification.notify_one();
-                if hold.fails.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(cleanup_error("process table unreadable".into()));
-                }
-                if !hold.released.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(cleanup_error(
-                        "provider reap has not completed; ownership retained for retry".into(),
-                    ));
-                }
-            }
-            if !ended {
+            if !hold.released.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(cleanup_error(
-                    "provider descendants have not exited; ownership retained for retry".into(),
+                    "provider reap has not completed; ownership retained for retry".into(),
                 ));
             }
+        }
+        if !ended {
+            return Err(cleanup_error(
+                "provider descendants have not exited; ownership retained for retry".into(),
+            ));
         }
         if process.exit_code.is_none()
             && process.signal.is_none()

@@ -15,56 +15,28 @@ use crate::error::DaemonError;
 
 pub(super) struct ClaudeOwnedChild {
     child: ClaudeChild,
-    #[cfg(unix)]
-    signals: crate::runtime::owned_process_signals::OwnedProcessSignals,
-    #[cfg(target_os = "linux")]
-    _exit_group: crate::runtime::provider_exit_groups::ProviderExitGroup,
+    /// Holds the child and everything it started, in any session or group.
+    /// None only for a child the previous program started outside a run.
+    run: Option<crate::runtime::process_resources::Run>,
 }
 
 impl ClaudeOwnedChild {
-    /// Records the child for the stop's deadline exit.
-    pub(super) fn new(mut child: ClaudeChild) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        let signals = match match &child {
-            ClaudeChild::Started(child) => {
-                crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(child)
-            }
-            ClaudeChild::Adopted { pid, .. } => {
-                crate::runtime::owned_process_signals::OwnedProcessSignals::for_pid(*pid)
-            }
-        } {
-            Ok(signals) => signals,
-            Err(error) => {
-                // The spawn handle still owns this exact unreaped child.
-                child.kill_and_wait();
-                return Err(error);
-            }
-        };
-        // Launched by setsid (an adopted child was too), so it leads its own group.
-        #[cfg(target_os = "linux")]
-        let _exit_group = crate::runtime::provider_exit_groups::record(signals.witness());
-        Ok(Self {
-            child,
-            #[cfg(unix)]
-            signals,
-            #[cfg(target_os = "linux")]
-            _exit_group,
-        })
+    pub(super) fn new(
+        child: ClaudeChild,
+        run: Option<crate::runtime::process_resources::Run>,
+    ) -> Self {
+        Self { child, run }
     }
 
     fn poll_stop(&mut self) -> std::io::Result<bool> {
-        // Nothing is killed until the tree is confirmed stopped; pending until it has exited.
-        #[cfg(unix)]
-        let ended = self.signals.retire_owned_processes()?;
-        #[cfg(not(unix))]
+        let ended = self
+            .run
+            .as_ref()
+            .is_none_or(crate::runtime::process_resources::Run::end);
         if self.child.try_wait()?.is_none() {
             self.child.kill_and_wait();
         }
-        let exited = self.child.try_wait()?.is_some();
-        #[cfg(unix)]
-        return Ok(exited && ended);
-        #[cfg(not(unix))]
-        Ok(exited)
+        Ok(ended && self.child.try_wait()?.is_some())
     }
 }
 
@@ -164,21 +136,6 @@ impl ClaudeRuntimeProcess {
         let mut child = child
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        #[cfg(unix)]
-        {
-            let pid = child.child.id();
-            child.signals.refresh().inspect_err(|error| {
-                crate::logging::warn_with_fields(
-                    "daemon.provider.claude_process",
-                    "Claude ownership refresh failed before child status observation",
-                    serde_json::json!({
-                        "claude_pid": pid,
-                        "error_kind": format!("{:?}", error.kind()),
-                        "os_error": error.raw_os_error(),
-                    }),
-                );
-            })?;
-        }
         child.child.try_wait()
     }
 
@@ -190,15 +147,6 @@ impl ClaudeRuntimeProcess {
         if ownership.abort_child.is_none() {
             ownership.abort_child = Some(ownership.current.clone());
         }
-        #[cfg(unix)]
-        ownership
-            .abort_child
-            .as_ref()
-            .expect("abort child was retained")
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .signals
-            .refresh()?;
         Ok(())
     }
 
@@ -326,36 +274,6 @@ impl ClaudeRuntimeProcess {
         self.stop_until_exited(false);
     }
 
-    pub(super) fn release_detached_jobs(
-        &self,
-        resources: &crate::runtime::process_resources::ProcessDomain,
-    ) -> std::io::Result<()> {
-        if !resources.is_released() {
-            return Err(std::io::Error::other(
-                "the agent has not accepted the detached jobs",
-            ));
-        }
-        let ownership = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ownership.retiring
-            || ownership.abort_child.is_some()
-            || ownership.prompt_abort_context.is_some()
-        {
-            // Cancellation still owes physical settlement of its captured tree.
-            return Ok(());
-        }
-        #[cfg(unix)]
-        ownership
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .signals
-            .release_detached_jobs()?;
-        Ok(())
-    }
-
     pub(crate) fn begin_retirement(&self) {
         self.0
             .lock()
@@ -430,6 +348,12 @@ pub(super) fn spawn_claude_child(
                 message: error.to_string(),
             }
         })?;
+    let run = prepared
+        .run()
+        .map_err(|error| DaemonError::LocalTransport {
+            operation,
+            message: error.to_string(),
+        })?;
     #[cfg(unix)]
     let inner_program = program;
     let (program, args) = prepared.command(program.to_string(), args.to_vec());
@@ -484,16 +408,13 @@ pub(super) fn spawn_claude_child(
             Ok(())
         });
     }
-    // The child runs on its own from here, while the setup below can stall: it is
-    // recorded for the stop's deadline exit before anything else.
-    let admission = crate::runtime::provider_exit_groups::admit()?;
-    let mut child = crate::process_spawn::spawn_command(command).map_err(|error| {
+    // The child joins its run before it execs: whatever it starts is inside.
+    let mut child = crate::process_spawn::spawn_command(command, &run).map_err(|error| {
         DaemonError::LocalTransport {
             operation,
             message: format!("failed to start Claude Code for `{provider_run_id}`: {error}"),
         }
     })?;
-    let recording = admission.spawned();
     crate::logging::info_with_fields(
         "daemon.provider.claude_process",
         "Claude process spawned",
@@ -504,15 +425,7 @@ pub(super) fn spawn_claude_child(
         }),
     );
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let mut child = ClaudeOwnedChild::new(ClaudeChild::Started(child)).map_err(|error| {
-        DaemonError::LocalTransport {
-            operation,
-            message: format!(
-                "cannot retain the Claude Code process for `{provider_run_id}`: {error}"
-            ),
-        }
-    })?;
-    drop(recording);
+    let mut child = ClaudeOwnedChild::new(ClaudeChild::Started(child), Some(run));
     #[cfg(test)]
     pause_after_spawn_for_test();
     let resources = match prepared.start(child.child.id()) {

@@ -1,11 +1,10 @@
 //! Orders the start of each provider process of a store against the stop's
 //! cleanup: a provider process either started, and the cleanup ends it with its
-//! run, or it never starts. The stop's deadline exit waits for no launch; it is
-//! ordered by the start admission of `runtime::provider_exit_groups`.
+//! run, or it never starts. The stop's deadline exit waits for no launch: it
+//! ends every run at once (`runtime::containment`).
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::DaemonError;
-use crate::runtime::provider_exit_groups::kernel_stopping;
 
 #[derive(Clone, Default)]
 pub(crate) struct ProviderSpawnGate {
@@ -16,6 +15,13 @@ pub(crate) struct ProviderSpawnGate {
 
 #[cfg(test)]
 type TestPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+fn kernel_stopping() -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: "provider_launch",
+        message: crate::process_spawn::kernel_stopping().to_string(),
+    }
+}
 
 impl ProviderSpawnGate {
     fn lock(&self) -> MutexGuard<'_, bool> {

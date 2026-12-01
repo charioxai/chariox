@@ -165,11 +165,7 @@ impl LaunchPermit {
                 .ok()
                 .as_deref(),
         )?;
-        Ok(super::PreparedDomain::in_pool(
-            &self.id,
-            cap,
-            self.admission.0.clone(),
-        ))
+        super::PreparedDomain::in_pool(&self.id, cap, self.admission.0.clone())
     }
 
     pub(crate) fn observe(&mut self) {

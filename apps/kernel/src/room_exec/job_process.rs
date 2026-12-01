@@ -79,7 +79,12 @@ impl StreamsHandover {
             let pid = child.witness.pid();
             let mut signals = child.witness.into_signals();
             let _ = signals.kill_group();
-            let _ = signals.kill_owned_processes();
+            // Whatever the job started, in any session, ends with its run.
+            if let Ok(run) = PreparedDomain::adopted(&child.domain, child.cgroup.as_deref())
+                .and_then(|domain| domain.run())
+            {
+                run.end();
+            }
             let _ = try_reap(pid);
         }
     }
@@ -101,7 +106,9 @@ struct AdoptedChild {
 impl Drop for AdoptedChild {
     fn drop(&mut self) {
         let _ = self.signals.kill_group();
-        let _ = self.signals.kill_owned_processes();
+        if let Some(domain) = &self.domain {
+            domain.end_processes();
+        }
         let _ = try_reap(self.pid);
     }
 }
@@ -174,10 +181,14 @@ impl JobChild {
     }
 
     async fn end(&mut self, inspection: Option<io::Error>) -> ChildExit {
-        let cleanup = self
-            .signals()
-            .kill_group()
-            .and_then(|_| self.signals().kill_owned_processes());
+        let cleanup = self.signals().kill_group().and_then(|_| {
+            // Whatever the job started, in any session, ends with its run.
+            if self.domain().is_none_or(ProcessDomain::end_processes) {
+                Ok(())
+            } else {
+                Err(io::Error::other("the job's processes have not exited"))
+            }
+        });
         let status = match self {
             Self::Started(process) => {
                 if cleanup.is_err() {

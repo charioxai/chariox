@@ -221,14 +221,14 @@ impl Pool {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn budget(&self) -> Option<Arc<cgroup::Budget>> {
+    pub(super) fn budget(&self) -> std::io::Result<Arc<cgroup::Budget>> {
         let mut slot = self.budget.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(budget) = slot.upgrade() {
-            return Some(budget);
+            return Ok(budget);
         }
         let budget = cgroup::Budget::create()?;
         *slot = Arc::downgrade(&budget);
-        Some(budget)
+        Ok(budget)
     }
 
     pub(super) fn configure(&self, settings: crate::config::ResourceProtection) {

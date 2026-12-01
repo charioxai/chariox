@@ -87,7 +87,7 @@ impl KernelRuntimeState {
             crate::runtime::kernel_access::error(format!("command launch failed: {e}"))
         };
         let id = format!("vault-command-{:016x}", rand::random::<u64>());
-        let (mut command, resources) = match &request.launch {
+        let (mut command, resources, run) = match &request.launch {
             KernelLaunch::Isolated => {
                 let run = &context
                     .ok_or_else(|| failed(&"an isolated command needs an agent"))?
@@ -105,11 +105,14 @@ impl KernelRuntimeState {
                     &resources,
                 )
                 .map_err(|e| failed(&e))?;
-                (command, Some(resources))
+                let run = resources.run().map_err(|e| failed(&e))?;
+                (command, Some(resources), run)
             }
             KernelLaunch::Privileged { sudo } => (
                 super::privileged_command(&id, sudo, &request.argv, &request.cwd),
                 None,
+                crate::runtime::process_resources::Run::new("privileged-command")
+                    .map_err(|e| failed(&e))?,
             ),
         };
         for (name, value) in &request.env {
@@ -118,7 +121,7 @@ impl KernelRuntimeState {
         if request.stdin.is_some() {
             command.stdin(Stdio::piped());
         }
-        let mut child = spawn_owned_session(command).map_err(|e| failed(&e))?;
+        let mut child = spawn_owned_session(command, &run).map_err(|e| failed(&e))?;
         if let (Some(mut pipe), Some(input)) = (child.stdin.take(), request.stdin) {
             // A command that never reads stdin must not stall the kernel.
             std::thread::spawn(move || {
@@ -131,7 +134,9 @@ impl KernelRuntimeState {
         ];
         let pid = child.id();
         let owned: Owned = Arc::new(std::sync::Mutex::new(
-            OwnedChild::new(child, &id).map_err(|e| failed(&e))?,
+            OwnedChild::new(child, &id)
+                .map_err(|e| failed(&e))?
+                .holding(run),
         ));
         if let Some(Ok(domain)) = resources.map(|resources| resources.start(pid)) {
             domain.bind_key(&id);

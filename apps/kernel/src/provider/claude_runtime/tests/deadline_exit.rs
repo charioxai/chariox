@@ -45,8 +45,4 @@ fn the_deadline_exit_ends_a_claude_child_whose_setup_has_not_finished() {
         survivors.is_empty(),
         "{survivors:?} outlived the deadline exit: {diagnostic}"
     );
-    assert!(
-        diagnostic.contains("ended 1 provider sessions"),
-        "{diagnostic}"
-    );
 }

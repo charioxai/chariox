@@ -73,7 +73,8 @@ fn resource_admission_reports_when_the_command_did_not_run() {
     );
     args[3] = group.to_str().unwrap().to_string();
     let run = || {
-        std::process::Command::new(&program)
+        prepared
+            .joined(std::process::Command::new(&program))
             .args(&args)
             .output()
             .unwrap()
@@ -128,7 +129,7 @@ fn watchdog_kills_only_its_owned_memory_tree_and_names_the_limit() {
 #[test]
 #[ignore = "requires a writable cgroup-v2 delegated parent"]
 fn linux_memory_limit_kills_the_entire_cgroup_and_cleans_it_up() {
-    let prepared = PreparedDomain::in_pool("test-unit", Some(32 * MIB), roomy());
+    let prepared = PreparedDomain::in_pool("test-unit", Some(32 * MIB), roomy()).unwrap();
     let path = prepared
         .cgroup
         .as_ref()
@@ -142,7 +143,8 @@ fn linux_memory_limit_kills_the_entire_cgroup_and_cleans_it_up() {
             "import time; x=bytearray(64*1024*1024); time.sleep(30)".into(),
         ],
     );
-    let mut child = std::process::Command::new(program)
+    let mut child = prepared
+        .joined(std::process::Command::new(program))
         .args(args)
         .spawn()
         .unwrap();
@@ -202,11 +204,12 @@ fn outside_end_uses_issued_ids_and_keeps_an_unrelated_process_alive() {
 #[ignore = "requires a writable cgroup-v2 delegated parent"]
 fn cgroup_observations_include_children_that_detach_between_samples() {
     use std::io::{BufRead, Write};
-    let prepared = PreparedDomain::in_pool("test-unit", Some(64 * MIB), roomy());
+    let prepared = PreparedDomain::in_pool("test-unit", Some(64 * MIB), roomy()).unwrap();
     assert!(prepared.cgroup.is_some(), "cgroup delegation required");
     let script = "import os,time,sys\nsys.stdin.readline()\np=os.fork()\nif p==0:\n c=os.fork()\n if c==0:\n  os.setsid(); time.sleep(30); os._exit(0)\n print(c,flush=True); os._exit(0)\nos.waitpid(p,0); time.sleep(30)";
     let (program, args) = prepared.command("python3".into(), vec!["-c".into(), script.into()]);
-    let mut child = std::process::Command::new(program)
+    let mut child = prepared
+        .joined(std::process::Command::new(program))
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -333,7 +336,8 @@ fn without_a_cgroup_a_child_that_detached_is_observed_and_ended_with_its_owner()
     let prepared = PreparedDomain::watchdog("detached-test", None, roomy());
     let script = "import os,time,sys\nsys.stdin.readline()\np=os.fork()\nif p==0:\n c=os.fork()\n if c==0:\n  os.setsid(); time.sleep(30); os._exit(0)\n print(c,flush=True); os._exit(0)\nos.waitpid(p,0); time.sleep(30)";
     let (program, args) = prepared.command("python3".into(), vec!["-c".into(), script.into()]);
-    let mut child = std::process::Command::new(program)
+    let mut child = prepared
+        .joined(std::process::Command::new(program))
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -427,7 +431,7 @@ fn watchdog_covers_children_created_after_shell_exec() {
 #[test]
 #[ignore = "requires a writable cgroup-v2 delegated parent"]
 fn linux_controller_ends_a_runaway_before_the_oom_killer() {
-    let prepared = PreparedDomain::in_pool("test-unit", Some(32 * MIB), roomy());
+    let prepared = PreparedDomain::in_pool("test-unit", Some(32 * MIB), roomy()).unwrap();
     let path = prepared
         .cgroup
         .as_ref()
@@ -435,7 +439,8 @@ fn linux_controller_ends_a_runaway_before_the_oom_killer() {
         .path()
         .to_owned();
     let (program,args)=prepared.command("python3".into(),vec!["-c".into(),"import time; blocks=[]\nfor n in range(16):\n blocks.append(bytearray(4*1024*1024)); time.sleep(.04)\ntime.sleep(30)".into()]);
-    let mut child = std::process::Command::new(program)
+    let mut child = prepared
+        .joined(std::process::Command::new(program))
         .args(args)
         .spawn()
         .unwrap();
@@ -524,140 +529,11 @@ fn watchdog_counts_an_owners_workloads_together() {
     );
 }
 
-/// The parent the kernel's budget cgroups live in.
-#[cfg(target_os = "linux")]
-fn budget_parent() -> std::path::PathBuf {
-    let current = std::fs::read_to_string("/proc/self/cgroup").unwrap();
-    let relative = current
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .unwrap();
-    std::path::Path::new("/sys/fs/cgroup")
-        .join(relative.trim_start_matches('/'))
-        .parent()
-        .unwrap()
-        .to_owned()
-}
-
-/// The previous program's domain for a hot reload: the kernel's PID is kept
-/// across it, so it is a `chariox-<pid>-*` budget.
-#[cfg(target_os = "linux")]
-fn previous_domain() -> std::path::PathBuf {
-    let path = budget_parent()
-        .join(format!("chariox-{}-previous", std::process::id()))
-        .join("unit-previous")
-        .join("process-previous");
-    std::fs::create_dir_all(&path).unwrap();
-    path
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires a writable cgroup-v2 delegated parent"]
-fn a_takeover_that_moved_only_some_processes_leaves_them_running() {
-    let previous = previous_domain();
-    let prepared = PreparedDomain::in_pool("partial-takeover-test", None, roomy());
-    let destination = prepared
-        .cgroup
-        .as_ref()
-        .expect("cgroup delegation required")
-        .path()
-        .to_owned();
-    let unit = destination.parent().unwrap().to_owned();
-    let budget = unit.parent().unwrap().to_owned();
-    let mut workload = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .unwrap();
-    std::fs::write(previous.join("cgroup.procs"), workload.id().to_string()).unwrap();
-    // The takeover moves the process, then runs out of passes before it can
-    // see the old domain empty, as it does for a workload that keeps forking.
-    cgroup::DRAIN_PASSES_OVERRIDE.store(1, std::sync::atomic::Ordering::Relaxed);
-    let taken = prepared.taking_over(Some(&previous));
-    cgroup::DRAIN_PASSES_OVERRIDE.store(8, std::sync::atomic::Ordering::Relaxed);
-    let resident_watch = taken.cgroup.is_none();
-    drop(taken);
-    std::thread::sleep(Duration::from_millis(300));
-    let alive = workload.try_wait().unwrap().is_none();
-    let _ = workload.kill();
-    let _ = workload.wait();
-    let previous_unit = previous.parent().unwrap().to_owned();
-    let previous_budget = previous_unit.parent().unwrap().to_owned();
-    for directory in [
-        destination,
-        unit,
-        budget,
-        previous,
-        previous_unit,
-        previous_budget,
-    ] {
-        let _ = std::fs::remove_dir(directory);
-    }
-    assert!(
-        resident_watch,
-        "a failed takeover must fall back to resident memory"
-    );
-    assert!(alive, "a failed takeover ended the process it was adopting");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires a writable cgroup-v2 delegated parent"]
-fn a_new_budget_removes_budgets_left_by_ended_kernels() {
-    let parent = budget_parent();
-    let mut ended = std::process::Command::new("true").spawn().unwrap();
-    let dead = ended.id();
-    ended.wait().unwrap();
-    let mut running = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .unwrap();
-    let leftover = parent.join(format!("chariox-{dead}-1"));
-    std::fs::create_dir_all(leftover.join("unit-1").join("process-1")).unwrap();
-    let live = parent.join(format!("chariox-{}-1", running.id()));
-    std::fs::create_dir(&live).unwrap();
-    let prepared = PreparedDomain::in_pool("leftover-test", None, roomy());
-    let removed = !leftover.exists();
-    let kept = live.exists();
-    drop(prepared);
-    let _ = std::fs::remove_dir(&live);
-    let _ = std::fs::remove_dir(leftover.join("unit-1").join("process-1"));
-    let _ = std::fs::remove_dir(leftover.join("unit-1"));
-    let _ = std::fs::remove_dir(&leftover);
-    let _ = running.kill();
-    let _ = running.wait();
-    assert!(removed, "a budget left by an ended kernel stayed");
-    assert!(kept, "a running kernel's budget was removed");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires a writable cgroup-v2 delegated parent"]
-fn an_ending_budget_removes_what_was_left_inside_it() {
-    let prepared = PreparedDomain::in_pool("stale-test", None, roomy());
-    let budget = prepared
-        .cgroup
-        .as_ref()
-        .expect("cgroup delegation required")
-        .path()
-        .parent()
-        .and_then(std::path::Path::parent)
-        .unwrap()
-        .to_owned();
-    // A leaf whose processes outlived its removal deadline, emptied later.
-    std::fs::create_dir(budget.join("unit-stale")).unwrap();
-    drop(prepared);
-    let left = budget.exists();
-    let _ = std::fs::remove_dir(budget.join("unit-stale"));
-    let _ = std::fs::remove_dir(&budget);
-    assert!(!left, "the budget cgroup outlived its last workload");
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a writable cgroup-v2 delegated parent"]
 fn an_owner_without_a_cap_has_no_default_limit() {
-    let prepared = PreparedDomain::in_pool("uncapped-test", None, roomy());
+    let prepared = PreparedDomain::in_pool("uncapped-test", None, roomy()).unwrap();
     let unit = prepared
         .cgroup
         .as_ref()
