@@ -158,6 +158,7 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_inbox_shown(sequence INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS agent_inbox_read(sequence INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS agent_inbox_unread_reverts(sequence INTEGER PRIMARY KEY,count INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_inbox_ended_targets(sequence INTEGER PRIMARY KEY);
     CREATE INDEX IF NOT EXISTS agent_inbox_recipient ON agent_inbox(room_id,agent_id,sequence);
     CREATE INDEX IF NOT EXISTS agent_inbox_occurrence ON agent_inbox(room_id,agent_id,occurrence_id);
     CREATE INDEX IF NOT EXISTS agent_inbox_prompt ON agent_inbox(room_id,agent_id,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END);

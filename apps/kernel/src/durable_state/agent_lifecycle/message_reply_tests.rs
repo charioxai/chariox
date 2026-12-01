@@ -720,3 +720,64 @@ fn a_request_read_in_a_turn_that_fails_after_blocking_its_task_settles() {
         .remove(0);
     assert_eq!(peer.state, ExecutionState::Blocked);
 }
+
+fn end_held_turn(f: &Fixture) {
+    f.apply(Operation::EndHeldTurn {
+        task: "pt".into(),
+        prompt: "pt".into(),
+    });
+}
+
+fn delivery_receipt(f: &Fixture, question: &InboxEvent, state: &str) {
+    f.apply(Operation::Receipt {
+        room: "room".into(),
+        agent: "peer".into(),
+        sequence: question.sequence,
+        state: state.into(),
+        now: 5,
+    });
+}
+
+/// A request steered into a turn that ends in a catalog handoff or a background hold, accepted
+/// before or after that end and never shown, was not read there: it goes back to pending, and a
+/// message that turn sent the asker is not its answer.
+#[test]
+fn an_unread_steered_request_returns_to_pending_when_its_turn_hands_over_or_holds() {
+    let ends: [(&str, fn(&Fixture)); 2] =
+        [("catalog", prepare_peer_catalog), ("held", end_held_turn)];
+    for (end_name, end) in ends {
+        for accepted_before_end in [true, false] {
+            let case = format!("{end_name}, accepted before end: {accepted_before_end}");
+            let f = Fixture::new();
+            let question = ask(&f);
+            f.apply(Operation::Attempt {
+                room: "room".into(),
+                agent: "peer".into(),
+                sequence: question.sequence,
+                prompt: "pt".into(),
+                target: Some("pt".into()),
+                run: None,
+                now: 2,
+                work: None,
+                through: 0,
+            });
+            if accepted_before_end {
+                delivery_receipt(&f, &question, "accepted");
+            }
+            send_update(&f);
+            end(&f);
+            if !accepted_before_end {
+                delivery_receipt(&f, &question, "accepted");
+            }
+            assert!(reply_results(&f, &question).is_empty(), "{case}");
+            let row = f
+                .store
+                .agent_inbox("room", "peer", 0)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.sequence == question.sequence)
+                .unwrap();
+            assert_eq!(row.state, "pending", "{case}");
+        }
+    }
+}
