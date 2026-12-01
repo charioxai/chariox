@@ -3978,3 +3978,52 @@ test('native tab close at TAB_LIMIT reconciles stale inventory before refusing o
   assert.equal(host.tabs.has(`tab-cap-${closedIdx}`), false, 'stale closed tab was pruned during reconcile');
   assert.equal(host.tabs.size, 128);
 }));
+
+test('toolbar BrowserBack/BrowserForward succeed across distinct loaders without a state poll while preserving stale-document and agent guards', () => using(async ({ host, connection, pages }) => {
+  const scope = 'terminal:toolbar-history';
+  const opened = await host.request({ op: 'open', url: 'https://example.com/page-1', observed_by: scope });
+  const tabId = opened.tab_id;
+  const target = host.tabs.get(tabId).target_id;
+  let currentEntry = 1;
+  const entries = [
+    { id: 10, url: 'https://example.com/page-1' },
+    { id: 20, url: 'https://example.com/page-2' },
+    { id: 30, url: 'https://example.com/page-3' },
+  ];
+  const navigatedEntries = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') return { currentIndex: currentEntry, entries };
+    if (method === 'Page.navigateToHistoryEntry') {
+      navigatedEntries.push(params.entryId);
+      currentEntry = entries.findIndex(e => e.id === params.entryId);
+      // Simulate the new document committing a distinct loader immediately after history dispatch.
+      pages.get(target).url = entries[currentEntry].url;
+      pages.get(target).document_id = `loader-after-${params.entryId}`;
+      return {};
+    }
+    return origSend(method, params, session);
+  };
+  // Page-driven navigation commits a new loader before any state poll refreshes this viewer's observedDocuments.
+  pages.get(target).url = 'https://example.com/page-2';
+  pages.get(target).document_id = 'loader-navigated-2';
+
+  // Consecutive toolbar Back -> Forward without document_id or intervening state polls both dispatch against the live loader.
+  await host.request({ op: 'input', observed_by: scope, tab_id: tabId, generation: opened.generation, input: { kind: 'key', key: 'BrowserBack' } });
+  assert.deepEqual(navigatedEntries, [10]);
+  await host.request({ op: 'input', observed_by: scope, tab_id: tabId, generation: opened.generation, input: { kind: 'key', key: 'BrowserForward' } });
+  assert.deepEqual(navigatedEntries, [10, 20]);
+
+  // Explicit stale document_id is still refused, even for human toolbar history keys.
+  await assert.rejects(
+    host.request({ op: 'input', observed_by: scope, tab_id: tabId, generation: opened.generation, document_id: 'loader-stale', input: { kind: 'key', key: 'BrowserBack' } }),
+    error => error.code === 'user_domain_stale_reference',
+  );
+  // Agent requests without an observed/current document_id are still refused after a loader change.
+  pages.get(target).document_id = 'loader-navigated-3';
+  await assert.rejects(
+    host.request({ op: 'input', observed_by: 'agent:a1', _agent_input: true, focused_agent: true, tab_id: tabId, generation: opened.generation, input: { kind: 'key', key: 'BrowserBack' } }),
+    error => error.code === 'user_domain_stale_reference',
+  );
+  assert.deepEqual(navigatedEntries, [10, 20], 'refused history calls must not dispatch');
+}));

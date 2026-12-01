@@ -1462,7 +1462,10 @@ export class KernelBrowserHost {
     }
     if (command.op === "input") {
       if (app) this.browser.appTabs.noteActivity(tab.target_id);
-      const observed = command.document_id ?? (command.focused_agent ? null : this.observedDocuments.get(scope)?.get(tab.tab_id));
+      // Human toolbar BrowserBack/BrowserForward keys target the tab's live loader without a
+      // prior state poll; explicit document_id and agent inputs keep strict document fencing.
+      const toolbarHistoryKey = historyKey && !agentRequest && command.document_id == null;
+      const observed = command.document_id ?? (command.focused_agent ? null : toolbarHistoryKey ? tab.document_id : this.observedDocuments.get(scope)?.get(tab.tab_id));
       if (!observed || observed !== tab.document_id) throw new UserDomainRefusal("stale_reference");
       const at = timestamp();
       let dispatched = false, uploadResult;
