@@ -791,7 +791,10 @@ export class Mirror2 {
     mark('observe_resources');
     assertDocument();
     if (source?.ops?.length) stream.wheelDirty = true;
-    if (!fallback && await this.askWheel(stream, world, reset)) { mark('wheel'); assertDocument(); }
+    if (!fallback) {
+      if (reset) { if (await this.askWheel(stream, world, true)) { mark('wheel'); assertDocument(); } }
+      else this.askWheelBackground(stream, world);
+    }
     let sheets = [];
     try { sheets = await this.sheetOps(world, source?.sheets); } catch (error) {
       if (error?.mirrorReason !== 'css_incomplete') throw error;
@@ -919,6 +922,20 @@ export class Mirror2 {
     // A busy renderer that does not answer keeps the last answer (a snapshot: the viewer scrolls).
     stream.pageWheel = await pageTakesWheel(world).catch(() => !reset && stream.pageWheel === true);
     return true;
+  }
+  // On delta packets, refresh pageTakesWheel off the critical echo path so DOMDebugger.getEventListeners never stalls clicks/keys.
+  askWheelBackground(stream, world) {
+    if (stream.wheelPending) return;
+    const since = Date.now() - (stream.wheelAt ?? 0);
+    if (!(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
+    stream.wheelAt = Date.now(); stream.wheelDirty = false;
+    stream.wheelPending = true;
+    const prev = stream.pageWheel === true;
+    void pageTakesWheel(world).then(next => {
+      if (stream.world !== world) return;
+      stream.pageWheel = next;
+      if (next !== prev) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
+    }, () => {}).finally(() => { stream.wheelPending = false; });
   }
   empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
   // Protocol 1015: a stream whose viewer asked for `layout_delta` and holds the whole document (no deferred boxes, which
