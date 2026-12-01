@@ -44,11 +44,15 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
   }
   let cloud, tui
   const cleanup = async () => {
-    // Only children not yet reaped: a reaped child's PID (a restarted kernel's old process) may belong to another process now.
-    const owned = new Set(processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid))
+    // A PID is bound to its Linux start time when collected and signalled only while it still has it,
+    // so a PID reused by another process (a restarted kernel's old process, or a child that exited
+    // during cleanup) is never signalled. Only children Node has not reaped are roots.
+    const startOf = pid => { try { const stat = readFileSync(`/proc/${pid}/stat`, "utf8"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] } catch { return null } }
+    const roots = processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid)
+    const owned = new Map(roots.map(pid => [pid, startOf(pid)]).filter(([, start]) => start !== null))
     const parents = execFileSync("ps", ["-eo", "pid=,ppid="]).toString().trim().split("\n").map(line => line.trim().split(/\s+/).map(Number))
-    for (let n = 0; n < parents.length; n++) for (const [pid, parent] of parents) if (owned.has(parent)) owned.add(pid)
-    const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+    for (let n = 0; n < parents.length; n++) for (const [pid, parent] of parents) if (owned.has(parent) && !owned.has(pid)) { const start = startOf(pid); if (start !== null) owned.set(pid, start) }
+    const alive = pid => startOf(pid) === owned.get(pid)
     const signal = (pid, value) => { try { process.kill(pid, value) } catch (e) { if (e.code !== "ESRCH") throw e } }
     for (const name of captureLedgers ? ["a", "b"] : []) {
       const db = join(root, name, "chariox/history/operational.db")
@@ -64,10 +68,9 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       try { await until(() => p.exitCode !== null || p.signalCode !== null, `exit ${p.pid}`, 15000) }
       catch { p.kill("SIGKILL"); await until(() => p.exitCode !== null || p.signalCode !== null, `kill ${p.pid}`, 5000) }
     }
-    for (const pid of owned) if (Number.isSafeInteger(pid) && pid > 1 && alive(pid)) signal(pid, "SIGTERM")
+    for (const pid of owned.keys()) if (Number.isSafeInteger(pid) && pid > 1 && alive(pid)) signal(pid, "SIGTERM")
     await delay(500)
-    const remaining = [...owned].filter(alive)
-    for (const pid of remaining) if (Number.isSafeInteger(pid) && pid > 1) signal(pid, "SIGKILL")
+    for (const pid of owned.keys()) if (Number.isSafeInteger(pid) && pid > 1 && alive(pid)) signal(pid, "SIGKILL")
     cloud?.closeAllConnections(); cloud?.close()
     rmSync(root, { recursive: true, force: true })
     record("cleanup", { stateRemoved: !existsSync(root), liveChildren: processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid) })
