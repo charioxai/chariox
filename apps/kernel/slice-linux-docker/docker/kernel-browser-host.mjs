@@ -905,6 +905,7 @@ export class KernelBrowserHost {
   }
   async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, webBotAuthProjectId } = {}) {
     requireBrowserMemory();
+    if (this.tabs.size >= TAB_LIMIT) await this.reconcile();
     if (this.tabs.size >= TAB_LIMIT) throw new Error("MD-2: host tab limit reached");
     const connection = await this.browser.ensureConnection();
     const browser = this.browser;

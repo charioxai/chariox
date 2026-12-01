@@ -3960,3 +3960,21 @@ test('row 548: three launches in a row that fail continue on a new Chromium obje
   await host.start(); assert.equal(host.launchFailures, 0);
   chromium.start = start;
 }));
+
+test('native tab close at TAB_LIMIT reconciles stale inventory before refusing open', () => using(async ({ host, pages }) => {
+  await host.start();
+  const base = host.tabs.size;
+  for (let i = 1; i <= 128 - base; i++) {
+    const targetId = `target-cap-${i}`;
+    pages.set(targetId, { url: `https://example.com/${i}`, title: `t${i}` });
+    host.tabs.set(`tab-cap-${i}`, { tab_id: `tab-cap-${i}`, target_id: targetId, url: `https://example.com/${i}`, title: `t${i}`, document_id: `doc-${i}` });
+  }
+  assert.equal(host.tabs.size, 128);
+  // Simulate a native close removing one browser target without a prior state reconcile.
+  const closedIdx = 128 - base;
+  pages.delete(`target-cap-${closedIdx}`);
+  const opened = await host.request({ op: 'open', url: 'https://example.com/fresh' });
+  assert.ok(opened.tab_id, 'open must reconcile stale inventory and succeed when a native close freed a slot');
+  assert.equal(host.tabs.has(`tab-cap-${closedIdx}`), false, 'stale closed tab was pruned during reconcile');
+  assert.equal(host.tabs.size, 128);
+}));

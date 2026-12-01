@@ -342,6 +342,7 @@ pub(super) struct DisplayPump {
 impl DisplayPump {
     /// A new pump (also a re-subscription after a dropped relay socket, whose
     /// in-flight frames were lost) starts with an independent frame.
+    #[cfg(test)]
     pub(super) fn new(generation: u64, display_id: &str) -> Arc<Self> {
         Self::new_with_pacing(generation, display_id, false)
     }

@@ -817,6 +817,7 @@ mod pump_move_tests {
             route(&router, &relay, display, "relay-lane", "viewer"),
             7,
             true,
+            false,
             None,
         )
         .await
@@ -846,6 +847,7 @@ mod pump_move_tests {
             route(&router, &direct, display, "direct-lane", "viewer"),
             7,
             true,
+            false,
             None,
         )
         .await;
@@ -914,6 +916,7 @@ mod pump_move_tests {
             route(&router, &relay, display, "relay-lane", "viewer"),
             7,
             true,
+            false,
             None,
         )
         .await
@@ -935,6 +938,7 @@ mod pump_move_tests {
             route(&router, &direct, display, "direct-lane", "viewer"),
             7,
             true,
+            false,
             None,
         )
         .await
@@ -974,6 +978,7 @@ mod pump_move_tests {
                 route(&router, carrier, display, "lane", viewer),
                 generation,
                 takeover,
+                false,
                 None,
             )
         };
@@ -996,6 +1001,60 @@ mod pump_move_tests {
         for pump in [&next, &resumed] {
             pump.stop();
         }
+        router.runtime_state().shutdown_cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mp10_delivery_paced_wiring_scopes_headroom_to_paced_regions() {
+        assert!(delivery_paced(false, &serde_json::json!({ "paced": true })));
+        assert!(!delivery_paced(
+            true,
+            &serde_json::json!({ "paced": false, "source_kind": "region" })
+        ));
+        assert!(delivery_paced(
+            true,
+            &serde_json::json!({ "source_kind": "region", "target": { "kind": "region" } })
+        ));
+        assert!(!delivery_paced(
+            true,
+            &serde_json::json!({ "source_kind": "region", "target": { "kind": "band" } })
+        ));
+        assert!(!delivery_paced(
+            false,
+            &serde_json::json!({ "source_kind": "region" })
+        ));
+        let (router, _work) = test_router("display-pump-paced-wiring");
+        let carrier = carrier();
+        let Delivery::Fresh(paced_pump) = register_delivery(
+            route(&router, &carrier, "display-paced", "lane-paced", "viewer"),
+            7,
+            true,
+            true,
+            None,
+        )
+        .await
+        else {
+            panic!("paced registration");
+        };
+        let Delivery::Fresh(unpaced_pump) = register_delivery(
+            route(
+                &router,
+                &carrier,
+                "display-unpaced",
+                "lane-unpaced",
+                "viewer",
+            ),
+            7,
+            true,
+            false,
+            None,
+        )
+        .await
+        else {
+            panic!("unpaced registration");
+        };
+        paced_pump.stop();
+        unpaced_pump.stop();
         router.runtime_state().shutdown_cleanup().await.unwrap();
     }
 }
