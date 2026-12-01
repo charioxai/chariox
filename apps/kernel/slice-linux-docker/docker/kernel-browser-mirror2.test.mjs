@@ -1951,16 +1951,38 @@ test('navigation_preview and reset carry committed frame URL when a history or r
  host.generation = 1;
  host.tabs = new Map([['t1', { tab_id: 't1', target_id: 'target-1', document_id: 'doc-a', url: 'https://a.example/', title: 'A' }]]);
  // Simulate Page.frameNavigated committing page B (redirect or Back/Forward) before reconcile() updates stored tab.
+ const conn = {
+  isOpen: () => true,
+  send: async method => method === 'Target.getTargetInfo'
+   ? { targetInfo: { url: 'https://b.example/redirected', title: 'B Redirected' } }
+   : {},
+ };
+ const frameEntry = { connection: conn, sessionId: 's1', frame: { id: 'f1', loaderId: 'doc-b', url: 'https://b.example/redirected' } };
  host.browser = {
-  connection: { isOpen: () => true },
+  connection: conn,
   documentIdsByTarget: new Map([['target-1', 'doc-b']]),
-  currentPageFrame: targetId => targetId === 'target-1'
-   ? { sessionId: 's1', frame: { id: 'f1', loaderId: 'doc-b', url: 'https://b.example/redirected' } }
-   : null,
+  sessionsByTarget: new Map([['target-1', 's1']]),
+  resolvePageTarget: async () => ({ connection: conn, sessionId: 's1' }),
+  currentPageFrame: targetId => targetId === 'target-1' ? frameEntry : null,
  };
  const resolved = await host.mirrorTarget({ tab_id: 't1', generation: 1 });
  assert.equal(resolved.document_id, 'doc-b');
  assert.equal(resolved.url, 'https://b.example/redirected');
+ // Mirror reads must not mutate the shared tab record or preempt resolveDisplayTarget's title/save update path.
+ assert.equal(host.tabs.get('t1').document_id, 'doc-a');
+ assert.equal(host.tabs.get('t1').url, 'https://a.example/');
+
+ // Verify resolveDisplayTarget still sees the loader change, refreshes title, and saves the tab.
+ let saved = 0;
+ host.save = async () => { saved++; };
+ const { resolveDisplayTarget } = await import('./kernel-browser-display-document.mjs');
+ const displayTab = await resolveDisplayTarget(host, { tab_id: 't1', generation: 1 });
+ assert.equal(displayTab.document_id, 'doc-b');
+ assert.equal(displayTab.title, 'B Redirected');
+ assert.equal(saved, 1);
+
+ // Reset shared tab back to pre-reconciliation state before checking Mirror2 packet generation.
+ host.tabs.set('t1', { tab_id: 't1', target_id: 'target-1', document_id: 'doc-a', url: 'https://a.example/', title: 'A' });
 
  // Verify Mirror2 navigation_preview and reset both emit the committed URL paired with doc-b, never stale page A URL.
  const policy = {};
@@ -1991,6 +2013,23 @@ test('navigation_preview and reset carry committed frame URL when a history or r
  assert.equal(reset.reset, true);
  assert.equal(reset.document_id, 'doc-b');
  assert.equal(reset.url, 'https://b.example/redirected');
+});
+
+test('mirrorTarget preserves newer reconciled URL after same-document navigation without overwriting tab metadata', async () => {
+ const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
+ const host = Object.create(KernelBrowserHost.prototype);
+ host.generation = 1;
+ host.tabs = new Map([['t1', { tab_id: 't1', target_id: 'target-1', document_id: 'doc-a', url: 'https://a.example/after#section', title: 'A' }]]);
+ // Cached page frame still holds pre-pushState URL for the same loaderId.
+ host.browser = {
+  currentPageFrame: targetId => targetId === 'target-1'
+   ? { sessionId: 's1', frame: { id: 'f1', loaderId: 'doc-a', url: 'https://a.example/before' } }
+   : null,
+ };
+ const resolved = await host.mirrorTarget({ tab_id: 't1', generation: 1 });
+ assert.equal(resolved.document_id, 'doc-a');
+ assert.equal(resolved.url, 'https://a.example/after#section');
+ assert.equal(host.tabs.get('t1').url, 'https://a.example/after#section');
 });
 
 test('discoverClosedHosts batches closedChecked and skips idOfNode when no closed shadow roots exist', async () => {

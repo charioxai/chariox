@@ -994,9 +994,13 @@ export class KernelBrowserHost {
     if (!stored) throw new UserDomainRefusal("stale_reference", "display_retired");
     const current = this.browser.currentPageFrame?.(stored.target_id);
     if (current) {
-      if (current.frame.loaderId) stored.document_id = current.frame.loaderId;
-      if (typeof current.frame.url === "string" && current.frame.url) stored.url = current.frame.url;
-      return { ...stored };
+      const copy = { ...stored };
+      const frameLoaderId = current.frame.loaderId;
+      const frameUrl = typeof current.frame.url === "string" && current.frame.url ? current.frame.url : "";
+      const sameDocument = !frameLoaderId || frameLoaderId === stored.document_id;
+      if (frameLoaderId) copy.document_id = frameLoaderId;
+      if (frameUrl && (!sameDocument || !copy.url)) copy.url = frameUrl;
+      return copy;
     }
     return this.displayTarget(command);
   }

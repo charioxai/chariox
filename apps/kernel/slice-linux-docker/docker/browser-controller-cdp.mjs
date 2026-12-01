@@ -1713,8 +1713,13 @@ export class BrowserCdpClient {
     }
     if (message?.method === "Page.navigatedWithinDocument") {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.
-      const targetId = this.targetsBySession.get(message.sessionId), entry = this.suspendedPageFrames.get(targetId);
-      if (entry?.frame.id === message.params?.frameId) { this.suspendedPageFrames.delete(targetId); this.pageFramesByTarget.set(targetId, entry); }
+      const targetId = this.targetsBySession.get(message.sessionId);
+      const entry = this.suspendedPageFrames.get(targetId) ?? this.pageFramesByTarget.get(targetId);
+      if (entry?.frame.id === message.params?.frameId) {
+        this.suspendedPageFrames.delete(targetId);
+        const url = typeof message.params?.url === "string" && message.params.url ? message.params.url : entry.frame.url;
+        this.pageFramesByTarget.set(targetId, url === entry.frame.url ? entry : { ...entry, frame: { ...entry.frame, url } });
+      }
     }
     if (message?.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
       const targetId = this.targetsBySession.get(message.sessionId);
