@@ -899,6 +899,111 @@ mod tests {
         assert_eq!(current.status(), PromptStatus::Cancelling);
     }
 
+    // Review P2 on #1849: the owner cancelled a running workflow step before its provider refused
+    // the stale resume, and the refusal is settled before the abort receipt. The step stops as
+    // the owner's cancellation stops it; it does not fail with a provider failure.
+    #[tokio::test]
+    async fn an_owner_cancellation_before_a_resume_refusal_stops_the_workflow_step() {
+        let fixture = running_workflow_fixture("cancel-before-refusal").await;
+        let owned = &fixture.runtime.owned;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let prompt_id = fixture.prompt.id().to_string();
+        let run_id = "provider-run-refused-resume";
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, fixture.prompt.clone(), false)
+            .expect("the workflow prompt becomes active");
+        owned
+            .mark_active_prompt_delivery(
+                &fixture.session_id,
+                &agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                Some(run_id.to_string()),
+                Some("stale-thread".to_string()),
+            )
+            .expect("the dispatch is durable");
+        owned
+            .prompt_state_owner
+            .begin_cancelling_prompt_if_matches(&session, &agent_id, Some(&prompt_id))
+            .expect("the owner's cancellation marks the dispatching prompt");
+        owned
+            .compare_and_mark_active_prompt_delivery_failure(
+                &fixture.session_id,
+                &agent_id,
+                &prompt_id,
+                run_id,
+                "stale-thread",
+                (PromptStatus::Cancelling, PromptStatus::Cancelling),
+            )
+            .unwrap()
+            .expect("the refusal marks the delivery failure");
+        owned
+            .settle_failed_local_prompt_without_advance(
+                &fixture.session_id,
+                &agent_id,
+                &prompt_id,
+                run_id,
+                "Provider prompt dispatch failed: no rollout found for thread id stale-thread",
+                None,
+            )
+            .unwrap()
+            .expect("the refused delivery settles the turn");
+
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let run = session
+            .workflow_run(&fixture.workflow_run_id)
+            .expect("the workflow run remains");
+        let node = run
+            .node_runs()
+            .iter()
+            .find(|node| node.id() == fixture.workflow_node_run_id)
+            .expect("the workflow step remains");
+        assert_eq!(
+            node.status(),
+            crate::session::WorkflowNodeRunStatus::Stopped,
+            "the owner's cancellation stops the step"
+        );
+        // The abort path records the step as stopped, never as a provider failure.
+        assert_eq!(
+            run.failure_events()
+                .iter()
+                .map(|event| event.kind())
+                .collect::<Vec<_>>(),
+            vec![crate::session::WorkflowFailureKind::RunStopped],
+            "the owner's cancellation is not a provider failure"
+        );
+        let settlement = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(event) = owned
+                    .operational_history_store
+                    .load_prompt_settlement_event(&fixture.session_id, &agent_id, &prompt_id)
+                    .unwrap()
+                {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the turn's settlement is recorded");
+        assert_eq!(
+            settlement
+                .metadata
+                .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+                .and_then(serde_json::Value::as_str),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Cancelled.as_str()),
+            "the owner's cancellation owns the turn's end: {settlement:?}"
+        );
+    }
+
     #[tokio::test]
     async fn paused_workflow_survives_late_provider_dispatch_failure() {
         assert_interrupted_workflow_survives_dispatch_failure(true).await;

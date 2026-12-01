@@ -160,7 +160,30 @@ impl KernelRuntimeOwnedState {
             Some(provider_run_id),
             message,
         )?;
-        let workflow_prompt_settled = if active_prompt.workflow_run_id().is_some() {
+        // The owner's cancellation reached this delivery before its failure was marked: the
+        // workflow step stops as cancelled, as the normal abort path stops it.
+        let owner_cancelled_first = active_prompt.status()
+            == crate::session::PromptStatus::Cancelling
+            && active_prompt.durable_delivery_failure_pending()
+            && active_prompt.durable_delivery_failure_owner_cancelled();
+        let workflow_prompt_settled = if active_prompt.workflow_run_id().is_none() {
+            false
+        } else if owner_cancelled_first {
+            if let Err(error) = self.workflow_cancel_prompt(session_id, &active_prompt) {
+                crate::logging::warn_with_fields(
+                    "daemon.prompt_delivery",
+                    "failed to stop workflow step after a cancelled prompt dispatch failure",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "prompt_id": active_prompt.id(),
+                        "provider_run_id": provider_run_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+            false
+        } else {
             match self.workflow_fail_provider_prompt_without_queue_advance(
                 session_id,
                 &active_prompt,
@@ -190,8 +213,6 @@ impl KernelRuntimeOwnedState {
                     false
                 }
             }
-        } else {
-            false
         };
         // MP-08 / MP-10 / MP-11: cancellation owns completion fan-out even
         // before dispatch creates prompt activity. Preserve this dispatch's
