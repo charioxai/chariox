@@ -374,8 +374,12 @@ try {
     try {
       await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
       await dismissWikiBanner();
-      const dayBox = (await boxInPage('#skin-client-pref-skin-theme-value-day')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-day"]'));
-      const nightBox = (await boxInPage('#skin-client-pref-skin-theme-value-night')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-night"]'));
+      let dayBox = null, nightBox = null;
+      for (let w = 0; w < 20 && (!dayBox || !nightBox); w++) {
+        dayBox ??= (await boxInPage('#skin-client-pref-skin-theme-value-day')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-day"]'));
+        nightBox ??= (await boxInPage('#skin-client-pref-skin-theme-value-night')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-night"]'));
+        if (!dayBox || !nightBox) await page.waitForTimeout(150);
+      }
       const surf = await activeSurface().boundingBox();
       console.error('[cx] C1 boxes', JSON.stringify({ dayBox, nightBox, surf }));
       if (dayBox && nightBox) {
@@ -502,8 +506,9 @@ try {
           range.setStart(node, startOff);
           range.setEnd(node, endOff);
           const r = range.getBoundingClientRect();
-          if (r.width >= 90 && r.height >= 12 && r.height <= 36 && r.top >= 40 && r.bottom <= winH - 30) {
-            return { x: f.x + r.x, y: f.y + r.y, width: r.width, height: r.height, text: text.slice(startOff, endOff) };
+          if (r.width >= 90 && r.height >= 12 && r.height <= 36 && r.top >= 120 && r.bottom <= winH - 30) {
+            const hit = doc.elementFromPoint(r.left + 8, r.top + r.height / 2);
+            if (hit && p.contains(hit)) return { x: f.x + r.x, y: f.y + r.y, width: r.width, height: r.height, text: text.slice(startOff, endOff) };
           }
         }
       }
@@ -525,8 +530,9 @@ try {
           const text = (a.textContent ?? '').trim();
           if (exact ? text.toLowerCase() !== exact : (text.length < 8 || /^\[\d+\]$/.test(text) || text.includes(':'))) continue;
           const r = a.getBoundingClientRect();
-          if (r.width >= 30 && r.height >= 12 && r.top >= 16 && r.bottom <= winH - 16) {
-            return { x: f.x + r.x, y: f.y + r.y, width: r.width, height: r.height, text };
+          if (r.width >= 30 && r.height >= 12 && r.top >= 100 && r.bottom <= winH - 16) {
+            const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            if (hit && a.contains(hit)) return { x: f.x + r.x, y: f.y + r.y, width: r.width, height: r.height, text };
           }
         }
         return null;
