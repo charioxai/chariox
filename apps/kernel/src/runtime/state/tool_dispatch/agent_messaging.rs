@@ -323,12 +323,10 @@ impl KernelRuntimeState {
                 .provider_runtime_lanes
                 .acquire(&dispatch.provider_run_id)
                 .await;
-            if !self.agent_message_sender_prompt_is_running(
-                session.id(),
-                sender.id(),
-                &sender_prompt_id,
-            )? {
-                return Ok(agent_message_failure(sender_turn_refusal(None)));
+            if let Some(refusal) =
+                self.stale_agent_message_sender(session.id(), sender.id(), &sender_prompt_id)?
+            {
+                return Ok(agent_message_failure(refusal));
             }
             self.enqueue_prompt_dispatch(&dispatch).await?;
             let mut sequence = None;
@@ -395,12 +393,10 @@ impl KernelRuntimeState {
             }
             return Ok(result);
         }
-        if !self.agent_message_sender_prompt_is_running(
-            session.id(),
-            sender.id(),
-            &sender_prompt_id,
-        )? {
-            return Ok(agent_message_failure(sender_turn_refusal(None)));
+        if let Some(refusal) =
+            self.stale_agent_message_sender(session.id(), sender.id(), &sender_prompt_id)?
+        {
+            return Ok(agent_message_failure(refusal));
         }
         if let Some(provider_run_id) = self
             .steer_remote_agent_message(session.id(), &prompt, None, false)
@@ -426,12 +422,10 @@ impl KernelRuntimeState {
             }
             return Ok(result);
         }
-        if !self.agent_message_sender_prompt_is_running(
-            session.id(),
-            sender.id(),
-            &sender_prompt_id,
-        )? {
-            return Ok(agent_message_failure(sender_turn_refusal(None)));
+        if let Some(refusal) =
+            self.stale_agent_message_sender(session.id(), sender.id(), &sender_prompt_id)?
+        {
+            return Ok(agent_message_failure(refusal));
         }
         let mut submission = self
             .submit_prepared_prompt_with_queue_policy(
@@ -528,6 +522,21 @@ impl KernelRuntimeState {
             .active_prompt_for_agent(&session, sender_id)
             .filter(|prompt| prompt.status() == crate::session::PromptStatus::Running)
             .map(|prompt| prompt.id().to_string()))
+    }
+
+    /// The refusal of a send whose sender turn `prompt_id` no longer runs, naming the turn that
+    /// runs now, if any; `None` while `prompt_id` still runs.
+    fn stale_agent_message_sender(
+        &self,
+        session_id: &str,
+        sender_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        let running = self.running_agent_message_sender_prompt(session_id, sender_id)?;
+        Ok(
+            (running.as_deref() != Some(prompt_id))
+                .then(|| sender_turn_refusal(running.as_deref())),
+        )
     }
 
     pub(super) fn agent_message_sender_prompt_is_running(

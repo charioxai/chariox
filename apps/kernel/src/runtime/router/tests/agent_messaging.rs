@@ -1124,6 +1124,136 @@ async fn agent_message_during_provider_startup_does_not_enter_the_user_queue() {
     assert!(result.is_err(), "provider startup must not claim delivery");
 }
 
+/// Reviewer P1 (row 30): the sender's turn T1 ends and T2 starts while its send waits for the
+/// target's provider lane. The send is refused at the final check, naming T2 and the retry.
+#[test]
+fn a_send_whose_sender_turn_changed_while_it_waited_names_the_successor() {
+    run_agent_message_test_with_large_stack("agent-message-successor-turn", || {
+        a_send_whose_sender_turn_changed_while_it_waited_names_the_successor_inner()
+    });
+}
+
+async fn a_send_whose_sender_turn_changed_while_it_waited_names_the_successor_inner() {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, sender) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            "message-successor-turn",
+            std::env::temp_dir().to_string_lossy(),
+        ))
+        .expect("session should be created");
+    let target = spawn_test_agent(&mut app, session.id(), "target", "dev-stub");
+    let sender_run = launch_test_provider(
+        &mut app,
+        session.id(),
+        sender.id(),
+        "dev-stub",
+        "dev-stub",
+        "sender-model",
+    );
+    let target_run = launch_test_provider(
+        &mut app,
+        session.id(),
+        target.id(),
+        "dev-stub",
+        "dev-stub",
+        "target-model",
+    );
+    let first_id = start_agent_message_sender_turn(&mut app, session.id(), sender.id());
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-message-successor-turn",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("test client should attach");
+    let target_work = crate::session::PromptQueueItem::new(
+        app.sessions_mut().reserve_prompt_id(),
+        attachment.id(),
+        target.id(),
+        "target work",
+        crate::session::PromptStatus::Queued,
+    );
+    assert!(matches!(
+        app.prompt_owner_submit_prepared_prompt(session.id(), target_work, false)
+            .expect("target should start"),
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    let sender_token = sender_run
+        .runtime_mcp_auth_token()
+        .expect("sender needs runtime MCP auth")
+        .to_string();
+    let session_id = session.id().to_string();
+    let sender_id = sender.id().to_string();
+    let attachment_id = attachment.id().to_string();
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let lane = router.provider_runtime_lanes.acquire(target_run.id()).await;
+    let acquire_probe = router
+        .provider_runtime_lanes
+        .notify_on_next_acquire_for_tests(target_run.id());
+    let runtime = router.runtime_state.clone();
+    let send = tokio::spawn(async move {
+        runtime
+            .dispatch_authenticated_runtime_tool_call(
+                &sender_token,
+                crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL,
+                serde_json::json!({
+                    "agent": target.id(),
+                    "message": "SUCCESSOR_TURN_PROOF",
+                    "origin_prompt_id": first_id,
+                }),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), acquire_probe.notified())
+        .await
+        .expect("the send should wait for the target's provider lane");
+    let second_id = {
+        let mut app = app.lock().await;
+        app.prompt_owner_complete_active_prompt_only(&session_id, &sender_id)
+            .expect("T1 should end while the send waits");
+        let second = crate::session::PromptQueueItem::new(
+            app.sessions_mut().reserve_prompt_id(),
+            &attachment_id,
+            &sender_id,
+            "second turn",
+            crate::session::PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+            .prompt_owner_submit_prepared_prompt(&session_id, second, false)
+            .expect("T2 should start")
+        else {
+            panic!("T2 must start");
+        };
+        prompt.id().to_string()
+    };
+    drop(lane);
+    let refused = send
+        .await
+        .expect("send task should join")
+        .expect("the stale send returns a refusal");
+    assert!(!refused.ok, "{}", refused.payload);
+    assert_eq!(
+        refused.payload["error"].as_str().map(str::to_owned),
+        Some(format!("stale sender turn. The current turn is `{second_id}`. Retry send_agent_message with origin_prompt_id set to `{second_id}`.")),
+        "{}",
+        refused.payload
+    );
+    let delivered = router
+        .operational_history_store
+        .load_session_events(&session_id, None)
+        .expect("history should remain readable")
+        .into_iter()
+        .filter(|event| {
+            event
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("SUCCESSOR_TURN_PROOF"))
+        })
+        .count();
+    assert_eq!(delivered, 0, "the stale send reached the target");
+}
+
 #[test]
 fn failed_local_agent_message_delivery_can_retry_the_same_idempotency_key() {
     run_agent_message_test_with_large_stack("agent-message-retry", || {
