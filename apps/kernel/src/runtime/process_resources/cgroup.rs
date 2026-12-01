@@ -84,7 +84,13 @@ impl Budget {
     fn unit(self: &Arc<Self>, key: &str) -> io::Result<Arc<Unit>> {
         let mut units = self.units.lock().unwrap_or_else(|e| e.into_inner());
         units.retain(|_, unit| unit.strong_count() > 0);
-        if let Some(unit) = units.get(key).and_then(Weak::upgrade) {
+        // A unit another hold on the same directory removed (a run this
+        // program took over by its path and ended) is made again.
+        if let Some(unit) = units
+            .get(key)
+            .and_then(Weak::upgrade)
+            .filter(|unit| unit.path.is_dir())
+        {
             return Ok(unit);
         }
         let path = self.path.join(format!("unit-{}", rand::random::<u128>()));
@@ -523,6 +529,22 @@ mod tests {
         let memory_only = Budget::create_at(runs.clone());
         assert!(!runs.join("cpu.weight").exists());
         drop((budget, memory_only));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Ending a run this program took over by its path can remove the unit
+    /// directory another of its runs still names: the next run of that owner
+    /// gets a unit that exists.
+    #[test]
+    fn a_unit_removed_under_a_live_hold_is_made_again() {
+        let (root, runs) = fixture();
+        let budget = Budget::create_at(runs.clone());
+        let first = budget.unit("owner").unwrap();
+        std::fs::remove_dir(&first.path).unwrap();
+        let next = budget.unit("owner").unwrap();
+        assert!(next.path.is_dir(), "the owner's next run has no unit");
+        assert_ne!(next.path, first.path);
+        drop((first, next));
         let _ = std::fs::remove_dir_all(root);
     }
 

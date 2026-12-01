@@ -48,8 +48,8 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl WatcherRuns {
     /// A stopped run stays live until it has ended and ended what it left: no new run of the
-    /// watcher starts beside it, so its cleanup, which ends every process of the watcher's
-    /// claim, can't reach a newer run.
+    /// watcher starts beside it, so the cleanup of a run an earlier kernel life left can't
+    /// reach a newer run.
     fn stop(&self, watcher_id: &str) {
         if let Some(run) = lock(&self.live).get(watcher_id) {
             let _ = run.stop.send(true);
@@ -57,8 +57,9 @@ impl WatcherRuns {
     }
 }
 
-fn claim(watcher_id: &str) -> String {
-    format!("watcher:{watcher_id}")
+/// Beside the watcher's package: the cgroup path of its running run.
+fn run_record(store: &DurableKernelStateStore, watcher_id: &str) -> std::path::PathBuf {
+    package_dir(store, watcher_id).with_extension("run")
 }
 
 /// Beside the kernel's own state, so each kernel keeps its watchers' packages apart.
@@ -450,10 +451,9 @@ async fn run_once(
             };
         }
     };
-    let claim = claim(&watcher_id);
     // What an earlier kernel life left of this watcher ends before a new run starts.
-    let _ =
-        crate::runtime::owned_process_signals::OwnedProcessSignals::end_claimed_tree(&claim, None);
+    let run_record = run_record(store, &watcher_id);
+    crate::watcher::run::end_run_left_by_an_earlier_life(&run_record);
     let stream = record.manifest.mode == WatcherMode::Stream;
     let run_id = random_id();
     let mut pending = RunCommit {
@@ -476,7 +476,7 @@ async fn run_once(
             dry_run: false,
             since_ms: None,
         },
-        claim,
+        run_record: Some(run_record),
         limit: (!stream).then_some(MAX_RUN),
     };
     let mut commit = |pending: &mut RunCommit| -> Result<(), String> {
@@ -571,7 +571,7 @@ async fn dry_run(
             dry_run: true,
             since_ms: Some(now.saturating_sub(DRY_RUN_HISTORY_MS)),
         },
-        claim: format!("{}:dry", claim(&record.watcher_id)),
+        run_record: None,
         limit: Some(MAX_RUN),
     };
     let end = run::run(spec, stopped, |report| {

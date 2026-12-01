@@ -319,6 +319,12 @@ impl Run {
         Self::adopt(&std::path::Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
     }
 
+    /// Where the run is, for a record a later kernel life reads (`Run::adopt`).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.cgroup.path()
+    }
+
     /// Ends `leader` and what still descends from it, and leaves the jobs it
     /// detached on purpose in the run (a provider restart, not a Stop). On
     /// macOS that is the leader's own process group.
