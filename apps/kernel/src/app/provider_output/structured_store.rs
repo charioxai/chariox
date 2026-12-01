@@ -26,9 +26,9 @@ pub(crate) struct DeferredProviderTerminalOutcome {
     pub(crate) outcome: Option<crate::provider::TurnOutcome>,
 }
 
-#[derive(Clone, Default)]
 type TerminalOutcomes = BTreeMap<(String, Option<String>), DeferredProviderTerminalOutcome>;
 
+#[derive(Clone, Default)]
 pub(crate) struct StructuredOutputRecordStore {
     records: Arc<Mutex<BTreeMap<String, Vec<TerminalOutputRecord>>>>,
     terminal_outcomes: Arc<Mutex<TerminalOutcomes>>,
