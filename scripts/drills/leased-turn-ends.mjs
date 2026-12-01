@@ -1,8 +1,9 @@
 // Row 787: every turn a placed agent runs on its worker kernel ends at home, once.
-// Run under a private systemd unit with a clean environment and an approved Codex account:
+// Run under a private systemd unit with a clean environment, with an approved Codex account or
+// OpenCode's no-sign-in model (--provider opencode, no account):
 //   node scripts/drills/leased-turn-ends.mjs --state-root ~/.chariox/dev/<task>/drill \
 //     --evidence-dir <dir> --kernel-binary <kernel> --relay-binary <relay> \
-//     --codex-profile-path <codex home> [--cells D,A,B] [--back-to-back 6]
+//     [--provider opencode | --codex-profile-path <codex home>] [--cells D,A,B] [--back-to-back 6]
 // Cells:
 //   D  prompts sent the moment home shows the previous turn ended (the 20A7/nelpx 11-29 pattern)
 //      all end; after the burst, every turn has settled exactly once.
@@ -23,7 +24,7 @@ import { createDrill, until } from "./orchestration-acceptance-support.mjs"
 
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i += 2) flags.set(process.argv[i], process.argv[i + 1])
-flags.set("--provider", "codex")
+if (!flags.has("--provider")) flags.set("--provider", "codex")
 const cells = (flags.get("--cells") ?? "D,A,B").split(",")
 const backToBack = Number(flags.get("--back-to-back") ?? 6)
 let cloudFailures = null
@@ -180,7 +181,7 @@ try {
     // Settled at home, the turn must not run on the worker afterwards either.
     await pause(30000)
     const workerRuns = workerSeen(marker).length
-    results.F = { ...ended, homeHolds, workerHadIt, reason, workerRuns }
+    results.F = { provider, model, ...ended, homeHolds, workerHadIt, reason, workerRuns }
     // If the worker did get the prompt, the cut came too late and the cell did not exercise the lost submit.
     results.F.exercised = homeHolds && !workerHadIt && workerRuns === 0
     results.F.pass = results.F.exercised && reason.includes("never started on worker kernel") && settledOnceWith(ended, 0)

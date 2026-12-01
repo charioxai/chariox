@@ -134,7 +134,9 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       return { dir, env: localEnv, url, client, rpc, status, restart }
     }
     const a = await kernel("a"), b = await kernel("b")
-    const provider = flags.get("--provider") ?? "codex", model = provider === "codex" ? "gpt-6-luna" : "claude-haiku-5-5"
+    const provider = flags.get("--provider") ?? "codex"
+    // OpenCode runs its no-sign-in model: no account and no meter.
+    const model = { codex: "gpt-6-luna", opencode: "opencode/big-pickle" }[provider] ?? "claude-haiku-5-5"
     const work = join(a.dir, "work")
     execFileSync("git", ["init", "-q", "-b", "main", work])
     writeFileSync(join(work, "README.md"), "AO-PE-03 / AO-IN-02 real provider acceptance\n")
@@ -169,6 +171,8 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       save("account-transfer.json", { source_profile: profile, target_profile: profileB, worker: spawned.id, target_kernel: b.status.daemon_id })
       await a.rpc({ DestroyAgent: { session_id: bootstrap.id, agent_id: spawned.id } })
       record("account-transferred", { profile, profileB })
+    } else if (provider === "opencode") {
+      profile = (await a.rpc({ GetProviderAccountProfile: { provider, account_profile: "default" } })).ProviderAccountProfile.profile.profile_id
     } else {
       const value = readFileSync(process.env.CLAUDE_TOKEN_FILE ?? "/root/.claude-lanes/oauth-token.chariox", "utf8").trim()
       await a.rpc({ SetProviderAccountCredential: { provider, account_profile: "default", value, overwrite: true } })
