@@ -733,6 +733,99 @@ async fn kfinish_the_turn_that_handled_the_newest_receipt_answers_the_wait() {
     assert_eq!(answer["task_id"], event_task.task_id.as_str(), "{answer}");
 }
 
+/// Row 816 review: another task of the parent holds the handled wait open past the receipt turn's
+/// end, until the wait's deadline. The sweep that then closes the wait is not that turn's end:
+/// the wait publishes its own answer, not the earlier receipt turn's.
+#[tokio::test]
+async fn kfinish_a_wait_the_sweep_closes_after_its_receipt_turn_publishes_its_own_answer() {
+    let team = family_of("kfinish-sweep-closes", 1, None, true, true).await;
+    let (parent_task, receipt) = parent_waits_and_child_finishes(&team).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let event_task = store
+        .agent_tasks(Some(&team.room), Some(&team.parent))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id != parent_task && task.state == ExecutionState::Working)
+        .expect("the receipt has its own event turn");
+    // Sibling work of the parent that is still open keeps the handled wait from closing early.
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            prompt: "sibling-work".into(),
+            run: Some(team.parent_run.clone()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    ack(&team, receipt, true).await;
+    let event_prompt = team
+        .runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(
+            &team
+                .runtime
+                .owned
+                .session_store
+                .get_session(&team.room)
+                .unwrap(),
+            &team.parent,
+        )
+        .unwrap();
+    let crate::durable_state::agent_lifecycle::Outcome::Settled {
+        task: event_settled,
+        correction,
+    } = store
+        .agent_lifecycle(Operation::Settle {
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            prompt: event_task.prompt_id.clone(),
+            run: team.parent_run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("event turn settled")
+    };
+    team.runtime
+        .owned
+        .complete_local_prompt_without_advance(&team.room, &team.parent, Some(&team.parent_run))
+        .unwrap();
+    team.runtime
+        .finish_agent_task_settlement(Some((event_settled, correction)), &event_prompt)
+        .await
+        .unwrap();
+    let held = store.agent_task(&parent_task).unwrap().unwrap();
+    assert_eq!(
+        held.state,
+        ExecutionState::Waiting,
+        "the sibling holds the wait"
+    );
+    let deadline = held.wait.as_ref().unwrap().deadline_ms.unwrap();
+    store
+        .agent_lifecycle(Operation::Sweep {
+            now: deadline + 1,
+            vault_wait_recipients: Vec::new(),
+            busy_recipients: Vec::new(),
+            held_work: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(
+        store.agent_task(&parent_task).unwrap().unwrap().state,
+        ExecutionState::Done,
+        "the sweep closes the wait at its deadline"
+    );
+    let answer = publish_in_the_gap(&team, &parent_task).await;
+    assert_eq!(
+        answer["task_id"],
+        parent_task.as_str(),
+        "a wait the sweep closed answers for itself: {answer}"
+    );
+}
+
 /// The answer recorded for `task`'s end, if any.
 fn published_answer(team: &Family, task: &str) -> Option<serde_json::Value> {
     let db = rusqlite::Connection::open(team.runtime.owned.durable_state_store.path()).unwrap();

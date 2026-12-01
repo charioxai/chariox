@@ -342,7 +342,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                             continue;
                         }
                     };
-                    if super::settled_waits::finish(tx, &mut t, now)? {
+                    if super::settled_waits::finish(tx, &mut t, now, None)? {
                         t.revision += 1;
                         save(tx, &t)?;
                         changed.push(t);
@@ -1127,7 +1127,7 @@ fn settle_refused_wake(
                 released = true;
             }
         }
-        let finished = super::settled_waits::finish(tx, &mut task, now)?;
+        let finished = super::settled_waits::finish(tx, &mut task, now, None)?;
         if finished {
             task.state = ExecutionState::Cancelled;
             task.reason = reason.to_owned();
