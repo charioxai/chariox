@@ -274,9 +274,11 @@ mod tests {
         store
             .save(session.project_id(), 1, record("APP_LABEL=second"))
             .unwrap();
-        let changed = app
-            .ensure_prompt_provider_run_for_agent(session.id(), agent.id())
-            .unwrap();
+        // The idle process is replaced; the new one waits out its predecessor's retirement.
+        let changed = crate::test_support::retry_while_retiring(&mut app, |app| {
+            app.ensure_prompt_provider_run_for_agent(session.id(), agent.id())
+        })
+        .unwrap();
         assert_ne!(first, changed);
         assert_eq!(
             app.providers.get_run(&first).unwrap().state(),

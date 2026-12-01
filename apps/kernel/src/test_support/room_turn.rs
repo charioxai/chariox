@@ -40,13 +40,16 @@ pub(crate) fn admit_room_test_turn(app: &mut DaemonApp, room: &str, agent: &str)
             owner,
         ))
         .unwrap();
-    app.submit_prompt(
-        room,
-        attachment.id(),
-        Some(agent),
-        "MP-08/MP-09/MP-10/MP-11: exercise scoped room work",
-        Vec::new(),
-    )
+    // A changed limit replaces the agent's idle process; the replacement waits out its retirement.
+    super::retry_while_retiring(app, |app| {
+        app.submit_prompt(
+            room,
+            attachment.id(),
+            Some(agent),
+            "MP-08/MP-09/MP-10/MP-11: exercise scoped room work",
+            Vec::new(),
+        )
+    })
     .unwrap();
     assert!(app
         .sessions()

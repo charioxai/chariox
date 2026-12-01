@@ -696,6 +696,12 @@ impl DaemonApp {
         ProviderProcessTracker::new(self).finish_pending_retirements();
     }
 
+    /// Whether a single-attempt removal left a provider process retiring.
+    #[cfg(test)]
+    pub(crate) fn provider_retirements_pending(&self) -> bool {
+        !self.pty.retiring_process_keys().is_empty()
+    }
+
     pub(crate) fn reap_idle_provider_processes(
         &mut self,
         now_ms: u64,

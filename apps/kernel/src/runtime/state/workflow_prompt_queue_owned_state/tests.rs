@@ -1686,6 +1686,7 @@ async fn pool_clone_binds_exact_stable_account_and_launch_ignores_later_default_
         app.end_agent_provider_run(&session_id, clone_a.id())
             .expect("previous run should retire");
     }
+    crate::test_support::finish_provider_retirements_shared(&runtime.app).await;
     let relaunched_run_id = {
         let mut app = runtime.app.lock().await;
         app.ensure_prompt_provider_run_for_agent(&session_id, clone_a.id())

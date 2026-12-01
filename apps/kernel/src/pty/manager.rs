@@ -2338,7 +2338,7 @@ mod tests {
             .bounded_wait()
             .expect("the owned test child must exit before the explicit retry");
         manager
-            .remove_process(run.id())
+            .remove_process_retrying(run.id())
             .expect("a retry must reap the retained child");
         assert!(!manager.has_process_key(&key));
         assert!(!manager.has_process(run.id()));
@@ -3328,7 +3328,7 @@ mod tests {
         ));
 
         manager
-            .remove_process(second_run.id())
+            .remove_process_retrying(second_run.id())
             .expect("removing final alias should stop the shared process");
         assert!(!manager.has_process(second_run.id()));
         assert!(manager.processes.is_empty());

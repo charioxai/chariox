@@ -20,6 +20,7 @@ pub(crate) use claude_executable::TestClaudeExecutable;
 pub(crate) use detached_job::{detached_job, detached_sleeper_running, process_alive, session_job};
 #[cfg(unix)]
 mod pre_exec_child;
+mod provider_retirement;
 mod room_turn;
 mod runtime_mcp;
 pub(crate) mod secret_scan;
@@ -35,6 +36,9 @@ pub(crate) use environment::end_claimed_descendants;
 pub(crate) use environment::{environment_test_isolated, isolate_environment_test};
 #[cfg(unix)]
 pub(crate) use pre_exec_child::PreExecChild;
+pub(crate) use provider_retirement::{
+    finish_provider_retirements, finish_provider_retirements_shared, retry_while_retiring,
+};
 pub(crate) use room_turn::admit_room_test_turn;
 pub(crate) use runtime_mcp::TestRuntimeMcp;
 pub(crate) use skill_catalog::install_skill_through_requests;

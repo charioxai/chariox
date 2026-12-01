@@ -747,6 +747,8 @@ fn assert_leased_project_launch_and_refresh() {
         .provider_credential_env
         .iter()
         .any(|(name, value)| name == "APP_LABEL" && value == "second"));
+    // The changed values ended the first process; its target is free once its retirement finished.
+    crate::test_support::finish_provider_retirements(&mut app);
     let second = app.launch_provider_detached(request).unwrap();
     assert_ne!(
         first.project_environment_revision(),

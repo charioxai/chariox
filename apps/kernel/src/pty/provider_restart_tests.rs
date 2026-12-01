@@ -176,7 +176,7 @@ sleep 1; exit 3"#,
         std::thread::sleep(Duration::from_millis(50));
     }
     manager
-        .remove_process(run.id())
+        .remove_process_retrying(run.id())
         .expect("the provider process is removed");
     std::thread::sleep(Duration::from_millis(600));
     let job_alive = alive(job);
