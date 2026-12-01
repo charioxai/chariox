@@ -36,12 +36,20 @@ fn missing_worker_lease_recovery_error(remote: &crate::agent::RemoteAgentBinding
     ))
 }
 
+fn is_missing_retained_workspace_error(error: &DaemonError) -> bool {
+    let text = error.to_string();
+    text.contains("retained workspace directory") && text.contains("missing or unmounted")
+}
+
 fn format_move_source_probe_error(
     remote: &crate::agent::RemoteAgentBinding,
     error: DaemonError,
 ) -> DaemonError {
     if is_leased_agent_not_found(&error) {
         return missing_worker_lease_recovery_error(remote);
+    }
+    if is_missing_retained_workspace_error(&error) {
+        return error;
     }
     move_error(format!(
         "Move source compatibility could not be verified: {error}. Update/restart both selected kernels before retrying"

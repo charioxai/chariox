@@ -208,7 +208,15 @@ impl DaemonApp {
             .worktree_id()
             .unwrap_or_else(|| backing.session.worktree_id());
         if !std::path::Path::new(retained_workspace).is_dir() {
-            return Ok(None);
+            return Err(move_error(format!(
+                "Worker kernel `{}` on machine `{}` has durable Move backing for leased agent `{}`, but its retained workspace directory `{}` is missing or unmounted. Restore or remount `{}` on machine `{}` before retrying Return; this agent's home binding and conversation history were left intact.",
+                self.config.daemon_id,
+                self.config.host_machine_id,
+                context.leased_agent_id,
+                retained_workspace,
+                retained_workspace,
+                self.config.host_machine_id,
+            )));
         }
         self.restore_agent_move_target_state(target, false)
     }

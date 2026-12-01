@@ -408,6 +408,26 @@ impl AgentMoveStore {
             .cloned()
     }
 
+    /// Looks up the Move target for a Return-to-local source preflight/capture, allowing a
+    /// validated committed backing whose execution lease expired (`ready && active && lease_expired`)
+    /// so retained native checkpoints stay reachable for Return without re-enabling execution admission.
+    pub(crate) fn target_for_return_source(
+        &self,
+        session: &str,
+        agent: &str,
+    ) -> Option<MoveTarget> {
+        self.lock()
+            .targets
+            .values()
+            .filter(|target| {
+                (!target.retired || (target.ready && target.active && target.lease_expired))
+                    && target.backing_session_id.as_deref() == Some(session)
+                    && target.backing_agent_id.as_deref() == Some(agent)
+            })
+            .max_by_key(|target| target.capture.identity.generation)
+            .cloned()
+    }
+
     pub(crate) fn prepares_return(
         &self,
         request: &crate::provider::LaunchProviderRequest,
@@ -532,7 +552,26 @@ impl AgentMoveStore {
         session: &crate::session::RuntimeSession,
         agent: &str,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        let Some(target) = self.target_for_agent(session.id(), agent) else {
+        self.execution_session_with_target(session, self.target_for_agent(session.id(), agent))
+    }
+
+    pub(crate) fn execution_session_for_return_source(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &str,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.execution_session_with_target(
+            session,
+            self.target_for_return_source(session.id(), agent),
+        )
+    }
+
+    fn execution_session_with_target(
+        &self,
+        session: &crate::session::RuntimeSession,
+        target: Option<MoveTarget>,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        let Some(target) = target else {
             return Ok(session.clone());
         };
         let receipt = target.receipt.ok_or_else(|| {
@@ -597,16 +636,17 @@ impl AgentMoveStore {
 
     pub(crate) fn expire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
         for mut target in self.targets().into_iter().filter(|target| {
-            target.ready
-                && target.active
-                && !target.retired
+            !target.retired
                 && target
                     .backing
                     .as_ref()
                     .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
         }) {
             target.retired = true;
-            target.lease_expired = true;
+            // Only committed (ready && active) targets may be reconciled through Return-to-local.
+            // Unactivated prepared targets stay permanently retired so worker restart never
+            // reinstates an expired execution lease or its caller bindings.
+            target.lease_expired = target.ready && target.active;
             self.save_target(target)?;
         }
         Ok(())
@@ -649,6 +689,18 @@ impl AgentMoveStore {
 
 #[cfg(test)]
 impl AgentMoveStore {
+    pub(crate) fn replace_target_for_test(&self, target: MoveTarget) -> Result<(), DaemonError> {
+        let mut records = self.lock();
+        atomic_save(
+            &self.record_path(&target.capture.identity.operation_id, "target"),
+            &target,
+        )?;
+        records
+            .targets
+            .insert(target.capture.identity.operation_id.clone(), target);
+        Ok(())
+    }
+
     fn crash_at_boundary_for_test(&self, phase: &HomeMovePhase) {
         let name = match phase {
             HomeMovePhase::Fenced => "fenced",

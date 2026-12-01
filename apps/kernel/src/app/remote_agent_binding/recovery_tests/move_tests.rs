@@ -3030,37 +3030,71 @@ async fn row804m_reconcile_enforces_caller_ownership_retirement_and_retained_wor
         };
         (identity, context, path)
     };
-    let mut worker = fixture.workers[0].lock().await;
-    crate::app::RemoteLeaseRuntime::new(&mut worker)
-        .reconcile_expired_execution_leases(u64::MAX)
-        .unwrap();
+    {
+        let mut worker = fixture.workers[0].lock().await;
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
 
-    // 1. Foreign caller is rejected even when the backing is reconcilable.
-    let foreign_caller = crate::app::LeaseCallerBinding {
-        home_kernel_id: "foreign-kernel".into(),
-        authenticated_machine_id: "foreign-machine".into(),
-        owner_user_id: identity.owner_user_id.clone(),
-        realm_id: "foreign-realm".into(),
-        public_key_thumbprint: "foreign-key".into(),
-    };
-    assert!(matches!(
-        worker.reconcile_move_source_backing(&identity, &context, Some(&foreign_caller)),
-        Err(DaemonError::LeaseCallerUnauthorized { .. })
-    ));
+        // 1. Foreign caller is rejected even when the backing is reconcilable.
+        let foreign_caller = crate::app::LeaseCallerBinding {
+            home_kernel_id: "foreign-kernel".into(),
+            authenticated_machine_id: "foreign-machine".into(),
+            owner_user_id: identity.owner_user_id.clone(),
+            realm_id: "foreign-realm".into(),
+            public_key_thumbprint: "foreign-key".into(),
+        };
+        assert!(matches!(
+            worker.reconcile_move_source_backing(&identity, &context, Some(&foreign_caller)),
+            Err(DaemonError::LeaseCallerUnauthorized { .. })
+        ));
+    }
 
-    // 2. If the retained workspace directory is missing on disk, reconciliation refuses (returns None).
+    // 2. If the matching backing exists but its retained workspace directory is missing on disk,
+    // reconciliation returns a distinct missing-workspace error (not missing-backing) naming the
+    // exact worker path to restore or remount, and end-to-end Return surfaces that guidance cleanly.
     let saved_copy = worker_workspace.with_extension("moved-aside");
     std::fs::rename(&worker_workspace, &saved_copy).unwrap();
-    assert!(
-        worker
+    let missing_path = worker_workspace.display().to_string();
+    {
+        let mut worker = fixture.workers[0].lock().await;
+        let direct_err = worker
             .reconcile_move_source_backing(&identity, &context, None)
-            .unwrap()
-            .is_none(),
-        "missing workspace must not fabricate an empty reconciliation"
+            .unwrap_err()
+            .to_string();
+        assert!(
+            direct_err.contains(&missing_path)
+                && direct_err.contains("missing or unmounted")
+                && direct_err.contains("Restore or remount"),
+            "missing workspace must report distinct restore/remount guidance: {direct_err}"
+        );
+    }
+    let e2e_err = dispatch_move_value(
+        &fixture,
+        serde_json::json!({"MoveAgentToLocal": {"session_id": session, "agent_ref": fixture.agent_id}}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e2e_err.contains(&missing_path)
+            && e2e_err.contains("missing or unmounted")
+            && e2e_err.contains("Restore or remount"),
+        "Return must tell the owner which worker path to restore/remount: {e2e_err}"
+    );
+    assert!(
+        !e2e_err.contains("no durable Move backing")
+            && !e2e_err.contains("NOT been deleted")
+            && !e2e_err.contains("Update/restart"),
+        "missing workspace must not be misreported as missing backing or preservation guarantee: {e2e_err}"
     );
     std::fs::rename(&saved_copy, &worker_workspace).unwrap();
 
     // 3. Permanently retired backing cannot be resurrected even when workspace exists.
+    let mut worker = fixture.workers[0].lock().await;
     worker
         .agent_moves
         .retire_backing(&context.leased_agent_id)
@@ -3146,4 +3180,258 @@ async fn row804m_return_without_move_backing_gives_safe_recovery_step_preserving
         Some(leased_agent_id.as_str()),
         "home agent binding must remain intact after safe refusal"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_prepared_unactivated_move_expiry_does_not_resurrect_on_restart_or_reconcile_return()
+{
+    let (mut fixture, session, _) = crash_fixture().await;
+    // Interrupt on home right after `HomeMovePhase::Committed` — after `AttachTarget` persisted
+    // the worker's durable Move backing (`ready = true`, `backing = Some(...)`) and BEFORE
+    // `ActivateTarget` sets `active = true`.
+    interrupt_public_move(&fixture, &session, "committed").await;
+
+    let leased_agent_id = {
+        let mut worker = fixture.workers[0].lock().await;
+        let targets = worker.agent_moves.targets();
+        assert_eq!(targets.len(), 1);
+        assert!(
+            targets[0].backing.is_some()
+                && targets[0].ready
+                && !targets[0].active
+                && !targets[0].retired,
+            "prepared unactivated target must hold a ready backing on disk before activation"
+        );
+        let leased_id = targets[0]
+            .backing
+            .as_ref()
+            .unwrap()
+            .leased_agent
+            .id
+            .clone();
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1, "prepared unactivated lease must expire");
+        let after = worker.agent_moves.targets();
+        assert!(
+            after[0].retired && !after[0].lease_expired,
+            "expired unactivated target must be permanently retired and ineligible for Return"
+        );
+        leased_id
+    };
+
+    reboot_worker(&mut fixture).await;
+
+    let worker = fixture.workers[0].lock().await;
+    assert!(
+        worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+        "worker restart must not reinstate an expired unactivated Move lease"
+    );
+    assert!(
+        worker
+            .agent_moves
+            .reconcilable_backing_caller(&leased_agent_id)
+            .is_none(),
+        "unactivated expired target must not expose caller bindings for Return reconciliation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_execution_admission() {
+    use sha2::{Digest, Sha256};
+
+    let (mut fixture, session, _) = crash_fixture().await;
+    move_request(&fixture, &session, true).await;
+
+    let session_uuid = "00000000-0000-0000-0000-000000000804";
+    let checkpoint_contents = b"retained codex native session bytes\n".to_vec();
+    let artifact_sha256 = format!("{:x}", Sha256::digest(&checkpoint_contents));
+    let checkpoint: crate::provider::ProviderNativeCheckpoint = serde_json::from_value(
+        serde_json::json!({
+            "format": "codex-jsonl-v1",
+            "relative_path": format!(
+                "sessions/2026/12/01/rollout-2026-12-01T00-00-00-{session_uuid}.jsonl"
+            ),
+            "binding": {
+                "provider": "codex",
+                "session_id": session_uuid,
+                "account_sha256": "a".repeat(64),
+                "model": "gpt-6-luna",
+                "variant": "low",
+                "cli_version": "codex-cli 0.159.3",
+                "source_os": "linux",
+                "artifact_sha256": artifact_sha256,
+            },
+            "contents": checkpoint_contents,
+        }),
+    )
+    .expect("construct native checkpoint");
+
+    let (identity, context, backing_session_id, backing_agent_id, expected_caller) = {
+        let operation = move_journal(&fixture, &session).await;
+        let op_id = operation["identity"]["operation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let home = fixture.home.lock().await;
+        let moved = home.agents().get_agent(&fixture.agent_id).unwrap();
+        let remote = moved.remote_execution().unwrap().clone();
+        let mut worker = fixture.workers[0].lock().await;
+
+        // Attach the retained native checkpoint artifact and required native resume state
+        // to the worker's Move target (as happens when moving an imported Codex agent that
+        // never ran a turn on the worker).
+        let native_bytes = serde_json::to_vec(&checkpoint).unwrap();
+        let native_sha = format!("{:x}", Sha256::digest(&native_bytes));
+        let native_path = worker
+            .agent_moves
+            .artifact_path(&op_id, crate::agent_move::AgentMoveArtifactKind::Native);
+        std::fs::create_dir_all(native_path.parent().unwrap()).unwrap();
+        std::fs::write(&native_path, &native_bytes).unwrap();
+
+        let mut target = worker.agent_moves.target(&op_id).unwrap();
+        target.capture.native = Some(crate::agent_move::AgentMoveArtifact {
+            size_bytes: native_bytes.len() as u64,
+            sha256: native_sha,
+        });
+        target.capture.checkpoint_binding = Some(checkpoint.binding().clone());
+        let caller = target
+            .backing
+            .as_ref()
+            .and_then(|b| b.agent_caller.clone());
+        worker.agent_moves.replace_target_for_test(target).unwrap();
+
+        let lease = worker.leased_agents.get(&remote.leased_agent_id).unwrap();
+        let backing_session_id = lease.backing_session_id.clone();
+        let backing_agent_id = lease.backing_agent_id.clone();
+        let mut backing_agent = worker.agents().get_agent(&backing_agent_id).unwrap();
+        backing_agent.set_provider_resume_state(
+            crate::provider::ProviderResumeState::from_codex_thread_id(session_uuid)
+                .requiring_native_session("codex", session_uuid, Some(checkpoint.binding().clone())),
+        );
+        worker.agents().restore_agent(backing_agent);
+        worker
+            .retain_agent_move_backing(&op_id, &remote.leased_agent_id)
+            .unwrap();
+
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1);
+
+        let thumb = crate::runtime::terminal_pairings::public_key_thumbprint;
+        let identity = crate::agent_move::AgentMoveIdentity {
+            operation_id: "row804m-return-native".into(),
+            generation: 2,
+            home_kernel_id: home.config.daemon_id.clone(),
+            home_session_id: session.clone(),
+            home_agent_id: fixture.agent_id.clone(),
+            owner_user_id: moved.owner_user_id().into(),
+            source_kernel_id: worker.config.daemon_id.clone(),
+            target_kernel_id: home.config.daemon_id.clone(),
+            home_key_thumbprint: thumb(&home.config.relay_public_key),
+            source_key_thumbprint: thumb(&worker.config.relay_public_key),
+            target_key_thumbprint: thumb(&home.config.relay_public_key),
+            target_public_key: home.config.relay_public_key.clone(),
+        };
+        let context = crate::transport::relay_peer::RemoteSkillSyncContext {
+            home_kernel_id: home.config.daemon_id.clone(),
+            home_session_id: session.clone(),
+            home_agent_id: fixture.agent_id.clone(),
+            leased_agent_id: remote.leased_agent_id.clone(),
+        };
+        (
+            identity,
+            context,
+            backing_session_id,
+            backing_agent_id,
+            caller,
+        )
+    };
+
+    reboot_worker(&mut fixture).await;
+
+    {
+        let worker = fixture.workers[0].lock().await;
+        assert!(
+            worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+            "expired worker lease stays absent after reboot"
+        );
+        assert!(
+            worker
+                .agent_moves
+                .target_for_agent(&backing_session_id, &backing_agent_id)
+                .is_none(),
+            "expired Move target must remain excluded from execution admission"
+        );
+        assert!(
+            worker
+                .agent_moves
+                .target_for_return_source(&backing_session_id, &backing_agent_id)
+                .is_some(),
+            "validated expired Move target remains reachable for Return checkpoint lookup"
+        );
+    }
+
+    // Peer ProbeSource reconciles the expired backing and exposes the retained Codex checkpoint
+    // compatibility instead of failing with "source provider run is unavailable after restart".
+    let worker_router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(fixture.workers[0].clone(), 8);
+    let probe = worker_router
+        .runtime_state()
+        .agent_move_peer_request(
+            crate::agent_move::peer::AgentMovePeerRequest::ProbeSource {
+                identity: identity.clone(),
+                context: context.clone(),
+            },
+            expected_caller.clone(),
+        )
+        .await
+        .expect("ProbeSource must succeed using retained native checkpoint after expiry and restart");
+    match probe {
+        crate::agent_move::peer::AgentMovePeerResponse::SourceCompatible { native, .. } => {
+            assert_eq!(
+                native,
+                Some(checkpoint.binding().move_compatibility()),
+                "ProbeSource must return compatibility from the retained checkpoint"
+            );
+        }
+        other => panic!("expected SourceCompatible, got {other:?}"),
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let prepared = worker_router
+            .runtime_state()
+            .agent_move_peer_request(
+                crate::agent_move::peer::AgentMovePeerRequest::PrepareSource {
+                    identity,
+                    context,
+                },
+                expected_caller,
+            )
+            .await
+            .expect("PrepareSource must capture the retained verified native checkpoint after expiry and restart");
+        match prepared {
+            crate::agent_move::peer::AgentMovePeerResponse::SourcePrepared { capture } => {
+                assert_eq!(
+                    capture.checkpoint_binding.as_ref(),
+                    Some(checkpoint.binding()),
+                    "PrepareSource capture must carry the retained native checkpoint binding"
+                );
+                assert!(
+                    capture.native.is_some(),
+                    "PrepareSource capture must include the retained native checkpoint artifact"
+                );
+            }
+            other => panic!("expected SourcePrepared, got {other:?}"),
+        }
+    }
 }
