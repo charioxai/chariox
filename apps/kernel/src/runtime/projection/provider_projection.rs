@@ -793,13 +793,17 @@ impl ProviderCatalogProjectionStore {
     }
 
     pub(crate) fn invalidate(&self) {
+        // A failure was the old settings' answer; the next discovery decides for the new ones.
+        // The generation advances under the failures lock, so a lookup sees either the old
+        // settings' failures or none, and a failure recorded for the new generation stays.
+        let mut failures = self
+            .load_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        // A failure was the old settings' answer; the next discovery decides for the new ones.
-        self.load_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        failures.clear();
+        drop(failures);
         // MP-08 / MP-10 / MP-11: account metadata is read fresh separately.
         // Keep scoped model metadata for the existing stale-while-refresh path,
         // so account changes do not block on provider model discovery. The
@@ -871,6 +875,35 @@ mod provider_catalog_projection_tests {
             store.load_failure("scope"),
             None,
             "a load started before the change reports nothing for the new settings"
+        );
+    }
+
+    // Review P2 on #1864: an account change advances the generation and ends the old failures
+    // as one step for anyone reading or recording a failure.
+    #[test]
+    fn an_account_change_ends_old_failures_in_one_step_with_its_generation() {
+        let store = ProviderCatalogProjectionStore::default();
+        let before = store.invalidation_generation();
+        store.record_load_failure("scope", "the account needs sign-in".into(), before);
+        std::thread::scope(|scope| {
+            let failures = store.load_failures.lock().unwrap();
+            let change = scope.spawn(|| store.invalidate());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert_eq!(
+                store.invalidation_generation(),
+                before,
+                "while a failure lookup runs, the change has not advanced the generation"
+            );
+            drop(failures);
+            change.join().unwrap();
+        });
+        assert_eq!(store.load_failure("scope"), None);
+        let after = store.invalidation_generation();
+        assert_ne!(after, before);
+        store.record_load_failure("scope", "the new account needs sign-in".into(), after);
+        assert_eq!(
+            store.load_failure("scope").as_deref(),
+            Some("the new account needs sign-in")
         );
     }
 
