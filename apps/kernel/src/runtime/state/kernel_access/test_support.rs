@@ -52,15 +52,19 @@ impl KernelRuntimeState {
         id
     }
 
-    /// A grant held by `holder`, which may already have exited.
-    pub(crate) fn insert_access_grant_held_by_for_test(&self, holder: ProcessIdentity) -> String {
+    /// A grant of `owner` held by `holder`, which may already have exited.
+    pub(crate) fn insert_access_grant_held_by_for_test(
+        &self,
+        holder: ProcessIdentity,
+        owner: &str,
+    ) -> String {
         let id = format!("held-access-{:016x}", rand::random::<u64>());
         let grant = Grant {
             covered: Vec::new(),
             summary: KernelAccessGrant {
                 covered: Vec::new(),
                 grant_id: id.clone(),
-                owner_user_id: "owner".into(),
+                owner_user_id: owner.into(),
                 holder_pid: holder.pid,
                 holder_executable: holder.executable.clone(),
                 holder_harness: None,

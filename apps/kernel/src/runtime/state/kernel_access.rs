@@ -585,6 +585,19 @@ impl KernelRuntimeState {
         holder.is_some_and(|holder| !self.job_outlived_its_run(&holder))
     }
 
+    /// Whether grant `id` is held by a job whose starting run ended.
+    pub(crate) fn access_grant_outlived_its_run(&self, id: &str) -> bool {
+        let holder = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .grants
+            .get(id)
+            .map(|grant| grant.holder.clone());
+        holder.is_some_and(|holder| self.job_outlived_its_run(&holder))
+    }
+
     pub(crate) fn access_grant_summary(&self, id: &str) -> Option<KernelAccessGrant> {
         self.owned
             .kernel_access

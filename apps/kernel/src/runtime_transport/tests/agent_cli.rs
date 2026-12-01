@@ -798,7 +798,7 @@ async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
         (root.pid, root.uid, root.start),
         "the same process the kernel recorded as the job's root"
     );
-    let grant = state.insert_access_grant_held_by_for_test(job.clone());
+    let grant = state.insert_access_grant_held_by_for_test(job.clone(), "owner");
     let bound = std::sync::Mutex::new(Some(grant));
     assert!(
         crate::runtime_transport::unix_access::delivery_live(&state, Some(&job), &bound),
@@ -816,6 +816,183 @@ async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
         "a job whose run ended gets no more deliveries on its grant"
     );
     kernel.stop().await;
+}
+
+/// A job's outside-events client on the access socket the job names: once the test creates
+/// `granted` it follows the session named by its argument, prints that answer, starts a
+/// wait and prints the wait's answer and whether the kernel then closed the connection.
+const WAIT_PAST_THE_RUN: &str = r#"
+import base64, json, os, socket, struct, sys, time
+
+def frame(s, data):
+    while True:
+        while len(data) < 2:
+            more = s.recv(4096)
+            if not more:
+                raise EOFError
+            data += more
+        size, start = data[1] & 0x7F, 2
+        if size == 126:
+            start = 4
+        elif size == 127:
+            start = 10
+        while len(data) < start:
+            more = s.recv(4096)
+            if not more:
+                raise EOFError
+            data += more
+        if size == 126:
+            size = struct.unpack(">H", data[2:4])[0]
+        elif size == 127:
+            size = struct.unpack(">Q", data[2:10])[0]
+        while len(data) < start + size:
+            more = s.recv(4096)
+            if not more:
+                raise EOFError
+            data += more
+        opcode, payload, data = data[0] & 0x0F, data[start:start + size], data[start + size:]
+        if opcode == 8:
+            raise EOFError
+        if opcode == 1:
+            return json.loads(payload), data
+
+def answer(s, data, request_id):
+    while True:
+        message, data = frame(s, data)
+        if message.get("request_id") == request_id:
+            return message, data
+
+def send(s, request_id, request):
+    body = json.dumps({"type": "request", "request_id": request_id, "request": request}).encode()
+    mask = os.urandom(4)
+    length = bytes([0x80 | len(body)]) if len(body) < 126 else bytes([0x80 | 126]) + struct.pack(">H", len(body))
+    s.sendall(bytes([0x81]) + length + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(body)))
+
+print("READY", flush=True)
+print("JOB_ENV_END", flush=True)
+while not os.path.exists("granted"):
+    time.sleep(0.05)
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(8)
+s.connect(os.environ["CHARIOX_DAEMON_SOCKET"])
+key = base64.b64encode(os.urandom(16))
+s.sendall(b"GET /kernel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+          b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + b"\r\n\r\n")
+data = b""
+while b"\r\n\r\n" not in data:
+    data += s.recv(4096)
+data = data.split(b"\r\n\r\n", 1)[1]
+send(s, "follow", {"SubscribeEvents": {"targets": [{"kernel": "local", "session_id": sys.argv[1]}]}})
+followed, data = answer(s, data, "follow")
+print("FOLLOWED=" + json.dumps(followed), flush=True)
+send(s, "wait", {"WaitEvents": {"timeout_ms": 3000}})
+print("JOB_ENV_END", flush=True)
+try:
+    waited, data = answer(s, data, "wait")
+    print("WAITED=" + json.dumps(waited), flush=True)
+except socket.timeout:
+    print("WAITED=null", flush=True)
+except EOFError:
+    print("WAITED=\"closed\"", flush=True)
+try:
+    frame(s, data)
+    print("AFTER=open", flush=True)
+except EOFError:
+    print("AFTER=closed", flush=True)
+except socket.timeout:
+    print("AFTER=open", flush=True)
+print("JOB_ENV_END", flush=True)
+"#;
+
+/// Row 614 review: a job follows events and waits on its grant's socket when the run that
+/// started it ends. The wait is told its subscription ended, as on revoke, and the
+/// connection then closes: the subscription delivers nothing more and no wait is left
+/// holding the connection open.
+#[tokio::test]
+async fn a_jobs_pending_wait_is_told_its_subscription_ended_with_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // The job names the access socket only beside an installed `chariox`, as the shell does.
+    let _environment = crate::env_lock::lock();
+    let folder = std::env::temp_dir().join(format!("job-wait-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let cli = folder.join("chariox");
+    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("CHARIOX_CLI_BIN");
+    std::env::set_var("CHARIOX_CLI_BIN", &cli);
+
+    let kernel = AgentCliKernel::start();
+    let socket = kernel.router.kernel_local_socket_path();
+    timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the kernel serves its local access socket");
+    let room = &kernel.rooms[0];
+    // It follows the other Room, so ending this Room's run adds no event to its inbox.
+    let followed_room = &kernel.rooms[1];
+    std::fs::write(room.workspace.join("wait-past-run.py"), WAIT_PAST_THE_RUN).unwrap();
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        // `true` keeps the shell as the job's own process, the grant's holder.
+        &format!(
+            "python3 wait-past-run.py {}; true",
+            followed_room.session_id
+        ),
+    );
+    let (_, cursor) = kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let root = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    let (job, _) = crate::runtime::kernel_access::process::inspect(root.pid)
+        .expect("the job's shell is running");
+    let grant = state.insert_access_grant_held_by_for_test(job, &room.owner_user_id);
+    std::fs::write(room.workspace.join("granted"), "").unwrap();
+    let (printed, cursor) = kernel.job_printed(room, &exec_id, cursor).await;
+    let followed: Value =
+        serde_json::from_str(printed.trim().strip_prefix("FOLLOWED=").unwrap()).unwrap();
+    assert!(
+        followed["error"].is_null(),
+        "a job of a live run follows events on its grant: {followed}"
+    );
+
+    // The wait is pending in the kernel when the run ends.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    kernel
+        .app
+        .lock()
+        .await
+        .end_agent_provider_run(&room.session_id, &room.agent_id)
+        .unwrap();
+    let (printed, _) = kernel.job_printed(room, &exec_id, cursor).await;
+    let mut lines = printed.lines();
+    let waited: Value =
+        serde_json::from_str(lines.next().unwrap().strip_prefix("WAITED=").unwrap()).unwrap();
+    assert_eq!(
+        waited["response"]["EventsListed"]["events"][0]["type"], "subscription_ended",
+        "the pending wait is told its subscription ended with the run: {waited}"
+    );
+    assert_eq!(
+        lines.next(),
+        Some("AFTER=closed"),
+        "the connection closes once the wait has its answer"
+    );
+    assert!(
+        state.outside_ended_response(&grant).unwrap().is_some(),
+        "the job's subscription ended with the run"
+    );
+    kernel.stop().await;
+    match previous {
+        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
+        None => std::env::remove_var("CHARIOX_CLI_BIN"),
+    }
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// Row 614: every job is marked as one, so its CLI can say the job has no kernel
