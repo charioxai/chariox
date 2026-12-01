@@ -204,12 +204,30 @@ impl KernelRuntimeState {
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         let agent_id = agent.id().to_string();
         let deferred = wait.is_some();
-        let (_, move_generation) = self
-            .publish_agent_move_status_with_generation(
+        let move_generation = if let Some(ref wait) = wait {
+            match self
+                .publish_agent_move_status_for_wait_transition(
+                    &agent_id,
+                    AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
+                    wait,
+                )
+                .await?
+            {
+                Some((_, generation)) => generation,
+                None => {
+                    // The wait was cancelled or superseded by a replacement Move before `Moving`
+                    // could take effect; exit without touching the replacement Move's status.
+                    return self.owned.agent_store.get_agent(&agent_id);
+                }
+            }
+        } else {
+            self.publish_agent_move_status_with_generation(
                 &agent_id,
                 AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
             )
-            .await?;
+            .await?
+            .1
+        };
         // Publishing waited for the app; a revoked caller must not continue into the peers.
         let result = match self.authorize_current_external_command() {
             Ok(()) => {

@@ -1,7 +1,7 @@
 //! Cancellation restores source dispatch only before any target lease can own the move.
 use super::*;
 use crate::agent_move::peer::{AgentMovePeerRequest as Request, AgentMovePeerResponse as Response};
-use crate::agent_move::{error as move_error, AgentMoveIdentity, AgentMoveStage, HomeMovePhase};
+use crate::agent_move::{error as move_error, AgentMoveIdentity, HomeMovePhase};
 
 impl KernelRuntimeState {
     pub(crate) async fn abort_agent_move(
@@ -35,9 +35,7 @@ impl KernelRuntimeState {
             .agent_moves
             .operation(format!("home:{session_id}:{}", agent.id()))
             .await;
-        // Re-read under the operation lock so a stale status left behind by a transient write
-        // failure during cancel/complete can still be cleared cleanly without a restart.
-        let agent = self.owned.agent_store.get_agent(agent.id())?;
+        // Re-check for a live wait under the operation lock.
         if let Some(wait_generation) = self
             .owned
             .agent_moves
@@ -49,32 +47,19 @@ impl KernelRuntimeState {
                 .settle_agent_move_status(agent.id(), None, Some(wait_generation))
                 .await;
         }
-        let settled_generation = self.owned.agent_moves.current_status_generation(agent.id());
-        // A settled Move (failed before journalling, cancelled wait, or completed operation whose
-        // clear write failed transiently) has no active operation left — only its stale status.
-        let has_stale_status = matches!(
-            agent.agent_move().map(|status| &status.stage),
-            Some(
-                AgentMoveStage::Failed { .. }
-                    | AgentMoveStage::WaitingForTurn
-                    | AgentMoveStage::Moving
-            )
-        );
         let Some(operation) = self
             .owned
             .agent_moves
             .for_agent(session_id, agent.id())
-            .filter(|operation| {
-                !(has_stale_status && matches!(operation.phase, HomeMovePhase::Complete { .. }))
-            })
+            .filter(|operation| !matches!(operation.phase, HomeMovePhase::Complete { .. }))
         else {
-            return if has_stale_status {
-                self.settle_agent_move_status(agent.id(), None, settled_generation)
-                    .await
-            } else {
-                Err(move_error("This agent has no Move to abort"))
-            };
+            // Identify any stale status and its generation together under the app lock so a
+            // concurrent replacement Move registered without the operation lock can never be erased.
+            return self
+                .clear_stale_agent_move_status_atomically(session_id, agent.id())
+                .await;
         };
+        let settled_generation = self.owned.agent_moves.current_status_generation(agent.id());
         self.abort_agent_move_operation(session_id, agent.id(), operation)
             .await?;
         self.settle_agent_move_status(agent.id(), None, settled_generation)

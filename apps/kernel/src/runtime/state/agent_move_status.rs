@@ -116,6 +116,121 @@ impl KernelRuntimeState {
         Ok(agent)
     }
 
+    /// Transitions a deferred Move from `WaitingForTurn` to `Moving` under the same app lock used
+    /// by publication, guarded by the wait's own status generation and cancellation state. Returns
+    /// `Ok(None)` if the wait was cancelled or superseded before `Moving` could take effect.
+    pub(super) async fn publish_agent_move_status_for_wait_transition(
+        &self,
+        agent_id: &str,
+        status: AgentMoveStatus,
+        wait: &MoveWait,
+    ) -> Result<Option<(crate::agent::AgentInstance, u64)>, DaemonError> {
+        let generation = wait.status_generation();
+        let agent_moves = self.owned.agent_moves.clone();
+        let transitioned = self
+            .with_app_side_effect(|app| {
+                if wait.cancelled() || !agent_moves.status_generation_matches(agent_id, generation)
+                {
+                    return Ok(None);
+                }
+                apply_agent_move_status(
+                    app,
+                    &agent_moves,
+                    agent_id,
+                    Some(status),
+                    Some(generation),
+                    Some(generation),
+                )
+                .map(|agent| Some((agent, generation)))
+            })
+            .await?;
+        if let Some((ref agent, _)) = transitioned {
+            let _ = self.owned.session_snapshot(agent.session_id());
+        }
+        Ok(transitioned)
+    }
+
+    /// Atomically checks under the app lock that no live replacement wait owns `agent_id`,
+    /// inspects any stale Move status together with its generation, and clears it. If a transient
+    /// durable event-write failure prevents clearing immediately, schedules generation-guarded
+    /// recovery using the generation captured under the same lock.
+    pub(super) async fn clear_stale_agent_move_status_atomically(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        enum StaleClearResult {
+            Cleared(crate::agent::AgentInstance),
+            ReplacementWaitActive,
+            NoMoveToAbort,
+            WriteFailed {
+                error: DaemonError,
+                settled_generation: Option<u64>,
+            },
+        }
+        let wait_key = crate::agent_move::wait_key(session_id, agent_id);
+        let agent_moves = self.owned.agent_moves.clone();
+        let outcome = self
+            .with_app_side_effect(|app| {
+                if agent_moves.waiting.contains(&wait_key) {
+                    return Ok(StaleClearResult::ReplacementWaitActive);
+                }
+                let agent = app.agents().get_agent(agent_id)?;
+                let has_stale_status = matches!(
+                    agent.agent_move().map(|status| &status.stage),
+                    Some(
+                        AgentMoveStage::Failed { .. }
+                            | AgentMoveStage::WaitingForTurn
+                            | AgentMoveStage::Moving
+                    )
+                );
+                if !has_stale_status {
+                    return Ok(StaleClearResult::NoMoveToAbort);
+                }
+                let settled_generation = agent_moves.current_status_generation(agent_id);
+                match apply_agent_move_status(
+                    app,
+                    &agent_moves,
+                    agent_id,
+                    None,
+                    settled_generation,
+                    settled_generation,
+                ) {
+                    Ok(cleared) => Ok(StaleClearResult::Cleared(cleared)),
+                    Err(error) => Ok(StaleClearResult::WriteFailed {
+                        error,
+                        settled_generation,
+                    }),
+                }
+            })
+            .await?;
+        match outcome {
+            StaleClearResult::Cleared(agent) => {
+                let _ = self.owned.session_snapshot(agent.session_id());
+                Ok(agent)
+            }
+            StaleClearResult::ReplacementWaitActive => Err(crate::agent_move::error(
+                "A newer Move started while clearing the previous status; cancel it explicitly if you want to abort it",
+            )),
+            StaleClearResult::NoMoveToAbort => {
+                Err(crate::agent_move::error("This agent has no Move to abort"))
+            }
+            StaleClearResult::WriteFailed {
+                error,
+                settled_generation,
+            } => {
+                if let Some(expected_generation) = settled_generation {
+                    self.spawn_agent_move_status_settlement_retry(
+                        agent_id.to_owned(),
+                        None,
+                        expected_generation,
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Settles a wait or Move's visible status guarded by its generation. If a transient durable
     /// event-write failure blocks clearing/settling the status, schedules bounded generation-guarded
     /// recovery in the running kernel so the status clears as soon as persistence recovers without

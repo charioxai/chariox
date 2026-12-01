@@ -2873,3 +2873,288 @@ fn row275_failed_move_status_clear_recovers_after_persistence_restores_without_o
             .expect("abort Move #2 cleanly");
     });
 }
+
+#[test]
+fn row275_fallback_abort_preserves_concurrent_replacement_wait_and_status() {
+    run_large_stack_async_test("row275-abort-replace-race", || async {
+        let env = TestMetaRuntimeEnv::new("row275-abort-replace-race");
+        let workspace = env.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, controller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let child = app
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("busy-child"),
+            )
+            .unwrap();
+        app.agents()
+            .set_parent_agent(
+                child.id(),
+                Some(crate::agent::AgentRef::local(controller.id())),
+            )
+            .unwrap();
+        let controller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            controller.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let _child_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            child.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let auth = controller_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let mut bound = router.clone();
+        bound.runtime_state = router
+            .runtime_state
+            .with_room_provider_origin(Some(controller.id()), Some(controller_run.id()));
+
+        // 1. Leave a stale WaitingForTurn status with no active wait by cancelling while fenced.
+        let queued = bound
+            .dispatch_meta_run_command(
+                &auth,
+                serde_json::json!({"command": "agent move busy-child --local"}),
+            )
+            .await
+            .expect("Move #1 queued");
+        assert!(queued.ok, "{queued:?}");
+        app.lock()
+            .await
+            .durable_state_store()
+            .set_writer_fatal_for_test(true);
+        assert!(router
+            .runtime_state
+            .abort_agent_move(session.id(), child.agent_ref(), child.owner_user_id())
+            .await
+            .is_err());
+
+        // 2. Hold the app lock, restore persistence, and launch a fallback Abort so it passes
+        // both wait checks and blocks waiting for the app lock inside atomic stale-status clear.
+        let held_app = app.lock().await;
+        held_app
+            .durable_state_store()
+            .set_writer_fatal_for_test(false);
+        let abort_state = router.runtime_state.clone();
+        let abort_session = session.id().to_string();
+        let abort_ref = child.agent_ref().to_string();
+        let abort_owner = child.owner_user_id().to_string();
+        let abort_task = tokio::spawn(async move {
+            abort_state
+                .abort_agent_move(&abort_session, &abort_ref, &abort_owner)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // 3. Register a replacement deferred Move while fallback Abort is blocked on the app lock.
+        let replace_bound = bound.clone();
+        let replace_auth = auth.clone();
+        let replace_task = tokio::spawn(async move {
+            replace_bound
+                .dispatch_meta_run_command(
+                    &replace_auth,
+                    serde_json::json!({"command": "agent move busy-child --local"}),
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Release app lock so both tasks run to completion.
+        drop(held_app);
+
+        let replaced = replace_task
+            .await
+            .unwrap()
+            .expect("replacement deferred move succeeds");
+        assert!(replaced.ok, "{replaced:?}");
+        let abort_outcome = abort_task.await.unwrap();
+        assert!(
+            abort_outcome.is_err(),
+            "fallback abort must refuse to erase a concurrently registered replacement Move: {abort_outcome:?}"
+        );
+        assert!(
+            router
+                .runtime_state
+                .agent_move_dispatch_fenced(session.id(), child.id()),
+            "replacement deferred Move must remain fenced"
+        );
+        assert!(
+            matches!(
+                app.lock()
+                    .await
+                    .agents()
+                    .get_agent(child.id())
+                    .unwrap()
+                    .agent_move()
+                    .map(|status| &status.stage),
+                Some(crate::agent_move::AgentMoveStage::WaitingForTurn)
+            ),
+            "replacement deferred Move must keep its visible WaitingForTurn status"
+        );
+        router
+            .runtime_state
+            .abort_agent_move(session.id(), child.agent_ref(), child.owner_user_id())
+            .await
+            .expect("abort replacement cleanly");
+    });
+}
+
+#[test]
+fn row275_deferred_handoff_cancelled_and_replaced_before_moving_preserves_replacement_move() {
+    run_large_stack_async_test("row275-handoff-replace-race", || async {
+        let env = TestMetaRuntimeEnv::new("row275-handoff-replace-race");
+        let workspace = env.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, controller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let child = app
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("busy-child"),
+            )
+            .unwrap();
+        app.agents()
+            .set_parent_agent(
+                child.id(),
+                Some(crate::agent::AgentRef::local(controller.id())),
+            )
+            .unwrap();
+        let controller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            controller.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let _child_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            child.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let auth = controller_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let mut bound = router.clone();
+        bound.runtime_state = router
+            .runtime_state
+            .with_room_provider_origin(Some(controller.id()), Some(controller_run.id()));
+
+        // 1. Accept deferred Move #1 while child's turn is busy.
+        let queued_1 = bound
+            .dispatch_meta_run_command(
+                &auth,
+                serde_json::json!({"command": "agent move busy-child --local"}),
+            )
+            .await
+            .expect("Move #1 queued");
+        assert!(queued_1.ok, "{queued_1:?}");
+
+        // 2. Hold app lock and end child's turn so Move #1's deferred task exits the poll loop,
+        // passes the pre-handoff wait.cancelled() check, and blocks on app.lock() trying to
+        // transition WaitingForTurn -> Moving.
+        let mut held_app = app.lock().await;
+        held_app
+            .prompt_owner_complete_active_prompt_only(session.id(), child.id())
+            .expect("complete child turn");
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+        // 3. Cancel Move #1 first (removing its wait fence while Move #1's deferred task is still
+        // blocked on app.lock() trying to publish Moving), then re-busy the child turn and submit
+        // replacement Move #2 so wait_2 is registered before app.lock() is released.
+        let abort_state = router.runtime_state.clone();
+        let abort_session = session.id().to_string();
+        let abort_ref = child.agent_ref().to_string();
+        let abort_owner = child.owner_user_id().to_string();
+        let abort_task = tokio::spawn(async move {
+            abort_state
+                .abort_agent_move(&abort_session, &abort_ref, &abort_owner)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        crate::test_support::admit_room_test_turn(&mut held_app, session.id(), child.id());
+
+        let replace_bound = bound.clone();
+        let replace_auth = auth.clone();
+        let replace_task = tokio::spawn(async move {
+            replace_bound
+                .dispatch_meta_run_command(
+                    &replace_auth,
+                    serde_json::json!({"command": "agent move busy-child --local"}),
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Release app lock: Move #1 must detect cancellation/generation mismatch and exit without
+        // publishing Moving or clearing Move #2's WaitingForTurn status.
+        drop(held_app);
+
+        let _ = abort_task.await.unwrap();
+        let replaced = replace_task
+            .await
+            .unwrap()
+            .expect("replacement Move #2 succeeds");
+        assert!(replaced.ok, "{replaced:?}");
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            router
+                .runtime_state
+                .agent_move_dispatch_fenced(session.id(), child.id()),
+            "replacement Move #2 must stay fenced"
+        );
+        assert!(
+            matches!(
+                app.lock()
+                    .await
+                    .agents()
+                    .get_agent(child.id())
+                    .unwrap()
+                    .agent_move()
+                    .map(|status| &status.stage),
+                Some(crate::agent_move::AgentMoveStage::WaitingForTurn)
+            ),
+            "cancelled Move #1 handoff must never overwrite or clear replacement Move #2's WaitingForTurn status"
+        );
+        router
+            .runtime_state
+            .abort_agent_move(session.id(), child.agent_ref(), child.owner_user_id())
+            .await
+            .expect("abort replacement Move #2 cleanly");
+    });
+}
