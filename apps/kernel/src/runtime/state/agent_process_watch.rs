@@ -900,7 +900,11 @@ impl KernelRuntimeState {
 #[cfg(test)]
 mod tests {
     pub(super) fn test_resources() -> crate::runtime::process_resources::PreparedDomain {
-        crate::runtime::process_resources::PreparedDomain::new("test").unwrap()
+        let resources = crate::runtime::process_resources::PreparedDomain::new("test").unwrap();
+        // A test's process outlives the domain it passes to `spawn`: its run
+        // stays for the test binary's life, as a watch would hold it.
+        std::mem::forget(resources.run().unwrap());
+        resources
     }
 
     use super::*;
