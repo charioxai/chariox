@@ -345,8 +345,9 @@ impl KernelRuntimeState {
                                 continue;
                             }
                         };
-                        if child.session_id() != task.room_id
-                            || child.owner_user_id() != session.owner_user_id()
+                        // A child placed in another Room stays the parent's: the stop reaches it
+                        // there.
+                        if child.owner_user_id() != session.owner_user_id()
                             || child.parent_agent_id() != Some(&task.agent_id)
                         {
                             first_error.get_or_insert_with(|| {
@@ -356,11 +357,12 @@ impl KernelRuntimeState {
                             });
                             continue;
                         }
+                        let child_room = child.session_id();
                         if let Some(id) = &obligation.completion_task_id {
                             if let Some(child_task) = self
                                 .owned
                                 .durable_state_store
-                                .agent_tasks(Some(&task.room_id), Some(resource))?
+                                .agent_tasks(Some(child_room), Some(resource))?
                                 .into_iter()
                                 .find(|t| &t.task_id == id)
                             {
@@ -380,16 +382,19 @@ impl KernelRuntimeState {
                         } else if self
                             .owned
                             .durable_state_store
-                            .agent_tasks(Some(&task.room_id), Some(resource))?
+                            .agent_tasks(Some(child_room), Some(resource))?
                             .is_empty()
-                            && self
-                                .owned
-                                .prompt_state_owner
-                                .active_prompt_for_agent(&session, resource)
-                                .is_none()
-                            && session
-                                .queued_prompts_for_agent(resource)
-                                .is_none_or(|q| q.is_empty())
+                            && {
+                                let child_session =
+                                    self.owned.session_store.get_session(child_room)?;
+                                self.owned
+                                    .prompt_state_owner
+                                    .active_prompt_for_agent(&child_session, resource)
+                                    .is_none()
+                                    && child_session
+                                        .queued_prompts_for_agent(resource)
+                                        .is_none_or(|q| q.is_empty())
+                            }
                         {
                             self.owned.durable_state_store.agent_lifecycle(
                                 Operation::SourceOutcome {
