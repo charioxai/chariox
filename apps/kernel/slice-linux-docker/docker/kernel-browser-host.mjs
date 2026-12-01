@@ -892,6 +892,8 @@ export class KernelBrowserHost {
     if (tab && frame?.frame?.loaderId && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
       tab.document_id = frame.frame.loaderId;
       if (!background) this.activeTarget = tab.target_id;
+      const activeId = [...this.tabs.values()].find(t => t.target_id === this.activeTarget)?.tab_id ?? null;
+      this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
       const state = this.tabState();
       void this.save().catch(() => {});
       return { ...state, tab_id: tabId };
@@ -917,7 +919,11 @@ export class KernelBrowserHost {
       // The page session is configured (no scrollbar gutter, window layout, signed first request) before the first
       // document loads: a setting that arrives after the first layout leaves that document as it was.
       const sessionId = await browser.ensureTargetSession(connection, targetId);
-      if (this.windowLayout && !this.restoring) await this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout).catch(() => {});
+      const layoutDone = this.windowLayout && !this.restoring ? this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout).catch(() => {}) : null;
+      const frameDone = !this.restoring && !browser.currentPageFrame?.(targetId) && browser.seedPageFrame
+        ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})
+        : null;
+      if (layoutDone || frameDone) await Promise.all([layoutDone, frameDone]);
       if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       // Open answers once the Tab exists, as it did when Chrome created the target at its URL: a slow or failing load
       // shows in the Tab's state, never as a failed open.

@@ -1560,6 +1560,11 @@ export class BrowserCdpClient {
       && entry.sessionId === this.sessionsByTarget.get(targetId)
       && entry.frame.loaderId === this.documentIdsByTarget.get(targetId) ? entry : null;
   }
+  seedPageFrame(targetId, connection, sessionId, frame) {
+    if (this.connection !== connection || this.sessionsByTarget.get(targetId) !== sessionId || this.pageFramesByTarget.has(targetId) || !frame?.loaderId) return;
+    this.documentIdsByTarget.set(targetId, frame.loaderId);
+    this.pageFramesByTarget.set(targetId, { connection, sessionId, frame });
+  }
   // MP-08/MP-10/MP-11 (P1): the committed document of this target on the live connection/session. Unlike
   // currentPageFrame it stays while a navigation is under way: the page shows that document until the next commit.
   committedPageDocument(targetId) {
