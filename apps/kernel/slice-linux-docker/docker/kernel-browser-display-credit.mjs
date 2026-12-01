@@ -125,7 +125,15 @@ async function displayCreditOnce(host, stream, command, signal) {
     // post-fence capture proves the same masks and an exact source base.
     // Unsent old frames still retire; unknown/new geometry takes a key.
     const stable=nativeRegionBaseCurrent(stream,compositor,tab.document_id,host.protection);
-    if(stable){stream.producer.retireUnsent(undefined,'region_stable');stream.refiner?.invalidate();}else stream.invalidate(true,'region_revision');
+    if(stable){stream.producer.retireUnsent(undefined,'region_stable');stream.refiner?.invalidate();}
+    else{
+      // Keep an already-encoded or in-flight post-fence independent keyframe for this exact sample instead of re-encoding it.
+      const ready=compositor?.sample?.(),p=stream.producer,freshKey=Boolean(ready&&p?.source===compositor&&(
+        p.independentFrameReady&&p.frames[0]?.serial===ready.serial&&p.frames[0]?.document_id===tab.document_id||
+        p.active&&p.activeKey&&p.activeSerial===ready.serial&&p.activeDocumentId===tab.document_id&&!p.frames.length
+      ));
+      stream.invalidate(!freshKey,'region_revision');
+    }
     stream.compositorRegionRevision=regionRevision;
   }
   const sample=compositor?.sample();
