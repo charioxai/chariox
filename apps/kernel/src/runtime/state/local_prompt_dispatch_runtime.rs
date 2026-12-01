@@ -2213,11 +2213,8 @@ pub(in crate::runtime::state) mod tests {
         assert_eq!(tracking.run_processes.len(), 1);
         assert_eq!(tracking.processes.len(), 1);
 
-        let cleanup_run_id = run_id.clone();
         runtime
-            .with_app_side_effect(move |app| {
-                crate::app::ProviderLaunchProcessRuntime::new(app).remove_run(&cleanup_run_id)
-            })
+            .finish_provider_process_retirement(&run_id)
             .await
             .expect("managed provider process should clean up");
     }

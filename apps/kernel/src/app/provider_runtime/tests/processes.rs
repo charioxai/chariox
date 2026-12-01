@@ -192,6 +192,7 @@ fn provider_process_gc_reaps_idle_managed_run() {
         .expect("provider process gc should succeed");
 
     assert_eq!(summary.tracked_processes_reaped, 1);
+    finish_pending_retirements(&mut app);
     assert!(app
         .provider_process_tracking
         .snapshot()
@@ -1029,7 +1030,7 @@ fn ending_session_clears_tracked_provider_processes() {
 
 /// Room end and a manual teardown make one removal attempt under the app lock; kernel
 /// maintenance finishes what is left pending. This stands in for its ticks.
-fn finish_pending_retirements(app: &mut DaemonApp) {
+pub(super) fn finish_pending_retirements(app: &mut DaemonApp) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !app.pty.retiring_process_keys().is_empty() {
         assert!(

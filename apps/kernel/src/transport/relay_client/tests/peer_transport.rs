@@ -838,9 +838,24 @@ impl ControlledWorkspaceLiveSyncWorker {
         self.target_task
             .await
             .expect("controlled target should join");
-        RemoteLeaseRuntime::new(&mut *self.app.lock().await)
-            .destroy_execution_lease(&self.lease_id)
-            .expect("worker execution lease should be cleaned up");
+        // Destroying is one removal attempt under the app lock; its pending retirement is retried.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match RemoteLeaseRuntime::new(&mut *self.app.lock().await)
+                .destroy_execution_lease(&self.lease_id)
+            {
+                Err(error)
+                    if crate::pty::cleanup_retained_for_retry(&error)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                result => {
+                    result.expect("worker execution lease should be cleaned up");
+                    break;
+                }
+            }
+        }
         self.server_shutdown_tx
             .send(())
             .expect("relay server shutdown should be delivered");

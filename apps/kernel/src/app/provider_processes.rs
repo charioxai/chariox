@@ -371,8 +371,11 @@ impl<'a> ProviderProcessTracker<'a> {
             .collect::<Vec<_>>();
 
         for process in safe_processes {
-            self.reap_tracked_process(&process)?;
-            summary.tracked_processes_reaped += 1;
+            match self.reap_tracked_process(&process) {
+                // Begun: a later sweep or kernel maintenance finishes a pending reap.
+                Err(error) if !crate::pty::cleanup_retained_for_retry(&error) => return Err(error),
+                _ => summary.tracked_processes_reaped += 1,
+            }
         }
 
         summary.orphan_processes_reaped = stop_processes_left_by_dead_kernels();
