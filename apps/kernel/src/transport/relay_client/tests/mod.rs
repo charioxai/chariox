@@ -25,6 +25,7 @@ mod terminal_actors;
 mod token_rollover;
 mod worker_steer_receipt_restart;
 
+mod binding_refresh_projection;
 mod lease_context_refresh;
 mod lease_dir_after_restart;
 mod lease_fresh_dir_after_restart;

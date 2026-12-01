@@ -718,6 +718,9 @@ impl DaemonApp {
     }
 
     pub(crate) fn update_session_projection(&self, mut session: RuntimeSession) {
+        // The stored Room does not keep its agent list current; readers resolve a prompt's agent
+        // from the published Room.
+        session.set_agents(self.agents.get_session_agents(session.id()));
         session.project_room_interactions();
         session.set_sudo_windows(
             self.sudo_window_projection
