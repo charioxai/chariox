@@ -150,6 +150,7 @@ async fn a_read_beyond_the_agents_room_waits_for_the_persons_card() {
         assert_eq!(result["status"], "cancelled", "{read}: {result}");
         assert!(result.get("response").is_none(), "{read}: {result}");
     }
+    assert!(f.state.passkey_prompts_for("local").is_empty());
 }
 
 #[tokio::test]
@@ -286,6 +287,7 @@ async fn approving_with_the_passkey_runs_the_action_once_and_a_wrong_passkey_run
     assert_eq!(result["choice_id"], "approve");
     assert_eq!(result["ran"], true, "{result}");
     assert_eq!(alias(&f).as_deref(), Some("renamed-by-card"));
+    assert!(f.state.passkey_prompts_for("local").is_empty());
 }
 
 #[tokio::test]
