@@ -44,7 +44,8 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
   }
   let cloud, tui
   const cleanup = async () => {
-    const owned = new Set(processes.map(p => p.pid))
+    // Only children not yet reaped: a reaped child's PID (a restarted kernel's old process) may belong to another process now.
+    const owned = new Set(processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid))
     const parents = execFileSync("ps", ["-eo", "pid=,ppid="]).toString().trim().split("\n").map(line => line.trim().split(/\s+/).map(Number))
     for (let n = 0; n < parents.length; n++) for (const [pid, parent] of parents) if (owned.has(parent)) owned.add(pid)
     const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
