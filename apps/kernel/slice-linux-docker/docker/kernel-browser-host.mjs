@@ -993,7 +993,12 @@ export class KernelBrowserHost {
     const stored = this.tabs.get(command.tab_id);
     if (!stored) throw new UserDomainRefusal("stale_reference", "display_retired");
     const current = this.browser.currentPageFrame?.(stored.target_id);
-    return current ? { ...stored, document_id: current.frame.loaderId } : this.displayTarget(command);
+    if (current) {
+      if (current.frame.loaderId) stored.document_id = current.frame.loaderId;
+      if (typeof current.frame.url === "string" && current.frame.url) stored.url = current.frame.url;
+      return { ...stored };
+    }
+    return this.displayTarget(command);
   }
   displayTarget(command, native = false, wait = 0) { return resolveDisplayTarget(this, command, native, wait); }
 

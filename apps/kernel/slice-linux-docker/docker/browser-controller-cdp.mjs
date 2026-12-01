@@ -1722,10 +1722,10 @@ export class BrowserCdpClient {
       if (targetId && typeof documentId === "string" && documentId) {
         this.documentIdsByTarget.set(targetId, documentId);
         this.suspendedPageFrames.delete(targetId);
-        const waiters = this.commitWaiters.get(targetId);
-        if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
         const navigatedAt = performance.timeOrigin + performance.now();
         this.pageFramesByTarget.set(targetId, { connection: this.connection, sessionId: message.sessionId, frame: message.params.frame, navigatedAt });
+        const waiters = this.commitWaiters.get(targetId);
+        if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
         this.pageTiming?.("page_commit", navigatedAt, navigatedAt);
         for(const [key,target] of this.fillTargets)if(target.target_id===targetId&&target.document_id!==documentId)this.fillTargets.delete(key);
       }
