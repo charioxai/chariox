@@ -40,7 +40,7 @@
 
 - **Design policy:** Apps must never directly prompt or spawn Chariox agents. Apps emit filtered or scheduled events into the kernel's event-delivery pipeline, where owner-configured subscriptions/workflows decide delivery.
 - **Verified enforcement:**
-  - External-agent local kernel access explicitly refuses requests originating from Apps (`docs/CHARIOX_KERNEL_ACCESS_PLAN.md`).
+  - **Structural containment and fixed broker surface (not a request-time App-origin refusal check):** App backends execute inside contained worker processes (`packages/app-runtime/src/worker_process/`) with no ambient host filesystem or local socket access, and `packages/app-wit/` (`check_component`) admits only the declared WIT import surface (`events`, `state`, `files`, `http`, `schedule`, `registry`, `host`, `workspace`, `event-routing`) — none of which exposes local kernel access, agent spawning, or prompt dispatch. (Note: the local kernel-access requester/router does not implement a separate request-time App-origin check; isolation rests on worker containment and the admitted WIT/broker surface above.)
   - App outgoing events (`events.emit`) and wakes (`schedule.set`) traverse kernel-validated schemas and owner-configured automation bindings (`apps/kernel/src/runtime/state/app_inbox_runtime.rs`, `app_event_pump_runtime`).
 - **Remaining hardening checks (tracked separately):**
   - **App inbox backpressure (`#803`, P2):** Replace silent `LimitExceeded` App inbox drops with explicit backpressure/retry signaling and prove drain + redeliver-once under overflow.
