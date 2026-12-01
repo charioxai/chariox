@@ -123,7 +123,7 @@ export class LinuxCapture {
  // that paint (bounded): the new document's key then shows the new document.
  followDocument(documentId){
   this.tab={...this.tab,document_id:documentId};
-  const prevSample=sparseSample(this.latest?.raw?.pixels);
+  const prevSample=sparseSample(this.latest?.raw?.pixels)??this.lastPublishedSample??null;
   clearTimeout(this.paintHold?.timer);clearTimeout(this.paintHold?.recheck);
   const hold={document:documentId,at:performance.timeOrigin+performance.now(),prevSample};hold.timer=setTimeout(()=>this.endPaintHold(hold),PAINT_HOLD_MS);hold.timer.unref?.();this.paintHold=hold;
   this.retireFrames();
@@ -149,11 +149,11 @@ export class LinuxCapture {
     return true;
    }
    hold.before=raw.signature;hold.beforeAt=raw.captured_ms;
-   hold.recheck=setTimeout(()=>{if(this.paintHold===hold)this.wake(true);},80);hold.recheck.unref?.();
+   hold.recheck=setTimeout(()=>{if(this.paintHold===hold)this.wake(true);},20);hold.recheck.unref?.();
    return false;
   }
   if(oneColour(raw.pixels))return false;
-  if(raw.signature===hold.before&&raw.captured_ms-hold.beforeAt<80)return false;
+  if(raw.signature===hold.before&&raw.captured_ms-hold.beforeAt<20)return false;
   clearTimeout(hold.timer);clearTimeout(hold.recheck);this.paintHold=null;this.paintedAt=raw.captured_ms;
   this.timing('native_paint_hold_end pixels',performance.timeOrigin+performance.now());
   return true;
@@ -284,6 +284,7 @@ export class LinuxCapture {
    if(raw.identical!==true){this.motionStreak=performance.now()-this.changedAt<90?this.motionStreak+1:1;this.changedAt=performance.now();}
    this.timing('native_xshm_capture',raw.captured_ms); // includes bounded pipe delivery and source fence.
    this.latest?.raw.release?.();
+   this.lastPublishedSample=sparseSample(raw.pixels);
    this.latest={raw,revision,signature:raw.signature,data_base64:raw.signature,width:raw.width,height:raw.height,serial:raw.serial,captured_ms:raw.captured_ms,published_ms:performance.timeOrigin+performance.now(),motion:true,tab_id:this.tab.tab_id,document_id:this.tab.document_id};
    this.publishingRaw=null;
    this.timing.event?.('native_frame_published',{at:raw.captured_ms,source_kind:this.captureKind??0,width:raw.width,height:raw.height,serial:raw.serial});
