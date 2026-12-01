@@ -887,6 +887,15 @@ export class KernelBrowserHost {
     // A background Tab leaves the shown Tab, and the native claim on it, as they are.
     if (!background) { await this.closeCompositors();this.foreground.reset(); }
     await this.createTab(url, tabId, { signal, downloadSession, background });
+    const tab = this.tabs.get(tabId);
+    const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
+    if (tab && frame?.frame?.loaderId && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
+      tab.document_id = frame.frame.loaderId;
+      if (!background) this.activeTarget = tab.target_id;
+      const state = this.tabState();
+      void this.save().catch(() => {});
+      return { ...state, tab_id: tabId };
+    }
     const state = await this.reconcile();
     return { ...state, tab_id: tabId };
   }
@@ -905,9 +914,10 @@ export class KernelBrowserHost {
     this.downloads.bind(this.tabs.get(tabId), downloadSession);
     this.observed = ++this.observations;
     try {
-      // The page session is configured (no scrollbar gutter, signed first request) before the first document loads:
-      // a setting that arrives after the first layout leaves that document as it was.
+      // The page session is configured (no scrollbar gutter, window layout, signed first request) before the first
+      // document loads: a setting that arrives after the first layout leaves that document as it was.
       const sessionId = await browser.ensureTargetSession(connection, targetId);
+      if (this.windowLayout && !this.restoring) await this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout).catch(() => {});
       if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       // Open answers once the Tab exists, as it did when Chrome created the target at its URL: a slow or failing load
       // shows in the Tab's state, never as a failed open.
@@ -1216,7 +1226,7 @@ export class KernelBrowserHost {
     // Only the person changes the visible Tab: an agent's new Tab opens behind it.
     if (command.op === "open") {
       const opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background: Boolean(agentRequest) });
-      await this.rebindWindows();
+      if (!this.chromeWindows?.bound?.tabbed?.isCurrent?.()) await this.rebindWindows();
       const tab = agentRequest ? this.tabs.get(opened.tab_id) : null;
       if (tab) await this.holdBackground(tab).catch(() => {});
       return this.observe(opened, null, scope);
