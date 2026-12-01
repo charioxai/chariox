@@ -902,6 +902,8 @@ mod tests {
     // Review P2 on #1849: the owner cancelled a running workflow step before its provider refused
     // the stale resume, and the refusal is settled before the abort receipt. The step stops as
     // the owner's cancellation stops it; it does not fail with a provider failure.
+    // Review P1 on #1849: while the stop cannot be written the turn stays with the owner's
+    // cancellation, and the abort receipt stops the step once storage recovers.
     #[tokio::test]
     async fn an_owner_cancellation_before_a_resume_refusal_stops_the_workflow_step() {
         let fixture = running_workflow_fixture("cancel-before-refusal").await;
@@ -909,6 +911,20 @@ mod tests {
         let agent_id = fixture.prompt.target_agent_id().to_string();
         let prompt_id = fixture.prompt.id().to_string();
         let run_id = "provider-run-refused-resume";
+        fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .providers_mut()
+            .insert_run_for_test(
+                crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                    run_id,
+                    fixture.session_id.clone(),
+                    Some(agent_id.clone()),
+                    "codex".to_string(),
+                ),
+            );
         let session = owned
             .session_store
             .get_session(&fixture.session_id)
@@ -942,17 +958,64 @@ mod tests {
             )
             .unwrap()
             .expect("the refusal marks the delivery failure");
+        let connection = install_workflow_append_failure(&fixture, "workflow_prompt_cancelled");
         owned
-            .settle_failed_local_prompt_without_advance(
-                &fixture.session_id,
-                &agent_id,
-                &prompt_id,
-                run_id,
-                "Provider prompt dispatch failed: no rollout found for thread id stale-thread",
-                None,
+            .provider_store
+            .push_finished_structured_prompt_submit_for_test(
+                fixture.session_id.clone(),
+                run_id.to_string(),
+                agent_id.clone(),
+                prompt_id.clone(),
+                Err(crate::error::DaemonError::ProviderRefusal {
+                    message: "no rollout found for thread id stale-thread".to_string(),
+                }),
+            );
+        owned.reap_structured_prompt_jobs();
+
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let held = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .expect("the owner's cancellation keeps the turn while its stop is not durable");
+        assert_eq!(held.id(), prompt_id);
+        assert_eq!(held.status(), PromptStatus::Cancelling);
+        assert_eq!(
+            session
+                .workflow_run(&fixture.workflow_run_id)
+                .and_then(|run| run
+                    .node_runs()
+                    .iter()
+                    .find(|node| node.id() == fixture.workflow_node_run_id)
+                    .map(|node| node.status())),
+            Some(crate::session::WorkflowNodeRunStatus::Running),
+            "the step stays running until its stop is written"
+        );
+        assert!(owned.prompt_workspace_claims.contains(&fixture.claim_id));
+
+        connection
+            .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
+            .expect("failure trigger should clear");
+        fixture
+            .runtime
+            .finish_owned_prompt_abort(
+                &crate::app::KernelPromptAbortDispatch {
+                    session_id: fixture.session_id.clone(),
+                    provider_run_id: run_id.to_string(),
+                    prompt_id: prompt_id.clone(),
+                    source_attachment_id: fixture.attachment_id.clone(),
+                    pty_input: b"\x03",
+                },
+                false,
             )
-            .unwrap()
-            .expect("the refused delivery settles the turn");
+            .await
+            .expect("the owner's abort settles the held turn");
+        assert!(
+            !owned.prompt_workspace_claims.contains(&fixture.claim_id),
+            "the stopped step releases its workspace claim"
+        );
 
         let session = owned
             .session_store

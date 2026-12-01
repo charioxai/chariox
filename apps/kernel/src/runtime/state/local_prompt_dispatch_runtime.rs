@@ -1247,7 +1247,13 @@ impl KernelRuntimeState {
                             "error": settlement_error.to_string(),
                         }),
                     );
+                    // A turn the owner's cancellation holds is its abort's to settle.
                     let cancelled = failed_prompt_matches
+                        && !owned.owner_cancellation_holds_failed_delivery(
+                            &dispatch.session_id,
+                            &dispatch.agent_id,
+                            &dispatch.prompt_id,
+                        )
                         && owned
                             .cancel_active_prompt_only(&dispatch.session_id, &dispatch.agent_id)
                             .is_ok();
