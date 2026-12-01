@@ -540,6 +540,7 @@ impl PromptStateOwner {
         provider_run_id: &str,
         provider_session_id: &str,
         status_transition: (PromptStatus, PromptStatus),
+        failure_reason: &str,
     ) -> Option<PromptQueueItem> {
         let (expected_status, next_status) = status_transition;
         let mut owner =
@@ -562,7 +563,10 @@ impl PromptStateOwner {
         }
         active.set_status(next_status);
         if next_status == PromptStatus::Cancelling {
-            active.mark_durable_delivery_failure(expected_status == PromptStatus::Cancelling);
+            active.mark_durable_delivery_failure(
+                expected_status == PromptStatus::Cancelling,
+                failure_reason,
+            );
         } else {
             active.clear_durable_delivery_failure();
         }

@@ -479,6 +479,7 @@ impl KernelRuntimeOwnedState {
         provider_run_id: &str,
         provider_session_id: &str,
         status_transition: (crate::session::PromptStatus, crate::session::PromptStatus),
+        failure_reason: &str,
     ) -> Result<Option<crate::session::PromptQueueItem>, DaemonError> {
         let session = self.session_store.get_session(session_id)?;
         let prompt = self
@@ -490,6 +491,7 @@ impl KernelRuntimeOwnedState {
                 provider_run_id,
                 provider_session_id,
                 status_transition,
+                failure_reason,
             );
         if prompt.is_none() {
             return Ok(None);
@@ -511,6 +513,7 @@ impl KernelRuntimeOwnedState {
                     provider_run_id,
                     provider_session_id,
                     (status_transition.1, status_transition.0),
+                    failure_reason,
                 );
             let (active_prompt, queued_prompts) =
                 self.prompt_state_owner.state_parts(&session, agent_id);

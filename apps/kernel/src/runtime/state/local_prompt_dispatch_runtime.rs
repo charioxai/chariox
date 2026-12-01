@@ -1115,6 +1115,7 @@ impl KernelRuntimeState {
                             &dispatch.provider_run_id,
                             &expected_provider_session_id,
                             (dispatching_status, crate::session::PromptStatus::Cancelling),
+                            &crate::terminal::user_facing_dispatch_failure(&error),
                         )?
                         .is_none()
                     {

@@ -4423,6 +4423,7 @@ mod tests {
                     &provider_run_id,
                     "codex-thread-failed-before-restart",
                     (active_status, PromptStatus::Cancelling),
+                    "Provider prompt dispatch failed: no rollout found",
                 )
                 .expect("failure intent should persist")
                 .expect("failure intent should match");
@@ -4459,6 +4460,11 @@ mod tests {
         assert_eq!(restored_prompt.id(), prompt_id);
         assert_eq!(restored_prompt.status(), PromptStatus::Cancelling);
         assert!(restored_prompt.durable_delivery_failure_pending());
+        assert_eq!(
+            restored_prompt.delivery_failure_reason(),
+            Some("Provider prompt dispatch failed: no rollout found"),
+            "the kernel's failure reason survives the restart"
+        );
 
         let summary = runtime.recover_durable_runtime_after_restart().await;
 
@@ -4791,6 +4797,7 @@ mod tests {
                 provider_run.id(),
                 "codex-thread-failed",
                 (active.status(), PromptStatus::Cancelling),
+                "Provider prompt dispatch failed: no rollout found",
             )
             .expect("failure intent should persist")
             .expect("failure intent should match the active prompt");

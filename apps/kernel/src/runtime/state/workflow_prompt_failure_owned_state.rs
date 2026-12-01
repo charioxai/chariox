@@ -955,6 +955,7 @@ mod tests {
                 run_id,
                 "stale-thread",
                 (PromptStatus::Cancelling, PromptStatus::Cancelling),
+                "Provider prompt dispatch failed: no rollout found",
             )
             .unwrap()
             .expect("the refusal marks the delivery failure");
@@ -1444,6 +1445,90 @@ mod tests {
             .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
+    }
+
+    // Review P1 on #1849 (r10): the kernel exits after its failed-delivery mark is durable and
+    // before the step's failure is written. Restart recovery fails the step with the stored
+    // reason, releases its claim and ends the turn failed, not as a person's stop.
+    #[tokio::test]
+    async fn a_refused_resume_marked_before_a_restart_fails_its_workflow_step() {
+        let fixture = running_workflow_fixture("refusal-marked-restart").await;
+        let owned = &fixture.runtime.owned;
+        running_step_task(&fixture).await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let prompt_id = admitted_step(&fixture).id().to_string();
+        let run_id = "provider-run-refusal-marked";
+        fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .providers_mut()
+            .insert_run_for_test(
+                crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                    run_id,
+                    fixture.session_id.clone(),
+                    Some(agent_id.clone()),
+                    "codex".to_string(),
+                ),
+            );
+        owned
+            .mark_active_prompt_delivery(
+                &fixture.session_id,
+                &agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                Some(run_id.to_string()),
+                Some("stale-thread".to_string()),
+            )
+            .expect("the dispatch is durable");
+        let reason = "Provider prompt dispatch failed: no rollout found for thread id stale-thread";
+        owned
+            .compare_and_mark_active_prompt_delivery_failure(
+                &fixture.session_id,
+                &agent_id,
+                &prompt_id,
+                run_id,
+                "stale-thread",
+                (admitted_step(&fixture).status(), PromptStatus::Cancelling),
+                reason,
+            )
+            .unwrap()
+            .expect("the refusal marks the delivery failure");
+        let stored = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .cloned()
+            .expect("the stored Room keeps the turn");
+        assert_eq!(stored.status(), PromptStatus::Cancelling);
+        assert_eq!(
+            stored.delivery_failure_reason(),
+            Some(reason),
+            "the stored turn carries the kernel's failure"
+        );
+        assert_eq!(
+            workflow_step_status(&fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Running)
+        );
+
+        fixture
+            .runtime
+            .recover_durable_runtime_after_restart()
+            .await;
+        assert_refused_workflow_step_failed(
+            &fixture,
+            &agent_id,
+            "no rollout found for thread id stale-thread",
+        );
+        assert_eq!(
+            recorded_settlement_status(&fixture, &agent_id, &prompt_id)
+                .await
+                .as_deref(),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+            "the turn ends with the refusal, not as a cancellation"
+        );
     }
 
     #[tokio::test]

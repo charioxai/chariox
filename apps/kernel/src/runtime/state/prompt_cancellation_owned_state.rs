@@ -27,10 +27,12 @@ impl PromptEnding {
 
 impl KernelRuntimeOwnedState {
     /// A workflow turn ends only once its step's outcome is durable. A person's Stop (a Cancelling
-    /// turn the kernel did not mark) stops the step. A failed delivery fails it with the
-    /// `delivery_failure` its caller ends the turn for. Every path that takes the turn off its
-    /// agent asks here first; on an error the exact prompt stays with its claim, so whichever
-    /// path runs next (a Stop, an abort, restart recovery) writes the same outcome.
+    /// turn the kernel did not mark) stops the step. A failed delivery fails it with the reason
+    /// stored with the kernel's mark, so a retried settlement or restart recovery fails it the
+    /// same way, or with the `delivery_failure` its caller ends the turn for. Every path that
+    /// takes the turn off its agent asks here first; on an error the exact prompt stays with its
+    /// claim, so whichever path runs next (a Stop, an abort, restart recovery) writes the same
+    /// outcome.
     pub(super) fn settle_workflow_step_before_ending_turn(
         &self,
         session_id: &str,
@@ -51,7 +53,7 @@ impl KernelRuntimeOwnedState {
         {
             return self.workflow_cancel_prompt(session_id, &prompt);
         }
-        let Some(reason) = delivery_failure else {
+        let Some(reason) = prompt.delivery_failure_reason().or(delivery_failure) else {
             return Ok(());
         };
         self.workflow_fail_provider_prompt_without_queue_advance(
@@ -558,6 +560,30 @@ impl KernelRuntimeOwnedState {
         provider_run_id: Option<&str>,
         ending: PromptEnding,
     ) {
+        // The kernel's failed-delivery mark ends its turn with that failure, as it failed the
+        // step, whichever path (a later Stop, restart recovery) finalizes it.
+        if let Some(reason) = prompt
+            .delivery_failure_reason()
+            .filter(|_| !matches!(ending, PromptEnding::HandedOff))
+        {
+            let provider = self
+                .agent_store
+                .get_agent(agent_id)
+                .map(|agent| agent.provider().to_string())
+                .unwrap_or_default();
+            let failure = crate::provider::TurnOutcome::classify(
+                crate::provider::adapter_key_for_provider(&provider),
+                &self.scrub_room_provider_diagnostic(session_id, reason.to_string()),
+            );
+            self.record_failed_prompt_settlement(
+                session_id,
+                agent_id,
+                prompt,
+                provider_run_id,
+                failure,
+            );
+            return;
+        }
         let (status, failure) = match ending {
             PromptEnding::Cancelled | PromptEnding::HandedOff => (
                 crate::git_observer::CompletedTurnSettlementStatus::Cancelled,

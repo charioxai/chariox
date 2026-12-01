@@ -292,6 +292,7 @@ impl KernelRuntimeOwnedState {
         let provider_run = self.provider_store.get_run(&finished.provider_run_id).ok();
         let mut _settlement_claim = None;
         let mut cancelled_first = false;
+        let diagnostic = format!("Provider prompt dispatch failed: {error}");
         if let Some(provider_run) = provider_run.as_ref() {
             match self.prepare_failed_prompt_resume_invalidation(
                 &finished.session_id,
@@ -299,6 +300,7 @@ impl KernelRuntimeOwnedState {
                 &finished.prompt_id,
                 provider_run,
                 &error,
+                &diagnostic,
             ) {
                 Ok(FailedPromptResumePreparation::NotRequired) => {}
                 Ok(FailedPromptResumePreparation::Cleared {
@@ -376,7 +378,6 @@ impl KernelRuntimeOwnedState {
                 self.provider_run_projection.update(outcome.into_run());
             }
         }
-        let diagnostic = format!("Provider prompt dispatch failed: {error}");
         if let Ok(run) = self
             .provider_store
             .record_terminal_diagnostic(&finished.provider_run_id, diagnostic.clone())
@@ -521,6 +522,7 @@ impl KernelRuntimeOwnedState {
         prompt_id: &str,
         provider_run: &crate::provider::RuntimeProviderRun,
         error: &DaemonError,
+        failure_reason: &str,
     ) -> Result<FailedPromptResumePreparation, DaemonError> {
         if crate::app::failed_provider_resume_state_replacement(provider_run, error).is_none() {
             return Ok(FailedPromptResumePreparation::NotRequired);
@@ -566,6 +568,7 @@ impl KernelRuntimeOwnedState {
                 active_prompt.status(),
                 crate::session::PromptStatus::Cancelling,
             ),
+            failure_reason,
         )?
         else {
             return Ok(FailedPromptResumePreparation::Superseded);
