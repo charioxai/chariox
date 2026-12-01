@@ -206,6 +206,9 @@ struct Inner {
     managed: ManagedWork,
     running: AtomicUsize,
     admission: LaunchAdmission,
+    /// Where the next list starts asking the other kernels of placed launches, so targets past
+    /// one list's asks get the first ones of the next.
+    placed_probe_start: AtomicUsize,
 }
 
 impl RoomExecService {
@@ -511,7 +514,7 @@ impl RoomExecService {
     pub async fn list_with_placed(&self, session_id: &str) -> Vec<ExecSummary> {
         use futures_util::StreamExt as _;
         let mut execs = self.list(session_id);
-        let unconfirmed = execs
+        let mut unconfirmed = execs
             .iter()
             .enumerate()
             .filter(|(_, exec)| matches!(exec.state, ExecState::Starting | ExecState::Running))
@@ -528,6 +531,14 @@ impl RoomExecService {
                 .then_some((row, placed))
             })
             .collect::<Vec<_>>();
+        if !unconfirmed.is_empty() {
+            let start = self
+                .inner
+                .placed_probe_start
+                .fetch_add(PLACED_STATE_ASKS, std::sync::atomic::Ordering::Relaxed);
+            let len = unconfirmed.len();
+            unconfirmed.rotate_left(start % len);
+        }
         let deadline = tokio::time::Instant::now() + PLACED_STATE_WAIT;
         let answers = futures_util::stream::iter(unconfirmed)
             .map(|(row, placed)| async move {
