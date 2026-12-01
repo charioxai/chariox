@@ -818,6 +818,41 @@ async fn a_jobs_bound_delivery_ends_with_the_run_that_started_it() {
     kernel.stop().await;
 }
 
+/// A `chariox` installed in a folder of its own and named by `CHARIOX_CLI_BIN`: a job names
+/// the access socket only beside an installed CLI, as the shell does. Dropping the guard
+/// removes the folder and restores the variable, also when the test fails. The caller holds
+/// the environment lock for the guard's whole life.
+struct InstalledCli {
+    _folder: crate::test_temp_dir::TestTempDir,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl InstalledCli {
+    fn install() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = crate::test_temp_dir::TestTempDir::new("job-cli");
+        let cli = folder.join("chariox");
+        std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let previous = std::env::var_os("CHARIOX_CLI_BIN");
+        std::env::set_var("CHARIOX_CLI_BIN", &cli);
+        Self {
+            _folder: folder,
+            previous,
+        }
+    }
+}
+
+impl Drop for InstalledCli {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
+            None => std::env::remove_var("CHARIOX_CLI_BIN"),
+        }
+    }
+}
+
 /// A job's outside-events client on the access socket the job names: once the test creates
 /// `granted` it follows the session named by its argument, prints that answer, starts a
 /// wait and prints the wait's answer and whether the kernel then closed the connection.
@@ -910,18 +945,8 @@ print("JOB_ENV_END", flush=True)
 /// holding the connection open.
 #[tokio::test]
 async fn a_jobs_pending_wait_is_told_its_subscription_ended_with_the_run() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // The job names the access socket only beside an installed `chariox`, as the shell does.
     let _environment = crate::env_lock::lock();
-    let folder = std::env::temp_dir().join(format!("job-wait-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let cli = folder.join("chariox");
-    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let previous = std::env::var_os("CHARIOX_CLI_BIN");
-    std::env::set_var("CHARIOX_CLI_BIN", &cli);
-
+    let _cli = InstalledCli::install();
     let kernel = AgentCliKernel::start();
     let socket = kernel.router.kernel_local_socket_path();
     timeout(Duration::from_secs(10), async {
@@ -988,11 +1013,6 @@ async fn a_jobs_pending_wait_is_told_its_subscription_ended_with_the_run() {
         "the job's subscription ended with the run"
     );
     kernel.stop().await;
-    match previous {
-        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
-        None => std::env::remove_var("CHARIOX_CLI_BIN"),
-    }
-    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// Row 614: every job is marked as one, so its CLI can say the job has no kernel
