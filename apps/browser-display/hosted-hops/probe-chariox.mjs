@@ -8,7 +8,7 @@ import { PhysicalPixels } from './native-observer.mjs';
 import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
-import { summarize } from './probe-cells.mjs';
+import { classifyCharioxCarrier, resolveTrialPlan, summarize } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -30,16 +30,21 @@ process.env.VIDHOPS_EVIDENCE_ROOT = evidenceDir;
 const dpr = Number(cfg.dpr ?? 1);
 const viewportW = Number(cfg.viewportWidth ?? 1920);
 const viewportH = Number(cfg.viewportHeight ?? 1080);
-const clickTrials = Number(cfg.clickTrials ?? 10);
-const typingTrials = Number(cfg.typingTrials ?? 20);
-const animTypingTrials = Number(cfg.animTypingTrials ?? 10);
-const navTrials = Number(cfg.navTrials ?? 4);
-const tabTrials = Number(cfg.tabTrials ?? 4);
-const scrollLatencyTrials = Number(cfg.scrollLatencyTrials ?? 8);
+const plan = resolveTrialPlan(cfg);
+const clickTrials = plan.C1_click;
+const typingTrials = plan.C2a_key_static;
+const animTypingTrials = plan.C2b_key_animated;
+const urlSuggestTrials = plan.C3a_url_suggest;
+const navTrials = plan.C3b_url_enter;
+const linkTrials = plan.C4_link_click;
+const tabTrials = plan.C5a_tab_switch;
+const tabLifecycleTrials = plan.C5b_tab_new;
+const historyTrials = plan.C6a_back;
+const scrollLatencyTrials = plan.C7a_scroll_first;
 const scrollSeconds = Number(cfg.scrollSeconds ?? 4);
-const dragTrials = Number(cfg.dragTrials ?? 5);
-const resizeTrials = Number(cfg.resizeTrials ?? 4);
-const hoverTrials = Number(cfg.hoverTrials ?? 8);
+const dragTrials = plan.C8_text_select;
+const resizeTrials = plan.C9_resize;
+const hoverTrials = plan.C10a_hover;
 
 const report = {
   arm: 'chariox',
@@ -61,7 +66,27 @@ const save = () => writeFile(path.join(evidenceDir, 'chariox-results.json'), JSO
 
 function observeScript() {
   const at = () => performance.timeOrigin + performance.now();
-  globalThis.__cxProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0, wsUrls: [], painted: 0, navigated: 0, rtts: [], navDiagnostics: [] };
+  globalThis.__cxProbe = {
+    inputs: [],
+    wsDownBytes: 0,
+    wsUpBytes: 0,
+    wsUrls: [],
+    wsSockets: [],
+    rtcDownBytes: 0,
+    rtcUpBytes: 0,
+    rtcOpenCount: 0,
+    rtcLabels: [],
+    painted: 0,
+    navigated: 0,
+    rtts: [],
+    navDiagnostics: [],
+  };
+  const byteLen = data => {
+    if (typeof data === 'string') return data.length;
+    if (data && typeof data.byteLength === 'number') return data.byteLength;
+    if (data && typeof data.size === 'number') return data.size;
+    return 0;
+  };
   document.addEventListener('chariox-browser-diagnostic', e => {
     const d = e?.detail;
     if (!d || !/^(?:navigation_|handover_)/.test(String(d.stage ?? ''))) return;
@@ -106,22 +131,71 @@ function observeScript() {
   globalThis.WebSocket = new Proxy(NativeWS, {
     construct(T, args) {
       const ws = Reflect.construct(T, args);
-      if (typeof args[0] === 'string' && globalThis.__cxProbe.wsUrls.length < 32) {
-        globalThis.__cxProbe.wsUrls.push(args[0]);
+      const url = typeof args[0] === 'string' ? args[0] : '';
+      const sock = { url, downBytes: 0, upBytes: 0 };
+      if (url && globalThis.__cxProbe.wsUrls.length < 32) {
+        globalThis.__cxProbe.wsUrls.push(url);
+      }
+      if (globalThis.__cxProbe.wsSockets.length < 32) {
+        globalThis.__cxProbe.wsSockets.push(sock);
       }
       const origSend = ws.send.bind(ws);
       ws.send = data => {
-        const len = typeof data === 'string' ? data.length : (data?.byteLength ?? data?.size ?? 0);
+        const len = byteLen(data);
         globalThis.__cxProbe.wsUpBytes += len;
+        sock.upBytes += len;
         return origSend(data);
       };
       ws.addEventListener('message', e => {
-        const len = typeof e.data === 'string' ? e.data.length : (e.data?.byteLength ?? e.data?.size ?? 0);
+        const len = byteLen(e.data);
         globalThis.__cxProbe.wsDownBytes += len;
+        sock.downBytes += len;
       });
       return ws;
     },
   });
+  const hookedChannels = new WeakSet();
+  const hookDataChannel = ch => {
+    if (!ch || hookedChannels.has(ch)) return ch;
+    hookedChannels.add(ch);
+    const label = typeof ch.label === 'string' ? ch.label : '';
+    if (label && globalThis.__cxProbe.rtcLabels.length < 32) globalThis.__cxProbe.rtcLabels.push(label);
+    let countedOpen = false;
+    const markOpen = () => {
+      if (countedOpen) return;
+      countedOpen = true;
+      globalThis.__cxProbe.rtcOpenCount++;
+    };
+    if (ch.readyState === 'open') markOpen();
+    ch.addEventListener('open', markOpen);
+    const origSend = ch.send.bind(ch);
+    ch.send = data => {
+      markOpen();
+      globalThis.__cxProbe.rtcUpBytes += byteLen(data);
+      return origSend(data);
+    };
+    ch.addEventListener('message', e => {
+      markOpen();
+      globalThis.__cxProbe.rtcDownBytes += byteLen(e.data);
+    });
+    return ch;
+  };
+  if (typeof globalThis.RTCPeerConnection === 'function') {
+    const NativePC = globalThis.RTCPeerConnection;
+    const origCreateDC = NativePC.prototype.createDataChannel;
+    if (typeof origCreateDC === 'function') {
+      NativePC.prototype.createDataChannel = function (...args) {
+        return hookDataChannel(origCreateDC.apply(this, args));
+      };
+    }
+    globalThis.RTCPeerConnection = new Proxy(NativePC, {
+      construct(T, args) {
+        const pc = Reflect.construct(T, args);
+        pc.addEventListener('datachannel', e => hookDataChannel(e.channel));
+        return pc;
+      },
+    });
+  }
   window.addEventListener('chariox:browser-painted', () => { globalThis.__cxProbe.painted++; }, true);
   window.addEventListener('chariox:browser-navigated', () => { globalThis.__cxProbe.navigated++; }, true);
 }
@@ -635,7 +709,7 @@ try {
       try {
         const addrBox = await addressInput.boundingBox();
         const addrRoi = { x: Math.round(addrBox.x + 4), y: Math.round(addrBox.y), width: Math.min(240, Math.round(addrBox.width - 8)), height: Math.min(120, Math.round(addrBox.height + 60)) };
-        for (let i = 0; i < 6; i++) {
+        for (let i = 0; i < urlSuggestTrials; i++) {
           await addressInput.click();
           await page.keyboard.press('Control+a');
           await page.keyboard.press('Backspace');
@@ -719,7 +793,7 @@ try {
           await fwdBtn.click();
           await page.waitForTimeout(1500);
 
-          for (let i = 0; i < 3; i++) {
+          for (let i = 0; i < historyTrials; i++) {
             await armPixels(headRoi, 'latency', { target_file: c6WikiTarget, threshold: 20, columns: 4 }, 'click');
             await backBtn.click();
             const bRes = await pixels.result();
@@ -737,7 +811,7 @@ try {
             await page.waitForTimeout(900);
           }
 
-          for (let i = 0; i < 3; i++) {
+          for (let i = 0; i < linkTrials; i++) {
             await backBtn.click();
             await waitForPageSettled('Web_browser', 10000, true).catch(() => {});
             let lb = null;
@@ -800,7 +874,7 @@ try {
           await page.waitForTimeout(500);
           await page.locator('.kernel-browser-tab[data-selected] .kernel-browser-tab-close').first().click();
           await page.waitForTimeout(900);
-          for (let i = 0; i < 3; i++) {
+          for (let i = 0; i < tabLifecycleTrials; i++) {
             await armPixels(headRoi, 'latency', { threshold: 30, columns: 8 }, 'click');
             await newTabBtn.click();
             const nRes = await pixels.result();
@@ -959,15 +1033,12 @@ try {
 
   report.cpu_total = cpuSpan(cpuStartAll, await cpu.sample());
   const pMetrics = await page.evaluate(() => globalThis.__cxProbe);
-  report.bytes = { ws_down: pMetrics.wsDownBytes, ws_up: pMetrics.wsUpBytes };
-  const wsUrls = Array.isArray(pMetrics.wsUrls) ? pMetrics.wsUrls : [];
-  const relayHost = cfg.relayOrigin ? new URL(cfg.relayOrigin).host : null;
-  const usedDirect = Number.isInteger(cfg.kernelPort)
-    ? wsUrls.some(u => u.includes(`127.0.0.1:${cfg.kernelPort}`) || u.includes(`localhost:${cfg.kernelPort}`))
-    : false;
-  const usedRelay = relayHost ? wsUrls.some(u => u.includes(relayHost)) : false;
-  report.ws_urls = wsUrls;
-  report.carrier = usedDirect ? 'direct' : usedRelay ? 'relay' : 'unknown';
+  const carrierInfo = classifyCharioxCarrier(pMetrics, { kernelPort: cfg.kernelPort, relayOrigin: cfg.relayOrigin });
+  report.bytes = carrierInfo.bytes;
+  report.ws_urls = Array.isArray(pMetrics.wsUrls) ? pMetrics.wsUrls : [];
+  report.rtc_labels = Array.isArray(pMetrics.rtcLabels) ? pMetrics.rtcLabels : [];
+  report.carrier = carrierInfo.carrier;
+  report.transport = carrierInfo.transport;
   report.expected_carrier = cfg.forceCarrier ?? (cfg.shaped ? 'relay' : 'direct');
   if (report.expected_carrier && report.carrier !== report.expected_carrier) {
     report.errors.push(`carrier_mismatch: expected=${report.expected_carrier} actual=${report.carrier}`);

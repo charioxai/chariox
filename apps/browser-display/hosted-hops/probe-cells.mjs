@@ -34,6 +34,82 @@ export const CELL_SPECS = [
   { id: 'C10b_anim_fps', name: 'Animated canvas 60fps playback', metric: 'fps', lowerIsBetter: false },
 ];
 
+export function resolveTrialPlan(cfg = {}) {
+  const nav = Number(cfg.navTrials ?? 3);
+  const tab = Number(cfg.tabTrials ?? 3);
+  return {
+    C1_click: Number(cfg.clickTrials ?? 10),
+    C2a_key_static: Number(cfg.typingTrials ?? 20),
+    C2b_key_animated: Number(cfg.animTypingTrials ?? 10),
+    C3a_url_suggest: Number(cfg.urlSuggestTrials ?? 6),
+    C3b_url_enter: nav,
+    C4_link_click: Number(cfg.linkTrials ?? nav),
+    C5a_tab_switch: tab,
+    C5b_tab_new: Number(cfg.tabLifecycleTrials ?? tab),
+    C5c_tab_close: Number(cfg.tabLifecycleTrials ?? tab),
+    C6a_back: Number(cfg.historyTrials ?? nav),
+    C6b_forward: Number(cfg.historyTrials ?? nav),
+    C7a_scroll_first: Number(cfg.scrollLatencyTrials ?? 8),
+    C7b_scroll_120_20_fps: 1,
+    C7c_scroll_120_60_fps: 1,
+    C7d_scroll_16_60_fps: 1,
+    C7e_scroll_fling_fps: 1,
+    C8_text_select: Number(cfg.dragTrials ?? 5),
+    C9_resize: Number(cfg.resizeTrials ?? 4),
+    C10a_hover: Number(cfg.hoverTrials ?? 8),
+    C10b_anim_fps: 1,
+  };
+}
+
+export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayOrigin = null } = {}) {
+  const wsSockets = Array.isArray(metrics.wsSockets) ? metrics.wsSockets : [];
+  const wsUrls = Array.isArray(metrics.wsUrls) ? metrics.wsUrls : wsSockets.map(s => s.url).filter(Boolean);
+  const relayHost = relayOrigin ? new URL(relayOrigin).host : null;
+  const isDirectWsUrl = u => Number.isInteger(kernelPort) && (u.includes(`127.0.0.1:${kernelPort}`) || u.includes(`localhost:${kernelPort}`));
+  const isRelayWsUrl = u => Boolean(relayHost && u.includes(relayHost));
+
+  const rtcDown = Number(metrics.rtcDownBytes ?? 0);
+  const rtcUp = Number(metrics.rtcUpBytes ?? 0);
+  const rtcOpen = Number(metrics.rtcOpenCount ?? 0);
+  const directWsDown = wsSockets.filter(s => isDirectWsUrl(s.url ?? '')).reduce((n, s) => n + Number(s.downBytes ?? 0), 0);
+  const directWsUp = wsSockets.filter(s => isDirectWsUrl(s.url ?? '')).reduce((n, s) => n + Number(s.upBytes ?? 0), 0);
+  const relayWsDown = wsSockets.filter(s => isRelayWsUrl(s.url ?? '')).reduce((n, s) => n + Number(s.downBytes ?? 0), 0);
+  const relayWsUp = wsSockets.filter(s => isRelayWsUrl(s.url ?? '')).reduce((n, s) => n + Number(s.upBytes ?? 0), 0);
+
+  const usedRtcDirect = rtcOpen > 0 && (rtcDown > 0 || rtcUp > 0);
+  const usedDirectWs = wsUrls.some(isDirectWsUrl) && (wsSockets.length === 0 || directWsDown > 0 || directWsUp > 0);
+  const usedRelayWs = wsUrls.some(isRelayWsUrl) && (wsSockets.length === 0 || relayWsDown > 0 || relayWsUp > 0);
+
+  const carrier = usedRtcDirect || usedDirectWs ? 'direct' : usedRelayWs ? 'relay' : 'unknown';
+  const activeDown = usedRtcDirect
+    ? rtcDown + directWsDown
+    : usedDirectWs
+      ? (wsSockets.length ? directWsDown : Number(metrics.wsDownBytes ?? 0))
+      : usedRelayWs
+        ? (wsSockets.length ? relayWsDown : Number(metrics.wsDownBytes ?? 0))
+        : Number(metrics.wsDownBytes ?? 0) + rtcDown;
+  const activeUp = usedRtcDirect
+    ? rtcUp + directWsUp
+    : usedDirectWs
+      ? (wsSockets.length ? directWsUp : Number(metrics.wsUpBytes ?? 0))
+      : usedRelayWs
+        ? (wsSockets.length ? relayWsUp : Number(metrics.wsUpBytes ?? 0))
+        : Number(metrics.wsUpBytes ?? 0) + rtcUp;
+
+  return {
+    carrier,
+    transport: usedRtcDirect ? 'webrtc-datachannel' : usedDirectWs ? 'direct-ws' : usedRelayWs ? 'relay-ws' : 'unknown',
+    bytes: {
+      ws_down: Number(metrics.wsDownBytes ?? 0),
+      ws_up: Number(metrics.wsUpBytes ?? 0),
+      rtc_down: rtcDown,
+      rtc_up: rtcUp,
+      active_down: activeDown,
+      active_up: activeUp,
+    },
+  };
+}
+
 export function percentile(values, p) {
   const clean = values.filter(Number.isFinite).slice().sort((a, b) => a - b);
   if (!clean.length) return null;

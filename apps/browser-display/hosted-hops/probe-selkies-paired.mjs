@@ -10,7 +10,7 @@ import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
 import { visibleSourcePage } from './probe-config.mjs';
-import { summarize } from './probe-cells.mjs';
+import { resolveTrialPlan, summarize } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -36,16 +36,21 @@ const viewportH = Number(cfg.viewportHeight ?? 1080);
 const sourceW = Number(cfg.sourceWidth ?? viewportW);
 const sourceH = Number(cfg.sourceHeight ?? viewportH);
 const chromeToolbarH = Number(cfg.chromeToolbarHeight ?? 87);
-const clickTrials = Number(cfg.clickTrials ?? 10);
-const typingTrials = Number(cfg.typingTrials ?? 20);
-const animTypingTrials = Number(cfg.animTypingTrials ?? 10);
-const navTrials = Number(cfg.navTrials ?? 4);
-const tabTrials = Number(cfg.tabTrials ?? 4);
-const scrollLatencyTrials = Number(cfg.scrollLatencyTrials ?? 8);
+const plan = resolveTrialPlan(cfg);
+const clickTrials = plan.C1_click;
+const typingTrials = plan.C2a_key_static;
+const animTypingTrials = plan.C2b_key_animated;
+const urlSuggestTrials = plan.C3a_url_suggest;
+const navTrials = plan.C3b_url_enter;
+const linkTrials = plan.C4_link_click;
+const tabTrials = plan.C5a_tab_switch;
+const tabLifecycleTrials = plan.C5b_tab_new;
+const historyTrials = plan.C6a_back;
+const scrollLatencyTrials = plan.C7a_scroll_first;
 const scrollSeconds = Number(cfg.scrollSeconds ?? 4);
-const dragTrials = Number(cfg.dragTrials ?? 5);
-const resizeTrials = Number(cfg.resizeTrials ?? 4);
-const hoverTrials = Number(cfg.hoverTrials ?? 8);
+const dragTrials = plan.C8_text_select;
+const resizeTrials = plan.C9_resize;
+const hoverTrials = plan.C10a_hover;
 
 const report = {
   arm: 'selkies',
@@ -559,7 +564,7 @@ try {
       try {
         const surf = await surface().boundingBox();
         const omniRoi = { x: Math.round(surf.x + 140), y: Math.round(surf.y + 42), width: 320, height: 140 };
-        for (let i = 0; i < 6; i++) {
+        for (let i = 0; i < urlSuggestTrials; i++) {
           await focusSurface();
           await page.keyboard.press('Control+l');
           await page.waitForTimeout(250);
@@ -636,7 +641,7 @@ try {
           await page.keyboard.press('Alt+ArrowRight');
           await page.waitForTimeout(1500);
 
-          for (let i = 0; i < 3; i++) {
+          for (let i = 0; i < historyTrials; i++) {
             await armPixels(headRoi, 'latency', { target_file: c6WikiTarget, threshold: 20, columns: 4 }, 'key');
             await page.keyboard.press('Alt+ArrowLeft');
             const bRes = await pixels.result();
@@ -652,7 +657,7 @@ try {
             await page.waitForTimeout(900);
           }
 
-          for (let i = 0; i < 3; i++) {
+          for (let i = 0; i < linkTrials; i++) {
             await page.keyboard.press('Alt+ArrowLeft');
             await page.waitForTimeout(1200);
             let lb = null;
@@ -715,7 +720,7 @@ try {
           await page.waitForTimeout(400);
           await page.keyboard.press('Control+w');
           await page.waitForTimeout(800);
-          for (let i = 0; i < 3; i++) {
+          for (let i = 0; i < tabLifecycleTrials; i++) {
             await armPixels(headRoi, 'latency', { threshold: 30, columns: 8 }, 'key');
             await page.keyboard.press('Control+t');
             const nRes = await pixels.result();

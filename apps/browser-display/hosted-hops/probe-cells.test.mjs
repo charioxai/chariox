@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareCell, CELL_SPECS } from './probe-cells.mjs';
+import { compareCell, CELL_SPECS, classifyCharioxCarrier, resolveTrialPlan } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -58,4 +58,66 @@ test('compareCell marks complete paired runs PASS when <= 0.90x P50 and P95', ()
   });
   assert.equal(row.status, 'PASS');
   assert.equal(row.complete_pairs, 2);
+});
+
+test('resolveTrialPlan aligns default probe counts with compareCell completeness', () => {
+  const plan = resolveTrialPlan({});
+  assert.equal(plan.C3a_url_suggest, 6);
+  assert.equal(plan.C4_link_click, 3);
+  assert.equal(plan.C5b_tab_new, 3);
+  assert.equal(plan.C5c_tab_close, 3);
+  assert.equal(plan.C6a_back, 3);
+  assert.equal(plan.C6b_forward, 3);
+
+  const armChecks = {
+    expectedRuns: 1,
+    minPairedRuns: 1,
+    expectedCarrier: 'direct',
+    charioxRuns: [{ exitCode: 0, status: 'OK', carrier: 'direct' }],
+    selkiesRuns: [{ exitCode: 0, status: 'OK' }],
+  };
+  for (const spec of CELL_SPECS) {
+    const n = plan[spec.id];
+    const cSamples = Array.from({ length: n }, () => (spec.lowerIsBetter ? 50 : 60));
+    const sSamples = Array.from({ length: n }, () => (spec.lowerIsBetter ? 200 : 50));
+    const row = compareCell(spec, [cSamples], [sSamples], { ...armChecks, expectedTrialsPerRun: n });
+    assert.equal(row.status, 'PASS', `${spec.id} should pass with default plan count ${n}`);
+  }
+  const c3a = CELL_SPECS.find(c => c.id === 'C3a_url_suggest');
+  const lost = compareCell(c3a, [[15, 16, 17, 18]], [[170, 175, 180, 185, 190, 195]], {
+    ...armChecks,
+    expectedTrialsPerRun: plan.C3a_url_suggest,
+  });
+  assert.equal(lost.status, 'INCOMPLETE');
+  assert.equal(lost.chariox.failed_trials, 2);
+});
+
+test('classifyCharioxCarrier detects WebRTC direct data channel alongside relay grant WebSocket and counts direct bytes', () => {
+  const direct = classifyCharioxCarrier({
+    wsUrls: ['wss://127.0.0.1:4444/relay'],
+    wsSockets: [{ url: 'wss://127.0.0.1:4444/relay', downBytes: 4200, upBytes: 1800 }],
+    wsDownBytes: 4200,
+    wsUpBytes: 1800,
+    rtcOpenCount: 1,
+    rtcDownBytes: 18_500_000,
+    rtcUpBytes: 950_000,
+  }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444' });
+  assert.equal(direct.carrier, 'direct');
+  assert.equal(direct.transport, 'webrtc-datachannel');
+  assert.equal(direct.bytes.active_down, 18_500_000);
+  assert.equal(direct.bytes.active_up, 950_000);
+
+  const relay = classifyCharioxCarrier({
+    wsUrls: ['wss://127.0.0.1:4444/relay'],
+    wsSockets: [{ url: 'wss://127.0.0.1:4444/relay', downBytes: 25_000_000, upBytes: 4_000_000 }],
+    wsDownBytes: 25_000_000,
+    wsUpBytes: 4_000_000,
+    rtcOpenCount: 0,
+    rtcDownBytes: 0,
+    rtcUpBytes: 0,
+  }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444' });
+  assert.equal(relay.carrier, 'relay');
+  assert.equal(relay.transport, 'relay-ws');
+  assert.equal(relay.bytes.active_down, 25_000_000);
+  assert.equal(relay.bytes.active_up, 4_000_000);
 });

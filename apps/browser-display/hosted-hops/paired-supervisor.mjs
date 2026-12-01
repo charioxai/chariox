@@ -16,6 +16,7 @@ import {
   generateLocalhostCert,
   percentile,
   renderGapTable,
+  resolveTrialPlan,
   startFixtureServer,
   startTlsProxy,
 } from './probe-cells.mjs';
@@ -40,6 +41,23 @@ const oneWayDelayMs = Number(suite.oneWayDelayMs ?? 30);
 const uplinkMbps = Number(suite.uplinkMbps ?? 8);
 const gpu = Boolean(suite.gpu);
 const label = suite.label ?? `1080p-dpr${dpr}-${gpu ? 'gpu' : 'sw'}-${shaped ? 'hosted' : 'direct'}`;
+const trialPlan = resolveTrialPlan(suite);
+const trialConfig = {
+  clickTrials: trialPlan.C1_click,
+  typingTrials: trialPlan.C2a_key_static,
+  animTypingTrials: trialPlan.C2b_key_animated,
+  urlSuggestTrials: trialPlan.C3a_url_suggest,
+  navTrials: trialPlan.C3b_url_enter,
+  linkTrials: trialPlan.C4_link_click,
+  tabTrials: trialPlan.C5a_tab_switch,
+  tabLifecycleTrials: trialPlan.C5b_tab_new,
+  historyTrials: trialPlan.C6a_back,
+  scrollLatencyTrials: trialPlan.C7a_scroll_first,
+  scrollSeconds: suite.scrollSeconds ?? 4,
+  dragTrials: trialPlan.C8_text_select,
+  resizeTrials: trialPlan.C9_resize,
+  hoverTrials: trialPlan.C10a_hover,
+};
 
 await mkdir(evidenceRoot, { recursive: true });
 
@@ -263,16 +281,7 @@ async function runCharioxArm(runIndex, runDir) {
         { pid: kernelChild.pid, role: 'pipeline' },
         { pid: relayChild.pid, role: 'pipeline' },
       ],
-      clickTrials: suite.clickTrials ?? 10,
-      typingTrials: suite.typingTrials ?? 20,
-      animTypingTrials: suite.animTypingTrials ?? 10,
-      navTrials: suite.navTrials ?? 4,
-      tabTrials: suite.tabTrials ?? 4,
-      scrollLatencyTrials: suite.scrollLatencyTrials ?? 8,
-      scrollSeconds: suite.scrollSeconds ?? 4,
-      dragTrials: suite.dragTrials ?? 5,
-      resizeTrials: suite.resizeTrials ?? 4,
-      hoverTrials: suite.hoverTrials ?? 8,
+      ...trialConfig,
     }, null, 2));
 
     const code = await runNodeScript(
@@ -403,16 +412,7 @@ async function runSelkiesArm(runIndex, runDir, { resizeMode = false } = {}) {
         { pid: selkiesChild.pid, role: 'pipeline' },
         { pid: chromeChild.pid, role: 'source' },
       ],
-      clickTrials: suite.clickTrials ?? 10,
-      typingTrials: suite.typingTrials ?? 20,
-      animTypingTrials: suite.animTypingTrials ?? 10,
-      navTrials: suite.navTrials ?? 4,
-      tabTrials: suite.tabTrials ?? 4,
-      scrollLatencyTrials: suite.scrollLatencyTrials ?? 8,
-      scrollSeconds: suite.scrollSeconds ?? 4,
-      dragTrials: suite.dragTrials ?? 5,
-      resizeTrials: suite.resizeTrials ?? 4,
-      hoverTrials: suite.hoverTrials ?? 8,
+      ...trialConfig,
       skipResize: !resizeMode,
       onlyResize: resizeMode,
     }, null, 2));
@@ -493,28 +493,7 @@ try {
   }
 
   const expectedCarrier = shaped ? 'relay' : (suite.forceCarrier ?? 'direct');
-  const expectedTrials = {
-    C1_click: suite.clickTrials ?? 10,
-    C2a_key_static: suite.typingTrials ?? 20,
-    C2b_key_animated: suite.animTypingTrials ?? 10,
-    C3a_url_suggest: suite.navTrials ?? 4,
-    C3b_url_enter: suite.navTrials ?? 4,
-    C4_link_click: suite.navTrials ?? 4,
-    C5a_tab_switch: suite.tabTrials ?? 4,
-    C5b_tab_new: suite.tabTrials ?? 4,
-    C5c_tab_close: suite.tabTrials ?? 4,
-    C6a_back: suite.navTrials ?? 4,
-    C6b_forward: suite.navTrials ?? 4,
-    C7a_scroll_first: suite.scrollLatencyTrials ?? 8,
-    C7b_scroll_120_20_fps: 1,
-    C7c_scroll_120_60_fps: 1,
-    C7d_scroll_16_60_fps: 1,
-    C7e_scroll_fling_fps: 1,
-    C8_text_select: suite.dragTrials ?? 5,
-    C9_resize: suite.resizeTrials ?? 4,
-    C10a_hover: suite.hoverTrials ?? 8,
-    C10b_anim_fps: 1,
-  };
+  const expectedTrials = trialPlan;
   const armChecks = {
     expectedRuns: runs,
     minPairedRuns: suite.minPairedRuns ?? runs,
@@ -533,8 +512,8 @@ try {
   const mean = arr => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
   const cCpu = mean(charioxResults.map(r => r.cpu_total?.source_plus_pipeline_cores).filter(Number.isFinite));
   const sCpu = mean(selkiesResults.map(r => r.cpu_total?.source_plus_pipeline_cores).filter(Number.isFinite));
-  const cDownMb = mean(charioxResults.map(r => (r.network?.downBytes ?? r.bytes?.ws_down ?? 0) / 1e6).filter(Number.isFinite));
-  const cUpMb = mean(charioxResults.map(r => (r.network?.upBytes ?? r.bytes?.ws_up ?? 0) / 1e6).filter(Number.isFinite));
+  const cDownMb = mean(charioxResults.map(r => (r.network?.downBytes ?? r.bytes?.active_down ?? ((r.bytes?.ws_down ?? 0) + (r.bytes?.rtc_down ?? 0))) / 1e6).filter(Number.isFinite));
+  const cUpMb = mean(charioxResults.map(r => (r.network?.upBytes ?? r.bytes?.active_up ?? ((r.bytes?.ws_up ?? 0) + (r.bytes?.rtc_up ?? 0))) / 1e6).filter(Number.isFinite));
   const sDownMb = mean(selkiesResults.map(r => (r.network?.downBytes ?? r.bytes?.ws_down ?? 0) / 1e6).filter(Number.isFinite));
   const sUpMb = mean(selkiesResults.map(r => (r.network?.upBytes ?? r.bytes?.ws_up ?? 0) / 1e6).filter(Number.isFinite));
 
