@@ -541,6 +541,22 @@ pub(crate) fn current_chariox_encrypted_vault_generation(path: impl AsRef<Path>)
         .map(|vault| vault.generation)
 }
 
+/// Returns whether a single-use guard's specific claim (`claim_generation`) is still active under
+/// the Vault unlock mutex (even if another overlapping operation installed a newer generation).
+pub(crate) fn chariox_vault_single_use_claim_active(
+    path: impl AsRef<Path>,
+    claim_generation: u64,
+) -> bool {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
+    let now_ms = crate::session::unix_epoch_ms();
+    let Ok(unlocked) = unlocked_vaults().lock() else {
+        return false;
+    };
+    unlocked.get(&path).is_some_and(|vault| {
+        !vault.is_expired(now_ms) && vault.active_claims.contains_key(&claim_generation)
+    })
+}
+
 /// Releases a single-use guard's claim (`expected_generation`) and relocks the Vault ONLY when
 /// no other active single-use claim or unclaimed/non-single-use lease remains, ensuring neither
 /// a superseded guard nor a faster overlapping single-use operation can lock an active reader.

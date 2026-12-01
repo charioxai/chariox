@@ -138,10 +138,19 @@ impl VaultUnlockGuard {
     }
 
     /// No guard keeps the vault open: a lease can expire, another operation's guard can lock it,
-    /// or the owner can lock and reopen under a stricter lease (e.g. single-use). Revalidate the
-    /// exact observed generation before reusing a carry hold.
+    /// or the owner can lock and reopen under a stricter lease (e.g. single-use).
+    /// - Single-use carry guards check under the Vault mutex whether their specific claim is still
+    ///   active (so an overlapping export's newer generation does not invalidate a live hold).
+    /// - Timed/persistent observations require exact generation equality so replacement unlocks
+    ///   always re-enter acquisition.
     pub(crate) fn still_unlocked(&self) -> bool {
         self.path.as_ref().is_none_or(|path| {
+            if let Some(claim_generation) = self.lock_on_drop_generation {
+                return crate::secret::chariox_vault_single_use_claim_active(
+                    path,
+                    claim_generation,
+                );
+            }
             crate::secret::chariox_encrypted_vault_status(path).is_ok_and(|status| status.unlocked)
                 && self.observed_generation.is_some_and(|expected| {
                     crate::secret::current_chariox_encrypted_vault_generation(path) == Some(expected)

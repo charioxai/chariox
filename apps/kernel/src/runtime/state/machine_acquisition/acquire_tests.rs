@@ -1604,3 +1604,155 @@ async fn overlapping_same_agent_exports_keep_distinct_claims_and_do_not_relock_a
             .unlocked
     );
 }
+
+#[tokio::test]
+async fn preflight_single_use_carry_hold_is_honored_after_second_export_finishes_first() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    let config = state.owned.config_projection.snapshot();
+    let profile_id = state
+        .provider_account_profile_registry()
+        .list(crate::session::DEFAULT_LOCAL_USER_ID, Some("claude"))
+        .expect("list owner claude profiles")
+        .into_iter()
+        .next()
+        .expect("vaulted claude profile")
+        .profile_id;
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let room_id = runs[0].session_id().to_string();
+    let agent_id = runs[0].agent_instance_id().unwrap().to_string();
+    let grant = state.insert_access_grant_for_test(&room_id);
+    let router = state.job_router.as_ref().unwrap();
+
+    // 1. Launch A acquires with a single-use unlock (stored as a live carry hold), and Launch B
+    // from the same agent preflights while Launch A's carry hold keeps the Vault open.
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::SingleUse,
+    )
+    .expect("single-use unlock for launch A");
+
+    let req_a = rent("req-carry-honor-a", Some("small"), Some("south"));
+    let mut cmd_a = rental_command(&req_a, Some(&grant));
+    cmd_a.session_id = Some(room_id.clone());
+    cmd_a.agent_id = Some(agent_id.clone());
+    let crate::local::LocalDaemonResponse::MachineAcquisition { result: rented_a } =
+        crate::runtime::control_plane::execute_acquire(
+            &config,
+            &state,
+            &cmd_a,
+            router.kernel_gateway(),
+            &req_a,
+        )
+        .await
+        .expect("launch A acquire succeeds")
+    else {
+        panic!("expected MachineAcquisition response for launch A");
+    };
+    let alloc_a = allocation_ref(&rented_a);
+    let binding_a = state
+        .agent_install_binding(&alloc_a)
+        .expect("launch A bound");
+
+    let req_b = rent("req-carry-honor-b", Some("small"), Some("south"));
+    let mut cmd_b = rental_command(&req_b, Some(&grant));
+    cmd_b.session_id = Some(room_id.clone());
+    cmd_b.agent_id = Some(agent_id.clone());
+    let crate::local::LocalDaemonResponse::MachineAcquisition { result: rented_b } =
+        crate::runtime::control_plane::execute_acquire(
+            &config,
+            &state,
+            &cmd_b,
+            router.kernel_gateway(),
+            &req_b,
+        )
+        .await
+        .expect("launch B preflight passes while launch A holds Vault open")
+    else {
+        panic!("expected MachineAcquisition response for launch B");
+    };
+    let alloc_b = allocation_ref(&rented_b);
+    let binding_b = state
+        .agent_install_binding(&alloc_b)
+        .expect("launch B bound");
+
+    // 2. Launch B reaches export FIRST while Launch A is still waiting on its preflight carry hold:
+    // Launch B asks for its own unlock, reads credentials, and drops its guard.
+    let state_b = state.clone();
+    let session_b = binding_b.context.session_id.clone();
+    let launch_b = binding_b.context.launch_id.clone();
+    let export_b_task = tokio::spawn(async move {
+        state_b
+            .vault_for_login_export(session_b.as_deref(), launch_b.as_deref())
+            .await
+    });
+    let card_b = wait_for_vault_unlock_card(&state, &room_id, &agent_id).await;
+    state
+        .resolve_terminal_runtime_interaction(
+            &room_id,
+            card_b.id(),
+            "unlock_once",
+            Some(&vault_pass),
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+        )
+        .await
+        .expect("resolve launch B unlock card while launch A carry hold is live");
+    let guard_b = export_b_task
+        .await
+        .unwrap()
+        .expect("launch B receives its own single-use guard");
+    assert!(guard_b.locks_on_drop());
+    assert!(
+        crate::provider::resolve_provider_account_credentials(
+            &config,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile_id,
+        )
+        .is_ok()
+    );
+    drop(guard_b);
+
+    // 3. Vault stays open for Launch A's live preflight carry hold; when Launch A reaches export
+    // AFTER Launch B finished, it uses its held unlock immediately with NO second Room unlock card.
+    assert!(
+        crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault stays open for launch A carry hold")
+            .unlocked
+    );
+    let guard_a = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.vault_for_login_export(
+            binding_a.context.session_id.as_deref(),
+            binding_a.context.launch_id.as_deref(),
+        ),
+    )
+    .await
+    .expect("launch A must reuse its live preflight carry hold without waiting on a second card")
+    .expect("launch A receives its held single-use guard");
+    assert!(guard_a.locks_on_drop());
+    assert!(
+        crate::provider::resolve_provider_account_credentials(
+            &config,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile_id,
+        )
+        .is_ok(),
+        "launch A reads its credentials cleanly using its original preflight hold"
+    );
+    drop(guard_a);
+
+    // 4. Once Launch A finishes, all active claims are gone and the Vault relocks.
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault relocks once launch A drops its held guard")
+            .unlocked
+    );
+}
