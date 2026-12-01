@@ -340,6 +340,37 @@ impl OwnedProcessSignals {
         Ok(true)
     }
 
+    /// Kills each process group holding one of `members`, when every process in
+    /// it is owned: a member the deadline sweep could not pin still ends, in its
+    /// leader's group, a terminal's foreground job or a session of its own.
+    /// True when a group was signalled.
+    #[cfg(target_os = "linux")]
+    fn kill_groups_of(
+        &mut self,
+        members: &std::collections::BTreeSet<u32>,
+        rows: &[ProcessIdentity],
+    ) -> bool {
+        self.refresh_from(rows);
+        let groups: std::collections::BTreeSet<u32> = rows
+            .iter()
+            .filter(|row| members.contains(&row.pid) && self.matches(row))
+            .map(|row| row.group)
+            .collect();
+        let mut killed = false;
+        for group in groups {
+            if group <= 1
+                || group > i32::MAX as u32
+                || rows
+                    .iter()
+                    .any(|row| row.group == group && !self.matches(row))
+            {
+                continue;
+            }
+            killed |= send_signal(-(group as i32), Signal::Kill).is_ok();
+        }
+        killed
+    }
+
     pub(crate) fn kill_group(&mut self) -> io::Result<bool> {
         self.group_with(&snapshot()?, send_signal)
     }
@@ -538,7 +569,7 @@ impl OwnedProcessSignals {
             if let Some(handle) = pin_process(row)? {
                 // Publish each verified handle immediately. A subsequent pin
                 // failure must retain both old and newly acquired ownership.
-                handles.0.insert(row.pid, handle);
+                handles.0.insert(row.pid, std::sync::Arc::new(handle));
             }
         }
         for (pid, start) in &self.owned {
@@ -684,87 +715,77 @@ impl OwnedProcessSignals {
     }
 }
 
+/// Verified handles, shared with the stop deadline's record without a new descriptor.
 #[cfg(target_os = "linux")]
-#[derive(Default)]
-pub(crate) struct OwnedProcessHandles(BTreeMap<u32, std::os::fd::OwnedFd>);
+#[derive(Clone, Default)]
+pub(crate) struct OwnedProcessHandles(BTreeMap<u32, std::sync::Arc<std::os::fd::OwnedFd>>);
 
-/// The deadline sweep's hold on one recorded provider session.
+/// The deadline sweep's hold on one recorded provider session. It keeps no
+/// descriptor of its own: the kernel may be short of them when the deadline
+/// comes, so each member is pinned only to send it one signal.
 #[cfg(target_os = "linux")]
-struct SweptSession<H> {
+struct SweptSession {
     signals: OwnedProcessSignals,
-    frozen: BTreeMap<u32, H>,
-    unpinned: bool,
+    /// Handles the session's owner already holds; they need no new descriptor.
+    held: OwnedProcessHandles,
+    frozen: std::collections::BTreeSet<u32>,
+    unpinned: std::collections::BTreeSet<u32>,
 }
 
 /// Ends what each witness still owns, for the stop's deadline exit; it does not
 /// wait or reap. One host-wide census per round serves every witness. Each
-/// member found is pinned once by its witnessed birth and frozen, and every
-/// pinned member is then killed through that same handle. A frozen member
-/// cannot fork, so a round finds new members only where one forked before it
-/// froze; discovery ends with the first round that finds none. A member that
-/// could not be pinned (no descriptor left) still ends with its group.
+/// member found is frozen through its held handle or one pinned by its
+/// witnessed birth, and every frozen member is then killed the same way. A
+/// frozen member cannot fork, so a round finds new members only where one
+/// forked before it froze; discovery ends with the first round that finds none.
+/// A member that could not be pinned (no descriptor left) still ends with its
+/// process group, whichever group that is, when the whole group is owned.
 /// Returns how many witnesses still had a live process.
 #[cfg(target_os = "linux")]
-pub(crate) fn end_witnessed(witnesses: Vec<ProcessWitness>) -> usize {
+pub(crate) fn end_witnessed(owners: Vec<(ProcessWitness, OwnedProcessHandles)>) -> usize {
     use std::os::fd::AsRawFd;
-    let sessions = sweep_witnessed(witnesses, snapshot, pin_process, |handle, signal| {
-        let signal = match signal {
-            Signal::Stop => libc::SIGSTOP,
-            Signal::Kill => libc::SIGKILL,
-        };
-        send_handle_signal(handle.as_raw_fd(), signal)
-    });
-    let mut rows = None;
-    let mut ended = 0;
-    for mut session in sessions {
-        let mut live = !session.frozen.is_empty();
-        if session.unpinned {
-            let rows = rows.get_or_insert_with(|| snapshot().unwrap_or_default());
-            live |= session
-                .signals
-                .group_with(rows, send_signal)
-                .unwrap_or(false);
-        }
-        ended += usize::from(live);
-    }
-    ended
-}
-
-#[cfg(target_os = "linux")]
-fn sweep_witnessed<H>(
-    witnesses: Vec<ProcessWitness>,
-    mut inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
-    mut pin: impl FnMut(&ProcessIdentity) -> io::Result<Option<H>>,
-    mut send: impl FnMut(&H, Signal) -> io::Result<()>,
-) -> Vec<SweptSession<H>> {
-    let mut sessions: Vec<_> = witnesses
+    // The deadline exit has nothing left to try when a signal is refused.
+    let send = |handle: std::os::fd::RawFd, signal| {
+        let _ = send_handle_signal(handle, signal);
+    };
+    let mut sessions: Vec<_> = owners
         .into_iter()
-        .map(|witness| SweptSession {
+        .map(|(witness, held)| SweptSession {
             signals: witness.into_signals(),
-            frozen: BTreeMap::new(),
-            unpinned: false,
+            held,
+            frozen: Default::default(),
+            unpinned: Default::default(),
         })
         .collect();
+    for session in &mut sessions {
+        for (pid, handle) in &session.held.0 {
+            if !handle_exited(handle) {
+                send(handle.as_raw_fd(), libc::SIGSTOP);
+                session.frozen.insert(*pid);
+            }
+        }
+    }
     // An unreadable census ends discovery; what is frozen by then is still killed.
-    while let Ok(rows) = inspect() {
-        let by_pid: BTreeMap<u32, &ProcessIdentity> =
-            rows.iter().map(|row| (row.pid, row)).collect();
+    while let Ok(rows) = snapshot() {
         let mut found = false;
         for session in &mut sessions {
             session.signals.refresh_from(&rows);
             // Parents first: a frozen parent forks no further member.
             for pid in session.signals.parents_first(&rows) {
-                if session.frozen.contains_key(&pid) {
+                if session.frozen.contains(&pid) {
                     continue;
                 }
-                match pin(by_pid[&pid]) {
+                match pin_birth(pid, &session.signals.owned[&pid]) {
                     Ok(Some(handle)) => {
-                        let _ = send(&handle, Signal::Stop);
-                        session.frozen.insert(pid, handle);
+                        send(handle.as_raw_fd(), libc::SIGSTOP);
+                        session.frozen.insert(pid);
+                        session.unpinned.remove(&pid);
                         found = true;
                     }
                     Ok(None) => {}
-                    Err(_) => session.unpinned = true,
+                    Err(_) => {
+                        session.unpinned.insert(pid);
+                    }
                 }
             }
         }
@@ -772,12 +793,32 @@ fn sweep_witnessed<H>(
             break;
         }
     }
-    for session in &sessions {
-        for handle in session.frozen.values() {
-            let _ = send(handle, Signal::Kill);
+    for session in &mut sessions {
+        for pid in &session.frozen {
+            if let Some(handle) = session.held.0.get(pid) {
+                send(handle.as_raw_fd(), libc::SIGKILL);
+                continue;
+            }
+            match pin_birth(*pid, &session.signals.owned[pid]) {
+                Ok(Some(handle)) => send(handle.as_raw_fd(), libc::SIGKILL),
+                Ok(None) => {}
+                Err(_) => {
+                    session.unpinned.insert(*pid);
+                }
+            }
         }
     }
-    sessions
+    let mut rows = None;
+    let mut ended = 0;
+    for mut session in sessions {
+        let mut live = !session.frozen.is_empty();
+        if !session.unpinned.is_empty() {
+            let rows = rows.get_or_insert_with(|| snapshot().unwrap_or_default());
+            live |= session.signals.kill_groups_of(&session.unpinned, rows);
+        }
+        ended += usize::from(live);
+    }
+    ended
 }
 
 #[cfg(target_os = "linux")]
@@ -794,25 +835,33 @@ impl OwnedProcessHandles {
     }
 
     pub(crate) fn all_exited(&self) -> bool {
-        use std::os::fd::AsRawFd;
-        self.0.values().all(|handle| {
-            let mut fd = libc::pollfd {
-                fd: handle.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            unsafe { libc::poll(&mut fd, 1, 0) == 1 }
-        })
+        self.0.values().all(|handle| handle_exited(handle))
     }
 }
 
 #[cfg(target_os = "linux")]
+fn handle_exited(handle: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: handle.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut fd, 1, 0) == 1 }
+}
+
+#[cfg(target_os = "linux")]
 fn pin_process(row: &ProcessIdentity) -> io::Result<Option<std::os::fd::OwnedFd>> {
+    pin_birth(row.pid, &row.start)
+}
+
+#[cfg(target_os = "linux")]
+fn pin_birth(pid: u32, start: &str) -> io::Result<Option<std::os::fd::OwnedFd>> {
     use std::os::fd::FromRawFd;
-    if row.pid <= 1 || row.pid > i32::MAX as u32 || row.start.is_empty() {
+    if pid <= 1 || pid > i32::MAX as u32 || start.is_empty() {
         return Err(io::Error::other("invalid process birth witness"));
     }
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, row.pid, 0) };
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
         let error = io::Error::last_os_error();
         return if error.raw_os_error() == Some(libc::ESRCH) {
@@ -824,7 +873,7 @@ fn pin_process(row: &ProcessIdentity) -> io::Result<Option<std::os::fd::OwnedFd>
     let handle = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
     // Match the birth after opening. The verified handle keeps this target
     // stable if it exits and its numeric PID is reused before signal delivery.
-    if witnessed_exit(&row.start, witnessed_row(row.pid)?)? {
+    if witnessed_exit(start, witnessed_row(pid)?)? {
         return Ok(None);
     }
     Ok(Some(handle))

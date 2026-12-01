@@ -79,8 +79,14 @@ pub(crate) fn kernel_stopping() -> DaemonError {
     }
 }
 
-fn records() -> &'static Mutex<BTreeMap<u64, ProcessWitness>> {
-    static RECORDS: OnceLock<Mutex<BTreeMap<u64, ProcessWitness>>> = OnceLock::new();
+/// Handles the owner pinned, signalled at the deadline with no new descriptor.
+#[cfg(target_os = "linux")]
+type Held = crate::runtime::owned_process_signals::OwnedProcessHandles;
+#[cfg(not(target_os = "linux"))]
+type Held = ();
+
+fn records() -> &'static Mutex<BTreeMap<u64, (ProcessWitness, Held)>> {
+    static RECORDS: OnceLock<Mutex<BTreeMap<u64, (ProcessWitness, Held)>>> = OnceLock::new();
     RECORDS.get_or_init(Default::default)
 }
 
@@ -89,14 +95,16 @@ pub(crate) struct ProviderExitGroup(u64);
 
 impl ProviderExitGroup {
     /// A launcher's helpers can outlive it: once it is reaped, only the births
-    /// its owner witnessed still name them.
-    pub(crate) fn update(&self, witness: ProcessWitness) {
+    /// its owner witnessed still name them. `held` are the owner's verified
+    /// handles on them, usable when the kernel has no descriptor left.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn update(&self, witness: ProcessWitness, held: &Held) {
         if let Some(record) = records()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_mut(&self.0)
         {
-            *record = witness;
+            *record = (witness, held.clone());
         }
     }
 }
@@ -118,7 +126,7 @@ pub(crate) fn record(witness: ProcessWitness) -> ProviderExitGroup {
     records()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(id, witness);
+        .insert(id, (witness, Default::default()));
     ProviderExitGroup(id)
 }
 
@@ -138,13 +146,13 @@ pub(crate) fn end_all() -> usize {
         gate = RECORDED.wait(gate).unwrap_or_else(PoisonError::into_inner);
     }
     drop(gate);
-    let witnesses: Vec<_> = records()
+    let owners: Vec<_> = records()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
         .cloned()
         .collect();
-    crate::runtime::owned_process_signals::end_witnessed(witnesses)
+    crate::runtime::owned_process_signals::end_witnessed(owners)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -204,7 +212,12 @@ mod tests {
             leaders.push(leader);
         }
         let before = censuses_on_this_thread();
-        let ended = end_witnessed(witnesses);
+        let ended = end_witnessed(
+            witnesses
+                .into_iter()
+                .map(|witness| (witness, Default::default()))
+                .collect(),
+        );
         let censuses = censuses_on_this_thread() - before;
         for leader in &mut leaders {
             leader.wait().unwrap();
