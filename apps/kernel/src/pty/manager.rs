@@ -1083,8 +1083,9 @@ impl PtyManager {
         // wrappers. Keep its controlling-terminal and isolation setup intact.
         let mut child = crate::process_spawn::spawn_pty(pair.slave, command)
             .map_err(|error| spawn_failed(&request.provider_run_id, &error))?;
+        let recording = admission.spawned();
         let exit_group = record_session_leader(child.as_ref());
-        drop(admission);
+        drop(recording);
 
         let resources = match child
             .process_id()

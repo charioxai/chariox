@@ -73,8 +73,9 @@ impl ManagedAccountEndpoint {
     ) -> Result<Self, DaemonError> {
         let admission = crate::runtime::provider_exit_groups::admit()?;
         let child = crate::process_spawn::spawn_command(command).map_err(failed)?;
+        let recording = admission.spawned();
         let endpoint = Self::new(endpoint, child);
-        drop(admission);
+        drop(recording);
         Ok(endpoint)
     }
 
@@ -893,5 +894,85 @@ mod tests {
             error.to_string().contains("the kernel is stopping"),
             "{error}"
         );
+    }
+
+    /// A provider start waits on the shared spawn owner, which is stalled in
+    /// another spawn, when the stop begins: the stop still reaches its deadline,
+    /// and the deadline exit waits for no spawn.
+    #[test]
+    fn a_stop_while_a_provider_start_waits_on_a_stalled_spawn_exits_at_the_deadline() {
+        const NAME: &str = "provider::account_endpoints::tests::a_stop_while_a_provider_start_waits_on_a_stalled_spawn_exits_at_the_deadline";
+        let Some(pid_file) = crate::shutdown::deadline_exit_test::pid_file() else {
+            let (survivors, diagnostic) = crate::shutdown::deadline_exit_test::run(NAME, 0);
+            assert!(survivors.is_empty(), "{diagnostic}");
+            assert!(
+                diagnostic.contains("ended 0 provider sessions; exiting 0"),
+                "{diagnostic}"
+            );
+            return;
+        };
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(40));
+            eprintln!("the stop never reached its deadline");
+            std::process::exit(1);
+        });
+        // The stalled spawn's child waits in pre_exec until this process exits
+        // and closes `release`, then runs `true`.
+        let (mut stalled, mut ready, mut release) = ([0u8; 1], [0; 2], [0; 2]);
+        for pipe in [&mut ready, &mut release] {
+            assert_eq!(
+                unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+        }
+        let mut stall = std::process::Command::new("/bin/true");
+        stall
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            stall.pre_exec(move || {
+                let mut byte = 0u8;
+                libc::close(release[1]);
+                libc::write(ready[1], [1u8].as_ptr().cast(), 1);
+                libc::read(release[0], (&mut byte as *mut u8).cast(), 1);
+                Ok(())
+            });
+        }
+        std::thread::spawn(move || crate::process_spawn::spawn_command(stall));
+        assert_eq!(
+            unsafe { libc::read(ready[0], stalled.as_mut_ptr().cast(), 1) },
+            1
+        );
+        std::thread::spawn(move || {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", crate::shutdown::deadline_exit_test::LEADER])
+                .arg(&pid_file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            ManagedAccountEndpoint::spawn("unused".into(), command, |error| {
+                crate::error::DaemonError::LocalTransport {
+                    operation: "stalled_spawn_fixture",
+                    message: error.to_string(),
+                }
+            })
+        });
+        // Let the start pass its admission and queue on the stalled owner.
+        std::thread::sleep(Duration::from_millis(200));
+        let _watchdog = crate::shutdown::ShutdownWatchdog::install().unwrap();
+        crate::shutdown::begin();
+        std::thread::sleep(Duration::from_secs(60));
+        panic!("the watchdog did not exit");
     }
 }
