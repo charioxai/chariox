@@ -316,12 +316,12 @@ try {
     throw new Error(`Chariox page settle timeout for ${expectedHost}`);
   }
 
-  async function navigateViaBar(url, expectedHost) {
+  async function navigateViaBar(url, expectedHost, needMirror = false) {
     await addressInput.click();
     await page.keyboard.press('Control+a');
     await addressInput.fill(url);
     await page.keyboard.press('Enter');
-    return waitForPageSettled(expectedHost);
+    return waitForPageSettled(expectedHost, 20000, needMirror);
   }
 
   // Never call frame.evaluate() on sandbox="allow-same-origin" (no allow-scripts):
@@ -811,8 +811,12 @@ try {
   {
     const samples = [];
     try {
-      await navigateViaBar('https://www.wikipedia.org/', 'www.wikipedia.org');
-      const inputBox = await boxInPage('#searchInput');
+      await navigateViaBar('https://www.wikipedia.org/', 'www.wikipedia.org', true);
+      let inputBox = null;
+      for (let w = 0; w < 20 && !inputBox; w++) {
+        inputBox = await boxInPage('#searchInput');
+        if (!inputBox) await page.waitForTimeout(150);
+      }
       if (inputBox) {
         await page.mouse.click(inputBox.x + inputBox.width / 2, inputBox.y + inputBox.height / 2);
         await page.waitForTimeout(400);
