@@ -171,6 +171,12 @@ pub(crate) struct MoveTarget {
     pub target_account_profile: Option<String>,
     pub backing: Option<MoveBacking>,
     pub retired: bool,
+    /// True when the worker's execution lease expired by wall-clock ceiling while
+    /// the home kernel never retired or returned the agent. Prevents execution
+    /// resurrection on restart while still allowing same-owner Return to capture
+    /// the retained workspace and history.
+    #[serde(default)]
+    pub lease_expired: bool,
     pub project: Option<crate::session::RuntimeProject>,
 }
 

@@ -2913,3 +2913,237 @@ async fn mk03_abort_partial_upload_releases_source_while_target_is_offline() {
     dispatch_move_value(&fixture, cancel).await.unwrap();
     assert_no_workspace_archives(&fixture).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_return_reconciles_expired_and_restarted_worker_lease_preserving_files_without_resurrecting_execution_lease() {
+    let (mut fixture, session, _) = crash_fixture().await;
+    move_request(&fixture, &session, true).await;
+    let worker_workspace = {
+        let worker = fixture.workers[0].lock().await;
+        let home = fixture.home.lock().await;
+        let moved = home.agents().get_agent(&fixture.agent_id).unwrap();
+        let remote = moved.remote_execution().unwrap();
+        let lease = worker.leased_agents.get(&remote.leased_agent_id).unwrap();
+        let backing = worker.agents().get_agent(&lease.backing_agent_id).unwrap();
+        let backing_session = worker.sessions().get_session(backing.session_id()).unwrap();
+        PathBuf::from(backing.worktree_id().unwrap_or(backing_session.worktree_id()))
+    };
+    std::fs::write(
+        worker_workspace.join("remote-work.txt"),
+        "preserved across lease loss\n",
+    )
+    .unwrap();
+
+    // Expire the worker execution lease (as happens after the 1h max lifetime ceiling)
+    // and restart the worker so volatile lease records and caller maps are completely gone.
+    {
+        let mut worker = fixture.workers[0].lock().await;
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1, "worker execution lease must expire");
+        assert!(worker.leased_agents.is_empty());
+        assert!(worker.execution_leases.is_empty());
+    }
+    reboot_worker(&mut fixture).await;
+    {
+        let worker = fixture.workers[0].lock().await;
+        assert!(
+            worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+            "worker restart must not resurrect an expired execution lease"
+        );
+    }
+
+    // Normal Return-to-local reconciles the lost lease record from the durable Move backing
+    // and returns the retained workspace files home without resurrecting execution leases.
+    move_request(&fixture, &session, false).await;
+
+    let returned_path = {
+        let home = fixture.home.lock().await;
+        let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+        assert!(
+            agent.remote_execution().is_none(),
+            "returned agent must now be bound locally"
+        );
+        let home_session = home.sessions().get_session(&session).unwrap();
+        PathBuf::from(agent.worktree_id().unwrap_or(home_session.worktree_id()))
+    };
+    assert_eq!(
+        std::fs::read_to_string(returned_path.join("remote-work.txt")).unwrap(),
+        "preserved across lease loss\n",
+        "Return must preserve work written in the retained worker workspace"
+    );
+    let worker = fixture.workers[0].lock().await;
+    assert!(
+        worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+        "reconciling Return must never resurrect expired worker execution leases"
+    );
+    assert!(
+        worker
+            .agent_moves
+            .targets()
+            .iter()
+            .all(|target| target.retired && !target.lease_expired),
+        "committed Return must permanently retire the reconciled Move backing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_reconcile_enforces_caller_ownership_retirement_and_retained_workspace() {
+    let (fixture, session, _) = crash_fixture().await;
+    move_request(&fixture, &session, true).await;
+    let (identity, context, worker_workspace) = {
+        let home = fixture.home.lock().await;
+        let worker = fixture.workers[0].lock().await;
+        let moved = home.agents().get_agent(&fixture.agent_id).unwrap();
+        let remote = moved.remote_execution().unwrap();
+        let leased_agent = worker.leased_agents.get(&remote.leased_agent_id).unwrap();
+        let backing = worker
+            .agents()
+            .get_agent(&leased_agent.backing_agent_id)
+            .unwrap();
+        let backing_session = worker.sessions().get_session(backing.session_id()).unwrap();
+        let path = PathBuf::from(backing.worktree_id().unwrap_or(backing_session.worktree_id()));
+        let thumb = crate::runtime::terminal_pairings::public_key_thumbprint;
+        let identity = crate::agent_move::AgentMoveIdentity {
+            operation_id: "row804m-check".into(),
+            generation: 2,
+            home_kernel_id: home.config.daemon_id.clone(),
+            home_session_id: session.clone(),
+            home_agent_id: fixture.agent_id.clone(),
+            owner_user_id: moved.owner_user_id().into(),
+            source_kernel_id: worker.config.daemon_id.clone(),
+            target_kernel_id: home.config.daemon_id.clone(),
+            home_key_thumbprint: thumb(&home.config.relay_public_key),
+            source_key_thumbprint: thumb(&worker.config.relay_public_key),
+            target_key_thumbprint: thumb(&home.config.relay_public_key),
+            target_public_key: home.config.relay_public_key.clone(),
+        };
+        let context = crate::transport::relay_peer::RemoteSkillSyncContext {
+            home_kernel_id: home.config.daemon_id.clone(),
+            home_session_id: session.clone(),
+            home_agent_id: fixture.agent_id.clone(),
+            leased_agent_id: remote.leased_agent_id.clone(),
+        };
+        (identity, context, path)
+    };
+    let mut worker = fixture.workers[0].lock().await;
+    crate::app::RemoteLeaseRuntime::new(&mut worker)
+        .reconcile_expired_execution_leases(u64::MAX)
+        .unwrap();
+
+    // 1. Foreign caller is rejected even when the backing is reconcilable.
+    let foreign_caller = crate::app::LeaseCallerBinding {
+        home_kernel_id: "foreign-kernel".into(),
+        authenticated_machine_id: "foreign-machine".into(),
+        owner_user_id: identity.owner_user_id.clone(),
+        realm_id: "foreign-realm".into(),
+        public_key_thumbprint: "foreign-key".into(),
+    };
+    assert!(matches!(
+        worker.reconcile_move_source_backing(&identity, &context, Some(&foreign_caller)),
+        Err(DaemonError::LeaseCallerUnauthorized { .. })
+    ));
+
+    // 2. If the retained workspace directory is missing on disk, reconciliation refuses (returns None).
+    let saved_copy = worker_workspace.with_extension("moved-aside");
+    std::fs::rename(&worker_workspace, &saved_copy).unwrap();
+    assert!(
+        worker
+            .reconcile_move_source_backing(&identity, &context, None)
+            .unwrap()
+            .is_none(),
+        "missing workspace must not fabricate an empty reconciliation"
+    );
+    std::fs::rename(&saved_copy, &worker_workspace).unwrap();
+
+    // 3. Permanently retired backing cannot be resurrected even when workspace exists.
+    worker
+        .agent_moves
+        .retire_backing(&context.leased_agent_id)
+        .unwrap();
+    assert!(
+        worker
+            .reconcile_move_source_backing(&identity, &context, None)
+            .unwrap()
+            .is_none(),
+        "explicitly retired backing must never be reconciled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_return_without_move_backing_gives_safe_recovery_step_preserving_workspace_and_binding() {
+    let (fixture, session, _) = crash_fixture().await;
+    let retained_dir = fixture.workspace_root.join("worker-direct-retained");
+    std::fs::create_dir_all(&retained_dir).unwrap();
+    let retained_file = retained_dir.join("work.txt");
+    std::fs::write(&retained_file, "uncommitted work\n").unwrap();
+    let retained_path = retained_dir.display().to_string();
+
+    let (worker_kernel_id, worker_machine_id, leased_agent_id) = {
+        let home = fixture.home.lock().await;
+        let mut worker = fixture.workers[0].lock().await;
+        let binding = crate::agent::RemoteAgentBinding {
+            worker_kernel_id: worker.config.daemon_id.clone(),
+            worker_machine_id: worker.config.host_machine_id.clone(),
+            execution_lease_id: "lease-lost-direct".into(),
+            leased_agent_id: "leased-lost-direct".into(),
+            active_worker_provider_run_id: None,
+            relay_url: None,
+            relay_token: None,
+            relay_peer_protocol_version: Some(
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            ),
+            worker_worktree_id: Some(retained_path.clone()),
+        };
+        home.agents()
+            .bind_remote_execution(&fixture.agent_id, binding)
+            .unwrap();
+        crate::app::RemoteLeaseRuntime::new(&mut worker).forget_live_leases_for_test();
+        (
+            worker.config.daemon_id.clone(),
+            worker.config.host_machine_id.clone(),
+            "leased-lost-direct".to_string(),
+        )
+    };
+
+    let error = dispatch_move_value(
+        &fixture,
+        serde_json::json!({"MoveAgentToLocal": {"session_id": session, "agent_ref": fixture.agent_id}}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(&worker_kernel_id)
+            && error.contains(&worker_machine_id)
+            && error.contains(&leased_agent_id)
+            && error.contains(&retained_path),
+        "recovery error must identify worker, lease, and retained workspace path: {error}"
+    );
+    assert!(
+        error.contains("NOT been deleted") && error.contains("left intact"),
+        "recovery error must confirm workspace and home history are preserved: {error}"
+    );
+    assert!(
+        !error.contains("Update/restart"),
+        "must not mislead the owner to restart kernels when the lease record is gone: {error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&retained_file).unwrap(),
+        "uncommitted work\n",
+        "retained worker workspace must remain untouched"
+    );
+    let home = fixture.home.lock().await;
+    let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+    assert_eq!(
+        agent
+            .remote_execution()
+            .map(|b| b.leased_agent_id.as_str()),
+        Some(leased_agent_id.as_str()),
+        "home agent binding must remain intact after safe refusal"
+    );
+}

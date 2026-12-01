@@ -589,9 +589,61 @@ impl AgentMoveStore {
                 .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
         }) {
             target.retired = true;
+            target.lease_expired = false;
             self.save_target(target)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn expire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
+        for mut target in self.targets().into_iter().filter(|target| {
+            target.ready
+                && target.active
+                && !target.retired
+                && target
+                    .backing
+                    .as_ref()
+                    .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
+        }) {
+            target.retired = true;
+            target.lease_expired = true;
+            self.save_target(target)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire_backing_for_agent(
+        &self,
+        backing_session_id: &str,
+        backing_agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        for mut target in self.targets().into_iter().filter(|target| {
+            target.backing_session_id.as_deref() == Some(backing_session_id)
+                && target.backing_agent_id.as_deref() == Some(backing_agent_id)
+        }) {
+            target.retired = true;
+            target.lease_expired = false;
+            self.save_target(target)?;
+        }
+        Ok(())
+    }
+
+    /// Public caller identity from a reconcilable Move backing whose live lease
+    /// was lost or expired. Proves who may reconcile a Return-to-local; never
+    /// resurrects prompt execution authority.
+    pub(crate) fn reconcilable_backing_caller(
+        &self,
+        leased_agent_id: &str,
+    ) -> Option<crate::app::LeaseCallerBinding> {
+        self.targets().into_iter().find_map(|target| {
+            if !target.ready || !target.active || (target.retired && !target.lease_expired) {
+                return None;
+            }
+            let backing = target.backing?;
+            (backing.leased_agent.id == leased_agent_id)
+                .then_some(backing.agent_caller)
+                .flatten()
+        })
     }
 }
 

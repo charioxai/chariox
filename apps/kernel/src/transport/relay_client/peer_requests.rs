@@ -302,6 +302,15 @@ pub(super) async fn handle_daemon_peer_request(
                     ) | (
                         RelayPeerRequest::DestroyExecutionLease { .. },
                         DaemonError::ExecutionLeaseNotFound { .. }
+                    ) | (
+                        RelayPeerRequest::AgentMove {
+                            request: crate::agent_move::peer::AgentMovePeerRequest::ProbeSource {
+                                ..
+                            } | crate::agent_move::peer::AgentMovePeerRequest::PrepareSource {
+                                ..
+                            },
+                        },
+                        DaemonError::LeasedAgentNotFound { .. }
                     )
                 );
                 if absent_cleanup {

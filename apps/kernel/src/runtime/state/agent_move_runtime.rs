@@ -8,6 +8,56 @@ use crate::agent_move::{
 
 const AGENT_TURN_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
+fn is_leased_agent_not_found(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::LeasedAgentNotFound { .. } => true,
+        DaemonError::RelayTransport { code, .. } => code == "leased_agent_not_found",
+        _ => false,
+    }
+}
+
+fn missing_worker_lease_recovery_error(remote: &crate::agent::RemoteAgentBinding) -> DaemonError {
+    let workspace_note = match remote.worker_worktree_id.as_deref() {
+        Some(path) if !path.trim().is_empty() => format!(
+            " Its retained worker workspace at `{path}` on machine `{}` has NOT been deleted or treated as disposable.",
+            remote.worker_machine_id
+        ),
+        _ => format!(
+            " Its retained worker workspace on machine `{}` has NOT been deleted or treated as disposable.",
+            remote.worker_machine_id
+        ),
+    };
+    move_error(format!(
+        "Worker kernel `{}` on machine `{}` no longer has leased agent `{}` and has no durable Move backing to reconcile automatically.{workspace_note} This agent's home binding and conversation history were left intact. To recover safely without losing work, inspect or copy the retained files from machine `{}` (or run a turn on the worker to renew its lease in that workspace) before detaching or retrying Return.",
+        remote.worker_kernel_id,
+        remote.worker_machine_id,
+        remote.leased_agent_id,
+        remote.worker_machine_id,
+    ))
+}
+
+fn format_move_source_probe_error(
+    remote: &crate::agent::RemoteAgentBinding,
+    error: DaemonError,
+) -> DaemonError {
+    if is_leased_agent_not_found(&error) {
+        return missing_worker_lease_recovery_error(remote);
+    }
+    move_error(format!(
+        "Move source compatibility could not be verified: {error}. Update/restart both selected kernels before retrying"
+    ))
+}
+
+fn format_move_source_prepare_error(
+    remote: &crate::agent::RemoteAgentBinding,
+    error: DaemonError,
+) -> DaemonError {
+    if is_leased_agent_not_found(&error) {
+        return missing_worker_lease_recovery_error(remote);
+    }
+    error
+}
+
 impl KernelRuntimeState {
     pub(super) async fn recover_agent_moves_after_restart(&self) -> usize {
         self.clear_stale_agent_move_statuses().await;
@@ -381,7 +431,8 @@ impl KernelRuntimeState {
                             context,
                         },
                     )
-                    .await.map_err(|error| move_error(format!("Move source compatibility could not be verified: {error}. Update/restart both selected kernels before retrying")))?;
+                    .await
+                    .map_err(|error| format_move_source_probe_error(remote, error))?;
                 let Response::SourceCompatible {
                     native,
                     relay_peer_protocol_version,
@@ -487,7 +538,8 @@ impl KernelRuntimeState {
                                     context,
                                 },
                             )
-                            .await?;
+                            .await
+                            .map_err(|error| format_move_source_prepare_error(remote, error))?;
                         let Response::SourcePrepared { capture } = response else {
                             return Err(move_error(
                                 "Source did not return a durable checkpoint and Project capture",
