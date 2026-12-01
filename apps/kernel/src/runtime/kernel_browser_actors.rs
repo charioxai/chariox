@@ -207,6 +207,12 @@ impl KernelBrowserActors {
             .and_then(|tab| self.tabs.controller_binding(&tab).ok())
             .is_some_and(|binding| {
                 params["document_id"].as_str() == Some(binding.document_id.as_str())
+                    || (params["document_id"].is_null()
+                        && params["input"]["kind"] == "key"
+                        && matches!(
+                            params["input"]["key"].as_str(),
+                            Some("BrowserBack" | "BrowserForward")
+                        ))
             })
     }
     // MP-08/MP-10: the private host already admitted the person's Chrome UI
@@ -1799,5 +1805,32 @@ mod visible_tab_tests {
         let _view = model.snapshot();
         assert_eq!(model.snapshot()["input_ownership"], before);
         assert!(!model.snapshot().to_string().contains("public search"));
+    }
+    #[test]
+    fn mp10_history_keys_skip_preflight_when_generation_and_tab_binding_are_current() {
+        let mut model = KernelBrowserActors::default();
+        model
+            .reconcile(&json!({"generation":3,"tabs":[{"tab_id":"tab-1","document_id":"doc-1"}]}))
+            .unwrap();
+        for key in ["BrowserBack", "BrowserForward"] {
+            assert!(model.input_is_current(&json!({
+                "op": "input",
+                "tab_id": "tab-1",
+                "generation": 3,
+                "input": { "kind": "key", "key": key }
+            })));
+            assert!(!model.input_is_current(&json!({
+                "op": "input",
+                "tab_id": "tab-1",
+                "generation": 2,
+                "input": { "kind": "key", "key": key }
+            })));
+        }
+        assert!(!model.input_is_current(&json!({
+            "op": "input",
+            "tab_id": "tab-1",
+            "generation": 3,
+            "input": { "kind": "key", "key": "Enter" }
+        })));
     }
 }
