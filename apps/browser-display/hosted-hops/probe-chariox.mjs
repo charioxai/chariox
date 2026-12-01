@@ -170,6 +170,7 @@ try {
     viewport: { width: viewportW, height: viewportH },
     deviceScaleFactor: dpr,
     ignoreHTTPSErrors: true,
+    ...(cfg.colorScheme ? { colorScheme: cfg.colorScheme } : {}),
   });
   await ctx.addInitScript(observeScript);
   if (cfg.forceCarrier === 'relay' && cfg.daemonId) {
