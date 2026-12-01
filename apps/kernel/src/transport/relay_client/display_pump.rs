@@ -115,10 +115,13 @@ impl PumpState {
         samples.sort_unstable();
         let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
         let jitter = p95.saturating_sub(self.rtt_floor());
-        self.frame_interval
-            .unwrap_or(Duration::from_nanos(1_000_000_000 / 30))
-            + jitter
-            + Duration::from_millis(5)
+        let interval = self
+            .frame_interval
+            .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
+        // At 60fps (~16.7ms interval), normal viewer vsync + decode hold exceeds one
+        // frame interval and spuriously closes the gate; keep at least one 30fps
+        // pacing window (~33ms) of headroom so 60fps streams stay fluid.
+        interval.max(Duration::from_nanos(1_000_000_000 / 30)) + jitter + Duration::from_millis(5)
     }
     fn admit(&mut self, now: Instant) -> Gate {
         if self.paused {
