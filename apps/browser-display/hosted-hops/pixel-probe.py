@@ -96,8 +96,8 @@ try:
     elif cmd['op']=='close':raise SystemExit(0)
   if active:
    now=time.time()*1000;pixels=grab(active['roi']);base=active['base']
-   # Ignore idle animation before dispatch; apply exactly the same rule to all paths.
-   if active['input'] is None and now-active['at']<150:
+   # Ignore idle animation before dispatch in latency mode; never mask in frames mode.
+   if active['mode']!='frames' and active['input'] is None and now-active['at']<150:
     active['mask'] |= np.any(np.abs(pixels[:,:,:3].astype(np.int16)-base[:,:,:3].astype(np.int16))>24,axis=2)
    comparison=active['last'] if active['mode']=='frames' else base
    changed=np.any(np.abs(pixels[:,:,:3].astype(np.int16)-comparison[:,:,:3].astype(np.int16))>24,axis=2)&~active['mask']
