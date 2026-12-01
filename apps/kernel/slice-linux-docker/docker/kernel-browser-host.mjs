@@ -1527,6 +1527,13 @@ export class KernelBrowserHost {
       if (['scroll', 'key'].includes(command.input.kind) && command._display_input === true) return this.observe(this.tabState(), null, scope);
       // B3-perf: a hover move cannot open, close or retarget a Tab either (up to one per frame while the pointer moves).
       if (hoverMove(command)) return this.observe(this.tabState(), null, scope);
+      // A human mirror/display click without file upload does not block mirror2's echo drain behind a synchronous
+      // Tab-list reconcile: target creation/destruction events and a short background reconcile update state_wait.
+      if (command.input.kind === 'click' && command._display_input === true && !uploadResult) {
+        const timer = setTimeout(() => { void this.reconcile().catch(() => {}); }, 25);
+        timer.unref?.();
+        return this.observe(this.tabState(), null, scope);
+      }
       // The page acknowledged this input: a timeout of the observation that follows never makes it replayable.
       // A renderer that is busy cannot answer the observation either: the input was accepted, the last observed Tab state stands.
       // The observation is bounded too: it goes on in the background and a later state read has its result.
