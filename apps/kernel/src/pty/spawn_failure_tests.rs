@@ -180,6 +180,7 @@ fn failed_attach_releases_descriptors_and_reaps_its_child() {
                 errno,
             }),
             child,
+            None,
             resources,
             None,
         );

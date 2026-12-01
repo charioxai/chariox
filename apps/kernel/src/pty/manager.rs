@@ -198,6 +198,25 @@ fn open_master_endpoints(
 }
 
 /// Resource refusals name the recovery; descriptor numbers and run ids stay in logs.
+/// The PTY child leads the session portable-pty made for it.
+fn record_session_leader(
+    child: &dyn Child,
+) -> Option<crate::runtime::provider_exit_groups::ProviderExitGroup> {
+    #[cfg(target_os = "linux")]
+    {
+        let leader = child.process_id()?;
+        let start = crate::runtime::owned_process_signals::linux_start(leader).ok()??;
+        Some(crate::runtime::provider_exit_groups::record(
+            crate::runtime::owned_process_signals::ProcessWitness::session_leader(leader, start),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = child;
+        None
+    }
+}
+
 fn spawn_failed(provider_run_id: &str, error: &(dyn std::error::Error + 'static)) -> DaemonError {
     let shortage = std::iter::successors(Some(error), |error| error.source())
         .filter_map(|error| error.downcast_ref::<std::io::Error>())
@@ -561,7 +580,6 @@ struct PtyProcess {
     retirement_hold: Option<Arc<RetirementHoldState>>,
     #[cfg(unix)]
     abort_owned_processes: Option<crate::runtime::owned_process_signals::OwnedProcessSignals>,
-    #[cfg(target_os = "linux")]
     _exit_group: Option<crate::runtime::provider_exit_groups::ProviderExitGroup>,
 }
 
@@ -1058,10 +1076,15 @@ impl PtyManager {
         )
         .map_err(|error| spawn_failed(&request.provider_run_id, &error))?;
 
+        // The child runs on its own from here, while the setup below can stall:
+        // it is recorded for the stop's deadline exit before anything else.
+        let admission = crate::runtime::provider_exit_groups::admit()?;
         // portable-pty calls setsid before exec on Unix, including sandbox
         // wrappers. Keep its controlling-terminal and isolation setup intact.
         let mut child = crate::process_spawn::spawn_pty(pair.slave, command)
             .map_err(|error| spawn_failed(&request.provider_run_id, &error))?;
+        let exit_group = record_session_leader(child.as_ref());
+        drop(admission);
 
         let resources = match child
             .process_id()
@@ -1083,6 +1106,7 @@ impl PtyManager {
             request.agent,
             pair.master,
             child,
+            exit_group,
             resources,
             output_filter,
         )
@@ -1100,6 +1124,7 @@ impl PtyManager {
         agent: Option<PtyAgent>,
         master: Box<dyn MasterPty + Send>,
         mut child: Box<dyn Child + Send + Sync>,
+        exit_group: Option<crate::runtime::provider_exit_groups::ProviderExitGroup>,
         resources: crate::runtime::process_resources::ProcessDomain,
         mut output_filter: Option<PtyOutputFilter>,
     ) -> Result<(), DaemonError> {
@@ -1203,16 +1228,6 @@ impl PtyManager {
         let process_group = child.process_id().and_then(|pid| i32::try_from(pid).ok());
         #[cfg(not(unix))]
         let process_group = None;
-        #[cfg(target_os = "linux")]
-        let _exit_group = process_group.and_then(|leader| {
-            let leader = u32::try_from(leader).ok()?;
-            let start = crate::runtime::owned_process_signals::linux_start(leader).ok()??;
-            Some(crate::runtime::provider_exit_groups::record(
-                crate::runtime::owned_process_signals::ProcessWitness::session_leader(
-                    leader, start,
-                ),
-            ))
-        });
         self.processes.insert(
             process_key.clone(),
             PtyProcess {
@@ -1235,8 +1250,7 @@ impl PtyManager {
                 retirement_hold: None,
                 #[cfg(unix)]
                 abort_owned_processes: None,
-                #[cfg(target_os = "linux")]
-                _exit_group,
+                _exit_group: exit_group,
             },
         );
         self.process_aliases.insert(provider_run_id, process_key);
@@ -1360,12 +1374,15 @@ impl PtyManager {
         .and_then(|domain| domain.start(handover.pid))
         .map_err(|e| failed(e.to_string()))?;
         resources.bind_key(&process_key);
+        let child = AdoptedChild::new(handover.pid);
+        let exit_group = record_session_leader(&child);
         self.attach(
             process_key.clone(),
             process_key,
             handover.agent.clone(),
             Box::new(master),
-            Box::new(AdoptedChild::new(handover.pid)),
+            Box::new(child),
+            exit_group,
             resources,
             None,
         )

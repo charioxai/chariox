@@ -3,14 +3,51 @@
 //! service manager that stops only the kernel's own process (systemd
 //! `KillMode=process`) ends nothing else.
 //!
+//! Every provider process spawns under an [`Admission`], held across the OS
+//! spawn and the record only, never across the provider's own setup. The stop's
+//! start and the deadline exit close admission once each spawn in progress has
+//! recorded its process, so no provider runs unrecorded when the exit reads the
+//! records, and none starts after.
+//!
 //! The record's lock is held only to add, change, drop or copy entries, never
 //! across a signal or a read of `/proc`, so a stop stuck anywhere else cannot
 //! hold it.
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
+use crate::error::DaemonError;
 use crate::runtime::owned_process_signals::ProcessWitness;
+
+static CLOSED: RwLock<bool> = RwLock::new(false);
+
+/// Held while one provider process spawns and is recorded.
+pub(crate) struct Admission {
+    _open: RwLockReadGuard<'static, bool>,
+}
+
+/// Refused once the kernel has begun to stop.
+pub(crate) fn admit() -> Result<Admission, DaemonError> {
+    let closed = CLOSED.read().unwrap_or_else(PoisonError::into_inner);
+    if *closed {
+        return Err(kernel_stopping());
+    }
+    Ok(Admission { _open: closed })
+}
+
+/// Returns once each spawn in progress has recorded its process; every later
+/// one is refused.
+pub(crate) fn close() {
+    *CLOSED.write().unwrap_or_else(PoisonError::into_inner) = true;
+}
+
+pub(crate) fn kernel_stopping() -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: "provider_launch",
+        message: "the kernel is stopping, so it starts no provider; retry after it starts again"
+            .into(),
+    }
+}
 
 fn records() -> &'static Mutex<BTreeMap<u64, ProcessWitness>> {
     static RECORDS: OnceLock<Mutex<BTreeMap<u64, ProcessWitness>>> = OnceLock::new();
@@ -26,7 +63,7 @@ impl ProviderExitGroup {
     pub(crate) fn update(&self, witness: ProcessWitness) {
         if let Some(record) = records()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .get_mut(&self.0)
         {
             *record = witness;
@@ -38,7 +75,7 @@ impl Drop for ProviderExitGroup {
     fn drop(&mut self) {
         records()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.0);
     }
 }
@@ -50,7 +87,7 @@ pub(crate) fn record(witness: ProcessWitness) -> ProviderExitGroup {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     records()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
         .insert(id, witness);
     ProviderExitGroup(id)
 }
@@ -61,17 +98,19 @@ pub(crate) fn record(witness: ProcessWitness) -> ProviderExitGroup {
 /// reused or foreign process). Returns how many sessions were ended. Only for
 /// the deadline exit, which has spent its budget: the sweep's cost does not grow
 /// with the processes it ends (`owned_process_signals::end_witnessed`).
+#[cfg(target_os = "linux")]
 pub(crate) fn end_all() -> usize {
+    close();
     let witnesses: Vec<_> = records()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
         .values()
         .cloned()
         .collect();
     crate::runtime::owned_process_signals::end_witnessed(witnesses)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::io::BufRead;
     use std::os::unix::process::CommandExt;
