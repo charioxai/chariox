@@ -1359,6 +1359,30 @@ ensure_protected_runtime_barrier() {
   fi
 }
 
+# The slice kernel starts provider processes only inside a cgroup of its own
+# (runtime::containment), which needs the container's cgroup namespace writable
+# by `slice`. Docker mounts it read-only, and every container start mounts it
+# again. A one-shot sidecar in the slice's PID namespace is the only process
+# ever given CAP_SYS_ADMIN (with SYS_CHROOT and CHOWN for nsenter and chown):
+# it enters the slice's mount and cgroup namespaces, remounts its own cgroup
+# read-write, hands that cgroup's root to `slice`, and exits. The slice
+# container, its kernel and providers never hold the capability, and no host
+# cgroup is mounted into the slice.
+delegate_slice_cgroup() {
+  local slice_uid
+  slice_uid="$(run_with_timeout 20 docker exec -u slice "$SLICE_NAME" id -u)" \
+    || fail "could not read the slice user's id; stop then start this slice"
+  [[ "$slice_uid" =~ ^[1-9][0-9]*$ ]] || fail "unexpected slice user id: $slice_uid"
+  run_with_timeout 60 docker run --rm "${DRILL_LABELS[@]}" \
+    --pid "container:$SLICE_NAME" --network none --user root \
+    --cap-drop ALL --cap-add SYS_ADMIN --cap-add SYS_CHROOT --cap-add CHOWN \
+    --security-opt apparmor=unconfined --security-opt no-new-privileges \
+    --entrypoint nsenter "$SLICE_IMAGE" \
+    --target 1 --mount --cgroup -- \
+    sh -ec 'mount -o remount,rw /sys/fs/cgroup && cd /sys/fs/cgroup && chown "$0" . cgroup.procs cgroup.threads cgroup.subtree_control' "$slice_uid" \
+    || fail "could not give the slice kernel a cgroup of its own; stop then start this slice"
+}
+
 start_slice_services() {
   if [[ "${CHARIOX_SLICE_OWNED_WORKSPACE:-0}" == "1" ]]; then
     run_with_timeout 30 docker exec -u root "$SLICE_NAME" chown 1001:1001 /workspace \
@@ -1374,6 +1398,7 @@ start_slice_services() {
   fi
   if [[ "$SLICE_START_RUNTIME" == "1" ]]; then
     require_slice_free_space "runtime" /home/slice /tmp
+    delegate_slice_cgroup
     run_required_phase runtime exec_slice /opt/chariox-slice/start-runtime.sh
   fi
   if [[ "$SLICE_START_PROVIDER_SERVERS" == "1" ]]; then
@@ -2031,6 +2056,7 @@ main() {
       if [[ -n "${CHARIOX_SLICE_PRIVATE_HOST_ROOT:-}" ]]; then
         node "$REPO_ROOT/apps/kernel/slice-linux-docker/protected-first-boot.mjs"
       fi
+      delegate_slice_cgroup
       exec_slice /opt/chariox-slice/start-runtime.sh
       ;;
     start-providers)
