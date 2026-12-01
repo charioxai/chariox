@@ -263,7 +263,12 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// credential; a worker launches a leased Claude agent from its own tracked copy of the account. A request that
 /// still carries the field is refused as an unknown field.
 /// Peer 454 carries the recipient's urgent Room message delivery disposition.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 459;
+/// Peer 460 (row 787): `ReconcileLeasedPromptReceipt` settles a home prompt the worker never received: the
+/// worker durably records it as `AdmissionRejected(NotReceived)`, so a submit that arrives later is not admitted.
+/// It names the home's execution lease, so a worker that lost the leased agent answers for that exact lease.
+/// A worker that lost the leased agent mid-admission settles it as `NotReceived` before the provider run was
+/// bound and as `AdmissionRejected(Interrupted)` after, when the turn may have started.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 460;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -2349,7 +2354,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "cce4d323da079743de7e1aac3e1b2ec343f5b24f76050b73ada96cbfd09f4737",
+            "5b40600930a6634e8f8d06dc92a5bd9c09ee90a1fbdac8c49b726a7a37097c84",
         );
     }
 

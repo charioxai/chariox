@@ -4971,7 +4971,7 @@ dispatch. The worker's exact acceptance is the delivery receipt; a lost reply
 is reconciled from `ReconcileLeasedPromptReceipt`, never a second turn; only a proven
 worker rejection returns the event to pending, and the retry uses a new home
 prompt id because the worker fences a rejected one.
-`ReconcileLeasedPromptReceipt {leased_agent_id, home_prompt_id, execution_lease_id}` (relay peer 458,
+`ReconcileLeasedPromptReceipt {leased_agent_id, home_prompt_id, execution_lease_id}` (relay peer 460,
 row 787) is the mutating reconciliation: the worker answers with its receipt for the exact home prompt
 under the home binding's execution lease, and when it has none it records `AdmissionRejected(not_received)`
 under the admission lock, so a submit that arrives later is refused and the home settles the turn once

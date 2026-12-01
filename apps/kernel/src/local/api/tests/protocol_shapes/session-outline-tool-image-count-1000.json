@@ -1,6 +1,6 @@
 {
   "local_protocol": 1022,
-  "peer_protocol": 459,
+  "peer_protocol": 460,
   "stored_tool_call": {
     "id": "call-chart",
     "tool": "render_chart",
