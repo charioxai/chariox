@@ -81,7 +81,7 @@ Real Apps are treated as third-party packages built solely against Chariox's pub
 | `charioxai/chariox-app-agent-poc` | `node` (V8) | TypeScript | Reference App proving `capabilities.harnesses` in both sandboxed in-app AI (Magic Patterns style) and approved-folder orchestrator (T3 Code style) modes |
 | `charioxai/chariox-app-slack` | `node` (V8) | TypeScript | Extracted from `examples/apps/slack` and **parked** (not gating Stage 1) |
 
-In `chariox`, `examples/apps/` product Apps (`todo`, `github`, `documents`, `excalidraw`, `univer`, `slack`, `campaign`) are removed once extracted. Only minimal synthetic test fixtures under `packages/app-*/tests/fixtures/` remain for unit, containment, and protocol-vector tests.
+In `chariox`, product Apps under `examples/apps/` (`todo`, `github`, `documents`, `excalidraw`, `univer`, `slack`) are removed once extracted to their standalone repos. The synthetic `campaign` fixture (`examples/apps/campaign/`) is migrated in the same extraction PR into `packages/app-package/tests/fixtures/campaign/`, updating the six compile-time `include_str!`/`include_bytes!` paths in `packages/app-package/tests/campaign_fixture.rs` and the moved campaign Node test/README path so `App contracts` stays buildable and green. Any other in-repo test or script references to `examples/apps/` (`packages/app-package/tests/developer.rs`, `packages/app-view-host/build-reference.mjs`, `apps/kernel/src/runtime/app_files_broker/tests/cancellation.rs`, and `scripts/oss-boundary-files.allow.json`) are updated to synthetic package fixtures or explicit external-checkout path inputs in the same change.
 
 ---
 
@@ -111,21 +111,28 @@ With TUI discontinued, no client needs projected/streamed Chromium App Tabs:
 - Bump `LOCAL_DAEMON_PROTOCOL_VERSION` (and `RELAY_PEER_PROTOCOL_VERSION` if peer packets change), run `pnpm protocol:generate` and `pnpm protocol:rehash`, and rerun the website Browser regression suite.
 
 ### 4.3 Client-Rendered Views, Window Chrome, Agent Pane Layouts & Deep Links
-1. **Backend-served state & instant reload (AV3 / AV4 / AV6):**
+1. **Production browser containment boundary (AV1 gate, fail closed):**
+   - AV1 (`docs/APP_VIEW_HOST_AV1.md:75–102`) proved zero unauthorized egress only with a **dedicated restricted Chromium process and fresh restricted profile** (explicit launch flags + profile prefs disabling prediction/prefetch/DNS-prefetch/DoH); unrestricted ordinary browser tabs allowed App-triggered outbound TCP/DNS, and ordinary Web pages cannot enforce browser launch settings.
+   - Therefore, App opening is enabled **only** on clients whose production App-open path enforces that browser configuration (e.g., the Chariox Desktop / Electron shell owning the dedicated restricted browser/WebView process and fresh restricted profile, or an explicitly verified browser configuration that passes the complete 36-attack egress matrix on the paired OSS + Cloud candidate heads).
+   - Clients that cannot enforce the boundary (such as ordinary unrestricted browser tabs) **fail closed** and keep App opening unavailable with plain guidance to use a supported client — never falling back to streamed Chromium App Tabs and never executing uncontained App views.
+2. **Backend-served state, staged generation swap & draft preservation (AV3 / AV4 / AV6):**
    - Standardize `view_snapshot`, `view_changes`, and `view_changed` event delivery so human clients and agents share one transactional backend state (works with zero open windows).
-   - Wire `AppViewGenerationChanged` push events into `AppViewWindow` / `app-view-session.ts` for immediate hot-reload on update or dev push (replacing lazy `APP_VIEW_STALE` reloads).
+   - Wire `AppViewGenerationChanged` push events into `AppViewWindow` / `app-view-session.ts` with **staged replacement and draft handoff** (replacing both lazy `APP_VIEW_STALE` reloads and the current close-before-reopen behavior):
+     - Before tearing down the old view on either a dev push or a release update, the trusted host runs bounded `chariox.view.beforeUpdate` handlers (up to 8 handlers, 5 s hard deadline per `docs/APPS_V2_CONTRACTS.md:189–196`) and automatically captures unsubmitted `<form>` control values over the bridge.
+     - Because opaque `srcdoc` iframes have no persistent web storage, the captured draft payload (bounded, excluding Vault-filled secret values) is carried in trusted-host handoff memory (and persisted via the backend safe-point draft path when declared) and delivered to the staged replacement view on mount.
+     - The prior view stays visible but inert (mutation port fenced) until the staged view is verified and ready, then swaps with zero blank frames.
    - Complete `AV6` (App Vault field-handle registration, owner-only value delivery, and kernel model-observation masking).
-2. **Window mode & declarative footer:**
+3. **Window mode & declarative footer:**
    - Add `ui.windowMode: "single" | "multiple"` (default `"single"`) to `ManifestV2`. The Web Desktop OS launcher focuses an existing window for `"single"` or spawns a new window instance for `"multiple"`.
    - Add a typed footer message on the `MessagePort` bridge (`setFooter({ items })`, `onFooterAction(id)`): structured buttons, toggles, icons, and short status chips rendered natively in the window footer using Chariox's design system (`--ui-text` / `--ui-text-small`). No App HTML enters trusted chrome.
-3. **Chariox-owned Agent Pane layouts:**
+4. **Chariox-owned Agent Pane layouts:**
    - Extend manifest `ui.agentPane` + bridge layout request with four trusted-chrome presets:
      - `right` / `left` (docked column inside the App window shell)
      - `floating` (Gmail-compose-style collapsible bottom-right drawer, toggled from a footer button)
      - `inline-prompt` (trusted Chariox prompt bar docked at the bottom of the App window)
      - `hidden` (user can always reveal/override)
    - Trusted chrome always renders outside the opaque `srcdoc` iframe; App JS can never read conversation transcripts, inject prompts, or answer approvals.
-4. **Rich App deep links in the Agent Pane:**
+5. **Rich App deep links in the Agent Pane:**
    - Manifest `ui.links`: declares supported `chariox-app://<app-id>/<route>` patterns and optional external URL matchers (e.g., `https://github.com/{owner}/{repo}/pull/{number}`).
    - Agent tools and agent markdown output emit canonical `chariox-app://` links (or matching external URLs).
    - The Agent Pane transcript renderer replaces matching links for installed Apps with a styled inline chip showing the App's signed icon + display title.
@@ -143,12 +150,13 @@ Build on the already-landed kernel `BeginAppDevPush` / `GetAppDevPush` / `app_de
 ### 4.5 Folder Grants, Brokered In-App Harnesses & Scheduled Events
 1. **Files & Folders (`FILES-OPEN-01`, `FILES-FOLDER-01`):**
    - `FILES-OPEN-01`: Drag-drop onto an App window and Open-With feed the existing pick/grant/import path.
-   - `FILES-FOLDER-01`: Permanent `user_folder` grants in manifest `capabilities.externalFiles`. Owner-only grant/list/revoke (never agent-granted). Kernel binds approved canonical host paths into the worker's Landlock/Seatbelt containment profile and exposes them via the brokered files API.
+   - `FILES-FOLDER-01`: Permanent `user_folder` grants in manifest `capabilities.externalFiles`. Owner-only grant/list/revoke (never agent-granted). Kernel binds approved canonical host paths into the worker's and brokered harness's Landlock/Seatbelt containment profiles and exposes them via the brokered files API.
+   - **Effective live revocation:** Because OS containment profiles (`Landlock`/`Seatbelt`) are installed at process start, removing a stored grant alone does not revoke access in already-running processes. Owner revocation must **fence the grant immediately, stop or replace every affected running App worker, and terminate every affected brokered provider harness before acknowledging revocation**. Newly launched workers inherit only the remaining grants.
 2. **Brokered In-App Provider Harnesses (`capabilities.harnesses`):**
    - Manifest declares `capabilities.harnesses: { scope: "app_data" | "approved_folders", providers?: [...] }`, approved once by the owner at install (binding which connected provider account the App may use).
    - Broker API over `FD3`: `harness.startRun`, `harness.sendPrompt`, `harness.streamEvents`, `harness.cancelRun`, with optional App-provided MCP/tool definitions.
    - **Execution & containment:** The kernel spawns the official provider CLI/harness (Runtime Rule 2 — no provider SDKs, no raw credentials copied to App code), confined via OS containment strictly to either the App's private `data`/`tmp` (`app_data`, Magic Patterns style) or the App's user-approved folders (`approved_folders`, T3 Code style).
-   - **Lifecycle:** The kernel tracks all brokered harness PIDs per installation/view/generation and terminates them immediately on App close, uninstall, revocation, or generation swap. No kernel-side quota/billing accounting.
+   - **Lifecycle:** The kernel tracks all brokered harness PIDs per installation/view/generation and terminates them immediately on App close, uninstall, folder-grant revocation, or generation swap. No kernel-side quota/billing accounting.
 3. **Scheduled & Filtered App Events (preserving standalone Event Generators):**
    - Apps filter incoming generator events (`capabilities.eventRouting`) and declare optional scheduled wakes (`capabilities.schedules`, firing `deliver-wake`) to emit domain events to user-registered agents/workflows.
    - Standalone `chariox-aegs-*` + `chariox-aeds` subscriptions continue to operate completely independently without any App installed.
@@ -165,8 +173,9 @@ All heavy Rust/Cargo builds, tests, clippy gates, and `pnpm protocol:rehash` run
 1. **Plan PR reviewed & merged:** `docs/APPS_V2_STAGE1_COMPLETION_PLAN.md` (this document).
 2. **Standalone App repo extraction:**
    - Create the 8 private repos under `charioxai` (`chariox-app-{todo,github,documents-node,documents-wasm,excalidraw,univer,agent-poc,slack}`).
-   - Migrate existing `examples/apps/*` code into their respective repos with standalone build/pack scripts.
-   - Remove product Apps from `chariox/examples/apps/`, keeping only minimal synthetic test fixtures.
+   - Migrate existing `examples/apps/*` product Apps into their respective repos with standalone build/pack scripts.
+   - Move `examples/apps/campaign/` to `packages/app-package/tests/fixtures/campaign/` (updating `packages/app-package/tests/campaign_fixture.rs`'s six `include_str!`/`include_bytes!` paths and the moved campaign Node test/README path) and update any remaining test/script paths referencing `examples/apps/` so `App contracts` stays buildable.
+   - Remove the migrated product Apps from `chariox/examples/apps/`.
 3. **CI & low-risk queue fixes:**
    - **#604 / #725 / #801:** Repair OSS "App components / App contracts" workflow so it passes reliably on `main`, and add the two deferred workflow regression tests.
    - **#197 (P3):** Display the kernel's plain repair guidance on the install card instead of bare `app_wasm_runtime`.
@@ -185,14 +194,15 @@ All heavy Rust/Cargo builds, tests, clippy gates, and `pnpm protocol:rehash` run
    - Update `app-sdk-js` for native Node LTS; retire QuickJS-in-WASM toolchain once TS PoCs pass.
 3. **Delete v1 / kernel-Chromium App Tab runtime (`RUNTIME-V1-DELETED`):**
    - Remove legacy App Tab host/bridge/controller/restore code in `chariox` and `chariox-cloud`, bump protocol versions, rehash snapshots, and pass the website Browser regression suite.
-4. **Client-rendered views & OS chrome (AV3 + AV4):**
+4. **Client-rendered views, draft preservation & OS chrome (AV3 + AV4):**
+   - Enforce the AV1 production browser containment boundary on the actual App-open path (fail closed on ordinary unrestricted browser tabs where launch/profile restrictions cannot be enforced) and repeat the complete egress drill on the paired OSS + Cloud candidate heads.
    - Complete backend `view_snapshot` / `view_changes` / `view_changed` stream in kernel + both workers.
-   - Wire `AppViewGenerationChanged` push hot-reload into `AppViewWindow` / `app-view-session.ts`.
+   - Wire `AppViewGenerationChanged` staged replacement into `AppViewWindow` / `app-view-session.ts` with bounded `chariox.view.beforeUpdate` execution (5 s deadline) and automatic `<form>` draft preservation across both dev pushes and release updates (zero blank frames, old view visible but inert while staging).
    - Implement `ui.windowMode` (`single` / `multiple`), declarative footer API over `MessagePort`, and Chariox-owned Agent Pane layout presets (`left`, `right`, Gmail-style `floating` drawer, `inline-prompt`).
 5. **First dual-runtime PoCs live on client views:**
    - `chariox-app-todo` (Node), `chariox-app-documents-node` (Node), `chariox-app-documents-wasm` (Rust WASM), and `chariox-app-excalidraw` (Rust WASM).
 
-**L18 Exit Gate:** Node + WASM workers both pass hostile containment on Linux & macOS; zero v1 App Tab symbols remain (`git grep` zero) with website Browser green; #803 fixed; `todo`, both `documents` variants, and `excalidraw` run end-to-end in built Web over hosted WSS with custom footer and Agent Pane drawer.
+**L18 Exit Gate:** Node + WASM workers both pass hostile containment on Linux & macOS; zero v1 App Tab symbols remain (`git grep` zero) with website Browser green; #803 fixed; the production App-open path passes the AV1 egress drill on paired heads and fails closed on unenforced browsers; a typed, unsubmitted edit survives both a dev push and a release update; `todo`, both `documents` variants, and `excalidraw` run end-to-end over hosted WSS with custom footer and Agent Pane drawer.
 
 ---
 
@@ -206,6 +216,7 @@ All heavy Rust/Cargo builds, tests, clippy gates, and `pnpm protocol:rehash` run
    - App field-handle registration, owner-only Vault fill delivery, and kernel model-observation masking drill.
 4. **Files & approved folders (`FILES-OPEN-01`, `FILES-FOLDER-01`):**
    - Drag-drop / open-with into App windows + owner-granted permanent `user_folder` access enforced by Landlock/Seatbelt containment with escape tests.
+   - Revocation fences the grant and stops/replaces all affected running App workers and terminates affected brokered provider harnesses before acknowledging revocation; drill revocation with both processes already running.
 5. **Brokered In-App Harnesses (`capabilities.harnesses`) + `chariox-app-agent-poc`:**
    - Kernel-brokered official provider harness streaming runs (`app_data` and `approved_folders` scopes) + guaranteed process cleanup on App close/uninstall/swap.
    - `chariox-app-agent-poc` proves both an embedded chat canvas (Magic Patterns style) and a folder-scoped coding orchestrator (T3 Code style).
@@ -240,8 +251,8 @@ All heavy Rust/Cargo builds, tests, clippy gates, and `pnpm protocol:rehash` run
 - **Protocol & OSS/Cloud boundary:** Every protocol shape change bumps `LOCAL_DAEMON_PROTOCOL_VERSION` (and `RELAY_PEER_PROTOCOL_VERSION` if peers change), updates `pnpm protocol:generate`, rehashes via `boat.dev` (`pnpm protocol:rehash`), and updates Cloud's `.github/chariox-revision` + web feature minimum only when required. Zero Cloud-only logic in OSS (`scripts/oss-boundary-guard.mjs`).
 - **No legacy shims:** Delete old v1 App Tab paths and QuickJS-in-WASM in the same change sequence rather than carrying fallbacks (`no-legacy-read-paths`).
 - **Security invariants (MP-11):**
-  - App views stay in opaque `srcdoc` iframes (`sandbox="allow-scripts"`, no `allow-same-origin`); trusted chrome renders outside the iframe.
+  - App views execute only in clients enforcing the AV1 browser containment boundary (dedicated restricted browser/WebView process + fresh restricted profile, passing the full 36-attack egress matrix on paired heads); unenforced ordinary browser tabs fail closed. Inside enforced clients, views run in opaque `srcdoc` iframes (`sandbox="allow-scripts"`, no `allow-same-origin`) with trusted chrome strictly outside the iframe.
   - Raw Vault values and provider credentials never enter App worker memory or model-visible outputs.
-  - Brokered provider harnesses run strictly inside OS containment (`app_data` or owner-approved `user_folder`s) and are killed on close/uninstall/generation swap.
+  - Brokered provider harnesses and App workers run strictly inside OS containment (`app_data` or owner-approved `user_folder`s); folder-grant revocation fences the grant and stops/replaces affected App workers and terminates affected brokered harnesses before acknowledging revocation.
 - **UI rules (Cloud Web):** All App OS surfaces read kernel data only through `useResource` and mutate only through `useAction`; no debug/background error banners; popups without headers/close buttons; only `--ui-text` and `--ui-text-small` font sizes.
 - **Verification discipline:** Every PR proves its change with fail-first tests and real-path drills; screenshots/logs/recordings stay under `~/.chariox/dev/<task>/` (never committed).
