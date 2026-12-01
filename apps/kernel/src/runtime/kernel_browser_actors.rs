@@ -190,6 +190,9 @@ impl KernelBrowserActors {
         }
         Ok(discovered)
     }
+    pub(crate) fn has_live_tabs(&self) -> bool {
+        self.generation > 0 && !self.tabs.snapshot().0.is_empty()
+    }
     // MP-08/MP-10/MP-11: reuse only an already observed exact generation/document.
     // The controller still checks that live document before physical dispatch.
     pub(crate) fn input_is_current(&self, params: &Value) -> bool {
