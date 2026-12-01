@@ -46,20 +46,16 @@ impl ProviderProcessService {
     }
 
     pub fn initialize_runtime(&mut self, run: &RuntimeProviderRun) -> Result<(), DaemonError> {
-        self.refuse_launch_while_stopping()?;
-        if let Some(binding) = Self::initialize_runtime_binding(run)? {
+        let gate = self.spawn_gate.clone();
+        gate.refuse_if_closed()?;
+        if let Some(binding) = Self::initialize_runtime_binding_with_credentials(
+            run,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+            &gate,
+        )? {
             self.apply_runtime_binding(run.id(), binding)?;
         }
         Ok(())
-    }
-
-    fn initialize_runtime_binding(
-        run: &RuntimeProviderRun,
-    ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
-        Self::initialize_runtime_binding_with_credentials(
-            run,
-            &crate::provider::ProviderCredentialEnvironment::default(),
-        )
     }
 
     /// Callers outside the service start a child through the store, which
@@ -67,6 +63,7 @@ impl ProviderProcessService {
     pub(super) fn initialize_runtime_binding_with_credentials(
         run: &RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
+        spawn_gate: &crate::provider::ProviderSpawnGate,
     ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
         // A held handshake can be failed on release: the failure is read after the hold.
         #[cfg(test)]
@@ -94,7 +91,7 @@ impl ProviderProcessService {
         // from an async worker. The provider calls back into this kernel's MCP
         // server during initialization, so yield the worker while waiting.
         // Calls already on a blocking thread or outside Tokio stay synchronous.
-        let initialize = || Self::initialize_runtime_binding_sync(run, credentials);
+        let initialize = || Self::initialize_runtime_binding_sync(run, credentials, spawn_gate);
         if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
             handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         }) {
@@ -107,6 +104,7 @@ impl ProviderProcessService {
     fn initialize_runtime_binding_sync(
         run: &RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
+        spawn_gate: &crate::provider::ProviderSpawnGate,
     ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
         if run.adapter_key() == "dev-stub" && run.provider() == "runtime-init-fail" {
             return Err(DaemonError::ProviderProtocol {
@@ -129,7 +127,7 @@ impl ProviderProcessService {
             && run.client_interface().is_chariox()
             && !crate::provider::provider_run_uses_claude_native_bridge(run)
         {
-            return initialize_claude_runtime_with_credentials(run, credentials)
+            return initialize_claude_runtime_with_credentials(run, credentials, spawn_gate)
                 .map(ProviderRuntimeBinding::Claude)
                 .map(Some);
         }

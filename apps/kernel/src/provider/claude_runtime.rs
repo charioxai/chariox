@@ -65,12 +65,14 @@ pub(crate) fn initialize_claude_runtime(
     initialize_claude_runtime_with_credentials(
         run,
         &crate::provider::ProviderCredentialEnvironment::default(),
+        &Default::default(),
     )
 }
 
 pub(crate) fn initialize_claude_runtime_with_credentials(
     run: &RuntimeProviderRun,
     credentials: &crate::provider::ProviderCredentialEnvironment,
+    spawn_gate: &crate::provider::ProviderSpawnGate,
 ) -> Result<ClaudeRuntimeBinding, DaemonError> {
     let program = run
         .pty_program()
@@ -102,6 +104,12 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
     let working_directory = run.working_directory().cloned();
     let output_notifier = crate::provider::output_ready::ProviderEventNotifier::default();
     let child_started_at_ms = crate::session::unix_epoch_ms();
+    let capture = |child| {
+        ClaudeRuntimeProcess::new(child).map_err(|error| DaemonError::LocalTransport {
+            operation: "claude_capture_process_ownership",
+            message: error.to_string(),
+        })
+    };
     let (child, stdin, output, resources, adopted) = match crate::hot_reload::take_claude(run.id())
     {
         Some(handover) => {
@@ -118,9 +126,10 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
                 operation: "adopt_claude_runtime",
                 message: format!("failed to set up inherited Claude Code output: {error}"),
             })?;
-            (child, stdin, output, resources, Some(adopted))
+            (capture(child)?, stdin, output, resources, Some(adopted))
         }
-        None => {
+        // Capturing the child records it for the stop's deadline exit.
+        None => spawn_gate.start(|| {
             let (child, stdin, output, resources) = spawn_claude_child(
                 run.id(),
                 run.agent_instance_id().unwrap_or(run.id()),
@@ -133,14 +142,9 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
                 "initialize_claude_runtime",
                 &output_notifier,
             )?;
-            (child, stdin, output, resources, None)
-        }
+            Ok((capture(child)?, stdin, output, resources, None))
+        })?,
     };
-
-    let child = ClaudeRuntimeProcess::new(child).map_err(|error| DaemonError::LocalTransport {
-        operation: "claude_capture_process_ownership",
-        message: error.to_string(),
-    })?;
     let mut binding = ClaudeRuntimeBinding {
         state: ClaudeRuntimeState {
             run_context: run.clone(),
@@ -171,6 +175,7 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
             child_started_at_ms: adopted.is_none().then_some(child_started_at_ms),
             run_process_start: None,
             child,
+            spawn_gate: spawn_gate.clone(),
             resources: Some(resources),
             stdin,
             output,
@@ -835,20 +840,23 @@ fn restart_claude_runtime(
     let working_directory = run.working_directory().cloned();
     let output_notifier = state.output_notifier.clone();
     let child_started_at_ms = crate::session::unix_epoch_ms();
-    let (stdin, output, resources) = state.child.replace_with(|| {
-        let (child, stdin, output, resources) = spawn_claude_child(
-            run.id(),
-            run.agent_instance_id().unwrap_or(run.id()),
-            &state.program,
-            &args,
-            &env,
-            &state.provider_credential_env,
-            &env_remove,
-            working_directory.as_ref(),
-            operation,
-            &output_notifier,
-        )?;
-        Ok((child, (stdin, output, resources)))
+    let spawn_gate = state.spawn_gate.clone();
+    let (stdin, output, resources) = spawn_gate.start(|| {
+        state.child.replace_with(|| {
+            let (child, stdin, output, resources) = spawn_claude_child(
+                run.id(),
+                run.agent_instance_id().unwrap_or(run.id()),
+                &state.program,
+                &args,
+                &env,
+                &state.provider_credential_env,
+                &env_remove,
+                working_directory.as_ref(),
+                operation,
+                &output_notifier,
+            )?;
+            Ok((child, (stdin, output, resources)))
+        })
     })?;
     *state
         .process_identity
@@ -1043,6 +1051,7 @@ mod tests {
                 child_started_at_ms: None,
                 run_process_start: None,
                 child,
+                spawn_gate: Default::default(),
                 resources: None,
                 stdin,
                 output,

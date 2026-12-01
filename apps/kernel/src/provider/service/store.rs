@@ -706,10 +706,17 @@ impl ProviderProcessServiceStore {
             .reconcile_run_liveness_provider_only(session_id, run_id, process_running)
     }
 
-    /// From here on no provider run starts, so the stop's own termination of
-    /// the committed runs ends every provider process this kernel launched.
+    /// From here on no provider run or process starts, so the stop's own
+    /// termination of the committed runs, or its deadline exit, ends every
+    /// provider process this kernel launched. Waits for a start in progress.
     pub(crate) fn stop_launches_for_shutdown(&self) {
-        self.write().kernel_stopping = true;
+        let gate = self.spawn_gate();
+        gate.close();
+    }
+
+    /// Every provider process start of this kernel goes through it.
+    pub(crate) fn spawn_gate(&self) -> crate::provider::ProviderSpawnGate {
+        self.read().spawn_gate.clone()
     }
 
     pub(crate) fn terminate_session_runs_provider_only(
@@ -745,18 +752,16 @@ impl ProviderProcessServiceStore {
     }
 
     /// A structured provider's child (Claude's `-p` process) starts here, outside
-    /// the run's retirement, which never sees it: none starts once the kernel
-    /// stops, and one that started as the stop began ends with its binding here.
+    /// the run's retirement, which never sees it: it starts only through the
+    /// spawn gate, so none starts once the kernel stops.
     pub(crate) fn initialize_runtime_binding_with_credentials(
         &self,
         run: &RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
     ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
-        self.read().refuse_launch_while_stopping()?;
-        let binding =
-            ProviderProcessService::initialize_runtime_binding_with_credentials(run, credentials)?;
-        self.read().refuse_launch_while_stopping()?;
-        Ok(binding)
+        let gate = self.spawn_gate();
+        gate.refuse_if_closed()?;
+        ProviderProcessService::initialize_runtime_binding_with_credentials(run, credentials, &gate)
     }
 
     pub(crate) fn apply_runtime_binding(
