@@ -5,6 +5,7 @@
 
 #[cfg(any(test, not(target_os = "linux")))]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
+#[cfg(any(test, target_os = "linux"))]
 use std::collections::BTreeSet;
 
 const DETACH_GRACE: std::time::Duration = std::time::Duration::from_millis(500);

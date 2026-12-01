@@ -1,7 +1,9 @@
 //! A process this kernel did not start (a dead kernel's provider) is signalled
 //! only through a handle pinned to its witnessed birth. What this kernel starts
 //! is contained by its run (`runtime::containment`).
-use std::{collections::BTreeMap, io};
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::io;
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]

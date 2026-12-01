@@ -918,12 +918,15 @@ const FIXTURE_READY_BUDGET: Duration = Duration::from_secs(120);
 fn contained<'a>(command: &'a mut Command, root: &Path) -> &'a mut Command {
     let run = crate::runtime::process_resources::Run::new("kernel-access-fixture").unwrap();
     run.join(command);
+    #[cfg(target_os = "linux")]
     std::fs::write(
         root.join("run.cgroup"),
         run.path().as_os_str().as_encoded_bytes(),
     )
     .unwrap();
-    // The reaper ends it by its path.
+    #[cfg(not(target_os = "linux"))]
+    let _ = root;
+    // The reaper ends it by its path (Linux) or by the fixture's group (macOS).
     std::mem::forget(run);
     command
 }
@@ -931,11 +934,18 @@ fn contained<'a>(command: &'a mut Command, root: &Path) -> &'a mut Command {
 /// handle is still unreaped here, so its pid cannot belong to another process.
 fn reap_fixture(child: &mut Child, root: &Path) {
     if child.id() > 1 {
+        // macOS: the fixture leads its run's group, which its unreaped PID
+        // names alone; what left the group escapes (the stated limit).
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
         let _ = child.kill();
     }
     let _ = child.wait();
     // Provider servers the kernel started run in sessions of their own; the
     // fixture's run holds them all.
+    #[cfg(target_os = "linux")]
     if let Ok(path) = std::fs::read_to_string(root.join("run.cgroup")) {
         if let Some(run) = crate::runtime::process_resources::Run::adopt(Path::new(&path)) {
             run.end();
@@ -1015,6 +1025,8 @@ impl Drop for StartingKernel {
     }
 }
 
+/// Linux: a job in its own session is still in the run; on macOS it escapes.
+#[cfg(target_os = "linux")]
 #[test]
 fn reaping_a_fixture_ends_the_job_its_kernel_detached() {
     let root = std::env::temp_dir().join(format!("a{:016x}", rand::random::<u64>()));

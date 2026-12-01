@@ -374,9 +374,11 @@ impl SetupRuns {
         let saved = {
             let mut run = lock(&live.run);
             #[cfg(target_os = "linux")]
-            {
-                run.run = Some(script_run.path().to_path_buf());
-            }
+            let path = Some(script_run.path().to_path_buf());
+            // A group is no proof after a restart (`settle_orphan`).
+            #[cfg(not(target_os = "linux"))]
+            let path = None;
+            run.run = path;
             self.persist(&run).ok()
         };
         if saved.is_none() {
@@ -926,10 +928,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         view.state = EnvironmentOperationState::Running;
+        #[cfg(target_os = "linux")]
+        let path = Some(earlier.path().to_path_buf());
+        #[cfg(not(target_os = "linux"))]
+        let path = None;
         runs.persist(&StoredRun {
             view,
             script_digest: digest(&["true"]),
-            run: Some(earlier.path().to_path_buf()),
+            run: path,
         })
         .unwrap();
         // The earlier kernel life ends without its destructors.
@@ -937,6 +943,7 @@ mod tests {
         child
     }
 
+    #[cfg(target_os = "linux")]
     fn exited(child: &mut std::process::Child) -> bool {
         (0..200).any(|_| {
             let done = child.try_wait().unwrap().is_some();
@@ -945,6 +952,9 @@ mod tests {
         })
     }
 
+    /// macOS keeps no run of an earlier life: its script runs on (the stated
+    /// limit), and the run still settles as failed.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restarted_kernel_ends_the_script_the_previous_one_left_before_admitting_another() {
         let dir = scratch();
