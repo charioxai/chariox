@@ -154,7 +154,7 @@ async function runCharioxArm(runIndex, runDir) {
     const kernelHome = path.join(stateDir, 'chariox-home');
     await mkdir(kernelHome, { recursive: true, mode: 0o700 });
     const kernelChild = spawnLogged(suite.kernelBin, [], {
-      HOME: path.join(stateDir, 'home'),
+      ...(suite.preserveHome ? {} : { HOME: path.join(stateDir, 'home') }),
       CHARIOX_HOME: kernelHome,
       CHARIOX_LOG_DIR: logsDir,
       CHARIOX_KERNEL_HOST: '127.0.0.1',
