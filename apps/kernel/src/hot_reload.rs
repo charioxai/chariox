@@ -1144,12 +1144,46 @@ impl Prepared {
 
 static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
 
-type RestartAnswer = tokio::sync::oneshot::Sender<Result<(), String>>;
+/// Why a hot reload was not prepared; the kernel keeps running either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReloadRefusal {
+    /// It was requested to end one app-lock hold, and that hold was no longer the current one
+    /// when the reload would have committed.
+    HoldEnded,
+    Refused(String),
+}
+
+impl std::fmt::Display for ReloadRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HoldEnded => f.write_str(
+                "the operation this reload was requested for finished; nothing was changed and every agent keeps running",
+            ),
+            Self::Refused(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<String> for ReloadRefusal {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<&str> for ReloadRefusal {
+    fn from(reason: &str) -> Self {
+        Self::Refused(reason.to_owned())
+    }
+}
+
+type RestartAnswer = tokio::sync::oneshot::Sender<Result<(), ReloadRefusal>>;
 /// A requested restart with the deadline its requester's wait gives it, fixed when it was enqueued:
-/// time spent behind another reload counts against it.
+/// time spent behind another reload counts against it. With `hold`, it commits only while that
+/// app-lock hold is still the current one.
 struct RestartRequest {
     answer: RestartAnswer,
     deadline: Instant,
+    hold: Option<u64>,
 }
 static RESTART_REQUESTS: OnceLock<tokio::sync::mpsc::UnboundedSender<RestartRequest>> =
     OnceLock::new();
@@ -1253,13 +1287,25 @@ fn admit_abort_into<'a>(
 /// The last step before the reload commits, with admission held shut by the write lock: no
 /// abort arrived since the safe point and nothing is busy. Otherwise the safe point was
 /// spoiled: admission opens again and the caller waits for the next one.
+#[derive(Debug, PartialEq, Eq)]
+enum SafePoint {
+    Committed,
+    /// Work landed or the deadline passed: admission is open again, and a retry may commit.
+    Spoiled,
+    /// The hold the reload was requested for ended: admission is open again, nothing commits.
+    HoldEnded,
+}
+
+/// A reload requested for one app-lock `hold` commits on that same hold: the commit runs while
+/// the hold cannot end (`app_lock::while_held`), so no check is ever stale by the time it acts.
 fn commit_safe_point_into(
     gate: &std::sync::RwLock<bool>,
     late: &std::sync::atomic::AtomicUsize,
     committed: &std::sync::atomic::AtomicBool,
     busy: &(dyn Fn() -> Vec<String> + Sync),
     deadline: Option<Instant>,
-) -> bool {
+    hold: Option<u64>,
+) -> SafePoint {
     let mut closed = gate
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1268,13 +1314,20 @@ fn commit_safe_point_into(
     let spoiled = late.swap(0, std::sync::atomic::Ordering::SeqCst) > 0
         || !busy().is_empty()
         || deadline.is_some_and(|deadline| Instant::now() >= deadline);
-    if spoiled {
-        *closed = false;
-        false
+    let commit = || committed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let end = if spoiled {
+        SafePoint::Spoiled
+    } else if let Some(hold) = hold {
+        crate::runtime::app_lock::while_held(hold, commit)
+            .map_or(SafePoint::HoldEnded, |()| SafePoint::Committed)
     } else {
-        committed.store(true, std::sync::atomic::Ordering::SeqCst);
-        true
+        commit();
+        SafePoint::Committed
+    };
+    if end != SafePoint::Committed {
+        *closed = false;
     }
+    end
 }
 
 /// Waits until no running turn is held by a command, or the caller's deadline
@@ -1345,19 +1398,27 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
         // A request answers within the requester's own wait: its deadline was fixed when it was
         // enqueued, so a reload it was told "did not prepare in time" never commits behind its back,
         // and a request that waited behind another reload past its deadline is refused unprepared.
-        let (answer, requested_deadline) = match answer {
+        let (answer, requested_deadline, hold) = match answer {
             Some(request) => {
                 if Instant::now() >= request.deadline || request.answer.is_closed() {
                     let _ = request.answer.send(Err(
-                        "the hot reload did not prepare in time; nothing was changed and every agent keeps running".to_string(),
+                        "the hot reload did not prepare in time; nothing was changed and every agent keeps running".into(),
                     ));
                     continue;
                 }
-                (Some(request.answer), Some(request.deadline))
+                // Its hold already ended: nothing to prepare (the commit checks it again).
+                if request
+                    .hold
+                    .is_some_and(|hold| crate::runtime::app_lock::while_held(hold, || ()).is_none())
+                {
+                    let _ = request.answer.send(Err(ReloadRefusal::HoldEnded));
+                    continue;
+                }
+                (Some(request.answer), Some(request.deadline), request.hold)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
-        match prepare(&terminals, &handover_path, requested_deadline).await {
+        match prepare(&terminals, &handover_path, requested_deadline, hold).await {
             Ok(terminals) => {
                 *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Prepared::new(terminals, handover_path));
@@ -1371,7 +1432,7 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
                 crate::logging::error_with_fields(
                     "hot_reload",
                     "hot reload refused; the kernel keeps running",
-                    serde_json::json!({ "reason": reason }),
+                    serde_json::json!({ "reason": reason.to_string() }),
                 );
                 if let Some(answer) = answer {
                     let _ = answer.send(Err(reason));
@@ -1388,27 +1449,28 @@ pub async fn request_restart() -> Result<(), String> {
     let Some(requests) = RESTART_REQUESTS.get() else {
         return Err("hot reload is unavailable on this kernel".into());
     };
-    let reply = enqueue_restart(requests)?;
+    let reply = enqueue_restart(requests, None)?;
     match tokio::time::timeout(request_wait(), reply).await {
-        Ok(Ok(result)) => result,
+        Ok(Ok(result)) => result.map_err(|refusal| refusal.to_string()),
         Ok(Err(_)) => Err("the kernel is already stopping".into()),
         Err(_) => Err("the hot reload did not prepare in time".into()),
     }
 }
 
 /// `request_restart` for a thread outside the runtime (the kernel's own watchdog): the same
-/// request and wait. It cannot use the runtime's timer, which may be what stopped advancing.
-pub(crate) fn request_restart_from_thread() -> Result<(), String> {
+/// request and wait, to end app-lock `hold`, so it commits only while that hold still stands. It
+/// cannot use the runtime's timer, which may be what stopped advancing.
+pub(crate) fn request_restart_from_thread(hold: u64) -> Result<(), ReloadRefusal> {
     let Some(requests) = RESTART_REQUESTS.get() else {
         return Err("hot reload is unavailable on this kernel".into());
     };
-    let mut reply = enqueue_restart(requests)?;
+    let mut reply = enqueue_restart(requests, Some(hold))?;
     let deadline = Instant::now() + request_wait();
     loop {
         match reply.try_recv() {
             Ok(result) => return result,
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                return Err("the kernel is already stopping".into())
+                return Err("the kernel is already stopping".into());
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
         }
@@ -1427,12 +1489,14 @@ pub(crate) fn reload_patience() -> Duration {
 /// Queues a restart request with its deadline, fixed now.
 fn enqueue_restart(
     requests: &tokio::sync::mpsc::UnboundedSender<RestartRequest>,
-) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {
+    hold: Option<u64>,
+) -> Result<tokio::sync::oneshot::Receiver<Result<(), ReloadRefusal>>, String> {
     let (answer, reply) = tokio::sync::oneshot::channel();
     requests
         .send(RestartRequest {
             answer,
             deadline: Instant::now() + requested_reload_patience(),
+            hold,
         })
         .map_err(|_| "hot reload is unavailable on this kernel".to_string())?;
     Ok(reply)
@@ -1453,7 +1517,8 @@ async fn prepare(
     terminals: &RoomTerminalService,
     handover_path: &std::path::Path,
     requested_deadline: Option<Instant>,
-) -> Result<Vec<(TerminalHandover, OwnedFd)>, String> {
+    hold: Option<u64>,
+) -> Result<Vec<(TerminalHandover, OwnedFd)>, ReloadRefusal> {
     crate::logging::info_with_fields(
         "hot_reload",
         "hot reload requested; preparing",
@@ -1496,12 +1561,12 @@ async fn prepare(
             Ok(Err(error)) => {
                 terminals.release_handover();
                 set_admission_closed(false);
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
             Err(error) => {
                 terminals.release_handover();
                 set_admission_closed(false);
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
         };
         let committed = match BUSY_TURNS.get() {
@@ -1511,18 +1576,29 @@ async fn prepare(
                 &COMMITTED,
                 busy.as_ref(),
                 deadline,
+                hold,
             ),
-            None => true,
+            None => match hold {
+                Some(hold) if crate::runtime::app_lock::while_held(hold, || ()).is_none() => {
+                    SafePoint::HoldEnded
+                }
+                _ => SafePoint::Committed,
+            },
         };
-        if committed {
-            return Ok(handed);
+        match committed {
+            SafePoint::Committed => return Ok(handed),
+            SafePoint::HoldEnded => {
+                terminals.release_handover();
+                return Err(ReloadRefusal::HoldEnded);
+            }
+            SafePoint::Spoiled => {}
         }
         // An abort (or other work) landed during terminal preparation: that safe point is
         // spoiled. Nothing was committed; prepare again within the caller's deadline.
         terminals.release_handover();
         drop(handed);
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err("the reload's deadline passed before the kernel reached a safe point; nothing was changed and every agent keeps running".to_string());
+            return Err("the reload's deadline passed before the kernel reached a safe point; nothing was changed and every agent keeps running".into());
         }
     }
 }
@@ -1842,13 +1918,10 @@ mod tests {
         // An abort is never refused while the gate is closed, but it is counted.
         drop(admit_abort_into(&gate, &late, &committed));
         assert_eq!(late.load(Ordering::SeqCst), 1);
-        assert!(!commit_safe_point_into(
-            &gate,
-            &late,
-            &committed,
-            &nothing_busy,
-            None
-        ));
+        assert_eq!(
+            commit_safe_point_into(&gate, &late, &committed, &nothing_busy, None, None),
+            SafePoint::Spoiled
+        );
         assert!(
             !*gate.read().unwrap(),
             "the spoiled safe point opens admission again"
@@ -1856,13 +1929,10 @@ mod tests {
         assert!(!committed.load(Ordering::SeqCst));
         // The next attempt, with no late abort and nothing busy, commits and stays closed.
         *gate.write().unwrap() = true;
-        assert!(commit_safe_point_into(
-            &gate,
-            &late,
-            &committed,
-            &nothing_busy,
-            None
-        ));
+        assert_eq!(
+            commit_safe_point_into(&gate, &late, &committed, &nothing_busy, None, None),
+            SafePoint::Committed
+        );
         assert!(*gate.read().unwrap());
         assert!(committed.load(Ordering::SeqCst));
         // After the commit an abort is the shutdown's own: not counted.
@@ -1879,23 +1949,47 @@ mod tests {
         let nothing_busy = || Vec::<String>::new();
         // Terminal preparation used the caller's time up: the last probe is empty, too late.
         let expired = Instant::now() - Duration::from_millis(1);
-        assert!(!commit_safe_point_into(
-            &gate,
-            &late,
-            &committed,
-            &nothing_busy,
-            Some(expired)
-        ));
+        assert_eq!(
+            commit_safe_point_into(&gate, &late, &committed, &nothing_busy, Some(expired), None),
+            SafePoint::Spoiled
+        );
         assert!(!*gate.read().unwrap(), "admission is open again");
         assert!(!committed.load(Ordering::SeqCst));
         *gate.write().unwrap() = true;
-        assert!(commit_safe_point_into(
-            &gate,
-            &late,
-            &committed,
-            &nothing_busy,
-            Some(Instant::now() + Duration::from_secs(30))
-        ));
+        assert_eq!(
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &nothing_busy,
+                Some(Instant::now() + Duration::from_secs(30)),
+                None
+            ),
+            SafePoint::Committed
+        );
+    }
+
+    #[test]
+    fn a_reload_for_a_hold_that_ended_does_not_commit_and_reopens_admission() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let gate = std::sync::RwLock::new(true);
+        let late = AtomicUsize::new(0);
+        let committed = AtomicBool::new(false);
+        let nothing_busy = || Vec::<String>::new();
+        // No hold ever gets this id: the hold the watchdog decided on is gone at the commit.
+        assert_eq!(
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &nothing_busy,
+                None,
+                Some(u64::MAX)
+            ),
+            SafePoint::HoldEnded
+        );
+        assert!(!*gate.read().unwrap(), "admission is open again");
+        assert!(!committed.load(Ordering::SeqCst), "nothing committed");
     }
 
     #[test]
@@ -1905,9 +1999,10 @@ mod tests {
         let late = AtomicUsize::new(0);
         let committed = AtomicBool::new(false);
         let busy = || vec!["run-a".to_string()];
-        assert!(!commit_safe_point_into(
-            &gate, &late, &committed, &busy, None
-        ));
+        assert_eq!(
+            commit_safe_point_into(&gate, &late, &committed, &busy, None, None),
+            SafePoint::Spoiled
+        );
         assert!(!*gate.read().unwrap());
     }
 
@@ -1915,8 +2010,8 @@ mod tests {
     async fn a_requests_deadline_is_fixed_when_it_is_enqueued_not_when_it_is_dequeued() {
         let (requests, mut queue) = tokio::sync::mpsc::unbounded_channel::<RestartRequest>();
         let before = Instant::now();
-        let _first = enqueue_restart(&requests).unwrap();
-        let _second = enqueue_restart(&requests).unwrap();
+        let _first = enqueue_restart(&requests, None).unwrap();
+        let _second = enqueue_restart(&requests, None).unwrap();
         // Another reload holds the queue; the second request is dequeued much later.
         tokio::time::sleep(Duration::from_millis(60)).await;
         let first = queue.recv().await.unwrap();

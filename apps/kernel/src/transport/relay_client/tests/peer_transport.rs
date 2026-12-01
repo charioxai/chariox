@@ -841,9 +841,12 @@ impl ControlledWorkspaceLiveSyncWorker {
         // Destroying is one removal attempt under the app lock; its pending retirement is retried.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            match RemoteLeaseRuntime::new(&mut *self.app.lock().await)
-                .destroy_execution_lease(&self.lease_id)
-            {
+            // The app lock is released before the retry sleeps.
+            let attempt = {
+                let mut app = self.app.lock().await;
+                RemoteLeaseRuntime::new(&mut app).destroy_execution_lease(&self.lease_id)
+            };
+            match attempt {
                 Err(error)
                     if crate::pty::cleanup_retained_for_retry(&error)
                         && std::time::Instant::now() < deadline =>

@@ -119,6 +119,14 @@ impl HolderSlot {
         HolderMark { slot: self, id }
     }
 
+    fn while_held<R>(&self, id: u64, act: impl FnOnce() -> R) -> Option<R> {
+        let holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        holder
+            .as_ref()
+            .filter(|holder| holder.id == id)
+            .map(|_| act())
+    }
+
     fn current(&self) -> Option<AppLockHolder> {
         self.holder
             .lock()
@@ -157,6 +165,13 @@ pub(crate) fn operation_name<T>(_: &T) -> &'static str {
 
 pub(crate) fn current_holder() -> Option<AppLockHolder> {
     HOLDER.current()
+}
+
+/// Runs `act` only while hold `id` is the current one, and keeps that hold from ending (its
+/// release waits on the holder slot) until `act` returns: an action decided on a hold is taken on
+/// that same hold, or not at all. `act` must be quick and take no other lock.
+pub(crate) fn while_held<R>(id: u64, act: impl FnOnce() -> R) -> Option<R> {
+    HOLDER.while_held(id, act)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -248,6 +263,47 @@ pub(crate) fn app_lock_health_snapshot() -> AppLockHealthSnapshot {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// An action decided on one hold runs only on that hold, and the hold cannot end under it.
+    #[test]
+    fn an_action_runs_only_on_the_hold_it_was_decided_on_and_holds_its_end_back() {
+        static SLOT: HolderSlot = HolderSlot::new();
+        let first = SLOT.mark("first");
+        let id = SLOT.current().unwrap().id;
+        let (acting, release) = (
+            Arc::new(std::sync::Barrier::new(2)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let ended = std::thread::spawn({
+            let (acting, release) = (Arc::clone(&acting), Arc::clone(&release));
+            move || {
+                acting.wait();
+                drop(first);
+                release.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        });
+        let acted = SLOT.while_held(id, || {
+            acting.wait();
+            std::thread::sleep(Duration::from_millis(50));
+            release.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(acted, Some(()));
+        assert!(
+            ended.join().unwrap(),
+            "the hold ended only after the action finished"
+        );
+        assert_eq!(
+            SLOT.while_held(id, || ()),
+            None,
+            "an ended hold acts no more"
+        );
+        let _next = SLOT.mark("next");
+        assert_eq!(
+            SLOT.while_held(id, || ()),
+            None,
+            "a new hold is not the one decided on"
+        );
+    }
 
     #[tokio::test]
     async fn instrumented_lock_records_wait_and_hold_per_site() {
