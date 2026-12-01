@@ -2143,8 +2143,9 @@ pub(super) fn is_plain(
 }
 
 /// MP-08/MP-09/MP-10/MP-11: a failed or vanished provider turn ends a Working task
-/// (plain: cancelled; with ledger work: blocked for the owner); an already
-/// blocked/terminal task keeps its disposition.
+/// (plain: cancelled; with ledger work: blocked for the owner); a blocked or
+/// waiting task keeps its disposition while its turn still ends, and a terminal
+/// task is left alone.
 pub(crate) fn end_failed_turn(
     store: &DurableKernelStateStore,
     task: &AgentTaskExecution,
@@ -2152,7 +2153,7 @@ pub(crate) fn end_failed_turn(
 ) -> Result<Option<AgentTaskExecution>, DaemonError> {
     if !matches!(
         task.state,
-        ExecutionState::Working | ExecutionState::Blocked
+        ExecutionState::Working | ExecutionState::Blocked | ExecutionState::Waiting
     ) {
         return Ok(None);
     }

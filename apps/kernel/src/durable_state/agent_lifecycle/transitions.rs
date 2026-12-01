@@ -700,13 +700,17 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         } => {
             let mut t = load(tx, &task)?;
             if t.prompt_id != prompt
-                || !matches!(t.state, ExecutionState::Working | ExecutionState::Blocked)
+                || !matches!(
+                    t.state,
+                    ExecutionState::Working | ExecutionState::Blocked | ExecutionState::Waiting
+                )
             {
                 return Err(error("stale failed-turn intent"));
             }
-            if t.state == ExecutionState::Blocked {
-                // The turn blocked its task before it failed: the block stays for the owner,
-                // and the turn still ended.
+            if t.state != ExecutionState::Working {
+                // The turn blocked its task, or the owner already answered its question, before
+                // it failed: the block or the owner's continuation stays, and the turn still
+                // ended.
                 super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
                 super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
                 return Ok(Outcome::Task(t));
