@@ -364,7 +364,6 @@ impl<'a> KernelSessionService<'a> {
                     &self.app.durable_state_store(),
                     obligation.as_deref(),
                     &agent,
-                    || self.current_parent(agent.id()),
                 )?;
                 return Ok(agent);
             }
@@ -416,18 +415,8 @@ impl<'a> KernelSessionService<'a> {
             &self.app.durable_state_store(),
             obligation.as_deref(),
             &agent,
-            || self.current_parent(agent.id()),
         )?;
         Ok(agent)
-    }
-
-    fn current_parent(&self, agent: &str) -> Option<String> {
-        self.app
-            .agents
-            .get_agent(agent)
-            .ok()?
-            .parent_agent_id()
-            .map(str::to_owned)
     }
 
     pub(crate) fn apply_workflow_code_definition(

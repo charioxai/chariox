@@ -706,9 +706,18 @@ pub(crate) enum Operation {
     },
     /// The owner moved a delegate under another parent: the old parent's tasks, in whichever
     /// room they are, give up their claim on its work, which now belongs to the new parent.
+    /// The move is recorded for the delegate's spawn receipt.
     ReleaseMovedDelegate {
         parent: String,
         delegate: String,
+    },
+    /// The spawn receipt naming `delegate` took up `parent`'s delegate obligation `obligation`.
+    /// When the owner moved the delegate before that, the move found no claim to end; any such
+    /// move, even back to `parent`, ended the delegation the spawn began, so its claim ends here.
+    ReleaseSpawnOfMovedDelegate {
+        parent: String,
+        delegate: String,
+        obligation: String,
     },
     WorkerResultReturned {
         room: String,

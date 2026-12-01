@@ -1729,9 +1729,10 @@ async fn stop_ends_the_task_of_an_agent_whose_delegate_moved_to_another_parent()
 
 /// Row 816: the owner moves a lane after the kernel published it and before the spawn receipt
 /// named it, in the order a spawn and a concurrent move can interleave. The move found no claim
-/// to end yet; the receipt sees the move and ends the old parent's claim itself.
-#[tokio::test]
-async fn a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim() {
+/// to end yet; the receipt finds the move's record and ends the old parent's claim itself. With
+/// `back`, the owner moves the lane away and back to its parent first: that ended the spawn's
+/// delegation too.
+async fn spawn_receipt_after_moves(back: bool) {
     let f = super::tests::fixture_with_run_profile(None, true, "claude", "claude");
     let room = f.request.session_id.clone();
     let orchestrator = f.request.target_agent_id.clone().unwrap();
@@ -1763,24 +1764,29 @@ async fn a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim() {
             .unwrap()
     };
     // The owner moves the published lane before its receipt.
-    f.state
-        .set_agent_parent(
-            crate::session::DEFAULT_LOCAL_USER_ID,
-            None,
-            crate::local::SetAgentParentRequest {
-                session_id: room.clone(),
-                agent_id: lane.id().to_owned(),
-                parent_agent_id: Some(successor.clone()),
-            },
-        )
-        .await
-        .unwrap();
+    let mut parents = vec![successor.clone()];
+    if back {
+        parents.push(orchestrator.clone());
+    }
+    for parent in parents {
+        f.state
+            .set_agent_parent(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                crate::local::SetAgentParentRequest {
+                    session_id: room.clone(),
+                    agent_id: lane.id().to_owned(),
+                    parent_agent_id: Some(parent),
+                },
+            )
+            .await
+            .unwrap();
+    }
     // The spawn's receipt.
     crate::runtime::room_dispatch_registration::spawn_receipt(
         &f.state.owned.durable_state_store,
         obligation.as_deref(),
         &lane,
-        || f.state.owned.current_parent(lane.id()),
     )
     .unwrap();
     let open: Vec<_> = f
@@ -1795,6 +1801,63 @@ async fn a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim() {
         .collect();
     assert!(
         open.is_empty(),
-        "the old parent keeps no claim on the lane moved before its receipt: {open:?}"
+        "back={back}: the old parent keeps no claim on the lane moved before its receipt: {open:?}"
     );
+}
+
+#[tokio::test]
+async fn a_spawn_receipt_after_the_lane_moved_ends_the_old_parents_claim() {
+    spawn_receipt_after_moves(false).await;
+}
+
+// Review P2 on #1870: a lane moved away and back before its spawn receipt.
+#[tokio::test]
+async fn a_spawn_receipt_after_the_lane_moved_away_and_back_ends_the_spawn_claim() {
+    spawn_receipt_after_moves(true).await;
+}
+
+// Review P1 on #1870: the old parent's claim survives a move whose release write failed; the
+// owner's retry of the same move ends it and the wait on the lane.
+#[tokio::test]
+async fn a_move_retried_after_its_release_failed_ends_the_old_parents_claim() {
+    let t = delegated_lane(true, false).await;
+    let store = &t.f.state.owned.durable_state_store;
+    store.agent_ledger_sql_for_test(
+        "CREATE TRIGGER fail_move_release BEFORE UPDATE ON agent_registrations
+         BEGIN SELECT RAISE(FAIL, 'injected release failure'); END;",
+    );
+    let failed =
+        t.f.state
+            .set_agent_parent(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                crate::local::SetAgentParentRequest {
+                    session_id: t.lane_room.clone(),
+                    agent_id: t.lane.clone(),
+                    parent_agent_id: t.successor.clone(),
+                },
+            )
+            .await;
+    assert!(failed.is_err(), "the release write fails once");
+    store.agent_ledger_sql_for_test("DROP TRIGGER fail_move_release;");
+    t.move_lane().await;
+    let after = store
+        .agent_task(&t.orchestrator_task.task_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        after.obligations.iter().all(|o| o.status != "open"),
+        "the retried move ends the old parent's claim: {:?}",
+        after.obligations
+    );
+    assert!(!store.agent_registration("reg-lane").unwrap().unwrap().live);
+    assert!(
+        store
+            .agent_inbox(&after.room_id, &t.orchestrator, 0)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "source_lost"),
+        "the wait on the moved lane ends with the retried move"
+    );
+    t.assert_lane_untouched();
 }

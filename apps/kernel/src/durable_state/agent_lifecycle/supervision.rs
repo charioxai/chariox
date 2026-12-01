@@ -158,11 +158,38 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             Ok(Outcome::Saved)
         }
         Operation::ReleaseMovedDelegate { parent, delegate } => {
+            tx.execute(
+                "INSERT INTO agent_moved_delegates(delegate_id) VALUES(?1) ON CONFLICT DO NOTHING",
+                params![delegate],
+            )
+            .map_err(sql)?;
             for t in obligated_agent_tasks(tx, &parent)? {
                 let room = t.room_id.clone();
                 release_delegates(tx, &room, t, &delegate, "delegate-moved", |o| {
                     o.resource_id.as_deref() == Some(delegate.as_str())
                 })?;
+            }
+            Ok(Outcome::Saved)
+        }
+        Operation::ReleaseSpawnOfMovedDelegate {
+            parent,
+            delegate,
+            obligation,
+        } => {
+            let moved: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_moved_delegates WHERE delegate_id=?1)",
+                    params![delegate],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if moved {
+                for t in obligated_agent_tasks(tx, &parent)? {
+                    let room = t.room_id.clone();
+                    release_delegates(tx, &room, t, &delegate, "delegate-moved", |o| {
+                        o.id == obligation
+                    })?;
+                }
             }
             Ok(Outcome::Saved)
         }

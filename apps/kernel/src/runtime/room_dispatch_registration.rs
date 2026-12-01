@@ -49,28 +49,26 @@ pub(crate) fn receipt(
 }
 
 /// Records that `spawned` took up its parent's delegate obligation `id`. The owner may move the
-/// published agent before this receipt names it; that move's release then found no claim to end.
-/// `current_parent`, read after the receipt, shows such a move, and the claim ends here instead.
+/// published agent before this receipt names it; that move's release then found no claim to end,
+/// and the move's record ends the claim here instead.
 pub(crate) fn spawn_receipt(
     store: &DurableKernelStateStore,
     id: Option<&str>,
     spawned: &AgentInstance,
-    current_parent: impl FnOnce() -> Option<String>,
 ) -> Result<(), DaemonError> {
     receipt(store, id, true, Some(spawned.id()))?;
-    let (Some(_), Some(parent)) = (id, spawned.parent_agent_id()) else {
+    let (Some(obligation), Some(parent)) = (id, spawned.parent_agent_id()) else {
         return Ok(());
     };
-    if current_parent().as_deref() != Some(parent) {
-        store
-            .agent_lifecycle(
-                crate::durable_state::agent_lifecycle::Operation::ReleaseMovedDelegate {
-                    parent: parent.into(),
-                    delegate: spawned.id().into(),
-                },
-            )
-            .map_err(|error| dispatch_error(id, Some(true), Some(spawned.id()), error))?;
-    }
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::ReleaseSpawnOfMovedDelegate {
+                parent: parent.into(),
+                delegate: spawned.id().into(),
+                obligation: obligation.into(),
+            },
+        )
+        .map_err(|error| dispatch_error(id, Some(true), Some(spawned.id()), error))?;
     Ok(())
 }
 
