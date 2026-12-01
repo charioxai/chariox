@@ -5678,6 +5678,106 @@ mod tests {
         );
     }
 
+    /// Review P1 on #1854: three workflow agents of one Room relaunch after a restart while their
+    /// handshakes are held, and the middle launch fails. Its cleanup leaves the Room to the later
+    /// launch that took it over: the other two turns reach their providers, on their own processes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_middle_workflow_launch_leaves_the_other_recoveries_in_the_room() {
+        let (runtime, session_id, agents) = runtime_with_workflow_prompts(3);
+        let holds: Vec<_> = agents
+            .iter()
+            .map(|agent| {
+                crate::provider::ProviderInitializationHold::install(
+                    agent,
+                    std::time::Duration::from_secs(10),
+                )
+            })
+            .collect();
+        let recovery = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.recover_durable_runtime_after_restart().await })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !holds.iter().all(|hold| hold.holding()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            holds.iter().all(|hold| hold.holding()),
+            "all three launches should wait in their handshakes"
+        );
+        // Each agent's newest run is the launch held for it; recovery picks the launch order.
+        let mut launches: Vec<(usize, crate::provider::RuntimeProviderRun)> = agents
+            .iter()
+            .enumerate()
+            .map(|(index, agent)| {
+                let run = runtime
+                    .owned
+                    .provider_store
+                    .get_latest_run_for_agent(&session_id, agent)
+                    .expect("each agent has a launched run");
+                (index, run)
+            })
+            .collect();
+        launches.sort_by(|(_, left), (_, right)| left.start_order().cmp(&right.start_order()));
+        let order: Vec<usize> = launches.iter().map(|(index, _)| *index).collect();
+        let held: Vec<String> = launches
+            .iter()
+            .map(|(_, run)| run.id().to_owned())
+            .collect();
+        let state_of = |run: &str| runtime.owned.provider_store.get_run(run).unwrap().state();
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_provider_run_id(),
+            Some(held[2].as_str()),
+            "the last launch holds the Room"
+        );
+        // The middle launch's handshake fails once released.
+        let _failure = crate::provider::ProviderLifecycleFailureInjection::install(
+            &held[1],
+            crate::provider::ProviderLifecycleFailureStage::Bind,
+        );
+        holds[order[1]].release();
+        while state_of(&held[1]) != crate::provider::ProviderRunState::Ended
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state_of(&held[1]),
+            crate::provider::ProviderRunState::Ended,
+            "the middle launch fails"
+        );
+        holds[order[0]].release();
+        holds[order[2]].release();
+        let summary = recovery.await.expect("recovery should finish");
+
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        for (agent, run) in [(&agents[order[0]], &held[0]), (&agents[order[2]], &held[2])] {
+            assert_ne!(
+                state_of(run),
+                crate::provider::ProviderRunState::Ended,
+                "the failed launch does not end {agent}'s process: {summary:?}"
+            );
+            assert_eq!(
+                runtime
+                    .owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, agent)
+                    .and_then(|prompt| prompt.durable_delivery_phase()),
+                Some(crate::session::DurablePromptDeliveryPhase::Delivered),
+                "{agent}'s turn reaches its provider: {summary:?}"
+            );
+        }
+    }
+
     /// Row 361: a workflow node's turn needs a new workflow-capable process after a restart, and
     /// its handshake does not answer. Another agent's turn still reaches its provider meanwhile,
     /// and the node's process keeps its workflow tools and node binding once released.

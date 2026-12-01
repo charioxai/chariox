@@ -348,6 +348,12 @@ impl DaemonApp {
         }
         let _ = ProviderProcessTracker::new(self).remove_run(started.run.id());
         self.providers.clear_runtime(started.run.id());
+        // Only a launch that still holds the Room's active run hands it back to its predecessor:
+        // a later launch in the Room (another agent's recovery) has taken it over and keeps it.
+        let holds_room = self
+            .sessions
+            .get_session(started.run.session_id())
+            .is_ok_and(|session| session.active_provider_run_id() == Some(started.run.id()));
         if let Ok(outcome) = self
             .providers
             .terminate_run_provider_only(started.run.session_id(), started.run.id())
@@ -360,7 +366,11 @@ impl DaemonApp {
             .ok();
             self.update_provider_run_projection(outcome.into_run());
         }
-        if let Some(previous_active_run_id) = started.previous_active_run_id.as_deref() {
+        if let Some(previous_active_run_id) = started
+            .previous_active_run_id
+            .as_deref()
+            .filter(|_| holds_room)
+        {
             let _ = ProviderRunActivationState::resume_provider_run_for_session(
                 self,
                 started.run.session_id(),

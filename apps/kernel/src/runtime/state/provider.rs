@@ -213,6 +213,31 @@ impl KernelRuntimeOwnedState {
         session_id: &str,
         run_id: &str,
     ) -> Result<crate::provider::RuntimeProviderRun, DaemonError> {
+        // The target is checked before any other run changes: a run that cannot take the Room
+        // back (another agent's process still starting) leaves the Room's current run alone.
+        let (target_run, locally_owned) = self.provider_run_for_activation(session_id, run_id)?;
+        let (resumable, operation) = if locally_owned {
+            (
+                target_run.state() == crate::provider::ProviderRunState::Parked,
+                "resume",
+            )
+        } else {
+            (
+                matches!(
+                    target_run.state(),
+                    crate::provider::ProviderRunState::Starting
+                        | crate::provider::ProviderRunState::Running
+                ),
+                "restore projected provider run",
+            )
+        };
+        if !resumable {
+            return Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: run_id.to_string(),
+                state: target_run.state(),
+                operation,
+            });
+        }
         let active_run_id = self
             .session_store
             .get_session(session_id)?
@@ -259,19 +284,7 @@ impl KernelRuntimeOwnedState {
             }
         }
 
-        let (target_run, locally_owned) = self.provider_run_for_activation(session_id, run_id)?;
         if !locally_owned {
-            if !matches!(
-                target_run.state(),
-                crate::provider::ProviderRunState::Starting
-                    | crate::provider::ProviderRunState::Running
-            ) {
-                return Err(DaemonError::InvalidProviderRunState {
-                    provider_run_id: run_id.to_string(),
-                    state: target_run.state(),
-                    operation: "restore projected provider run",
-                });
-            }
             self.session_store
                 .set_active_provider_run(session_id, Some(run_id.to_string()))?;
             let _ = self.session_snapshot(session_id)?;

@@ -223,6 +223,28 @@ impl ProviderRunActivationState {
         session_id: &str,
         run_id: &str,
     ) -> Result<RuntimeProviderRun, DaemonError> {
+        // The target is checked before any other run changes: a run that cannot take the Room
+        // back (another agent's process still starting) leaves the Room's current run alone.
+        let (target_run, locally_owned) =
+            Self::provider_run_for_activation(app, session_id, run_id)?;
+        let (resumable, operation) = if locally_owned {
+            (target_run.state() == ProviderRunState::Parked, "resume")
+        } else {
+            (
+                matches!(
+                    target_run.state(),
+                    ProviderRunState::Starting | ProviderRunState::Running
+                ),
+                "restore projected provider run",
+            )
+        };
+        if !resumable {
+            return Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: run_id.to_string(),
+                state: target_run.state(),
+                operation,
+            });
+        }
         let active_run_id = app
             .sessions
             .get_session(session_id)?
@@ -267,19 +289,7 @@ impl ProviderRunActivationState {
             }
         }
 
-        let (target_run, locally_owned) =
-            Self::provider_run_for_activation(app, session_id, run_id)?;
         if !locally_owned {
-            if !matches!(
-                target_run.state(),
-                ProviderRunState::Starting | ProviderRunState::Running
-            ) {
-                return Err(DaemonError::InvalidProviderRunState {
-                    provider_run_id: run_id.to_string(),
-                    state: target_run.state(),
-                    operation: "restore projected provider run",
-                });
-            }
             app.sessions
                 .set_active_provider_run(session_id, Some(run_id.to_string()))?;
             let _ = crate::app::KernelSessionReadService::new(app).session_snapshot(session_id)?;
