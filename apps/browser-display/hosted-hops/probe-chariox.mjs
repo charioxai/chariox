@@ -8,7 +8,7 @@ import { PhysicalPixels } from './native-observer.mjs';
 import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
-import { buildCellCarrierRecord, classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, summarize, validateResizeTransition } from './probe-cells.mjs';
+import { buildCellCarrierRecord, clampPhysicalRoi, classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, summarize, validateResizeTransition } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -305,7 +305,7 @@ try {
     pixels.begin(v.at);
   });
   async function armPixels(roi, mode = 'latency', options = {}, kind = armKind) {
-    const g = await pixels.arm(page, roi, mode, options);
+    const g = await pixels.arm(page, clampPhysicalRoi(roi, dpr), mode, options);
     await page.evaluate(k => { globalThis.__cxArmKind = k; }, mode === 'frames' ? (kind === 'frames' ? 'frames' : null) : kind);
     return g;
   }
@@ -470,16 +470,17 @@ try {
 
   async function clampRoi(box) {
     const s = await activeSurface().boundingBox();
-    const x = Math.max(s.x, Math.round(box.x));
-    const y = Math.max(s.y, Math.round(box.y));
-    const width = Math.max(16, Math.min(500, Math.round(box.width)));
-    const height = Math.max(16, Math.min(500, Math.round(box.height)));
-    return { x, y, width, height };
+    return clampPhysicalRoi({
+      x: Math.max(s.x, Math.round(box.x)),
+      y: Math.max(s.y, Math.round(box.y)),
+      width: Math.round(box.width),
+      height: Math.round(box.height),
+    }, dpr);
   }
 
   async function captureTarget(roi, filename) {
     const file = path.join(evidenceDir, filename);
-    const g = await pixels.roi(page, roi);
+    const g = await pixels.roi(page, clampPhysicalRoi(roi, dpr));
     await pixels.send('capture', { roi: g.roi, file }, 'capture');
     return file;
   }
@@ -1244,7 +1245,7 @@ try {
       if (!largeW) throw new Error(`C9 large reference width not settled (want=${viewportW})`);
       await page.waitForTimeout(500);
       const baseSurf = await activeSurface().boundingBox();
-      const roi = { x: Math.round(baseSurf.x + 420), y: Math.round(baseSurf.y + 240), width: 360, height: 180 };
+      const roi = clampPhysicalRoi({ x: baseSurf.x + 420, y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
       const c9LargeTarget = await captureTarget(roi, 'target-chariox-c9-large.png');
       await page.setViewportSize({ width: 1440, height: 900 });
       const smallW = await waitSettledRemoteWidth(1440, largeW);

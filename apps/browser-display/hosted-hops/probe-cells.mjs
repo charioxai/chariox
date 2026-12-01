@@ -288,6 +288,18 @@ export function validateResizeTransition({ beforeW, afterW, expectedStartW, expe
   return Math.abs(afterW - beforeW) > 100;
 }
 
+// PhysicalPixels enforces <= 512 physical px per axis; size CSS ROIs against actual viewer DPR.
+export function clampPhysicalRoi(roi, dpr = 1, maxPhysicalPx = 500) {
+  const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const maxCss = Math.max(16, Math.floor(maxPhysicalPx / scale));
+  return {
+    x: Math.round(roi.x),
+    y: Math.round(roi.y),
+    width: Math.max(16, Math.min(maxCss, Math.round(roi.width))),
+    height: Math.max(16, Math.min(maxCss, Math.round(roi.height))),
+  };
+}
+
 export function evaluateResizeSample(pixelResult, reflow) {
   if (!reflow?.confirmed || !Number.isFinite(pixelResult?.latency_ms)) return null;
   if (pixelResult?.matched_target === false) return null;

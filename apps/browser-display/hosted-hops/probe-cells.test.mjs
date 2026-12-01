@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCellCarrierRecord, compareCell, CELL_SPECS, classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, validateResizeTransition } from './probe-cells.mjs';
+import { buildCellCarrierRecord, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, validateResizeTransition } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -318,4 +318,17 @@ test('buildCellCarrierRecord tolerates direct grant renewal, catches relay fallb
   assert.equal(compareCell(CELL_SPECS.find(c => c.id === 'C1_click'), [[100, 110, 120]], [[350, 360, 390]], runChecks).status, 'PASS');
   assert.equal(compareCell(tabClose, [[100, 110, 120]], [[350, 360, 390]], runChecks).status, 'INCOMPLETE');
   assert.equal(compareCell(CELL_SPECS.find(c => c.id === 'C5b_tab_new'), [[100, 110, 120]], [[350, 360, 390]], runChecks).status, 'INCOMPLETE');
+});
+
+test('clampPhysicalRoi keeps every crop within the 512px physical sampler limit at DPR1 and DPR2', () => {
+  const dpr1 = clampPhysicalRoi({ x: 420, y: 240, width: 360, height: 180 }, 1);
+  assert.deepEqual(dpr1, { x: 420, y: 240, width: 360, height: 180 });
+  assert.ok(dpr1.width * 1 <= 512 && dpr1.height * 1 <= 512);
+
+  const dpr2 = clampPhysicalRoi({ x: 420, y: 240, width: 360, height: 180 }, 2);
+  assert.deepEqual(dpr2, { x: 420, y: 240, width: 250, height: 180 });
+  assert.ok(dpr2.width * 2 <= 512 && dpr2.height * 2 <= 512);
+
+  const dpr3 = clampPhysicalRoi({ x: 10, y: 10, width: 320, height: 320 }, 3);
+  assert.ok(dpr3.width * 3 <= 512 && dpr3.height * 3 <= 512);
 });
