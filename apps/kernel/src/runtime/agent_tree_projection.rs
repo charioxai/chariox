@@ -695,6 +695,74 @@ mod tests {
         );
     }
 
+    /// Reviewer P2 (row 790): an agent waits on an older child the viewer may not see and on a newer
+    /// card it may. The viewer reads the card as the wait, in `waiting_on` and its one-line wait.
+    #[test]
+    fn a_visible_card_names_the_wait_once_an_older_hidden_child_is_dropped() {
+        use crate::runtime::projection::{
+            annotate_cards, annotate_waits, AgentWaitKind, RunningChild, SourceLabels,
+            YieldedSources,
+        };
+        use crate::session::{
+            RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
+            RuntimeInteractionLevel,
+        };
+        let mut session = session(vec![agent("root", None, 1)]);
+        session.add_interaction_fixture(
+            RuntimeInteraction::new(
+                "i-user",
+                "room",
+                RuntimeInteractionKind::Permission,
+                RuntimeInteractionLevel::Warning,
+                Some("Run the build?".to_owned()),
+                "body",
+                vec![RuntimeInteractionChoice::new("ok", "OK", "ok", None)],
+                None,
+                None,
+                None,
+            )
+            .with_agent_id("root"),
+        );
+        let quiet: crate::runtime::projection::AgentRuntimeActivity = serde_json::from_value(
+            serde_json::json!({"status":"idle","prompt_status":"none","busy":false,
+                "active_prompt_count":0,"queued_prompt_count":0}),
+        )
+        .unwrap();
+        let mut activity = std::collections::BTreeMap::from([("root".to_owned(), quiet)]);
+        let sources = YieldedSources {
+            children: vec![RunningChild {
+                parent_id: "root".into(),
+                agent_id: "w1".into(),
+                task_id: "task-w1".into(),
+                room_id: "private".into(),
+                owner_user_id: "owner".into(),
+                label: "sub-agent w1".into(),
+                since_ms: 1_000,
+            }],
+            ..YieldedSources::default()
+        };
+        annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
+        annotate_cards(&mut activity, &session, &std::collections::HashSet::new());
+        let mut liveness = activity["root"].liveness.clone();
+        assert_eq!(
+            liveness.waiting_on.as_ref().unwrap().kind,
+            AgentWaitKind::Source
+        );
+
+        liveness.hide_children(|child| child.room_id != "private");
+        assert_eq!(
+            liveness.waiting_on.as_ref().map(|on| on.kind),
+            Some(AgentWaitKind::Card),
+            "{liveness:?}"
+        );
+        assert!(
+            liveness
+                .wait_line()
+                .is_some_and(|line| line.starts_with("your answer on")),
+            "{liveness:?}"
+        );
+    }
+
     // A node the user holds a decision of says so; the root's own decision is no node's.
     #[test]
     fn needs_user_marks_the_nodes_whose_decision_waits_for_the_user() {
