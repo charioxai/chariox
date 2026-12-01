@@ -96,20 +96,27 @@ try {
   const attachment = (await rpc({
     AttachToSession: { session_id: room, client_id: 'work-owner', capability_level: 'FullTerminal' },
   })).SessionAttached.attachment.id
-  const launch = await rpc(requests.launchProviderRunsRequest([{
-    sessionId: room, provider: 'dev-stub', accountProfile: 'default', model, effort: 'low',
-    agentId: agent.id, native: { nativeTui: true },
-  }], 1))
-  const id = launch.ProviderRunsLaunchAccepted.provider_runs[0].provider_run.id
-  const run = await until(async () => {
-    const result = Object.values(await rpc(requests.getProviderRunRequest(id)))[0]
-    const r = result.provider_run ?? result
-    if (r.state === 'Running') return r
-  }, 'dev-stub provider')
-  const { fixtureMcp } = bindProviderMcpFixture(run, {
-    client: { send: rpc, subscribeToKernelEvents: (...a) => client.subscribeToKernelEvents(...a), onKernelEvent: client.onKernelEvent.bind(client) },
-    requests, sessionId: room, attachmentId: attachment,
-  })
+  // A stopped turn ends its dev-stub provider run, so the next turn gets a new one.
+  let runId = null
+  const launchFixture = async () => {
+    // The Stop ends the previous run a moment later; launching before then would hand back the ending run.
+    if (runId) await until(async () => { const r = Object.values(await rpc(requests.getProviderRunRequest(runId)))[0]; return (r.provider_run ?? r).state !== 'Running' }, 'stopped run ended')
+    const launch = await rpc(requests.launchProviderRunsRequest([{
+      sessionId: room, provider: 'dev-stub', accountProfile: 'default', model, effort: 'low',
+      agentId: agent.id, native: { nativeTui: true },
+    }], 1))
+    const id = runId = launch.ProviderRunsLaunchAccepted.provider_runs[0].provider_run.id
+    const run = await until(async () => {
+      const result = Object.values(await rpc(requests.getProviderRunRequest(id)))[0]
+      const r = result.provider_run ?? result
+      if (r.state === 'Running') return r
+    }, 'dev-stub provider')
+    return bindProviderMcpFixture(run, {
+      client: { send: rpc, subscribeToKernelEvents: (...a) => client.subscribeToKernelEvents(...a), onKernelEvent: client.onKernelEvent.bind(client) },
+      requests, sessionId: room, attachmentId: attachment,
+    }).fixtureMcp
+  }
+  let fixtureMcp = await launchFixture()
   const working = async () => {
     const state = (await rpc({ GetSessionState: { session_id: room } })).SessionState
     const snapshot = state.session ?? state
@@ -153,6 +160,7 @@ try {
   assert.equal(oldStop.ok, false)
   console.log('W3 PASS: the shared shell stops work with `stop work` and lists it with `session work`; the task words are refused.')
 
+  fixtureMcp = await launchFixture()
   await rpc(requests.submitPromptRequest(room, attachment, agent.id, 'Keep this second fixture turn open.', []))
   const next = await until(async () => { const w = await working(); return w && w.task_id !== work.task_id && w }, 'second working entry')
   const inbox = await call('chariox.events.inbox', { work_id: next.task_id, origin_prompt_id: next.prompt_id, after: 0 })
