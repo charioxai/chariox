@@ -331,14 +331,11 @@ impl Run {
     pub(crate) fn end_tree_of(&self, leader: u32) -> bool {
         #[cfg(target_os = "linux")]
         return self.cgroup.end_tree_of(leader);
+        #[cfg(target_os = "macos")]
+        self.group.end_tree_of(leader);
         #[cfg(not(target_os = "linux"))]
         {
-            if let Ok(group) = i32::try_from(leader) {
-                if group > 1 {
-                    // SAFETY: the run's leader leads its own group (setsid at spawn).
-                    unsafe { libc::kill(-group, libc::SIGKILL) };
-                }
-            }
+            let _ = leader;
             true
         }
     }
