@@ -229,42 +229,52 @@ export function isMirrorPageSettled(info, expectedTarget, preferMirror = true) {
   return false;
 }
 
-export function buildCellCarrierRecord(before, after, { localOnly = false, paintModes = [] } = {}) {
+export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false } = {}) {
   if (!before || !after) {
     return { route: 'missing', mirrorRoute: 'missing', displayRoute: 'missing' };
   }
   const relayWsDown = Math.max(0, Number(after.relayWsDown ?? 0) - Number(before.relayWsDown ?? 0));
   const relayWsUp = Math.max(0, Number(after.relayWsUp ?? 0) - Number(before.relayWsUp ?? 0));
-  const relayDataFrames = Math.max(0, Number(after.relayDataFrames ?? 0) - Number(before.relayDataFrames ?? 0));
+  // Lane-specific relay counters exclude short-lived direct-grant renewal sockets (<=2 requests, no subscribe/event, closed).
+  const relayMirrorFrames = Math.max(0, Number(after.relayMirrorFrames ?? after.relayDataFrames ?? 0) - Number(before.relayMirrorFrames ?? before.relayDataFrames ?? 0));
+  const relayDisplayFrames = Math.max(0, Number(after.relayDisplayFrames ?? 0) - Number(before.relayDisplayFrames ?? 0));
+  const relayDataFrames = relayMirrorFrames + relayDisplayFrames;
   const directWsDown = Math.max(0, Number(after.directWsDown ?? 0) - Number(before.directWsDown ?? 0));
   const directWsUp = Math.max(0, Number(after.directWsUp ?? 0) - Number(before.directWsUp ?? 0));
   const rtcDown = Math.max(0, Number(after.rtcDown ?? 0) - Number(before.rtcDown ?? 0));
   const rtcUp = Math.max(0, Number(after.rtcUp ?? 0) - Number(before.rtcUp ?? 0));
   const rtcCloseDelta = Math.max(0, Number(after.rtcCloseCount ?? 0) - Number(before.rtcCloseCount ?? 0));
   const directTotal = directWsDown + directWsUp + rtcDown + rtcUp;
-  const hasRelayData = relayDataFrames > 0 || (after.relayDataFrames === undefined && relayWsDown + relayWsUp > 2048);
-  const route = localOnly
-    ? (after.rtcOpen > 0 && rtcCloseDelta === 0 && !hasRelayData ? 'direct' : hasRelayData ? 'relay' : after.rtcOpen > 0 ? 'direct' : 'relay')
-    : (hasRelayData && directTotal > 0) || (rtcCloseDelta > 0 && hasRelayData)
-      ? 'mixed'
-      : directTotal > 0
-        ? 'direct'
-        : hasRelayData
-          ? 'relay'
-          : 'missing';
-  const usesVideo = paintModes.includes('video') || paintModes.includes('region');
-  const usesMirror = !paintModes.length || paintModes.includes('mirror');
+  const hasRelayMirror = relayMirrorFrames > 0 || (after.relayMirrorFrames === undefined && after.relayDataFrames === undefined && relayWsDown + relayWsUp > 2048);
+  const hasRelayDisplay = relayDisplayFrames > 0;
+  const hasRelayLane = hasRelayMirror || hasRelayDisplay;
+  const laneRoute = (hasRelay, hasDirect) => (
+    localOnly
+      ? (after.rtcOpen > 0 && rtcCloseDelta === 0 && !hasRelay ? 'direct' : hasRelay ? 'relay' : after.rtcOpen > 0 ? 'direct' : 'relay')
+      : (hasRelay && hasDirect) || (rtcCloseDelta > 0 && hasRelay)
+        ? 'mixed'
+        : hasDirect
+          ? 'direct'
+          : hasRelay
+            ? 'relay'
+            : 'missing'
+  );
+  const mirrorRoute = mirrorUsed ? laneRoute(hasRelayMirror, directTotal > 0) : undefined;
+  const displayRoute = displayUsed ? laneRoute(hasRelayDisplay || (displayUsed && !mirrorUsed && hasRelayLane), directTotal > 0) : undefined;
+  const route = laneRoute(hasRelayLane, directTotal > 0);
   return {
     relayWsDown,
     relayWsUp,
     relayDataFrames,
+    relayMirrorFrames,
+    relayDisplayFrames,
     directWsDown,
     directWsUp,
     rtcDown,
     rtcUp,
     route,
-    ...(usesMirror ? { mirrorRoute: route } : {}),
-    ...(usesVideo ? { displayRoute: route } : {}),
+    ...(mirrorRoute ? { mirrorRoute } : {}),
+    ...(displayRoute ? { displayRoute } : {}),
     ...(localOnly ? { localOnly: true } : {}),
   };
 }

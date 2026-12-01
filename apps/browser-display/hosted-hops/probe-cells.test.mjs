@@ -264,24 +264,26 @@ test('validateResizeTransition rejects missing baseline, already-at-target, and 
   assert.equal(validateResizeTransition({ beforeW: 1905, afterW: 1425, expectedStartW: 1905, expectedEndW: 1425 }), true);
 });
 
-test('buildCellCarrierRecord catches small off-route relay data frames, records missing snapshots, and keeps clean neighbors PASS', () => {
-  const cleanDirect = buildCellCarrierRecord(
-    { relayWsDown: 200, relayWsUp: 100, relayDataFrames: 0, directWsDown: 0, directWsUp: 0, rtcDown: 10_000, rtcUp: 1000, rtcOpen: 1, rtcCloseCount: 0 },
-    { relayWsDown: 320, relayWsUp: 160, relayDataFrames: 0, directWsDown: 0, directWsUp: 0, rtcDown: 60_000, rtcUp: 3000, rtcOpen: 1, rtcCloseCount: 0 },
-    { paintModes: ['mirror'] },
+test('buildCellCarrierRecord tolerates direct grant renewal, catches relay fallback, records missing snapshots, and keeps clean neighbors PASS', () => {
+  // Healthy direct cell overlapping a short-lived direct grant renewal on Relay WS (relayWsDown/Up bumped,
+  // but relayMirrorFrames and relayDisplayFrames remain 0 because the renewal socket closed cleanly).
+  const directWithGrantRenewal = buildCellCarrierRecord(
+    { relayWsDown: 200, relayWsUp: 100, relayMirrorFrames: 0, relayDisplayFrames: 0, directWsDown: 0, directWsUp: 0, rtcDown: 10_000, rtcUp: 1000, rtcOpen: 1, rtcCloseCount: 0 },
+    { relayWsDown: 1100, relayWsUp: 800, relayMirrorFrames: 0, relayDisplayFrames: 0, directWsDown: 0, directWsUp: 0, rtcDown: 60_000, rtcUp: 3000, rtcOpen: 1, rtcCloseCount: 0 },
+    { mirrorUsed: true, displayUsed: false },
   );
-  assert.equal(cleanDirect.route, 'direct');
-  assert.equal(cleanDirect.mirrorRoute, 'direct');
+  assert.equal(directWithGrantRenewal.route, 'direct', 'direct grant renewal must not mark a clean RTC cell mixed');
+  assert.equal(directWithGrantRenewal.mirrorRoute, 'direct');
 
-  // 400-byte off-route relay daemon_request alongside 10 KB direct display traffic must be caught as mixed.
-  const smallRelayLeak = buildCellCarrierRecord(
-    { relayWsDown: 200, relayWsUp: 100, relayDataFrames: 0, directWsDown: 0, directWsUp: 0, rtcDown: 10_000, rtcUp: 1000, rtcOpen: 1, rtcCloseCount: 0 },
-    { relayWsDown: 400, relayWsUp: 300, relayDataFrames: 1, directWsDown: 0, directWsUp: 0, rtcDown: 20_000, rtcUp: 1500, rtcOpen: 1, rtcCloseCount: 0 },
-    { paintModes: ['mirror', 'video'] },
+  // Small off-route relay display subscription (client_subscribe / daemon_event) alongside direct traffic is caught.
+  const relayDisplayFallback = buildCellCarrierRecord(
+    { relayWsDown: 200, relayWsUp: 100, relayMirrorFrames: 0, relayDisplayFrames: 0, directWsDown: 0, directWsUp: 0, rtcDown: 10_000, rtcUp: 1000, rtcOpen: 1, rtcCloseCount: 0 },
+    { relayWsDown: 500, relayWsUp: 250, relayMirrorFrames: 0, relayDisplayFrames: 1, directWsDown: 0, directWsUp: 0, rtcDown: 20_000, rtcUp: 1500, rtcOpen: 1, rtcCloseCount: 0 },
+    { mirrorUsed: true, displayUsed: true },
   );
-  assert.equal(smallRelayLeak.route, 'mixed');
-  assert.equal(smallRelayLeak.mirrorRoute, 'mixed');
-  assert.equal(smallRelayLeak.displayRoute, 'mixed');
+  assert.equal(relayDisplayFallback.route, 'mixed');
+  assert.equal(relayDisplayFallback.mirrorRoute, 'direct');
+  assert.equal(relayDisplayFallback.displayRoute, 'mixed');
 
   const missingSnap = buildCellCarrierRecord(null, null);
   assert.equal(missingSnap.route, 'missing');
@@ -295,10 +297,10 @@ test('buildCellCarrierRecord catches small off-route relay data frames, records 
     rtcOpenCount: 1,
     rtcDownBytes: 20_000_000,
     rtcUpBytes: 800_000,
-    measuredCarrierDelta: { relayWsDown: 5000, relayWsUp: 1000, relayDataFrames: 2, directWsDown: 0, directWsUp: 0, rtcDown: 19_000_000, rtcUp: 700_000 },
+    measuredCarrierDelta: { relayWsDown: 5000, relayWsUp: 1000, relayDataFrames: 1, directWsDown: 0, directWsUp: 0, rtcDown: 19_000_000, rtcUp: 700_000 },
     cellCarriers: {
-      C1_click: cleanDirect,
-      C5c_tab_close: smallRelayLeak,
+      C1_click: directWithGrantRenewal,
+      C5c_tab_close: relayDisplayFallback,
       C5b_tab_new: missingSnap,
     },
   }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444', expectedCarrier: 'direct' });

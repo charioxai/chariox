@@ -134,32 +134,56 @@ function observeScript() {
     construct(T, args) {
       const ws = Reflect.construct(T, args);
       const url = typeof args[0] === 'string' ? args[0] : '';
-      const sock = { url, downBytes: 0, upBytes: 0, dataFrames: 0 };
-      const isRelayDataPayload = data => {
-        if (typeof data !== 'string') return byteLen(data) > 0;
-        // Count encrypted kernel RPC / display / mirror envelopes separately from relay heartbeats & WebRTC signaling.
-        return /"type"\s*:\s*"(?:daemon_request|daemon_response|daemon_event|client_request|client_response|subscribe|unsubscribe)"/i.test(data)
-          || /"encrypted_(?:request|response|event)"/i.test(data);
+      const sock = {
+        url,
+        downBytes: 0,
+        upBytes: 0,
+        reqSent: 0,
+        reqRecv: 0,
+        displayFrames: 0,
+        closed: false,
       };
-      if (url && globalThis.__cxProbe.wsUrls.length < 32) {
+      const classifyRelayPayload = (data, outbound) => {
+        if (typeof data !== 'string') {
+          if (byteLen(data) > 0) sock.displayFrames++;
+          return;
+        }
+        // Distinguish relay display/subscription envelopes from RPC request/response frames
+        // (ignoring heartbeats/pings and WebRTC signaling).
+        if (/"kind"\s*:\s*"(?:client_subscribe|client_unsubscribe|daemon_event)"/i.test(data)
+          || /"type"\s*:\s*"(?:daemon_event|subscribe|unsubscribe)"/i.test(data)
+          || /"encrypted_event"/i.test(data)) {
+          sock.displayFrames++;
+          return;
+        }
+        if (/"kind"\s*:\s*"(?:client_request|client_response)"/i.test(data)
+          || /"type"\s*:\s*"(?:daemon_request|daemon_response|client_request|client_response)"/i.test(data)
+          || /"encrypted_(?:request|response)"/i.test(data)) {
+          if (outbound) sock.reqSent++;
+          else sock.reqRecv++;
+        }
+      };
+      if (url && globalThis.__cxProbe.wsUrls.length < 64) {
         globalThis.__cxProbe.wsUrls.push(url);
       }
-      if (globalThis.__cxProbe.wsSockets.length < 32) {
+      if (globalThis.__cxProbe.wsSockets.length < 512) {
         globalThis.__cxProbe.wsSockets.push(sock);
       }
+      ws.addEventListener('close', () => { sock.closed = true; });
+      ws.addEventListener('error', () => { sock.closed = true; });
       const origSend = ws.send.bind(ws);
       ws.send = data => {
         const len = byteLen(data);
         globalThis.__cxProbe.wsUpBytes += len;
         sock.upBytes += len;
-        if (isRelayDataPayload(data)) sock.dataFrames++;
+        classifyRelayPayload(data, true);
         return origSend(data);
       };
       ws.addEventListener('message', e => {
         const len = byteLen(e.data);
         globalThis.__cxProbe.wsDownBytes += len;
         sock.downBytes += len;
-        if (isRelayDataPayload(e.data)) sock.dataFrames++;
+        classifyRelayPayload(e.data, false);
       });
       return ws;
     },
@@ -475,10 +499,25 @@ try {
     const relayHost = relayOrigin ? new URL(relayOrigin).host : null;
     const isDirect = u => Number.isInteger(kernelPort) && (u.includes(`127.0.0.1:${kernelPort}`) || u.includes(`localhost:${kernelPort}`));
     const isRelay = u => Boolean(relayHost && u.includes(relayHost));
+    const relaySockets = sockets.filter(s => isRelay(s.url ?? ''));
+    // Short-lived direct-grant renewals open a relay WS, send <=2 small requests with no subscribe/event frames, and close.
+    const isDirectGrantRenewal = s => Boolean(
+      s.closed
+      && Number(s.displayFrames ?? 0) === 0
+      && Number(s.reqSent ?? 0) <= 2
+      && (Number(s.downBytes ?? 0) + Number(s.upBytes ?? 0)) < 4096,
+    );
+    const relayMirrorFrames = relaySockets.reduce(
+      (n, s) => n + (isDirectGrantRenewal(s) ? 0 : Number(s.reqSent ?? 0) + Number(s.reqRecv ?? 0)),
+      0,
+    );
+    const relayDisplayFrames = relaySockets.reduce((n, s) => n + Number(s.displayFrames ?? 0), 0);
     return {
-      relayWsDown: sockets.filter(s => isRelay(s.url ?? '')).reduce((n, s) => n + Number(s.downBytes ?? 0), 0),
-      relayWsUp: sockets.filter(s => isRelay(s.url ?? '')).reduce((n, s) => n + Number(s.upBytes ?? 0), 0),
-      relayDataFrames: sockets.filter(s => isRelay(s.url ?? '')).reduce((n, s) => n + Number(s.dataFrames ?? 0), 0),
+      relayWsDown: relaySockets.reduce((n, s) => n + Number(s.downBytes ?? 0), 0),
+      relayWsUp: relaySockets.reduce((n, s) => n + Number(s.upBytes ?? 0), 0),
+      relayMirrorFrames,
+      relayDisplayFrames,
+      relayDataFrames: relayMirrorFrames + relayDisplayFrames,
       directWsDown: sockets.filter(s => isDirect(s.url ?? '')).reduce((n, s) => n + Number(s.downBytes ?? 0), 0),
       directWsUp: sockets.filter(s => isDirect(s.url ?? '')).reduce((n, s) => n + Number(s.upBytes ?? 0), 0),
       rtcDown: Number(p.rtcDownBytes ?? 0),
@@ -500,6 +539,48 @@ try {
     const delta = diffCarrier(before, after, opts);
     for (const id of cellIds) report.cell_carriers[id] = delta;
   };
+  const createCarrierAccumulator = () => ({
+    valid: false,
+    missing: false,
+    totals: {
+      relayWsDown: 0,
+      relayWsUp: 0,
+      relayMirrorFrames: 0,
+      relayDisplayFrames: 0,
+      relayDataFrames: 0,
+      directWsDown: 0,
+      directWsUp: 0,
+      rtcDown: 0,
+      rtcUp: 0,
+      rtcOpen: 0,
+      rtcCloseCount: 0,
+    },
+    add(before, after) {
+      if (!before || !after) { this.missing = true; return; }
+      this.valid = true;
+      for (const k of ['relayWsDown', 'relayWsUp', 'relayMirrorFrames', 'relayDisplayFrames', 'relayDataFrames', 'directWsDown', 'directWsUp', 'rtcDown', 'rtcUp', 'rtcCloseCount']) {
+        this.totals[k] += Math.max(0, Number(after[k] ?? 0) - Number(before[k] ?? 0));
+      }
+      this.totals.rtcOpen = Math.max(this.totals.rtcOpen, Number(after.rtcOpen ?? 0));
+    },
+    finish(opts = {}) {
+      if (!this.valid || this.missing) return buildCellCarrierRecord(null, null, opts);
+      const zero = {
+        relayWsDown: 0,
+        relayWsUp: 0,
+        relayMirrorFrames: 0,
+        relayDisplayFrames: 0,
+        relayDataFrames: 0,
+        directWsDown: 0,
+        directWsUp: 0,
+        rtcDown: 0,
+        rtcUp: 0,
+        rtcOpen: this.totals.rtcOpen,
+        rtcCloseCount: 0,
+      };
+      return buildCellCarrierRecord(zero, this.totals, opts);
+    },
+  });
 
   // --- C1: Click to paint (Wikipedia Day/Night toggle) ---
   console.error('[cx] C1');
@@ -576,7 +657,7 @@ try {
   console.error('[cx] C7');
   await dismissWikiBanner();
   {
-    const c7CarrierStart = await snapshotCarrierCounts();
+    const c7aCarrierStart = await snapshotCarrierCounts();
     const firstSamples = [];
     const surf = await activeSurface().boundingBox();
     const scrollRoi = { x: Math.round(surf.x + surf.width * 0.35), y: Math.round(surf.y + surf.height * 0.35), width: 140, height: 140 };
@@ -593,6 +674,7 @@ try {
       }
     } catch (e) { report.errors.push(`C7a: ${e.message}`); }
     report.cells.C7a_scroll_first = { samples: firstSamples, summary: summarize(firstSamples) };
+    await recordCellCarrier(['C7a_scroll_first'], c7aCarrierStart);
 
     const scrollConfigs = [
       ['C7b_scroll_120_20_fps', 120, 20],
@@ -600,6 +682,7 @@ try {
       ['C7d_scroll_16_60_fps', 16, 60],
     ];
     for (const [cellId, delta, hz] of scrollConfigs) {
+      const cellCarrierStart = await snapshotCarrierCounts();
       try {
         await page.mouse.move(cx, cy);
         await armPixels(scrollRoi, 'frames', {}, 'frames');
@@ -620,10 +703,12 @@ try {
         report.errors.push(`${cellId}: ${e.message}`);
         report.cells[cellId] = { samples: [], fps: null };
       }
+      await recordCellCarrier([cellId], cellCarrierStart);
       await save();
     }
 
     // C7e: Inertial fling bursts
+    const c7eCarrierStart = await snapshotCarrierCounts();
     try {
       await page.mouse.move(cx, cy);
       await armPixels(scrollRoi, 'frames', {}, 'frames');
@@ -645,7 +730,7 @@ try {
       report.errors.push(`C7e: ${e.message}`);
       report.cells.C7e_scroll_fling_fps = { samples: [], fps: null };
     }
-    await recordCellCarrier(['C7a_scroll_first', 'C7b_scroll_120_20_fps', 'C7c_scroll_120_60_fps', 'C7d_scroll_16_60_fps', 'C7e_scroll_fling_fps'], c7CarrierStart);
+    await recordCellCarrier(['C7e_scroll_fling_fps'], c7eCarrierStart);
     await save();
   }
 
@@ -823,7 +908,9 @@ try {
     // C4 (Link click) & C6 (Back / Forward)
     console.error('[cx] C4/C6');
     {
-      const c4c6CarrierStart = await snapshotCarrierCounts();
+      const c6aCarrier = createCarrierAccumulator();
+      const c6bCarrier = createCarrierAccumulator();
+      const c4Carrier = createCarrierAccumulator();
       const linkSamples = [];
       const backSamples = [];
       const fwdSamples = [];
@@ -862,17 +949,21 @@ try {
           await page.waitForTimeout(1500);
 
           for (let i = 0; i < historyTrials; i++) {
+            const bStart = await snapshotCarrierCounts();
             await armPixels(headRoi, 'latency', { target_file: c6WikiTarget, threshold: 20, columns: 4 }, 'click');
             await backBtn.click();
             const bRes = await pixels.result();
+            c6aCarrier.add(bStart, await snapshotCarrierCounts());
             (report.nav_breakdown.C6a ??= []).push({ trial: i, input_at: bRes.input_at, latency_ms: bRes.latency_ms, first_change_ms: bRes.first_change_latency_ms, heading_ink_ms: bRes.target_heading_ink?.latency_ms });
             if (Number.isFinite(bRes.latency_ms)) backSamples.push(bRes.latency_ms);
             else report.errors.push(`C6a trial ${i}: ${bRes.reason ?? 'null'}`);
             await page.waitForTimeout(900);
 
+            const fStart = await snapshotCarrierCounts();
             await armPixels(headRoi, 'latency', { target_file: destTarget, threshold: 20, columns: 4 }, 'click');
             await fwdBtn.click();
             const fRes = await pixels.result();
+            c6bCarrier.add(fStart, await snapshotCarrierCounts());
             (report.nav_breakdown.C6b ??= []).push({ trial: i, input_at: fRes.input_at, latency_ms: fRes.latency_ms, first_change_ms: fRes.first_change_latency_ms, heading_ink_ms: fRes.target_heading_ink?.latency_ms });
             if (Number.isFinite(fRes.latency_ms)) fwdSamples.push(fRes.latency_ms);
             else report.errors.push(`C6b trial ${i}: ${fRes.reason ?? 'null'}`);
@@ -888,10 +979,12 @@ try {
               if (!lb) await page.waitForTimeout(150);
             }
             lb ??= linkBox;
+            const lStart = await snapshotCarrierCounts();
             await armPixels(headRoi, 'latency', { target_file: destTarget, threshold: 20, columns: 4 }, 'click');
             await page.mouse.click(lb.x + lb.width / 2, lb.y + lb.height / 2);
             await page.mouse.move(surf.x + 12, surf.y + 120);
             const lRes = await pixels.result();
+            c4Carrier.add(lStart, await snapshotCarrierCounts());
             (report.nav_breakdown.C4 ??= []).push({ trial: i, input_at: lRes.input_at, latency_ms: lRes.latency_ms, first_change_ms: lRes.first_change_latency_ms, heading_ink_ms: lRes.target_heading_ink?.latency_ms });
             if (Number.isFinite(lRes.latency_ms)) linkSamples.push(lRes.latency_ms);
             else report.errors.push(`C4 trial ${i}: ${lRes.reason ?? 'null'}`);
@@ -904,14 +997,15 @@ try {
       report.cells.C4_link_click = { samples: linkSamples, summary: summarize(linkSamples) };
       report.cells.C6a_back = { samples: backSamples, summary: summarize(backSamples) };
       report.cells.C6b_forward = { samples: fwdSamples, summary: summarize(fwdSamples) };
-      await recordCellCarrier(['C4_link_click', 'C6a_back', 'C6b_forward'], c4c6CarrierStart);
+      report.cell_carriers.C4_link_click = c4Carrier.finish();
+      report.cell_carriers.C6a_back = c6aCarrier.finish();
+      report.cell_carriers.C6b_forward = c6bCarrier.finish();
       await save();
     }
 
     // C5: Tab switch, New tab, Close tab
     console.error('[cx] C5');
     {
-      const c5CarrierStart = await snapshotCarrierCounts();
       const switchSamples = [];
       const newTabSamples = [];
       const closeTabSamples = [];
@@ -957,11 +1051,14 @@ try {
             };
           }).catch(() => ({ tabId: null, url: '' }));
           const wikiTab = await selectedTabId();
-          const c5bcCarrierStart = await snapshotCarrierCounts();
+          const c5bCarrier = createCarrierAccumulator();
+          const c5cCarrier = createCarrierAccumulator();
           for (let i = 0; i < tabLifecycleTrials; i++) {
+            const nStart = await snapshotCarrierCounts();
             await armPixels(headRoi, 'latency', { threshold: 30, columns: 8 }, 'click');
             await newTabBtn.click();
             const nRes = await pixels.result();
+            c5bCarrier.add(nStart, await snapshotCarrierCounts());
             if (Number.isFinite(nRes.latency_ms)) newTabSamples.push(nRes.latency_ms);
             else report.errors.push(`C5b trial ${i}: ${nRes.reason ?? 'null'}`);
             await page.waitForTimeout(1000);
@@ -978,9 +1075,11 @@ try {
               continue;
             }
             const closeBtn = page.locator('.kernel-browser-tab[data-selected] .kernel-browser-tab-close').first();
+            const cStart = await snapshotCarrierCounts();
             await armPixels(headRoi, 'latency', { target_file: c5CloseWikiTarget, threshold: 20, columns: 4 }, 'click');
             await closeBtn.click();
             const cRes = await pixels.result();
+            c5cCarrier.add(cStart, await snapshotCarrierCounts());
             // Verify the original Wiki tab is selected again after closing the new tab.
             let returnedToWiki = false;
             for (let w = 0; w < 40; w++) {
@@ -992,14 +1091,16 @@ try {
             else report.errors.push(`C5c trial ${i}: returnedToWiki=${returnedToWiki} latency=${cRes.latency_ms ?? 'null'}`);
             await page.waitForTimeout(700);
           }
-          await recordCellCarrier(['C5b_tab_new', 'C5c_tab_close'], c5bcCarrierStart);
+          report.cell_carriers.C5b_tab_new = c5bCarrier.finish();
+          report.cell_carriers.C5c_tab_close = c5cCarrier.finish();
         }
       } catch (e) { report.errors.push(`C5: ${e.message}`); }
       report.cells.C5a_tab_switch = { samples: switchSamples, summary: summarize(switchSamples) };
       report.cells.C5b_tab_new = { samples: newTabSamples, summary: summarize(newTabSamples) };
       report.cells.C5c_tab_close = { samples: closeTabSamples, summary: summarize(closeTabSamples) };
-      if (!report.cell_carriers.C5a_tab_switch) await recordCellCarrier(['C5a_tab_switch'], c5CarrierStart);
-      if (!report.cell_carriers.C5b_tab_new) await recordCellCarrier(['C5b_tab_new', 'C5c_tab_close'], c5CarrierStart);
+      if (!report.cell_carriers.C5a_tab_switch) report.cell_carriers.C5a_tab_switch = buildCellCarrierRecord(null, null);
+      if (!report.cell_carriers.C5b_tab_new) report.cell_carriers.C5b_tab_new = buildCellCarrierRecord(null, null);
+      if (!report.cell_carriers.C5c_tab_close) report.cell_carriers.C5c_tab_close = buildCellCarrierRecord(null, null);
       await save();
     }
   }
@@ -1041,13 +1142,13 @@ try {
   // --- C2b (Animated keystroke) + C10a (Hover) + C10b (60fps Animated Canvas) ---
   if (cfg.fixtureUrl) {
     console.error('[cx] C2b/C10');
-    const c2bCarrierStart = await snapshotCarrierCounts();
     try {
       await navigateViaBar(cfg.fixtureUrl, '127.0.0.1');
       await page.waitForTimeout(1000);
       const surf = await activeSurface().boundingBox();
 
       // C2b (works in both mirror and video modes using known fixture geometry fallback)
+      const c2bCarrierStart = await snapshotCarrierCounts();
       const animSamples = [];
       const inBox = (await boxInPage('#animInput')) ?? { x: surf.x + 24, y: surf.y + 24, width: 320, height: 44 };
       if (inBox) {
@@ -1066,8 +1167,10 @@ try {
         }
       }
       report.cells.C2b_key_animated = { samples: animSamples, summary: summarize(animSamples) };
+      await recordCellCarrier(['C2b_key_animated'], c2bCarrierStart, { mirrorUsed: true, displayUsed: true });
 
       // C10a Hover: move mouse onto LEFT half of #hoverBtn, observe RIGHT half so cursor never enters ROI
+      const c10aCarrierStart = await snapshotCarrierCounts();
       const hoverSamples = [];
       const btnBox = (await boxInPage('#hoverBtn')) ?? { x: surf.x + 368, y: surf.y + 24, width: 220, height: 48 };
       if (btnBox) {
@@ -1084,8 +1187,10 @@ try {
         }
       }
       report.cells.C10a_hover = { samples: hoverSamples, summary: summarize(hoverSamples) };
+      await recordCellCarrier(['C10a_hover'], c10aCarrierStart, { mirrorUsed: true, displayUsed: true });
 
       // C10b 60fps canvas animation
+      const c10bCarrierStart = await snapshotCarrierCounts();
       const stageBox = (await boxInPage('#stage')) ?? { x: surf.x, y: surf.y + 120, width: 1280, height: 600 };
       if (stageBox) {
         const animRoi = await clampRoi({ x: stageBox.x + 12, y: stageBox.y + 12, width: 96, height: 96 });
@@ -1099,8 +1204,11 @@ try {
       } else {
         report.cells.C10b_anim_fps = { samples: [], fps: null };
       }
+      await recordCellCarrier(['C10b_anim_fps'], c10bCarrierStart, { mirrorUsed: false, displayUsed: true });
     } catch (e) { report.errors.push(`C2b/C10: ${e.message}`); }
-    await recordCellCarrier(['C2b_key_animated', 'C10a_hover', 'C10b_anim_fps'], c2bCarrierStart);
+    for (const id of ['C2b_key_animated', 'C10a_hover', 'C10b_anim_fps']) {
+      if (!report.cell_carriers[id]) report.cell_carriers[id] = buildCellCarrierRecord(null, null);
+    }
     await save();
   }
 
@@ -1109,16 +1217,22 @@ try {
   {
     const c9CarrierStart = await snapshotCarrierCounts();
     const samples = [];
-    const waitRemoteWidth = async (wantW, prevW = null, timeoutMs = 8000) => {
+    const waitSettledRemoteWidth = async (wantW, prevW = null, tolerancePx = 160, timeoutMs = 8000) => {
       const deadline = Date.now() + timeoutMs;
+      let stableW = null;
+      let stableSince = 0;
       while (Date.now() < deadline) {
         const curW = await remoteMirrorWidth();
-        if (Number.isFinite(curW)
-          && Math.abs(curW - wantW) <= 160
-          && (prevW === null || Math.abs(curW - prevW) > 100)) {
-          return curW;
+        const matches = Number.isFinite(curW)
+          && Math.abs(curW - wantW) <= tolerancePx
+          && (prevW === null || Math.abs(curW - prevW) > 100);
+        if (matches) {
+          if (stableW === curW && Date.now() - stableSince >= 350) return curW;
+          if (stableW !== curW) { stableW = curW; stableSince = Date.now(); }
+        } else {
+          stableW = null;
         }
-        await page.waitForTimeout(25);
+        await page.waitForTimeout(50);
       }
       return null;
     };
@@ -1126,22 +1240,24 @@ try {
       await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'https://en.wikipedia.org/wiki/Web_browser', true);
       await page.waitForTimeout(2000);
       await dismissWikiBanner();
-      const largeW = await waitRemoteWidth(viewportW);
-      await page.waitForTimeout(800);
+      const largeW = await waitSettledRemoteWidth(viewportW);
+      if (!largeW) throw new Error(`C9 large reference width not settled (want=${viewportW})`);
+      await page.waitForTimeout(500);
       const baseSurf = await activeSurface().boundingBox();
       const roi = { x: Math.round(baseSurf.x + 420), y: Math.round(baseSurf.y + 240), width: 360, height: 180 };
       const c9LargeTarget = await captureTarget(roi, 'target-chariox-c9-large.png');
       await page.setViewportSize({ width: 1440, height: 900 });
-      const smallW = await waitRemoteWidth(1440, largeW);
-      if (!largeW || !smallW || Math.abs(largeW - smallW) <= 100) {
+      const smallW = await waitSettledRemoteWidth(1440, largeW);
+      if (!smallW || Math.abs(largeW - smallW) <= 100) {
         throw new Error(`C9 distinct target sizes not confirmed (largeW=${largeW} smallW=${smallW})`);
       }
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(500);
       const c9SmallTarget = await captureTarget(roi, 'target-chariox-c9-small.png');
       await page.setViewportSize({ width: viewportW, height: viewportH });
-      const restoredW = await waitRemoteWidth(viewportW, smallW);
-      if (!restoredW || Math.abs(restoredW - largeW) > 40) {
-        throw new Error(`C9 restore to large size not confirmed (restoredW=${restoredW} largeW=${largeW})`);
+      // Poll specifically for the calibrated largeW (+/-40px) so transient widths cannot abort restore.
+      const restoredW = await waitSettledRemoteWidth(largeW, smallW, 40);
+      if (!restoredW) {
+        throw new Error(`C9 restore to large size not confirmed (largeW=${largeW})`);
       }
       await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
