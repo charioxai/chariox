@@ -107,27 +107,40 @@ impl PumpState {
         self.last_frame_at = Some(now);
         self.sent.push_back((sequence, now));
     }
+    fn rtt_jitter(&self) -> Duration {
+        let mut samples: Vec<_> = self.rtt.iter().map(|(_, sample)| *sample).collect();
+        samples.sort_unstable();
+        let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+        p95.saturating_sub(self.rtt_floor())
+    }
+    fn wire_allowance(&self) -> Duration {
+        if !self.timed_ack || self.rtt.is_empty() {
+            return GATE_ALLOWANCE;
+        }
+        let interval = self
+            .frame_interval
+            .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
+        interval.max(Duration::from_nanos(1_000_000_000 / 30))
+            + self.rtt_jitter()
+            + Duration::from_millis(5)
+    }
     fn gate_allowance(&self) -> Duration {
         if !self.timed_ack || self.rtt.is_empty() {
             return GATE_ALLOWANCE;
         }
-        let mut samples: Vec<_> = self.rtt.iter().map(|(_, sample)| *sample).collect();
-        samples.sort_unstable();
-        let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
-        let jitter = p95.saturating_sub(self.rtt_floor());
         let interval = self
             .frame_interval
             .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
         // At 60fps (~16.7ms interval), VideoSink's sustained-motion pacer holds up to
         // three frames (~50ms) ahead of presentation before acknowledging; give sustained
         // 60fps lanes 60ms of pacing headroom so the gate never spuriously drops frames,
-        // while keeping the tighter 30fps (~33ms) allowance for slower or idle lanes.
+        // while keeping wire congestion checks on the tighter `wire_allowance()`.
         let pacing = if interval < Duration::from_millis(22) {
             Duration::from_millis(60)
         } else {
             interval.max(Duration::from_nanos(1_000_000_000 / 30))
         };
-        pacing + jitter + Duration::from_millis(5)
+        pacing + self.rtt_jitter() + Duration::from_millis(5)
     }
     fn admit(&mut self, now: Instant) -> Gate {
         if self.paused {
@@ -260,7 +273,7 @@ impl PumpState {
                     // not lower the motion bitrate. Untimed ACKs keep every closure.
                     if held_ms.is_some()
                         && !self.rtt.is_empty()
-                        && sample <= self.rtt_floor() + self.gate_allowance()
+                        && sample <= self.rtt_floor() + self.wire_allowance()
                     {
                         self.closes.retain(|&(_, closed)| closed != sequence);
                     }
@@ -1281,5 +1294,31 @@ mod tests {
         }
         assert_eq!(closures, 0);
         assert_eq!(state.rtt_floor(), Duration::from_millis(62));
+    }
+
+    #[test]
+    fn mp10_60fps_wire_congestion_closure_uses_wire_allowance_not_pacing_allowance() {
+        let start = Instant::now();
+        let mut state = PumpState::default();
+        state.sent_frame(1, start);
+        state.acknowledge(1, false, start + Duration::from_millis(62), Some(0));
+        state.frame_interval = Some(Duration::from_millis(17));
+        assert!(state.gate_allowance() > Duration::from_millis(60));
+        assert!(state.wire_allowance() < Duration::from_millis(45));
+        // Frame 2 closes the gate due to total age, then arrives with 50ms of wire bloat
+        // (112ms wire sample after subtracting 30ms receiver hold): > wire_allowance (~38ms),
+        // even though < gate_allowance (~65ms). The closure must remain counted as congestion.
+        state.sent_frame(2, start + Duration::from_millis(100));
+        assert!(matches!(
+            state.admit(start + Duration::from_millis(240)),
+            Gate::Closed
+        ));
+        assert_eq!(state.closes.len(), 1);
+        state.acknowledge(2, false, start + Duration::from_millis(242), Some(30));
+        assert_eq!(
+            state.closes.len(),
+            1,
+            "wire congestion above wire_allowance must not be forgiven by 60fps receiver pacing headroom"
+        );
     }
 }

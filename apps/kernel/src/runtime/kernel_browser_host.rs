@@ -758,6 +758,7 @@ impl KernelBrowserHost {
                     match params["op"].as_str() {
                         Some("open") => serde_json::json!({"op":"start"}),
                         Some("navigate" | "resize") => target_state(&params),
+                        Some("input") if params["tab_id"].is_string() => target_state(&params),
                         _ => serde_json::json!({"op":"state"}),
                     },
                     admission.map(|a| a.cancellation.clone()),
