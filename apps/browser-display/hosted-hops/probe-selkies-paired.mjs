@@ -347,7 +347,27 @@ try {
   async function runResizeCell(label) {
     console.error(`[sk] ${label}`);
     const samples = [];
-    const readSourceSize = () => cdpEval('({ width: window.innerWidth, height: window.outerHeight, innerHeight: window.innerHeight })').catch(() => null);
+    const readSourceSize = () => cdpEval(`(() => {
+      const r = globalThis.__skLastResize;
+      const w = window.innerWidth, h = window.outerHeight, ih = window.innerHeight;
+      const resizeAt = r && r.width === w && r.height === h ? r.at : null;
+      return { width: w, height: h, innerHeight: ih, resizeAt };
+    })()`).catch(() => null);
+    const armSourceResizeHook = () => cdpEval(`(() => {
+      if (!globalThis.__skResizeHooked) {
+        globalThis.__skResizeHooked = true;
+        globalThis.__skLastResize = null;
+        window.addEventListener('resize', () => {
+          globalThis.__skLastResize = {
+            width: window.innerWidth,
+            height: window.outerHeight,
+            at: performance.timeOrigin + performance.now(),
+          };
+        });
+      }
+      globalThis.__skLastResize = null;
+      return true;
+    })()`).catch(() => false);
     const readSourceWidth = async () => (await readSourceSize())?.width ?? null;
     const readSourceHeight = async () => {
       const s = await readSourceSize();
@@ -445,17 +465,19 @@ try {
           await page.waitForTimeout(25);
         }
         const beforeSeq = (await readServerResolution())?.seq ?? 0;
+        await armSourceResizeHook();
         await armPixels(roi, 'target_matches', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
-        // Require a fresh server stream_resolution broadcast (seq > beforeSeq) AND source reflow to (ackW, ackH).
+        // Require a fresh server stream_resolution broadcast (seq > beforeSeq) AND source reflow to (ackW, ackH),
+        // bounding confirmedAt by the exact source Chrome resize event timestamp (or confirming poll completion)
+        // so an intermediate crop between polls cannot be scored.
         const reflowPromise = (async () => {
           if (beforeW === null || beforeH === null) return { confirmed: false, width: null, height: null, confirmedAt: null };
           const deadline = Date.now() + 8000;
-          let lastSourceNotMatchingAt = t0;
           while (Date.now() < deadline) {
-            const pollStart = performance.timeOrigin + performance.now();
             const [cur, ack] = await Promise.all([readSourceSize(), readServerResolution()]);
+            const pollDone = performance.timeOrigin + performance.now();
             if (cur && ack && ack.seq > beforeSeq && ack.at >= t0 && validateResizeTransition({
               beforeW,
               afterW: cur.width,
@@ -468,10 +490,8 @@ try {
               ackW: ack.width,
               ackH: ack.height,
             })) {
-              return { confirmed: true, width: cur.width, height: cur.height, confirmedAt: Math.max(ack.at, lastSourceNotMatchingAt) };
-            }
-            if (!cur || !ack || cur.width !== ack.width || cur.height !== ack.height) {
-              lastSourceNotMatchingAt = pollStart;
+              const sourceAt = Number.isFinite(cur.resizeAt) && cur.resizeAt >= t0 ? cur.resizeAt : pollDone;
+              return { confirmed: true, width: cur.width, height: cur.height, confirmedAt: Math.max(ack.at, sourceAt) };
             }
             await page.waitForTimeout(25);
           }
@@ -479,12 +499,12 @@ try {
         })();
         await page.setViewportSize({ width: w, height: h });
         const reflow = await reflowPromise;
-        // Wait briefly after server stream_resolution + source reflow so post-resize video frames composite.
-        await page.waitForTimeout(reflow.confirmed ? 700 : 100);
+        // Wait after server stream_resolution + source reflow so Selkies's XRandR + encoder re-init + keyframe settles over WAN.
+        await page.waitForTimeout(reflow.confirmed ? 2500 : 100);
         const res = await pixels.end(t0, performance.timeOrigin + performance.now());
         const sample = selectPostLayoutResizeSample(res.changes, t0, reflow);
         if (sample !== null) samples.push(sample);
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} size=${reflow.width ?? 'null'}x${reflow.height ?? 'null'} before=${beforeW}x${beforeH} matches=${res.changes?.length ?? 0} minDiff=${res.min_target_diff ?? 'null'}`);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} size=${reflow.width ?? 'null'}x${reflow.height ?? 'null'} before=${beforeW}x${beforeH} matches=${res.changes?.length ?? 0} minDiff=${res.min_target_diff ?? 'null'} settledAtEnd=${Boolean(res.settled_at_end)}`);
         await page.waitForTimeout(500);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });

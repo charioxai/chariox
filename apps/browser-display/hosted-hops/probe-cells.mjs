@@ -469,26 +469,62 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
     },
     displayWindow(startMs, endMs, subSpec = []) {
       const windows = [];
+      const prevEndBySub = new Map();
       if (Number.isFinite(startMs) && Number.isFinite(endMs) && Array.isArray(subSpec)) {
         for (const item of subSpec) {
           if (typeof item === 'string' && item) {
-            windows.push({ subId: item, lo: startMs, hi: endMs });
+            windows.push({ subId: item, lo: startMs, hi: endMs, rawStartMs: startMs, activatedByPresentation: false, prevEndMs: -Infinity });
           } else if (item && typeof item === 'object' && typeof item.subId === 'string' && item.subId) {
-            const lo = Math.max(startMs, Number.isFinite(item.startMs) ? item.startMs : startMs);
-            const hi = Math.min(endMs, Number.isFinite(item.endMs) ? item.endMs : endMs);
-            if (lo <= hi) windows.push({ subId: item.subId, lo, hi });
+            const rawStartMs = Number.isFinite(item.startMs) ? item.startMs : startMs;
+            const rawEndMs = Number.isFinite(item.endMs) ? item.endMs : endMs;
+            const prevEndMs = prevEndBySub.get(item.subId) ?? -Infinity;
+            if (rawEndMs > prevEndMs) prevEndBySub.set(item.subId, rawEndMs);
+            const lo = Math.max(startMs, rawStartMs);
+            const hi = Math.min(endMs, rawEndMs);
+            if (lo <= hi) {
+              windows.push({
+                subId: item.subId,
+                lo,
+                hi,
+                rawStartMs,
+                activatedByPresentation: Boolean(item.activatedByPresentation),
+                prevEndMs,
+              });
+            }
           }
         }
       }
       let relayDisplayFrames = 0;
       let directDisplayFrames = 0;
+      const counted = new Set();
       if (windows.length > 0) {
-        for (const ev of displayEvents) {
+        for (let i = 0; i < displayEvents.length; i++) {
+          const ev = displayEvents[i];
           if (ev.at < startMs || ev.at > endMs) continue;
           const active = windows.some(w => w.subId === ev.subId && ev.at >= w.lo && ev.at <= w.hi);
           if (!active) continue;
+          counted.add(i);
           if (ev.transport === 'relay') relayDisplayFrames++;
           else if (ev.transport === 'direct') directDisplayFrames++;
+        }
+        // Full-page fallback video enters paintMode="video" after presenting its first frame;
+        // when that activation occurs inside [startMs, endMs], credit the latest prior inbound
+        // frame for that subscription that triggered the presentation (and ignore frames that
+        // only present after endMs, whose interval has rawStartMs > endMs).
+        for (const w of windows) {
+          if (!w.activatedByPresentation || w.rawStartMs < startMs || w.rawStartMs > endMs) continue;
+          for (let i = displayEvents.length - 1; i >= 0; i--) {
+            const ev = displayEvents[i];
+            if (ev.subId !== w.subId) continue;
+            if (ev.at > w.rawStartMs) continue;
+            if (ev.at <= w.prevEndMs) break;
+            if (!counted.has(i)) {
+              counted.add(i);
+              if (ev.transport === 'relay') relayDisplayFrames++;
+              else if (ev.transport === 'direct') directDisplayFrames++;
+            }
+            break;
+          }
         }
       }
       return { relayDisplayFrames, directDisplayFrames };
@@ -778,13 +814,19 @@ export function evaluateResizeSample(pixelResult, reflow) {
 
 // Select the first presented pixel match at or after confirmed source/acknowledged layout completion,
 // ignoring earlier intermediate crop matches without discarding valid later paints.
-export function selectPostLayoutResizeSample(matches, t0, reflow) {
+// On a local-layout DOM mirror (`allowAlreadySettled: true`), if local CSS already painted the exact
+// final settled layout before the kernel layout_delta arrived and the post-apply compositor frames
+// kept that exact settled image through `end` (`settledAtEnd: true`), score the post-apply presentation time.
+export function selectPostLayoutResizeSample(matches, t0, reflow, { allowAlreadySettled = false, settledAtEnd = false } = {}) {
   if (!reflow?.confirmed || !Number.isFinite(reflow?.confirmedAt) || !Number.isFinite(t0) || !Array.isArray(matches)) {
     return null;
   }
   const hit = matches.find(m => Number.isFinite(m?.at) && m.at >= reflow.confirmedAt);
-  if (!hit) return null;
-  return Math.max(0, hit.at - t0);
+  if (hit) return Math.max(0, hit.at - t0);
+  if (allowAlreadySettled && settledAtEnd && matches.length > 0 && Number.isFinite(reflow.presentedAfterConfirmAt) && reflow.presentedAfterConfirmAt >= reflow.confirmedAt) {
+    return Math.max(0, reflow.presentedAfterConfirmAt - t0);
+  }
+  return null;
 }
 
 export function percentile(values, p) {

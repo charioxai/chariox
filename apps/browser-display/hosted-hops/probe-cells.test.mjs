@@ -560,7 +560,8 @@ test('C9 height validation rejects absent height when ackH is finite and rejects
   assert.equal(evaluateResizeSample({ latency_ms: 235, matched_target: true }, { confirmed: true, ms: 260, lastNotAtTargetMs: 200 }), 235);
 
   // Continuous post-layout correlation skips an intermediate crop match before confirmedAt and keeps the later valid paint.
-  // With pixel-probe target_matches suppressing stationary held crops (frame_diff === 0), an intermediate crop held across
+  // With pixel-probe target_matches suppressing stationary held crops and sub-threshold flicker
+  // (requiring frame_diff >= threshold and frame_columns >= columns), an intermediate crop held across
   // confirmedAt emits only its initial presentation (1110ms) and is rejected, whereas a distinct final paint (1135ms) passes.
   const t0 = 1000;
   assert.equal(
@@ -572,6 +573,41 @@ test('C9 height validation rejects absent height when ackH is finite and rejects
     selectPostLayoutResizeSample([{ at: 1110, frame_diff: 400 }], t0, { confirmed: true, confirmedAt: 1120 }),
     null,
     'must reject when an intermediate crop stays held across confirmation with no distinct post-layout paint',
+  );
+  // Selkies between-poll reflow: ACK at 1100ms, last mismatching poll at 1100ms, intermediate crop at 1110ms,
+  // actual source resize event at 1120ms before the 1125ms poll -> confirmedAt = max(1100, 1120) = 1120ms rejects 1110ms.
+  const selkiesReflowBetweenPolls = { confirmed: true, confirmedAt: Math.max(1100, 1120) };
+  assert.equal(
+    selectPostLayoutResizeSample([{ at: 1110, frame_diff: 400 }], t0, selkiesReflowBetweenPolls, { allowAlreadySettled: false, settledAtEnd: true }),
+    null,
+    'Selkies between-poll source reflow at 1120ms must reject an intermediate 1110ms crop even if held through end',
+  );
+  assert.equal(
+    selectPostLayoutResizeSample([{ at: 1110, frame_diff: 400 }, { at: 1145, frame_diff: 180 }], t0, selkiesReflowBetweenPolls),
+    145,
+    'Selkies between-poll source reflow scores the distinct post-reflow paint at 1145ms',
+  );
+  // Chariox local-layout DOM mirror: when local CSS already painted the exact final settled target before
+  // layout_delta arrived and the post-apply compositor frames stayed settled through end, score presentedAfterConfirmAt.
+  assert.equal(
+    selectPostLayoutResizeSample(
+      [{ at: 1075, frame_diff: 400 }],
+      t0,
+      { confirmed: true, confirmedAt: 1180, presentedAfterConfirmAt: 1212 },
+      { allowAlreadySettled: true, settledAtEnd: true },
+    ),
+    212,
+    'local-CSS DOM mirror already pixel-identical through post-apply confirmation scores presentedAfterConfirmAt',
+  );
+  assert.equal(
+    selectPostLayoutResizeSample(
+      [{ at: 1075, frame_diff: 400 }],
+      t0,
+      { confirmed: true, confirmedAt: 1180, presentedAfterConfirmAt: 1212 },
+      { allowAlreadySettled: true, settledAtEnd: false },
+    ),
+    null,
+    'must reject if target did not remain settled through end',
   );
 });
 
@@ -643,19 +679,102 @@ test('C10b displayWindow isolates measured stage traffic to the exact pixel inte
   assert.equal(caught.directDisplayFrames, 1);
 
   // Paint-mode switch across cutoff: a fallback subscription that received a frame at 4990 BEFORE becoming
-  // active at 5010 (after the 5000 cutoff) has an empty intersection with [1000, 5000] and gets 0 credit.
+  // active at 5010 (after the 5000 cutoff) has an empty intersection with [1000, 5000] and gets 0 credit
+  // even when marked activatedByPresentation=true.
   obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-fallback', subscription_scope: 'kernel_browser_display' }), true);
   clock = 4990;
   obs.onWsFrame(relayWs, cxr1Event('sub-fallback'), false);
   const switchAcrossCutoff = obs.displayWindow(1000, 5000, [
-    { subId: 'sub-stage', startMs: 1000, endMs: 5000 },
-    { subId: 'sub-fallback', startMs: 5010, endMs: 5050 },
+    { subId: 'sub-stage', startMs: 1000, endMs: 5000, activatedByPresentation: false },
+    { subId: 'sub-fallback', startMs: 5010, endMs: 5050, activatedByPresentation: true },
   ]);
-  assert.equal(switchAcrossCutoff.relayDisplayFrames, 0, 'frame on a fallback activated after cutoff must not be retroactively credited');
+  assert.equal(switchAcrossCutoff.relayDisplayFrames, 0, 'frame on a fallback presented only after cutoff must not be credited');
   assert.equal(switchAcrossCutoff.directDisplayFrames, 1);
+
+  // Fallback activating frame presented INSIDE [1000, 5000]: relay frame arrives at 2000, viewer presents it
+  // and switches paintMode to video at 2015, then returns to direct at 2200 -> that single activating relay
+  // frame MUST be credited so the run cannot report clean direct.
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-fallback-in', subscription_scope: 'kernel_browser_display' }), true);
+  clock = 2000;
+  obs.onWsFrame(relayWs, cxr1Event('sub-fallback-in'), false);
+  const presentedInsideWindow = obs.displayWindow(1000, 5000, [
+    { subId: 'sub-stage', startMs: 1000, endMs: 2015, activatedByPresentation: false },
+    { subId: 'sub-fallback-in', startMs: 2015, endMs: 2200, activatedByPresentation: true },
+    { subId: 'sub-stage', startMs: 2200, endMs: 5000, activatedByPresentation: false },
+  ]);
+  assert.equal(presentedInsideWindow.relayDisplayFrames, 1, 'activating relay frame presented inside [start, end] must be credited');
+  assert.equal(presentedInsideWindow.directDisplayFrames, 1);
+  const mixedFallback = buildCellCarrierRecord(start, end, {
+    mirrorUsed: false,
+    displayUsed: true,
+    displaySubIds: ['sub-stage', 'sub-fallback-in'],
+    displayWindow: presentedInsideWindow,
+    requireDisplayWindow: true,
+  });
+  assert.equal(mixedFallback.displayRoute, 'mixed', 'single activating relay frame presented inside interval must mark C10b mixed');
 
   // Missing window read with requireDisplayWindow=true fails closed to displayRoute=missing instead of cumulative counters.
   const failedWin = buildCellCarrierRecord(start, end, { mirrorUsed: false, displayUsed: true, displaySubIds: ['sub-stage'], displayWindow: null, requireDisplayWindow: true });
   assert.equal(failedWin.displayRoute, 'missing', 'failed displayWindow read must not fall back to cumulative counters');
   assert.equal(failedWin.directDisplayFrames, 0);
+});
+
+test('pixel-probe.py target_matches suppresses held intermediate crop and sub-threshold flicker while emitting distinct final paint', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const path = await import('node:path');
+  const probePy = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pixel-probe.py');
+  const script = `
+import importlib.util, json
+spec = importlib.util.spec_from_file_location("pixel_probe", ${JSON.stringify(probePy)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+try:
+  import numpy as np
+  h, w = 40, 40
+  base = np.zeros((h, w, 4), dtype=np.uint8)
+  active = {
+    'roi': [0, 0, w, h], 'base': base, 'last': base.copy(), 'changes': [],
+    'was_target_ok': False, 'threshold': 20, 'columns': 4, 'caret_columns': 2,
+    'mask': np.zeros((h, w), dtype=bool),
+  }
+  def step(frame, now):
+    changed = np.any(np.abs(frame[:,:,:3].astype(np.int16) - base[:,:,:3].astype(np.int16)) > 24, axis=2)
+    diff = int(changed.sum())
+    cols = np.where(changed.any(axis=0))[0]
+    rows = np.where(changed.any(axis=1))[0]
+    return mod.eval_target_match(active, frame, diff, cols, rows, True, False, now)
+  f1 = base.copy(); f1[5:15, 5:15, :3] = 200
+  assert step(f1, 1110.0) is True
+  assert step(f1.copy(), 1115.0) is False
+  f2 = f1.copy(); f2[0, 0, :3] = 250
+  assert step(f2, 1122.0) is False
+  f3 = f2.copy(); f3[0:8, 0:2, :3] = 250
+  assert step(f3, 1126.0) is False
+  f4 = f1.copy(); f4[20:30, 20:30, :3] = 220
+  assert step(f4, 1135.0) is True
+  changes = active['changes']
+except ModuleNotFoundError:
+  active = {
+    'roi': [0, 0, 40, 40], 'last': 'base', 'changes': [],
+    'was_target_ok': False, 'threshold': 20, 'columns': 4, 'caret_columns': 2,
+  }
+  # 1. Intermediate matching crop at 1110ms -> emits once
+  assert mod.record_target_match(active, 'f1', 100, 10, 10, 100, 10, 10, True, False, 1110.0) is True
+  # 2. Identical held crop at 1115ms -> suppressed
+  assert mod.record_target_match(active, 'f1', 100, 10, 10, 0, 0, 0, True, False, 1115.0) is False
+  # 3. 1-pixel unrelated flicker at 1122ms -> suppressed (active['last'] stays 'f1')
+  assert mod.record_target_match(active, 'f2', 101, 11, 11, 1, 1, 1, True, False, 1122.0) is False
+  assert active['last'] == 'f1'
+  # 4. Small 2-column sub-threshold change at 1126ms -> suppressed
+  assert mod.record_target_match(active, 'f3', 116, 12, 12, 16, 2, 8, True, False, 1126.0) is False
+  # 5. Distinct final paint (>=20px across >=4 columns) at 1135ms -> emitted!
+  assert mod.record_target_match(active, 'f4', 200, 20, 20, 100, 10, 10, True, False, 1135.0) is True
+  changes = active['changes']
+print(json.dumps(changes))
+`;
+  const out = execFileSync('python3', ['-c', script], { encoding: 'utf8' }).trim();
+  const changes = JSON.parse(out);
+  assert.deepEqual(changes.map(c => c.at), [1110, 1135], 'live pixel-probe sampler must emit only initial intermediate crop and distinct final paint');
+  assert.equal(selectPostLayoutResizeSample(changes, 1000, { confirmed: true, confirmedAt: 1120 }), 135);
 });

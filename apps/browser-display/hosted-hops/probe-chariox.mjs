@@ -1189,42 +1189,59 @@ try {
           globalThis.__cxC10bStop?.();
           const bindings = [];
           let activeBinding = null;
+          let lastMode = null;
           const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
-          let observedDoc = null;
-          let docMo = null;
-          const currentSubId = () => {
+          let observedStage = null;
+          let stageMo = null;
+          let observedCanvas = null;
+          let canvasMo = null;
+          const readState = () => {
             const paintMode = surface?.dataset?.paintMode ?? null;
             if (paintMode === 'video') {
-              return surface?.querySelector('canvas[data-display-sub-id]')?.dataset?.displaySubId ?? null;
+              const canvas = surface?.querySelector('canvas[data-display-sub-id]') ?? surface?.querySelector('canvas');
+              if (canvas !== observedCanvas) {
+                canvasMo?.disconnect();
+                canvasMo = null;
+                observedCanvas = canvas;
+                if (canvas) {
+                  canvasMo = new MutationObserver(() => sample());
+                  canvasMo.observe(canvas, { attributes: true, attributeFilter: ['data-display-sub-id', 'data-display-presented-sequence'] });
+                }
+              }
+              return { mode: 'video', subId: canvas?.dataset?.displaySubId ?? null };
             }
             const rootDoc = surface?.querySelector('iframe[title="Mirrored kernel browser page"]:not([inert])')?.contentDocument ?? null;
-            if (rootDoc !== observedDoc) {
-              docMo?.disconnect();
-              docMo = null;
-              observedDoc = rootDoc;
-              if (rootDoc?.documentElement) {
-                docMo = new MutationObserver(() => sample());
-                docMo.observe(rootDoc.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-chariox-display-sub-id'] });
+            const stage = rootDoc?.querySelector('#stage') ?? null;
+            if (stage !== observedStage) {
+              stageMo?.disconnect();
+              stageMo = null;
+              observedStage = stage;
+              if (stage) {
+                stageMo = new MutationObserver(() => sample());
+                stageMo.observe(stage, { attributes: true, attributeFilter: ['data-chariox-display-sub-id'] });
               }
             }
-            return rootDoc?.querySelector('#stage')?.dataset?.charioxDisplaySubId ?? null;
+            return { mode: 'region', subId: stage?.dataset?.charioxDisplaySubId ?? null };
           };
-          const sample = (at = Date.now()) => {
-            const id = currentSubId();
-            if (activeBinding?.subId === id) return;
+          const sample = (at = Date.now(), initial = false) => {
+            const { mode, subId: id } = readState();
+            if (activeBinding?.subId === id && activeBinding?.mode === mode) { lastMode = mode; return; }
             if (activeBinding) { activeBinding.endMs = at; activeBinding = null; }
             if (id) {
-              activeBinding = { subId: id, startMs: at, endMs: null };
+              const activatedByPresentation = !initial && mode === 'video' && lastMode !== 'video';
+              activeBinding = { subId: id, mode, startMs: at, endMs: null, activatedByPresentation };
               bindings.push(activeBinding);
             }
+            lastMode = mode;
           };
-          sample();
+          sample(Date.now(), true);
           const smo = surface ? new MutationObserver(() => sample()) : null;
-          smo?.observe(surface, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-paint-mode', 'data-display-sub-id', 'inert'] });
+          smo?.observe(surface, { childList: true, attributes: true, attributeFilter: ['data-paint-mode', 'data-display-sub-id', 'inert'] });
           globalThis.__cxC10bStop = (cutoffMs = Date.now()) => {
             sample(cutoffMs);
             if (activeBinding) { activeBinding.endMs = cutoffMs; activeBinding = null; }
-            docMo?.disconnect();
+            stageMo?.disconnect();
+            canvasMo?.disconnect();
             smo?.disconnect();
             globalThis.__cxC10bStop = null;
             return bindings;
@@ -1393,7 +1410,16 @@ try {
                 ackW,
                 ackH: Number.isFinite(ackH) && ackH > 0 ? ackH : null,
               })) {
-                finish({ confirmed: true, width: curW, height: curH, confirmedAt: performance.timeOrigin + performance.now() });
+                const confirmedAt = performance.timeOrigin + performance.now();
+                // Wait two compositor turns after BrowserMirror2Renderer applies the acknowledged layout
+                // so any DOM delta from the kernel has committed before scoring an already-settled local CSS layout.
+                requestAnimationFrame(() => requestAnimationFrame(() => finish({
+                  confirmed: true,
+                  width: curW,
+                  height: curH,
+                  confirmedAt,
+                  presentedAfterConfirmAt: performance.timeOrigin + performance.now(),
+                })));
               }
             };
             const mo = new MutationObserver(() => check());
@@ -1409,9 +1435,12 @@ try {
         // Allow post-layout frames to composite after confirmedAt before closing continuous target sampling.
         await page.waitForTimeout(reflow.confirmed ? 600 : 100);
         const res = await pixels.end(t0, performance.timeOrigin + performance.now());
-        const sample = selectPostLayoutResizeSample(res.changes, t0, reflow);
+        const sample = selectPostLayoutResizeSample(res.changes, t0, reflow, {
+          allowAlreadySettled: true,
+          settledAtEnd: Boolean(res.settled_at_end),
+        });
         if (sample !== null) samples.push(sample);
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} size=${reflow.width ?? 'null'}x${reflow.height ?? 'null'} before=${beforeW}x${beforeH} matches=${res.changes?.length ?? 0} minDiff=${res.min_target_diff ?? 'null'}`);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} size=${reflow.width ?? 'null'}x${reflow.height ?? 'null'} before=${beforeW}x${beforeH} matches=${res.changes?.length ?? 0} minDiff=${res.min_target_diff ?? 'null'} settledAtEnd=${Boolean(res.settled_at_end)}`);
         await page.waitForTimeout(400);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });
