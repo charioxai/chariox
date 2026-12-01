@@ -248,6 +248,7 @@ async fn a12_assessment_context_exposes_unhandled_correlated_receipts() {
         sequence: events[0].sequence,
         handled: true,
         now: 4,
+        reader: None,
     });
     let task = store
         .agent_tasks(Some(&room), Some(&agent))

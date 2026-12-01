@@ -134,6 +134,7 @@ impl KernelRuntimeState {
                 room: room.into(),
                 agent: agent.into(),
                 sequences: sequences.to_vec(),
+                reader: None,
             })?;
         Ok(())
     }

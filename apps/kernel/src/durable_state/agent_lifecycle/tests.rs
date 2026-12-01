@@ -477,7 +477,8 @@ fn a02_uncertain_attempt_blocks_fifo_ack_never_repairs_it_and_settlement_sends_i
             agent: "parent".into(),
             sequence: e.sequence,
             handled: true,
-            now: 11
+            now: 11,
+            reader: None,
         })
         .is_err());
     assert!(f
@@ -570,7 +571,8 @@ fn a02_stale_owner_and_foreign_ack_are_denied() {
             agent: "parent".into(),
             sequence: e.sequence,
             handled: true,
-            now: 3
+            now: 3,
+            reader: None,
         })
         .is_err());
 }
@@ -1418,6 +1420,7 @@ fn a02_steered_request_settles_once_after_late_exact_acceptance() {
         room: "room".into(),
         agent: "child".into(),
         sequences: vec![event.sequence],
+        reader: None,
     });
     f.apply(Operation::Settle {
         room: "room".into(),
@@ -1458,6 +1461,7 @@ fn a02_steered_request_settles_once_after_late_exact_acceptance() {
         sequence: reply[0].sequence,
         handled: true,
         now: 7,
+        reader: None,
     });
     let tasks = f.store.agent_tasks(Some("room"), Some("parent")).unwrap();
     let sender = tasks.iter().find(|t| t.task_id == "p").unwrap();
@@ -2956,6 +2960,7 @@ fn a02_security_g11_workflow_run_receipt_reconciles_fast_and_late_completion() {
             sequence: event.sequence,
             handled: true,
             now: 3,
+            reader: None,
         });
         f.settle("p", true);
         assert_eq!(f.task().state, ExecutionState::Done);
@@ -3135,6 +3140,7 @@ fn a02_requested_reply_survives_deferred_and_rejected_idle_delivery() {
             sequence: replies[0].sequence,
             handled: true,
             now: 9,
+            reader: None,
         });
         assert_eq!(f.task().obligations[0].status, "satisfied");
         f.apply(Operation::SourceOutcome {
@@ -3295,6 +3301,7 @@ fn a12_expired_completion_receipt_can_settle_matching_goal_after_pause() {
             sequence: event.sequence,
             handled: true,
             now: 5,
+            reader: None,
         });
         let after = f.task();
         assert_eq!(
@@ -3347,6 +3354,7 @@ fn a12_expired_message_or_unhandled_ack_never_revives_delivery() {
             sequence: event.sequence,
             handled,
             now: 5,
+            reader: None,
         });
     }
     assert_eq!(f.task(), before);
@@ -3380,6 +3388,7 @@ fn a12_expired_message_or_unhandled_ack_never_revives_delivery() {
         sequence: e.sequence,
         handled: false,
         now: 7,
+        reader: None,
     });
     assert_eq!(f.task().obligations[0].status, "settling");
 }

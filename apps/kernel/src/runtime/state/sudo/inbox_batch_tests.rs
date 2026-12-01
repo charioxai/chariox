@@ -122,7 +122,7 @@ async fn a_payload_too_large_to_quote_stays_in_the_inbox() {
     );
     let read = f
         .state
-        .read_agent_inbox(&room, &agent, &serde_json::json!({"after": 0}))
+        .read_agent_inbox(&room, &agent, None, &serde_json::json!({"after": 0}))
         .unwrap();
     assert_eq!(read["events"].as_array().unwrap().len(), 1, "{read}");
 }
@@ -285,7 +285,7 @@ async fn three_pending_events_are_one_turn_that_carries_all_three_payloads() {
     // Nothing is left to read or acknowledge.
     let read = f
         .state
-        .read_agent_inbox(&room, &agent, &serde_json::json!({"after": 0}))
+        .read_agent_inbox(&room, &agent, None, &serde_json::json!({"after": 0}))
         .unwrap();
     assert!(read["events"].as_array().unwrap().is_empty(), "{read}");
 }
@@ -299,6 +299,7 @@ async fn an_ack_before_delivery_retires_the_wake_without_a_prompt() {
         .ack_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"sequence": event.sequence}),
             1,
         )
@@ -326,7 +327,7 @@ async fn ack_through_skips_an_event_that_needs_an_answer() {
     let last = occur(&f, "z", "peer_event", serde_json::json!({}));
     let read = f
         .state
-        .read_agent_inbox(&room, &agent, &serde_json::json!({}))
+        .read_agent_inbox(&room, &agent, None, &serde_json::json!({}))
         .unwrap();
     assert_eq!(read["events"][1]["needs_answer"], true);
     let acked = f
@@ -334,6 +335,7 @@ async fn ack_through_skips_an_event_that_needs_an_answer() {
         .ack_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"through": last.sequence}),
             1,
         )
@@ -350,6 +352,7 @@ async fn ack_through_skips_an_event_that_needs_an_answer() {
         .ack_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"sequence": decision.sequence}),
             1
         )
@@ -378,7 +381,12 @@ async fn a_retry_with_a_later_after_still_returns_the_rows_never_shown() {
     let c = occur(&f, "c", "message", serde_json::json!({"message": "c"}));
     let read = f
         .state
-        .read_agent_inbox(&room, &agent, &serde_json::json!({"after": b.sequence}))
+        .read_agent_inbox(
+            &room,
+            &agent,
+            None,
+            &serde_json::json!({"after": b.sequence}),
+        )
         .unwrap();
     assert_eq!(
         sequences(&read),
@@ -388,7 +396,12 @@ async fn a_retry_with_a_later_after_still_returns_the_rows_never_shown() {
     // Once shown, a row below the cursor is not returned again; the cursor pages as before.
     let again = f
         .state
-        .read_agent_inbox(&room, &agent, &serde_json::json!({"after": b.sequence}))
+        .read_agent_inbox(
+            &room,
+            &agent,
+            None,
+            &serde_json::json!({"after": b.sequence}),
+        )
         .unwrap();
     assert_eq!(sequences(&again), vec![c.sequence], "{again}");
 }
@@ -407,6 +420,7 @@ async fn ack_through_does_not_settle_rows_that_were_never_returned() {
         .ack_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"sequence": c.sequence}),
             1,
         )
@@ -418,6 +432,7 @@ async fn ack_through_does_not_settle_rows_that_were_never_returned() {
         .ack_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"through": c.sequence + 5}),
             1,
         )
@@ -445,7 +460,7 @@ async fn read_then_ack_through_settles_a_pending_row() {
     let b = occur(&f, "b", "message", serde_json::json!({"message": "b"}));
     let read = f
         .state
-        .read_agent_inbox(&room, &agent, &serde_json::json!({"limit": 1}))
+        .read_agent_inbox(&room, &agent, None, &serde_json::json!({"limit": 1}))
         .unwrap();
     assert_eq!(sequences(&read), vec![a.sequence]);
     let acked = f
@@ -453,6 +468,7 @@ async fn read_then_ack_through_settles_a_pending_row() {
         .ack_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"through": b.sequence}),
             1,
         )
@@ -486,7 +502,7 @@ async fn ack_through_settles_its_batch_in_one_durable_write() {
         .collect();
     let read = f
         .state
-        .read_agent_inbox(&room, &agent, &serde_json::json!({}))
+        .read_agent_inbox(&room, &agent, None, &serde_json::json!({}))
         .unwrap();
     assert_eq!(sequences(&read).len(), events.len());
     let store = &f.state.owned.durable_state_store;
@@ -496,6 +512,7 @@ async fn ack_through_settles_its_batch_in_one_durable_write() {
         .ack_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"through": events.last().unwrap().sequence}),
             1,
         )
@@ -543,7 +560,7 @@ async fn an_agent_reads_a_payload_over_sixteen_kibibytes_in_full() {
     occur(&f, "small", "message", serde_json::json!({"message": "y"}));
     let read = f
         .state
-        .read_agent_inbox(&room, &agent, &serde_json::json!({"limit": 1}))
+        .read_agent_inbox(&room, &agent, None, &serde_json::json!({"limit": 1}))
         .unwrap();
     let big = &read["events"][0];
     assert_eq!(big["truncated"], true);
@@ -559,6 +576,7 @@ async fn an_agent_reads_a_payload_over_sixteen_kibibytes_in_full() {
             .read_agent_inbox(
                 &room,
                 &agent,
+                None,
                 &serde_json::json!({"sequence": big["sequence"], "offset": offset}),
             )
             .unwrap();
@@ -572,6 +590,7 @@ async fn an_agent_reads_a_payload_over_sixteen_kibibytes_in_full() {
         .read_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"after": read["next_after"]}),
         )
         .unwrap();
@@ -587,12 +606,14 @@ async fn reading_an_event_by_sequence_refuses_an_offset_that_is_not_in_its_paylo
     let beyond = f.state.read_agent_inbox(
         &room,
         &agent,
+        None,
         &serde_json::json!({"sequence": event.sequence, "offset": 1000}),
     );
     assert!(beyond.is_err());
     let missing = f.state.read_agent_inbox(
         &room,
         &agent,
+        None,
         &serde_json::json!({"sequence": event.sequence + 50}),
     );
     assert!(missing.is_err());
@@ -709,6 +730,7 @@ async fn an_open_event_beyond_the_first_page_of_closed_rows_is_still_read() {
             .read_agent_inbox(
                 &room,
                 &agent,
+                None,
                 &serde_json::json!({"after": after, "limit": 64}),
             )
             .unwrap();
@@ -721,6 +743,7 @@ async fn an_open_event_beyond_the_first_page_of_closed_rows_is_still_read() {
         .ack_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"through": pages, "handled": true}),
             1,
         )
@@ -728,7 +751,7 @@ async fn an_open_event_beyond_the_first_page_of_closed_rows_is_still_read() {
         .unwrap();
     let read = f
         .state
-        .read_agent_inbox(&room, &agent, &serde_json::json!({}))
+        .read_agent_inbox(&room, &agent, None, &serde_json::json!({}))
         .unwrap();
     let events = read["events"].as_array().unwrap();
     assert!(
@@ -759,6 +782,7 @@ async fn the_wake_cursor_starts_before_a_held_message_beyond_the_first_page() {
         .ack_agent_inbox(
             &room,
             &agent,
+            None,
             &serde_json::json!({"through": pages, "handled": true}),
             1,
         )

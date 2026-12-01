@@ -720,6 +720,7 @@ fn refused_message_to_unstartable_delegate_closes_its_obligation_and_the_turn_en
                 sequence: lost.sequence,
                 handled: true,
                 now: crate::session::unix_epoch_ms(),
+                reader: None,
             })
             .expect("the sender handles the loss");
         let settle = |has_answer| {

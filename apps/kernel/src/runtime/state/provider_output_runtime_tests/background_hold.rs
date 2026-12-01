@@ -2058,7 +2058,7 @@ fn parent_asks_and_child_reads(team: &Team) -> u64 {
     );
     let read = team
         .runtime
-        .read_agent_inbox(&team.room, &team.child, &serde_json::json!({}))
+        .read_agent_inbox(&team.room, &team.child, None, &serde_json::json!({}))
         .unwrap();
     assert!(
         read["events"]
@@ -2178,4 +2178,112 @@ async fn a_request_read_in_a_turn_held_for_a_background_call_settles_when_that_t
             "replied {replied}: after the notification turn"
         );
     }
+}
+
+/// Review 1856-2: two held tasks on one run, the newer one still Working. The notification turn
+/// of the older one reads and acknowledges a reply request through its own task: the request
+/// settles when that turn ends, not with the newer task.
+#[tokio::test]
+async fn a_request_read_in_the_older_held_tasks_notification_turn_settles_at_its_end() {
+    let team = child_with_a_call_running("background-hold-older-notification-read").await;
+    let message_prompt = status_message(&team, false).await;
+    let mut launched = lifecycle("claude_background_launched");
+    launched["id"] = "message-job".into();
+    apply(&team, vec![tool_chunk(&launched)]).await;
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, true, false, true)
+        .await
+        .unwrap();
+    let message_task = || {
+        team.runtime
+            .owned
+            .durable_state_store
+            .agent_turn_task(&team.room, &team.child, &message_prompt)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(message_task().state, ExecutionState::Working);
+    assert!(working(&team));
+
+    team.runtime
+        .apply_owned_structured_output_batch(
+            &team.room,
+            &team.child_run,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                chunks: vec![
+                    ended_at(crate::session::unix_epoch_ms()),
+                    text_chunk("the server exited with code 0"),
+                ],
+                provider_own_turn: ProviderOwnTurnSignal::Running,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: team.room.clone(),
+            agent: team.parent.clone(),
+            prompt: "asker-turn".into(),
+            run: None,
+            now: 1,
+        })
+        .unwrap();
+    let question = send(
+        &team,
+        "asker-turn",
+        "asker-turn",
+        &team.parent,
+        &team.child,
+        "Is the port free?",
+        true,
+    );
+    let token = team
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&team.child_run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    let turn = serde_json::json!({"task_id": team.task.task_id, "origin_prompt_id": team.child_prompt.id()});
+    let read = team
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(&token, "chariox.events.inbox", turn.clone())
+        .await
+        .unwrap();
+    assert!(
+        read.ok && read.payload.to_string().contains("Is the port free?"),
+        "{}",
+        read.payload
+    );
+    let mut ack = turn;
+    ack["sequence"] = question.into();
+    let acked = team
+        .runtime
+        .dispatch_authenticated_runtime_tool_call(&token, "chariox.events.ack", ack)
+        .await
+        .unwrap();
+    assert!(acked.ok, "{}", acked.payload);
+    apply_own_turn(&team, ProviderOwnTurnSignal::Ended, true, Vec::new()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    team.runtime
+        .settle_owned_provider_prompt(&team.room, &team.child_run, false, false, false)
+        .await
+        .unwrap();
+    assert!(!working(&team), "the older task's turn ended");
+    assert_eq!(message_task().state, ExecutionState::Working);
+    assert_eq!(
+        reply_results(&team, question),
+        vec![serde_json::json!({
+            "kind": "no_answer",
+            "agent_id": team.child,
+            "reason": "No answer to this request. It arrived during another task.",
+        })]
+    );
 }

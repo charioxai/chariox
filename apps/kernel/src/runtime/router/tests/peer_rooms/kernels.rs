@@ -123,6 +123,7 @@ fn an_urgent_repeat_from_another_kernel_of_a_message_already_read_says_it_was_de
             .ack_agent_inbox(
                 &rooms.peer_room,
                 rooms.peer.id(),
+                None,
                 &serde_json::json!({"sequence": sequence, "handled": true}),
                 1,
             )

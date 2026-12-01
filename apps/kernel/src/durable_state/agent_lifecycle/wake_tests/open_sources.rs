@@ -85,6 +85,7 @@ fn the_end_of_a_process_left_open_reaches_the_agent_as_an_event_to_deliver() {
         sequence: events[0].sequence,
         handled: true,
         now: 60,
+        reader: None,
     });
     assert!(f
         .inbox()

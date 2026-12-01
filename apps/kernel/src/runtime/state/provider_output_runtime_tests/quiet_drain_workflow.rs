@@ -1477,6 +1477,7 @@ async fn assert_yield_waits_then_helper_completes(
             sequence: event.sequence,
             handled: true,
             now: crate::session::unix_epoch_ms(),
+            reader: None,
         })
         .unwrap();
 }

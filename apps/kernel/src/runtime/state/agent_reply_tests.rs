@@ -303,6 +303,7 @@ async fn delegate_failed_start_closes_the_delegate_obligation_so_the_parent_turn
                 sequence: event.sequence,
                 handled: true,
                 now: crate::session::unix_epoch_ms(),
+                reader: None,
             })
             .expect("the parent handles the loss");
     }
@@ -591,7 +592,7 @@ async fn an_urgent_request_read_in_a_turn_is_answered_by_the_message_that_turn_s
         let question = f.message("ask", true, true);
         let read = f
             .runtime
-            .read_agent_inbox(&f.room, &f.child, &serde_json::json!({}))
+            .read_agent_inbox(&f.room, &f.child, None, &serde_json::json!({}))
             .unwrap();
         assert!(
             read["events"]
@@ -606,6 +607,7 @@ async fn an_urgent_request_read_in_a_turn_is_answered_by_the_message_that_turn_s
                 .ack_agent_inbox(
                     &f.room,
                     &f.child,
+                    None,
                     &serde_json::json!({"sequence": question.sequence, "handled": handled}),
                     1,
                 )

@@ -161,12 +161,14 @@ pub(super) fn forward_to_sender_room(
 /// settles it without exposing the turn's answer. A steer whose turn ended while its delivery was
 /// unresolved is read here by a later turn, which answers it in place of the outcome the ended
 /// turn left. An ended turn that had seen the request keeps its outcome for when the later turn
-/// sends the asker nothing.
+/// sends the asker nothing. A read by an inbox tool call binds the request to the turn that call
+/// ran in; one without a reader, an event quoted in a prompt, to the latest working task.
 pub(super) fn read_in_turn(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
     sequence: u64,
+    reader: Option<&InboxReader>,
 ) -> Result<(), DaemonError> {
     let asks_reply: bool = tx
         .query_row(
@@ -179,9 +181,11 @@ pub(super) fn read_in_turn(
     if !asks_reply {
         return Ok(());
     }
-    let receiver = live_tasks(tx, room, agent)?
-        .into_iter()
-        .rfind(|task| task.state == ExecutionState::Working);
+    let receiver = live_tasks(tx, room, agent)?.into_iter().rfind(|task| {
+        task.state == ExecutionState::Working
+            && reader
+                .is_none_or(|reader| task.task_id == reader.task && task.prompt_id == reader.prompt)
+    });
     if let Some(task) = receiver {
         // The latest read of a still pending request names the turn whose end settles it.
         tx.execute(

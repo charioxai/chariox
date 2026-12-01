@@ -818,6 +818,7 @@ async fn a_resumed_task_is_told_the_sequence_of_an_outcome_the_kernel_expired() 
             sequence,
             handled: true,
             now: crate::session::unix_epoch_ms(),
+            reader: None,
         })
         .unwrap();
     let settled = store.agent_task(&task.task_id).unwrap().unwrap();
@@ -1054,6 +1055,7 @@ async fn a_dismissed_card_its_agent_held_acknowledges_once() {
         .ack_agent_inbox(
             &t.room,
             &t.p,
+            None,
             &serde_json::json!({"sequence": sequence, "handled": true}),
             1,
         )

@@ -89,6 +89,7 @@ impl KernelRuntimeState {
         &self,
         room: &str,
         actor: &str,
+        turn: Option<ledger::InboxReader>,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, DaemonError> {
         let after = args["after"].as_u64().unwrap_or(0);
@@ -98,7 +99,7 @@ impl KernelRuntimeState {
         let work = self.owned.sudo_work_task(room, actor);
         let store = &self.owned.durable_state_store;
         if let Some(sequence) = args["sequence"].as_u64() {
-            return self.read_inbox_event(room, actor, work.as_deref(), sequence, args);
+            return self.read_inbox_event(room, actor, turn, work.as_deref(), sequence, args);
         }
         // `after` only pages: a row at or below it that was never shown is returned again.
         let mut open = store.agent_unread_inbox(room, actor, 0, after, work.as_deref())?;
@@ -137,6 +138,7 @@ impl KernelRuntimeState {
                 room: room.into(),
                 agent: actor.into(),
                 sequences: shown,
+                reader: turn,
             })?;
         }
         Ok(serde_json::json!({
@@ -154,6 +156,7 @@ impl KernelRuntimeState {
         &self,
         room: &str,
         actor: &str,
+        turn: Option<ledger::InboxReader>,
         work: Option<&str>,
         sequence: u64,
         args: &serde_json::Value,
@@ -172,6 +175,7 @@ impl KernelRuntimeState {
                 room: room.into(),
                 agent: actor.into(),
                 sequences: vec![sequence],
+                reader: turn,
             })?;
         }
         Ok(serde_json::json!({
@@ -339,6 +343,7 @@ impl KernelRuntimeState {
         &self,
         room: &str,
         actor: &str,
+        turn: Option<ledger::InboxReader>,
         args: &serde_json::Value,
         now: u64,
     ) -> Result<serde_json::Value, DaemonError> {
@@ -403,6 +408,7 @@ impl KernelRuntimeState {
                         sequences: candidates,
                         handled,
                         now,
+                        reader: turn,
                     })?
                 else {
                     return Err(ledger::error("inbox acknowledgement returned no result"));
@@ -444,6 +450,7 @@ impl KernelRuntimeState {
                 sequence: seq,
                 handled,
                 now,
+                reader: turn,
             })?;
         Ok(serde_json::json!({"acknowledged": seq}))
     }

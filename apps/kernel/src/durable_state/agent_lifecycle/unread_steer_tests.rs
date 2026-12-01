@@ -74,6 +74,7 @@ fn read(store: &DurableKernelStateStore, sequence: u64) {
             room: ROOM.into(),
             agent: AGENT.into(),
             sequences: vec![sequence],
+            reader: None,
         })
         .unwrap();
 }
@@ -122,6 +123,7 @@ fn a_settled_row_is_not_reverted() {
         sequence: r.sequence,
         handled: false,
         now: 11,
+        reader: None,
     });
     settle(&f.store, "p");
     assert_eq!(row(&f.store, r.sequence).state, "acknowledged");
@@ -281,6 +283,7 @@ fn a_child_deadline_notice_waits_for_the_parents_action_after_delivery_and_reope
                 sequence: event.sequence,
                 handled: false,
                 now: 12,
+                reader: None,
             })
             .is_err(),
         "a receipt-only acknowledgement leaves the notice open"
@@ -297,6 +300,7 @@ fn a_child_deadline_notice_waits_for_the_parents_action_after_delivery_and_reope
         sequence: event.sequence,
         handled: true,
         now: 13,
+        reader: None,
     });
     assert_eq!(row(&reopened, event.sequence).state, "handled");
 }

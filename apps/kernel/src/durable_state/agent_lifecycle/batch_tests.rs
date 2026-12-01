@@ -113,6 +113,7 @@ fn three_pending_events_make_one_attempt_with_one_prompt_and_one_receipt() {
             sequence: row.sequence,
             handled: true,
             now: 12,
+            reader: None,
         });
     }
     assert!(states(&f).iter().all(|(_, state, _)| state == "handled"));
@@ -300,6 +301,7 @@ fn a_shown_row_stays_shown_after_a_restart() {
         agent: AGENT.into(),
         // A sequence of another agent's row is not marked through this agent.
         sequences: vec![shown.sequence, other.sequence],
+        reader: None,
     });
     let sequences = |store: &DurableKernelStateStore, agent: &str| -> Vec<u64> {
         store

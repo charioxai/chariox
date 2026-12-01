@@ -1116,6 +1116,7 @@ async fn async_popup_review_failed_turn_stays_blocked_with_question_pending() {
             sequence: receipt.sequence,
             handled: true,
             now: crate::session::unix_epoch_ms(),
+            reader: None,
         })
         .unwrap();
     let resumed = f

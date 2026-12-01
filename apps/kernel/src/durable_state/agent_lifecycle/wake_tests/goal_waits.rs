@@ -112,6 +112,7 @@ fn a12_long_timer_survives_repeated_goal_checkins() {
             sequence: event.sequence,
             handled: true,
             now: now + 4,
+            reader: None,
         });
         yield_on(&f, &prompt, now + 5, due);
         settle(&f, &prompt, now + 6, true);

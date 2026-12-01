@@ -142,6 +142,7 @@ fn handle(f: &Fixture, sequence: u64, handled: bool) {
         sequence,
         handled,
         now: 5,
+        reader: None,
     });
 }
 

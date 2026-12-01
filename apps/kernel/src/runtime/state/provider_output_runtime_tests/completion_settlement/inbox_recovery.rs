@@ -137,6 +137,7 @@ async fn a02_r8_blocked_subscriber_does_not_suppress_waiting_subscriber() {
             sequence: event.sequence,
             handled: true,
             now,
+            reader: None,
         })
         .unwrap()
     else {
@@ -338,6 +339,7 @@ async fn older_wait_after_newer_cancellation(deadline: bool) {
             sequence: event.sequence,
             handled: true,
             now,
+            reader: None,
         })
         .unwrap()
     else {

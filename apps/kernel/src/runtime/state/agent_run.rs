@@ -113,6 +113,7 @@ impl KernelRuntimeState {
                 sequence,
                 handled: true,
                 now: crate::session::unix_epoch_ms(),
+                reader: None,
             })?;
         }
         store.record_agent_worker_result_returned(room, caller, &end.task.task_id)

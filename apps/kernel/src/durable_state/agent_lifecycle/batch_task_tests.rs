@@ -163,6 +163,7 @@ fn stranded_blocked_task(f: &Fixture) -> AgentTaskExecution {
             sequence: result.sequence,
             handled: true,
             now: 5,
+            reader: None,
         },
         Operation::EndFailedTurn {
             task: "first".into(),
