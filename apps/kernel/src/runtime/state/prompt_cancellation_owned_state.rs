@@ -801,6 +801,17 @@ impl KernelRuntimeState {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.into(),
             })?;
+        // The Stop is written before its task is cancelled: a restart in between finds the turn
+        // Cancelling by its person and finishes the stop, not a settled task to hand off.
+        let (active_prompt, queued_prompts) = owned
+            .prompt_state_owner
+            .state_parts(&session, target_agent_id);
+        owned.mirror_prompt_owner_agent_state(
+            session_id,
+            target_agent_id,
+            active_prompt,
+            queued_prompts,
+        )?;
         use crate::durable_state::agent_lifecycle::Outcome;
         let mut provider_run_id = prompt
             .durable_delivery_provider_run_id()

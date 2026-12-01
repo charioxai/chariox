@@ -1231,6 +1231,63 @@ mod tests {
         assert_cancelled_workflow_step_stopped(&fixture, &agent_id);
     }
 
+    // Review P1 on #1849 (r9): a Stop with no provider cancels its task before its step's stop is
+    // written. The turn is stored Cancelling by its person first, so restart recovery finishes the
+    // stop instead of handing the settled task off with its step still running.
+    #[tokio::test]
+    async fn a_providerless_stop_whose_step_stop_fails_is_finished_by_restart_recovery() {
+        use crate::durable_state::agent_lifecycle::{CancelInitiator, ExecutionState};
+        let fixture = running_workflow_fixture("providerless-stop-restart").await;
+        let owned = &fixture.runtime.owned;
+        let task = running_step_task(&fixture).await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let prompt_id = admitted_step(&fixture).id().to_string();
+        let connection = install_workflow_append_failure(&fixture, "workflow_prompt_cancelled");
+        assert!(
+            fixture
+                .runtime
+                .cancel_local_prompt_without_provider(
+                    &fixture.session_id,
+                    &agent_id,
+                    &prompt_id,
+                    CancelInitiator::Owner,
+                )
+                .await
+                .is_err(),
+            "the Stop reports the stop it could not write"
+        );
+        let stored_task = owned
+            .durable_state_store
+            .agent_tasks(Some(&fixture.session_id), None)
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.task_id == task.task_id)
+            .expect("the step's task is stored");
+        assert_eq!(stored_task.state, ExecutionState::Cancelled);
+        let stored = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .cloned()
+            .expect("the stored Room keeps the turn");
+        assert_eq!(
+            (stored.id(), stored.status()),
+            (prompt_id.as_str(), PromptStatus::Cancelling),
+            "the stored turn is Cancelling before its task is cancelled"
+        );
+        assert!(!stored.cancelling_for_delivery_failure(), "a person's Stop");
+
+        connection
+            .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
+            .expect("failure trigger should clear");
+        fixture
+            .runtime
+            .recover_durable_runtime_after_restart()
+            .await;
+        assert_cancelled_workflow_step_stopped(&fixture, &agent_id);
+    }
+
     // Review P2 on #1849 (r9): a refused resume the owner never stopped is marked Cancelling by the
     // kernel. When the write that blocks its task fails, the fallback ends the turn with the
     // refusal, and the step is never recorded as stopped by its owner.
