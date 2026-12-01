@@ -84,6 +84,19 @@ impl KernelRuntimeState {
         id
     }
 
+    /// Makes the next revocation of grant `id` wait after it took the grant away and before it
+    /// writes the grant's end: the receiver hears it got there, the sender lets it go on.
+    pub(crate) fn pause_grant_teardown_for_test(
+        &self,
+        id: &str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *super::GRANT_TEARDOWN_PAUSE.lock().unwrap() =
+            Some((id.to_string(), reached_tx, release_rx));
+        (reached, release)
+    }
+
     pub(crate) fn access_grant_ids_for_test(&self) -> Vec<String> {
         self.owned
             .kernel_access

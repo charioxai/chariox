@@ -1185,6 +1185,128 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
     kernel.stop().await;
 }
 
+/// Row 614 review: a teardown has taken the job's grant away but is still writing its end
+/// when the writer holds a wait's reply. The writer waits for that end and sends its ending
+/// receipt; a writer that stops forgets every wait it admitted, so none holds the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_receipt() {
+    use futures_util::SinkExt as _;
+
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let exec_id = kernel.open_job(
+        room,
+        Some((room.agent_id.as_str(), room.run_id.as_str())),
+        "echo JOB_ENV_END; exec sleep 60",
+    );
+    kernel.job_printed(room, &exec_id, 0).await;
+    let state = kernel.router.runtime_state();
+    let job = state
+        .room_execs()
+        .job_root(&exec_id)
+        .expect("the kernel knows the job's own process");
+    let grant = state.insert_access_grant_held_by_for_test(job.clone(), &room.owner_user_id);
+    state
+        .outside_store()
+        .outside_mutate(
+            crate::durable_state::agent_lifecycle::outside::Mutation::Subscribe {
+                open_decisions: vec![],
+                baseline: vec![],
+                id: grant.clone(),
+                home: true,
+                targets: vec![],
+            },
+        )
+        .unwrap();
+    let connection = Arc::new(Mutex::new(ConnectionState {
+        same_computer: true,
+        local_terminal_id: "job-connection".into(),
+        terminal_lifetime: Default::default(),
+        browser_terminal_contexts: Default::default(),
+        subscription: None,
+        watch_task: None,
+        outside_wait_requests: ["wait-1".to_string(), "wait-2".into(), "wait-3".into()].into(),
+    }));
+    let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
+        state.clone(),
+        Some(job.clone()),
+        Arc::new(std::sync::Mutex::new(Some(grant.clone()))),
+        connection.clone(),
+    );
+    let reply = |request_id: &str| {
+        crate::runtime_transport::outbound::Payload::Frame(KernelOutgoingFrame::Response {
+            request_id: request_id.into(),
+            kernel: None,
+            response: Box::new(Some(serde_json::json!({
+                "EventsListed": {"events": [], "next_cursor": 0, "oldest_cursor": 0, "timed_out": true}
+            }))),
+            error: None,
+        })
+    };
+
+    // The revocation takes the grant away and stops before it writes the grant's end.
+    let (reached, release) = state.pause_grant_teardown_for_test(&grant);
+    let revoking = {
+        let state = state.clone();
+        let grant = grant.clone();
+        tokio::task::spawn_blocking(move || {
+            state.revoke_kernel_access(None, Some(&grant), "revoked")
+        })
+    };
+    tokio::task::spawn_blocking(move || reached.recv())
+        .await
+        .unwrap()
+        .expect("the revocation took the grant away");
+    let mut written = Vec::new();
+    let mut writer = (&mut written).sink_map_err(|never: std::convert::Infallible| match never {});
+    let (sent, ()) = tokio::join!(outbound.send(&mut writer, reply("wait-1")), async {
+        // The writer meets the teardown in progress first; then the revocation goes on.
+        tokio::task::yield_now().await;
+        release.send(()).unwrap();
+    });
+    revoking
+        .await
+        .unwrap()
+        .expect("the revocation writes the grant's end");
+    let text = match written.as_slice() {
+        [Message::Text(text)] => text.to_string(),
+        other => panic!("the writer sends the wait one answer: {other:?}"),
+    };
+    assert!(sent, "the ending receipt reaches the job");
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        answer["response"]["EventsListed"]["events"][0]["type"], "subscription_ended",
+        "the reply becomes the subscription's ending receipt: {answer}"
+    );
+    assert_eq!(
+        connection.lock().await.outside_wait_requests,
+        std::collections::BTreeSet::from(["wait-2".to_string(), "wait-3".to_string()]),
+        "the other waits still wait for their answers"
+    );
+
+    // A writer whose grant ended without a receipt (its end could not be written) stops.
+    let without_receipt = crate::runtime_transport::outbound::OutboundBoundary::new(
+        state.clone(),
+        Some(job),
+        Arc::new(std::sync::Mutex::new(Some(
+            "held-access-without-receipt".into(),
+        ))),
+        connection.clone(),
+    );
+    let mut unwritten = Vec::new();
+    let mut writer =
+        (&mut unwritten).sink_map_err(|never: std::convert::Infallible| match never {});
+    assert!(
+        !without_receipt.send(&mut writer, reply("wait-2")).await,
+        "a wait without an answer stops the writer"
+    );
+    assert!(
+        connection.lock().await.outside_wait_requests.is_empty(),
+        "a stopped writer leaves no wait to hold the connection open"
+    );
+    kernel.stop().await;
+}
+
 /// Row 614: every job is marked as one, so its CLI can say the job has no kernel
 /// credential instead of "start the kernel"; a job whose agent has no live run
 /// gets the mark and no credential.

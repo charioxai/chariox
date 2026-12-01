@@ -147,6 +147,11 @@ pub(crate) struct AccessState {
     /// Grants that ended in memory but whose durable end is not complete. They
     /// authorize nothing; a revoke or the next sweep finishes them.
     pub(crate) owed_ends: Vec<OwedEnd>,
+    /// Grants already taken out of `grants` whose end, with the ending receipt a pending
+    /// wait is answered with, is still being written. `ending_settled` wakes the socket
+    /// writers that wait for it.
+    pub(crate) ending: HashSet<String>,
+    pub(crate) ending_settled: Arc<tokio::sync::Notify>,
     /// Outside agents' Vault value requests by interaction id: who asked and how it ended.
     pub(crate) secret_requests: BTreeMap<String, crate::runtime::state::SecretRequest>,
 }

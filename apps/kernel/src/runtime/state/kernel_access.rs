@@ -129,7 +129,7 @@ impl KernelRuntimeState {
         if result.is_ok() {
             result = self.owned.durable_state_store.outside_mutate(
                 crate::durable_state::agent_lifecycle::outside::Mutation::Unsubscribe {
-                    id,
+                    id: id.clone(),
                     targets: Vec::new(),
                     all: true,
                     reason: owed.reason.clone(),
@@ -145,15 +145,47 @@ impl KernelRuntimeState {
                 owed.covered.pop();
             }
         }
+        let mut state = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned");
         if result.is_err() {
-            self.owned
+            state.owed_ends.push(owed);
+        }
+        if state.ending.remove(&id) {
+            state.ending_settled.notify_waiters();
+        }
+        drop(state);
+        result
+    }
+
+    /// Waits while a teardown that already took grant `id` away is still writing its end,
+    /// so a writer holding a wait's reply finds the ending receipt that replaces it.
+    pub(crate) async fn kernel_access_end_written(&self, id: &str) {
+        let settled = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .ending_settled
+            .clone();
+        loop {
+            let notified = settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self
+                .owned
                 .kernel_access
                 .lock()
                 .expect("access state poisoned")
-                .owed_ends
-                .push(owed);
+                .ending
+                .contains(id)
+            {
+                return;
+            }
+            notified.await;
         }
-        result
     }
 
     /// Finishes the ends that storage refused earlier, for the grants a revoke
@@ -343,6 +375,7 @@ impl KernelRuntimeState {
             .collect::<Vec<_>>();
         for grant in &revoked {
             state.remember_ended(grant, reason);
+            state.ending.insert(grant.summary.grant_id.clone());
         }
         let pending_keys = state
             .pending
@@ -378,6 +411,8 @@ impl KernelRuntimeState {
             state.generation = state.generation.wrapping_add(1);
         }
         drop(state);
+        #[cfg(test)]
+        pause_grant_teardown(&revoked);
         let mut audit_error = sudo_result.err();
         if reach_count > 0 {
             if let Err(error) = self.end_dead_reach_subscriptions() {
@@ -485,6 +520,7 @@ impl KernelRuntimeState {
             .collect::<Vec<_>>();
         for (grant, reason) in &removed {
             state.remember_ended(grant, reason);
+            state.ending.insert(grant.summary.grant_id.clone());
         }
         let exited = state
             .grants
@@ -1307,4 +1343,27 @@ pub(crate) fn grant_inboxes_to_keep(
         })
         .map(|grant| grant.id)
         .collect())
+}
+
+/// Test hook: a revocation that took the named grant away waits here, before it writes the
+/// grant's end, until the test lets it go.
+#[cfg(test)]
+static GRANT_TEARDOWN_PAUSE: std::sync::Mutex<
+    Option<(
+        String,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn pause_grant_teardown(revoked: &[Grant]) {
+    let pause = GRANT_TEARDOWN_PAUSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_if(|(id, ..)| revoked.iter().any(|grant| &grant.summary.grant_id == id));
+    if let Some((_, reached, release)) = pause {
+        let _ = reached.send(());
+        let _ = release.recv();
+    }
 }
