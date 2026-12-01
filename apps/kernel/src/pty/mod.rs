@@ -11,8 +11,8 @@ mod sandbox_lifetime_tests;
 pub(crate) use handover::OutgoingPty;
 pub use handover::PtyHandover;
 pub(crate) use handover::ReaderGate;
+pub(crate) use manager::cleanup_retained_for_retry;
 #[cfg(test)]
 pub(crate) use manager::PtyRetirementHold;
-pub(crate) use manager::cleanup_retained_for_retry;
 pub use manager::{PtyAgent, PtyManager, PtyOutputChunk, PtyProcessState, PtySpawnRequest};
 pub(crate) use manager::{PtyInputWriter, PtyOutputSignal, PtyShutdownReaps};

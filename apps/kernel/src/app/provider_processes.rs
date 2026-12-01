@@ -688,7 +688,8 @@ impl DaemonApp {
         ProviderProcessTracker::new(self).teardown_safe_processes(provider, force)
     }
 
-    pub(crate) fn finish_pending_provider_retirements(&mut self) {
+    /// One kernel maintenance pass over the retirements still pending.
+    pub fn finish_pending_provider_retirements(&mut self) {
         ProviderProcessTracker::new(self).finish_pending_retirements();
     }
 
