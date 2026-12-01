@@ -196,13 +196,37 @@ impl KernelRuntimeState {
             .as_ref()
             .ok_or_else(|| move_error("Move resource requirements are missing"))?
             .clone();
+        #[cfg(test)]
+        self.owned
+            .agent_moves
+            .maybe_pause_activation_for_test()
+            .await;
+        let map_pre_activation_expiry = |error: DaemonError| {
+            if self
+                .owned
+                .agent_moves
+                .target(&identity.operation_id)
+                .is_some_and(|live| {
+                    live.capture.identity == *identity
+                        && live.retired
+                        && !live.active
+                        && live.composition.commit.is_none()
+                })
+            {
+                move_error("Move target lease expired before activation and was retired")
+            } else {
+                error
+            }
+        };
         if let Some(backing) = &target.backing {
             self.prepare_agent_move_capabilities(identity, &backing.leased_agent.id, &requirements)
-                .await?;
+                .await
+                .map_err(&map_pre_activation_expiry)?;
         }
         let checked = self
             .finish_agent_move_readiness(identity, &requirements)
-            .await?;
+            .await
+            .map_err(&map_pre_activation_expiry)?;
         if &checked != readiness {
             return Err(move_error(
                 "Move resources changed before activation; prepare again",

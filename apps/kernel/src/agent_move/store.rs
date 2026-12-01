@@ -22,6 +22,16 @@ pub(crate) struct AgentMoveStore {
     records: Arc<Mutex<MoveRecords>>,
     operations: Arc<Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     pub(crate) waiting: super::waiting::WaitingMoves,
+    #[cfg(test)]
+    activation_pause: Arc<ActivationPauseForTest>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ActivationPauseForTest {
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 
 impl AgentMoveStore {
@@ -34,6 +44,8 @@ impl AgentMoveStore {
             records: Default::default(),
             operations: Default::default(),
             waiting: Default::default(),
+            #[cfg(test)]
+            activation_pause: Arc::new(ActivationPauseForTest::default()),
         };
         let mut records = store.lock();
         for entry in fs::read_dir(&store.root)
@@ -700,13 +712,13 @@ impl AgentMoveStore {
             let ids: Vec<String> = records
                 .targets
                 .iter()
-                .filter_map(|(id, target)| {
+                .filter(|(_, target)| {
                     target
                         .backing
                         .as_ref()
                         .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
-                        .then(|| id.clone())
                 })
+                .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
                 if let Some(mut updated) = records.targets.get(&id).cloned() {
@@ -717,6 +729,10 @@ impl AgentMoveStore {
                     cleanup.push(id);
                 }
             }
+        }
+        #[cfg(test)]
+        if !cleanup.is_empty() {
+            self.crash_at_named_boundary_for_test("target:retired");
         }
         for id in cleanup {
             self.remove_workspace_archive(&id)?;
@@ -731,14 +747,14 @@ impl AgentMoveStore {
             let ids: Vec<String> = records
                 .targets
                 .iter()
-                .filter_map(|(id, target)| {
-                    (!target.retired
+                .filter(|(_, target)| {
+                    !target.retired
                         && target
                             .backing
                             .as_ref()
-                            .is_some_and(|backing| backing.leased_agent.id == leased_agent_id))
-                    .then(|| id.clone())
+                            .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
                 })
+                .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
                 if let Some(mut updated) = records.targets.get(&id).cloned() {
@@ -754,6 +770,10 @@ impl AgentMoveStore {
                     cleanup.push(id);
                 }
             }
+        }
+        #[cfg(test)]
+        if !cleanup.is_empty() {
+            self.crash_at_named_boundary_for_test("target:retired");
         }
         for id in cleanup {
             self.remove_workspace_archive(&id)?;
@@ -772,11 +792,11 @@ impl AgentMoveStore {
             let ids: Vec<String> = records
                 .targets
                 .iter()
-                .filter_map(|(id, target)| {
-                    (target.backing_session_id.as_deref() == Some(backing_session_id)
-                        && target.backing_agent_id.as_deref() == Some(backing_agent_id))
-                    .then(|| id.clone())
+                .filter(|(_, target)| {
+                    target.backing_session_id.as_deref() == Some(backing_session_id)
+                        && target.backing_agent_id.as_deref() == Some(backing_agent_id)
                 })
+                .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
                 if let Some(mut updated) = records.targets.get(&id).cloned() {
@@ -787,6 +807,10 @@ impl AgentMoveStore {
                     cleanup.push(id);
                 }
             }
+        }
+        #[cfg(test)]
+        if !cleanup.is_empty() {
+            self.crash_at_named_boundary_for_test("target:retired");
         }
         for id in cleanup {
             self.remove_workspace_archive(&id)?;
@@ -815,6 +839,31 @@ impl AgentMoveStore {
 
 #[cfg(test)]
 impl AgentMoveStore {
+    pub(crate) fn arm_activation_pause_for_test(&self) {
+        self.activation_pause
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) async fn wait_activation_entered_for_test(&self) {
+        self.activation_pause.entered.notified().await;
+    }
+
+    pub(crate) fn resume_activation_for_test(&self) {
+        self.activation_pause.resume.notify_one();
+    }
+
+    pub(crate) async fn maybe_pause_activation_for_test(&self) {
+        if self
+            .activation_pause
+            .armed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.activation_pause.entered.notify_one();
+            self.activation_pause.resume.notified().await;
+        }
+    }
+
     pub(crate) fn replace_target_for_test(&self, target: MoveTarget) -> Result<(), DaemonError> {
         let mut records = self.lock();
         atomic_save(

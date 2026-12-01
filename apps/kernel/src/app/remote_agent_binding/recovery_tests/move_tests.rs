@@ -3738,3 +3738,76 @@ async fn row804m_activation_and_expiry_boundary_preserves_both_orderings_atomica
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_expiry_during_public_activate_target_rolls_back_on_same_attempt() {
+    let (fixture, session, _) = crash_fixture().await;
+    interrupt_public_move(&fixture, &session, "committed").await;
+
+    // Arm the worker activation pause so the public ActivateTarget call passes its initial target
+    // read and pauses right before `prepare_agent_move_capabilities`; expire the lease while it is
+    // mid-activation and resume so the SAME Home retry rolls back cleanly.
+    let worker_moves = {
+        let worker = fixture.workers[0].lock().await;
+        worker.agent_moves.arm_activation_pause_for_test();
+        worker.agent_moves.clone()
+    };
+    let entered_fut = worker_moves.wait_activation_entered_for_test();
+    tokio::pin!(entered_fut);
+
+    let home = fixture.home.clone();
+    let agent_id = fixture.agent_id.clone();
+    let machine_id = fixture.presences[0].machine_id.clone();
+    let retry_session = session.clone();
+    let retry_task = tokio::spawn(async move {
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity(home, 8);
+        let request = crate::local::LocalDaemonRequest::MoveAgentToRemote(
+            crate::local::MoveAgentToRemoteRequest {
+                session_id: retry_session,
+                agent_ref: agent_id,
+                machine_ref: machine_id,
+            },
+        );
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "row804m-mid-activate-expiry",
+            None,
+            None,
+            &request,
+        );
+        router.dispatch(command, request).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(15), entered_fut)
+        .await
+        .expect("public ActivateTarget must reach capability check after initial target read");
+
+    {
+        let mut worker = fixture.workers[0].lock().await;
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1, "unactivated lease must expire mid-activation");
+    }
+    worker_moves.resume_activation_for_test();
+
+    let rollback_err = tokio::time::timeout(Duration::from_secs(15), retry_task)
+        .await
+        .expect("same-attempt retry must complete rollback without hanging")
+        .unwrap()
+        .expect_err("mid-activation expiry must roll back on that same attempt")
+        .to_string();
+    assert!(
+        rollback_err.contains("expired before activation") && rollback_err.contains("rolled back"),
+        "expected verified rollback error on the same attempt: {rollback_err}"
+    );
+    let home = fixture.home.lock().await;
+    let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+    assert!(agent.remote_execution().is_none());
+    assert!(agent.agent_move().is_none());
+    assert!(!home
+        .agent_moves
+        .dispatch_fenced(&session, &fixture.agent_id));
+}
