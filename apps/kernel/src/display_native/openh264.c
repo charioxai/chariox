@@ -48,7 +48,7 @@ void cx_openh264_close(void *encoder) {
     struct Encoder *h=encoder;
     if (h) {(*h->e)->Uninitialize(h->e);destroy_encoder(h->e);free(h->previous);free(h);}
 }
-#define CX_QP_MIN 24
+#define CX_QP_MIN 20
 #define CX_QP_MAX 51
 #define CX_IDR_FRAMES 5
 /* A refinement frame (nothing changed) lowers the QP this much while the VBV has room. */
@@ -164,6 +164,7 @@ int cx_openh264_encode(void *encoder,uint8_t *const planes[3],const int strides[
     h->fill=sequence?fmin(1.5*frame_bits(h),h->fill+frame_bits(h)):CX_IDR_FRAMES*frame_bits(h);
     if (!sequence) h->fresh=2;
     else if (changed&&h->fresh&&sequence<=60&&(intra||h->fresh==2)) {h->fresh--;h->fill=fmax(h->fill,CX_IDR_FRAMES*frame_bits(h));}
+    else if (changed*5>=blocks*2&&h->fill>=frame_bits(h)) {h->fill=fmax(h->fill,CX_IDR_FRAMES*frame_bits(h));}
     int qp;
     if (!changed) {
         /* Refinement of an unchanged picture: its cost is the coarse reference, not its activity, so it
