@@ -100,13 +100,22 @@ export class Mirror2Regions {
           return true;
         } catch { return false; }
       };
+      let verifiedAt=performance.now(),verifiedIssued=stream.issued,verifiedMovedAt=stream.movedAt??0;
       const validate=async()=>{
         if(!alive()){await retire();return false;}
         try {
           const now=await this.measure(stream,tab,request,scope);
           if(!alive() || !same(now,measured)){await retire();return false;}
+          verifiedAt=performance.now();verifiedIssued=stream.issued;verifiedMovedAt=stream.movedAt??0;
           return true;
         } catch { await retire();return false; }
+      };
+      // Steady-state frame publication skips per-frame CDP geometry round trips while the page has neither mutated nor
+      // scrolled since the last live check (re-verifying at least 4 Hz for CSS-only motion); start/attestation/input keep isCurrent.
+      const publishCurrent=async()=>{
+        if(!alive()){await retire();return false;}
+        if(stream.issued===verifiedIssued&&(stream.movedAt??0)===verifiedMovedAt&&performance.now()-verifiedAt<250)return true;
+        return this.locked(stream,validate);
       };
       const lease=Object.freeze({binding_id,...request,tab_id:tab.tab_id,rect:Object.freeze(measured.rect),
         // Private placement before the producer's inward codec rounding. The
@@ -115,7 +124,7 @@ export class Mirror2Regions {
         device_scale_factor:scale,source_revision:stream.issued,input_epoch:request.sequence,
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
-        isAlive:alive,isCurrent:()=>this.locked(stream,validate),close:retire,
+        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,close:retire,
         // Private attestation evidence from our isolated observer, never from
         // the subscribe request or the viewer's tile/mask coordinates.
         attestationState:()=>this.locked(stream,async()=>{

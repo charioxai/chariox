@@ -91,7 +91,9 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
     // The owner's fresh viewport query proves geometry and the active target
     // together; a second active() query repeats the same native admission.
     cachedCurrent:typeof window.isPageCurrentCached==='function'?()=>lease.isAlive()&&window.isPageCurrentCached(tab.target_id):undefined,
-    isCurrent:()=>lease.isAlive()&&window.isCurrent(),validateCurrent:async()=>window.isCurrent()&&await window.isPageCurrent(tab.target_id)&&await lease.isCurrent()};
+    isCurrent:()=>lease.isAlive()&&window.isCurrent(),
+    validateCurrent:async()=>window.isCurrent()&&await window.isPageCurrent(tab.target_id)&&await lease.isCurrent(),
+    publishCurrent:async()=>window.isCurrent()&&await (window.isPagePublishable??window.isPageCurrent)(tab.target_id)&&await (lease.publishCurrent?lease.publishCurrent():lease.isCurrent())};
    args.occluded=async()=>await host.chromeWindows?.inWindowOverNow?.(args.rect)===true;
   }catch(error){await lease.close();throw error;}
  } else {
