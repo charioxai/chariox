@@ -134,4 +134,20 @@ test('classifyCharioxCarrier detects WebRTC direct data channel alongside relay 
   }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444' });
   assert.equal(relayWithRtcProbe.carrier, 'relay', 'small RTC admission traffic does not override relay-served browser data');
   assert.equal(relayWithRtcProbe.transport, 'relay-ws');
+
+  // A relay-served mirror lane or mid-run relay fallback must not be hidden by a larger direct display stream.
+  const mixedFallback = classifyCharioxCarrier({
+    wsUrls: ['wss://127.0.0.1:4444/relay'],
+    wsSockets: [{ url: 'wss://127.0.0.1:4444/relay', downBytes: 2_500_000, upBytes: 120_000 }],
+    wsDownBytes: 2_500_000,
+    wsUpBytes: 120_000,
+    rtcOpenCount: 1,
+    rtcDownBytes: 20_000_000,
+    rtcUpBytes: 800_000,
+    measuredCarrierDelta: { relayWsDown: 2_400_000, relayWsUp: 110_000, directWsDown: 0, directWsUp: 0, rtcDown: 19_500_000, rtcUp: 780_000 },
+  }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444', expectedCarrier: 'direct' });
+  assert.equal(mixedFallback.carrier, 'mixed');
+  assert.equal(mixedFallback.carrier_switch, true);
+  assert.equal(mixedFallback.bytes.total_down, 22_500_000, 'total_down includes both carriers');
+  assert.equal(mixedFallback.bytes.total_up, 920_000, 'total_up includes both carriers');
 });

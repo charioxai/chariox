@@ -61,7 +61,7 @@ export function resolveTrialPlan(cfg = {}) {
   };
 }
 
-export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayOrigin = null } = {}) {
+export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayOrigin = null, expectedCarrier = null } = {}) {
   const wsSockets = Array.isArray(metrics.wsSockets) ? metrics.wsSockets : [];
   const wsUrls = Array.isArray(metrics.wsUrls) ? metrics.wsUrls : wsSockets.map(s => s.url).filter(Boolean);
   const relayHost = relayOrigin ? new URL(relayOrigin).host : null;
@@ -71,6 +71,8 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
   const rtcDown = Number(metrics.rtcDownBytes ?? 0);
   const rtcUp = Number(metrics.rtcUpBytes ?? 0);
   const rtcOpen = Number(metrics.rtcOpenCount ?? 0);
+  const wsDown = Number(metrics.wsDownBytes ?? 0);
+  const wsUp = Number(metrics.wsUpBytes ?? 0);
   const directWsDown = wsSockets.filter(s => isDirectWsUrl(s.url ?? '')).reduce((n, s) => n + Number(s.downBytes ?? 0), 0);
   const directWsUp = wsSockets.filter(s => isDirectWsUrl(s.url ?? '')).reduce((n, s) => n + Number(s.upBytes ?? 0), 0);
   const relayWsDown = wsSockets.filter(s => isRelayWsUrl(s.url ?? '')).reduce((n, s) => n + Number(s.downBytes ?? 0), 0);
@@ -78,38 +80,82 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
 
   const usedRelayWs = wsUrls.some(isRelayWsUrl) && (wsSockets.length === 0 || relayWsDown > 0 || relayWsUp > 0);
   const rtcTotal = rtcDown + rtcUp;
+  const directWsTotal = directWsDown + directWsUp;
   const relayWsTotal = relayWsDown + relayWsUp;
-  // Require RTC DataChannel bytes to actually dominate relay WebSocket bytes when both are present,
-  // so small WebRTC admission/probe traffic never misclassifies a relay-served browser session as direct.
-  const usedRtcDirect = rtcOpen > 0 && rtcTotal > 0 && (!usedRelayWs || rtcTotal > relayWsTotal);
-  const usedDirectWs = wsUrls.some(isDirectWsUrl) && (wsSockets.length === 0 || directWsDown > 0 || directWsUp > 0);
+  const usedDirectWs = wsUrls.some(isDirectWsUrl) && (wsSockets.length === 0 || directWsTotal > 0);
 
-  const carrier = usedRtcDirect || usedDirectWs ? 'direct' : usedRelayWs ? 'relay' : 'unknown';
+  // Validate per-lane / measured-window carrier purity so a direct display stream cannot hide
+  // a relay-served mirror lane or a mid-run relay fallback (and vice versa).
+  const measured = metrics.measuredCarrierDelta ?? null;
+  const measuredRelay = measured ? Number(measured.relayWsDown ?? 0) + Number(measured.relayWsUp ?? 0) : null;
+  const measuredDirect = measured
+    ? Number(measured.rtcDown ?? 0) + Number(measured.rtcUp ?? 0) + Number(measured.directWsDown ?? 0) + Number(measured.directWsUp ?? 0)
+    : null;
+  const cellSwitches = Array.isArray(metrics.cellCarrierSwitches) ? metrics.cellCarrierSwitches : [];
+
+  let carrierSwitch = cellSwitches.length > 0;
+  let usedRtcDirect = rtcOpen > 0 && rtcTotal > 0 && (!usedRelayWs || rtcTotal > relayWsTotal);
+  if (measured) {
+    // Allow tiny (< 2 KB) relay presence/control heartbeats, reject any substantive relay traffic on direct runs
+    // and any direct traffic on relay runs.
+    const relaySubstantive = measuredRelay > 2048;
+    const directSubstantive = measuredDirect > 512;
+    if (relaySubstantive && directSubstantive) carrierSwitch = true;
+    if (expectedCarrier === 'direct' && relaySubstantive) carrierSwitch = true;
+    if (expectedCarrier === 'relay' && directSubstantive) carrierSwitch = true;
+  } else if (usedRtcDirect && relayWsTotal > 65536) {
+    // Without a per-window delta, > 64 KB on the relay WS alongside an active RTC DataChannel
+    // indicates a relay-served mirror lane or a fallback rather than initial signaling.
+    carrierSwitch = true;
+  }
+
+  let carrier = carrierSwitch
+    ? 'mixed'
+    : (usedRtcDirect || usedDirectWs ? 'direct' : usedRelayWs ? 'relay' : 'unknown');
+  const transport = carrierSwitch
+    ? 'mixed-direct-relay'
+    : usedRtcDirect
+      ? 'webrtc-datachannel'
+      : usedDirectWs
+        ? 'direct-ws'
+        : usedRelayWs
+          ? 'relay-ws'
+          : 'unknown';
+  const totalDown = wsDown + rtcDown;
+  const totalUp = wsUp + rtcUp;
   const activeDown = usedRtcDirect
     ? rtcDown + directWsDown
     : usedDirectWs
-      ? (wsSockets.length ? directWsDown : Number(metrics.wsDownBytes ?? 0))
+      ? (wsSockets.length ? directWsDown : wsDown)
       : usedRelayWs
-        ? (wsSockets.length ? relayWsDown : Number(metrics.wsDownBytes ?? 0))
-        : Number(metrics.wsDownBytes ?? 0) + rtcDown;
+        ? (wsSockets.length ? relayWsDown : wsDown)
+        : totalDown;
   const activeUp = usedRtcDirect
     ? rtcUp + directWsUp
     : usedDirectWs
-      ? (wsSockets.length ? directWsUp : Number(metrics.wsUpBytes ?? 0))
+      ? (wsSockets.length ? directWsUp : wsUp)
       : usedRelayWs
-        ? (wsSockets.length ? relayWsUp : Number(metrics.wsUpBytes ?? 0))
-        : Number(metrics.wsUpBytes ?? 0) + rtcUp;
+        ? (wsSockets.length ? relayWsUp : wsUp)
+        : totalUp;
 
   return {
     carrier,
-    transport: usedRtcDirect ? 'webrtc-datachannel' : usedDirectWs ? 'direct-ws' : usedRelayWs ? 'relay-ws' : 'unknown',
+    transport,
+    carrier_switch: carrierSwitch,
+    cell_carrier_switches: cellSwitches,
     bytes: {
-      ws_down: Number(metrics.wsDownBytes ?? 0),
-      ws_up: Number(metrics.wsUpBytes ?? 0),
+      ws_down: wsDown,
+      ws_up: wsUp,
       rtc_down: rtcDown,
       rtc_up: rtcUp,
+      relay_ws_down: relayWsDown,
+      relay_ws_up: relayWsUp,
+      direct_ws_down: directWsDown,
+      direct_ws_up: directWsUp,
       active_down: activeDown,
       active_up: activeUp,
+      total_down: totalDown,
+      total_up: totalUp,
     },
   };
 }

@@ -303,18 +303,21 @@ try {
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
         await page.setViewportSize({ width: w, height: h });
-        // Require confirmed remote Chrome reflow AND viewer settled pixels (symmetric with Chariox).
-        let reflowConfirmed = false;
-        const deadline = Date.now() + 8000;
-        while (Date.now() < deadline) {
-          const curW = await cdpEval('window.innerWidth').catch(() => null);
-          if (curW && beforeW && Math.abs(curW - beforeW) > 100) { reflowConfirmed = true; break; }
-          await page.waitForTimeout(20);
-        }
-        const res = await pixels.result();
-        const afterMs = (performance.timeOrigin + performance.now()) - t0;
-        if (reflowConfirmed && Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, afterMs));
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflowConfirmed} latency=${res.latency_ms ?? 'null'}`);
+        // Poll source Chrome reflow concurrently with pixel collection and record its independent timestamp.
+        const reflowPromise = (async () => {
+          const deadline = Date.now() + 8000;
+          while (beforeW && Date.now() < deadline) {
+            const curW = await cdpEval('window.innerWidth').catch(() => null);
+            if (curW && Math.abs(curW - beforeW) > 100) {
+              return { confirmed: true, ms: (performance.timeOrigin + performance.now()) - t0 };
+            }
+            await page.waitForTimeout(20);
+          }
+          return { confirmed: false, ms: null };
+        })();
+        const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
+        if (reflow.confirmed && Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, reflow.ms));
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} latency=${res.latency_ms ?? 'null'}`);
         await page.waitForTimeout(1200);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });

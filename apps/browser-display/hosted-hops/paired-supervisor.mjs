@@ -477,12 +477,14 @@ try {
     const mergeResize = (sk, skResize) => {
       const ok = skResize?.status === 'OK' && (skResize?.exit_code ?? 0) === 0;
       sk.cells.C9_resize = ok ? (skResize.cells?.C9_resize ?? { samples: [] }) : { samples: [] };
-      if (!ok) {
-        sk.status = 'FAIL';
-        sk.exit_code = skResize?.exit_code || 1;
-        sk.errors = [...(sk.errors ?? []), `selkies-resize failed: status=${skResize?.status ?? 'unknown'} exit=${skResize?.exit_code ?? 'unknown'}`];
-      }
-      if (skResize?.errors?.length) sk.errors = [...(sk.errors ?? []), ...skResize.errors.map(e => `resize: ${e}`)];
+      // Scope Selkies resize-only outcome to C9_resize so a resize teardown failure never hides
+      // the main arm's actual exit code or invalidates the other 19 cells.
+      sk.resize_status = ok ? 'OK' : 'FAIL';
+      sk.resize_exit_code = ok ? 0 : (skResize?.exit_code || 1);
+      sk.resize_errors = [
+        ...(!ok ? [`selkies-resize failed: status=${skResize?.status ?? 'unknown'} exit=${skResize?.exit_code ?? 'unknown'}`] : []),
+        ...(skResize?.errors ?? []).map(e => `resize: ${e}`),
+      ];
     };
     if (charioxFirst) {
       charioxResults.push(await runCharioxArm(r, runDir));
@@ -504,17 +506,24 @@ try {
 
   const expectedCarrier = shaped ? 'relay' : (suite.forceCarrier ?? 'direct');
   const expectedTrials = trialPlan;
+  const mainSelkiesRuns = selkiesResults.map(r => ({ exitCode: r.exit_code ?? 0, status: r.status, errors: r.errors ?? [] }));
+  const resizeSelkiesRuns = selkiesResults.map(r => ({
+    exitCode: r.resize_exit_code ?? r.exit_code ?? 0,
+    status: r.resize_status ?? r.status,
+    errors: r.resize_errors ?? r.errors ?? [],
+  }));
   const armChecks = {
     expectedRuns: runs,
     minPairedRuns: suite.minPairedRuns ?? runs,
     expectedCarrier,
     charioxRuns: charioxResults.map(r => ({ exitCode: r.exit_code ?? 0, status: r.status, carrier: r.carrier, errors: r.errors ?? [] })),
-    selkiesRuns: selkiesResults.map(r => ({ exitCode: r.exit_code ?? 0, status: r.status, errors: r.errors ?? [] })),
+    selkiesRuns: mainSelkiesRuns,
   };
   const comparison = CELL_SPECS.map(spec => {
     const cPerRun = charioxResults.map(res => res.cells?.[spec.id]?.samples ?? []);
     const sPerRun = selkiesResults.map(res => res.cells?.[spec.id]?.samples ?? []);
-    return compareCell(spec, cPerRun, sPerRun, { ...armChecks, expectedTrialsPerRun: expectedTrials[spec.id] ?? 1 });
+    const cellArmChecks = spec.id === 'C9_resize' ? { ...armChecks, selkiesRuns: resizeSelkiesRuns } : armChecks;
+    return compareCell(spec, cPerRun, sPerRun, { ...cellArmChecks, expectedTrialsPerRun: expectedTrials[spec.id] ?? 1 });
   });
 
   const allRtts = charioxResults.flatMap(r => r.network?.calibration?.echoRttsMs ?? r.network?.rttSamplesMs ?? []).filter(Number.isFinite);
@@ -522,8 +531,8 @@ try {
   const mean = arr => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
   const cCpu = mean(charioxResults.map(r => r.cpu_total?.source_plus_pipeline_cores).filter(Number.isFinite));
   const sCpu = mean(selkiesResults.map(r => r.cpu_total?.source_plus_pipeline_cores).filter(Number.isFinite));
-  const cDownMb = mean(charioxResults.map(r => (r.network?.downBytes ?? r.bytes?.active_down ?? ((r.bytes?.ws_down ?? 0) + (r.bytes?.rtc_down ?? 0))) / 1e6).filter(Number.isFinite));
-  const cUpMb = mean(charioxResults.map(r => (r.network?.upBytes ?? r.bytes?.active_up ?? ((r.bytes?.ws_up ?? 0) + (r.bytes?.rtc_up ?? 0))) / 1e6).filter(Number.isFinite));
+  const cDownMb = mean(charioxResults.map(r => (r.network?.downBytes ?? r.bytes?.total_down ?? ((r.bytes?.ws_down ?? 0) + (r.bytes?.rtc_down ?? 0))) / 1e6).filter(Number.isFinite));
+  const cUpMb = mean(charioxResults.map(r => (r.network?.upBytes ?? r.bytes?.total_up ?? ((r.bytes?.ws_up ?? 0) + (r.bytes?.rtc_up ?? 0))) / 1e6).filter(Number.isFinite));
   const sDownMb = mean(selkiesResults.map(r => (r.network?.downBytes ?? r.bytes?.ws_down ?? 0) / 1e6).filter(Number.isFinite));
   const sUpMb = mean(selkiesResults.map(r => (r.network?.upBytes ?? r.bytes?.ws_up ?? 0) / 1e6).filter(Number.isFinite));
 
