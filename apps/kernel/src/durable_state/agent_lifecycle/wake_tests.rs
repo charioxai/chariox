@@ -1511,9 +1511,13 @@ fn security_f1_recurring_fire_coalesces_until_handled() {
         handled: true,
         now: 181001,
     });
+    // Row 619: the intervals due while it was queued counted on it; reading it fires nothing
+    // late, and the next fire comes at its own time.
     f.apply(Operation::FireWakes { now: 181002 });
+    assert_eq!(f.wake("recurring").fire_count, 1);
+    assert_eq!(f.wake("recurring").missed_fires, 3);
+    f.apply(Operation::FireWakes { now: 241000 });
     assert_eq!(f.wake("recurring").fire_count, 2);
-    assert_eq!(f.wake("recurring").missed_fires, 2);
 }
 
 #[test]
@@ -2959,9 +2963,13 @@ mod driver_sources {
             handled: true,
             now: 181001,
         });
+        // Row 619: the intervals due while it was queued counted on it; reading it fires nothing
+        // late, and the next fire comes at its own time.
         f.apply(Operation::FireWakes { now: 181002 });
+        assert_eq!(f.wake("recurring").fire_count, 1);
+        assert_eq!(f.wake("recurring").missed_fires, 3);
+        f.apply(Operation::FireWakes { now: 241000 });
         assert_eq!(f.wake("recurring").fire_count, 2);
-        assert_eq!(f.wake("recurring").missed_fires, 2);
     }
 
     #[test]

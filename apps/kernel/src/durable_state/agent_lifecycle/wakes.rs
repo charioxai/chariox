@@ -499,8 +499,9 @@ fn fire_one(
     now: u64,
 ) -> Result<Option<AgentWake>, DaemonError> {
     let t = load(tx, &wake.task_id)?;
-    // A timer armed in a turn that ended without waiting outlives it (`outlives_turn`): its firing
-    // is the one occurrence that wakes the agent, so a recurring one ends with it.
+    // A timer armed in a turn that ended without waiting outlives it (`outlives_turn`) and wakes
+    // the agent. A recurring one is a schedule the agent made on itself (row 619): it keeps waking
+    // the agent until the agent or the person cancels it, or the agent ends.
     let outlived = t.state == ExecutionState::Done
         && t.obligations
             .iter()
@@ -516,14 +517,24 @@ fn fire_one(
         cancel_settle_because(tx, &mut wake, now, Some(&reason))?;
         return Ok(Some(wake));
     }
-    if outlived {
-        wake.interval_ms = None;
-    }
     // An earlier fire the agent has seen (`acknowledged`, not yet `handled`) does not hold the next one: a handling that may come only
     // when its wait ends would stop the timer, silently and without a due time that moves (row 554).
-    if wake.interval_ms.is_some() {
-        let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.state') NOT IN ('handled','acknowledged','expired','failed'))", params![wake.room_id,wake.agent_id,wake.id], |r| r.get(0)).map_err(sql)?;
-        if pending {
+    if let Some(interval) = wake.interval_ms.map(|i| i.max(1)) {
+        let unseen: Option<i64> = tx.query_row("SELECT max(sequence) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.state') NOT IN ('handled','acknowledged','expired','failed')", params![wake.room_id,wake.agent_id,wake.id], |r| r.get(0)).map_err(sql)?;
+        if let Some(sequence) = unseen {
+            // A fire due while the earlier one still waits for the agent (queued behind its turn)
+            // counts on that one: the agent gets one delivery, and the timer is never held past
+            // due to fire late the moment the queued one is read (row 619, 11-30 02:46Z / 02:51Z).
+            let skipped = (now - due) / interval + 1;
+            wake.missed_fires += skipped;
+            wake.next_due_ms = Some(due + skipped * interval);
+            let mut queued = get_event(tx, &wake.room_id, &wake.agent_id, sequence as u64)?;
+            if queued.state == "pending" {
+                let missed = queued.payload["missed_fires"].as_u64().unwrap_or(0) + skipped;
+                queued.payload["missed_fires"] = missed.into();
+                save_event(tx, &queued)?;
+            }
+            save_wake(tx, &wake)?;
             return Ok(None);
         }
     }
@@ -539,6 +550,10 @@ fn fire_one(
     }
     wake.missed_fires += missed;
     if let Some(interval) = wake.interval_ms {
+        // The turn that armed it is over: the fire wakes the agent, not that turn.
+        if outlived {
+            payload["after_turn"] = true.into();
+        }
         wake.next_due_ms = Some(due + (missed + 1) * interval.max(1));
         let e = event(
             tx,
