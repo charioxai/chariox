@@ -20,6 +20,9 @@ pub(super) struct ManagedAccountEndpoint {
     witnesses: Option<crate::runtime::owned_process_signals::OwnedProcessSignals>,
     #[cfg(target_os = "linux")]
     pin_failed: bool,
+    /// The supervisor's own stop never runs when the stop deadline exits the kernel.
+    #[cfg(target_os = "linux")]
+    _exit_group: Option<crate::runtime::provider_exit_groups::ProviderExitGroup>,
 }
 
 impl ManagedAccountEndpoint {
@@ -37,6 +40,12 @@ impl ManagedAccountEndpoint {
                     None
                 }
             };
+        // Every account server is launched by setsid, so it leads its own group.
+        #[cfg(target_os = "linux")]
+        let _exit_group = witnesses.as_ref().map(|witnesses| {
+            let (leader, start) = witnesses.root_birth();
+            crate::runtime::provider_exit_groups::record(leader, start)
+        });
         Self {
             endpoint,
             child,
@@ -49,6 +58,8 @@ impl ManagedAccountEndpoint {
             witnesses,
             #[cfg(target_os = "linux")]
             pin_failed: true,
+            #[cfg(target_os = "linux")]
+            _exit_group,
         }
     }
 
@@ -681,6 +692,45 @@ mod tests {
         assert!(
             !descendant_survived,
             "failed pin lost its startup descendant"
+        );
+    }
+
+    /// Codex and OpenCode account servers run in sessions of their own; their
+    /// supervisor's stop never runs when the stop deadline exits the kernel.
+    #[test]
+    fn the_deadline_exit_ends_a_running_account_server() {
+        const NAME: &str =
+            "provider::account_endpoints::tests::the_deadline_exit_ends_a_running_account_server";
+        if let Some(pid_file) = crate::shutdown::deadline_exit_test::pid_file() {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args(["-c", crate::shutdown::deadline_exit_test::LEADER])
+                .arg(&pid_file)
+                // As a real account server: no descriptor shared with the test.
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            let child = crate::process_spawn::spawn_command(command).unwrap();
+            let _endpoint = ManagedAccountEndpoint::new("unused".into(), child);
+            crate::shutdown::deadline_exit_test::exit_at_the_deadline(&pid_file, 1);
+        }
+        let (survivors, diagnostic) = crate::shutdown::deadline_exit_test::run(NAME, 1);
+        assert!(
+            survivors.is_empty(),
+            "{survivors:?} outlived the deadline exit: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("ended 1 provider sessions"),
+            "{diagnostic}"
         );
     }
 }
