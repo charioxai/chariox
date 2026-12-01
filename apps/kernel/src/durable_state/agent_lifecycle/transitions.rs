@@ -707,6 +707,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if t.state == ExecutionState::Blocked {
                 // The turn blocked its task before it failed: the block stays for the owner,
                 // and the turn still ended.
+                super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
                 super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
                 return Ok(Outcome::Task(t));
             }
@@ -722,6 +723,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             t.revision += 1;
             save(tx, &t)?;
             super::supervision::record_block_cause(tx, &t, true)?;
+            super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
             super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
             Ok(Outcome::Task(t))
         }
@@ -730,6 +732,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if t.prompt_id != prompt || t.state != ExecutionState::Working {
                 return Err(error("stale held-turn end"));
             }
+            super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
             super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, true)?;
             Ok(Outcome::Task(t))
         }
@@ -761,7 +764,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if t.provider_run_id.as_deref().is_some_and(|r| r != run) {
                 return Err(error("stale provider settlement"));
             }
-            super::unread_steers::revert_for_prompt(tx, &t.room_id, &t.agent_id, &prompt)?;
+            super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
             // The turn ended here, whether its task now finishes, parks or corrects.
             super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, !cancelled)?;
             if matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled)

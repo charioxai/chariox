@@ -444,6 +444,8 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if !matches!(e.state.as_str(), "submitting" | "uncertain" | "blocked") {
                 return Err(error("receipt does not match a pending delivery"));
             }
+            let target_ended =
+                state != "uncertain" && super::unread_steers::take_ended_target(tx, e.sequence)?;
             // A timeout-only task is an owner projection of this delivery,
             // not provider work. Keep a terminal row so the next runtime sweep
             // retracts its interaction, without suppressing the pending retry.
@@ -505,7 +507,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             super::wakes::record_delivery(tx, &e)?;
             super::delegation::bind_message(tx, &e)?;
             if e.state == "accepted" {
-                super::unread_steers::revert_late_receipt(tx, &mut e)?;
+                super::unread_steers::revert_late_receipt(tx, &mut e, target_ended)?;
             }
             // A definite rejection may put a message back in the queue after the deadline's
             // first pass. Settle that message before another worker can try to deliver it.
