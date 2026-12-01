@@ -169,13 +169,7 @@ pub fn create_vault_from_key_seed(
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
         .insert(
             path.clone(),
-            UnlockedVault {
-                key,
-                expires_at_ms,
-                single_use: lease == VaultUnlockLease::SingleUse,
-                held_by: None,
-                generation: next_unlock_generation(),
-            },
+            UnlockedVault::new(key, expires_at_ms, lease == VaultUnlockLease::SingleUse),
         );
     Ok(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
@@ -426,13 +420,11 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
                     })?
                     .insert(
                         path,
-                        UnlockedVault {
+                        UnlockedVault::new(
                             key,
                             expires_at_ms,
-                            single_use: lease == VaultUnlockLease::SingleUse,
-                            held_by: None,
-                            generation: next_unlock_generation(),
-                        },
+                            lease == VaultUnlockLease::SingleUse,
+                        ),
                     );
                 return Ok(SeedVaultImportOutcome::ReusedOwnSeed);
             }
@@ -469,13 +461,7 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
         .insert(
             path,
-            UnlockedVault {
-                key,
-                expires_at_ms,
-                single_use: lease == VaultUnlockLease::SingleUse,
-                held_by: None,
-                generation: next_unlock_generation(),
-            },
+            UnlockedVault::new(key, expires_at_ms, lease == VaultUnlockLease::SingleUse),
         );
     Ok(SeedVaultImportOutcome::CreatedByThisImport)
 }

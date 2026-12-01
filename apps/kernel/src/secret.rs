@@ -30,6 +30,7 @@ pub(crate) use vault::claim_chariox_vault_unlock_for_guard;
 pub(crate) use vault::current_chariox_encrypted_vault_generation;
 pub(crate) use vault::hold_chariox_vault_unlock_until;
 pub(crate) use vault::lock_chariox_encrypted_vault_if_generation;
+pub(crate) use vault::release_chariox_vault_single_use_claim;
 pub(crate) use vault::remove_installed_transferred_vault;
 pub(crate) use vault::take_chariox_vault_single_use_unlock;
 pub(crate) use vault::with_seed_import_vault_writes;

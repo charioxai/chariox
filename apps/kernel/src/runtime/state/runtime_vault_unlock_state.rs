@@ -130,7 +130,11 @@ impl VaultUnlockGuard {
 
     /// Ends the guard without locking, for a hold whose unlock runs out on its own.
     pub(super) fn disarm(mut self) {
-        self.lock_on_drop_generation = None;
+        if let (Some(path), Some(expected)) =
+            (self.path.as_ref(), self.lock_on_drop_generation.take())
+        {
+            let _ = crate::secret::release_chariox_vault_single_use_claim(path, expected);
+        }
     }
 
     /// No guard keeps the vault open: a lease can expire, another operation's guard can lock it,
@@ -149,7 +153,11 @@ impl VaultUnlockGuard {
 impl VaultUnlockGuard {
     /// The person asked for the Vault to stay open (an extension): dropping the guard no longer locks it.
     fn keep_unlocked(&mut self) {
-        self.lock_on_drop_generation = None;
+        if let (Some(path), Some(expected)) =
+            (self.path.as_ref(), self.lock_on_drop_generation.take())
+        {
+            let _ = crate::secret::release_chariox_vault_single_use_claim(path, expected);
+        }
     }
 }
 
@@ -528,12 +536,14 @@ impl KernelRuntimeState {
     }
 
     /// Ensures the Vault is actually open for a credential export command. Unlike preflight, an
-    /// export must never piggyback on a single-use unlock held by another operation: when the
-    /// Vault is locked or held for another holder, it enters the Room unlock wait/card flow
-    /// (or fails closed with `vault_locked` when no Room is available).
+    /// export must never piggyback on a single-use unlock held by another operation (even another
+    /// overlapping launch from the same agent): each export gets a unique claim holder carried
+    /// through the Room unlock wait/card flow (or fails closed with `vault_locked` when no Room
+    /// is available).
     pub(super) async fn ensure_vault_unlocked_for_export_command(
         &self,
         command: &crate::runtime::command::KernelCommand,
+        launch_id: Option<&str>,
         operation: &'static str,
     ) -> Result<VaultUnlockGuard, DaemonError> {
         let vault = self
@@ -545,9 +555,10 @@ impl KernelRuntimeState {
         if vault.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
             return Ok(VaultUnlockGuard::not_required());
         }
-        let holder = command.agent_id.as_deref().unwrap_or_default();
+        let claim_holder =
+            next_export_claim_holder(launch_id, command.agent_id.as_deref().unwrap_or_default());
         let vault_path = expand_vault_path(&vault.path);
-        if let Some(guard) = VaultUnlockGuard::for_existing_unlock(vault_path, holder)? {
+        if let Some(guard) = VaultUnlockGuard::for_existing_unlock(vault_path, &claim_holder)? {
             return Ok(guard);
         }
         let session_id = command
@@ -557,8 +568,13 @@ impl KernelRuntimeState {
         let agent_id = self
             .vault_prompt_agent(session_id, command.agent_id.as_deref(), operation)
             .await?;
-        self.ensure_vault_unlocked_for_agent(session_id, &agent_id, operation)
-            .await
+        self.ensure_vault_unlocked_for_agent_holder(
+            session_id,
+            &agent_id,
+            &claim_holder,
+            operation,
+        )
+        .await
     }
 
     /// The Vault's path while the owner's client holds it open on a single-use
@@ -659,6 +675,17 @@ impl KernelRuntimeState {
         agent_id: &str,
         operation: &'static str,
     ) -> Result<VaultUnlockGuard, DaemonError> {
+        self.ensure_vault_unlocked_for_agent_holder(session_id, agent_id, agent_id, operation)
+            .await
+    }
+
+    pub(super) async fn ensure_vault_unlocked_for_agent_holder(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        claim_holder: &str,
+        operation: &'static str,
+    ) -> Result<VaultUnlockGuard, DaemonError> {
         let vault_config = self
             .owned
             .config_projection
@@ -677,7 +704,7 @@ impl KernelRuntimeState {
         loop {
             if crate::secret::chariox_encrypted_vault_status(&vault_path)?.unlocked {
                 if let Some(mut guard) =
-                    VaultUnlockGuard::for_existing_unlock(vault_path.clone(), agent_id)?
+                    VaultUnlockGuard::for_existing_unlock(vault_path.clone(), claim_holder)?
                 {
                     guard.unlocked_via = unlocked_via;
                     return Ok(guard);
@@ -1166,6 +1193,17 @@ pub(super) fn vault_open_to_every_use(path: &std::path::Path) -> Result<bool, Da
     Ok(
         crate::secret::chariox_encrypted_vault_status(path)?.unlocked
             && !crate::secret::chariox_vault_held_for_another(path, None)?,
+    )
+}
+
+pub(super) fn next_export_claim_holder(launch_id: Option<&str>, agent_id: &str) -> String {
+    static NEXT_EXPORT_CLAIM_ID: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_EXPORT_CLAIM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(
+        "export:{}:{}:{seq}",
+        launch_id.unwrap_or("unkeyed"),
+        agent_id
     )
 }
 

@@ -115,10 +115,12 @@ impl KernelRuntimeState {
             });
             entry.ask = command.clone();
             entry.launched = next_launch();
-            if !guard.has_vault_path() {
-                // Preflight observed the Vault open on another launch's hold without owning an
-                // unlock of its own: keep `entry.ask` for this launch's Room, and let export
-                // acquire its own unlock when it runs.
+            let held_only_for_single_use = !guard.locks_on_drop()
+                && crate::secret::chariox_vault_held_for_another(&path, None).unwrap_or(false);
+            if !guard.has_vault_path() || held_only_for_single_use {
+                // Preflight observed the Vault open only on another launch's single-use hold
+                // without owning an unlock of its own: keep `entry.ask` for this launch's Room,
+                // and let export acquire its own unlock when it runs.
                 return;
             }
             let live = entry
@@ -206,7 +208,10 @@ impl KernelRuntimeState {
             }
         };
         if let Some(held) = held {
-            if held.deadline > Instant::now() && held.guard.still_unlocked() {
+            let reusable_non_owning = held.guard.locks_on_drop()
+                || !crate::secret::chariox_vault_held_for_another(&path, None)?;
+            if held.deadline > Instant::now() && reusable_non_owning && held.guard.still_unlocked()
+            {
                 return Ok(held.guard);
             }
             drop(held);
@@ -215,12 +220,17 @@ impl KernelRuntimeState {
             Some(command) => {
                 self.ensure_vault_unlocked_for_export_command(
                     &command,
+                    launch_id,
                     "provider_account_portability",
                 )
                 .await
             }
             None => {
-                if let Some(guard) = VaultUnlockGuard::for_existing_unlock(path.clone(), "")? {
+                let claim_holder =
+                    super::runtime_vault_unlock_state::next_export_claim_holder(launch_id, "");
+                if let Some(guard) =
+                    VaultUnlockGuard::for_existing_unlock(path.clone(), &claim_holder)?
+                {
                     return Ok(guard);
                 }
                 // After a source kernel restart the in-memory carry entry is gone:
@@ -235,9 +245,10 @@ impl KernelRuntimeState {
                 let agent_id = self
                     .vault_prompt_agent(room_id, None, "provider_account_portability")
                     .await?;
-                self.ensure_vault_unlocked_for_agent(
+                self.ensure_vault_unlocked_for_agent_holder(
                     room_id,
                     &agent_id,
+                    &claim_holder,
                     "provider_account_portability",
                 )
                 .await

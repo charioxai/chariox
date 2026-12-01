@@ -1447,3 +1447,160 @@ async fn timed_carry_hold_routes_to_room_wait_when_replacement_single_use_is_hel
             .unlocked
     );
 }
+
+#[tokio::test]
+async fn overlapping_same_agent_exports_keep_distinct_claims_and_do_not_relock_active_reader() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+    let config = state.owned.config_projection.snapshot();
+    let profile_id = state
+        .provider_account_profile_registry()
+        .list(crate::session::DEFAULT_LOCAL_USER_ID, Some("claude"))
+        .expect("list owner claude profiles")
+        .into_iter()
+        .next()
+        .expect("vaulted claude profile")
+        .profile_id;
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let room_id = runs[0].session_id().to_string();
+    let agent_id = runs[0].agent_instance_id().unwrap().to_string();
+    let grant = state.insert_access_grant_for_test(&room_id);
+    let router = state.job_router.as_ref().unwrap();
+
+    // 1. Launch 1 acquires with a single-use unlock, then Launch 2 from the SAME agent preflights
+    // while Launch 1's carry hold keeps the Vault open.
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::SingleUse,
+    )
+    .expect("single-use unlock for launch 1");
+
+    let req1 = rent("req-overlap-same-agent-1", Some("small"), Some("south"));
+    let mut cmd1 = rental_command(&req1, Some(&grant));
+    cmd1.session_id = Some(room_id.clone());
+    cmd1.agent_id = Some(agent_id.clone());
+    let crate::local::LocalDaemonResponse::MachineAcquisition { result: rented1 } =
+        crate::runtime::control_plane::execute_acquire(
+            &config,
+            &state,
+            &cmd1,
+            router.kernel_gateway(),
+            &req1,
+        )
+        .await
+        .expect("launch 1 acquire succeeds")
+    else {
+        panic!("expected MachineAcquisition response for launch 1");
+    };
+    let alloc1 = allocation_ref(&rented1);
+    let binding1 = state
+        .agent_install_binding(&alloc1)
+        .expect("launch 1 bound");
+
+    let req2 = rent("req-overlap-same-agent-2", Some("small"), Some("south"));
+    let mut cmd2 = rental_command(&req2, Some(&grant));
+    cmd2.session_id = Some(room_id.clone());
+    cmd2.agent_id = Some(agent_id.clone());
+    let crate::local::LocalDaemonResponse::MachineAcquisition { result: rented2 } =
+        crate::runtime::control_plane::execute_acquire(
+            &config,
+            &state,
+            &cmd2,
+            router.kernel_gateway(),
+            &req2,
+        )
+        .await
+        .expect("launch 2 preflight passes while launch 1 holds Vault open")
+    else {
+        panic!("expected MachineAcquisition response for launch 2");
+    };
+    let alloc2 = allocation_ref(&rented2);
+    let binding2 = state
+        .agent_install_binding(&alloc2)
+        .expect("launch 2 bound");
+    assert_ne!(binding1.context.launch_id, binding2.context.launch_id);
+
+    // 2. Export 1 starts and takes its single-use guard, staying active (credentials not read yet).
+    let guard1 = state
+        .vault_for_login_export(
+            binding1.context.session_id.as_deref(),
+            binding1.context.launch_id.as_deref(),
+        )
+        .await
+        .expect("export 1 takes launch 1's single-use hold");
+    assert!(guard1.locks_on_drop());
+
+    // 3. Export 2 from the SAME agent starts while Export 1 is still active: must NOT borrow
+    // Export 1's claim; must request its own Room unlock card.
+    let state2 = state.clone();
+    let session2 = binding2.context.session_id.clone();
+    let launch2 = binding2.context.launch_id.clone();
+    let export2_task = tokio::spawn(async move {
+        state2
+            .vault_for_login_export(session2.as_deref(), launch2.as_deref())
+            .await
+    });
+    let card2 = wait_for_vault_unlock_card(&state, &room_id, &agent_id).await;
+
+    // 4. Owner answers Export 2's card with "unlock_once" WHILE Export 1 is still active.
+    state
+        .resolve_terminal_runtime_interaction(
+            &room_id,
+            card2.id(),
+            "unlock_once",
+            Some(&vault_pass),
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+        )
+        .await
+        .expect("resolve export 2 unlock card while export 1 is active");
+    let guard2 = export2_task
+        .await
+        .unwrap()
+        .expect("export 2 receives its own single-use guard");
+    assert!(guard2.locks_on_drop());
+
+    // 5. Export 2 reads credentials and finishes FIRST, dropping guard2 BEFORE Export 1 reads.
+    assert!(
+        crate::provider::resolve_provider_account_credentials(
+            &config,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile_id,
+        )
+        .is_ok(),
+        "export 2 reads credentials cleanly"
+    );
+    drop(guard2);
+
+    // 6. Export 1 is still active: Vault MUST stay open so Export 1 finishes reading cleanly.
+    assert!(
+        crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault status while export 1 still active")
+            .unlocked,
+        "export 2 finishing first must not relock the Vault while export 1 still holds its claim"
+    );
+    assert!(
+        crate::provider::resolve_provider_account_credentials(
+            &config,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile_id,
+        )
+        .is_ok(),
+        "export 1 reads its credentials after export 2 finishes and drops its guard"
+    );
+
+    // 7. Once Export 1 also finishes, all single-use claims are gone and the Vault relocks.
+    drop(guard1);
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault locked once all overlapping single-use claims finish")
+            .unlocked
+    );
+}

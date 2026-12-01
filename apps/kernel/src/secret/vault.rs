@@ -375,24 +375,16 @@ pub fn unlock_chariox_encrypted_vault(
         write_vault_file(&path, key.as_ref(), &VaultPlaintext::default(), kdf, None, None)?;
         key
     };
-    unlocked_vaults()
+    let mut unlocked = unlocked_vaults()
         .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .insert(
-            path.clone(),
-            UnlockedVault {
-                key,
-                expires_at_ms,
-                single_use: lease == VaultUnlockLease::SingleUse,
-                held_by: None,
-                generation: next_unlock_generation(),
-            },
-        );
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    let effective_expires_at_ms =
+        install_unlocked_vault(&mut unlocked, path.clone(), key, expires_at_ms, lease, now_ms);
     Ok(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
         unlocked: true,
-        expires_at_ms,
+        expires_at_ms: effective_expires_at_ms,
         single_use: lease == VaultUnlockLease::SingleUse,
     })
 }
@@ -416,24 +408,16 @@ pub fn unlock_existing_chariox_encrypted_vault(
     if decrypt_vault_payload(&file, key.as_ref()).is_err() {
         return Ok(None);
     }
-    unlocked_vaults()
+    let mut unlocked = unlocked_vaults()
         .lock()
-        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .insert(
-            path.clone(),
-            UnlockedVault {
-                key,
-                expires_at_ms,
-                single_use: lease == VaultUnlockLease::SingleUse,
-                held_by: None,
-                generation: next_unlock_generation(),
-            },
-        );
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    let effective_expires_at_ms =
+        install_unlocked_vault(&mut unlocked, path.clone(), key, expires_at_ms, lease, now_ms);
     Ok(Some(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
         unlocked: true,
-        expires_at_ms,
+        expires_at_ms: effective_expires_at_ms,
         single_use: lease == VaultUnlockLease::SingleUse,
     }))
 }
@@ -557,8 +541,9 @@ pub(crate) fn current_chariox_encrypted_vault_generation(path: impl AsRef<Path>)
         .map(|vault| vault.generation)
 }
 
-/// Locks the Vault ONLY if the currently installed unlock still matches `expected_generation`,
-/// ensuring a superseded guard's expiration or drop can never close a newer unlock.
+/// Releases a single-use guard's claim (`expected_generation`) and relocks the Vault ONLY when
+/// no other active single-use claim or unclaimed/non-single-use lease remains, ensuring neither
+/// a superseded guard nor a faster overlapping single-use operation can lock an active reader.
 pub(crate) fn lock_chariox_encrypted_vault_if_generation(
     path: impl AsRef<Path>,
     expected_generation: u64,
@@ -567,14 +552,47 @@ pub(crate) fn lock_chariox_encrypted_vault_if_generation(
     let mut unlocked = unlocked_vaults()
         .lock()
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
-    if unlocked
-        .get(&path)
-        .is_some_and(|vault| vault.generation == expected_generation)
-    {
-        unlocked.remove(&path);
-        return Ok(true);
+    if let Some(vault) = unlocked.get_mut(&path) {
+        let removed_claim = vault.active_claims.remove(&expected_generation).is_some();
+        if removed_claim {
+            vault.held_by = vault.active_claims.values().next().cloned();
+            if vault.relock_when_claims_empty
+                && !vault.single_use
+                && vault.active_claims.is_empty()
+            {
+                unlocked.remove(&path);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if vault.generation == expected_generation
+            && vault.relock_when_claims_empty
+            && !vault.single_use
+            && vault.active_claims.is_empty()
+        {
+            unlocked.remove(&path);
+            return Ok(true);
+        }
     }
     Ok(false)
+}
+
+/// Releases a single-use guard's claim without relocking (e.g. when a carry hold is disarmed
+/// after replacement or upgraded to a longer lease).
+pub(crate) fn release_chariox_vault_single_use_claim(
+    path: impl AsRef<Path>,
+    expected_generation: u64,
+) -> Result<(), DaemonError> {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
+    let mut unlocked = unlocked_vaults()
+        .lock()
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    if let Some(vault) = unlocked.get_mut(&path) {
+        if vault.active_claims.remove(&expected_generation).is_some() {
+            vault.held_by = vault.active_claims.values().next().cloned();
+        }
+    }
+    Ok(())
 }
 
 /// Changes the passphrase of an encrypted Vault.
@@ -706,6 +724,12 @@ pub fn extend_chariox_encrypted_vault(
     };
     vault.single_use = lease == VaultUnlockLease::SingleUse;
     vault.held_by = None;
+    if vault.single_use {
+        vault.relock_when_claims_empty = true;
+    } else {
+        vault.relock_when_claims_empty = false;
+        vault.active_claims.clear();
+    }
     Ok(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
@@ -784,7 +808,21 @@ pub(crate) fn claim_chariox_vault_unlock_for_guard(
         Some(vault) => {
             if std::mem::take(&mut vault.single_use) {
                 vault.held_by = Some(holder.to_owned());
+                vault
+                    .active_claims
+                    .insert(vault.generation, holder.to_owned());
+                vault.relock_when_claims_empty = true;
                 Ok(VaultGuardClaim::SingleUse(vault.generation))
+            } else if vault.relock_when_claims_empty && !vault.active_claims.is_empty() {
+                if vault
+                    .active_claims
+                    .values()
+                    .any(|held_by| held_by == holder)
+                {
+                    Ok(VaultGuardClaim::TimedOrPersistent(vault.generation))
+                } else {
+                    Ok(VaultGuardClaim::HeldForAnother)
+                }
             } else if vault
                 .held_by
                 .as_deref()
@@ -816,6 +854,10 @@ pub(crate) fn take_chariox_vault_single_use_unlock(
         let taken = !vault.is_expired(now_ms) && std::mem::take(&mut vault.single_use);
         if taken {
             vault.held_by = Some(holder.to_owned());
+            vault
+                .active_claims
+                .insert(vault.generation, holder.to_owned());
+            vault.relock_when_claims_empty = true;
             Some(vault.generation)
         } else {
             None
@@ -836,10 +878,13 @@ pub(crate) fn chariox_vault_held_for_another(
     let now_ms = crate::session::unix_epoch_ms();
     Ok(unlocked.get(&path).is_some_and(|vault| {
         !vault.is_expired(now_ms)
-            && vault
-                .held_by
-                .as_deref()
-                .is_some_and(|held_by| Some(held_by) != holder)
+            && ((vault.relock_when_claims_empty
+                && !vault.active_claims.is_empty()
+                && !holder.is_some_and(|h| vault.active_claims.values().any(|v| v == h)))
+                || vault
+                    .held_by
+                    .as_deref()
+                    .is_some_and(|held_by| Some(held_by) != holder))
     }))
 }
 
@@ -932,13 +977,11 @@ pub(crate) fn adopt_vault_unlocks(body: &[u8]) -> Result<usize, DaemonError> {
         };
         adopted.push((
             path,
-            UnlockedVault {
+            UnlockedVault::new(
                 key,
-                expires_at_ms: (expires_at_ms != u64::MAX).then_some(expires_at_ms),
+                (expires_at_ms != u64::MAX).then_some(expires_at_ms),
                 single_use,
-                held_by: None,
-                generation: next_unlock_generation(),
-            },
+            ),
         ));
     }
     let count = adopted.len();
@@ -1935,16 +1978,7 @@ fn remember_transferred_vault_key(
     unlocked_vaults()
         .lock()
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
-        .insert(
-            path,
-            UnlockedVault {
-                key,
-                expires_at_ms: None,
-                single_use: false,
-                held_by: None,
-                generation: next_unlock_generation(),
-            },
-        );
+        .insert(path, UnlockedVault::new(key, None, false));
     Ok(())
 }
 
@@ -2290,16 +2324,87 @@ struct UnlockedVault {
     single_use: bool,
     /// Who took a single-use unlock: the Vault is open for that holder's operation only.
     held_by: Option<String>,
+    /// Active single-use guard claims (`generation -> holder`) still reading from this Vault.
+    /// Preserved across overlapping single-use unlocks so a second operation finishing first
+    /// never relocks the Vault while an earlier single-use claim is still active.
+    active_claims: BTreeMap<u64, String>,
+    /// True while the Vault is open solely on single-use lease(s) and must relock once all
+    /// active single-use claims finish (and no unclaimed `single_use` unlock remains).
+    relock_when_claims_empty: bool,
     /// Monotonic token identifying this specific unlock so superseded guards never lock a newer unlock.
     generation: u64,
 }
 
 impl UnlockedVault {
+    pub(super) fn new(
+        key: Zeroizing<[u8; KEY_LEN]>,
+        expires_at_ms: Option<u64>,
+        single_use: bool,
+    ) -> Self {
+        Self {
+            key,
+            expires_at_ms,
+            single_use,
+            held_by: None,
+            active_claims: BTreeMap::new(),
+            relock_when_claims_empty: single_use,
+            generation: next_unlock_generation(),
+        }
+    }
+
     fn is_expired(&self, now_ms: u64) -> bool {
         self.expires_at_ms
             .map(|expires_at_ms| expires_at_ms <= now_ms)
             .unwrap_or(false)
     }
+}
+
+fn max_vault_expiry_ms(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    }
+}
+
+fn install_unlocked_vault(
+    unlocked: &mut BTreeMap<PathBuf, UnlockedVault>,
+    path: PathBuf,
+    key: Zeroizing<[u8; KEY_LEN]>,
+    expires_at_ms: Option<u64>,
+    lease: VaultUnlockLease,
+    now_ms: u64,
+) -> Option<u64> {
+    let single_use = lease == VaultUnlockLease::SingleUse;
+    let existing = unlocked
+        .get(&path)
+        .filter(|vault| !vault.is_expired(now_ms));
+    let (active_claims, effective_expires_at_ms, held_by) = if single_use {
+        let active_claims = existing
+            .map(|vault| vault.active_claims.clone())
+            .unwrap_or_default();
+        let effective_expires_at_ms = if active_claims.is_empty() {
+            expires_at_ms
+        } else {
+            max_vault_expiry_ms(existing.and_then(|v| v.expires_at_ms), expires_at_ms)
+        };
+        let held_by = active_claims.values().next().cloned();
+        (active_claims, effective_expires_at_ms, held_by)
+    } else {
+        (BTreeMap::new(), expires_at_ms, None)
+    };
+    unlocked.insert(
+        path,
+        UnlockedVault {
+            key,
+            expires_at_ms: effective_expires_at_ms,
+            single_use,
+            held_by,
+            active_claims,
+            relock_when_claims_empty: single_use,
+            generation: next_unlock_generation(),
+        },
+    );
+    effective_expires_at_ms
 }
 
 #[cfg(test)]
@@ -2378,13 +2483,7 @@ mod tests {
         ] {
             unlocked_vaults().lock().unwrap().insert(
                 path.clone(),
-                UnlockedVault {
-                    key: Zeroizing::new([42; KEY_LEN]),
-                    expires_at_ms: Some(0),
-                    single_use: false,
-                    held_by: None,
-                    generation: next_unlock_generation(),
-                },
+                UnlockedVault::new(Zeroizing::new([42; KEY_LEN]), Some(0), false),
             );
             let result = extend_chariox_encrypted_vault(&path, lease);
             // Clear even on the fail-first run; this fixture owns only its path.
@@ -2510,13 +2609,7 @@ mod tests {
         ));
         unlocked_vaults().lock().unwrap().insert(
             path.clone(),
-            UnlockedVault {
-                key: Zeroizing::new([42; KEY_LEN]),
-                expires_at_ms: None,
-                single_use: false,
-                held_by: None,
-                generation: next_unlock_generation(),
-            },
+            UnlockedVault::new(Zeroizing::new([42; KEY_LEN]), None, false),
         );
         let result = extend_chariox_encrypted_vault(&path, VaultUnlockLease::TtlMinutes(30));
         lock_chariox_encrypted_vault(&path).unwrap();
