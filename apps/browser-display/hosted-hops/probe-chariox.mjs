@@ -658,10 +658,19 @@ try {
         if (linkBox) {
           const backBtn = page.locator('button[aria-label="Back"]').first();
           const fwdBtn = page.locator('button[aria-label="Forward"]').first();
-          // Warmup click -> move cursor away -> capture destTarget -> go Back -> capture exact back-state c6WikiTarget -> go Forward
-          await page.mouse.click(linkBox.x + linkBox.width / 2, linkBox.y + linkBox.height / 2);
-          await page.mouse.move(surf.x + 12, surf.y + 120);
-          await page.waitForTimeout(2500);
+          // Warmup click -> move cursor away -> verify navigation -> capture destTarget -> go Back -> capture exact back-state c6WikiTarget -> go Forward
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const box = attempt === 0 ? linkBox : (await firstArticleLinkBox(linkBox.text)) ?? linkBox;
+            await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+            await page.mouse.move(surf.x + 12, surf.y + 120);
+            let moved = false;
+            for (let t = 0; t < 20; t++) {
+              await page.waitForTimeout(150);
+              const u = await addressInput.inputValue().catch(() => '');
+              if (u && !u.includes('Web_browser')) { moved = true; break; }
+            }
+            if (moved) { await page.waitForTimeout(1200); break; }
+          }
           const destTarget = await captureTarget(headRoi, 'target-chariox-linkdest.png');
           await backBtn.click();
           await page.waitForTimeout(2000);

@@ -171,6 +171,7 @@ async function runCharioxArm(runIndex, runDir) {
       CHARIOX_KERNEL_BROWSER_MIRROR: '1',
       CHARIOX_BROWSER_DISPLAY_SOFTWARE: gpu ? '0' : '1',
       CHARIOX_BROWSER_DISPLAY_OPENH264: suite.openh264Path,
+      ...(suite.kernelBrowserScript ? { CHARIOX_KERNEL_BROWSER_SCRIPT: suite.kernelBrowserScript } : {}),
       LD_LIBRARY_PATH: suite.ldLibraryPath ?? process.env.LD_LIBRARY_PATH ?? '',
     }, 'kernel');
 
