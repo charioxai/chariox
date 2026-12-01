@@ -1260,8 +1260,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       // Masks and opaque regions (few): their size, and a mask's display, follow layout and style without
       // records (a Vault-filled field toggling display, a canvas resized by CSS); a new display re-serializes.
+      // Defer ordinary tile size reads during an urgent DOM echo so a root class/theme toggle does not
+      // force a full-document synchronous layout in the kernel renderer before sending the echo; Vault
+      // masks always remain checked immediately.
       for (const id of shapes.keys()) {
         const node = nodes.get(id), kind = kindOf.get(id); if (!node?.isConnected) continue;
+        if (urgent && kind === 'tile') continue;
         const size = kind === 'tile' ? tileSize(node) : layoutSize(node), display = kind === 'mask' && node.nodeType === 1 ? getComputedStyle(node).display : null, last = shapes.get(id);
         if (last && display !== last.display) { const parent = nodes.get(parentOf.get(id)); replaceNode(node); if (parent) childList(parent, out, ops); continue; }
         if (last && (last.size[0] !== size[0] || last.size[1] !== size[1])) ops.push({ op: 'size', id, size });

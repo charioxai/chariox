@@ -728,7 +728,8 @@ export class Mirror2 {
         this.opaque(snap.nodes, frames.opaque);
         return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
       }
-      return processDelta(await this.evaluate(world, this.bulkReady(stream) ? `${world.ref}.drain()` : `${world.ref}.drain(true)`, false, undefined, true));
+      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream);
+      return processDelta(await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
     };
     const processDelta = async delta => {
       assertDocument();
@@ -737,7 +738,8 @@ export class Mirror2 {
       if (Number.isInteger(delta.full_pending)) stream.fullPending = delta.full_pending;
       // New/upgraded custom hosts trigger trusted discovery before their final projection. Steady-state credits add no round trip.
       if (delta.closed_candidates && await this.markClosedHosts(world, delta)) {
-        delta = this.merge(delta, await this.evaluate(world, this.bulkReady(stream) ? `${world.ref}.drain()` : `${world.ref}.drain(true)`, false, undefined, true));
+        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream);
+        delta = this.merge(delta, await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
       }
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const ops = [], resources = [...delta.resources];
@@ -762,7 +764,8 @@ export class Mirror2 {
       this.register(stream, source);
       // A pointer press's focus/selection alone waits for the rest of its click (the page's next frame).
       if (!reset && source.pressed > 0 && !source.ops?.length) {
-        const more = await processDelta(await this.evaluate(world, this.bulkReady(stream) ? `${world.ref}.waitDrain(${source.pressed})` : `${world.ref}.waitDrain(${source.pressed},true)`, true));
+        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream);
+        const more = await processDelta(await this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${source.pressed},true)` : `${world.ref}.waitDrain(${source.pressed})`, true));
         if (more.resync) { reset = true; source = await read(); this.register(stream, source); } else { this.register(stream, more); source = this.merge(source, more); }
       }
       // An opted-in viewer can prepare DOM/CSS before the font bytes arrive;
@@ -770,7 +773,7 @@ export class Mirror2 {
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
       if (!reset) await this.refreshFonts(stream, world);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.sheetsDue(stream) && this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -778,7 +781,8 @@ export class Mirror2 {
         const settle = stream.movedAt + SETTLE_MS - Date.now(), refine = settle > 0 && this.refinePending(stream) ? settle + 1 : 500;
         await this.syncScriptFonts(world, tab);
         const waitMs = Math.max(1, Math.min(500, refine, deadline - Date.now()));
-        const polled = this.evaluate(world, this.bulkReady(stream) ? `${world.ref}.waitDrain(${waitMs})` : `${world.ref}.waitDrain(${waitMs},true)`, true);
+        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream);
+        const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${waitMs},true)` : `${world.ref}.waitDrain(${waitMs})`, true);
         const drained = moveWatch ? await Promise.race([polled, moveWatch.promise.then(() => MOVED)]) : await polled;
         // The old document's poll may answer late (its page outlives the commit): the commit ends this credit now.
         if (drained === MOVED) { polled.catch(() => {}); assertDocument(); }
