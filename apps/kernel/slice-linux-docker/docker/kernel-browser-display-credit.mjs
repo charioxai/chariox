@@ -131,6 +131,9 @@ async function displayCreditOnce(host, stream, command, signal) {
       compositor?.rejected?.('region_revision');
       return {generation:host.generation,frame_sent:false,display_frame:null};
     }
+    // Wait for the new document's first painted sample before deciding whether an unprotected Tab display needs a key.
+    if(stream.tabDisplay&&!sample&&stream.previous&&stream.compositorMasks==='[]'&&!(host.protection?.targets?.length||host.protection?.values?.length))
+      return {generation:host.generation,frame_sent:false,display_frame:null};
     // MP-08/MP-10/MP-11: keep only a COMPLETE exact canvas after a fresh
     // post-fence capture proves the same masks and an exact source base.
     // Unsent old frames still retire; unknown/new geometry takes a key.

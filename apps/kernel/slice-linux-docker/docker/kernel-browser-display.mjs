@@ -354,7 +354,9 @@ export class DisplayStream {
     this.timing('png_decode', at); at = timestamp();
     // Already-admitted 419 credits may lag the delivered sequence. Eight
     // frames is the hard recovery window; clients still validate every base.
-    const bound = documentId === this.document_id && this.acceptsCredit(afterSequence);
+    // An unprotected Tab display keeps its continuous H.264 reference chain across same-geometry documents.
+    const tabContinuity = Boolean(this.tabDisplay && this.dependencies && this.previous && this.compositorMasks === '[]' && source.motion && !(source[displayMaskRegions]?.length) && current.width === this.previous.width && current.height === this.previous.height);
+    const bound = (documentId === this.document_id || tabContinuity) && this.acceptsCredit(afterSequence);
     // MP-11: tile-only native work belongs to an existing compositor base.
     // Its serial is a scheduling hint and can never become a full PNG.
     if(source.native_repair&&(!bound||!this.previous)){this.invalidate(true,'repair_unbound');return null;}
