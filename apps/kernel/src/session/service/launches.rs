@@ -172,9 +172,12 @@ impl SessionService {
             }
             nodes.push(node_run);
         }
+        // A queued item's run takes the id reserved when the item was admitted.
         let mut workflow_run = WorkflowRun::new(
             reserved_run_identity
-                .map(|(id, _)| id.to_string())
+                .map(|(id, _)| id)
+                .or_else(|| queued_prompt.and_then(WorkflowQueuedPrompt::workflow_run_id))
+                .map(str::to_string)
                 .unwrap_or_else(|| self.next_workflow_run_id()),
             workflow.id().to_string(),
             endpoint.id().to_string(),

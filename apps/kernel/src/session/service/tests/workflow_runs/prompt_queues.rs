@@ -156,6 +156,11 @@ fn queued_workflow_run_captures_revision_and_intake_context() {
         .invoke_queued_workflow_endpoint(session.id(), &queued)
         .expect("queued workflow run should create");
 
+    assert_eq!(
+        Some(run.id()),
+        queued.workflow_run_id(),
+        "the run takes the id reserved when its item was queued"
+    );
     assert_eq!(run.workflow_revision(), expected_revision);
     assert_eq!(run.queue_ref(), Some(queue.id()));
     assert_eq!(run.received_at_ms(), queued.created_at_ms());
