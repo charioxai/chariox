@@ -56,8 +56,9 @@ const spansOf = (code, pattern) => [...code.matchAll(pattern)]
 
 // Code that runs on a runtime (async) thread: async fn bodies, async blocks, and the closure given to
 // `with_app_side_effect`, which runs inline under the async app lock. The closure given to `spawn_blocking`,
-// `block_in_place`, `with_app_side_effect_blocking`, `retry_process_retirement` (each attempt runs through
-// `with_app_side_effect_blocking`; checked below) or a new thread runs on a blocking thread, where the wait is safe.
+// `block_in_place`, `with_app_side_effect_blocking` or a new thread runs on a blocking thread, where the wait is safe;
+// so does the body of the attempt closure given to `retry_process_retirement` (each attempt runs through
+// `with_app_side_effect_blocking`; checked below), but not the setup an argument block runs before returning it.
 // The innermost span wins.
 const retryDefined = 'apps/kernel/src/runtime/state/local_prompt_dispatch_runtime.rs'
 function runtimeSpans(code) {
@@ -66,9 +67,31 @@ function runtimeSpans(code) {
     ...spansOf(code, /\basync\s+(?:move\s+)?\{/g),
     ...spansOf(code, /\bwith_app_side_effect\s*\(/g),
   ].map(span => ({ span, runtime: true }))
-  const blocking = spansOf(code, /\b(?:spawn_blocking|block_in_place|with_app_side_effect_blocking|retry_process_retirement|thread::spawn)\s*\(/g)
-    .map(span => ({ span, runtime: false }))
+  const blocking = [
+    ...spansOf(code, /\b(?:spawn_blocking|block_in_place|with_app_side_effect_blocking|thread::spawn)\s*\(/g),
+    ...retryAttemptSpans(code),
+  ].map(span => ({ span, runtime: false }))
   return [...runtime, ...blocking]
+}
+
+// The attempt closure's body: the argument itself, or the expression an argument block ends with.
+function retryAttemptSpans(code) {
+  const spans = []
+  for (const [open, end] of spansOf(code, /\bretry_process_retirement\s*\(/g)) {
+    let from = open + 1
+    const block = code.slice(from, end).search(/\S/) + from
+    if (code[block] === '{') {
+      from = block + 1
+      for (let i = from, depth = 0; i < closing(code, block); i++) {
+        if ('({['.includes(code[i])) depth++
+        else if (')}]'.includes(code[i])) depth--
+        else if (code[i] === ';' && depth === 0) from = i + 1
+      }
+    }
+    const head = code.slice(from, end).match(/^\s*(?:move\s+)?\|[^|]*\|/)
+    if (head) spans.push([from + head[0].length - 1, end])
+  }
+  return spans
 }
 
 function enclosingFn(code, at) {

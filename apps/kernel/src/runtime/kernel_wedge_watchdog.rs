@@ -155,7 +155,7 @@ pub(crate) fn start(router: Arc<CommandRouter>) {
     let router = Arc::downgrade(&router);
     let spawned = std::thread::Builder::new()
         .name("chariox-wedge-watch".into())
-        .spawn(move || watch(router, runtime));
+        .spawn(move || watch(router, runtime, restart_supervisor));
     if let Err(error) = spawned {
         crate::logging::warn_with_fields(
             "kernel.wedge_watchdog",
@@ -165,10 +165,14 @@ pub(crate) fn start(router: Arc<CommandRouter>) {
     }
 }
 
-fn watch(router: Weak<CommandRouter>, runtime: Option<tokio::runtime::Handle>) {
+/// `supervision` names who would start the kernel again. It may start a bounded lookup, so it is
+/// asked only when a wedge begins and again right before an exit, never on a healthy tick.
+fn watch(
+    router: Weak<CommandRouter>,
+    runtime: Option<tokio::runtime::Handle>,
+    supervision: fn() -> Option<String>,
+) {
     let tick = crate::runtime::stall_watchdog::STALL_THRESHOLD;
-    // Asked once: the loop starts no subprocess on its ticks.
-    let supervisor = restart_supervisor();
     let mut degraded = false;
     loop {
         std::thread::sleep(tick);
@@ -204,7 +208,6 @@ fn watch(router: Weak<CommandRouter>, runtime: Option<tokio::runtime::Handle>) {
                         "holder_thread": holder.thread,
                         "held_ms": holder.held.as_millis(),
                         "token_lifetime_ms": token_lifetime.as_millis(),
-                        "restart_supervisor": supervisor,
                     }),
                 );
                 let reason = Reason {
@@ -214,8 +217,17 @@ fn watch(router: Weak<CommandRouter>, runtime: Option<tokio::runtime::Handle>) {
                         .unwrap_or(u64::MAX),
                 };
                 let marker = config.private_runtime_state_root().join(MARKER_FILE);
-                match &supervisor {
-                    Some(supervisor) => recover(supervisor, &reason, &marker),
+                match supervised_recovery(supervision, |supervisor| {
+                    try_hot_reload(supervisor, &reason, &marker)
+                }) {
+                    Some(supervisor) => {
+                        crate::logging::error_with_fields(
+                            "kernel.wedge_watchdog",
+                            "the kernel exits so its supervisor starts it again",
+                            serde_json::json!({ "restart_supervisor": supervisor }),
+                        );
+                        std::process::exit(1);
+                    }
                     None => {
                         degraded = true;
                         crate::logging::error_with_fields(
@@ -264,9 +276,20 @@ fn degraded_body(reason: &Reason) -> String {
     )
 }
 
-/// Supervised: try the product's hot reload once, then exit so the supervisor starts the kernel.
+/// A wedge's way out: with a supervisor, one hot reload, then the supervisor that would start the
+/// kernel again, asked once more right before the exit (a unit may have stopped restarting since).
+/// `None` keeps the kernel up, degraded.
+fn supervised_recovery(
+    supervision: impl Fn() -> Option<String>,
+    reload: impl FnOnce(&str),
+) -> Option<String> {
+    reload(&supervision()?);
+    supervision()
+}
+
+/// One try of the product's hot reload; returns when it did not replace the kernel.
 /// The reason is saved first: a reload that succeeds is a restart the owner is told about too.
-fn recover(supervisor: &str, reason: &Reason, marker: &Path) {
+fn try_hot_reload(supervisor: &str, reason: &Reason, marker: &Path) {
     write_marker_bounded(marker, reason);
     crate::logging::warn_with_fields(
         "kernel.wedge_watchdog",
@@ -293,12 +316,6 @@ fn recover(supervisor: &str, reason: &Reason, marker: &Path) {
             serde_json::json!({ "reason": refusal }),
         ),
     }
-    crate::logging::error_with_fields(
-        "kernel.wedge_watchdog",
-        "the kernel exits so its supervisor starts it again",
-        serde_json::json!({ "restart_supervisor": supervisor }),
-    );
-    std::process::exit(1);
 }
 
 /// The marker tells the next start why. A stalled disk may be the wedge itself, so the write gets
@@ -516,6 +533,44 @@ mod tests {
             systemctl_environment(false, 0, from(&[("XDG_RUNTIME_DIR", "/run/user/0")])),
             vec![("PATH", "/usr/bin:/bin".into())]
         );
+    }
+
+    fn answers(seq: &[Option<&str>]) -> impl Fn() -> Option<String> {
+        let seq: std::sync::Mutex<std::collections::VecDeque<Option<String>>> =
+            std::sync::Mutex::new(seq.iter().map(|a| a.map(str::to_owned)).collect());
+        move || {
+            seq.lock()
+                .unwrap()
+                .pop_front()
+                .expect("asked once too often")
+        }
+    }
+
+    #[test]
+    fn a_unit_that_stops_restarting_during_the_reload_keeps_the_kernel_up() {
+        let mut reloaded = None;
+        let exit = supervised_recovery(answers(&[Some("chariox.service"), None]), |unit| {
+            reloaded = Some(unit.to_owned())
+        });
+        assert_eq!(reloaded.as_deref(), Some("chariox.service"));
+        assert_eq!(
+            exit, None,
+            "no exit once nothing would start the kernel again"
+        );
+    }
+
+    #[test]
+    fn a_failed_lookup_does_not_disable_recovery_for_later_wedges() {
+        let first = answers(&[None]);
+        let mut reloads = 0;
+        assert_eq!(supervised_recovery(&first, |_| reloads += 1), None);
+        assert_eq!(reloads, 0, "unsupervised: no reload, the kernel stays up");
+        let later = answers(&[Some("chariox.service"), Some("chariox.service")]);
+        assert_eq!(
+            supervised_recovery(&later, |_| reloads += 1).as_deref(),
+            Some("chariox.service")
+        );
+        assert_eq!(reloads, 1);
     }
 
     #[test]

@@ -112,6 +112,13 @@ test('registry-locking calls on a blocking thread or in a plain sync fn pass the
   assert.deepEqual(registryHits('async fn f(&self) { self.with_app_side_effect_blocking(move |app| remove_provider_pty_process(app, id)).await; }'), [])
   assert.deepEqual(registryHits('async fn f(&self) { let id = has_key_label(&key); other_has_key(&key); }'), [])
 })
+test('only the attempt closure given to retry_process_retirement runs on a blocking thread', () => {
+  const setup = registryHits('async fn f(&self) { self.retry_process_retirement({ let gone = domain.unbind_key(&key); move |app| app.remove_run(&id) }).await; }')
+  assert.equal(setup.length, 1)
+  assert.match(setup[0].rule, /`unbind_key\(\.\.\)` .*runtime thread/)
+  assert.deepEqual(registryHits('async fn f(&self) { self.retry_process_retirement({ let id = run.clone(); move |app| { app.remove_run(&id) } }).await; }'), [])
+  assert.deepEqual(registryHits('async fn f(&self) { self.retry_process_retirement(move |app| app.pty_mut().remove_process(&id)).await; }'), [])
+})
 
 // End to end: the gate as `pnpm lint` runs it, on a throwaway tree that carries its own copy of the scripts.
 function fixtureRoot(sources, allowed) {
