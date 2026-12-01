@@ -514,7 +514,7 @@ fn child_waits(agent_id: &str, yielded: &YieldedSources, turn_ended: bool) -> Ve
             .iter()
             .filter(|task| task.agent_id == agent_id && task.state == ExecutionState::Waiting)
     };
-    yielded
+    let mut waits = yielded
         .children
         .iter()
         .filter(|child| child.parent_id == agent_id)
@@ -550,7 +550,46 @@ fn child_waits(agent_id: &str, yielded: &YieldedSources, turn_ended: bool) -> Ve
                 listed,
             })
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // A child the store no longer holds (its Room ended, or it was archived) is still named by the
+    // delegation bound to its task until the parent's sweep settles it. Its Room is gone, so only
+    // its owner reads that wait.
+    for task in waiting() {
+        let selected = task
+            .wait
+            .as_ref()
+            .map_or(&[][..], |wait| &wait.registration_ids[..]);
+        for registration in yielded.registrations.iter().filter(|registration| {
+            registration.live
+                && registration.task_id == task.task_id
+                && selected.contains(&registration.id)
+        }) {
+            let Some(gone) = task
+                .obligations
+                .iter()
+                .find(|o| o.completion_task_id.as_deref() == Some(registration.source_id.as_str()))
+                .and_then(|o| o.resource_id.as_deref())
+                .filter(|gone| !yielded.children.iter().any(|child| child.agent_id == *gone))
+            else {
+                continue;
+            };
+            waits.push(ChildWait {
+                child: ChildAgent {
+                    parent_id: agent_id.to_owned(),
+                    agent_id: gone.to_owned(),
+                    task_id: None,
+                    room_id: String::new(),
+                    owner_user_id: task.owner_user_id.clone(),
+                    label: gone.to_owned(),
+                    since_ms: 0,
+                },
+                listed: None,
+                event_ids: vec![registration.id.clone()],
+                sources: vec![registration.source_id.clone()],
+            });
+        }
+    }
+    waits
 }
 
 /// Whether `source`, a source a task of the parent is registered for, is `child`.
@@ -1335,6 +1374,46 @@ mod tests {
 
         let mut viewers = activity["a"].liveness.clone();
         viewers.hide_children(|child| child.room_id != "private");
+        let text = serde_json::to_string(&viewers).unwrap();
+        assert!(!text.contains("w1"), "{text}");
+        assert!(viewers.is_quiet(), "{viewers:?}");
+    }
+
+    /// Reviewer P1 (row 790): the bound child's Room ended and the store no longer holds the child,
+    /// while the parent's registration still waits for the sweep to replay its result. Only the
+    /// owner reads that wait; a collaborator's copy names neither the task nor the child.
+    #[test]
+    fn a_bound_child_gone_with_its_room_stays_out_of_a_collaborators_waits() {
+        let mut activity = BTreeMap::from([("a".to_string(), idle_activity())]);
+        activity.get_mut("a").unwrap().status = AgentRuntimeStatus::Idle;
+        let mut task = waiting_task("a", "t1", &["reg-child"], 7_000);
+        task.owner_user_id = "owner".into();
+        task.obligations
+            .push(crate::durable_state::agent_lifecycle::AgentObligation {
+                id: "delegate".into(),
+                kind: "delegate".into(),
+                resource_id: Some("w1".into()),
+                completion_task_id: Some("old-task-w1".into()),
+                status: "open".into(),
+                dispatch_state: "accepted".into(),
+            });
+        let sources = YieldedSources {
+            tasks: vec![task],
+            wakes: Vec::new(),
+            registrations: vec![registration("t1", "reg-child", "old-task-w1", true)],
+            children: Vec::new(),
+        };
+        annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
+        // As `sees_tree_agent` decides: the viewer's own agent, or one in this Room.
+        let sees = |viewer: &'static str| {
+            move |child: &ChildAgent| child.owner_user_id == viewer || child.room_id == "room"
+        };
+        let mut owners = activity["a"].liveness.clone();
+        owners.hide_children(sees("owner"));
+        assert_eq!(owners.waiting_on.as_ref().unwrap().detail, "old-task-w1");
+
+        let mut viewers = activity["a"].liveness.clone();
+        viewers.hide_children(sees("collaborator"));
         let text = serde_json::to_string(&viewers).unwrap();
         assert!(!text.contains("w1"), "{text}");
         assert!(viewers.is_quiet(), "{viewers:?}");
