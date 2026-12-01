@@ -213,15 +213,15 @@ impl ProviderRunActorMailbox {
 
     /// Runs a command holds: their turns are not at a safe point for a hot reload.
     pub(crate) fn busy_runs(&self) -> Vec<String> {
-        let mut runs = self.runtime_registry.busy_runs();
-        // A prompt or steer queued behind the worker is work too: it takes the runtime next.
-        runs.extend(self.in_flight.prompt_io_in_flight_runs());
+        // Admitted work and a prompt or steer queued behind the worker are work too: they take
+        // the runtime next. Read before the runtime, the stage that work moves on to.
+        let mut runs = self.in_flight.reserved_or_queued_runs();
+        runs.extend(self.runtime_registry.busy_runs());
         runs.extend(self.in_flight.output_poll_in_flight_runs());
         // A finished poll not yet published can still end the turn and start the queued prompt:
         // that start would meet a closed admission and the queued prompt would be cancelled.
         runs.extend(self.output_publications.pending_runs());
         runs.extend(self.in_flight.plan_publication_in_flight_runs());
-        runs.extend(self.in_flight.reserved_runs());
         runs.sort();
         runs.dedup();
         runs

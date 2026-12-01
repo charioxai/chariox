@@ -155,19 +155,45 @@ impl ProviderRunInFlightState {
         }
     }
 
-    pub(super) fn reserved_runs(&self) -> Vec<String> {
-        self.reservations
+    /// Runs with admitted work reserved or queued. A reservation is let go only after its
+    /// command is queued, so reading reservations first sees work that moves between the two
+    /// while they are read in one of them.
+    pub(super) fn reserved_or_queued_runs(&self) -> Vec<String> {
+        let mut runs: Vec<String> = self
+            .reservations
             .lock()
             .expect("provider work reservation map poisoned")
             .keys()
             .cloned()
-            .collect()
+            .collect();
+        runs.extend(self.prompt_io_in_flight_runs());
+        runs
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Review P2 on #1846: a reserved submit that is queued and lets its reservation go while a
+    // planned reload's safe-point check reads the run is still seen as work.
+    #[test]
+    fn a_reservation_queued_while_the_safe_point_is_read_is_still_work() {
+        let state = ProviderRunInFlightState::default();
+        state.mark_reserved("run".to_string());
+        let reservations = state.reservations.lock().unwrap();
+        let probe = {
+            let state = state.clone();
+            std::thread::spawn(move || state.reserved_or_queued_runs())
+        };
+        // Let the check read whatever it reads before the reservation map.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        state.mark_prompt_io_in_flight("run".to_string());
+        let mut reservations = reservations;
+        reservations.remove("run");
+        drop(reservations);
+        assert_eq!(probe.join().unwrap(), vec!["run".to_string()]);
+    }
 
     #[test]
     fn a_second_queued_command_keeps_the_run_in_flight_when_the_first_completes() {
