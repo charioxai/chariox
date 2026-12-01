@@ -10,11 +10,11 @@
 // CLI_INDEX_JS is a built apps/cli/dist/index.js (run with bun); for a base run, a copy of dist whose exec-command.js is built from the base source.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdirSync,writeFileSync,openSync,rmSync,readFileSync,readdirSync,cpSync,realpathSync,existsSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,writeFileSync,openSync,rmSync,readFileSync,readdirSync,cpSync,realpathSync,existsSync} from 'node:fs';
 import {createServer} from 'node:net';
 import {createHash,randomBytes} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 const tree=fileURLToPath(new URL('../../',import.meta.url)).replace(/\/$/,'');
 const {LocalIpcClient}=await import(tree+'/packages/kernel-client/dist/ipc.js');
@@ -22,8 +22,12 @@ const requests=await import(tree+'/packages/kernel-client/dist/ipc-requests.js')
 const {bindProviderMcpFixture}=await import(tree+'/apps/cli/scripts/lib/provider-mcp-fixture.mjs');
 const flags=new Map();for(let i=2;i<process.argv.length;i+=2)flags.set(process.argv[i],process.argv[i+1]);
 const binary=flags.get('--kernel-binary'),cli=flags.get('--cli'),label=flags.get('--label');
-const root=flags.get('--state-root'),evidence=flags.get('--evidence-dir');
-assert(root?.startsWith('/root/.chariox/dev/'),'isolated lane state required');
+// --state-root names a lane directory; the drill makes its own fresh child there and removes only that.
+const parent=resolve(flags.get('--state-root')??''),evidence=resolve(flags.get('--evidence-dir')??'');
+assert(parent.startsWith('/root/.chariox/dev/')&&parent!=='/root/.chariox/dev'&&!flags.get('--state-root').split('/').includes('..'),'a lane directory under /root/.chariox/dev/ is required');
+mkdirSync(parent,{recursive:true,mode:0o700});
+const root=mkdtempSync(join(parent,'held-job-notices-'));
+assert(!evidence.startsWith(root+'/')&&evidence!==root,'evidence stays outside the drill state');
 assert(binary&&cli&&label&&evidence,'kernel binary, CLI, label and evidence directory required');
 // The unit is the kernel's limited ancestor cgroup (Delegate + DelegateSubgroup=supervisor, as run-admission-holds.sh).
 const ownCgroup=readFileSync('/proc/self/cgroup','utf8').trim().replace(/^0::/,'');
