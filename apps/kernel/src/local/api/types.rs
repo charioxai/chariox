@@ -719,5 +719,5 @@ pub use workspace::*;
 /// So does each row of `RuntimeSession.agent_work` and `agent_wakes`, a waiting event, the `chariox.wait`
 /// transcript row and `agents.run`'s worker, and an agent reads its inbox events with work keys (`work_id`,
 /// `child_work_id`) and `room agents` with `work`. The hidden turn context is `<chariox-work-context>`.
-/// Stored rows and events keep `task_id`.
+/// Stored rows and events keep `task_id`. An `AgentTreeNode` names the prompt it runs now (`active_prompt_id`).
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;

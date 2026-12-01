@@ -8198,7 +8198,10 @@ pair's peer number for chunked kernel uploads. Managed upgrades admit 1000 and 1
 Landing 9 sub-agent panes (part of local 1005 and relay peer 444, below) add the optional `account_profile`, `workspace_id`,
 `worktree_id` and `worker_kernel_id` of an `AgentTreeNode` (omitted when the node has none, and for a
 viewer who may not see parameters), so a client shows a sub-agent's machine, workspace, worktree, provider,
-account, model, variant, mode and permissions without reading each agent. An agent's wait is a row of its
+account, model, variant, mode and permissions without reading each agent. Local 1023 (row 816) adds the optional
+`active_prompt_id` of an `AgentTreeNode`, the prompt the node runs now (omitted while it has none): a client's Stop of a
+turn the person saw sends it as `CancelActivePrompt.expected_prompt_id`, so a turn that ended before the Stop reached the
+kernel never cancels a successor or the sub-agent's parked work. An agent's wait is a row of its
 own transcript: when a wait commits at the end of a turn the kernel writes a `provider_tool` row
 `{"tool":"chariox.wait","id":"wait:<work>:<started_at_ms>","work_id","status":"running","input":{"reason","deadline_ms"},
 "started_at_ms","finished_at_ms":null}` under the merge key `wait:<task>:<started_at_ms>`; when the agent wakes (or the

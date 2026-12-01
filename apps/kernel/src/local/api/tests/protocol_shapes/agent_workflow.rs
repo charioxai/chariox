@@ -323,6 +323,7 @@ fn the_agent_tree_read_and_change_event_have_their_shapes() {
             needs_user: true,
             deadline_ms: None,
             created_at_ms: 5,
+            active_prompt_id: None,
             usage_limit_stop: Some(crate::agent::UsageLimitStop {
                 prompt_id: "p".into(),
                 provider: "codex".into(),

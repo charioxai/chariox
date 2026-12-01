@@ -805,6 +805,8 @@ export interface AgentTreeNode {
   needs_user: boolean
   deadline_ms: number | null
   created_at_ms: number
+  /** Local 1023 (row 816): the prompt the node runs now; absent while it has none. A Stop of the turn the person saw names it. */
+  active_prompt_id?: string
   /** What the node waits on and its stall; absent when it has nothing to say (idle, or plainly running). */
   liveness?: AgentLiveness
 }
