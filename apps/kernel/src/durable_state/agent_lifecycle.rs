@@ -97,13 +97,13 @@ use std::sync::mpsc;
 use transitions::apply;
 pub(super) use types::Request;
 pub use types::{
-    AgentObligation, AgentTaskExecution, AgentWait, AgentWake, ExecutionState, QuestionReply,
-    TaskOwnerAction, TaskUnblock,
+    AgentObligation, AgentTaskExecution, AgentWait, AgentWake, AgentWork, ExecutionState,
+    QuestionReply, TaskOwnerAction, TaskUnblock,
 };
 mod wake_receipts;
 pub(crate) use types::{
-    unresolved_source_outcome, CancelInitiator, InboxEvent, Operation, Outcome, Registration,
-    UndeliveredDelegateEnd, WakeEnd,
+    unresolved_source_outcome, work_row, CancelInitiator, InboxEvent, Operation, Outcome,
+    Registration, UndeliveredDelegateEnd, WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;

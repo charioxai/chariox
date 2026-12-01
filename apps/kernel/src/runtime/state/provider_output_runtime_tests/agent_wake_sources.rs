@@ -2026,6 +2026,10 @@ async fn waitprior_mixed_yield_names_the_exact_retry() {
     .payload;
     assert_eq!(listed["other_work"][0]["id"], earlier_watch.registration_id);
     assert_eq!(listed["registrations"][0]["id"], current.registration_id);
+    // Row 816: the agent reads which work holds each registration as `work_id`, never `task_id`.
+    assert_eq!(listed["other_work"][0]["work_id"], earlier.task_id.as_str());
+    assert_eq!(listed["registrations"][0]["work_id"], task.task_id.as_str());
+    assert!(listed["other_work"][0].get("task_id").is_none(), "{listed}");
 
     let refused = call(
         &f,

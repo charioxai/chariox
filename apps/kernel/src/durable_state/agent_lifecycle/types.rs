@@ -112,6 +112,34 @@ impl AgentTaskExecution {
                 || self.reason == super::supervision::AGENT_CANCELLED_REASON)
     }
 }
+/// Agent work as `session work` and the agent tools show it: `work_id` names it. Only the wire
+/// form changes; a stored row keeps `task_id`, so a running kernel's work loads after a hot reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentWork(pub AgentTaskExecution);
+impl Serialize for AgentWork {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let row = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
+        work_row(row).serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for AgentWork {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut row = serde_json::Value::deserialize(deserializer)?;
+        if let Some(id) = row.as_object_mut().and_then(|row| row.remove("work_id")) {
+            row["task_id"] = id;
+        }
+        serde_json::from_value(row)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+/// A row an agent or a client reads about one piece of work names it `work_id`.
+pub(crate) fn work_row(mut row: serde_json::Value) -> serde_json::Value {
+    if let Some(id) = row.as_object_mut().and_then(|row| row.remove("task_id")) {
+        row["work_id"] = id;
+    }
+    row
+}
 /// Who stops a running turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CancelInitiator {

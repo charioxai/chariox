@@ -188,8 +188,8 @@ pub enum LocalDaemonResponse {
         /// Only processes owned by an agent visible in this Room.
         processes: Vec<crate::runtime::process_resources::SessionProcess>,
     },
-    FinishedRoomTasks {
-        tasks: Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
+    FinishedRoomWork {
+        work: Vec<crate::durable_state::agent_lifecycle::AgentWork>,
         next_before: Option<i64>,
     },
     MachineRoomResources {

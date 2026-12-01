@@ -146,7 +146,7 @@ pub enum LocalDaemonRequest {
     ListSessions(ListSessionsRequest),
     ResolveSession(ResolveSessionRequest),
     GetSessionState(GetSessionStateRequest),
-    ListFinishedRoomTasks(ListFinishedRoomTasksRequest),
+    ListFinishedRoomWork(ListFinishedRoomWorkRequest),
     GetMachineRoomResources(GetMachineRoomResourcesRequest),
     GetRoomEnvironmentState(GetRoomEnvironmentStateRequest),
     PrepareBrowserImport(PrepareBrowserImportRequest),

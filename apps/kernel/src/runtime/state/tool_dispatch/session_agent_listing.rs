@@ -1,6 +1,6 @@
 use super::list_page::{self, CreationKey, LIST_ROWS};
 use super::*;
-use crate::durable_state::agent_lifecycle::{self as ledger, AgentTaskExecution};
+use crate::durable_state::agent_lifecycle::{self as ledger, work_row, AgentTaskExecution};
 use crate::transport::runtime_tools::RuntimeToolResult;
 use serde_json::{json, Value};
 
@@ -172,14 +172,14 @@ pub(super) fn task_listing_row(
         task.obligations
             .retain(|obligation| obligation.requires_resolution());
     }
-    let mut row = json!(task);
+    let mut row = work_row(json!(task));
     if row.to_string().len() + 3 > budget {
         let obligations = row["obligations"].as_array().map_or(0, Vec::len);
         row["obligations"] = json!([]);
         row["obligations_omitted"] = json!(obligations);
         if row.to_string().len() + 3 > budget {
             row = json!({
-                "task_id": task.task_id, "agent_id": task.agent_id, "state": task.state,
+                "work_id": task.task_id, "agent_id": task.agent_id, "state": task.state,
                 "obligations": [], "obligations_omitted": obligations, "details_omitted": true,
             });
         }

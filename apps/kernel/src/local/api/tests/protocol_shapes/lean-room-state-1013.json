@@ -3,14 +3,14 @@
   "relay_peer_protocol_version": 459,
   "shapes": [
     {
-      "ListFinishedRoomTasks": {
+      "ListFinishedRoomWork": {
         "session_id": "room",
         "before": 42
       }
     },
     {
-      "FinishedRoomTasks": {
-        "tasks": [],
+      "FinishedRoomWork": {
+        "work": [],
         "next_before": null
       }
     },

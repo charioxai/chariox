@@ -1,7 +1,7 @@
 //! MP-08/MP-09/MP-10/MP-11 A02/A03: protocol 561 agent task and wake projection snapshot and hash.
 use super::*;
 use crate::durable_state::agent_lifecycle::{
-    AgentObligation, AgentTaskExecution, AgentWait, ExecutionState,
+    AgentObligation, AgentTaskExecution, AgentWait, AgentWork, ExecutionState,
 };
 use sha2::{Digest, Sha256};
 
@@ -78,6 +78,28 @@ fn agent_task_projection_shape_is_bound_to_protocol452() {
     assert_eq!(
         format!("{:x}", Sha256::digest(value.to_string().as_bytes())),
         "e6f8d1eccae4c46390a0c86ef2272494f68d10f2016b458fb3e19916211a8ac6"
+    );
+}
+
+/// Row 816: `session work` names each finished piece of work `work_id`; the stored row keeps `task_id`, so
+/// the work a running kernel stored still loads after a hot reload.
+#[test]
+fn finished_room_work_names_each_entry_work_id_and_the_store_keeps_task_id() {
+    let stored = serde_json::json!({"task_id":"done-1","room_id":"room","owner_user_id":"owner","agent_id":"agent","prompt_id":"done-1","provider_run_id":null,"revision":3,"blocked_revision":0,"state":"cancelled","reason":"stopped","obligations":[],"wait":null,"last_progress_at_ms":1,"correction_used":false,"pending_prompt_id":null});
+    let task: AgentTaskExecution = serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&task).unwrap(), stored);
+    let response = LocalDaemonResponse::FinishedRoomWork {
+        work: vec![AgentWork(task)],
+        next_before: Some(7),
+    };
+    let wire = serde_json::to_value(&response).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({"FinishedRoomWork": {"work": [{"work_id":"done-1","room_id":"room","owner_user_id":"owner","agent_id":"agent","prompt_id":"done-1","provider_run_id":null,"revision":3,"blocked_revision":0,"state":"cancelled","reason":"stopped","obligations":[],"wait":null,"last_progress_at_ms":1,"correction_used":false,"pending_prompt_id":null}], "next_before": 7}})
+    );
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonResponse>(wire).unwrap(),
+        response
     );
 }
 

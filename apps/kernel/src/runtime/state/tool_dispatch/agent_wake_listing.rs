@@ -178,10 +178,10 @@ impl KernelRuntimeState {
     }
 }
 
-/// One task's wait as the agent reads it: what it waits on and until when.
+/// One piece of work's wait as the agent reads it: what it waits on and until when.
 pub(super) fn wait_row(task: &AgentTaskExecution) -> Value {
     json!({
-        "task_id": task.task_id,
+        "work_id": task.task_id,
         "prompt_id": task.prompt_id,
         "state": task.state,
         "reason": task.reason,

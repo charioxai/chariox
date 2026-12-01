@@ -7065,11 +7065,12 @@ opening the workflow editor and read run history with `ListWorkflowRuns`. A Room
 reports `connected_cli_count`. Attachments are created with `AttachToSession` or
 `AttachSessionView`, and the creating client receives its own attachment ID.
 
-`ListFinishedRoomTasks {session_id, before}` reads finished tasks visible to the
-caller, 32 at a time from newest to oldest. Omit `before` for the first page. Use
-`FinishedRoomTasks.next_before` unchanged for the next page, or stop when it is
-null. The cursor identifies a position in that Room's durable task order and
-survives a kernel reload. New tasks can arrive above a page already displayed.
+`ListFinishedRoomWork {session_id, before}` reads the finished work visible to the
+caller, 32 entries at a time from newest to oldest; `FinishedRoomWork.work` names each
+entry by `work_id` (local 1023). Omit `before` for the first page. Use
+`FinishedRoomWork.next_before` unchanged for the next page, or stop when it is
+null. The cursor identifies a position in that Room's durable work order and
+survives a kernel reload. New work can arrive above a page already displayed.
 
 Room process rows belong to its visible agents. Machines reads `GetMachineRoomResources
 {session_id}` on demand for process and disk samples grouped by Room. The

@@ -36,6 +36,7 @@ impl KernelRuntimeState {
             .agent_tasks(Some(session.id()), None)?
             .into_iter()
             .filter(|task| visible_ids.contains(task.agent_id.as_str()))
+            .map(crate::durable_state::agent_lifecycle::AgentWork)
             .collect::<Vec<_>>();
         Ok(RuntimeToolResult {
             ok: true,

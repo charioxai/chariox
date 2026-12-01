@@ -6,10 +6,10 @@ fn room_history_and_machine_resource_protocol_shapes() {
         "protocol_version": LOCAL_DAEMON_PROTOCOL_VERSION,
         "relay_peer_protocol_version": crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
         "shapes": [
-            LocalDaemonRequest::ListFinishedRoomTasks(crate::local::ListFinishedRoomTasksRequest {
+            LocalDaemonRequest::ListFinishedRoomWork(crate::local::ListFinishedRoomWorkRequest {
                 session_id: "room".into(), before: Some(42),
             }),
-            LocalDaemonResponse::FinishedRoomTasks { tasks: Vec::new(), next_before: None },
+            LocalDaemonResponse::FinishedRoomWork { work: Vec::new(), next_before: None },
             LocalDaemonRequest::GetMachineRoomResources(crate::local::GetMachineRoomResourcesRequest {
                 session_id: "room".into(),
             }),
@@ -24,7 +24,7 @@ fn room_history_and_machine_resource_protocol_shapes() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "fc7f25e5b3db6545c2cfeab673dd58010ebb694dffe608933da282587cdb36e0"
+        "ceba51f812ce1da2732fb221c6fb7c94163a197ec97dea5cf4c3b015fc93f4de"
     );
 }
 use sha2::{Digest, Sha256};

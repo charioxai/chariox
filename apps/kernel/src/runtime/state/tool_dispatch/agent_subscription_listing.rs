@@ -1,7 +1,7 @@
 use super::list_page::{self, LIST_ROWS};
 use super::session_agent_listing::task_listing_row;
 use super::*;
-use crate::durable_state::agent_lifecycle::AgentTaskExecution;
+use crate::durable_state::agent_lifecycle::{work_row, AgentTaskExecution};
 use serde_json::{json, Value};
 
 impl KernelRuntimeState {
@@ -25,7 +25,8 @@ impl KernelRuntimeState {
             )?;
             // Include the task's summary with both registration lists.
             list_page::page_with_budget(
-                rows.into_iter().map(|(key, row)| (key, json!(row))),
+                rows.into_iter()
+                    .map(|(key, row)| (key, work_row(json!(row)))),
                 22 * 1024,
             )
         };

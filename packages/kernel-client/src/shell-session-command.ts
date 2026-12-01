@@ -10,7 +10,7 @@ import {
   createSessionRequest,
   getSessionStateRequest,
   joinSessionInviteRequest,
-  listFinishedRoomTasksRequest,
+  listFinishedRoomWorkRequest,
   listSlicesRequest,
   listSessionMembersRequest,
   listSessionsRequest,
@@ -80,11 +80,12 @@ export async function executeSessionCommand(
       if (args.length > 1 || (cursor !== null && (!Number.isSafeInteger(cursor) || cursor < 1))) {
         return { ok: false, message: "usage: session work [before]" }
       }
-      const response = await deps.client.send(listFinishedRoomTasksRequest(context.sessionId, cursor))
+      const response = await deps.client.send(listFinishedRoomWorkRequest(context.sessionId, cursor))
+      // Each entry is the Room's agent work as the session state carries it, named by `work_id`.
       const page = expectVariant<{
-        tasks: NonNullable<RuntimeSession["agent_work"]>
+        work: (Omit<NonNullable<RuntimeSession["agent_work"]>[number], "task_id"> & { work_id: string })[]
         next_before: number | null
-      }>(response, "FinishedRoomTasks")
+      }>(response, "FinishedRoomWork")
       return { ok: true, format: "json", message: JSON.stringify(page, null, 2), data: page }
     }
     case "status":

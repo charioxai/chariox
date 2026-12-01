@@ -89,7 +89,7 @@ async fn mcp_paging_keeps_room_agents_and_task_history_reachable() {
 
     let first = page(json!({})).await;
     assert_eq!(first["agent_work"].as_array().unwrap().len(), 1);
-    assert_eq!(first["agent_work"][0]["task_id"], primary.task_id);
+    assert_eq!(first["agent_work"][0]["work_id"], primary.task_id);
     let mut roster = Vec::new();
     let mut current = first;
     loop {
@@ -192,7 +192,7 @@ async fn mcp_paging_keeps_room_agents_and_task_history_reachable() {
         assert!(!rows.is_empty());
         tasks.extend(
             rows.iter()
-                .map(|row| row["task_id"].as_str().unwrap().to_string()),
+                .map(|row| row["work_id"].as_str().unwrap().to_string()),
         );
         assert!(tasks.len() <= 208, "cursor advanced");
         let cursor = &current["next_work_cursor"];
@@ -297,4 +297,6 @@ async fn mcp_paging_subscriptions_puts_live_registrations_ahead_of_history() {
     assert_eq!(first["registrations"].as_array().unwrap().len(), 1);
     assert_eq!(first["registrations"][0]["id"], live.registration_id);
     assert_eq!(first["work"]["obligations"].as_array().unwrap().len(), 1);
+    assert_eq!(first["work"]["work_id"], task.task_id.as_str());
+    assert!(first["work"].get("task_id").is_none(), "{first}");
 }

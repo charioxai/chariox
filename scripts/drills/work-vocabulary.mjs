@@ -1,6 +1,7 @@
 // Row 816 (local protocol 1023): agents and people see work, not tasks. Drives a real private kernel and its dev-stub
 // provider: the Room snapshot carries `agent_work`, the agent tools take `work_id` and answer the renamed keys, the shared
-// shell's `session work` and `stop work` reach the kernel, and the cancelled agent reads `work_cancelled`.
+// shell's `session work` and `stop work` reach the kernel, every work entry an agent or `session work` reads is named
+// `work_id` (never `task_id`, never under `tasks`), and the cancelled agent reads `work_cancelled`.
 // Usage: node scripts/drills/work-vocabulary.mjs <kernel binary> <expected host> <private state parent> [evidence dir]
 // Run on a dedicated test host with the shared kernel client built.
 import assert from 'node:assert/strict'
@@ -136,15 +137,19 @@ try {
   const roster = await call('chariox.list_session_agents', {})
   assert(!roster.error, roster.error)
   assert(Array.isArray(roster.page.agent_work) && 'next_work_cursor' in roster.page && !('agent_tasks' in roster.page))
+  assert(roster.page.agent_work.some(w => w.work_id === work.task_id), JSON.stringify(roster.page.agent_work))
+  assert(roster.page.agent_work.every(w => !('task_id' in w)), 'agent_work entries name work_id, never task_id')
   const one = await call('chariox.list_session_agents', { work_id: work.task_id })
   assert.equal(one.page?.work_id, work.task_id, one.error)
   const listed = await call('chariox.events.subscriptions', turn)
   assert(!listed.error, listed.error)
   assert('work' in listed.page && Array.isArray(listed.page.other_work) && 'next_other_work_cursor' in listed.page)
   assert(!('task' in listed.page) && !('other_tasks' in listed.page))
+  assert.equal(listed.page.work.work_id, work.task_id)
+  assert(!('task_id' in listed.page.work), 'the work entry names work_id, never task_id')
   const old = await call('chariox.events.subscriptions', { task_id: work.task_id, origin_prompt_id: work.prompt_id })
   assert.match(old.error ?? '', /`work_id`/, 'the old task_id argument is refused and names work_id')
-  console.log('W2 PASS: agent tools take work_id and answer agent_work, next_work_cursor, work and other_work; task_id is refused.')
+  console.log('W2 PASS: agent tools take work_id and answer agent_work, next_work_cursor, work and other_work, each entry named work_id; task_id is refused.')
 
   const context = { ...createDefaultShellContext({ workspace, worktree: workspace }), sessionId: room, attachmentId: attachment, agentId: agent.id }
   const revision = (await working())?.revision ?? work.revision
@@ -153,12 +158,15 @@ try {
   assert.equal(stopped.message, `cancelled work ${work.task_id}`)
   const listedWork = await shell(context, 'session work')
   assert.equal(listedWork.ok, true, listedWork.message)
-  assert(JSON.parse(listedWork.message).tasks.some(t => t.task_id === work.task_id && t.state === 'cancelled'))
+  const page = JSON.parse(listedWork.message)
+  assert(!('tasks' in page) && Array.isArray(page.work), `session work answers work, not tasks: ${listedWork.message}`)
+  assert(page.work.some(w => w.work_id === work.task_id && w.state === 'cancelled'), listedWork.message)
+  assert(page.work.every(w => !('task_id' in w)), 'session work entries name work_id, never task_id')
   const oldWords = await shell(context, 'session tasks')
   assert.equal(oldWords.ok, false)
   const oldStop = await shell(context, `stop task ${work.task_id} ${revision}`)
   assert.equal(oldStop.ok, false)
-  console.log('W3 PASS: the shared shell stops work with `stop work` and lists it with `session work`; the task words are refused.')
+  console.log('W3 PASS: the shared shell stops work with `stop work` and lists it with `session work` (work, work_id); the task words are refused.')
 
   fixtureMcp = await launchFixture()
   await rpc(requests.submitPromptRequest(room, attachment, agent.id, 'Keep this second fixture turn open.', []))

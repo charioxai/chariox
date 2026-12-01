@@ -262,8 +262,8 @@ export function getSessionStateRequest(sessionId: string) {
   }
 }
 
-export function listFinishedRoomTasksRequest(sessionId: string, before: number | null = null) {
-  return { ListFinishedRoomTasks: { session_id: sessionId, before } }
+export function listFinishedRoomWorkRequest(sessionId: string, before: number | null = null) {
+  return { ListFinishedRoomWork: { session_id: sessionId, before } }
 }
 
 export function updateMetaagentTaskRequest(

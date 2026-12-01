@@ -714,4 +714,6 @@ pub use workspace::*;
 /// `agent_work`; the agent tools take `work_id` (not `task_id`) and `work_cursor`, `other_work_cursor`, and answer
 /// `agent_work`, `next_work_cursor`, `work`, `other_work` and `next_other_work_cursor`; the inbox kind `task_cancelled`
 /// is `work_cancelled` with `cancelled_work_id`; a blocked agent's decision card id starts `work-blocked-`.
+/// `ListFinishedRoomTasks`/`FinishedRoomTasks {tasks}` are `ListFinishedRoomWork`/`FinishedRoomWork {work}`; each entry
+/// there, in the tools' `agent_work`/`work`, and each registration and wait row names its work `work_id`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;

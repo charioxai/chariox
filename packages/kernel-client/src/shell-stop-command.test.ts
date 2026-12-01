@@ -67,12 +67,13 @@ for (const command of ["stop work missing 1", "stop timer missing"]) {
 test("session work lists the Room's finished work and session tasks is refused", async () => {
   const requests: Record<string, unknown>[] = []
   const context = { ...createDefaultShellContext(), sessionId: "room", attachmentId: "terminal" }
-  const page = { tasks: [{ task_id: "done-1", state: "done" }], next_before: 7 }
-  const client = { send: async (sent: Record<string, unknown>) => { requests.push(sent); return { FinishedRoomTasks: page } } }
+  const page = { work: [{ work_id: "done-1", state: "done" }], next_before: 7 }
+  const client = { send: async (sent: Record<string, unknown>) => { requests.push(sent); return { FinishedRoomWork: page } } }
   const listed = await executeShellCommand(parseShellCommand("session work 9"), context, { client })
   assert.equal(listed.ok, true)
   assert.deepEqual(listed.data, page)
-  assert.deepEqual(requests, [{ ListFinishedRoomTasks: { session_id: "room", before: 9 } }])
+  assert.deepEqual(JSON.parse(listed.message ?? ""), page)
+  assert.deepEqual(requests, [{ ListFinishedRoomWork: { session_id: "room", before: 9 } }])
   const usage = await executeShellCommand(parseShellCommand("session work 0"), context, { client })
   assert.equal(usage.message, "usage: session work [before]")
   const old = await executeShellCommand(parseShellCommand("session tasks"), context, { client })
