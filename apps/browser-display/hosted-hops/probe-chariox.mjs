@@ -8,7 +8,7 @@ import { PhysicalPixels } from './native-observer.mjs';
 import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
-import { classifyCharioxCarrier, evaluateResizeSample, resolveTrialPlan, summarize } from './probe-cells.mjs';
+import { classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, summarize } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -362,29 +362,28 @@ try {
   const activeSurface = () => page.locator('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface').first();
   const activeMirrorIframe = () => page.locator('.kernel-browser-layer:not([inert]) .kernel-browser-mirror iframe[title="Mirrored kernel browser page"]:not([inert])').first();
 
-  async function waitForPageSettled(expectedHost, timeoutMs = 25000, preferMirror = true) {
+  async function waitForPageSettled(expectedTarget, timeoutMs = 25000, preferMirror = true) {
     const deadline = Date.now() + timeoutMs;
     let firstVideoAt = null;
     while (Date.now() < deadline) {
-      const info = await activeSurface().evaluate(el => ({
-        mode: el.dataset.paintMode,
-        url: el.dataset.browserUrl,
-        docId: el.dataset.browserDocument ?? null,
-      })).catch(() => null);
-      // Require the committed surface URL (dataset.browserUrl), never an uncommitted omnibox string.
-      const urlMatches = !expectedHost || Boolean(info?.url && info.url.includes(expectedHost));
-      if (info && urlMatches) {
+      const info = await page.evaluate(sel => {
+        const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
+        if (!surface) return null;
+        const iframe = document.querySelector(sel);
+        return {
+          mode: surface.dataset.paintMode ?? null,
+          url: surface.dataset.browserUrl ?? '',
+          docId: surface.dataset.browserDocument ?? null,
+          mirrorDocument: iframe?.dataset?.mirrorDocument ?? null,
+          mirrorSequence: iframe?.dataset?.mirrorSequence ?? null,
+          hasBody: Boolean(iframe?.contentDocument?.body),
+        };
+      }, MIRROR_SEL).catch(() => null);
+      if (isMirrorPageSettled(info, expectedTarget, preferMirror)) {
         if (info.mode === 'mirror') {
-          const mirrorReady = await page.evaluate(({ sel, expectedDoc }) => {
-            const iframe = document.querySelector(sel);
-            if (!iframe?.contentDocument?.body || !iframe.dataset.mirrorSequence) return false;
-            return !expectedDoc || iframe.dataset.mirrorDocument === expectedDoc;
-          }, { sel: MIRROR_SEL, expectedDoc: info.docId }).catch(() => false);
-          if (mirrorReady) {
-            report.paint_modes.push({ at: Date.now(), mode: info.mode, url: info.url });
-            await page.waitForTimeout(600);
-            return info;
-          }
+          report.paint_modes.push({ at: Date.now(), mode: info.mode, url: info.url });
+          await page.waitForTimeout(600);
+          return info;
         }
         if (info.mode === 'video' && !preferMirror) {
           firstVideoAt ??= Date.now();
@@ -397,7 +396,7 @@ try {
       }
       await page.waitForTimeout(150);
     }
-    throw new Error(`Chariox page settle timeout for ${expectedHost}`);
+    throw new Error(`Chariox page settle timeout for ${expectedTarget}`);
   }
 
   async function navigateViaBar(url, expectedHost, needMirror = false) {
@@ -473,22 +472,36 @@ try {
       directWsUp: sockets.filter(s => isDirect(s.url ?? '')).reduce((n, s) => n + Number(s.upBytes ?? 0), 0),
       rtcDown: Number(p.rtcDownBytes ?? 0),
       rtcUp: Number(p.rtcUpBytes ?? 0),
+      rtcOpen: Number(p.rtcOpenCount ?? 0),
     };
   }, { kernelPort: cfg.kernelPort ?? null, relayOrigin: cfg.relayOrigin ?? null }).catch(() => null);
 
   const cpuStartAll = await cpu.sample();
   const carrierStartAll = await snapshotCarrierCounts();
-  const diffCarrier = (before, after) => (before && after ? {
-    relayWsDown: Math.max(0, after.relayWsDown - before.relayWsDown),
-    relayWsUp: Math.max(0, after.relayWsUp - before.relayWsUp),
-    directWsDown: Math.max(0, after.directWsDown - before.directWsDown),
-    directWsUp: Math.max(0, after.directWsUp - before.directWsUp),
-    rtcDown: Math.max(0, after.rtcDown - before.rtcDown),
-    rtcUp: Math.max(0, after.rtcUp - before.rtcUp),
-  } : null);
-  const recordCellCarrier = async (cellIds, before) => {
+  const diffCarrier = (before, after, { localOnly = false } = {}) => {
+    if (!before || !after) return null;
+    const relayWsDown = Math.max(0, after.relayWsDown - before.relayWsDown);
+    const relayWsUp = Math.max(0, after.relayWsUp - before.relayWsUp);
+    const directWsDown = Math.max(0, after.directWsDown - before.directWsDown);
+    const directWsUp = Math.max(0, after.directWsUp - before.directWsUp);
+    const rtcDown = Math.max(0, after.rtcDown - before.rtcDown);
+    const rtcUp = Math.max(0, after.rtcUp - before.rtcUp);
+    const relayTotal = relayWsDown + relayWsUp;
+    const directTotal = directWsDown + directWsUp + rtcDown + rtcUp;
+    const route = localOnly
+      ? (after.rtcOpen > 0 ? 'direct' : 'relay')
+      : (directTotal > 0 && relayTotal > 2048)
+        ? 'mixed'
+        : directTotal > 0
+          ? 'direct'
+          : relayTotal > 0
+            ? 'relay'
+            : 'missing';
+    return { relayWsDown, relayWsUp, directWsDown, directWsUp, rtcDown, rtcUp, route, ...(localOnly ? { localOnly: true } : {}) };
+  };
+  const recordCellCarrier = async (cellIds, before, opts) => {
     const after = await snapshotCarrierCounts();
-    const delta = diffCarrier(before, after);
+    const delta = diffCarrier(before, after, opts);
     if (!delta) return;
     for (const id of cellIds) report.cell_carriers[id] = delta;
   };
@@ -744,15 +757,15 @@ try {
     const wikiUrl = 'https://en.wikipedia.org/wiki/Web_browser';
     const mdnUrl = 'https://developer.mozilla.org/en-US/docs/Web/JavaScript';
 
-    // Capture settled reference targets for Wiki and MDN (wait for settled Mirror2, matching Selkies's settled page).
+    // Capture settled reference targets for Wiki and MDN (wait for settled Mirror2 with exact URL + matching document).
     let wikiTarget, mdnTarget;
     try {
-      await navigateViaBar(wikiUrl, 'en.wikipedia.org', true);
+      await navigateViaBar(wikiUrl, wikiUrl, true);
       await dismissWikiBanner();
       await page.waitForTimeout(1200);
       wikiTarget = await captureTarget(headRoi, 'target-chariox-wiki.png');
 
-      await navigateViaBar(mdnUrl, 'developer.mozilla.org', true);
+      await navigateViaBar(mdnUrl, mdnUrl, true);
       await page.waitForTimeout(1200);
       mdnTarget = await captureTarget(headRoi, 'target-chariox-mdn.png');
     } catch (e) { report.errors.push(`targets: ${e.message}`); }
@@ -760,6 +773,7 @@ try {
     // C3a: URL bar typing / suggestion paint
     console.error('[cx] C3a');
     {
+      const c3aCarrierStart = await snapshotCarrierCounts();
       const samples = [];
       try {
         const addrBox = await addressInput.boundingBox();
@@ -777,6 +791,7 @@ try {
         }
       } catch (e) { report.errors.push(`C3a: ${e.message}`); }
       report.cells.C3a_url_suggest = { samples, summary: summarize(samples), note: 'Chariox withoutBand client HTML address bar (no remote suggestion dropdown)' };
+      await recordCellCarrier(['C3a_url_suggest'], c3aCarrierStart, { localOnly: true });
       await save();
     }
 
@@ -894,30 +909,33 @@ try {
       report.cells.C4_link_click = { samples: linkSamples, summary: summarize(linkSamples) };
       report.cells.C6a_back = { samples: backSamples, summary: summarize(backSamples) };
       report.cells.C6b_forward = { samples: fwdSamples, summary: summarize(fwdSamples) };
+      await recordCellCarrier(['C4_link_click', 'C6a_back', 'C6b_forward'], c4c6CarrierStart);
       await save();
     }
 
     // C5: Tab switch, New tab, Close tab
     console.error('[cx] C5');
     {
+      const c5CarrierStart = await snapshotCarrierCounts();
       const switchSamples = [];
       const newTabSamples = [];
       const closeTabSamples = [];
       try {
-        await navigateViaBar(wikiUrl, 'en.wikipedia.org');
+        await navigateViaBar(wikiUrl, wikiUrl, true);
         await dismissWikiBanner();
         await page.waitForTimeout(1000);
         const c5WikiTarget = await captureTarget(headRoi, 'target-chariox-c5-wiki.png');
         const newTabBtn = page.locator('button.kernel-browser-new-tab[aria-label="New tab"]').first();
         await newTabBtn.click();
         await page.waitForTimeout(1500);
-        await navigateViaBar(mdnUrl, 'developer.mozilla.org');
+        await navigateViaBar(mdnUrl, mdnUrl, true);
         await page.waitForTimeout(1200);
         const c5MdnTarget = await captureTarget(headRoi, 'target-chariox-c5-mdn.png');
 
         const tabs = page.locator('.kernel-browser-tabs button[role="tab"]');
         const tabCount = await tabs.count();
         if (tabCount >= 2 && c5WikiTarget && c5MdnTarget) {
+          const c5aCarrierStart = await snapshotCarrierCounts();
           for (let i = 0; i < tabTrials; i++) {
             const toFirst = i % 2 === 0;
             await armPixels(headRoi, 'latency', { target_file: toFirst ? c5WikiTarget : c5MdnTarget, threshold: 20, columns: 4 }, 'click');
@@ -927,6 +945,7 @@ try {
             else report.errors.push(`C5a trial ${i}: ${res.reason ?? 'null'}`);
             await page.waitForTimeout(500);
           }
+          await recordCellCarrier(['C5a_tab_switch'], c5aCarrierStart);
           // Close MDN tab so Wiki is the single remaining tab -> closing New Tab always returns to Wiki
           await tabs.nth(1).click();
           await page.waitForTimeout(500);
@@ -943,6 +962,7 @@ try {
             };
           }).catch(() => ({ tabId: null, url: '' }));
           const wikiTab = await selectedTabId();
+          const c5bcCarrierStart = await snapshotCarrierCounts();
           for (let i = 0; i < tabLifecycleTrials; i++) {
             await armPixels(headRoi, 'latency', { threshold: 30, columns: 8 }, 'click');
             await newTabBtn.click();
@@ -977,12 +997,14 @@ try {
             else report.errors.push(`C5c trial ${i}: returnedToWiki=${returnedToWiki} latency=${cRes.latency_ms ?? 'null'}`);
             await page.waitForTimeout(700);
           }
+          await recordCellCarrier(['C5b_tab_new', 'C5c_tab_close'], c5bcCarrierStart);
         }
       } catch (e) { report.errors.push(`C5: ${e.message}`); }
       report.cells.C5a_tab_switch = { samples: switchSamples, summary: summarize(switchSamples) };
       report.cells.C5b_tab_new = { samples: newTabSamples, summary: summarize(newTabSamples) };
       report.cells.C5c_tab_close = { samples: closeTabSamples, summary: summarize(closeTabSamples) };
-      await recordCellCarrier(['C4_link_click', 'C6a_back', 'C6b_forward', 'C5a_tab_switch', 'C5b_tab_new', 'C5c_tab_close'], c4c6CarrierStart);
+      if (!report.cell_carriers.C5a_tab_switch) await recordCellCarrier(['C5a_tab_switch'], c5CarrierStart);
+      if (!report.cell_carriers.C5b_tab_new) await recordCellCarrier(['C5b_tab_new', 'C5c_tab_close'], c5CarrierStart);
       await save();
     }
   }
@@ -1092,45 +1114,59 @@ try {
   {
     const c9CarrierStart = await snapshotCarrierCounts();
     const samples = [];
+    const waitRemoteWidth = async (wantW, prevW = null, timeoutMs = 8000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const curW = await remoteMirrorWidth();
+        if (Number.isFinite(curW)
+          && Math.abs(curW - wantW) <= 160
+          && (prevW === null || Math.abs(curW - prevW) > 100)) {
+          return curW;
+        }
+        await page.waitForTimeout(25);
+      }
+      return null;
+    };
     try {
-      await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org', true);
+      await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'https://en.wikipedia.org/wiki/Web_browser', true);
       await page.waitForTimeout(2000);
       await dismissWikiBanner();
-      for (let w = 0; w < 40 && !(await remoteMirrorWidth()); w++) await page.waitForTimeout(100);
+      const largeW = await waitRemoteWidth(viewportW);
       await page.waitForTimeout(800);
       const baseSurf = await activeSurface().boundingBox();
       const roi = { x: Math.round(baseSurf.x + 260), y: Math.round(baseSurf.y + 140), width: 320, height: 160 };
       const c9LargeTarget = await captureTarget(roi, 'target-chariox-c9-large.png');
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.waitForTimeout(1500);
+      const smallW = await waitRemoteWidth(1440, largeW);
+      if (!largeW || !smallW || Math.abs(largeW - smallW) <= 100) {
+        throw new Error(`C9 distinct target sizes not confirmed (largeW=${largeW} smallW=${smallW})`);
+      }
+      await page.waitForTimeout(1000);
       const c9SmallTarget = await captureTarget(roi, 'target-chariox-c9-small.png');
       await page.setViewportSize({ width: viewportW, height: viewportH });
-      await page.waitForTimeout(1500);
+      await waitRemoteWidth(viewportW, smallW);
+      await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
         const small = i % 2 === 0;
         const w = small ? 1440 : viewportW;
         const h = small ? 900 : viewportH;
+        const expectedW = small ? smallW : largeW;
         const beforeW = await remoteMirrorWidth();
         await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
-        await page.setViewportSize({ width: w, height: h });
-        // Poll kernel-confirmed remote viewport width concurrently with pixel collection and record its independent timestamp.
+        // Arm kernel-confirmed remote viewport width observation concurrently with pixel collection and resize.
         const reflowPromise = (async () => {
-          const deadline = Date.now() + 8000;
-          while (beforeW && Date.now() < deadline) {
-            const curW = await remoteMirrorWidth();
-            if (curW && Math.abs(curW - beforeW) > 100) {
-              return { confirmed: true, ms: (performance.timeOrigin + performance.now()) - t0 };
-            }
-            await page.waitForTimeout(20);
-          }
-          return { confirmed: false, ms: null };
+          const curW = await waitRemoteWidth(expectedW, beforeW, 8000);
+          return curW !== null
+            ? { confirmed: true, width: curW, ms: (performance.timeOrigin + performance.now()) - t0 }
+            : { confirmed: false, width: null, ms: null };
         })();
+        await page.setViewportSize({ width: w, height: h });
         const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
         const sample = evaluateResizeSample(res, reflow);
         if (sample !== null) samples.push(sample);
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} reflowMs=${reflow.ms?.toFixed?.(1) ?? 'null'} beforeW=${beforeW} latency=${res.latency_ms ?? 'null'}`);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} width=${reflow.width ?? 'null'} beforeW=${beforeW} latency=${res.latency_ms ?? 'null'}`);
         await page.waitForTimeout(1000);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });

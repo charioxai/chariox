@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareCell, CELL_SPECS, classifyCharioxCarrier, evaluateResizeSample, resolveTrialPlan } from './probe-cells.mjs';
+import { compareCell, CELL_SPECS, classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -165,7 +165,8 @@ test('classifyCharioxCarrier detects WebRTC direct data channel alongside relay 
   assert.equal(emptyMeasured.carrier, 'unknown');
   assert.equal(emptyMeasured.transport, 'unknown');
 
-  // Per-cell carrier switch invalidates the affected cell even when whole-run totals favor direct.
+  // Per-cell route failures stay scoped to the failing cell(s), catching missing evidence and small wrong-route
+  // operations without invalidating clean neighboring cells.
   const perCellSwitch = classifyCharioxCarrier({
     wsUrls: ['wss://127.0.0.1:4444/relay'],
     wsSockets: [{ url: 'wss://127.0.0.1:4444/relay', downBytes: 12_000, upBytes: 1800 }],
@@ -176,29 +177,79 @@ test('classifyCharioxCarrier detects WebRTC direct data channel alongside relay 
     rtcUpBytes: 800_000,
     measuredCarrierDelta: { relayWsDown: 1000, relayWsUp: 500, directWsDown: 0, directWsUp: 0, rtcDown: 19_000_000, rtcUp: 700_000 },
     cellCarriers: {
-      C5c_tab_close: { relayWsDown: 8000, relayWsUp: 200, directWsDown: 0, directWsUp: 0, rtcDown: 100_000, rtcUp: 5000 },
+      C1_click: { relayWsDown: 0, relayWsUp: 0, directWsDown: 0, directWsUp: 0, rtcDown: 50_000, rtcUp: 2000, mirrorRoute: 'direct', displayRoute: 'direct' },
+      C5b_tab_new: { relayWsDown: 0, relayWsUp: 0, directWsDown: 0, directWsUp: 0, rtcDown: 0, rtcUp: 0, route: 'missing' },
+      C5c_tab_close: { relayWsDown: 300, relayWsUp: 100, directWsDown: 0, directWsUp: 0, rtcDown: 10_000, rtcUp: 500, mirrorRoute: 'relay', displayRoute: 'direct' },
     },
   }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444', expectedCarrier: 'direct' });
-  assert.equal(perCellSwitch.carrier, 'mixed');
-  assert.equal(perCellSwitch.carrier_switch, true);
-  assert.deepEqual(perCellSwitch.cell_carrier_switches, ['C5c_tab_close']);
+  assert.equal(perCellSwitch.carrier, 'direct', 'run carrier stays direct when only isolated cells failed route checks');
+  assert.deepEqual(perCellSwitch.cell_carrier_switches.sort(), ['C5b_tab_new', 'C5c_tab_close']);
 
-  const invalidatedCell = compareCell(tabClose, [[100, 110, 120]], [[350, 360, 390]], {
+  const runCheck = {
     expectedRuns: 1,
     minPairedRuns: 1,
     expectedTrialsPerRun: 3,
-    charioxRuns: [{ exitCode: 0, status: 'OK', carrier: 'direct', cellCarrierSwitches: ['C5c_tab_close'] }],
+    charioxRuns: [{ exitCode: 0, status: 'OK', carrier: perCellSwitch.carrier, cellCarrierSwitches: perCellSwitch.cell_carrier_switches }],
     selkiesRuns: [{ exitCode: 0, status: 'OK' }],
     expectedCarrier: 'direct',
-  });
-  assert.equal(invalidatedCell.status, 'INCOMPLETE');
-  assert.match(invalidatedCell.incomplete_reasons.join(','), /cell_carrier_switch=C5c_tab_close/);
+  };
+  const invalidatedClose = compareCell(tabClose, [[100, 110, 120]], [[350, 360, 390]], runCheck);
+  assert.equal(invalidatedClose.status, 'INCOMPLETE');
+  assert.match(invalidatedClose.incomplete_reasons.join(','), /cell_carrier_switch=C5c_tab_close/);
+
+  const tabNew = CELL_SPECS.find(c => c.id === 'C5b_tab_new');
+  const invalidatedMissing = compareCell(tabNew, [[100, 110, 120]], [[350, 360, 390]], runCheck);
+  assert.equal(invalidatedMissing.status, 'INCOMPLETE');
+  assert.match(invalidatedMissing.incomplete_reasons.join(','), /cell_carrier_switch=C5b_tab_new/);
+
+  const c1Click = CELL_SPECS.find(c => c.id === 'C1_click');
+  const cleanNeighbor = compareCell(c1Click, [[100, 110, 120]], [[350, 360, 390]], runCheck);
+  assert.equal(cleanNeighbor.status, 'PASS', 'clean neighboring cell keeps its verdict');
 });
 
-test('evaluateResizeSample rejects local paint changes that fire before remote reflow completes', () => {
-  assert.equal(evaluateResizeSample({ latency_ms: 25 }, { confirmed: true, ms: 420 }), null);
+test('isMirrorPageSettled requires exact destination URL and nonempty matching mirror document', () => {
+  const targetUrl = 'https://en.wikipedia.org/wiki/Web_browser';
+  assert.equal(isMirrorPageSettled({
+    mode: 'mirror',
+    url: 'https://en.wikipedia.org/wiki/Application_software',
+    docId: 'doc-old',
+    mirrorDocument: 'doc-old',
+    mirrorSequence: '12',
+    hasBody: true,
+  }, targetUrl, true), false, 'previous page on the same host must not satisfy target URL');
+
+  assert.equal(isMirrorPageSettled({
+    mode: 'mirror',
+    url: targetUrl,
+    docId: '',
+    mirrorDocument: '',
+    mirrorSequence: '12',
+    hasBody: true,
+  }, targetUrl, true), false, 'absent surface document must not match');
+
+  assert.equal(isMirrorPageSettled({
+    mode: 'mirror',
+    url: targetUrl,
+    docId: 'doc-new',
+    mirrorDocument: 'doc-old',
+    mirrorSequence: '12',
+    hasBody: true,
+  }, targetUrl, true), false, 'mismatched iframe mirrorDocument must not match');
+
+  assert.equal(isMirrorPageSettled({
+    mode: 'mirror',
+    url: `${targetUrl}#History`,
+    docId: 'doc-new',
+    mirrorDocument: 'doc-new',
+    mirrorSequence: '14',
+    hasBody: true,
+  }, targetUrl, true), true, 'exact URL with nonempty matching mirrorDocument settles cleanly');
+});
+
+test('evaluateResizeSample requires confirmed target reflow without rejecting valid paints before async poll', () => {
   assert.equal(evaluateResizeSample({ latency_ms: 410 }, { confirmed: false, ms: null }), null);
   assert.equal(evaluateResizeSample({ latency_ms: null }, { confirmed: true, ms: 420 }), null);
+  assert.equal(evaluateResizeSample({ latency_ms: 25, matched_target: false }, { confirmed: true, ms: 420 }), null);
+  assert.equal(evaluateResizeSample({ latency_ms: 340, matched_target: true }, { confirmed: true, ms: 420 }), 340);
   assert.equal(evaluateResizeSample({ latency_ms: 460 }, { confirmed: true, ms: 420 }), 460);
-  assert.equal(evaluateResizeSample({ latency_ms: 395 }, { confirmed: true, ms: 420 }), 420);
 });

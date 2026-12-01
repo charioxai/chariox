@@ -288,44 +288,59 @@ try {
   async function runResizeCell(label) {
     console.error(`[sk] ${label}`);
     const samples = [];
+    const waitSourceWidth = async (wantW, prevW = null, timeoutMs = 8000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const curW = await cdpEval('window.innerWidth').catch(() => null);
+        if (Number.isFinite(curW)
+          && Math.abs(curW - wantW) <= 160
+          && (prevW === null || Math.abs(curW - prevW) > 100)) {
+          return curW;
+        }
+        await page.waitForTimeout(25);
+      }
+      return null;
+    };
     try {
       await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
       await page.waitForTimeout(2000);
       await dismissWikiBanner();
+      const largeW = await waitSourceWidth(viewportW);
       await page.waitForTimeout(800);
       const baseSurf = await surface().boundingBox();
       const roi = { x: Math.round(baseSurf.x + 260), y: Math.round(baseSurf.y + 140), width: 320, height: 160 };
       const c9LargeTarget = await captureTarget(roi, 'target-selkies-c9-large.png');
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.waitForTimeout(1500);
+      const smallW = await waitSourceWidth(1440, largeW);
+      if (!largeW || !smallW || Math.abs(largeW - smallW) <= 100) {
+        throw new Error(`C9 distinct target sizes not confirmed (largeW=${largeW} smallW=${smallW})`);
+      }
+      await page.waitForTimeout(1000);
       const c9SmallTarget = await captureTarget(roi, 'target-selkies-c9-small.png');
       await page.setViewportSize({ width: viewportW, height: viewportH });
-      await page.waitForTimeout(1500);
+      await waitSourceWidth(viewportW, smallW);
+      await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
         const small = i % 2 === 0;
         const w = small ? 1440 : viewportW;
         const h = small ? 900 : viewportH;
+        const expectedW = small ? smallW : largeW;
         const beforeW = await cdpEval('window.innerWidth').catch(() => null);
         await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
-        await page.setViewportSize({ width: w, height: h });
-        // Poll source Chrome reflow concurrently with pixel collection and record its independent timestamp.
+        // Arm source reflow observation concurrently with pixel collection and viewport resize.
         const reflowPromise = (async () => {
-          const deadline = Date.now() + 8000;
-          while (beforeW && Date.now() < deadline) {
-            const curW = await cdpEval('window.innerWidth').catch(() => null);
-            if (curW && Math.abs(curW - beforeW) > 100) {
-              return { confirmed: true, ms: (performance.timeOrigin + performance.now()) - t0 };
-            }
-            await page.waitForTimeout(20);
-          }
-          return { confirmed: false, ms: null };
+          const curW = await waitSourceWidth(expectedW, beforeW, 8000);
+          return curW !== null
+            ? { confirmed: true, width: curW, ms: (performance.timeOrigin + performance.now()) - t0 }
+            : { confirmed: false, width: null, ms: null };
         })();
+        await page.setViewportSize({ width: w, height: h });
         const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
         const sample = evaluateResizeSample(res, reflow);
         if (sample !== null) samples.push(sample);
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} reflowMs=${reflow.ms?.toFixed?.(1) ?? 'null'} latency=${res.latency_ms ?? 'null'}`);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} width=${reflow.width ?? 'null'} latency=${res.latency_ms ?? 'null'}`);
         await page.waitForTimeout(1200);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });

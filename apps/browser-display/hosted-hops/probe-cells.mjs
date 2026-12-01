@@ -95,12 +95,25 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
   const cellCarriers = metrics.cellCarriers && typeof metrics.cellCarriers === 'object' ? metrics.cellCarriers : null;
   if (cellCarriers) {
     for (const [cellId, delta] of Object.entries(cellCarriers)) {
-      if (!delta || typeof delta !== 'object') continue;
+      if (!delta || typeof delta !== 'object') {
+        cellSwitches.add(cellId);
+        continue;
+      }
       const cRelay = Number(delta.relayWsDown ?? 0) + Number(delta.relayWsUp ?? 0);
       const cDirect = Number(delta.rtcDown ?? 0) + Number(delta.rtcUp ?? 0) + Number(delta.directWsDown ?? 0) + Number(delta.directWsUp ?? 0);
+      const routes = [delta.route, delta.mirrorRoute, delta.displayRoute].filter(Boolean);
+      const explicitMissing = routes.some(r => r === 'missing' || r === 'unknown');
+      const explicitWrong = Boolean(expectedCarrier && routes.some(r => r !== expectedCarrier));
+      const explicitMixed = routes.includes('mixed') || (routes.includes('direct') && routes.includes('relay'));
+      // On cells that declare explicit selected mirror/display routes, enforce exact route match (even for small operations).
+      // Fallback byte check catches substantive wrong-carrier bytes when explicit route metadata is absent.
       const cRelaySubstantive = cRelay > 2048;
       const cDirectSubstantive = cDirect > 512;
-      if ((cRelaySubstantive && cDirectSubstantive)
+      const missingEvidence = explicitMissing || (!routes.length && cRelay === 0 && cDirect === 0 && delta.localOnly !== true);
+      if (missingEvidence
+        || explicitWrong
+        || explicitMixed
+        || (cRelaySubstantive && cDirectSubstantive)
         || (expectedCarrier === 'direct' && cRelaySubstantive)
         || (expectedCarrier === 'relay' && cDirectSubstantive)) {
         cellSwitches.add(cellId);
@@ -108,7 +121,9 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
     }
   }
 
-  let carrierSwitch = cellSwitches.size > 0;
+  // Whole-run carrier switch reflects run-wide measured traffic; cell-local route failures stay scoped
+  // to cell_carrier_switches so clean neighboring cells keep their verdicts.
+  let carrierSwitch = false;
   let usedRtcDirect = rtcOpen > 0 && rtcTotal > 0 && (!usedRelayWs || rtcTotal > relayWsTotal);
   let measuredMissingExpected = false;
   if (measured) {
@@ -183,11 +198,38 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
   };
 }
 
+function normalizeTargetUrl(raw) {
+  try {
+    const u = new URL(String(raw));
+    u.hash = '';
+    return u.href;
+  } catch {
+    return String(raw ?? '').trim();
+  }
+}
+
+export function isMirrorPageSettled(info, expectedTarget, preferMirror = true) {
+  if (!info || typeof info.url !== 'string' || !info.url) return false;
+  if (expectedTarget) {
+    const isFullUrl = /^https?:\/\//i.test(expectedTarget);
+    const urlMatches = isFullUrl
+      ? normalizeTargetUrl(info.url) === normalizeTargetUrl(expectedTarget)
+      : info.url.includes(expectedTarget);
+    if (!urlMatches) return false;
+  }
+  if (info.mode === 'mirror') {
+    const docId = typeof info.docId === 'string' && info.docId.trim() ? info.docId.trim() : null;
+    const mirrorDoc = typeof info.mirrorDocument === 'string' && info.mirrorDocument.trim() ? info.mirrorDocument.trim() : null;
+    return Boolean(info.hasBody && info.mirrorSequence && docId && mirrorDoc && mirrorDoc === docId);
+  }
+  if (info.mode === 'video' && !preferMirror) return true;
+  return false;
+}
+
 export function evaluateResizeSample(pixelResult, reflow) {
-  if (!reflow?.confirmed || !Number.isFinite(reflow.ms) || !Number.isFinite(pixelResult?.latency_ms)) return null;
-  // Reject local-only paint changes that fired before remote reflow actually completed.
-  if (pixelResult.latency_ms < reflow.ms - 50) return null;
-  return Math.max(pixelResult.latency_ms, reflow.ms);
+  if (!reflow?.confirmed || !Number.isFinite(pixelResult?.latency_ms)) return null;
+  if (pixelResult?.matched_target === false) return null;
+  return pixelResult.latency_ms;
 }
 
 export function percentile(values, p) {
