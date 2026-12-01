@@ -595,3 +595,35 @@ test("exec can interrupt a pending output reconnect without replaying admission"
   assert.ok(ops.includes("exec_cancel") && ops.includes("exec_close"))
   assert.equal(signals.listenerCount("SIGINT"), 0)
 })
+
+test("exec asks for no hold once its deadline has passed", { timeout: 5_000 }, async () => {
+  const warnings: string[] = []
+  const onWarning = (warning: Error) => { warnings.push(warning.name) }
+  process.on("warning", onWarning)
+  let reads = 0
+  let lists = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    if (op === "exec_list" && ++lists) return result({ result: "exec_listed", execs: [
+      { exec_id: "exec-1", state: { kind: "queued", wait: { reason: "memory", need_bytes: 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "true", command: ["true"], owner: { kind: "terminal", id: "t" } },
+    ] })
+    if (op === "exec_read") {
+      reads++
+      // Each read outlasts the whole 5 ms deadline.
+      await new Promise(resolve => setTimeout(resolve, 20))
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 3 ? null : { kind: "timed_out", timeout_ms: 5, exit: { kind: "not_started" } } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  try {
+    await assert.rejects(runExec({ ...options, timeoutSeconds: 0.005 }, send, { stdin: new PassThrough(), stdout: sink([]), stderr: sink([]) }),
+      (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out")
+    await new Promise(resolve => setImmediate(resolve))
+  } finally {
+    process.off("warning", onWarning)
+  }
+  // A lookup past the deadline gave Node a negative timer, which newer Node prints on the person's terminal.
+  assert.equal(lists, 0, "no hold is asked for after the deadline")
+  assert.deepEqual(warnings, [])
+})

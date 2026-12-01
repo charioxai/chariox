@@ -201,7 +201,10 @@ export async function runExec(options: ExecOptions, send: SendRequest, io: ExecI
     let noticing: Promise<void> | undefined
     let noticeFailure: unknown
     const lookUpHold = async () => {
-      const listed = await recoveryRead(request({ operation: "exec_list" }), commandDeadline - Date.now(), undefined, stopOutput.signal).catch(() => undefined)
+      // Past the deadline the last hold seen is the one the timeout names.
+      const remaining = commandDeadline - Date.now()
+      if (remaining <= 0) return
+      const listed = await recoveryRead(request({ operation: "exec_list" }), remaining, undefined, stopOutput.signal).catch(() => undefined)
       if (listed?.result !== "exec_listed") return
       const state = listed.execs.find(exec => exec.exec_id === execId)?.state
       if (!state || started) return
