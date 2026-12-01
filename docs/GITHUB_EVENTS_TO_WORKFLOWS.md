@@ -102,10 +102,16 @@ with that expanded absolute path (the TUI does not expand shell variables such a
 /app dev "/absolute/path/to/github-app-build"
 ```
 
-For a **remote** TUI, either compile the WASM component into the staged bundle first before
-running `/app dev`:
+For a **remote** TUI, either compile the WASM component into the staged bundle first on the
+client machine — after completing the client-side SDK build setup in
+[App SDK build prerequisites](../packages/app-sdk-tools/README.md) (installing the workspace/SDK
+dependencies including `esbuild` and exporting `CHARIOX_APP_TOOLCHAIN`,
+`CHARIOX_APP_COMPONENT_CHECK`, and `TMPDIR` in that shell) — before running `/app dev`:
 
 ```sh
+pnpm --dir /path/to/chariox install --frozen-lockfile
+# Also export CHARIOX_APP_TOOLCHAIN, CHARIOX_APP_COMPONENT_CHECK, and TMPDIR
+# per packages/app-sdk-tools/README.md before running build-js.mjs.
 mkdir -p /absolute/path/to/github-app-build/bundle/runtime
 node /path/to/chariox/packages/app-sdk-tools/build-js.mjs \
   /absolute/path/to/github-app-build/app.ts \
