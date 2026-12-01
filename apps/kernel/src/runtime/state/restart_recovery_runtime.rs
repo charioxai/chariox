@@ -1513,6 +1513,23 @@ impl KernelRuntimeState {
             .recover_local_prompt_provider(session_id, agent_id, prompt)
             .await?;
         let dispatch = restart_recovery_dispatch(session_id, agent_id, provider_run_id, prompt);
+        // A leased turn held for worker capacity before a hot reload waits in its place
+        // again, with the steers it took, instead of starting now.
+        let (session, agent, prompt_id, run) = (
+            dispatch.session_id.clone(),
+            dispatch.agent_id.clone(),
+            dispatch.prompt_id.clone(),
+            dispatch.provider_run_id.clone(),
+        );
+        if self
+            .with_app_side_effect(move |app| {
+                crate::app::RemoteLeaseRuntime::new(app)
+                    .resume_held_turn_after_restart(&session, &agent, &prompt_id, &run)
+            })
+            .await
+        {
+            return Ok(());
+        }
         self.enqueue_prompt_dispatch(&dispatch).await
     }
 

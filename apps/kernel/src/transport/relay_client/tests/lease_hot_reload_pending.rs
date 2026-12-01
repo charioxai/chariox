@@ -7,6 +7,7 @@ use super::support::*;
 use crate::execution_lease::{LeasedAgent, RemoteWorkflowTurnContext};
 use crate::terminal::TerminalOutputKind;
 use crate::transport::relay_peer::{RelayPeerEvent, RemoteGitTurnContext};
+use std::time::Instant;
 
 fn worker_config(remote_lease_capacity: Option<usize>) -> DaemonConfig {
     let mut config = DaemonConfig::for_tests();
@@ -244,6 +245,97 @@ fn a_remote_workflow_turn_sends_its_output_home_after_the_hot_reload() {
         assert_eq!(
             after, before,
             "the workflow output takes the same way home after the hot reload as before it"
+        );
+    });
+}
+
+#[test]
+fn a_steer_accepted_for_a_held_turn_is_delivered_once_after_the_hot_reload() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-held-steer", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let config = worker_config(Some(1));
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let first = leased_agent(&mut app, "agent-first");
+        let second = leased_agent(&mut app, "agent-second");
+        submit(&mut app, &first, "first turn\n", "home-prompt-first", None);
+        let held_run = submit(
+            &mut app,
+            &second,
+            "held remote prompt\n",
+            "home-prompt-second",
+            None,
+        );
+        assert!(RemoteLeaseRuntime::new(&mut app).leased_turn_is_waiting_for_capacity(&second.id));
+        let (_, steer_dispatch) = RemoteLeaseRuntime::new(&mut app)
+            .prepare_leased_prompt_steer(
+                &second.id,
+                "steer-1",
+                "home-prompt-second",
+                "more context",
+                "",
+                Vec::new(),
+            )
+            .expect("the worker accepts the steer for the held turn");
+        assert!(
+            steer_dispatch.is_none(),
+            "the steer rides with the held turn"
+        );
+
+        // The held turn's provider process goes on across the swap; the running one's does not,
+        // so its turn ends and a slot opens.
+        let swap = stop_for_hot_reload(&mut app, std::slice::from_ref(&held_run));
+        drop(app);
+        let app = Arc::new(Mutex::new(next_program(&config, swap)));
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::clone(&app),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        );
+        let _recovery = router.runtime_state().spawn_durable_restart_recovery();
+
+        // The home drains the held turn as it always does; its provider echoes what it gets.
+        let mut output = String::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut settle_until = None;
+        loop {
+            {
+                let mut app = app.lock().await;
+                let run = app
+                    .providers
+                    .get_run_for_agent(&second.backing_session_id, &second.backing_agent_id)
+                    .map(|run| run.id().to_string());
+                if let Some(run) = run {
+                    if let Ok(Some((_, event))) = RemoteLeaseRuntime::new(&mut app)
+                        .drain_leased_runtime_projection(&second.id, &run, true)
+                    {
+                        output.extend(provider_output(event));
+                    }
+                }
+            }
+            if settle_until.is_none() && output.contains("held remote prompt") {
+                settle_until = Some(Instant::now() + Duration::from_millis(500));
+            }
+            if settle_until.is_some_and(|until| Instant::now() >= until)
+                || Instant::now() >= deadline
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        crate::hot_reload::forget_unclaimed_run_for_test(&held_run);
+        app.lock()
+            .await
+            .teardown_provider_processes(Some("managed-dev-stub"), true)
+            .expect("clean the fixture's provider processes");
+        let prompts = output.matches("held remote prompt").count();
+        assert!(
+            prompts > 0,
+            "the held turn starts after the hot reload: {output:?}"
+        );
+        assert_eq!(
+            output.matches("more context").count(),
+            prompts,
+            "the steer accepted before the hot reload is delivered once, with its turn: {output:?}"
         );
     });
 }

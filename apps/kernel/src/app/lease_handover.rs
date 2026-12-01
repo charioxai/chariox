@@ -24,6 +24,8 @@ pub(crate) struct LeaseHandover {
     // The agent's active and queued remote workflow turns by worker prompt: a provider that goes
     // on across the swap keeps its run id, and its workflow tools reach the home through these.
     workflow_turns: BTreeMap<String, LeasedWorkflowTurnBinding>,
+    // Its turn held for worker capacity, with the steers it took, at its place in the queue.
+    held_turns: Vec<(usize, super::remote_lease::LeasedTurnWaitingForCapacity)>,
 }
 
 impl DaemonApp {
@@ -58,6 +60,13 @@ impl DaemonApp {
                         .filter(|(_, binding)| binding.leased_agent_id == leased_agent.id)
                         .map(|(key, binding)| (key.clone(), binding.clone()))
                         .collect(),
+                    held_turns: self
+                        .leased_turns_waiting_for_capacity
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, held)| held.leased_agent_id() == leased_agent.id)
+                        .map(|(position, held)| (position, held.for_hot_reload()))
+                        .collect(),
                 })
             })
             .collect()
@@ -66,22 +75,31 @@ impl DaemonApp {
     /// Takes back the leased agents the previous program handed over. One that does not belong
     /// to this worker is left out with its reason: the home leases its agent again.
     pub(super) fn restore_handed_over_leases(&mut self) {
+        let mut held_turns = Vec::new();
         for handover in crate::hot_reload::take_leases() {
             let leased_agent_id = handover.leased_agent.id.clone();
-            if let Err(error) = self.restore_handed_over_lease(handover) {
-                crate::logging::error_with_fields(
+            match self.restore_handed_over_lease(handover) {
+                Ok(held) => held_turns.extend(held),
+                Err(error) => crate::logging::error_with_fields(
                     "hot_reload",
                     "a handed-over leased agent could not be restored; its home leases it again",
                     serde_json::json!({
                         "leased_agent_id": leased_agent_id,
                         "error": error.to_string(),
                     }),
-                );
+                ),
             }
         }
+        // Admission order across the leased agents, as the previous program held them.
+        held_turns.sort_by_key(|(position, _)| *position);
+        self.leased_turns_waiting_for_capacity
+            .extend(held_turns.into_iter().map(|(_, held)| held));
     }
 
-    fn restore_handed_over_lease(&mut self, handover: LeaseHandover) -> Result<(), DaemonError> {
+    fn restore_handed_over_lease(
+        &mut self,
+        handover: LeaseHandover,
+    ) -> Result<Vec<(usize, super::remote_lease::LeasedTurnWaitingForCapacity)>, DaemonError> {
         let LeaseHandover {
             lease,
             leased_agent,
@@ -92,6 +110,7 @@ impl DaemonApp {
             agent_caller,
             projection_delivery,
             workflow_turns,
+            held_turns,
         } = handover;
         if lease.worker_kernel_id != self.config.daemon_id
             || leased_agent.lease_id != lease.id
@@ -103,11 +122,14 @@ impl DaemonApp {
             || workflow_turns
                 .values()
                 .any(|binding| binding.leased_agent_id != leased_agent.id)
+            || held_turns
+                .iter()
+                .any(|(_, held)| held.leased_agent_id() != leased_agent.id)
         {
             return Err(DaemonError::LocalTransport {
                 operation: "restore handed-over leased agent",
                 message:
-                    "the handed-over lease does not match its leased agent, backing Room, agent and workflow turns"
+                    "the handed-over lease does not match its leased agent, backing Room, agent and turns"
                         .into(),
             });
         }
@@ -134,6 +156,6 @@ impl DaemonApp {
         self.execution_leases.insert(lease.id.clone(), lease);
         self.leased_agents
             .insert(leased_agent.id.clone(), leased_agent);
-        Ok(())
+        Ok(held_turns)
     }
 }
