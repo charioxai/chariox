@@ -33,6 +33,9 @@ export function nativeRefusalReason(error,helperStage){
 const PAINT_HOLD_MS=1000;
 // Sparse: Chrome's pre-paint frame is one colour everywhere; any painted document differs within a few hundred pixels.
 function oneColour(pixels){const step=4*61;for(let n=step;n<pixels.length;n+=step)if(pixels[n]!==pixels[0]||pixels[n+1]!==pixels[1]||pixels[n+2]!==pixels[2])return false;return true;}
+// Sparse RGB fingerprint (~1000 points) to detect an already-painted BFCache/fast navigation on Frame #1 while ignoring small focus-ring changes.
+function sparseSample(pixels){if(!pixels?.length)return null;const pts=Math.max(1,Math.floor(pixels.length/4)),stride=Math.max(1,Math.floor(pts/1024)),out=new Uint8Array(Math.ceil(pts/stride)*3);let j=0;for(let p=0;p<pts;p+=stride){const o=p*4;out[j++]=pixels[o];out[j++]=pixels[o+1];out[j++]=pixels[o+2];}return {stride,data:out,len:pixels.length};}
+function sparseChanged(sample,pixels){if(!sample||!pixels||sample.len!==pixels.length)return false;const {stride,data}=sample,pts=Math.floor(pixels.length/4);let diff=0,total=0,j=0;for(let p=0;p<pts;p+=stride){const o=p*4;total++;if(Math.abs(pixels[o]-data[j])>12||Math.abs(pixels[o+1]-data[j+1])>12||Math.abs(pixels[o+2]-data[j+2])>12)diff++;j+=3;}return total>0&&diff*20>=total;}
 // Pixels inside protected regions of the reference capture (null: none).
 const STATUS_BAND_DIP=26;
 // MP-08/MP-10: Chromium's link-status bubble (browser UI under a parked
@@ -120,8 +123,9 @@ export class LinuxCapture {
  // that paint (bounded): the new document's key then shows the new document.
  followDocument(documentId){
   this.tab={...this.tab,document_id:documentId};
-  clearTimeout(this.paintHold?.timer);
-  const hold={document:documentId,at:performance.timeOrigin+performance.now()};hold.timer=setTimeout(()=>this.endPaintHold(hold),PAINT_HOLD_MS);hold.timer.unref?.();this.paintHold=hold;
+  const prevSample=sparseSample(this.latest?.raw?.pixels);
+  clearTimeout(this.paintHold?.timer);clearTimeout(this.paintHold?.recheck);
+  const hold={document:documentId,at:performance.timeOrigin+performance.now(),prevSample};hold.timer=setTimeout(()=>this.endPaintHold(hold),PAINT_HOLD_MS);hold.timer.unref?.();this.paintHold=hold;
   this.retireFrames();
   this.timing('native_followed frame_navigated',performance.timeOrigin+performance.now());
   for(const fn of this.followers)fn(documentId);
@@ -129,18 +133,28 @@ export class LinuxCapture {
  onDocument(fn){this.followers.add(fn);return()=>this.followers.delete(fn);}
  endPaintHold(hold){
   if(this.paintHold!==hold)return;
-  clearTimeout(hold.timer);this.paintHold=null;this.paintedAt=performance.timeOrigin+performance.now();
+  clearTimeout(hold.timer);clearTimeout(hold.recheck);this.paintHold=null;this.paintedAt=performance.timeOrigin+performance.now();
   this.timing('native_paint_hold_end',this.paintedAt);this.wake(true);
  }
  // The lifecycle paint reaches CDP 40-60 ms after Chrome shows it. The commit's own readback is what Chrome shows until
  // the new document paints (the old page, or white); a later readback that differs from it and is not one colour is
- // that paint. (The last readback before the commit is no baseline: an omnibox closing or a link's focus ring changes it.)
+ // that paint. If the first readback already differs substantially from the prior document (BFCache / fast commit),
+ // accept it immediately instead of waiting for another damage event or the hold timeout.
  painted(hold,raw){
   if(raw.captured_ms<hold.at)return false;
-  if(hold.before===undefined){hold.before=raw.signature;hold.beforeAt=raw.captured_ms;return false;}
+  if(hold.before===undefined){
+   if(hold.prevSample&&!oneColour(raw.pixels)&&sparseChanged(hold.prevSample,raw.pixels)){
+    clearTimeout(hold.timer);clearTimeout(hold.recheck);this.paintHold=null;this.paintedAt=raw.captured_ms;
+    this.timing('native_paint_hold_end pixels_immediate',performance.timeOrigin+performance.now());
+    return true;
+   }
+   hold.before=raw.signature;hold.beforeAt=raw.captured_ms;
+   hold.recheck=setTimeout(()=>{if(this.paintHold===hold)this.wake(true);},80);hold.recheck.unref?.();
+   return false;
+  }
   if(oneColour(raw.pixels))return false;
   if(raw.signature===hold.before&&raw.captured_ms-hold.beforeAt<80)return false;
-  clearTimeout(hold.timer);this.paintHold=null;this.paintedAt=raw.captured_ms;
+  clearTimeout(hold.timer);clearTimeout(hold.recheck);this.paintHold=null;this.paintedAt=raw.captured_ms;
   this.timing('native_paint_hold_end pixels',performance.timeOrigin+performance.now());
   return true;
  }
@@ -339,7 +353,7 @@ export class LinuxCapture {
   this.child.stdin.write(JSON.stringify(command)+'\n');return true;
  }
  sample(after=-1){return this.valid()&&this.attested&&this.latest?.serial>after?this.latest:null}
- fence(){this.nativeWorker?.retireState();this.closed=true;this.presentationResume?.();this.presentationResume=null;this.attested=false;this.regions?.retire();this.latest?.raw.release?.();this.pending?.release?.();this.latest=null;this.pending=null;this.listeners.clear();this.followers.clear();clearTimeout(this.paintHold?.timer);this.paintHold=null;if(!this.closing)this.closing=this.cleanup();this.closing.catch(()=>{})}
+ fence(){this.nativeWorker?.retireState();this.closed=true;this.presentationResume?.();this.presentationResume=null;this.attested=false;this.regions?.retire();this.latest?.raw.release?.();this.pending?.release?.();this.latest=null;this.pending=null;this.listeners.clear();this.followers.clear();clearTimeout(this.paintHold?.timer);clearTimeout(this.paintHold?.recheck);this.paintHold=null;if(!this.closing)this.closing=this.cleanup();this.closing.catch(()=>{})}
  pause(){} resume(){} // CDP exact reads do not mutate the native display.
  async close(){this.fence();return this.closing}
  async cleanup(){
