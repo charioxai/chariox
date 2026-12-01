@@ -146,7 +146,7 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_delegation_messages(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,prompt_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_reply_turns(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,started_by_request INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS agent_reply_turns_by_task ON agent_reply_turns(task_id);
-    CREATE TABLE IF NOT EXISTS agent_reply_turn_outcomes(sequence INTEGER PRIMARY KEY,success INTEGER NOT NULL,public_answer TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_reply_turn_outcomes(sequence INTEGER PRIMARY KEY,success INTEGER NOT NULL,public_answer TEXT NOT NULL,seen INTEGER NOT NULL,reread INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_held_turn_ends(task_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL,through_sequence INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_registrations(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_interrupted_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);

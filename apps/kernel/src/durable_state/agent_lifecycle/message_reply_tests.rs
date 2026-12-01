@@ -862,3 +862,52 @@ fn an_in_flight_steer_read_in_the_notification_turn_settles_with_that_turns_outc
         }
     }
 }
+
+/// Review 1856-1: the launching turn read an in-flight steer and answered the asker before its
+/// hold. The notification turn reads the request again and sends nothing: the asker gets the
+/// launching turn's answer, whether the accepted receipt comes before or after that turn ends.
+#[test]
+fn a_reread_without_a_reply_keeps_the_answer_the_held_turn_sent() {
+    for accepted_before_end in [true, false] {
+        let case = format!("accepted before end: {accepted_before_end}");
+        let f = Fixture::new();
+        let question = ask(&f);
+        f.apply(Operation::Attempt {
+            room: "room".into(),
+            agent: "peer".into(),
+            sequence: question.sequence,
+            prompt: "pt".into(),
+            target: Some("pt".into()),
+            run: None,
+            now: 2,
+            work: None,
+            through: 0,
+        });
+        read(&f, &question);
+        send_update(&f);
+        end_held_turn(&f);
+        read(&f, &question);
+        if accepted_before_end {
+            delivery_receipt(&f, &question, "accepted");
+        }
+        f.apply(Operation::Settle {
+            room: "room".into(),
+            agent: "peer".into(),
+            prompt: "pt".into(),
+            run: "peer-run".into(),
+            has_answer: true,
+            cancelled: false,
+            now: 6,
+        });
+        if !accepted_before_end {
+            delivery_receipt(&f, &question, "accepted");
+        }
+        let results = reply_results(&f, &question);
+        assert_eq!(results.len(), 1, "{case}: {results:?}");
+        assert_eq!(
+            results[0].payload["public_answer"],
+            serde_json::json!({"agent_id": "peer", "excerpt": "Yes, both, with geometry samples."}),
+            "{case}"
+        );
+    }
+}

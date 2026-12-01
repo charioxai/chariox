@@ -160,7 +160,8 @@ pub(super) fn forward_to_sender_room(
 /// Bind a request read during other work to that turn, so the turn's end
 /// settles it without exposing the turn's answer. A steer whose turn ended while its delivery was
 /// unresolved is read here by a later turn, which answers it in place of the outcome the ended
-/// turn left.
+/// turn left. An ended turn that had seen the request keeps its outcome for when the later turn
+/// sends the asker nothing.
 pub(super) fn read_in_turn(
     tx: &Transaction<'_>,
     room: &str,
@@ -188,7 +189,17 @@ pub(super) fn read_in_turn(
             params![sql_integer(sequence)?, task.task_id],
         )
         .map_err(sql)?;
-        forget_turn_outcome(tx, sql_integer(sequence)?)?;
+        let sequence = sql_integer(sequence)?;
+        tx.execute(
+            "DELETE FROM agent_reply_turn_outcomes WHERE sequence=?1 AND NOT seen",
+            [sequence],
+        )
+        .map_err(sql)?;
+        tx.execute(
+            "UPDATE agent_reply_turn_outcomes SET reread=1 WHERE sequence=?1",
+            [sequence],
+        )
+        .map_err(sql)?;
     }
     Ok(())
 }
@@ -253,7 +264,7 @@ pub(super) fn reconcile_event(tx: &Transaction<'_>, event: &InboxEvent) -> Resul
         (true, answer.map(|value| decode(&value)).transpose()?)
     } else {
         let (success, answer) =
-            read_turn_answer(tx, event, &task, prompt.as_deref(), turn_succeeded)?;
+            reader_turn_answer(tx, event, &task, prompt.as_deref(), turn_succeeded)?;
         (success, Some(answer))
     };
     settle_request(tx, event, crate::session::unix_epoch_ms(), success, answer)
@@ -283,8 +294,8 @@ pub(super) fn turn_ended(
     for (sequence, recipient) in requests {
         let sequence = u64::try_from(sequence).map_err(|_| error("corrupt reply sequence"))?;
         let event = get_event(tx, room, &recipient, sequence)?;
+        let (success, answer) = reader_turn_answer(tx, &event, task, Some(prompt), succeeded)?;
         if reached_recipient(tx, &event)? {
-            let (success, answer) = read_turn_answer(tx, &event, task, Some(prompt), succeeded)?;
             settle_request(
                 tx,
                 &event,
@@ -295,9 +306,10 @@ pub(super) fn turn_ended(
         } else if matches!(event.state.as_str(), "submitting" | "uncertain") {
             // The turn may have read a steer whose receipt is still on its way; the receipt
             // settles the request with this turn's outcome, since the parked task never ends.
-            let (success, answer) = read_turn_answer(tx, &event, task, Some(prompt), succeeded)?;
+            // Only a turn that read it again after an earlier outcome replaces that outcome.
             tx.execute(
-                "INSERT INTO agent_reply_turn_outcomes VALUES(?1,?2,?3) ON CONFLICT(sequence) DO NOTHING",
+                "INSERT INTO agent_reply_turn_outcomes SELECT ?1,?2,?3,EXISTS(SELECT 1 FROM agent_inbox_shown WHERE sequence=?1),0 WHERE true
+                 ON CONFLICT(sequence) DO UPDATE SET success=excluded.success,public_answer=excluded.public_answer,seen=excluded.seen,reread=0 WHERE reread",
                 params![sql_integer(sequence)?, success, encode(&answer)?],
             )
             .map_err(sql)?;
@@ -325,15 +337,24 @@ pub(super) fn held_turn_ended(
     Ok(())
 }
 
-/// The outcome the bound turn left for a request whose delivery was unresolved when it ended.
+/// The outcome the bound turn left for a request whose delivery was unresolved when it ended,
+/// unless a later turn has read the request since and settles it when it ends.
 fn ended_turn_outcome(
     tx: &Transaction<'_>,
     sequence: u64,
 ) -> Result<Option<(bool, serde_json::Value)>, DaemonError> {
+    turn_outcome(tx, sequence, false)
+}
+
+fn turn_outcome(
+    tx: &Transaction<'_>,
+    sequence: u64,
+    reread: bool,
+) -> Result<Option<(bool, serde_json::Value)>, DaemonError> {
     let outcome: Option<(bool, String)> = tx
         .query_row(
-            "SELECT success,public_answer FROM agent_reply_turn_outcomes WHERE sequence=?1",
-            [sql_integer(sequence)?],
+            "SELECT success,public_answer FROM agent_reply_turn_outcomes WHERE sequence=?1 AND reread=?2",
+            params![sql_integer(sequence)?, reread],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -363,6 +384,22 @@ fn reached_recipient(tx: &Transaction<'_>, event: &InboxEvent) -> Result<bool, D
         |row| row.get::<_, bool>(0),
     )
     .map_err(sql)
+}
+
+/// The outcome of a request read again by turn `prompt` of `task`: the message that turn sent the
+/// asker, else the outcome an earlier turn that had seen the request left, else this turn's own.
+fn reader_turn_answer(
+    tx: &Transaction<'_>,
+    event: &InboxEvent,
+    task: &str,
+    prompt: Option<&str>,
+    succeeded: bool,
+) -> Result<(bool, serde_json::Value), DaemonError> {
+    let answer = read_turn_answer(tx, event, task, prompt, succeeded)?;
+    if answer.0 {
+        return Ok(answer);
+    }
+    Ok(turn_outcome(tx, event.sequence, true)?.unwrap_or(answer))
 }
 
 /// The outcome of a request answered by turn `prompt` of `task`, a turn the request did not start.
