@@ -200,7 +200,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // reused within a document, below the frame key slot.
     const urlKeys = new Map(), usedKeys = new Set(); let snapshotted = false;
     let selectedDoc = null; // the document whose selection changed last
-    let newResources = [], pendingSheets = [], adoptedDirty = false, lastFormCheck = 0, formCursor = 0, lastStateCheck = 0, stateCursor = 0, lastHostCheck = 0, hostIterator = null, lastClosedCheck = 0, lastTileMeasure = performance.now(), pressedAt = -Infinity;
+    const tileMeasuredAt = new Map();
+    let newResources = [], pendingSheets = [], adoptedDirty = false, lastFormCheck = 0, formCursor = 0, lastStateCheck = 0, stateCursor = 0, lastHostCheck = 0, hostIterator = null, lastClosedCheck = 0, observerBornAt = performance.now(), pressedAt = -Infinity;
     const dirty = { children: new Set(), attrs: new Map(), text: new Set(), form: new Set(), state: new Set(), scroll: new Set(), replace: new Set(), sheets: new Set(), frames: new Set(), masks: new Set() };
     let waiters = [];
     const wake = () => { const list = waiters; waiters = []; for (const resolve of list) resolve(true); };
@@ -479,7 +480,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); shapes.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); shapes.delete(id); tileMeasuredAt.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -1265,21 +1266,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // records (a Vault-filled field toggling display, a canvas resized by CSS); a new display re-serializes.
       // Defer ordinary tile size reads during an urgent DOM echo so a root class/theme toggle does not
       // force a full-document synchronous layout in the kernel renderer before sending the echo; bound
-      // deferral to 500ms (and measure immediately if the tile's own attributes mutated) so continually
-      // dirty pages still update canvas/video geometry, and Vault masks always remain checked immediately.
+      // deferral to 500ms independently per tile (and measure immediately if that tile's own attributes
+      // mutated) so an active sibling cannot starve another tile's geometry update, while Vault masks
+      // always remain checked immediately.
       const tileNow = performance.now();
-      const deferTiles = urgent && tileNow - lastTileMeasure < 500;
-      let measuredTile = false;
       for (const id of shapes.keys()) {
         const node = nodes.get(id), kind = kindOf.get(id); if (!node?.isConnected) continue;
-        if (deferTiles && kind === 'tile' && !dirty.attrs.has(node)) continue;
-        if (kind === 'tile') measuredTile = true;
+        if (kind === 'tile') {
+          const lastMeasured = tileMeasuredAt.get(id) ?? observerBornAt;
+          if (urgent && !dirty.attrs.has(node) && tileNow - lastMeasured < 500) continue;
+          tileMeasuredAt.set(id, tileNow);
+        }
         const size = kind === 'tile' ? tileSize(node) : layoutSize(node), display = kind === 'mask' && node.nodeType === 1 ? getComputedStyle(node).display : null, last = shapes.get(id);
         if (last && display !== last.display) { const parent = nodes.get(parentOf.get(id)); replaceNode(node); if (parent) childList(parent, out, ops); continue; }
         if (last && (last.size[0] !== size[0] || last.size[1] !== size[1])) ops.push({ op: 'size', id, size });
         shapes.set(id, { size, display });
       }
-      if (measuredTile) lastTileMeasure = tileNow;
       // Bounded reconciliation, 2000 controls per check from a rotating cursor (every control is
       // eventually sampled); unchanged controls stay silent (formOp compares with the last sent state).
       const formNow = performance.now();

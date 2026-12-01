@@ -739,9 +739,9 @@ export class Mirror2 {
           await this.markClosedHosts(world, snap);
           const framesAt = timestamp();
           // Cross-origin frames: child DOM under the owner, or an opaque region.
-          const attached = await this.frames.attach(world, stream, snap.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
+          const frames = await this.frames.attach(world, stream, snap.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
           this.host.timing?.('mirror2_frames', framesAt);
-          return attached;
+          return frames;
         })();
         const [sheetOps, frames] = await Promise.all([sheetsDone, framesDone]);
         // A pruned sheet's full text follows on a quiet packet; a viewer that retains it gets it by reference now.
@@ -753,7 +753,7 @@ export class Mirror2 {
         if (typeof snap.title === 'string' && stream.title !== undefined && snap.title !== stream.title) this.host.stateSignal?.notify();
         stream.title = snap.title;
         this.opaque(snap.nodes, frames.opaque);
-        return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
+        return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
       }
       const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream);
       return processDelta(await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
@@ -769,18 +769,21 @@ export class Mirror2 {
         delta = this.merge(delta, await this.evaluate(world, holdContinuation ? `${world.ref}.drain(true)` : `${world.ref}.drain()`, false, undefined, true));
       }
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
-      const ops = [], resources = [...delta.resources];
+      const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream);
+      const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
       if (JSON.stringify(delta.scroll) !== stream.pageScroll) { stream.pageScroll = JSON.stringify(delta.scroll); stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream); }
       for (const op of delta.ops) {
         if (op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
         if (op.op === 'children') {
-          const frames = await this.frames.attach(world, stream, op.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
+          const frames = await this.frames.attach(world, stream, op.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab, 0, 1, holdBulk);
           this.opaque(op.nodes, frames.opaque);
-          ops.push({ ...op, nodes: [...op.nodes, ...frames.records] }, ...frames.ops); resources.push(...(frames.resources ?? []));
+          ops.push({ ...op, nodes: [...op.nodes, ...frames.records] }, ...frames.ops);
+          if (frames.sheetOps?.length) childSheets.push(...frames.sheetOps);
+          resources.push(...(frames.resources ?? []));
         } else ops.push(op);
       }
-      const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, !this.bulkReady(stream) || this.sheetsDue(stream));
-      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...children.ops]), childSheets: [...(delta.childSheets ?? []), ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
+      const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
+      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...children.ops]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
     let resources = [];
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
@@ -853,17 +856,19 @@ export class Mirror2 {
       else this.askWheelBackground(stream, world);
     }
     let sheets = [];
-    try { sheets = [...await this.sheetOps(world, source?.sheets), ...(source?.childSheets ?? [])]; } catch (error) {
+    try {
+      sheets = [...await this.sheetOps(world, source?.sheets), ...(source?.childSheets ?? [])];
+      // A pruned first-paint sheet's full text (and any bulk-held child stylesheets) follows without viewer input, once the page is quiet (or after 1 s).
+      if (!reset && !fallback) {
+        const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
+        stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
+        if (this.sheetsDue(stream) && (this.emptyDom(stream, source) || Date.now() - stream.deferredAt > 1000)) sheets.push(...await this.dueSheets(world, stream, replaced));
+        sheets = this.sheetsWithinBudget(stream, sheets);
+      }
+    } catch (error) {
       if (error?.mirrorReason !== 'css_incomplete') throw error;
-      fallback = error.mirrorReason; source = null; reset = true; resources = [];
+      fallback = error.mirrorReason; source = null; reset = true; resources = []; sheets = [];
       this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
-    }
-    // A pruned first-paint sheet's full text follows without viewer input, once the page is quiet (or after 1 s).
-    if (!reset && !fallback) {
-      const replaced = new Set([...source.ops ?? [], ...sheets].filter(op => op.op === 'css').map(op => op.id));
-      stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
-      if (this.sheetsDue(stream) && (this.emptyDom(stream, source) || Date.now() - stream.deferredAt > 1000)) sheets.push(...await this.dueSheets(world, stream, replaced));
-      sheets = this.sheetsWithinBudget(stream, sheets);
     }
     let tiles = [];
     // Protocol 1015: a page size the viewer has not been told yet travels in this delta; region stills were taken at the

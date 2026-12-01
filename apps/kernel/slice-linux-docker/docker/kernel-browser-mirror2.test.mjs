@@ -2270,7 +2270,7 @@ test('holdBulk bounds child frame drain and pending fonts while still delivering
   id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, document_id: 'D1', policy, fallback: null,
   header: {}, resources: new Map([['r1', { key: 'r1', kind: 'font', state: 'new', url: 'https://example.com/a.woff2' }]]),
   attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
-  tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], loadedCount: 1, inputAt: 0,
+  tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], deferredAt: 0, loadedCount: 1, inputAt: 0,
  };
  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
  const childHoldArgs = [];
@@ -2358,7 +2358,7 @@ test('actual MirrorFrames.drain holds child stylesheets while bulkSeq is unacked
   id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, document_id: 'D1', policy, fallback: null,
   header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
   frames: new Map([['n5', childEntry]]), frameSlots: new Map([[1, childEntry]]), frameSlot: 1,
-  tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], loadedCount: 1, inputAt: 0,
+  tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], deferredAt: 0, loadedCount: 1, inputAt: 0,
  };
  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
  mirror.frames.loaderId = async () => 'C1';
@@ -2402,4 +2402,141 @@ test('actual MirrorFrames.drain holds child stylesheets while bulkSeq is unacked
  const p3 = decode(await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: p2.sequence, wait_ms: 50 }, 'scope'));
  assert.equal(p3.ops.filter(op => op.op === 'css').length, 1);
  assert.equal(stream.deferredSheets.length, 0);
+});
+
+test('deferred child stylesheet css_incomplete converts to Mirror2 video fallback and preserves child queue', async () => {
+ const policy = { targets: [] };
+ const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.com/' };
+ const connection = { isOpen: () => true, send: async () => ({}) };
+ const world = { connection, sessionId: 'S', ref: 'parent', frame: { id: 'f0', loaderId: 'D1', url: tab.url }, cssFailed: false };
+ const childWorld = { connection, sessionId: 'S_child', ref: 'child', frame: { id: 'f1', loaderId: 'C1', url: 'https://child.example/' }, cssFailed: false };
+ const host = {
+  protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]),
+  tabs: new Map([['t', tab]]),
+  layoutRevisions: new Map(),
+  browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]), whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() {} }) },
+ };
+ const childEntry = { slot: 1, owner: 'n5', child: childWorld, loaderId: 'C1', hostSlot: 0, depth: 1, documentId: 'n1000000001', scroll: '[0,0]', fragment: null, focus: { focused: null, focus_visible: false, selection: null }, playing: false, pendingSheets: [{ id: 'n2', url: 'https://child.example/broken.css' }] };
+ const stream = {
+  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 2, bulkSeq: 2, document_id: 'D1', policy, fallback: null,
+  header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
+  frames: new Map([['n5', childEntry]]), frameSlots: new Map([[1, childEntry]]), frameSlot: 1,
+  tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], deferredAt: 0, loadedCount: 1, inputAt: 0,
+ };
+ const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+ mirror.frames.loaderId = async () => 'C1';
+ mirror.crossOriginSheet = async () => { throw Object.assign(new Error('css incomplete'), { mirrorReason: 'css_incomplete' }); };
+ mirror.syncScriptFonts = async () => {};
+ mirror.refreshFonts = async () => {};
+ mirror.askWheelBackground = () => {};
+ mirror.tiles = async () => [];
+ mirror.evaluate = async () => ({ ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1 });
+ const pkt = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 2, wait_ms: 50 }, 'scope');
+ assert.equal(pkt.fallback, 'css_incomplete', 'deferred child css_incomplete falls back to video cleanly');
+ assert.equal(childEntry.pendingSheets.length, 1, 'child pendingSheets is preserved when read fails');
+});
+
+test('child mount with holdBulk=true defers child stylesheets into entry.pendingSheets instead of out.ops', async () => {
+ const policy = { targets: [] };
+ const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.com/' };
+ const host = { protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]), tabs: new Map([['t', tab]]), layoutRevisions: new Map(), browser: {} };
+ const stream = { id: 's', scope: 'scope', tab_id: 't', frames: new Map(), frameSlots: new Map(), frameSlot: 0 };
+ const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+ const childWorld = { connection: {}, sessionId: 'S_c', ref: 'c', frame: { id: 'f1', url: 'https://child.example/' } };
+ mirror.frames.world = async () => childWorld;
+ mirror.frames.loaderId = async () => 'C1';
+ mirror.protectTargets = async () => {};
+ mirror.markClosedHosts = async () => false;
+ let sheetReads = 0;
+ mirror.frames.sheetOps = async () => { sheetReads++; return [{ op: 'css', id: 'n1000000002', css: 'body{}' }]; };
+ mirror.evaluate = async () => ({ nodes: [{ id: 'n1', parent: null, kind: 'document' }], ops: [], resources: [], sheets: [{ id: 'n2', url: 'https://child.example/big.css' }], scroll: [0, 0], focused: null, selection: null, fragment: null, media_playing: false });
+ const mounted = await mirror.frames.mount({}, 0, stream, 'n5', { id: 'f1', url: 'https://child.example/' }, policy, tab, 1, true);
+ assert.equal(sheetReads, 0, 'holdBulk=true defers child mount stylesheet reads');
+ assert.equal(mounted.ops.some(op => op.op === 'css'), false);
+ assert.equal(mounted.sheetOps.length, 0);
+ assert.equal(stream.frames.get('n5').pendingSheets.length, 1);
+});
+
+test('observer bounds tile deferral per tile so an active sibling tile cannot starve another tile geometry update', async () => {
+ const vm = await import('node:vm');
+ const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+ let now = 1000;
+ const observers = [];
+ const makeListeners = () => {
+  const map = new Map();
+  return {
+   addEventListener(type, fn) { (map.get(type) ?? map.set(type, []).get(type)).push(fn); },
+   removeEventListener() {},
+   dispatch(type, event) { for (const fn of map.get(type) ?? []) fn(event); },
+  };
+ };
+ const makeEl = (tag, { rect = { x: 0, y: 0, width: 100, height: 100, left: 0, top: 0, right: 100, bottom: 100 }, attrs = {} } = {}) => {
+  const el = {
+   nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml', isConnected: true,
+   childNodes: [], parentNode: null, ownerDocument: null, shadowRoot: null, value: '', type: attrs.type ?? '',
+   validity: { customError: false },
+   attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+   getAttribute(name) { return el.attributes.find(a => a.name === name)?.value ?? null; },
+   hasAttribute(name) { return el.attributes.some(a => a.name === name); },
+   getBoundingClientRect() { return { ...el._rect }; },
+   matches() { return false; },
+   _rect: { ...rect },
+  };
+  return el;
+ };
+ const html = makeEl('html'), body = makeEl('body');
+ const input = makeEl('input', { attrs: { type: 'text' } });
+ const tileA = makeEl('canvas', { rect: { x: 0, y: 0, width: 100, height: 100, left: 0, top: 0, right: 100, bottom: 100 } });
+ const tileB = makeEl('canvas', { rect: { x: 0, y: 120, width: 100, height: 100, left: 0, top: 120, right: 100, bottom: 220 } });
+ const docListeners = makeListeners();
+ const doc = {
+  nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 't',
+  documentElement: html, body, childNodes: [html], activeElement: body,
+  styleSheets: [], adoptedStyleSheets: [], location: { href: 'https://example.com/', hash: '' },
+  fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+  getElementsByTagName() { return []; },
+  getSelection() { return null; },
+  addEventListener: docListeners.addEventListener,
+  removeEventListener: docListeners.removeEventListener,
+  dispatch: docListeners.dispatch,
+ };
+ html.ownerDocument = body.ownerDocument = input.ownerDocument = tileA.ownerDocument = tileB.ownerDocument = doc;
+ html.parentNode = doc; html.childNodes = [body];
+ body.parentNode = html; body.childNodes = [input, tileA, tileB];
+ input.parentNode = tileA.parentNode = tileB.parentNode = body;
+ const win = {
+  document: doc, location: doc.location, scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800,
+  performance: { now: () => now, getEntriesByType: () => [] },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', content: 'none', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', fontStretch: '100%' }),
+  addEventListener() {}, removeEventListener() {},
+  MutationObserver: class { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} },
+  PerformanceObserver: class { observe() {} disconnect() {} },
+  AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+  setTimeout: () => 0, clearTimeout() {},
+ };
+ win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+ vm.runInNewContext(mirror2ObserverExpression(), win);
+ const obs = win.__charioxMirror2.get('s1');
+ const snap = obs.snapshot([]);
+ const idA = snap.nodes.find(n => n.tag === 'canvas' && n.size[0] === 100 && n.size[1] === 100)?.id;
+ const idB = snap.nodes.filter(n => n.tag === 'canvas')[1]?.id;
+ assert.ok(idA && idB && idA !== idB);
+
+ // Tile B changes size via CSS/layout (no direct attribute mutation on tile B).
+ tileB._rect.width = 240; tileB._rect.right = 240;
+
+ // Urgent keystroke + sibling tile A attribute mutation every 200ms across >500ms.
+ // A shared lastTileMeasure would reset on tile A and starve tile B indefinitely; per-tile
+ // tracking must measure tile B once >=500ms has elapsed since tile B was last measured.
+ let sawTileBSize = false;
+ for (let step = 1; step <= 3; step++) {
+  now += 200;
+  input.value = `v${step}`;
+  doc.dispatch('input', { target: input, composedPath: () => [input] });
+  observers[0].cb([{ type: 'attributes', target: tileA, attributeName: 'data-tick' }]);
+  const delta = obs.drain(false);
+  if (delta.ops.some(op => op.op === 'size' && op.id === idB && op.size[0] === 240)) sawTileBSize = true;
+ }
+ assert.equal(sawTileBSize, true, 'sibling tile A updates must not starve tile B geometry measurement past 500ms');
+ obs.dispose();
 });

@@ -92,14 +92,15 @@ export class MirrorFrames {
   // Attach every foreign frame named in this packet's records; others become
   // opaque regions. Returns rebased child snapshot records (document under owner).
   // Child snapshot with the frame's Vault fill targets protected by identity.
-  async snapshot(child, loaderId, policy, tab, slot, stream) {
+  async snapshot(child, loaderId, policy, tab, slot, stream, holdBulk = false) {
     child.documentId = loaderId;
     await this.mirror.protectTargets(child, tab, policy, `frame:${child.frame.id}:${loaderId}:`);
     const density = this.mirror.viewerDensity(stream);
     const snap = await this.mirror.evaluate(child, `${child.ref}.snapshot(${density ? `[],${JSON.stringify({ density })}` : ''})`, false, undefined, true);
     delete snap.full_pending; // a child frame sends its sheets whole
     await this.mirror.markClosedHosts(child, snap);
-    return { ...snap, sheetOps: await this.sheetOps(child, slot, snap.sheets) };
+    if (holdBulk) return { ...snap, sheetOps: [], deferredRawSheets: [...(snap.sheets ?? [])] };
+    return { ...snap, sheetOps: await this.sheetOps(child, slot, snap.sheets), deferredRawSheets: [] };
   }
   // Stylesheets the child's CSSOM cannot read: CDP reads them in the child's own
   // session; the CSS op is rebased into the frame slot like its records.
@@ -114,46 +115,46 @@ export class MirrorFrames {
   }
   // A child document mounted under its owner (an element of `host`, at slot `hostSlot`): its records, ops and resources in
   // viewer ids, with the cross-origin frames it hosts attached below it.
-  async mount(host, hostSlot, stream, owner, frame, policy, tab, depth) {
+  async mount(host, hostSlot, stream, owner, frame, policy, tab, depth, holdBulk = false) {
     // A src mutation can replace the mirror owner while Chrome keeps its frame.
     // Its observer belongs to this subscription: only the new owner may drain it.
     for (const previous of [...stream.frames.values()]) if (previous.child.frame.id === frame.id) this.forget(stream, previous);
     const slot = ++stream.frameSlot;
     const child = await this.world(host, frame, stream.id);
     const loaderId = await this.loaderId(child);
-    const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream);
-    const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, pendingSheets: [] };
+    const snap = await this.snapshot(child, loaderId, policy, tab, slot, stream, holdBulk);
+    const entry = { slot, owner, child, loaderId, hostSlot, depth, documentId: rebaseId(snap.nodes[0].id, slot), scroll: JSON.stringify(snap.scroll), fragment: snap.fragment ?? null, focus: rebaseFocus(snap, slot), playing: snap.media_playing === true, pendingSheets: [...(snap.deferredRawSheets ?? [])] };
     stream.frames.set(owner, entry); stream.frameSlots.set(slot, entry);
     const records = snap.nodes.map(r => rebaseRecord(r, slot));
     // The child's own fragment (its header) is its document record's (protocol 503).
     records[0] = { ...records[0], parent: owner, ...(entry.fragment ? { fragment: entry.fragment } : {}) };
-    const out = { records, ops: [], resources: snap.resources.map(d => ({ ...d, key: rebaseKey(d.key, slot), slot })) };
+    const out = { records, ops: [], sheetOps: [...snap.sheetOps], resources: snap.resources.map(d => ({ ...d, key: rebaseKey(d.key, slot), slot })) };
     if (snap.scroll[0] || snap.scroll[1]) out.ops.push({ op: 'scroll', id: records[0].id, scroll: snap.scroll });
-    out.ops.push(...(snap.ops ?? []).map(op => rebaseOp(op, slot)), ...snap.sheetOps);
-    await this.nest(stream, entry, out, records, policy, tab);
+    out.ops.push(...(snap.ops ?? []).map(op => rebaseOp(op, slot)));
+    await this.nest(stream, entry, out, records, policy, tab, holdBulk);
     return out;
   }
   // The frames a child's records announce: attached from the child's world, or opaque regions. A nested frame with no
   // area (a tracking pixel, an unfilled slot) stays opaque so it cannot use the stream's frame budget before a visible one.
-  async nest(stream, entry, out, records, policy, tab) {
+  async nest(stream, entry, out, records, policy, tab, holdBulk = false) {
     const foreign = records.filter(r => r.foreign), visible = foreign.filter(r => r.size?.[0] > 0 && r.size?.[1] > 0).map(r => r.id);
     const hidden = foreign.map(r => r.id).filter(id => !visible.includes(id));
-    const nested = await this.attach(entry.child, stream, visible, policy, tab, entry.slot, entry.depth + 1).catch(error => { this.failed('nest', error); return { records: [], ops: [], opaque: visible }; });
+    const nested = await this.attach(entry.child, stream, visible, policy, tab, entry.slot, entry.depth + 1, holdBulk).catch(error => { this.failed('nest', error); return { records: [], ops: [], sheetOps: [], opaque: visible }; });
     this.mirror.opaque(records, [...nested.opaque, ...hidden]);
-    out.records.push(...nested.records); out.ops.push(...nested.ops); out.resources.push(...(nested.resources ?? []));
+    out.records.push(...nested.records); out.ops.push(...nested.ops); if (nested.sheetOps?.length) (out.sheetOps ??= []).push(...nested.sheetOps); out.resources.push(...(nested.resources ?? []));
   }
   // Attach every foreign frame named in this packet's records (ids of `hostSlot`'s document); others become
   // opaque regions. Returns rebased child snapshot records (document under owner).
-  async attach(host, stream, foreignIds, policy, tab, hostSlot = 0, depth = 1) {
-    const out = { records: [], ops: [], opaque: [] };
+  async attach(host, stream, foreignIds, policy, tab, hostSlot = 0, depth = 1, holdBulk = false) {
+    const out = { records: [], ops: [], sheetOps: [], opaque: [] };
     if (!foreignIds.length) return out;
     const owners = depth > MAX_DEPTH ? new Map() : await this.owners(host);
     for (const id of foreignIds) {
       const frame = owners.get(hostSlot ? localId(id) : id);
       if (!frame || stream.frames.size >= MAX_FRAMES) { this.failed('unowned', `${owners.size} owners`); out.opaque.push(id); continue; }
       try {
-        const mounted = await this.mount(host, hostSlot, stream, id, frame, policy, tab, depth);
-        out.records.push(...mounted.records); out.ops.push(...mounted.ops); out.resources = [...(out.resources ?? []), ...mounted.resources];
+        const mounted = await this.mount(host, hostSlot, stream, id, frame, policy, tab, depth, holdBulk);
+        out.records.push(...mounted.records); out.ops.push(...mounted.ops); if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps); out.resources = [...(out.resources ?? []), ...mounted.resources];
       } catch (error) { this.failed('attach', error); out.opaque.push(id); }
     }
     return out;
@@ -174,8 +175,10 @@ export class MirrorFrames {
       if (!entry.pendingSheets?.length || remaining <= 0) continue;
       if (stream.frames.get(entry.owner) !== entry) { entry.pendingSheets.length = 0; continue; }
       if (await this.loaderId(entry.child).catch(() => null) !== entry.loaderId) { entry.pendingSheets.length = 0; continue; }
-      const pending = entry.pendingSheets.splice(0);
+      // Resolve before clearing entry.pendingSheets so an incomplete-sheet error never discards queued sheets.
+      const pending = [...entry.pendingSheets];
       const resolved = await this.sheetOps(entry.child, entry.slot, pending);
+      entry.pendingSheets.splice(0, pending.length);
       for (const op of resolved) {
         if (out.length && remaining <= 0) (stream.deferredSheets ??= []).push({ op: 'css', id: op.id, css: op.css });
         else { out.push(op); remaining -= op.css.length; }
@@ -205,9 +208,11 @@ export class MirrorFrames {
         // A frame the child added is attached from the child's world, like the page's own.
         for (const op of delta.ops) {
           if (op.op !== 'children') { ops.push(op); continue; }
-          const added = { records: op.nodes, ops: [], resources: [] };
-          await this.nest(stream, entry, added, op.nodes, policy, tab);
-          ops.push({ ...op, nodes: added.records }, ...added.ops); resources.push(...added.resources);
+          const added = { records: op.nodes, ops: [], sheetOps: [], resources: [] };
+          await this.nest(stream, entry, added, op.nodes, policy, tab, holdBulk);
+          ops.push({ ...op, nodes: added.records }, ...added.ops);
+          if (added.sheetOps.length) out.sheetOps.push(...added.sheetOps);
+          resources.push(...added.resources);
         }
         if (raw.sheets?.length) {
           const pending = (entry.pendingSheets ??= []);
@@ -216,9 +221,12 @@ export class MirrorFrames {
             if (idx >= 0) pending[idx] = sheet; else pending.push(sheet);
           }
         }
-        const resolvedSheets = !holdBulk && entry.pendingSheets?.length
-          ? await this.sheetOps(entry.child, entry.slot, entry.pendingSheets.splice(0))
-          : [];
+        let resolvedSheets = [];
+        if (!holdBulk && entry.pendingSheets?.length) {
+          const pending = [...entry.pendingSheets];
+          resolvedSheets = await this.sheetOps(entry.child, entry.slot, pending);
+          entry.pendingSheets.splice(0, pending.length);
+        }
         // Morphed child nodes (a new page node under a viewer id) are changed input targets too.
         out.ops.push(...ops); out.sheetOps.push(...resolvedSheets); out.changed.push(...delta.changed); out.resources.push(...resources);
         entry.focus = { focused: delta.focused, focus_visible: delta.focus_visible === true, selection: delta.selection };
@@ -232,8 +240,9 @@ export class MirrorFrames {
         try {
           const host = this.hostWorld(stream, entry); if (!host) continue;
           const frame = (await this.owners(host)).get(entry.hostSlot ? localId(owner) : owner); if (!frame) continue;
-          const mounted = await this.mount(host, entry.hostSlot, stream, owner, frame, policy, tab, entry.depth);
+          const mounted = await this.mount(host, entry.hostSlot, stream, owner, frame, policy, tab, entry.depth, holdBulk);
           out.ops.push({ op: 'children', id: owner, children: [mounted.records[0].id], nodes: mounted.records }, ...mounted.ops);
+          if (mounted.sheetOps?.length) out.sheetOps.push(...mounted.sheetOps);
           out.resources.push(...mounted.resources);
         } catch (error) { if (error?.mirrorReason === 'css_incomplete') throw error; }
       }
