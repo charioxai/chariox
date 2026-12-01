@@ -949,7 +949,9 @@ fn cancel_task(
         // accepted Stop is still a decision to stop: record it, or nothing that goes on with a
         // failed turn (a usage-limit resume) can tell the cancel from the failure.
         ExecutionState::Cancelled => {
-            if !t.cancelled_on_purpose() {
+            // The owner's Stop while the agent moves to a new parent ends that handover: the
+            // agent stays stopped, and the move's completion no longer lifts it.
+            if !t.cancelled_on_purpose() || (!by_agent && t.handing_over()) {
                 t.reason = if by_agent {
                     AGENT_CANCELLED_REASON
                 } else {
