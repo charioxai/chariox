@@ -26,39 +26,55 @@ impl PromptEnding {
 }
 
 impl KernelRuntimeOwnedState {
-    /// A cancelled workflow turn ends only once its step's stop is durable. Every path that takes
-    /// a Cancelling prompt off its agent asks here first; on an error the exact prompt stays
-    /// Cancelling with its claim, so whichever cancel path runs next writes the same stop.
-    pub(super) fn stop_workflow_step_before_ending_turn(
+    /// A workflow turn ends only once its step's outcome is durable. A person's Stop (a Cancelling
+    /// turn the kernel did not mark) stops the step. A failed delivery fails it with the
+    /// `delivery_failure` its caller ends the turn for. Every path that takes the turn off its
+    /// agent asks here first; on an error the exact prompt stays with its claim, so whichever
+    /// path runs next (a Stop, an abort, restart recovery) writes the same outcome.
+    pub(super) fn settle_workflow_step_before_ending_turn(
         &self,
         session_id: &str,
         agent_id: &str,
         expected_prompt_id: Option<&str>,
+        delivery_failure: Option<&str>,
     ) -> Result<(), DaemonError> {
         let session = self.session_store.get_session(session_id)?;
         let Some(prompt) = self
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent_id)
-            .filter(|prompt| {
-                prompt.status() == crate::session::PromptStatus::Cancelling
-                    && !prompt.cancelling_for_delivery_failure()
-                    && expected_prompt_id.is_none_or(|expected| prompt.id() == expected)
-            })
+            .filter(|prompt| expected_prompt_id.is_none_or(|expected| prompt.id() == expected))
         else {
             return Ok(());
         };
-        self.workflow_cancel_prompt(session_id, &prompt)
+        if prompt.status() == crate::session::PromptStatus::Cancelling
+            && !prompt.cancelling_for_delivery_failure()
+        {
+            return self.workflow_cancel_prompt(session_id, &prompt);
+        }
+        let Some(reason) = delivery_failure else {
+            return Ok(());
+        };
+        self.workflow_fail_provider_prompt_without_queue_advance(
+            session_id,
+            &prompt,
+            prompt.durable_delivery_provider_run_id(),
+            reason,
+        )
+        .map(|_| ())
     }
 
     /// Ends the exact turn of a failed delivery whose settlement could not be written, as that
     /// settlement would have, by the stored mark: a person's Stop ends it as cancelled once its
-    /// step's stop is written; otherwise it ends with the delivery's `failure`.
+    /// step's stop is written; otherwise it ends with the delivery's `failure` once its step
+    /// failed with `reason`.
     pub(super) fn end_failed_delivery_turn_only(
         &self,
         session_id: &str,
         agent_id: &str,
         failure: Option<crate::provider::TurnOutcome>,
+        reason: &str,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        self.settle_workflow_step_before_ending_turn(session_id, agent_id, None, Some(reason))?;
         let session = self.session_store.get_session(session_id)?;
         let stopped_by_person = self
             .prompt_state_owner
@@ -92,9 +108,9 @@ impl KernelRuntimeOwnedState {
         self.end_active_prompt_only_for_provider_run(session_id, agent_id, provider_run_id, None)
     }
 
-    /// Takes the active prompt whatever its status. With a `failure` the turn settles as failed
-    /// and keeps that reason; without one it settles as cancelled once a Cancelling workflow
-    /// turn's stop is durable.
+    /// Takes the active prompt whatever its status, once a Cancelling workflow turn's step
+    /// outcome is durable. With a `failure` the turn settles as failed and keeps that reason;
+    /// without one it settles as cancelled.
     pub(super) fn end_active_prompt_only_for_provider_run(
         &self,
         session_id: &str,
@@ -109,9 +125,7 @@ impl KernelRuntimeOwnedState {
                 agent_id: agent_id.to_string(),
             });
         }
-        if failure.is_none() {
-            self.stop_workflow_step_before_ending_turn(session_id, agent_id, None)?;
-        }
+        self.settle_workflow_step_before_ending_turn(session_id, agent_id, None, None)?;
         let session = self.session_store.get_session(session_id)?;
         let cancelled = self
             .prompt_state_owner
@@ -215,10 +229,11 @@ impl KernelRuntimeOwnedState {
             });
         }
         if !matches!(ending, PromptEnding::HandedOff) {
-            self.stop_workflow_step_before_ending_turn(
+            self.settle_workflow_step_before_ending_turn(
                 session_id,
                 agent_id,
                 Some(expected_prompt_id),
+                None,
             )?;
         }
         // MP-08/MP-10/MP-11: Resume must not observe an empty owner until the

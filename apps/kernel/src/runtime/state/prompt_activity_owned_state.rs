@@ -437,6 +437,7 @@ impl KernelRuntimeOwnedState {
                         &finished.session_id,
                         &finished.agent_id,
                         failure.clone(),
+                        &diagnostic,
                     ),
                     Ok(_) | Err(DaemonError::NoActivePrompt { .. })
                 ) {

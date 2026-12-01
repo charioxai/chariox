@@ -1361,11 +1361,75 @@ mod tests {
             "the refusal is not recorded as the owner's stop: {:?}",
             run.failure_events()
         );
+        assert_eq!(
+            recorded_settlement_status(&fixture, &agent_id, &prompt_id)
+                .await
+                .as_deref(),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+            "the refused turn keeps its failure, not a cancellation"
+        );
+        // Review P1 on #1849 (r10): the turn is removed only after its step's failure is written.
+        assert_refused_workflow_step_failed(
+            &fixture,
+            &agent_id,
+            "no rollout found for thread id stale-thread",
+        );
+    }
+
+    /// The kernel's failed-delivery mark is settled: the step failed with the refusal's reason,
+    /// its workspace claim is released and the turn is gone.
+    fn assert_refused_workflow_step_failed(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+        reason: &str,
+    ) {
+        let owned = &fixture.runtime.owned;
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_none(),
+            "the refused turn ends"
+        );
+        assert_eq!(
+            workflow_step_status(fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Failed),
+            "the refused step fails"
+        );
+        let run = session
+            .workflow_run(&fixture.workflow_run_id)
+            .expect("the workflow run remains");
+        assert!(
+            run.failure_events().iter().any(|event| {
+                event.kind() == crate::session::WorkflowFailureKind::ProviderFailure
+                    && event.message().contains(reason)
+            }),
+            "the step's failure names the refusal: {:?}",
+            run.failure_events()
+        );
+        assert!(
+            !owned.prompt_workspace_claims.contains(&fixture.claim_id),
+            "the failed step releases its workspace claim"
+        );
+    }
+
+    /// The status the turn's settlement event records, once the settlement is written.
+    async fn recorded_settlement_status(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<String> {
         let settlement = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(event) = owned
+                if let Some(event) = fixture
+                    .runtime
+                    .owned
                     .operational_history_store
-                    .load_prompt_settlement_event(&fixture.session_id, &agent_id, &prompt_id)
+                    .load_prompt_settlement_event(&fixture.session_id, agent_id, prompt_id)
                     .unwrap()
                 {
                     break event;
@@ -1375,14 +1439,11 @@ mod tests {
         })
         .await
         .expect("the turn's settlement is recorded");
-        assert_ne!(
-            settlement
-                .metadata
-                .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
-                .and_then(serde_json::Value::as_str),
-            Some(crate::git_observer::CompletedTurnSettlementStatus::Cancelled.as_str()),
-            "the refused turn keeps its failure, not a cancellation: {settlement:?}"
-        );
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
     }
 
     #[tokio::test]

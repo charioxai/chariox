@@ -1224,13 +1224,14 @@ impl KernelRuntimeState {
             } else {
                 None
             };
+            let shown_failure = crate::terminal::user_facing_dispatch_failure(&error);
             let (should_advance, released_claim) = match owned
                 .settle_failed_local_prompt_without_advance(
                     &dispatch.session_id,
                     &dispatch.agent_id,
                     &dispatch.prompt_id,
                     &dispatch.provider_run_id,
-                    &crate::terminal::user_facing_dispatch_failure(&error),
+                    &shown_failure,
                     failure.clone(),
                 ) {
                 Ok(Some(released_claim)) => (true, released_claim),
@@ -1253,6 +1254,7 @@ impl KernelRuntimeState {
                                 &dispatch.session_id,
                                 &dispatch.agent_id,
                                 failure.clone(),
+                                &shown_failure,
                             )
                             .is_ok();
                     let released_claim = if cancelled {

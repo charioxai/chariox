@@ -158,7 +158,12 @@ impl KernelRuntimeOwnedState {
         // blocks the step's task; the turn then ends cancelled below.
         let owner_cancelled_first = owner_cancelled_before_delivery_failure(&active_prompt);
         if owner_cancelled_first {
-            self.stop_workflow_step_before_ending_turn(session_id, agent_id, Some(prompt_id))?;
+            self.settle_workflow_step_before_ending_turn(
+                session_id,
+                agent_id,
+                Some(prompt_id),
+                None,
+            )?;
         }
         self.block_failed_prompt_task(
             session_id,
