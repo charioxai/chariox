@@ -100,14 +100,10 @@ impl ManagedAccountEndpoint {
             })();
             // A failed pin still witnessed what it found.
             if let Some(witnesses) = &self.witnesses {
-                match &self.exit_group {
-                    Some(exit_group) => exit_group.update(witnesses.witness()),
-                    None => {
-                        self.exit_group = Some(crate::runtime::provider_exit_groups::record(
-                            witnesses.witness(),
-                        ))
-                    }
-                }
+                let exit_group = self.exit_group.get_or_insert_with(|| {
+                    crate::runtime::provider_exit_groups::record(witnesses.witness())
+                });
+                exit_group.update(witnesses.witness(), &self.processes);
             }
             pinned.map_err(|error: std::io::Error| DaemonError::LocalTransport {
                 operation: "pin_account_helper",
@@ -806,6 +802,91 @@ mod tests {
             diagnostic.contains("ended 1 provider sessions"),
             "{diagnostic}"
         );
+    }
+
+    /// The deadline exit can come when the kernel is short of descriptors: it
+    /// still ends a wide provider session with a helper in another session, and
+    /// an account server's witnessed helper whose launcher was reaped.
+    #[test]
+    fn the_deadline_exit_short_of_descriptors_ends_helpers_in_other_sessions() {
+        const NAME: &str = "provider::account_endpoints::tests::the_deadline_exit_short_of_descriptors_ends_helpers_in_other_sessions";
+        // The wide session's leader, its helper and its children.
+        const WIDE: usize = 32;
+        let Some(pid_file) = crate::shutdown::deadline_exit_test::pid_file() else {
+            let (survivors, diagnostic) = crate::shutdown::deadline_exit_test::run(NAME, WIDE + 1);
+            assert!(
+                survivors.is_empty(),
+                "{survivors:?} outlived the deadline exit: {diagnostic}"
+            );
+            assert!(
+                diagnostic.contains("ended 2 provider sessions"),
+                "{diagnostic}"
+            );
+            return;
+        };
+        let in_own_session = |command: &mut std::process::Command| unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        };
+        let mut wide = std::process::Command::new("/bin/sh");
+        wide.args([
+            "-c",
+            "echo $$ >> \"$0\"; python3 -c 'import os, sys, time; os.setsid(); open(sys.argv[1], \"a\").write(str(os.getpid()) + \"\\n\"); time.sleep(301)' \"$0\" & for i in $(seq 30); do sh -c 'echo $$ >> \"$0\"; exec sleep 301' \"$0\" & done; exec sleep 301",
+        ])
+        .arg(&pid_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        in_own_session(&mut wide);
+        let wide = crate::process_spawn::spawn_command(wide).unwrap();
+        // As a Claude process is recorded at spawn: the leader alone.
+        let _wide_record = crate::runtime::provider_exit_groups::record(
+            crate::runtime::owned_process_signals::OwnedProcessSignals::for_session_child(&wide)
+                .unwrap()
+                .witness(),
+        );
+        crate::shutdown::deadline_exit_test::wait_for_providers(&pid_file, WIDE);
+        let mut launcher = std::process::Command::new("/bin/sh");
+        launcher
+            .args([
+                "-c",
+                crate::shutdown::deadline_exit_test::LAUNCHER_OF_A_HELPER,
+            ])
+            .arg(&pid_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        in_own_session(&mut launcher);
+        let mut child = crate::process_spawn::spawn_command(launcher).unwrap();
+        let mut exit_launcher = child.stdin.take().unwrap();
+        let mut endpoint = ManagedAccountEndpoint::new("unused".into(), child);
+        std::io::Write::write_all(&mut exit_launcher, b"start\n").unwrap();
+        crate::shutdown::deadline_exit_test::wait_for_providers(&pid_file, WIDE + 1);
+        endpoint.pin_processes().unwrap();
+        drop(exit_launcher);
+        endpoint.child.wait().unwrap();
+        // Leave the kernel a few descriptors only.
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur = limit.rlim_cur.min(256);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut files = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") {
+            files.push(file);
+        }
+        files.truncate(files.len() - 4);
+        crate::shutdown::deadline_exit_test::exit_at_the_deadline(&pid_file, WIDE + 1);
     }
 
     /// An account request queued behind another one reaches its launch only
