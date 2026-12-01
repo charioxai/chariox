@@ -8,14 +8,24 @@ struct LoaderTurn {
     _worktree: crate::test_support::TestWorktree,
 }
 
-/// The agent loads the kernel browser through its runtime tool in a running turn. With
-/// `turn_ended`, that turn has ended as a real settlement leaves it: the prompt is complete and
-/// the agent's task names the continuation it was promised. The kernel then stops before the
-/// continuation runs, and what it held in memory is gone.
+/// How far the loader turn got before the kernel stopped.
+#[derive(Clone, Copy, PartialEq)]
+enum StoppedAt {
+    /// The turn still runs.
+    TurnRunning,
+    /// Settlement bound the task to its continuation; the prompt is still active.
+    TaskBound,
+    /// The turn ended as a real settlement leaves it: prompt complete, task bound.
+    TurnEnded,
+}
+
+/// The agent loads the kernel browser through its runtime tool in a running turn, which ends
+/// as far as `stopped_at` says. The kernel then stops before the continuation runs, and what
+/// it held in memory is gone.
 async fn loader_turn_before_a_restart(
     name: &str,
     config: &crate::config::DaemonConfig,
-    turn_ended: bool,
+    stopped_at: StoppedAt,
 ) -> LoaderTurn {
     let worktree = crate::test_support::TestWorktree::new(name);
     let mut app = crate::test_support::bootstrap_authenticated_app(config.clone()).unwrap();
@@ -69,13 +79,30 @@ async fn loader_turn_before_a_restart(
         Arc::new(Mutex::new(app)),
         crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
     );
+    stop_after_the_loader_call(router, &run, &prompt, stopped_at).await;
+    LoaderTurn {
+        session_id: session.id().into(),
+        agent_id: agent.id().into(),
+        prompt_id: prompt.id().into(),
+        _worktree: worktree,
+    }
+}
+
+/// The agent's turn calls the loader, ends as far as `stopped_at` says, and the kernel stops.
+async fn stop_after_the_loader_call(
+    router: crate::runtime::router::CommandRouter,
+    run: &crate::provider::RuntimeProviderRun,
+    prompt: &crate::session::PromptQueueItem,
+    stopped_at: StoppedAt,
+) {
     let runtime = router.runtime_state();
+    let (session_id, agent_id) = (run.session_id(), prompt.target_agent_id());
     // The stopped kernel never got to run the continuation.
     let stopped_before_continuation = runtime
         .owned
         .pending_mcp_continuations
         .pollers
-        .claim(agent.id())
+        .claim(agent_id)
         .expect("no continuation runs for this agent yet");
     let loaded = router
         .dispatch_authenticated_runtime_tool_call(
@@ -86,51 +113,41 @@ async fn loader_turn_before_a_restart(
         .await
         .expect("the agent loads the kernel browser");
     assert_eq!(loaded.payload["effective"], "after_provider_reload");
-    if turn_ended {
+    if stopped_at != StoppedAt::TurnRunning {
         runtime
             .owned
-            .settle_agent_task_answered_by(
-                session.id(),
-                agent.id(),
-                &prompt,
-                run.id(),
-                run.id(),
-                false,
-            )
-            .unwrap();
-        runtime
-            .with_app_side_effect(|app| {
-                app.complete_active_prompt(session.id(), agent.id(), Some(run.id()))
-            })
-            .await
+            .settle_agent_task_answered_by(session_id, agent_id, prompt, run.id(), run.id(), false)
             .unwrap();
         let task = runtime
             .owned
             .durable_state_store
-            .agent_turn_task(session.id(), agent.id(), prompt.id())
+            .agent_turn_task(session_id, agent_id, prompt.id())
             .unwrap()
             .expect("the loader turn has a task");
+        let continuation = format!("task-catalog:{}", prompt.id());
         assert_eq!(
             task.pending_prompt_id.as_deref(),
-            Some(format!("task-catalog:{}", prompt.id()).as_str()),
+            Some(continuation.as_str()),
             "the task names the continuation it was promised: {task:?}"
         );
+        if stopped_at != StoppedAt::TaskBound {
+            runtime
+                .with_app_side_effect(|app| {
+                    app.complete_active_prompt(session_id, agent_id, Some(run.id()))
+                })
+                .await
+                .unwrap();
+        }
     }
     runtime
         .owned
         .pending_mcp_continuations
         .write()
-        .remove(agent.id());
+        .remove(agent_id);
     drop(stopped_before_continuation);
     runtime.shutdown_cleanup().await.unwrap();
     drop(runtime);
     drop(router);
-    LoaderTurn {
-        session_id: session.id().into(),
-        agent_id: agent.id().into(),
-        prompt_id: prompt.id().into(),
-        _worktree: worktree,
-    }
 }
 
 /// The restarted kernel, with the provider it starts for the agent.
@@ -172,7 +189,8 @@ async fn row664_a_restarted_kernel_lists_the_browser_tools_an_agent_loaded() {
     crate::test_support::isolated_env_test!();
     let _environment = crate::env_lock::lock();
     let config = room_agent_tools();
-    let turn = loader_turn_before_a_restart("row664-listing", &config, false).await;
+    let turn =
+        loader_turn_before_a_restart("row664-listing", &config, StoppedAt::TurnRunning).await;
     let (router, token) = restarted_kernel(&config, &turn).await;
     let listing = router.runtime_state().runtime_catalog_listing(&token);
     assert!(
@@ -185,20 +203,18 @@ async fn row664_a_restarted_kernel_lists_the_browser_tools_an_agent_loaded() {
     router.runtime_state().shutdown_cleanup().await.unwrap();
 }
 
-/// The loader told the agent to end its turn because the kernel would refresh its tools and
-/// continue the request. A kernel that restarts before that continuation ran keeps the
-/// promise: the continuation turn starts, and the task is not ended as interrupted.
-#[tokio::test]
-async fn row664_a_promised_continuation_starts_after_a_restart() {
-    crate::test_support::isolated_env_test!();
-    let _environment = crate::env_lock::lock();
-    let config = room_agent_tools();
-    let turn = loader_turn_before_a_restart("row664-continuation", &config, true).await;
-    let (router, _token) = restarted_kernel(&config, &turn).await;
-    let runtime = router.runtime_state();
-    runtime.recover_durable_runtime_after_restart().await;
+/// Restart recovery runs; the promised continuation becomes the agent's turn and the task goes
+/// on under it. Returns the continuation prompt and the recovery summary.
+async fn recover_and_await_the_continuation(
+    runtime: &KernelRuntimeState,
+    turn: &LoaderTurn,
+) -> (
+    crate::session::PromptQueueItem,
+    super::super::restart_recovery_runtime::DurableRestartRecoverySummary,
+) {
+    let summary = runtime.recover_durable_runtime_after_restart().await;
     let continuation_id = format!("task-catalog:{}", turn.prompt_id);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let continuation = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let sequence = runtime
                 .owned
@@ -209,11 +225,11 @@ async fn row664_a_promised_continuation_starts_after_a_restart() {
                 .session_store
                 .get_session(&turn.session_id)
                 .unwrap();
-            if session
+            if let Some(prompt) = session
                 .active_prompt_for_agent(&turn.agent_id)
-                .is_some_and(|prompt| prompt.id() == continuation_id)
+                .filter(|prompt| prompt.id() == continuation_id)
             {
-                break;
+                break prompt.clone();
             }
             runtime
                 .owned
@@ -224,12 +240,14 @@ async fn row664_a_promised_continuation_starts_after_a_restart() {
     })
     .await
     .unwrap_or_else(|_| {
-        let task = runtime
+        let tasks = runtime
             .owned
             .durable_state_store
-            .agent_turn_task(&turn.session_id, &turn.agent_id, &turn.prompt_id)
+            .agent_tasks(Some(&turn.session_id), Some(&turn.agent_id))
             .unwrap();
-        panic!("the promised continuation must start after the restart; task: {task:?}")
+        panic!(
+            "the promised continuation must start after the restart; {summary:?}; tasks: {tasks:?}"
+        )
     });
     let task = runtime
         .owned
@@ -245,5 +263,44 @@ async fn row664_a_promised_continuation_starts_after_a_restart() {
         "the request goes on under its continuation: {task:?}"
     );
     assert_eq!(task.prompt_id, continuation_id);
+    (continuation, summary)
+}
+
+/// The loader told the agent to end its turn because the kernel would refresh its tools and
+/// continue the request. A kernel that restarts before that continuation ran keeps the
+/// promise: the continuation turn starts, and the task is not ended as interrupted.
+#[tokio::test]
+async fn row664_a_promised_continuation_starts_after_a_restart() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn =
+        loader_turn_before_a_restart("row664-continuation", &config, StoppedAt::TurnEnded).await;
+    let (router, _token) = restarted_kernel(&config, &turn).await;
+    let runtime = router.runtime_state();
+    recover_and_await_the_continuation(&runtime, &turn).await;
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// Review 1882 P1 (:114): settlement bound the task to its continuation, and the kernel stopped
+/// before the loader prompt was recorded complete. The binding proves that turn ended: recovery
+/// retires the loader prompt without resuming it on the provider, and the continuation runs.
+#[tokio::test]
+async fn row664_a_restart_after_the_bind_retires_the_loader_turn_and_continues() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart("row664-bound", &config, StoppedAt::TaskBound).await;
+    let (router, _token) = restarted_kernel(&config, &turn).await;
+    let runtime = router.runtime_state();
+    let (_, summary) = recover_and_await_the_continuation(&runtime, &turn).await;
+    assert_eq!(summary.handed_off_local_prompts_ended, 1, "{summary:?}");
+    assert_eq!(
+        summary.accepted_local_redispatched
+            + summary.uncertain_original_redispatched
+            + summary.provider_continuations_dispatched,
+        0,
+        "the ended loader turn is not resumed on the provider: {summary:?}"
+    );
     runtime.shutdown_cleanup().await.unwrap();
 }

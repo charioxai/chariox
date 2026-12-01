@@ -383,9 +383,10 @@ impl KernelRuntimeState {
 
     /// MP-08/MP-09/MP-10 G13: no provider turn is owed for this prompt, because its turn yielded
     /// or its task settled before the kernel stopped, or because the task went on under a
-    /// continuation prompt (the ledger names that one now). The ledger refuses to redispatch the
-    /// prompt, and retrying that for the whole recovery window held the task's fired wakes for
-    /// minutes and then ended it with a failure card for a turn that had gone on.
+    /// continuation prompt (the ledger names that one now, or binds it after a tool load). The
+    /// ledger refuses to redispatch the prompt, and retrying that for the whole recovery window
+    /// held the task's fired wakes for minutes and then ended it with a failure card for a turn
+    /// that had gone on.
     fn local_prompt_task_handed_off(
         &self,
         room: &str,
@@ -413,7 +414,15 @@ impl KernelRuntimeState {
                         || continued_task == Some(task.task_id.as_str()))
                         && task.prompt_id != prompt_id
                         && task.pending_prompt_id.as_deref() != Some(prompt_id);
-                    settled || continued
+                    // Settlement binds the task to the continuation of a tool-loader turn only
+                    // after that turn ended; the restart caught its prompt before completion.
+                    let catalog_bound = task.prompt_id == prompt_id
+                        && task.wait.is_none()
+                        && task.state
+                            == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                        && task.pending_prompt_id.as_deref()
+                            == Some(format!("task-catalog:{prompt_id}").as_str());
+                    settled || continued || catalog_bound
                 })
             })
     }
