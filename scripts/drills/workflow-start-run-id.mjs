@@ -1,0 +1,131 @@
+// Row 599: an agent starts a workflow, gets the run id back, and the run's end reaches it once.
+// A real Codex agent A is responsible for workflow W (one Codex node N that answers its prompt), so every end of W
+// wakes A with "W · Run #<n> completed.". W's default queue is disabled, so A's `workflow run` (through
+// chariox.room.run_command) is queued: the start reply must name the run it becomes. The drill enables the queue; the
+// run starts with that id and its end wakes A once. In that wake A starts W once more (SECOND); that run's end must
+// wake A once too, not be dropped as a loop (an agent's start begins a new lineage).
+// PASS: queued start names its run id (kernel and A's reply), the run has that id, each end wakes A exactly once.
+// FAIL on b280e25cecc: the queued start has no run id; the SECOND end is dropped (workflow_notification_loop_dropped).
+// node scripts/drills/workflow-start-run-id.mjs --kernel-binary <kernel> --codex-profile-path <product CODEX_HOME>
+//   --state-root <~/.chariox/dev/...> --evidence-dir <outside-checkout> [--model gpt-6-luna] [--turn-s 240]
+// History rows are read from the drill kernel's own state files, read-only.
+import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { submitPromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
+import { drillFlags, startDrillKernel, until } from "./own-kernel.mjs"
+
+const { flags, need } = drillFlags(process.argv)
+const binary = need("--kernel-binary"), stateRoot = need("--state-root"), evidence = need("--evidence-dir")
+const codexProfilePath = need("--codex-profile-path")
+const model = flags.get("--model") ?? "gpt-6-luna"
+const turnMs = Number(flags.get("--turn-s") ?? 240) * 1000
+const W = "drill599"
+
+const sql = (db, query) => JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", db, query], { maxBuffer: 64_000_000 }).toString() || "[]")
+const checks = []
+function check(k, id, passed, detail) {
+  checks.push({ id, status: passed ? "PASS" : "FAIL", detail })
+  writeFileSync(join(evidence, "verdict.json"), JSON.stringify({ checks }, null, 2) + "\n")
+  k.note(id, { passed })
+}
+
+const k = await startDrillKernel({ label: "wf599", binary, stateRoot, evidence, extraEnv: { CHARIOX_ROOM_AGENT_TOOLS: "1" } })
+const located = new Map()
+function database(file, table) {
+  if (located.has(file)) return located.get(file)
+  const walk = dir => readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(join(dir, entry.name)) : entry.name === file ? [join(dir, entry.name)] : [])
+  const path = walk(k.dir).find(path => sql(path, `select name from sqlite_master where name='${table}'`).length)
+  if (path) located.set(file, path)
+  return path
+}
+const events = agent => {
+  const db = database("operational.db", "history_events")
+  return db ? sql(db, "select sequence, event_json from history_events where kind in ('user_prompt','provider_tool','provider_output','provider_status') order by sequence")
+    .map(row => ({ sequence: row.sequence, ...JSON.parse(row.event_json) })).filter(e => e.agent_id === agent) : []
+}
+const prompts = agent => [...new Set(events(agent).filter(e => e.kind === "user_prompt").map(e => e.prompt_id))]
+// The wake a run's end gives its responsible agent: one line naming the run by its number.
+const wakesFor = (agent, run) => [...new Set(events(agent).filter(e => e.kind === "user_prompt" && typeof e.content === "string" && e.content.trim() === `${W} · Run #${run.number} completed.`).map(e => e.prompt_id))]
+const answerOf = (agent, prompt) => events(agent).filter(e => e.prompt_id === prompt && e.kind === "provider_output" && typeof e.content === "string").map(e => e.content).join("")
+
+let room, exitCode = 0
+try {
+  k.note("binary", { sha256: createHash("sha256").update(readFileSync(binary)).digest("hex"), model })
+  const profile = (await k.rpc({ LinkProviderAccountProfile: { provider: "codex", label: "wf599", path: codexProfilePath } })).ProviderAccountProfile.profile.profile_id
+  await k.rpc({ RefreshProviderAccountProfile: { provider: "codex", account_profile: profile } })
+  const work = join(k.dir, "work", "wf599")
+  mkdirSync(work, { recursive: true })
+  const made = (await k.rpc({ CreateSession: { workspace_id: work, worktree_id: work, alias: "wf599", agent_defaults: { provider: "codex", account_profile: profile, model, effort: "low", permission_level: "yolo" } } })).SessionCreated
+  room = made.session.id
+  const A = made.agent.id
+  const attached = (await k.rpc({ AttachToSession: { session_id: room, client_id: "wf599-owner", capability_level: "FullTerminal" } })).SessionAttached.attachment.id
+  await k.client.subscribeToKernelEvents(room, attached)
+  const N = (await k.rpc({ SpawnAgent: { session_id: room, provider: "codex", account_profile: profile, alias: "echo", model, effort: "low", permission_level: "yolo" } })).AgentSpawned.agent.id
+  for (const agent of [A, N]) {
+    await k.rpc({ LaunchProviderRun: { session_id: room, agent_id: agent, adapter_key: "codex", provider: "codex", account_profile: profile, model, variant: "low", native_tui: false } })
+  }
+  const workflow = (await k.rpc({ CreateWorkflow: { session_id: room, alias: W } })).WorkflowCreated.workflow.id
+  const node = (await k.rpc({ AddWorkflowNode: { session_id: room, workflow_ref: workflow, agent_id: N } })).WorkflowNodeAdded.node.id
+  await k.rpc({ SetWorkflowNodeCanCompleteRun: { session_id: room, workflow_ref: workflow, node_id: node, can_complete_workflow_run: true } })
+  await k.rpc({ CreateWorkflowEndpoint: { session_id: room, workflow_ref: workflow, entry_node_id: node, alias: "entry" } })
+  const kernelId = (await k.session(room)).host_daemon_id
+  const responsible = await k.rpc({ SetWorkflowResponsible: { session_id: room, workflow_ref: workflow, responsible: { kind: "agent", kernel_id: kernelId, room_id: room, agent_id: A } } })
+  k.note("setup", { room, A, N, workflow, node, responsible: Object.keys(responsible)[0] })
+  await k.rpc({ UpdateWorkflowPromptQueue: { session_id: room, workflow_ref: workflow, queue_ref: "default", alias: null, priority: null, enabled: false } })
+
+  // 1. A starts W; the queue is disabled, so the start is queued.
+  const request = [
+    `Run this exact command with your chariox.room.run_command tool: workflow run ${W} entry FIRST`,
+    "Then answer with one line: RUN_ID=<the workflow_run_id in the command's reply, or NONE if it has none>.",
+    `When a message says exactly "${W} · Run #1 completed.", run exactly: workflow run ${W} entry SECOND`,
+    "and answer RUN_ID=<the workflow_run_id in that reply>. For any other message, run nothing and answer DONE.",
+  ].join("\n")
+  await k.rpc(submitPromptRequest(room, attached, A, request, []))
+  const queued = await until(async () => (await k.rpc({ ListQueuedWorkflowPrompts: { session_id: room } })).QueuedWorkflowPromptsListed.queued_prompts[0], "A's queued start", turnMs)
+  const startTurn = prompts(A)[0]
+  await until(() => /RUN_ID=/.test(answerOf(A, startTurn)), "A answers the run id", turnMs).catch(() => {})
+  const answered = answerOf(A, startTurn).match(/RUN_ID=([A-Za-z0-9_-]+)/)?.[1] ?? null
+  writeFileSync(join(evidence, "queued-start.json"), JSON.stringify(queued, null, 2))
+  const R1 = queued.workflow_run_id ?? null
+  check(k, "queued-start-names-its-run", typeof R1 === "string" && R1.length > 0, { queued_prompt_id: queued.id, workflow_run_id: R1 })
+  check(k, "agent-reads-the-run-id", R1 !== null && answered === R1, { answered, expected: R1 })
+
+  // 2. The queue opens: the run starts with the reserved id and its end wakes A once.
+  await k.rpc({ UpdateWorkflowPromptQueue: { session_id: room, workflow_ref: workflow, queue_ref: "default", alias: null, priority: null, enabled: true } })
+  const runs = async () => (await k.rpc({ ListWorkflowRuns: { session_id: room, workflow_ref: workflow, cursor: null, limit: null } })).WorkflowRunsListed.workflow_runs
+  const first = await until(async () => (await runs()).find(run => run.queue_item_id === queued.id), "the queued start's run", 60000)
+  check(k, "run-has-the-reserved-id", R1 !== null && first.id === R1, { run_id: first.id, reserved: R1 })
+  await until(async () => wakesFor(A, first).length > 0, "FIRST end wakes A", turnMs * 2).catch(() => {})
+  const second = await until(async () => (await runs()).filter(run => run.invocation_prompt === "SECOND").sort((l, r) => l.number - r.number)[0], "A's SECOND start", turnMs * 2).catch(() => null)
+  k.note("second-start", { run: second?.id ?? null, number: second?.number ?? null })
+  if (second) {
+    await until(async () => (await runs()).find(run => run.id === second.id && ["Completed", "Failed"].includes(run.status)), "SECOND run ends", turnMs * 2).catch(() => {})
+    await until(async () => wakesFor(A, second).length > 0, "SECOND end wakes A", turnMs).catch(() => {})
+    const doneTurn = wakesFor(A, second)[0]
+    if (doneTurn) await until(() => /DONE|RUN_ID/.test(answerOf(A, doneTurn)), "A answers its SECOND wake", turnMs).catch(() => {})
+  }
+  const firstWake = wakesFor(A, first)[0] ?? ""
+  const secondAnswer = answerOf(A, firstWake).match(/RUN_ID=([A-Za-z0-9_-]+)/)?.[1] ?? null
+  const secondStartTurns = events(A).filter(e => e.kind === "provider_tool" && JSON.stringify(e).includes(`workflow run ${W} entry SECOND`)).map(e => e.prompt_id)
+  check(k, "first-end-wakes-A-once", wakesFor(A, first).length === 1, { run_id: first.id, number: first.number, prompts: wakesFor(A, first) })
+  // The cell's precondition: A starts SECOND from the turn its notification of run #1 woke.
+  check(k, "second-started-from-the-notification-turn", secondStartTurns[0] === firstWake, { wake: firstWake, turns: [...new Set(secondStartTurns)] })
+  check(k, "agent-reads-the-second-run-id", !!second && secondAnswer === second.id, { answered: secondAnswer, expected: second?.id ?? null })
+  check(k, "second-end-wakes-A-once", !!second && wakesFor(A, second).length === 1, { run_id: second?.id ?? null, number: second?.number ?? null, prompts: second ? wakesFor(A, second) : [] })
+
+  const inventory = await k.rpc({ ListWorkflowNotifications: { session_id: room } }).catch(error => ({ error: error.message }))
+  writeFileSync(join(evidence, "notifications.json"), JSON.stringify(inventory, null, 2))
+  writeFileSync(join(evidence, "workflow-runs.json"), JSON.stringify(await runs(), null, 2))
+  writeFileSync(join(evidence, "history-A.json"), JSON.stringify(events(A), null, 2))
+  writeFileSync(join(evidence, "history-N.json"), JSON.stringify(events(N), null, 2))
+  if (checks.some(c => c.status === "FAIL")) exitCode = 1
+} catch (error) {
+  k.note("failure", { message: error.message })
+  exitCode = 2
+} finally {
+  if (room) await k.rpc({ EndSession: { session_id: room } }).catch(error => k.note("session-cleanup-failed", { message: error.message }))
+  await k.stop()
+}
+process.exit(exitCode)
