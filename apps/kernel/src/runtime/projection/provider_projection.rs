@@ -498,26 +498,29 @@ fn filter_provider_processes(
         .collect()
 }
 
+/// Whether a failed background discovery is kept for its scope. Only an agent's own discovery
+/// (`held_catalog`) reads it back; a client's read can name any scope, so its failure is not
+/// kept and unknown scopes cannot accumulate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureKept {
+    ForAgentDiscovery,
+    No,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ProviderCatalogProjectionStore {
     load_locks: Arc<StdMutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     catalogs: Arc<StdMutex<BTreeMap<String, CachedProviderCatalogProjection>>>,
     changes: Arc<tokio::sync::Notify>,
     revision: Arc<std::sync::atomic::AtomicU64>,
-    refresh_in_progress: Arc<StdMutex<BTreeSet<String>>>,
+    /// Scopes whose background discovery runs, and whether an agent's own discovery reads its
+    /// failure back. Joining and finishing take this lock, so a failure is kept exactly when
+    /// an agent joined before the discovery ended.
+    refresh_in_progress: Arc<StdMutex<BTreeMap<String, FailureKept>>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     /// How the last completed discovery of a scope failed, until one succeeds: a caller that
     /// never waits for discovery is told why instead of being told to wait again.
-    load_failures: Arc<StdMutex<LoadFailures>>,
-}
-
-/// Failures are kept only for scopes an agent's own discovery reads back: a client's read can
-/// name any scope, so unknown scopes cannot accumulate. Whichever read starts a scope's
-/// discovery, an agent that asked for the scope is told how it ended.
-#[derive(Default)]
-struct LoadFailures {
-    kept_scopes: BTreeSet<String>,
-    by_scope: BTreeMap<String, String>,
+    load_failures: Arc<StdMutex<BTreeMap<String, String>>>,
 }
 
 #[derive(Clone)]
@@ -642,25 +645,14 @@ impl ProviderCatalogProjectionStore {
     /// A discovery against settings an account change has since replaced says nothing about
     /// the new ones, so its failure is dropped. Checked under the failures lock, which
     /// `invalidate` also takes to clear them, so an account change never keeps an old failure.
-    pub(crate) fn record_load_failure(&self, cache_key: &str, error: String, generation: u64) {
+    fn record_load_failure(&self, cache_key: &str, error: String, generation: u64) {
         let mut failures = self
             .load_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if generation == self.invalidation_generation() && failures.kept_scopes.contains(cache_key)
-        {
-            failures.by_scope.insert(cache_key.to_string(), error);
+        if generation == self.invalidation_generation() {
+            failures.insert(cache_key.to_string(), error);
         }
-    }
-
-    /// An agent's own discovery reads `cache_key` back: keep how its discoveries fail, also
-    /// one a client's read already started.
-    pub(crate) fn keep_load_failures(&self, cache_key: &str) {
-        self.load_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .kept_scopes
-            .insert(cache_key.to_string());
     }
 
     /// A discovery of `cache_key` produced a list: its last failure no longer applies.
@@ -668,7 +660,6 @@ impl ProviderCatalogProjectionStore {
         self.load_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .by_scope
             .remove(cache_key);
     }
 
@@ -676,17 +667,29 @@ impl ProviderCatalogProjectionStore {
         self.load_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .by_scope
             .get(cache_key)
             .cloned()
     }
 
-    pub(crate) fn begin_refresh(&self, cache_key: &str) -> Option<u64> {
-        self.refresh_in_progress
+    /// Starts a background discovery of `cache_key`, or joins the one that runs. An agent's
+    /// discovery that joins marks the running one to keep its failure.
+    pub(crate) fn begin_refresh(&self, cache_key: &str, failure_kept: FailureKept) -> Option<u64> {
+        let mut running = self
+            .refresh_in_progress
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(cache_key.to_string())
-            .then(|| self.invalidation_generation())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match running.entry(cache_key.to_string()) {
+            std::collections::btree_map::Entry::Occupied(mut joined) => {
+                if failure_kept == FailureKept::ForAgentDiscovery {
+                    joined.insert(failure_kept);
+                }
+                None
+            }
+            std::collections::btree_map::Entry::Vacant(started) => {
+                started.insert(failure_kept);
+                Some(self.invalidation_generation())
+            }
+        }
     }
 
     pub(crate) fn update_scoped_if_generation(
@@ -802,11 +805,19 @@ impl ProviderCatalogProjectionStore {
         self.changed();
     }
 
-    pub(crate) fn finish_refresh(&self, cache_key: &str, generation: u64) {
-        self.refresh_in_progress
+    /// Ends the background discovery of `cache_key`, with its failure if it failed. The failure
+    /// is kept under the same lock that ends the discovery, so no agent joins in between.
+    pub(crate) fn finish_refresh(&self, cache_key: &str, generation: u64, failure: Option<String>) {
+        let mut running = self
+            .refresh_in_progress
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(cache_key);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let (Some(FailureKept::ForAgentDiscovery), Some(error)) =
+            (running.remove(cache_key), failure)
+        {
+            self.record_load_failure(cache_key, error, generation);
+        }
+        drop(running);
         // A change during discovery needs one fresh attempt after this gate
         // opens. Ordinary completion/failure never creates a polling loop.
         if generation != self.invalidation_generation() {
@@ -824,7 +835,7 @@ impl ProviderCatalogProjectionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        failures.by_scope.clear();
+        failures.clear();
         drop(failures);
         // MP-08 / MP-10 / MP-11: account metadata is read fresh separately.
         // Keep scoped model metadata for the existing stale-while-refresh path,
@@ -875,12 +886,47 @@ mod provider_catalog_projection_tests {
         }
     }
 
+    // Review P2 on #1864 (f0a3140c59f): an agent's discovery joins a client's just before it
+    // ends. Joining and ending take one lock, so the failure is kept for the agent.
+    #[test]
+    fn an_agent_joining_before_a_discovery_ends_keeps_its_failure() {
+        let store = ProviderCatalogProjectionStore::default();
+        let generation = store.begin_refresh("scope", FailureKept::No).unwrap();
+        assert_eq!(
+            store.begin_refresh("scope", FailureKept::ForAgentDiscovery),
+            None,
+            "the agent joins the running discovery"
+        );
+        store.finish_refresh(
+            "scope",
+            generation,
+            Some("the account needs sign-in".into()),
+        );
+        assert_eq!(
+            store.load_failure("scope").as_deref(),
+            Some("the account needs sign-in")
+        );
+    }
+
+    // Review P2 on #1864 (f0a3140c59f): an agent's interest ends with the discovery it joined; a
+    // later client discovery of the scope, for example of a removed account, keeps nothing.
+    #[test]
+    fn an_agents_interest_ends_with_its_discovery() {
+        let store = ProviderCatalogProjectionStore::default();
+        let generation = store
+            .begin_refresh("scope", FailureKept::ForAgentDiscovery)
+            .unwrap();
+        store.finish_refresh("scope", generation, None);
+        let generation = store.begin_refresh("scope", FailureKept::No).unwrap();
+        store.finish_refresh("scope", generation, Some("the account was removed".into()));
+        assert_eq!(store.load_failure("scope"), None);
+    }
+
     // Review P2 on #1864: a discovery that fails against settings an account change replaced
     // reports nothing for the new settings, and an account change ends any kept failure.
     #[test]
     fn a_failure_from_replaced_account_settings_is_not_reported() {
         let store = ProviderCatalogProjectionStore::default();
-        store.keep_load_failures("scope");
         let before = store.invalidation_generation();
         store.record_load_failure("scope", "the account needs sign-in".into(), before);
         assert_eq!(
@@ -906,7 +952,6 @@ mod provider_catalog_projection_tests {
     #[test]
     fn an_account_change_ends_old_failures_in_one_step_with_its_generation() {
         let store = ProviderCatalogProjectionStore::default();
-        store.keep_load_failures("scope");
         let before = store.invalidation_generation();
         store.record_load_failure("scope", "the account needs sign-in".into(), before);
         std::thread::scope(|scope| {
@@ -1046,7 +1091,7 @@ mod provider_catalog_projection_tests {
         let store = ProviderCatalogProjectionStore::default();
         store.update(catalog("codex"));
         let generation = store
-            .begin_refresh("")
+            .begin_refresh("", FailureKept::No)
             .expect("first refresh should acquire the gate");
 
         store.invalidate();
@@ -1060,20 +1105,24 @@ mod provider_catalog_projection_tests {
                 .connected,
             vec!["codex"]
         );
-        store.finish_refresh("", generation);
-        assert!(store.begin_refresh("").is_some());
+        store.finish_refresh("", generation, None);
+        assert!(store.begin_refresh("", FailureKept::No).is_some());
     }
 
     #[test]
     fn mp08_mp10_model_refreshes_are_scoped_and_retry_changes_during_discovery() {
         let store = ProviderCatalogProjectionStore::default();
-        let generation = store.begin_refresh("owner-a:claude:work:local").unwrap();
-        assert!(store.begin_refresh("owner-a:claude:work:local").is_none());
+        let generation = store
+            .begin_refresh("owner-a:claude:work:local", FailureKept::No)
+            .unwrap();
+        assert!(store
+            .begin_refresh("owner-a:claude:work:local", FailureKept::No)
+            .is_none());
         let other = store
-            .begin_refresh("owner-a:claude:personal:local")
+            .begin_refresh("owner-a:claude:personal:local", FailureKept::No)
             .expect("one scope must not suppress another scope's refresh");
         let sequence = store.change_sequence();
-        store.finish_refresh("owner-a:claude:personal:local", other);
+        store.finish_refresh("owner-a:claude:personal:local", other, None);
         assert_eq!(
             store.change_sequence(),
             sequence,
@@ -1081,13 +1130,13 @@ mod provider_catalog_projection_tests {
         );
         store.invalidate();
         let sequence = store.change_sequence();
-        store.finish_refresh("owner-a:claude:work:local", generation);
+        store.finish_refresh("owner-a:claude:work:local", generation, None);
         assert!(
             store.change_sequence() > sequence,
             "a newer invalidation is retried after the old job releases its scope"
         );
         assert_eq!(
-            store.begin_refresh("owner-a:claude:work:local"),
+            store.begin_refresh("owner-a:claude:work:local", FailureKept::No),
             Some(store.invalidation_generation())
         );
     }
@@ -1096,13 +1145,21 @@ mod provider_catalog_projection_tests {
     fn catalog_refreshes_coalesce_only_their_own_scope() {
         let store = ProviderCatalogProjectionStore::default();
         let generation = store
-            .begin_refresh("owner-a:opencode")
+            .begin_refresh("owner-a:opencode", FailureKept::No)
             .expect("first refresh of a scope should acquire its gate");
-        assert!(store.begin_refresh("owner-a:opencode").is_none());
-        assert!(store.begin_refresh("owner-b:claude").is_some());
-        store.finish_refresh("owner-a:opencode", generation);
-        assert!(store.begin_refresh("owner-b:claude").is_none());
-        assert!(store.begin_refresh("owner-a:opencode").is_some());
+        assert!(store
+            .begin_refresh("owner-a:opencode", FailureKept::No)
+            .is_none());
+        assert!(store
+            .begin_refresh("owner-b:claude", FailureKept::No)
+            .is_some());
+        store.finish_refresh("owner-a:opencode", generation, None);
+        assert!(store
+            .begin_refresh("owner-b:claude", FailureKept::No)
+            .is_none());
+        assert!(store
+            .begin_refresh("owner-a:opencode", FailureKept::No)
+            .is_some());
     }
 
     #[test]

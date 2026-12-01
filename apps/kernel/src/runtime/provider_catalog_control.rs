@@ -4,7 +4,9 @@ use crate::local::provider_requests::{
     CatalogLoad, PROVIDER_CATALOG_CACHE_TTL,
 };
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
-use crate::runtime::projection::{DaemonConfigProjectionStore, ProviderCatalogProjectionStore};
+use crate::runtime::projection::{
+    DaemonConfigProjectionStore, FailureKept, ProviderCatalogProjectionStore,
+};
 use std::time::Instant;
 
 pub(crate) async fn execute_provider_catalog_request(
@@ -141,7 +143,6 @@ pub(super) fn held_catalog(
     let stale = provider_catalog_projection
         .cached_scoped(&cache_key)
         .filter(|_| allow_stale);
-    provider_catalog_projection.keep_load_failures(&cache_key);
     let failure = provider_catalog_projection.load_failure(&cache_key);
     refresh_provider_catalog_in_background(
         provider_catalog_projection.clone(),
@@ -150,6 +151,7 @@ pub(super) fn held_catalog(
         owner_user_id.to_string(),
         request,
         cache_key,
+        FailureKept::ForAgentDiscovery,
     );
     match (stale, failure) {
         (Some(catalog), _) => HeldCatalog::Held(catalog),
@@ -197,6 +199,7 @@ pub(super) async fn read_catalog(
             owner_user_id.clone(),
             request,
             cache_key,
+            FailureKept::No,
         );
         return Ok(match stale {
             Some(catalog) => {
@@ -307,8 +310,10 @@ fn refresh_provider_catalog_in_background(
     owner_user_id: String,
     request: crate::local::GetProviderCatalogRequest,
     cache_key: String,
+    failure_kept: FailureKept,
 ) {
-    let Some(generation) = provider_catalog_projection.begin_refresh(&cache_key) else {
+    let Some(generation) = provider_catalog_projection.begin_refresh(&cache_key, failure_kept)
+    else {
         return;
     };
     tokio::spawn(async move {
@@ -317,7 +322,7 @@ fn refresh_provider_catalog_in_background(
             .get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
             .is_some()
         {
-            provider_catalog_projection.finish_refresh(&cache_key, generation);
+            provider_catalog_projection.finish_refresh(&cache_key, generation, None);
             return;
         }
         let load_started = Instant::now();
@@ -326,19 +331,14 @@ fn refresh_provider_catalog_in_background(
                 load_provider_catalog(config, registry, owner_user_id, request)
             })
             .await;
-        match &result {
-            Ok(Ok(_)) => provider_catalog_projection.clear_load_failure(&cache_key),
-            Ok(Err(error)) => provider_catalog_projection.record_load_failure(
-                &cache_key,
-                error.to_string(),
-                generation,
-            ),
-            Err(error) => provider_catalog_projection.record_load_failure(
-                &cache_key,
-                error.to_string(),
-                generation,
-            ),
-        }
+        let failure = match &result {
+            Ok(Ok(_)) => {
+                provider_catalog_projection.clear_load_failure(&cache_key);
+                None
+            }
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(error) => Some(error.to_string()),
+        };
         match result {
             Ok(Ok(catalog)) => {
                 crate::logging::info_with_fields(
@@ -380,7 +380,7 @@ fn refresh_provider_catalog_in_background(
                 }),
             ),
         }
-        provider_catalog_projection.finish_refresh(&cache_key, generation);
+        provider_catalog_projection.finish_refresh(&cache_key, generation, failure);
     });
 }
 
@@ -431,13 +431,13 @@ mod tests {
         // The background discovery is over once its scope can be refreshed again.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let generation = loop {
-            if let Some(generation) = projection.begin_refresh(&key) {
+            if let Some(generation) = projection.begin_refresh(&key, FailureKept::No) {
                 break generation;
             }
             assert!(std::time::Instant::now() < deadline, "the discovery ends");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        projection.finish_refresh(&key, generation);
+        projection.finish_refresh(&key, generation, None);
         assert_eq!(projection.load_failure(&key), None);
     }
 
@@ -488,13 +488,13 @@ mod tests {
         drop(load);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let generation = loop {
-            if let Some(generation) = projection.begin_refresh(&key) {
+            if let Some(generation) = projection.begin_refresh(&key, FailureKept::No) {
                 break generation;
             }
             assert!(std::time::Instant::now() < deadline, "the discovery ends");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        projection.finish_refresh(&key, generation);
+        projection.finish_refresh(&key, generation, None);
         assert!(matches!(
             held_catalog(&projection, &config, &registry, owner, request, true),
             HeldCatalog::Failed(_)

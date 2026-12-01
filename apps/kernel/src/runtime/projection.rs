@@ -40,7 +40,8 @@ pub use daemon_health_model::{
     WorkspaceLiveSyncManagedModeHealthSnapshot, WorktreeClaimSnapshot,
 };
 pub(crate) use provider_projection::{
-    ProviderCatalogProjectionStore, ProviderProcessProjectionStore, ProviderRunProjectionStore,
+    FailureKept, ProviderCatalogProjectionStore, ProviderProcessProjectionStore,
+    ProviderRunProjectionStore,
 };
 pub(crate) use queued_prompt_controls::queued_prompt_controls_projection;
 pub use queued_prompt_controls::AgentQueuedPromptControlProjection;
