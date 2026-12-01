@@ -126,6 +126,33 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       // page call (point, ancestry, focus), so no separate query here.
       resolved=await resolveMirror(input);
     }
+    // CDP page keys do not invoke Chromium's browser-level history shortcuts. The toolbar's explicit
+    // BrowserBack/BrowserForward keys keep history in the kernel so every client navigates the same history;
+    // Alt-arrow stays ordinary page input (macOS Option-arrow moves the caret by word).
+    // History navigation is browser-level and needs no focus-emulation wrap; reuse the header's cached
+    // history entry for the current document when available (falling back to live Page.getNavigationHistory).
+    if (input.kind === "key" && (input.key === "BrowserBack" || input.key === "BrowserForward")) {
+      const delta = input.key === "BrowserBack" ? -1 : 1;
+      const cache = browser.navigationHistoryByTarget;
+      const cached = cache?.get(tab.target_id);
+      const hit = cached && cached.documentId === tab.document_id;
+      if (cached) cache.delete(tab.target_id);
+      let entry = hit ? cached.entries?.[cached.currentIndex + delta] : undefined;
+      if (!hit) {
+        const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+        entry = history.entries?.[history.currentIndex + delta];
+      }
+      if (entry) {
+        try { await sendInput("Page.navigateToHistoryEntry", { entryId: entry.id }); }
+        catch (error) {
+          if (!hit || error?.code === "stale_document_reference" || error?.code === "browser_action_cancelled") throw error;
+          const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+          const fresh = history.entries?.[history.currentIndex + delta];
+          if (fresh) await sendInput("Page.navigateToHistoryEntry", { entryId: fresh.id });
+        }
+      }
+      return;
+    }
     // A wheel needs no page focus: it does not wait for the renderer to resume focus emulation.
     return browser.inputCapture.run(connection, sessionId, async () => {
       // MP-08/MP-10/MP-11: a fenced (v2) resolution has its final document
@@ -173,15 +200,6 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         const ctrl = !printable && typeof input.key === "string" && /^Ctrl\+(Backspace|Delete)$/.test(input.key);
         if (!printable && !shift && !ctrl && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(input.key)) throw new Error("MD-2: unsupported key");
         const modifiers = (input.modifiers ?? 0) | (shift ? 8 : ctrl ? 2 : 0);
-        // CDP page keys do not invoke Chromium's browser-level history shortcuts. The toolbar's explicit
-        // BrowserBack/BrowserForward keys keep history in the kernel so every client navigates the same history;
-        // Alt-arrow stays ordinary page input (macOS Option-arrow moves the caret by word).
-        if (input.key === "BrowserBack" || input.key === "BrowserForward") {
-          const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
-          const entry = history.entries?.[history.currentIndex + (input.key === "BrowserBack" ? -1 : 1)];
-          if (entry) await sendInput("Page.navigateToHistoryEntry", { entryId: entry.id });
-          return;
-        }
         const chord = (modifiers & 7) !== 0;
         const name = shift ? input.key.slice(6) : ctrl ? input.key.slice(5) : input.key;
         const key = { key: name === "Space" ? " " : name, code: /^[a-z]$/i.test(name) ? `Key${name.toUpperCase()}` : name,

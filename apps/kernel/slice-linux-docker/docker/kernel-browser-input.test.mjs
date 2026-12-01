@@ -545,3 +545,15 @@ test("row 553: a click anywhere inside the tab's own page size is accepted, and 
   await assert.rejects(inputHostTab(refused.browser, tab, { kind: "click", x: 640, y: 1324 }, { viewport }), /1280x1324/);
   assert(!refused.sent.some(({ method }) => method.startsWith("Input.")));
 });
+
+test('BrowserBack/BrowserForward reuse cached history without focus emulation or extra history round trip', async () => {
+  const { browser, sent } = fixture();
+  let captureCalls = 0;
+  browser.inputCapture.run = async (_c, _s, fn) => { captureCalls++; return fn(); };
+  browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }, { id: 30 }] }]]);
+  await inputHostTab(browser, tab, { kind: 'key', key: 'BrowserBack' });
+  assert.equal(captureCalls, 0, 'history navigation skips focus-emulation wrapper');
+  assert(!sent.some(x => x.method === 'Page.getNavigationHistory'), 'cached history skips extra Page.getNavigationHistory');
+  assert.deepEqual(sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [{ method: 'Page.navigateToHistoryEntry', params: { entryId: 10 } }]);
+  assert.equal(browser.navigationHistoryByTarget.has(tab.target_id), false, 'cache entry is consumed on navigation');
+});

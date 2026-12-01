@@ -1694,6 +1694,7 @@ export class BrowserCdpClient {
         this.sessionsByTarget.delete(targetId);
         this.viewportByTarget.delete(targetId);
         this.focusWorldsByTarget.delete(targetId);
+        this.navigationHistoryByTarget?.delete(targetId);
         this.pagePermissions?.dropTarget(targetId);
         this.pageFonts.dropTarget(targetId);
         this.dialogDefaults.delete(targetId);
@@ -1714,6 +1715,7 @@ export class BrowserCdpClient {
     if (message?.method === "Page.navigatedWithinDocument") {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.
       const targetId = this.targetsBySession.get(message.sessionId);
+      if (targetId) this.navigationHistoryByTarget?.delete(targetId);
       const entry = this.suspendedPageFrames.get(targetId) ?? this.pageFramesByTarget.get(targetId);
       if (entry?.frame.id === message.params?.frameId) {
         this.suspendedPageFrames.delete(targetId);
@@ -1727,6 +1729,7 @@ export class BrowserCdpClient {
       if (targetId && typeof documentId === "string" && documentId) {
         this.documentIdsByTarget.set(targetId, documentId);
         this.suspendedPageFrames.delete(targetId);
+        this.navigationHistoryByTarget?.delete(targetId);
         const navigatedAt = performance.timeOrigin + performance.now();
         this.pageFramesByTarget.set(targetId, { connection: this.connection, sessionId: message.sessionId, frame: message.params.frame, navigatedAt });
         const waiters = this.commitWaiters.get(targetId);

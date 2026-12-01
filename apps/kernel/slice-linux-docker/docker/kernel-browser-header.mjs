@@ -24,6 +24,7 @@ export class BrowserHeaderState {
       // metadata; the page and its input never wait for an icon download.
       entry.history = Promise.resolve().then(() => browser.resolvePageTarget(tab.target_id)).then(({ connection, sessionId }) => connection.send('Page.getNavigationHistory', {}, sessionId)).then(h => {
         const known = Array.isArray(h?.entries) && Number.isInteger(h.currentIndex) && h.currentIndex >= 0 && h.currentIndex < h.entries.length;
+        if (known && browser) (browser.navigationHistoryByTarget ??= new Map()).set(tab.target_id, { documentId: tab.document_id, currentIndex: h.currentIndex, entries: h.entries.map(e => ({ id: e.id })) });
         this.commit(tab.tab_id, entry, { can_go_back: known ? h.currentIndex > 0 : null, can_go_forward: known ? h.currentIndex + 1 < h.entries.length : null });
       }, () => this.commit(tab.tab_id, entry, { can_go_back: null, can_go_forward: null }));
       const icon = Promise.resolve().then(() => groups?.favicon?.(tab.target_id) ?? null).then(value => this.commit(tab.tab_id, entry, { favicon_png_base64: value }), () => {});
