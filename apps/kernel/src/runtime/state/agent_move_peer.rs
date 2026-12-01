@@ -82,31 +82,31 @@ impl KernelRuntimeState {
             Request::ProbeSource { context, .. } | Request::PrepareSource { context, .. } => {
                 let source = self
                     .with_app_side_effect(|app| {
-                        let mut runtime = crate::app::RemoteLeaseRuntime::new(app);
-                        runtime.consume_leased_agent_authorization(&context.leased_agent_id)?;
-                        match runtime.leased_project_target(
-                            &context.leased_agent_id,
-                            &context.home_session_id,
-                            &context.home_agent_id,
-                            None,
-                        ) {
+                        let leased = {
+                            let mut runtime = crate::app::RemoteLeaseRuntime::new(app);
+                            runtime.consume_leased_agent_authorization(&context.leased_agent_id)?;
+                            runtime.leased_project_target(
+                                &context.leased_agent_id,
+                                &context.home_session_id,
+                                &context.home_agent_id,
+                                None,
+                            )
+                        };
+                        match leased {
                             Ok(source) => Ok(source),
                             Err(
                                 DaemonError::LeasedAgentNotFound { .. }
                                 | DaemonError::ExecutionLeaseNotFound { .. },
-                            ) => {
-                                drop(runtime);
-                                match app.reconcile_move_source_backing(
-                                    &identity,
-                                    &context,
-                                    caller.as_ref(),
-                                )? {
-                                    Some(reconciled) => Ok(reconciled),
-                                    None => Err(DaemonError::LeasedAgentNotFound {
-                                        leased_agent_id: context.leased_agent_id.clone(),
-                                    }),
-                                }
-                            }
+                            ) => match app.reconcile_move_source_backing(
+                                &identity,
+                                &context,
+                                caller.as_ref(),
+                            )? {
+                                Some(reconciled) => Ok(reconciled),
+                                None => Err(DaemonError::LeasedAgentNotFound {
+                                    leased_agent_id: context.leased_agent_id.clone(),
+                                }),
+                            },
                             Err(error) => Err(error),
                         }
                     })

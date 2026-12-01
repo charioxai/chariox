@@ -221,12 +221,12 @@ impl KernelRuntimeState {
         if let Some(backing) = &target.backing {
             self.prepare_agent_move_capabilities(identity, &backing.leased_agent.id, &requirements)
                 .await
-                .map_err(&map_pre_activation_expiry)?;
+                .map_err(map_pre_activation_expiry)?;
         }
         let checked = self
             .finish_agent_move_readiness(identity, &requirements)
             .await
-            .map_err(&map_pre_activation_expiry)?;
+            .map_err(map_pre_activation_expiry)?;
         if &checked != readiness {
             return Err(move_error(
                 "Move resources changed before activation; prepare again",
