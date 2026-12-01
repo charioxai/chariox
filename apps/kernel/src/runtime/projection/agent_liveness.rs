@@ -45,7 +45,7 @@ const WAIT_LINE_LABEL_CHARS: usize = 24;
 impl AgentLiveness {
     /// These waits as a viewer reads them: without the running children `visible` refuses, listed
     /// or yielded on, and named by the oldest wait left when a refused child named them.
-    pub(crate) fn hide_children(&mut self, visible: impl Fn(&RunningChild) -> bool) {
+    pub(crate) fn hide_children(&mut self, visible: impl Fn(&ChildAgent) -> bool) {
         let (shown, hidden): (Vec<_>, Vec<_>) = std::mem::take(&mut self.child_waits)
             .into_iter()
             .partition(|wait| visible(&wait.child));
@@ -57,7 +57,9 @@ impl AgentLiveness {
             .retain(|event| !hidden.iter().any(|wait| wait.event_ids.contains(&event.id)));
         let named_by_hidden = self.waiting_on.as_ref().is_some_and(|on| {
             on.kind == AgentWaitKind::Source
-                && hidden.iter().any(|wait| wait.child.is_named(&on.detail))
+                && hidden.iter().any(|wait| {
+                    wait.child.is_named(&on.detail) || wait.sources.contains(&on.detail)
+                })
         });
         if named_by_hidden {
             self.waiting_on = self.waiting_events.first().map(|event| AgentWaitingOn {
@@ -342,11 +344,11 @@ pub(crate) fn annotate_waits(
             yielded,
             activity.status != AgentRuntimeStatus::Working,
         );
-        let children = child_waits
+        let listed = child_waits
             .iter()
-            .filter(|wait| wait.listed)
-            .map(|wait| &wait.child)
+            .filter_map(|wait| Some((&wait.child, wait.listed.as_deref()?)))
             .collect::<Vec<_>>();
+        let children = listed.iter().map(|(child, _)| *child).collect::<Vec<_>>();
         let waiting = command_wait(agent_id, processes)
             .or_else(|| yielded_wait(agent_id, yielded))
             .or_else(|| detached_wait(agent_id, yielded))
@@ -359,7 +361,7 @@ pub(crate) fn annotate_waits(
         }
         let mut events = yielded_events(agent_id, yielded, labels);
         events.extend(detached_events(agent_id, yielded));
-        events.extend(children.iter().copied().map(child_event));
+        events.extend(listed.iter().map(|(child, task)| child_event(child, task)));
         events.sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
         activity.liveness.waiting_events = events;
         activity.liveness.child_waits = child_waits;
@@ -550,28 +552,33 @@ fn detached_events(agent_id: &str, yielded: &YieldedSources) -> Vec<AgentWaitEve
         .collect()
 }
 
-/// A running child of an agent and the waits that name it: the registrations a waiting task of
-/// the agent yielded on, or, for one no wait lists, its own event (`listed`) once the agent's
-/// turn has ended.
+/// A child of an agent and the waits that name it: the registrations a waiting task of the agent
+/// yielded on (their ids and sources), or, for a running one no wait lists, its own event once the
+/// agent's turn has ended (`listed`: its running task).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChildWait {
-    pub child: RunningChild,
-    listed: bool,
+    pub child: ChildAgent,
+    listed: Option<String>,
     event_ids: Vec<String>,
+    sources: Vec<String>,
 }
 
-/// The running children of `agent_id` its waits name. `turn_ended`: those no wait of its waiting
-/// tasks lists are listed on their own.
+/// The children of `agent_id` its waits name. A registration names a child by its agent, its
+/// running task, or the delegation bound to one of its tasks, so a child whose turn ended while
+/// its work settles is still named. `turn_ended`: running children no wait lists are listed.
 fn child_waits(agent_id: &str, yielded: &YieldedSources, turn_ended: bool) -> Vec<ChildWait> {
+    let waiting = || {
+        yielded
+            .tasks
+            .iter()
+            .filter(|task| task.agent_id == agent_id && task.state == ExecutionState::Waiting)
+    };
     yielded
         .children
         .iter()
         .filter(|child| child.parent_id == agent_id)
         .filter_map(|child| {
-            let registrations = yielded
-                .tasks
-                .iter()
-                .filter(|task| task.agent_id == agent_id && task.state == ExecutionState::Waiting)
+            let registrations = waiting()
                 .flat_map(|task| {
                     let selected = task
                         .wait
@@ -581,27 +588,41 @@ fn child_waits(agent_id: &str, yielded: &YieldedSources, turn_ended: bool) -> Ve
                         registration.live
                             && registration.task_id == task.task_id
                             && selected.contains(&registration.id)
-                            && (registration.source_id == child.task_id
-                                || registration.source_id == child.agent_id)
+                            && names_child(task, &registration.source_id, child)
                     })
                 })
-                .map(|registration| registration.id.clone())
                 .collect::<Vec<_>>();
-            let listed = registrations.is_empty();
-            (!listed || turn_ended).then(|| ChildWait {
+            let listed = child
+                .task_id
+                .clone()
+                .filter(|_| registrations.is_empty() && turn_ended);
+            if registrations.is_empty() && listed.is_none() {
+                return None;
+            }
+            Some(ChildWait {
                 child: child.clone(),
-                listed,
-                event_ids: if listed {
-                    vec![child.task_id.clone()]
-                } else {
-                    registrations
+                event_ids: match &listed {
+                    Some(task) => vec![task.clone()],
+                    None => registrations.iter().map(|r| r.id.clone()).collect(),
                 },
+                sources: registrations.iter().map(|r| r.source_id.clone()).collect(),
+                listed,
             })
         })
         .collect()
 }
 
-fn children_wait(children: &[&RunningChild]) -> Option<AgentWaitingOn> {
+/// Whether `source`, a source a task of the parent is registered for, is `child`.
+fn names_child(task: &AgentTaskExecution, source: &str, child: &ChildAgent) -> bool {
+    source == child.agent_id
+        || child.task_id.as_deref() == Some(source)
+        || task.obligations.iter().any(|obligation| {
+            obligation.completion_task_id.as_deref() == Some(source)
+                && obligation.resource_id.as_deref() == Some(child.agent_id.as_str())
+        })
+}
+
+fn children_wait(children: &[&ChildAgent]) -> Option<AgentWaitingOn> {
     children
         .iter()
         .min_by_key(|child| child.since_ms)
@@ -615,9 +636,9 @@ fn children_wait(children: &[&RunningChild]) -> Option<AgentWaitingOn> {
 }
 
 /// A child's end reaches its parent as `child_finished`: nothing ends this wait but the child.
-fn child_event(child: &RunningChild) -> AgentWaitEvent {
+fn child_event(child: &ChildAgent, task_id: &str) -> AgentWaitEvent {
     AgentWaitEvent {
-        id: child.task_id.clone(),
+        id: task_id.to_owned(),
         kind: AgentWaitKind::Source,
         label: child.label.clone(),
         since_ms: child.since_ms,
@@ -816,16 +837,17 @@ pub(crate) struct YieldedSources {
     pub tasks: Vec<AgentTaskExecution>,
     pub wakes: Vec<AgentWake>,
     pub registrations: Vec<Registration>,
-    pub children: Vec<RunningChild>,
+    pub children: Vec<ChildAgent>,
 }
 
-/// A sub-agent, in any Room, whose task has not ended. Its end wakes its parent as
+/// A sub-agent, in any Room. While its task has not ended, its end wakes its parent as
 /// `child_finished`, so the parent waits on it once its own turn has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RunningChild {
+pub(crate) struct ChildAgent {
     pub parent_id: String,
     pub agent_id: String,
-    pub task_id: String,
+    /// Its unfinished task; `None` once its turn ended.
+    pub task_id: Option<String>,
     /// The Room it lives in and its owner: who may see it, by the rule of the sub-agent tree.
     pub room_id: String,
     pub owner_user_id: String,
@@ -835,11 +857,11 @@ pub(crate) struct RunningChild {
     pub since_ms: u64,
 }
 
-impl RunningChild {
+impl ChildAgent {
     /// Whether a wait's detail names this child: by its task or agent (a wait its parent yielded
     /// on) or its label (one listed on its own).
     fn is_named(&self, name: &str) -> bool {
-        name == self.task_id || name == self.agent_id || name == self.label
+        self.task_id.as_deref() == Some(name) || name == self.agent_id || name == self.label
     }
 }
 
@@ -862,16 +884,16 @@ impl YieldedSources {
             tasks,
             wakes,
             registrations,
-            children: running_children(store, sub_agents),
+            children: child_agents(store, sub_agents),
         }
     }
 }
 
-/// The sub-agents with an unfinished task, read with one query per Room they live in.
-fn running_children(
+/// The sub-agents and their unfinished tasks, read with one query per Room they live in.
+fn child_agents(
     store: &crate::durable_state::DurableKernelStateStore,
     sub_agents: &[crate::agent::AgentInstance],
-) -> Vec<RunningChild> {
+) -> Vec<ChildAgent> {
     let mut unfinished = BTreeMap::<&str, Vec<AgentTaskExecution>>::new();
     let mut children = Vec::new();
     for agent in sub_agents.iter().filter(|agent| !agent.archived()) {
@@ -883,13 +905,11 @@ fn running_children(
                 .agent_unfinished_tasks(agent.session_id(), None)
                 .unwrap_or_default()
         });
-        let Some(task) = tasks.iter().find(|task| task.agent_id == agent.id()) else {
-            continue;
-        };
-        children.push(RunningChild {
+        let task = tasks.iter().find(|task| task.agent_id == agent.id());
+        children.push(ChildAgent {
             parent_id: parent_id.to_owned(),
             agent_id: agent.id().to_owned(),
-            task_id: task.task_id.clone(),
+            task_id: task.map(|task| task.task_id.clone()),
             room_id: agent.session_id().to_owned(),
             owner_user_id: agent.owner_user_id().to_owned(),
             label: agent_label(agent),
@@ -1266,10 +1286,10 @@ mod tests {
     /// its turn ended is listed beside it; while the parent's own turn runs it is working, not waiting.
     #[test]
     fn running_children_are_listed_once_and_only_once_the_parents_turn_ended() {
-        let child = |agent: &str, since_ms| RunningChild {
+        let child = |agent: &str, since_ms| ChildAgent {
             parent_id: "a".into(),
             agent_id: agent.into(),
-            task_id: format!("task-{agent}"),
+            task_id: Some(format!("task-{agent}")),
             room_id: "room".into(),
             owner_user_id: "owner".into(),
             label: format!("sub-agent {agent}"),
@@ -1322,10 +1342,10 @@ mod tests {
                 registration("t1", "reg-timer", "timer", true),
                 registration("t1", "reg-child", "task-w1", true),
             ],
-            children: vec![RunningChild {
+            children: vec![ChildAgent {
                 parent_id: "a".into(),
                 agent_id: "w1".into(),
-                task_id: "task-w1".into(),
+                task_id: Some("task-w1".into()),
                 room_id: "room".into(),
                 owner_user_id: "owner".into(),
                 label: "sub-agent w1".into(),
@@ -1354,10 +1374,10 @@ mod tests {
             tasks: vec![waiting_task("a", "t1", &["reg-child"], 7_000)],
             wakes: Vec::new(),
             registrations: vec![registration("t1", "reg-child", "task-w1", true)],
-            children: vec![RunningChild {
+            children: vec![ChildAgent {
                 parent_id: "a".into(),
                 agent_id: "w1".into(),
-                task_id: "task-w1".into(),
+                task_id: Some("task-w1".into()),
                 room_id: "private".into(),
                 owner_user_id: "owner".into(),
                 label: "sub-agent w1".into(),
@@ -1370,6 +1390,49 @@ mod tests {
         owners.hide_children(|_| true);
         assert_eq!(owners.waiting_events.len(), 1);
         assert_eq!(owners.waiting_on.as_ref().unwrap().detail, "task-w1");
+
+        let mut viewers = activity["a"].liveness.clone();
+        viewers.hide_children(|child| child.room_id != "private");
+        let text = serde_json::to_string(&viewers).unwrap();
+        assert!(!text.contains("w1"), "{text}");
+        assert!(viewers.is_quiet(), "{viewers:?}");
+    }
+
+    /// Reviewer P1 (row 790): the parent yielded on the delegation bound to a child's task in a
+    /// private Room; the child's turn has ended while its work settles, so it has no running task.
+    /// The viewer's copy still names neither that task nor the child.
+    #[test]
+    fn a_hidden_child_whose_turn_ended_stays_out_of_the_wait_its_parent_yielded_on() {
+        let mut activity = BTreeMap::from([("a".to_string(), idle_activity())]);
+        activity.get_mut("a").unwrap().status = AgentRuntimeStatus::Idle;
+        let mut task = waiting_task("a", "t1", &["reg-child"], 7_000);
+        task.obligations
+            .push(crate::durable_state::agent_lifecycle::AgentObligation {
+                id: "delegate".into(),
+                kind: "delegate".into(),
+                resource_id: Some("w1".into()),
+                completion_task_id: Some("old-task-w1".into()),
+                status: "open".into(),
+                dispatch_state: "accepted".into(),
+            });
+        let sources = YieldedSources {
+            tasks: vec![task],
+            wakes: Vec::new(),
+            registrations: vec![registration("t1", "reg-child", "old-task-w1", true)],
+            children: vec![ChildAgent {
+                parent_id: "a".into(),
+                agent_id: "w1".into(),
+                task_id: None,
+                room_id: "private".into(),
+                owner_user_id: "owner".into(),
+                label: "sub-agent w1".into(),
+                since_ms: 1_000,
+            }],
+        };
+        annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
+        let mut owners = activity["a"].liveness.clone();
+        owners.hide_children(|_| true);
+        assert_eq!(owners.waiting_on.as_ref().unwrap().detail, "old-task-w1");
 
         let mut viewers = activity["a"].liveness.clone();
         viewers.hide_children(|child| child.room_id != "private");
