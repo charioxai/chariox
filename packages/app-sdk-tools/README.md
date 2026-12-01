@@ -124,7 +124,10 @@ Standalone App repositories run their Rust component drills against this crate
 (`chariox_app_sdk_tools::catalog_path` and `packages/app-wit/wit`) via
 `node packages/app-sdk-tools/run-component-drill.mjs <path/to/drill.rs> [-- <cargo test args...>]`
 (for example, `scripts/run-component-drill.mjs` in `chariox-app-excalidraw`,
-`chariox-app-documents-wasm`, and `chariox-app-todo`).
+`chariox-app-documents-wasm`, and `chariox-app-todo`). For Excalidraw's real-broker
+export cancellation drill against `chariox-kernel` (`AppFilesBroker` + durable writer),
+run `scripts/run-broker-cancellation-drill.mjs` in `chariox-app-excalidraw` with
+`CHARIOX_EXCALIDRAW_COMPONENT` and `CHARIOX_OSS_ROOT` set.
 
 Each template includes `app.json`, tool schemas and a minimal view entry. Place
 the compiled component at `bundle/runtime/app.wasm` before packaging. Replace
