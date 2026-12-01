@@ -399,7 +399,7 @@ test("exec says why a held command has not started, once, and names the wait at 
   const stderr: Buffer[] = []
   await assert.rejects(runExec(options, send, { stdin: new PassThrough(), stdout: sink([]), stderr: sink(stderr) }),
     (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out"
-      && error.message === "command didn't finish in 30 s and did not start before the deadline: it waited for memory (about 1 GB needed, 0 GB free)")
+      && error.message === "command didn't finish in 30 s and did not start before the deadline: it was last seen waiting for memory (about 1 GB needed, 0 GB free)")
   assert.equal(Buffer.concat(stderr).toString(), "chariox: the command is waiting to start for memory (about 1 GB needed, 0 GB free) on its kernel; it starts by itself when there is room, or Start now in Machines runs it at once.\n")
   assert.deepEqual(calls, ["exec_open", "exec_read", "exec_list", "exec_read", "exec_list", "exec_read", "exec_close"])
 })
@@ -451,8 +451,34 @@ test("exec names the current hold at its deadline while the first hold notice is
   const stderr = new Writable({ write(_chunk, _encoding, _done) {} })
   await assert.rejects(runExec(options, send, { stdin: new PassThrough(), stdout: sink([]), stderr }),
     (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out"
-      && error.message === "command didn't finish in 30 s and did not start before the deadline: it waited for disk space (about 1 GB needed, 0 GB free)")
+      && error.message === "command didn't finish in 30 s and did not start before the deadline: it was last seen waiting for disk space (about 1 GB needed, 0 GB free)")
   assert.deepEqual(calls, ["exec_open", "exec_read", "exec_list", "exec_read", "exec_list", "exec_read", "exec_close"])
+})
+
+test("exec names the hold it last saw when the deadline arrives during a newer lookup", { timeout: 5_000 }, async () => {
+  let reads = 0
+  let lists = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    // The first lookup sees memory; the one that could see disk never answers before the deadline.
+    if (op === "exec_list") {
+      if (++lists > 1) return new Promise<never>(() => {})
+      return result({ result: "exec_listed", execs: [
+        { exec_id: "exec-1", state: { kind: "queued", wait: { reason: "memory", need_bytes: 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "true", command: ["true"], owner: { kind: "terminal", id: "t" } },
+      ] })
+    }
+    if (op === "exec_read") {
+      reads++
+      await new Promise(resolve => setImmediate(resolve))
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 3 ? null : { kind: "timed_out", timeout_ms: 30_000, exit: { kind: "not_started" } } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  await assert.rejects(runExec(options, send, { stdin: new PassThrough(), stdout: sink([]), stderr: sink([]) }),
+    (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out"
+      && error.message === "command didn't finish in 30 s and did not start before the deadline: it was last seen waiting for memory (about 1 GB needed, 0 GB free)")
+  assert.equal(lists, 2)
 })
 
 test("exec stops asking for the hold once the command has started", async () => {
