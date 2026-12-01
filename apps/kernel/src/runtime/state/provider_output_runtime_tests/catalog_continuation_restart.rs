@@ -1,0 +1,249 @@
+//! Row 664: an agent's browser tools and the request it loaded them for outlast a kernel restart.
+use super::*;
+
+struct LoaderTurn {
+    session_id: String,
+    agent_id: String,
+    prompt_id: String,
+    _worktree: crate::test_support::TestWorktree,
+}
+
+/// The agent loads the kernel browser through its runtime tool in a running turn. With
+/// `turn_ended`, that turn has ended as a real settlement leaves it: the prompt is complete and
+/// the agent's task names the continuation it was promised. The kernel then stops before the
+/// continuation runs, and what it held in memory is gone.
+async fn loader_turn_before_a_restart(
+    name: &str,
+    config: &crate::config::DaemonConfig,
+    turn_ended: bool,
+) -> LoaderTurn {
+    let worktree = crate::test_support::TestWorktree::new(name);
+    let mut app = crate::test_support::bootstrap_authenticated_app(config.clone()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .unwrap();
+    // The agent's provider caches its tool list, as Claude and Codex do, so loading tools
+    // promises a continuation. The fixture run stays inert.
+    app.agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "claude",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    let source = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "loader-requester",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            source.id(),
+            Some(agent.id()),
+            "open example.com in my browser",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("the loader turn must start");
+    };
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(Mutex::new(app)),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    // The stopped kernel never got to run the continuation.
+    let stopped_before_continuation = runtime
+        .owned
+        .pending_mcp_continuations
+        .pollers
+        .claim(agent.id())
+        .expect("no continuation runs for this agent yet");
+    let loaded = router
+        .dispatch_authenticated_runtime_tool_call(
+            run.runtime_mcp_auth_token().unwrap(),
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("the agent loads the kernel browser");
+    assert_eq!(loaded.payload["effective"], "after_provider_reload");
+    if turn_ended {
+        runtime
+            .owned
+            .settle_agent_task_answered_by(
+                session.id(),
+                agent.id(),
+                &prompt,
+                run.id(),
+                run.id(),
+                false,
+            )
+            .unwrap();
+        runtime
+            .with_app_side_effect(|app| {
+                app.complete_active_prompt(session.id(), agent.id(), Some(run.id()))
+            })
+            .await
+            .unwrap();
+        let task = runtime
+            .owned
+            .durable_state_store
+            .agent_turn_task(session.id(), agent.id(), prompt.id())
+            .unwrap()
+            .expect("the loader turn has a task");
+        assert_eq!(
+            task.pending_prompt_id.as_deref(),
+            Some(format!("task-catalog:{}", prompt.id()).as_str()),
+            "the task names the continuation it was promised: {task:?}"
+        );
+    }
+    runtime
+        .owned
+        .pending_mcp_continuations
+        .write()
+        .remove(agent.id());
+    drop(stopped_before_continuation);
+    runtime.shutdown_cleanup().await.unwrap();
+    drop(runtime);
+    drop(router);
+    LoaderTurn {
+        session_id: session.id().into(),
+        agent_id: agent.id().into(),
+        prompt_id: prompt.id().into(),
+        _worktree: worktree,
+    }
+}
+
+/// The restarted kernel, with the provider it starts for the agent.
+async fn restarted_kernel(
+    config: &crate::config::DaemonConfig,
+    turn: &LoaderTurn,
+) -> (crate::runtime::router::CommandRouter, String) {
+    let mut app = crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await;
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                &turn.session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(&turn.agent_id),
+        )
+        .unwrap();
+    let token = run.runtime_mcp_auth_token().unwrap().to_string();
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(Mutex::new(app)),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    (router, token)
+}
+
+fn room_agent_tools() -> crate::config::DaemonConfig {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    config
+}
+
+/// Cardcheck 11-26 item 8: after a cold restart the agent's provider must list the browser tools
+/// it loaded before, or Claude is told they are gone and stops its browser task.
+#[tokio::test]
+async fn row664_a_restarted_kernel_lists_the_browser_tools_an_agent_loaded() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart("row664-listing", &config, false).await;
+    let (router, token) = restarted_kernel(&config, &turn).await;
+    let listing = router.runtime_state().runtime_catalog_listing(&token);
+    assert!(
+        listing
+            .iter()
+            .any(|(name, _, _)| name == "chariox.kernel_browser"),
+        "the resumed agent lists its browser tools: {:?}",
+        listing.iter().map(|tool| &tool.0).collect::<Vec<_>>()
+    );
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+/// The loader told the agent to end its turn because the kernel would refresh its tools and
+/// continue the request. A kernel that restarts before that continuation ran keeps the
+/// promise: the continuation turn starts, and the task is not ended as interrupted.
+#[tokio::test]
+async fn row664_a_promised_continuation_starts_after_a_restart() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart("row664-continuation", &config, true).await;
+    let (router, _token) = restarted_kernel(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let sequence = runtime
+                .owned
+                .session_projection
+                .session_change_sequence(&turn.session_id);
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            if session
+                .active_prompt_for_agent(&turn.agent_id)
+                .is_some_and(|prompt| prompt.id() == continuation_id)
+            {
+                break;
+            }
+            runtime
+                .owned
+                .session_projection
+                .wait_for_session_change_after(&turn.session_id, sequence)
+                .await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let task = runtime
+            .owned
+            .durable_state_store
+            .agent_turn_task(&turn.session_id, &turn.agent_id, &turn.prompt_id)
+            .unwrap();
+        panic!("the promised continuation must start after the restart; task: {task:?}")
+    });
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&turn.session_id), Some(&turn.agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id == turn.prompt_id || task.prompt_id == continuation_id)
+        .expect("the loader turn's task");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Working,
+        "the request goes on under its continuation: {task:?}"
+    );
+    assert_eq!(task.prompt_id, continuation_id);
+    runtime.shutdown_cleanup().await.unwrap();
+}

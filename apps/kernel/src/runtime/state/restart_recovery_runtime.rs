@@ -344,6 +344,7 @@ impl KernelRuntimeState {
         if let Err(error) = self.recover_child_completions().await {
             tracing::warn!(%error, "could not recover pending worker answers");
         }
+        Box::pin(self.continue_catalog_tasks_after_restart()).await;
         let started = std::time::Instant::now();
         // The unlock is held across the next attempt so the redelivery never needs to prompt.
         let mut vault_unlocks = Vec::new();
@@ -598,6 +599,7 @@ impl KernelRuntimeState {
         self.recover_child_completions()
             .await
             .expect("worker answer recovery");
+        Box::pin(self.continue_catalog_tasks_after_restart()).await;
         let recovery_targets = self.durable_restart_recovery_targets();
         let queued_recovery_targets = self.durable_restart_queued_recovery_targets();
         self.recover_durable_runtime_after_restart_targets(
