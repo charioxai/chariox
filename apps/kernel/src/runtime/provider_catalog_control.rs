@@ -141,6 +141,7 @@ pub(super) fn held_catalog(
     let stale = provider_catalog_projection
         .cached_scoped(&cache_key)
         .filter(|_| allow_stale);
+    provider_catalog_projection.keep_load_failures(&cache_key);
     let failure = provider_catalog_projection.load_failure(&cache_key);
     refresh_provider_catalog_in_background(
         provider_catalog_projection.clone(),
@@ -149,7 +150,6 @@ pub(super) fn held_catalog(
         owner_user_id.to_string(),
         request,
         cache_key,
-        FailureKept::ForAgentDiscovery,
     );
     match (stale, failure) {
         (Some(catalog), _) => HeldCatalog::Held(catalog),
@@ -197,7 +197,6 @@ pub(super) async fn read_catalog(
             owner_user_id.clone(),
             request,
             cache_key,
-            FailureKept::No,
         );
         return Ok(match stale {
             Some(catalog) => {
@@ -301,14 +300,6 @@ pub(super) async fn warm_catalog(
     Ok(())
 }
 
-/// Whether a failed background discovery is kept for its scope. Only an agent's own discovery
-/// (`held_catalog`) reads it back; a client's read can name any scope, so its failure is not
-/// kept and unknown scopes cannot accumulate.
-enum FailureKept {
-    ForAgentDiscovery,
-    No,
-}
-
 fn refresh_provider_catalog_in_background(
     provider_catalog_projection: ProviderCatalogProjectionStore,
     config: crate::config::DaemonConfig,
@@ -316,7 +307,6 @@ fn refresh_provider_catalog_in_background(
     owner_user_id: String,
     request: crate::local::GetProviderCatalogRequest,
     cache_key: String,
-    failure_kept: FailureKept,
 ) {
     let Some(generation) = provider_catalog_projection.begin_refresh(&cache_key) else {
         return;
@@ -336,13 +326,18 @@ fn refresh_provider_catalog_in_background(
                 load_provider_catalog(config, registry, owner_user_id, request)
             })
             .await;
-        match (&result, failure_kept) {
-            (Ok(Ok(_)), _) => provider_catalog_projection.clear_load_failure(&cache_key),
-            (_, FailureKept::No) => {}
-            (Ok(Err(error)), FailureKept::ForAgentDiscovery) => provider_catalog_projection
-                .record_load_failure(&cache_key, error.to_string(), generation),
-            (Err(error), FailureKept::ForAgentDiscovery) => provider_catalog_projection
-                .record_load_failure(&cache_key, error.to_string(), generation),
+        match &result {
+            Ok(Ok(_)) => provider_catalog_projection.clear_load_failure(&cache_key),
+            Ok(Err(error)) => provider_catalog_projection.record_load_failure(
+                &cache_key,
+                error.to_string(),
+                generation,
+            ),
+            Err(error) => provider_catalog_projection.record_load_failure(
+                &cache_key,
+                error.to_string(),
+                generation,
+            ),
         }
         match result {
             Ok(Ok(catalog)) => {
@@ -444,6 +439,66 @@ mod tests {
         };
         projection.finish_refresh(&key, generation);
         assert_eq!(projection.load_failure(&key), None);
+    }
+
+    // Review P2 on #1864 (5ecb1c2aaf6): an agent's discovery that joins a refresh a client's read
+    // already started is told how it failed on its next look, instead of loading again.
+    #[tokio::test]
+    async fn an_agent_joining_a_clients_discovery_is_told_its_failure() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestTempDir::new("catalog-joined-failure");
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            root.path().join("profiles.json"),
+        )
+        .unwrap();
+        let config = DaemonConfigProjectionStore::new(crate::config::DaemonConfig::for_tests());
+        let projection = ProviderCatalogProjectionStore::default();
+        let owner = "catalog-joined-failure-owner";
+        let request = crate::local::GetProviderCatalogRequest {
+            provider: Some("claude".into()),
+            account_profiles: BTreeMap::from([("claude".into(), "no-such-profile".into())]),
+            ..Default::default()
+        };
+        let key = provider_catalog_cache_key(owner, &request);
+        // The client's discovery has begun but waits on the scope's load until the agent joined.
+        let load = projection.lock_load(&key).await;
+        let read = read_catalog(
+            &projection,
+            &config,
+            &registry,
+            owner,
+            request.clone(),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(read, CatalogRead::Revalidating));
+        assert!(matches!(
+            held_catalog(
+                &projection,
+                &config,
+                &registry,
+                owner,
+                request.clone(),
+                true
+            ),
+            HeldCatalog::Loading
+        ));
+        drop(load);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let generation = loop {
+            if let Some(generation) = projection.begin_refresh(&key) {
+                break generation;
+            }
+            assert!(std::time::Instant::now() < deadline, "the discovery ends");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        projection.finish_refresh(&key, generation);
+        assert!(matches!(
+            held_catalog(&projection, &config, &registry, owner, request, true),
+            HeldCatalog::Failed(_)
+        ));
     }
 
     // MP-08 / MP-10 / MP-11: concurrent fresh clients share one native catalog load.

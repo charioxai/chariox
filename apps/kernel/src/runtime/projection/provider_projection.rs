@@ -508,7 +508,16 @@ pub(crate) struct ProviderCatalogProjectionStore {
     generation: Arc<std::sync::atomic::AtomicU64>,
     /// How the last completed discovery of a scope failed, until one succeeds: a caller that
     /// never waits for discovery is told why instead of being told to wait again.
-    load_failures: Arc<StdMutex<BTreeMap<String, String>>>,
+    load_failures: Arc<StdMutex<LoadFailures>>,
+}
+
+/// Failures are kept only for scopes an agent's own discovery reads back: a client's read can
+/// name any scope, so unknown scopes cannot accumulate. Whichever read starts a scope's
+/// discovery, an agent that asked for the scope is told how it ended.
+#[derive(Default)]
+struct LoadFailures {
+    kept_scopes: BTreeSet<String>,
+    by_scope: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -638,9 +647,20 @@ impl ProviderCatalogProjectionStore {
             .load_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if generation == self.invalidation_generation() {
-            failures.insert(cache_key.to_string(), error);
+        if generation == self.invalidation_generation() && failures.kept_scopes.contains(cache_key)
+        {
+            failures.by_scope.insert(cache_key.to_string(), error);
         }
+    }
+
+    /// An agent's own discovery reads `cache_key` back: keep how its discoveries fail, also
+    /// one a client's read already started.
+    pub(crate) fn keep_load_failures(&self, cache_key: &str) {
+        self.load_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .kept_scopes
+            .insert(cache_key.to_string());
     }
 
     /// A discovery of `cache_key` produced a list: its last failure no longer applies.
@@ -648,6 +668,7 @@ impl ProviderCatalogProjectionStore {
         self.load_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_scope
             .remove(cache_key);
     }
 
@@ -655,6 +676,7 @@ impl ProviderCatalogProjectionStore {
         self.load_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_scope
             .get(cache_key)
             .cloned()
     }
@@ -802,7 +824,7 @@ impl ProviderCatalogProjectionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        failures.clear();
+        failures.by_scope.clear();
         drop(failures);
         // MP-08 / MP-10 / MP-11: account metadata is read fresh separately.
         // Keep scoped model metadata for the existing stale-while-refresh path,
@@ -858,6 +880,7 @@ mod provider_catalog_projection_tests {
     #[test]
     fn a_failure_from_replaced_account_settings_is_not_reported() {
         let store = ProviderCatalogProjectionStore::default();
+        store.keep_load_failures("scope");
         let before = store.invalidation_generation();
         store.record_load_failure("scope", "the account needs sign-in".into(), before);
         assert_eq!(
@@ -883,6 +906,7 @@ mod provider_catalog_projection_tests {
     #[test]
     fn an_account_change_ends_old_failures_in_one_step_with_its_generation() {
         let store = ProviderCatalogProjectionStore::default();
+        store.keep_load_failures("scope");
         let before = store.invalidation_generation();
         store.record_load_failure("scope", "the account needs sign-in".into(), before);
         std::thread::scope(|scope| {
