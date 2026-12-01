@@ -13,6 +13,8 @@ mod subject;
 pub use subject::RuntimeInteractionSubject;
 
 #[cfg(test)]
+mod main_era_tests;
+#[cfg(test)]
 mod subject_tests;
 
 pub(crate) const BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
