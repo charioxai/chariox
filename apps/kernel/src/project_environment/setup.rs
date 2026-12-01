@@ -760,6 +760,16 @@ mod tests {
             runs.start(spec(&dir, "op-second", "echo second")).is_err(),
             "one run per checkout"
         );
+        // The stop ends its run at once: let the script say it started first.
+        while !runs
+            .get("op-stop")
+            .unwrap()
+            .unwrap()
+            .output_tail
+            .contains("started")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         runs.cancel("op-stop").unwrap();
         let view = finished(&runs, "op-stop").await;
         assert_eq!(view.state, EnvironmentOperationState::Cancelled);

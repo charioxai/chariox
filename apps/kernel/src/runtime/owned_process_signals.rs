@@ -964,6 +964,8 @@ fn snapshot() -> io::Result<Vec<ProcessIdentity>> {
 mod tests {
     use super::*;
     fn row(pid: u32, parent: u32, group: u32, start: &str) -> ProcessIdentity {
+        #[cfg(target_os = "linux")]
+        let _ = group;
         ProcessIdentity {
             pid,
             parent,
