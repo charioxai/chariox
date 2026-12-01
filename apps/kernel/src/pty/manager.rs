@@ -1933,8 +1933,8 @@ impl PtyManager {
             .collect()
     }
 
-    /// Removal never blocks on a reap; synchronous teardown (the hidden facade and tests)
-    /// retries it, bounded.
+    /// Removal never blocks on a reap; synchronous test teardown retries it, bounded.
+    #[cfg(test)]
     pub(crate) fn remove_process_retrying(
         &mut self,
         provider_run_id: &str,
