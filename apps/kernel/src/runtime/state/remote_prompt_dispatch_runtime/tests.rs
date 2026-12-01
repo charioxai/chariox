@@ -1708,6 +1708,7 @@ mod receipt_reconciliation {
             None,
             crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
             "Install it on that machine.",
+            false,
         )
         .await;
     }
@@ -1719,6 +1720,7 @@ mod receipt_reconciliation {
             None,
             crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
             "nothing ran. Send it again.",
+            false,
         )
         .await;
     }
@@ -1732,34 +1734,46 @@ mod receipt_reconciliation {
             Some("leased_agent_not_found"),
             crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
             "nothing ran. Send it again.",
+            false,
         )
         .await;
     }
 
     // The worker restarted after its durable Dispatching receipt, once the provider run was
-    // bound: the turn may have started. It settles once and says so, not "nothing ran".
-    #[tokio::test]
+    // bound: the turn may have started. Like a lost accepted turn it ends once, failed and
+    // never replayed, says so, and the queue moves on to its successor without an owner card.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_interrupted_worker_admission_settles_once_with_its_reason() {
         rejected_original_worker_receipt_settles_once(
             None,
             crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
             "may have partly run. Check the agent's work before sending it again.",
+            true,
         )
         .await;
     }
 
     /// `relay_error_first` is a relay error code the first query receives instead of the worker's
     /// answer; reconciliation retries it and settles on the worker's encrypted rejection.
+    /// `successor_runs` says the turn ends like a lost accepted one, so home submits the queued
+    /// successor next; otherwise the failed admission holds the queue for the owner.
     async fn rejected_original_worker_receipt_settles_once(
         relay_error_first: Option<&'static str>,
         rejection: crate::transport::relay_peer::LeasedPromptRejection,
         expected_reason: &str,
+        successor_runs: bool,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("fake relay listener should bind");
         let relay_url = format!("ws://{}", listener.local_addr().unwrap());
         let fixture = make_receipt_reconciliation_fixture(&relay_url, "rejected").await;
+        if successor_runs {
+            let owned = &fixture.runtime.owned;
+            let mut config = owned.config_projection.snapshot();
+            config.room_agent_tools = true;
+            owned.config_projection.update(config);
+        }
         let _dispatch_claim = RemotePromptAgentClaim::try_acquire(
             Arc::clone(&fixture.runtime.owned.remote_prompt_recoveries),
             &fixture.session_id,
@@ -1774,6 +1788,7 @@ mod receipt_reconciliation {
         let home_public_key = fixture.home_public_key.clone();
         let leased_agent_id = fixture.leased_agent_id.clone();
         let prompt_id = fixture.dispatch.prompt_id.clone();
+        let successor_prompt_id = fixture.successor_prompt_id.clone();
         let server = tokio::spawn(async move {
             if let Some(code) = relay_error_first {
                 let request = receive_fake_worker_peer_request(
@@ -1829,6 +1844,36 @@ mod receipt_reconciliation {
                 },
             )
             .await;
+            if !successor_runs {
+                return;
+            }
+            let next = receive_fake_worker_peer_request(
+                &listener,
+                &worker_id,
+                &worker_machine_id,
+                &worker_public_key,
+                &worker_private_key,
+                None,
+            )
+            .await;
+            assert_eq!(
+                super::lost_worker_run::submitted_home_prompt(&next.request),
+                Some((leased_agent_id.as_str(), successor_prompt_id.as_str())),
+                "after an interrupted admission home may only submit its queued successor: {:?}",
+                next.request
+            );
+            send_fake_worker_peer_response(
+                next,
+                &worker_id,
+                &worker_private_key,
+                &home_public_key,
+                super::lost_worker_run::submitted(
+                    &successor_prompt_id,
+                    &leased_agent_id,
+                    "worker-run-successor",
+                ),
+            )
+            .await;
         });
 
         if relay_error_first.is_some() {
@@ -1870,7 +1915,10 @@ mod receipt_reconciliation {
             )
             .await
             .expect("definitive worker rejection should reconcile"));
-        server.await.expect("fake relay should serve one receipt");
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("fake worker should see every request home sends")
+            .expect("fake relay should serve the receipt and only the successor");
 
         let session = fixture
             .runtime
@@ -1883,23 +1931,59 @@ mod receipt_reconciliation {
             .owned
             .prompt_state_owner
             .state_parts(&session, &fixture.agent_id);
-        assert!(
-            active.is_none(),
-            "the rejected original prompt must not stay held"
-        );
-        assert_eq!(queued.len(), 1, "the successor must remain ordered");
-        assert_eq!(queued[0].prompt(), fixture.successor_prompt.prompt());
-        assert_eq!(
-            fixture
+        let agent_state = fixture
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&fixture.agent_id)
+            .expect("failed agent should remain available")
+            .state();
+        if successor_runs {
+            assert_eq!(
+                active.as_ref().map(|prompt| prompt.id()),
+                Some(fixture.successor_prompt_id.as_str()),
+                "the exact queued successor runs next"
+            );
+            assert!(queued.is_empty(), "nothing else stays queued: {queued:?}");
+            assert_ne!(
+                agent_state,
+                crate::agent::AgentState::Error,
+                "an interrupted turn ends without holding the agent in Error"
+            );
+            assert!(
+                !session
+                    .active_interactions()
+                    .iter()
+                    .any(|i| i.id().starts_with("task-blocked-")),
+                "an interrupted turn ends without an owner card"
+            );
+            let ended = fixture
                 .runtime
                 .owned
-                .agent_store
-                .get_agent(&fixture.agent_id)
-                .expect("failed agent should remain available")
-                .state(),
-            crate::agent::AgentState::Error,
-            "a provider-admission failure must remain visible"
-        );
+                .durable_state_store
+                .agent_tasks(Some(&fixture.session_id), Some(&fixture.agent_id))
+                .expect("agent tasks should load")
+                .into_iter()
+                .find(|task| task.prompt_id == fixture.dispatch.prompt_id)
+                .expect("the interrupted turn keeps its task");
+            assert_eq!(
+                ended.state,
+                crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+                "the interrupted turn's task ends with its outcome: {ended:?}"
+            );
+        } else {
+            assert!(
+                active.is_none(),
+                "the rejected original prompt must not stay held"
+            );
+            assert_eq!(queued.len(), 1, "the successor must remain ordered");
+            assert_eq!(queued[0].prompt(), fixture.successor_prompt.prompt());
+            assert_eq!(
+                agent_state,
+                crate::agent::AgentState::Error,
+                "a provider-admission failure must remain visible"
+            );
+        }
 
         let events = fixture
             .runtime
@@ -5867,7 +5951,11 @@ mod lost_worker_run {
         fixture
     }
 
-    fn submitted(prompt_id: &str, leased_agent_id: &str, run: &str) -> RelayPeerResponse {
+    pub(super) fn submitted(
+        prompt_id: &str,
+        leased_agent_id: &str,
+        run: &str,
+    ) -> RelayPeerResponse {
         RelayPeerResponse::LeasedPromptSubmitted {
             provider_run_id: run.to_string(),
             outcome: crate::session::PromptSubmissionOutcome::Started {
@@ -5882,7 +5970,7 @@ mod lost_worker_run {
         }
     }
 
-    fn submitted_home_prompt(request: &RelayPeerRequest) -> Option<(&str, &str)> {
+    pub(super) fn submitted_home_prompt(request: &RelayPeerRequest) -> Option<(&str, &str)> {
         let RelayPeerRequest::SubmitLeasedPrompt {
             leased_agent_id,
             git_context,

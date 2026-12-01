@@ -1012,6 +1012,78 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    /// The worker lost this admission after binding its provider run, so the turn may have
+    /// partly run and nothing will finish it. Like a lost accepted turn it ends failed with
+    /// `outcome`, is never replayed, its task resolves, and the queued successor runs next.
+    /// Home never recorded the worker's run, so the ending is keyed to the exact prompt.
+    pub(super) async fn end_interrupted_remote_prompt_admission(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+        outcome: crate::provider::TurnOutcome,
+    ) -> Result<(), DaemonError> {
+        let session = self.owned.session_store.get_session(&dispatch.session_id)?;
+        let (Some(prompt), queued) = self
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &dispatch.agent_id)
+        else {
+            return Ok(());
+        };
+        if prompt.id() != dispatch.prompt_id {
+            return Ok(());
+        }
+        let agent = self.owned.agent_store.get_agent(&dispatch.agent_id)?;
+        let Some(binding) = agent.remote_execution().filter(|current| {
+            current.leased_agent_id == dispatch.leased_agent_id
+                && current.active_worker_provider_run_id.is_none()
+        }) else {
+            return Err(DaemonError::LocalTransport {
+                operation: "end interrupted remote prompt admission",
+                message: "the worker binding changed before the interrupted admission settled"
+                    .into(),
+            });
+        };
+        crate::logging::warn_with_fields(
+            "daemon.remote_prompt_dispatch",
+            "ending an interrupted remote prompt admission without replay",
+            serde_json::json!({
+                "session_id": dispatch.session_id,
+                "agent_id": dispatch.agent_id,
+                "worker_kernel_id": binding.worker_kernel_id,
+                "leased_agent_id": binding.leased_agent_id,
+                "prompt_id": dispatch.prompt_id,
+                "prompt_replayed": false,
+            }),
+        );
+        self.record_leased_event_receipt(dispatch, None, "rejected");
+        self.owned
+            .update_metaagent_event_prompt_delivery_for_prompt(
+                &dispatch.prompt_id,
+                crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus::Failed,
+                Some(outcome.reason.clone()),
+            );
+        let mut termination = crate::provider::ProviderRunTermination::host_lost(
+            &outcome.reason,
+            crate::session::unix_epoch_ms(),
+        );
+        termination.failure = Some(outcome);
+        self.settle_remote_prompt_receipt(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            super::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
+                prompt_id: &dispatch.prompt_id,
+                binding,
+                provider_run_id: &format!("remote-dispatch:{}", dispatch.prompt_id),
+                termination: Some(termination),
+                diagnostic: None,
+            },
+            queued.front(),
+        )
+        .await?;
+        self.schedule_agent_lifecycle_sweep();
+        Ok(())
+    }
+
     fn log_remote_prompt_recovery_retry(
         &self,
         session_id: &str,

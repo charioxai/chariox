@@ -19,6 +19,17 @@ impl KernelRuntimeState {
         mut after_failed_ack: impl FnMut() + Send,
     ) -> Result<(), DaemonError> {
         use super::remote_prompt_owned_state::RemotePromptDispatchSettlement;
+        if let Err(
+            error @ DaemonError::RemotePromptRejected {
+                reason: crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+            },
+        ) = &result
+        {
+            let outcome = remote_dispatch_failure_outcome(error, &dispatch.worker_kernel_id);
+            return self
+                .end_interrupted_remote_prompt_admission(&dispatch, outcome)
+                .await;
+        }
         if let Some(reason) = result
             .as_ref()
             .err()
