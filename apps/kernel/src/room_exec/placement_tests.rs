@@ -524,3 +524,153 @@ async fn interleaved_lists_from_another_room_leave_each_room_its_own_turns() {
     }
     assert!(named, "the answering target's hold was never named");
 }
+
+/// A target that counts how often it is asked for a launch's state, and answers after `delay`.
+struct Counted {
+    inner: Arc<SecondKernel>,
+    asks: std::sync::atomic::AtomicUsize,
+    delay: Duration,
+}
+
+impl ExecPlacement for Counted {
+    fn open<'a>(
+        &'a self,
+        intent: &'a LaunchIntent,
+        attributed_agent: Option<String>,
+        deadline_unix_ms: Option<u64>,
+    ) -> PlacementFuture<'a, String> {
+        self.inner.open(intent, attributed_agent, deadline_unix_ms)
+    }
+    fn write<'a>(&'a self, id: &'a str, offset: u64, data: &'a str) -> PlacementFuture<'a, u64> {
+        self.inner.write(id, offset, data)
+    }
+    fn close_stdin<'a>(&'a self, id: &'a str, offset: u64) -> PlacementFuture<'a, u64> {
+        self.inner.close_stdin(id, offset)
+    }
+    fn read<'a>(
+        &'a self,
+        id: &'a str,
+        after_cursor: u64,
+        wait: Duration,
+    ) -> PlacementFuture<'a, ExecOutput> {
+        self.inner.read(id, after_cursor, wait)
+    }
+    fn cancel<'a>(&'a self, id: &'a str) -> PlacementFuture<'a, ()> {
+        self.inner.cancel(id)
+    }
+    fn state<'a>(&'a self, id: &'a str) -> PlacementFuture<'a, Option<ExecState>> {
+        Box::pin(async move {
+            self.asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.inner.state(id).await
+        })
+    }
+}
+
+/// Places `count` held launches of `first`, each on its own second kernel that holds it too, and
+/// waits until every one is held there.
+async fn placed_held_there(
+    first: &RoomExecService,
+    home: &Path,
+    away: &Path,
+    count: usize,
+    delay: Duration,
+) -> Vec<(String, Arc<Counted>)> {
+    let mut placed = Vec::new();
+    for _ in 0..count {
+        let id = open_held(first, home, "true", None);
+        queued(first, &id).await;
+        let target = Arc::new(Counted {
+            inner: Arc::new(SecondKernel {
+                service: limited(0, u64::MAX / 2),
+                cwd: away.to_path_buf(),
+                refuse: false,
+                silent: false,
+            }),
+            asks: Default::default(),
+            delay,
+        });
+        first
+            .place("room", &id, "kernel-a", target.clone())
+            .unwrap();
+        placed.push((id, target));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while placed.iter().any(|(_, target)| {
+            !target
+                .inner
+                .service
+                .list("room")
+                .iter()
+                .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+        }) || first
+            .list("room")
+            .iter()
+            .any(|exec| exec.state != ExecState::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every launch is held by its other kernel");
+    placed
+}
+
+/// Reviewer P2 (row 526): one more answering target than a list asks at a time. Asks that end free
+/// their slot for the next launch within the same bound, so one list names every hold.
+#[tokio::test]
+async fn one_list_names_every_hold_when_more_targets_answer_than_it_asks_at_a_time() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let placed = placed_held_there(
+        &first,
+        home.path(),
+        away.path(),
+        PLACED_STATE_ASKS + 1,
+        Duration::ZERO,
+    )
+    .await;
+    let listed = first.list_with_placed("room").await;
+    for (id, _) in &placed {
+        assert!(
+            listed
+                .iter()
+                .any(|exec| &exec.exec_id == id && matches!(exec.state, ExecState::Queued { .. })),
+            "{id} not named as held: {listed:?}"
+        );
+    }
+}
+
+/// Reviewer P2 (row 526): two lists at once ask a launch's kernel once between them, so a delayed
+/// answer never lands after a newer one.
+#[tokio::test]
+async fn simultaneous_lists_ask_a_launchs_kernel_once_at_a_time() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let placed = placed_held_there(
+        &first,
+        home.path(),
+        away.path(),
+        1,
+        Duration::from_millis(300),
+    )
+    .await;
+    let (one, two) = tokio::join!(
+        first.list_with_placed("room"),
+        first.list_with_placed("room")
+    );
+    assert_eq!(
+        placed[0].1.asks.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "{one:?} {two:?}"
+    );
+    let after = first.list_with_placed("room").await;
+    assert!(
+        after
+            .iter()
+            .any(|exec| matches!(exec.state, ExecState::Queued { .. })),
+        "{after:?}"
+    );
+}
