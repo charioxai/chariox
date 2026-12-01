@@ -1747,7 +1747,7 @@ mod receipt_reconciliation {
         rejected_original_worker_receipt_settles_once(
             None,
             crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
-            "may have partly run. Check the agent's work before sending it again.",
+            "restarted while starting this turn, so it may have partly run.",
             true,
         )
         .await;
