@@ -118,10 +118,16 @@ impl PumpState {
         let interval = self
             .frame_interval
             .unwrap_or(Duration::from_nanos(1_000_000_000 / 30));
-        // At 60fps (~16.7ms interval), normal viewer vsync + decode hold exceeds one
-        // frame interval and spuriously closes the gate; keep at least one 30fps
-        // pacing window (~33ms) of headroom so 60fps streams stay fluid.
-        interval.max(Duration::from_nanos(1_000_000_000 / 30)) + jitter + Duration::from_millis(5)
+        // At 60fps (~16.7ms interval), VideoSink's sustained-motion pacer holds up to
+        // three frames (~50ms) ahead of presentation before acknowledging; give sustained
+        // 60fps lanes 60ms of pacing headroom so the gate never spuriously drops frames,
+        // while keeping the tighter 30fps (~33ms) allowance for slower or idle lanes.
+        let pacing = if interval < Duration::from_millis(22) {
+            Duration::from_millis(60)
+        } else {
+            interval.max(Duration::from_nanos(1_000_000_000 / 30))
+        };
+        pacing + jitter + Duration::from_millis(5)
     }
     fn admit(&mut self, now: Instant) -> Gate {
         if self.paused {
@@ -1247,5 +1253,33 @@ mod tests {
         }
         assert_eq!(closures, 0);
         assert_eq!(state.rtt_floor(), Duration::from_millis(90));
+    }
+
+    #[test]
+    fn mp10_60fps_sustained_paced_receiver_hold_never_closes_the_gate() {
+        let start = Instant::now();
+        let mut state = PumpState::default();
+        state.acknowledge(0, false, start, None);
+        let mut arrivals = VecDeque::new();
+        let mut closures = 0;
+        let mut sequence = 0;
+        for ms in 0..2000u64 {
+            let now = start + Duration::from_millis(ms);
+            while arrivals.front().is_some_and(|(at, _)| *at <= ms) {
+                let (_, sequence) = arrivals.pop_front().unwrap();
+                let hold = if sequence > 8 { 50 } else { 8 };
+                state.acknowledge(sequence, false, now, Some(hold));
+            }
+            if matches!(state.admit(now), Gate::Closed) {
+                closures += 1;
+            } else if ms % 17 == 0 {
+                sequence += 1;
+                state.sent_frame(sequence, now);
+                let hold = if sequence > 8 { 50 } else { 8 };
+                arrivals.push_back((ms + 62 + hold, sequence));
+            }
+        }
+        assert_eq!(closures, 0);
+        assert_eq!(state.rtt_floor(), Duration::from_millis(62));
     }
 }
