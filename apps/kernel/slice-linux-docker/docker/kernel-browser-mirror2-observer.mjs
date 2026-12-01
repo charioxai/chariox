@@ -213,14 +213,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return true;
     };
     // The families a document's stacks name only settle with the document: a class/style/lang/face change or inserted
-    // content marks the scan stale, and the next drain after a short settle sweeps again (never per keystroke).
-    let stacksDirty = false, stacksScannedAt = -Infinity, stacksTimer = 0;
-    const stacksDue = () => stacksDirty && performance.now() - stacksScannedAt >= 400;
+    // content marks the scan stale, and the next drain after a short settle sweeps again (never per keystroke or click).
+    let stacksDirty = false, stacksScannedAt = -Infinity, stacksMarkedAt = -Infinity, stacksTimer = 0;
+    const stacksDue = () => stacksDirty && performance.now() - stacksScannedAt >= 400 && performance.now() - stacksMarkedAt >= 400;
     const armStacks = () => { stacksTimer ||= setTimeout(() => { stacksTimer = 0; if (!stacksDirty) return; if (stacksDue()) wake(); else armStacks(); }, 400); };
     const observer = new MutationObserver(list => {
       revision++;
-      if (!stacksDirty && list.some(record => record.type === 'attributes' ? ['class', 'style', 'lang', 'face'].includes(record.attributeName) : record.type === 'childList' && record.addedNodes.length)) {
-        stacksDirty = true; armStacks();
+      if (list.some(record => record.type === 'attributes' ? ['class', 'style', 'lang', 'face'].includes(record.attributeName) : record.type === 'childList' && record.addedNodes.length)) {
+        stacksDirty = true; stacksMarkedAt = performance.now(); armStacks();
       }
       for (const record of list) {
         const last = records.at(-1);
@@ -453,14 +453,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // (its MutationObserver record wakes immediately) so toggled control + DOM theme/state travel in one packet.
         const formEvent = event => { const target = event.composedPath()[0] ?? event.target; changedForm(target); if (stateNodes.has(mirrored(target))) { dirty.state.add(target); setTimeout(() => { dirty.state.add(target); wake(); }, 0); } if (target.type === 'radio' && target.name) for (const radio of target.getRootNode().querySelectorAll?.('input[type=radio]') ?? []) if (radio.name === target.name) dirty.form.add(radio); if (target.type === 'radio' || target.type === 'checkbox') setTimeout(wake, 0); else wake(); };
         listen('input', formEvent); listen('change', formEvent); listen('reset', event => { for (const control of event.target.elements ?? []) changedForm(control); wake(); });
-        // Focus and selection taken by a pointer press wait (50 ms at most) for the rest of its click, so the
-        // click's own changes (a menu rendered a frame later) leave in the same packet; other moves wake now.
+        // Focus and selection taken by a pointer press wait briefly (12 ms at most) for the rest of its click, so the
+        // click's own changes leave in the same packet; pointerup/click clears the hold so clicks never stall 50 ms.
         listen('pointerdown', () => { pressedAt = performance.now(); });
         const moved = () => { const { focused, focus_visible, selection, range } = focusState(); if (JSON.stringify([focused, focus_visible, selection, range]) !== reported) wake(); };
-        const soon = () => { if (performance.now() - pressedAt < 100) setTimeout(moved, 50); else moved(); };
+        const soon = () => { if (performance.now() - pressedAt < 100) setTimeout(moved, 12); else moved(); };
         listen('focusin', soon);
         // A key (or a press) can turn the focused element's ring on (off) without moving the focus.
-        const later = () => setTimeout(moved, 0); listen('keydown', later); listen('pointerup', later);
+        const later = () => setTimeout(moved, 0); listen('keydown', later);
+        listen('pointerup', () => { pressedAt = -Infinity; later(); });
+        listen('click', () => { pressedAt = -Infinity; });
         // Popover and dialog transitions (toggle does not bubble: capture sees it); the cursor samples the rest.
         const stateEvent = event => { const target = event.composedPath()[0] ?? event.target; if (target?.nodeType === 1) { dirty.state.add(target); wake(); } };
         listen('toggle', stateEvent); listen('close', stateEvent); listen('selectionchange', event => { selectedDoc = event.target.nodeType === 9 ? event.target : event.target.ownerDocument; soon(); });
@@ -1299,7 +1301,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // Echoes and page changes go alone for one credit; the continuation then resumes even on a busy page.
       if (continuation && (yielded || !urgent && !ops.length)) { yielded = false; ops.push(...continuationOps(chunk())); } else if (continuation) yielded = true;
-      return { ops: fontOps(ops), changed: rebound, ...take(), ...header(), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 50 - performance.now())), loaded: loadedCount() };
+      return { ops: fontOps(ops), changed: rebound, ...take(), ...header(), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() };
     };
     const topBox = node => {
       let [x, y, width, height] = hostBox(node);
