@@ -460,6 +460,7 @@ fn a03_interval_keeps_receipts_when_an_earlier_fire_is_acknowledged_late() {
         sequence: first,
         handled: true,
         now: 60_000,
+        reader: None,
     });
     f.apply(Operation::FireWakes { now: 61_000 });
     f.apply(Operation::Ack {
@@ -468,6 +469,7 @@ fn a03_interval_keeps_receipts_when_an_earlier_fire_is_acknowledged_late() {
         sequence: first,
         handled: true,
         now: 62_000,
+        reader: None,
     });
     let db = f.store.lock_connection("test.wake.receipts").unwrap();
     let receipts: Result<(i64, bool), _> = db.query_row(
@@ -631,6 +633,7 @@ fn a03_one_shot_timer_fires_once_wakes_the_wait_and_records_receipts() {
         sequence: e.sequence,
         handled: true,
         now: 1_700,
+        reader: None,
     });
     let wake = f.wake("t1");
     assert_eq!(wake.last_delivery.as_deref(), Some("handled"));
@@ -679,6 +682,7 @@ fn a03_a_later_turn_retires_an_interrupted_wake_turn_whose_wake_was_handled() {
         sequence: f.inbox()[0].sequence,
         handled: true,
         now: 1_800,
+        reader: None,
     });
     f.apply(Operation::RetireRestartFailure {
         task: "p".into(),
@@ -728,6 +732,7 @@ fn a03_a_later_turn_keeps_an_interrupted_wake_turn_with_another_wake_still_armed
         sequence: f.inbox()[0].sequence,
         handled: true,
         now: 1_800,
+        reader: None,
     });
     let interrupted = f.task();
     f.apply(Operation::RetireRestartFailure {
@@ -755,6 +760,7 @@ fn a_recurring_timer_the_wait_does_not_name_keeps_firing_after_its_first_fire_is
         sequence: first,
         handled: true,
         now: 61_000,
+        reader: None,
     });
     f.wakes(Operation::FireWakes { now: 120_000 });
     let wake = f.wake("interval");
@@ -782,6 +788,7 @@ fn a_recurring_timer_keeps_firing_when_its_first_fire_was_only_acknowledged() {
         sequence: first,
         handled: false,
         now: 61_000,
+        reader: None,
     });
     f.wakes(Operation::FireWakes { now: 120_000 });
     let wake = f.wake("interval");
@@ -815,6 +822,7 @@ fn a03_interval_timer_coalesces_missed_fires_and_stays_armed() {
         sequence: events[0].sequence,
         handled: true,
         now: 359_999,
+        reader: None,
     });
     f.wakes(Operation::FireWakes { now: 360_000 });
     assert_eq!(f.inbox().len(), 2);
@@ -1121,6 +1129,7 @@ fn a03_wake_admission_survives_more_than_one_page_of_handled_history() {
             sequence: event.sequence,
             handled: true,
             now: 100,
+            reader: None,
         });
     }
     f.apply(Operation::ProcessExited {
@@ -1205,6 +1214,7 @@ fn recurring_timer_ack_only_passes_keep_running_after_six_wakes() {
             sequence: e.sequence,
             handled: true,
             now: now + 5,
+            reader: None,
         });
         f.apply(Operation::Yield {
             task: "p".into(),
@@ -1430,6 +1440,7 @@ fn a03_wake_history_and_receipts_are_bounded() {
             sequence: e.sequence,
             handled: true,
             now: n * 60_000 + 1,
+            reader: None,
         });
     }
     let receipts = f.store.agent_wake_receipts(None, None).unwrap();
@@ -1455,6 +1466,7 @@ fn a03_wake_history_and_receipts_are_bounded() {
             sequence: f.wake(&id).last_sequence.unwrap(),
             handled: true,
             now: 51,
+            reader: None,
         });
     }
     let wakes = f.store.agent_wakes(None, None).unwrap();
@@ -1511,6 +1523,7 @@ fn security_f1_recurring_fire_coalesces_until_handled() {
         sequence: seq,
         handled: true,
         now: 181001,
+        reader: None,
     });
     f.apply(Operation::FireWakes { now: 181002 });
     assert_eq!(f.wake("recurring").fire_count, 2);
@@ -1575,6 +1588,7 @@ fn security_f1_full_recipient_does_not_stop_peer_timers() {
         sequence: oldest,
         handled: true,
         now: 1001,
+        reader: None,
     });
     f.apply(Operation::FireWakes { now: 1002 });
     assert_eq!(f.wake("healthy").state, "fired");
@@ -1835,6 +1849,7 @@ fn a10_owner_resume_reconciles_already_handled_source_loss_once() {
             sequence,
             handled: true,
             now,
+            reader: None,
         })
     };
     ack(51);
@@ -2236,6 +2251,7 @@ mod driver_sources {
             sequence: first,
             handled: true,
             now: 60_000,
+            reader: None,
         });
         f.apply(Operation::FireWakes { now: 61_000 });
         f.apply(Operation::Ack {
@@ -2244,6 +2260,7 @@ mod driver_sources {
             sequence: first,
             handled: true,
             now: 62_000,
+            reader: None,
         });
         let db = f.store.lock_connection("test.wake.receipts").unwrap();
         let receipts: Result<(i64, bool), _> = db.query_row(
@@ -2365,6 +2382,7 @@ mod driver_sources {
             sequence: e.sequence,
             handled: true,
             now: 1_700,
+            reader: None,
         });
         let wake = f.wake("t1");
         assert_eq!(wake.last_delivery.as_deref(), Some("handled"));
@@ -2395,6 +2413,7 @@ mod driver_sources {
             sequence: events[0].sequence,
             handled: true,
             now: 359_999,
+            reader: None,
         });
         f.wakes(Operation::FireWakes { now: 360_000 });
         assert_eq!(f.inbox().len(), 2);
@@ -2678,6 +2697,7 @@ mod driver_sources {
                 sequence: event.sequence,
                 handled: true,
                 now: 100,
+                reader: None,
             });
         }
         f.apply(exited("process".into(), None, "process_lost", 300_000));
@@ -2885,6 +2905,7 @@ mod driver_sources {
                 sequence: e.sequence,
                 handled: true,
                 now: n * 60_000 + 1,
+                reader: None,
             });
         }
         let receipts = f.store.agent_wake_receipts(None, None).unwrap();
@@ -2905,6 +2926,7 @@ mod driver_sources {
                 sequence: f.wake(&id).last_sequence.unwrap(),
                 handled: true,
                 now: 51,
+                reader: None,
             });
         }
         let wakes = f.store.agent_wakes(None, None).unwrap();
@@ -2961,6 +2983,7 @@ mod driver_sources {
             sequence: seq,
             handled: true,
             now: 181001,
+            reader: None,
         });
         f.apply(Operation::FireWakes { now: 181002 });
         assert_eq!(f.wake("recurring").fire_count, 2);
@@ -3025,6 +3048,7 @@ mod driver_sources {
             sequence: oldest,
             handled: true,
             now: 1001,
+            reader: None,
         });
         f.apply(Operation::FireWakes { now: 1002 });
         assert_eq!(f.wake("healthy").state, "fired");
@@ -3211,6 +3235,7 @@ mod driver_sources {
             sequence: event.sequence,
             handled: true,
             now: due + 4,
+            reader: None,
         });
         f.apply(Operation::Settle {
             room: "room".into(),

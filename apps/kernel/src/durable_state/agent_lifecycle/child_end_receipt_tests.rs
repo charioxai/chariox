@@ -91,6 +91,7 @@ fn a_receipt_after_the_handled_child_finished_settles_the_delegate() {
         sequence: finished.sequence,
         handled: true,
         now: 3,
+        reader: None,
     });
     // Then the receipt of the child's task end lands, folded into that child_finished.
     f.apply(Operation::SourceOutcome {

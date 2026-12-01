@@ -35,6 +35,7 @@ async fn finding_a_held_decisions_event_does_not_read_the_whole_inbox() {
                 sequence: event.sequence,
                 handled: true,
                 now: 1,
+                reader: None,
             })
             .unwrap();
     }

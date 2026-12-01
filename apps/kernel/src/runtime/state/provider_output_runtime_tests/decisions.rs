@@ -1477,6 +1477,7 @@ async fn a_decision_the_holder_answered_can_be_acknowledged_by_sequence() {
         .ack_agent_inbox(
             &t.room,
             &t.p,
+            None,
             &serde_json::json!({"sequence": sequence, "handled": true}),
             1,
         )
@@ -1498,7 +1499,7 @@ async fn a_decision_whose_card_is_gone_can_be_acknowledged() {
     t.raise(permission("perm-gone", &t.c)).await;
     let sequence = t.decision_events(&t.p)[0].sequence;
     let handled = serde_json::json!({"sequence": sequence, "handled": true});
-    let ack = || t.runtime.ack_agent_inbox(&t.room, &t.p, &handled, 1);
+    let ack = || t.runtime.ack_agent_inbox(&t.room, &t.p, None, &handled, 1);
     assert!(ack().await.is_err(), "a live card still needs its answer");
     // What a restart leaves behind: no responder and no card in the room.
     t.runtime
@@ -1514,7 +1515,7 @@ async fn a_decision_whose_card_is_gone_can_be_acknowledged() {
     }
     let read = t
         .runtime
-        .read_agent_inbox(&t.room, &t.p, &serde_json::json!({}))
+        .read_agent_inbox(&t.room, &t.p, None, &serde_json::json!({}))
         .unwrap();
     let view = read["events"]
         .as_array()
@@ -1580,7 +1581,7 @@ impl Tree {
     /// `agent` reads its inbox in its turn, the way the `events.inbox` tool does.
     fn read_inbox(&self, agent: &str) {
         self.runtime
-            .read_agent_inbox(&self.room, agent, &serde_json::json!({}))
+            .read_agent_inbox(&self.room, agent, None, &serde_json::json!({}))
             .unwrap();
     }
 }

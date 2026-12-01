@@ -310,6 +310,7 @@ impl KernelRuntimeOwnedState {
                     sequence: event.sequence,
                     handled: true,
                     now: crate::session::unix_epoch_ms(),
+                    reader: None,
                 },
             };
             if let Err(error) = self.durable_state_store.agent_lifecycle(operation) {

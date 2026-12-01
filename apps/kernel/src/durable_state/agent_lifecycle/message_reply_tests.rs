@@ -110,6 +110,7 @@ fn read(f: &Fixture, question: &InboxEvent) {
         room: "room".into(),
         agent: "peer".into(),
         sequences: vec![question.sequence],
+        reader: None,
     });
 }
 
@@ -120,6 +121,7 @@ fn ack_question(f: &Fixture, question: &InboxEvent, handled: bool) {
         sequence: question.sequence,
         handled,
         now: 5,
+        reader: None,
     });
 }
 

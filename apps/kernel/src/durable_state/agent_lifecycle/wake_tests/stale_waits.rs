@@ -176,6 +176,7 @@ fn c6_an_earlier_wait_whose_source_was_handled_starts_no_turn_at_its_deadline() 
             sequence: e.sequence,
             handled: true,
             now: 2_500,
+            reader: None,
         });
     }
     begin(&f, "q");

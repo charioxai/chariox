@@ -194,7 +194,7 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
         let read = a
             .router
             .runtime_state
-            .read_agent_inbox(&a.room, a.agent.id(), &serde_json::json!({}))
+            .read_agent_inbox(&a.room, a.agent.id(), None, &serde_json::json!({}))
             .unwrap();
         let view = read["events"]
             .as_array()

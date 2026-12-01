@@ -271,6 +271,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             room,
             agent,
             sequences,
+            reader,
         } => {
             // Shown first: a reply request read while still pending is bound to the reading turn
             // before an urgent message is promoted out of pending below.
@@ -280,6 +281,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     room: room.clone(),
                     agent: agent.clone(),
                     sequences: sequences.clone(),
+                    reader,
                 },
             )?;
             for sequence in &sequences {
@@ -305,6 +307,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             room,
             agent,
             sequences,
+            reader,
         } => {
             for sequence in sequences {
                 tx.execute(
@@ -312,7 +315,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     params![room, agent, sql_integer(sequence)?],
                 )
                 .map_err(sql)?;
-                super::replies::read_in_turn(tx, &room, &agent, sequence)?;
+                super::replies::read_in_turn(tx, &room, &agent, sequence, reader.as_ref())?;
             }
             Ok(Outcome::Saved)
         }
@@ -534,6 +537,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         sequence,
                         handled: e.is_source_outcome(),
                         now,
+                        reader: None,
                     },
                 )? {
                     e = acked;
@@ -573,6 +577,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             sequence,
             handled,
             now,
+            reader,
         } => {
             let mut e = get_event(tx, &room, &agent, sequence)?;
             if matches!(e.state.as_str(), "submitting" | "uncertain" | "blocked") {
@@ -586,7 +591,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     "handle the child's ended time limit first, then acknowledge with handled: true",
                 ));
             }
-            super::replies::read_in_turn(tx, &room, &agent, sequence)?;
+            super::replies::read_in_turn(tx, &room, &agent, sequence, reader.as_ref())?;
             // Reading a pending check-in during independent work is not admission
             // of its goal continuation. Keep it deliverable through the shared owner.
             if e.state == "pending"
@@ -676,6 +681,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             sequences,
             handled,
             now,
+            reader,
         } => {
             let (mut acknowledged, mut unsettled) = (Vec::new(), Vec::new());
             for sequence in sequences {
@@ -695,6 +701,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         sequence,
                         handled,
                         now,
+                        reader: reader.clone(),
                     },
                 )
                 .map_err(|e| {

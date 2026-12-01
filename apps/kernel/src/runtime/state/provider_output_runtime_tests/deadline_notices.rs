@@ -87,6 +87,7 @@ async fn a_deadline_notice_requires_handled_for_single_and_bulk_ack() {
             room: team.room.clone(),
             agent: team.parent.clone(),
             sequences: vec![event.sequence],
+            reader: None,
         })
         .unwrap();
     let bulk = team
@@ -94,6 +95,7 @@ async fn a_deadline_notice_requires_handled_for_single_and_bulk_ack() {
         .ack_agent_inbox(
             &team.room,
             &team.parent,
+            None,
             &serde_json::json!({"through": event.sequence}),
             11,
         )
@@ -106,6 +108,7 @@ async fn a_deadline_notice_requires_handled_for_single_and_bulk_ack() {
             .ack_agent_inbox(
                 &team.room,
                 &team.parent,
+                None,
                 &serde_json::json!({"sequence": event.sequence}),
                 12,
             )
@@ -121,6 +124,7 @@ async fn a_deadline_notice_requires_handled_for_single_and_bulk_ack() {
         .ack_agent_inbox(
             &team.room,
             &team.parent,
+            None,
             &serde_json::json!({"sequence": event.sequence, "handled": true}),
             13,
         )

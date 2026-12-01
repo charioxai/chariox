@@ -1635,6 +1635,7 @@ async fn wake_listing_filters_armed_sources_and_pages_retained_receipts() {
                 sequence: wake.last_sequence.unwrap(),
                 handled: true,
                 now: crate::session::unix_epoch_ms(),
+                reader: None,
             })
             .unwrap();
     }
@@ -3290,6 +3291,7 @@ async fn assert_stated_wait_rescue_after_retention(ordinary_timer: bool, prune: 
                     sequence: fired_wake.last_sequence.unwrap(),
                     handled: true,
                     now: fired + n + 1,
+                    reader: None,
                 })
                 .unwrap();
         }

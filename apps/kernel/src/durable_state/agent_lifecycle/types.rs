@@ -327,6 +327,13 @@ pub(crate) enum WakeEnd {
     /// The source can no longer be observed; it is never relaunched.
     Lost,
 }
+/// The task and turn an inbox tool call ran in, as the tool dispatch validated them: a reply
+/// request read there settles when that turn ends.
+#[derive(Clone)]
+pub(crate) struct InboxReader {
+    pub(crate) task: String,
+    pub(crate) prompt: String,
+}
 #[derive(Clone)]
 #[allow(
     clippy::large_enum_variant,
@@ -637,12 +644,14 @@ pub(crate) enum Operation {
         room: String,
         agent: String,
         sequences: Vec<u64>,
+        reader: Option<InboxReader>,
     },
     /// The explicit inbox tool successfully returned these rows to their recipient.
     MarkRead {
         room: String,
         agent: String,
         sequences: Vec<u64>,
+        reader: Option<InboxReader>,
     },
     Defer {
         room: String,
@@ -701,6 +710,7 @@ pub(crate) enum Operation {
         sequence: u64,
         handled: bool,
         now: u64,
+        reader: Option<InboxReader>,
     },
     /// Acknowledge each event in one transaction, so a batch waits for the writer once.
     AckEach {
@@ -709,6 +719,7 @@ pub(crate) enum Operation {
         sequences: Vec<u64>,
         handled: bool,
         now: u64,
+        reader: Option<InboxReader>,
     },
     Progress {
         task: String,

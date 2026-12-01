@@ -192,8 +192,12 @@ impl KernelRuntimeState {
             return Err(ledger::accepted_wait_error(&task.reason));
         }
         let now = crate::session::unix_epoch_ms();
+        let turn = ledger::InboxReader {
+            task: task.task_id.clone(),
+            prompt: prompt.id().to_owned(),
+        };
         let payload = match name {
-            "chariox.events.inbox" => self.read_agent_inbox(room, actor, &args)?,
+            "chariox.events.inbox" => self.read_agent_inbox(room, actor, Some(turn), &args)?,
             "chariox.events.subscriptions" => self.agent_subscription_listing(task, &args)?,
             "chariox.events.unsubscribe" => {
                 let id = args["registration_id"]
@@ -323,7 +327,10 @@ impl KernelRuntimeState {
                     })?;
                 serde_json::json!({"registration_id":id})
             }
-            "chariox.events.ack" => self.ack_agent_inbox(room, actor, &args, now).await?,
+            "chariox.events.ack" => {
+                self.ack_agent_inbox(room, actor, Some(turn), &args, now)
+                    .await?
+            }
             "chariox.events.yield" => {
                 let ids: Vec<String> = serde_json::from_value(args["registration_ids"].clone())
                     .map_err(|_| ledger::error("registration_ids required"))?;
