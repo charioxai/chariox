@@ -919,11 +919,28 @@ export class KernelBrowserHost {
     try {
       // The page session is configured (no scrollbar gutter, window layout, signed first request) before the first
       // document loads: a setting that arrives after the first layout leaves that document as it was.
-      const nativeVp = this.windowLayout && !this.restoring && this.chromium.desktop
-        ? Promise.resolve(browser.nativeViewport?.(targetId)).catch(() => null)
+      const tabbed = this.chromium.desktop && this.chromeWindows?.bound?.tabbed?.isCurrent?.() ? this.chromeWindows.bound.tabbed : null;
+      const cachedNative = tabbed?.page_rect?.width > 0 && tabbed?.page_rect?.height > 0 && tabbed?.scale > 0
+        ? { target_id: targetId, width: Math.floor(tabbed.page_rect.width / tabbed.scale), height: Math.floor(tabbed.page_rect.height / tabbed.scale) }
         : null;
-      const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: !this.restoring });
-      const layoutDone = this.windowLayout && !this.restoring ? this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout, nativeVp).catch(() => {}) : null;
+      let initialLayout = null;
+      if (this.windowLayout && !this.restoring && (!this.chromium.desktop || cachedNative) && browser.canonical && !browser.applyCanonicalDisplay) {
+        initialLayout = cachedNative
+          ? { width: Math.min(this.windowLayout.width, 2 * Math.floor(cachedNative.width / 2)), height: Math.min(this.windowLayout.height, 2 * Math.floor(cachedNative.height / 2)) }
+          : { width: this.windowLayout.width, height: this.windowLayout.height };
+      }
+      const nativeVp = !initialLayout && this.windowLayout && !this.restoring && this.chromium.desktop
+        ? (cachedNative ? Promise.resolve(cachedNative) : Promise.resolve(browser.nativeViewport?.(targetId)).catch(() => null))
+        : null;
+      const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: !this.restoring, initialLayout });
+      let layoutDone = null;
+      if (initialLayout && browser.viewportByTarget?.has?.(targetId)) {
+        const before = this.pageSize(tabId);
+        this.layouts.set(tabId, { ...initialLayout, subscriptionId: 'resize' });
+        this.noteLayout(tabId, before);
+      } else if (this.windowLayout && !this.restoring) {
+        layoutDone = this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout, nativeVp).catch(() => {});
+      }
       const frameDone = !this.restoring && !browser.currentPageFrame?.(targetId) && browser.seedPageFrame
         ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})
         : null;

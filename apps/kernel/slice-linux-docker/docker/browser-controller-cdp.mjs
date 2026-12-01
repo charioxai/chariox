@@ -532,7 +532,18 @@ export class BrowserCdpClient {
       && (connection === undefined || connection.isOpen());
   }
 
-  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false) {
+  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null) {
+    let layoutOp = null;
+    if (initialLayout && targetId && this.canonical && !this.applyCanonicalDisplay) {
+      this.layoutByTarget.set(targetId, { width: initialLayout.width, height: initialLayout.height });
+      const metrics = this.layoutMetrics(targetId, this.canonical);
+      const key = JSON.stringify(metrics);
+      if (this.viewportByTarget.get(targetId)?.key !== key) {
+        layoutOp = this.setPageMetrics(connection, sessionId, metrics).then(applied => {
+          this.viewportByTarget.set(targetId, { key, metrics: applied });
+        }, () => {});
+      }
+    }
     const results = await Promise.allSettled([
       ...(this.focusWorldSource ? [connection.send("Page.addScriptToEvaluateOnNewDocument", {
         source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: true,
@@ -542,6 +553,7 @@ export class BrowserCdpClient {
       connection.send("Runtime.enable", {}, sessionId),
       connection.send("Network.enable", responseBufferLimits, sessionId),
       connection.send("Inspector.enable", {}, sessionId),
+      ...(layoutOp ? [layoutOp] : []),
       ...(seedFrame && targetId && !this.currentPageFrame?.(targetId) && this.seedPageFrame
         ? [connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) this.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})]
         : []),
@@ -1598,8 +1610,8 @@ export class BrowserCdpClient {
     };
   }
 
-  async ensureTargetSession(connection, targetId, { seedFrame = false } = {}) {
-    return this.ensureTargetSessionFor(connection, targetId, (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, seedFrame));
+  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null } = {}) {
+    return this.ensureTargetSessionFor(connection, targetId, (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, seedFrame, initialLayout));
   }
 
   // MP-08/MP-10/MP-11: short-lived workers can exit after Target.getTargets.
