@@ -626,7 +626,7 @@ export function createCliCommandActionComposition(deps: CliCommandActionComposit
       ...(isAttached() ? { sessionId: sessionState().id, agentId: focusedAgentId() } : {}),
     }),
     logoutProvider: (provider, accountProfile, endEverywhere) => logoutProvider(client, provider, accountProfile, endEverywhere),
-    refreshWaitingRoomInventory: async () => { await refreshWaitingRoomData() },
+    refreshMachineInventory: async () => { await refreshWaitingRoomData() },
     listProviderAccountCopyOffers: () => listProviderAccountCopyOffers(client),
     accountCopyBinding: () => (client as typeof client & {currentClient?(): typeof client}).currentClient?.() ?? client,
     copyProviderAccountFromKernel: offer => {

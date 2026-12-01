@@ -167,6 +167,8 @@ pub(crate) fn start(router: Arc<CommandRouter>) {
 
 fn watch(router: Weak<CommandRouter>, runtime: Option<tokio::runtime::Handle>) {
     let tick = crate::runtime::stall_watchdog::STALL_THRESHOLD;
+    // Asked once: the loop starts no subprocess on its ticks.
+    let supervisor = restart_supervisor();
     let mut degraded = false;
     loop {
         std::thread::sleep(tick);
@@ -194,7 +196,6 @@ fn watch(router: Weak<CommandRouter>, runtime: Option<tokio::runtime::Handle>) {
                 holder,
                 token_lifetime,
             } => {
-                let supervisor = restart_supervisor();
                 crate::logging::error_with_fields(
                     "kernel.wedge_watchdog",
                     "one operation has held the kernel for longer than its relay token lasts",
@@ -213,8 +214,8 @@ fn watch(router: Weak<CommandRouter>, runtime: Option<tokio::runtime::Handle>) {
                         .unwrap_or(u64::MAX),
                 };
                 let marker = config.private_runtime_state_root().join(MARKER_FILE);
-                match supervisor {
-                    Some(supervisor) => recover(&supervisor, &reason, &marker),
+                match &supervisor {
+                    Some(supervisor) => recover(supervisor, &reason, &marker),
                     None => {
                         degraded = true;
                         crate::logging::error_with_fields(

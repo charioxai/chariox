@@ -111,7 +111,7 @@ pub(crate) async fn execute_history_request(
 ) -> Result<LocalDaemonResponse, DaemonError> {
     match request {
         LocalDaemonRequest::GetSessionUsage(request) => {
-            runtime_state.session_snapshot(&request.session_id).await?;
+            runtime_state.session_with_agents(&request.session_id)?;
             Ok(LocalDaemonResponse::SessionUsage {
                 report: crate::usage_accounting::report::load(
                     &operational_history_store,
