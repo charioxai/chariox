@@ -120,15 +120,25 @@ async function cell2() {
   assert.deepEqual(rest.waits, ["sub-agent w2"])
 }
 
+// w2's own successful end reaches the parent once, and a later parent turn handles exactly that
+// notice; the turn is read from the inbox row, so a wake shorter than a poll still counts.
+const childFinished = id => d.query(`SELECT payload FROM agent_inbox WHERE agent_id = '${room.agent}' ORDER BY sequence`)
+  .map(row => JSON.parse(row.payload)).filter(event => event.kind === "child_finished" && event.payload?.child_agent_id === id)
 async function cell3() {
   const from = timeline.length
   await until(() => childEnded(firstPair.w2), "w2 ends on its own", 600000)
-  let woke = null
-  await until(async () => { const now = await parent("C3-wake"); if (now.status === "working") woke = now; return woke }, "w2's end wakes the parent", 180000)
+  await until(async () => childFinished(firstPair.w2).some(event => event.state === "handled"), "w2's end is handled by the parent", 180000)
   const rest = await parentAtRest("C3-after-wake")
-  const beforeEnd = timeline.slice(from).filter(s => s.label === "C3-wake" && s.status !== "working")
-  results["3"] = { woke, rest, waitedBeforeEnd: beforeEnd.filter(s => s.waiting).length, samplesBeforeEnd: beforeEnd.length }
-  assert.equal(woke.status, "working")
+  const notices = childFinished(firstPair.w2)
+  const woke = timeline.slice(from).find(s => s.label === "C3-after-wake" && s.status === "working") ?? null
+  results["3"] = { notices: notices.map(e => ({ state: e.state, prompt: e.prompt_id, outcome: e.payload.outcome, success: e.payload.success, answer: e.payload.public_answer?.excerpt?.slice(-40) })), woke, rest }
+  assert.equal(notices.length, 1, `one child_finished for w2: ${JSON.stringify(results["3"].notices)}`)
+  const [notice] = notices
+  assert.equal(notice.payload.outcome?.kind, "completed", "w2 ended by completing its task")
+  assert.equal(notice.payload.success, true, "w2's end is a success")
+  assert(notice.payload.public_answer?.excerpt?.includes("W2-DONE"), "the notice carries w2's answer")
+  assert.equal(notice.state, "handled")
+  assert(notice.prompt_id && notice.prompt_id.startsWith("agent-event-"), `a parent turn of its own handled the notice: ${notice.prompt_id}`)
   assert.equal(rest.status, "idle")
   assert(!rest.waiting && !rest.waiting_on && rest.waits.length === 0, `the parent is idle: ${JSON.stringify(rest)}`)
 }
