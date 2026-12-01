@@ -206,9 +206,6 @@ struct Inner {
     managed: ManagedWork,
     running: AtomicUsize,
     admission: LaunchAdmission,
-    /// Where the next list starts asking the other kernels of placed launches, so targets past
-    /// one list's asks get the first ones of the next.
-    placed_probe_start: AtomicUsize,
 }
 
 impl RoomExecService {
@@ -509,10 +506,10 @@ impl RoomExecService {
 
     /// [`Self::list`], with each launch placed on another kernel read as that kernel lists it until
     /// it says the launch runs: held there, it reads as held with that wait; not yet confirmed (no
-    /// answer in time, or still starting there), it reads as starting, never as running. The other
-    /// kernels are asked only when listed, together, within one bound.
+    /// answer yet, or still starting there), it reads as starting, never as running. One list asks
+    /// the other kernels of the launches asked least recently, together, within one bound; every
+    /// answer stays with its launch, so each list, from any caller, names the latest one known.
     pub async fn list_with_placed(&self, session_id: &str) -> Vec<ExecSummary> {
-        use futures_util::StreamExt as _;
         let mut execs = self.list(session_id);
         let mut unconfirmed = execs
             .iter()
@@ -531,34 +528,26 @@ impl RoomExecService {
                 .then_some((row, placed))
             })
             .collect::<Vec<_>>();
-        if !unconfirmed.is_empty() {
-            let start = self
-                .inner
-                .placed_probe_start
-                .fetch_add(PLACED_STATE_ASKS, std::sync::atomic::Ordering::Relaxed);
-            let len = unconfirmed.len();
-            unconfirmed.rotate_left(start % len);
-        }
+        unconfirmed.sort_by_key(|(_, placed)| placed.asked_at());
         let deadline = tokio::time::Instant::now() + PLACED_STATE_WAIT;
-        let answers = futures_util::stream::iter(unconfirmed)
-            .map(|(row, placed)| async move {
-                let asked = match placed.remote_id.get() {
-                    Some(remote_id) => {
-                        tokio::time::timeout_at(deadline, placed.target.state(remote_id)).await
-                    }
-                    None => Ok(Ok(None)),
+        futures_util::future::join_all(unconfirmed.iter().take(PLACED_STATE_ASKS).map(
+            |(_, placed)| async move {
+                placed.mark_asked();
+                let Some(remote_id) = placed.remote_id.get() else {
+                    return;
                 };
-                (row, placed, asked.ok().and_then(Result::ok).flatten())
-            })
-            .buffer_unordered(PLACED_STATE_ASKS)
-            .collect::<Vec<_>>()
-            .await;
-        for (row, placed, there) in answers {
-            match there {
+                if let Ok(Ok(there)) =
+                    tokio::time::timeout_at(deadline, placed.target.state(remote_id)).await
+                {
+                    placed.seen_there(there);
+                }
+            },
+        ))
+        .await;
+        for (row, placed) in unconfirmed {
+            match placed.last_seen_there() {
                 Some(held @ ExecState::Queued { .. }) => execs[row].state = held,
-                Some(ExecState::Running | ExecState::Finished) => placed
-                    .started_there
-                    .store(true, std::sync::atomic::Ordering::Release),
+                Some(ExecState::Running | ExecState::Finished) => {}
                 Some(ExecState::Starting) | None => execs[row].state = ExecState::Starting,
             }
         }
@@ -763,6 +752,8 @@ impl RoomExecService {
                 .map(|agent| format!("{origin_kernel}/{agent}")),
             remote_id: Default::default(),
             started_there: Default::default(),
+            asked_at: Default::default(),
+            there: Default::default(),
         })));
         record.changed.notify_waiters();
         Ok(())
