@@ -298,7 +298,7 @@ try {
         const h = small ? 900 : viewportH;
         const beforeW = await cdpEval('window.innerWidth').catch(() => null);
         const surf = await surface().boundingBox();
-        const roi = { x: Math.round(surf.x + 30), y: Math.round(surf.y + 120), width: 320, height: 140 };
+        const roi = { x: Math.round(surf.x + Math.min(360, surf.width * 0.25)), y: Math.round(surf.y + 140), width: 320, height: 160 };
         await armPixels(roi, 'latency', { threshold: 25, columns: 6 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
@@ -384,7 +384,7 @@ try {
         await page.mouse.wheel(0, i % 2 === 0 ? 180 : -180);
         const res = await pixels.result();
         if (Number.isFinite(res.latency_ms)) firstSamples.push(res.latency_ms);
-        await page.waitForTimeout(300);
+        await page.waitForTimeout(800);
       }
     } catch (e) { report.errors.push(`C7a: ${e.message}`); }
     report.cells.C7a_scroll_first = { samples: firstSamples, summary: summarize(firstSamples) };
@@ -864,7 +864,7 @@ try {
         const w = small ? 1440 : viewportW;
         const h = small ? 900 : viewportH;
         const surf = await surface().boundingBox();
-        const roi = { x: Math.round(surf.x + 30), y: Math.round(surf.y + 120), width: 320, height: 140 };
+        const roi = { x: Math.round(surf.x + Math.min(360, surf.width * 0.25)), y: Math.round(surf.y + 140), width: 320, height: 160 };
         await armPixels(roi, 'latency', { threshold: 25, columns: 6 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);

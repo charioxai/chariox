@@ -532,7 +532,7 @@ try {
         await page.mouse.wheel(0, i % 2 === 0 ? 180 : -180);
         const res = await pixels.result();
         if (Number.isFinite(res.latency_ms)) firstSamples.push(res.latency_ms);
-        await page.waitForTimeout(300);
+        await page.waitForTimeout(800);
       }
     } catch (e) { report.errors.push(`C7a: ${e.message}`); }
     report.cells.C7a_scroll_first = { samples: firstSamples, summary: summarize(firstSamples) };
@@ -654,18 +654,20 @@ try {
   {
     const samples = [];
     try {
+      const surf = await activeSurface().boundingBox();
+      await withTimeout(page.mouse.click(surf.x + 12, surf.y + 180), 5000, 'C8 focus');
       await withTimeout(page.keyboard.press('Home'), 5000, 'C8 Home');
       await page.waitForTimeout(500);
+      await dismissWikiBanner();
       const pBox = await withTimeout(firstPlainTextBox(), 5000, 'C8 firstPlainTextBox');
       console.error('[cx] C8 pBox', JSON.stringify(pBox));
       if (pBox) {
-        const surf = await activeSurface().boundingBox();
         const dragW = Math.min(160, Math.max(60, Math.round(pBox.width - 8)));
         const selRoi = await clampRoi({ x: pBox.x, y: pBox.y - 2, width: dragW + 12, height: Math.max(24, pBox.height + 6) });
         const startX = pBox.x + 4;
         const startY = pBox.y + pBox.height / 2;
         for (let i = 0; i < dragTrials; i++) {
-          await withTimeout(page.mouse.click(surf.x + 12, surf.y + 120), 5000, `C8 clear ${i}`);
+          await withTimeout(page.mouse.click(surf.x + 12, surf.y + 180), 5000, `C8 clear ${i}`);
           await page.waitForTimeout(250);
           await armPixels(selRoi, 'latency', { threshold: 15, columns: 6 }, 'click');
           await pixels.drag(page, startX, startY, startX + dragW, startY, 6);
@@ -875,6 +877,8 @@ try {
           await page.waitForTimeout(500);
           await page.locator('.kernel-browser-tab[data-selected] .kernel-browser-tab-close').first().click();
           await page.waitForTimeout(900);
+          await dismissWikiBanner();
+          const c5CloseWikiTarget = await captureTarget(headRoi, 'target-chariox-c5-close-wiki.png');
           for (let i = 0; i < tabLifecycleTrials; i++) {
             await armPixels(headRoi, 'latency', { threshold: 30, columns: 8 }, 'click');
             await newTabBtn.click();
@@ -883,7 +887,7 @@ try {
             await page.waitForTimeout(1000);
 
             const closeBtn = page.locator('.kernel-browser-tab[data-selected] .kernel-browser-tab-close').first();
-            await armPixels(headRoi, 'latency', { target_file: c5WikiTarget, threshold: 20, columns: 4 }, 'click');
+            await armPixels(headRoi, 'latency', { target_file: c5CloseWikiTarget, threshold: 20, columns: 4 }, 'click');
             await closeBtn.click();
             const cRes = await pixels.result();
             if (Number.isFinite(cRes.latency_ms)) closeTabSamples.push(cRes.latency_ms);
@@ -1008,7 +1012,7 @@ try {
         const w = small ? 1440 : viewportW;
         const h = small ? 900 : viewportH;
         const surf = await activeSurface().boundingBox();
-        const roi = { x: Math.round(surf.x + 30), y: Math.round(surf.y + 60), width: 320, height: 140 };
+        const roi = { x: Math.round(surf.x + Math.min(360, surf.width * 0.25)), y: Math.round(surf.y + 140), width: 320, height: 160 };
         const beforeW = await mirrorInnerWidth();
         await armPixels(roi, 'latency', { threshold: 25, columns: 6 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
