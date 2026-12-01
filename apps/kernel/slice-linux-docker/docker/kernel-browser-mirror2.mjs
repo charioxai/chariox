@@ -76,6 +76,7 @@ const DEFLATE_MIN_BYTES = 512;
 // first snapshot waits for its first contentful paint (bounded), so viewers keep the
 // previous page instead of a white, half-parsed one.
 const PAINT_HOLD_MS = 2500;
+const PREVIEW_PAINT_HOLD_MS = 220;
 // A page parsing a huge document answers renderer calls only between its tasks. The first snapshot's calls wait for it
 // (the native preview covers the viewer meanwhile) instead of timing out, re-queueing and restarting.
 // The kernel gives the controller 20 s per request (kernel_browser_host.rs, queue wait included): a credit that outlasts it
@@ -88,7 +89,7 @@ const CREDIT_PATIENCE_MS = 6_500;
 const CREDIT_SLACK_MS = 3_000;
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
-export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; const check = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end ? done(true) : setTimeout(check, 25); check(); })`;
+export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 const NEAR_PX = 800, SETTLE_MS = 300, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 8 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
@@ -643,8 +644,15 @@ export class Mirror2 {
     if (reset) this.host.timing?.(`mirror2_reset ${resetReason}`, started);
     // The hold follows the document transition itself: a credit that also resets (a resynchronizing viewer)
     // still keeps the previous page. A new subscription has no previous page to keep.
-    // A document the native preview already covers needs no hold: the viewer keeps the preview until its own handover gate.
-    if (stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint)) { await this.evaluate(world, paintHoldExpression(Math.max(0, PAINT_HOLD_MS - (world.navigatedAt ? timestamp() - world.navigatedAt : 0))), true).catch(() => {}); mark('paint_hold'); assertNotCancelled(signal); }
+    // When a live native preview covers this document, yield briefly until FCP so snapshot() does not block
+    // Chrome's first paint on the renderer main thread or contend with the preview's initial keyframe.
+    const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && this.host.compositors?.has?.(tab.tab_id);
+    if (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint)) {
+      const budget = previewHold ? PREVIEW_PAINT_HOLD_MS : PAINT_HOLD_MS;
+      await this.evaluate(world, paintHoldExpression(Math.max(0, budget - (world.navigatedAt ? timestamp() - world.navigatedAt : 0))), true).catch(() => {});
+      mark('paint_hold');
+      assertNotCancelled(signal);
+    }
     // Recent input guards its echo in the document it targeted: a followed link's click must not hold the new page's bytes.
     if (stream.document_id !== tab.document_id) { stream.acked = 0; stream.prunedAt = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.ownScrolls.clear(); stream.tilesAt = 0; stream.loadedCount = -1; stream.inputAt = 0; }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.

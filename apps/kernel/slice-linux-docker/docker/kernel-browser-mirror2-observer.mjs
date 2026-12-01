@@ -381,7 +381,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const sheetDocument = sheet => { while (sheet.parentStyleSheet) sheet = sheet.parentStyleSheet; return sheet.ownerNode?.ownerDocument ?? document; };
     const css = (sheet, base) => {
       const doc = sheetDocument(sheet), text = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, doc), null, Boolean(sheet.href));
-      if (!LOSSY.test(text) && wholeCopy(sheet, text)) return text;
+      if (!LOSSY.test(text) && (viewerRetains(text) || wholeCopy(sheet, text))) return text;
       if (sheet.href) throw new Error('incomplete CSSOM serialization');
       // An inline <style>: its own source text is not lossy.
       const source = sheet.ownerNode?.localName === 'style' && !sheet.ownerNode.sheet?.media?.length ? sheet.ownerNode.textContent : null;
