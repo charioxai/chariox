@@ -65,6 +65,8 @@ impl ExecPlacement for SecondKernel {
             if self.silent {
                 std::future::pending::<()>().await;
             }
+            // An answer takes a round trip, as from a kernel over the relay.
+            tokio::time::sleep(Duration::from_millis(20)).await;
             Ok(self
                 .service
                 .list("room")
@@ -426,6 +428,100 @@ async fn a_target_that_answers_gets_its_turn_behind_more_silent_targets_than_a_l
         named |= listed.iter().any(|exec| {
             &exec.exec_id == responsive && matches!(exec.state, ExecState::Queued { .. })
         });
+    }
+    assert!(named, "the answering target's hold was never named");
+}
+
+/// Reviewer P2 (row 526): lists from another Room interleave with this Room's lists, and this Room
+/// has twice as many silent targets as one list asks, the one that answers last. This Room's next
+/// list still asks the targets its last list did not reach, so that target's hold is named.
+#[tokio::test]
+async fn interleaved_lists_from_another_room_leave_each_room_its_own_turns() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let mut ids = Vec::new();
+    for _ in 0..2 * PLACED_STATE_ASKS {
+        let id = open_held(&first, home.path(), "true", None);
+        queued(&first, &id).await;
+        ids.push(id);
+    }
+    ids.sort();
+    let other = first
+        .open_as(
+            "other",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            home.path(),
+            &["/bin/bash".into(), "-c".into(), "true".into()],
+            None,
+            None,
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !first
+            .list("other")
+            .iter()
+            .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the other Room's launch is held");
+    let answering = limited(0, u64::MAX / 2);
+    for (n, id) in ids.iter().enumerate() {
+        let last = n == ids.len() - 1;
+        let target = Arc::new(SecondKernel {
+            service: if last {
+                answering.clone()
+            } else {
+                limited(0, u64::MAX / 2)
+            },
+            cwd: away.path().to_path_buf(),
+            refuse: false,
+            silent: !last,
+        });
+        first.place("room", id, "kernel-a", target).unwrap();
+    }
+    let other_target = Arc::new(SecondKernel {
+        service: limited(0, u64::MAX / 2),
+        cwd: away.path().to_path_buf(),
+        refuse: false,
+        silent: false,
+    });
+    first
+        .place("other", &other, "kernel-a", other_target.clone())
+        .unwrap();
+    let responsive = ids.last().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !answering
+            .list("room")
+            .iter()
+            .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            || !other_target
+                .service
+                .list("room")
+                .iter()
+                .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            || ["room", "other"].iter().any(|room| {
+                first
+                    .list(room)
+                    .iter()
+                    .any(|exec| exec.state != ExecState::Running)
+            })
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every launch is taken by its other kernel");
+    let mut named = false;
+    for _ in 0..3 {
+        let listed = first.list_with_placed("room").await;
+        named |= listed.iter().any(|exec| {
+            &exec.exec_id == responsive && matches!(exec.state, ExecState::Queued { .. })
+        });
+        first.list_with_placed("other").await;
     }
     assert!(named, "the answering target's hold was never named");
 }

@@ -48,4 +48,33 @@ pub(super) struct Placed {
     pub(super) remote_id: std::sync::OnceLock<String>,
     /// That kernel said the launch runs (or ran): it is held there no more.
     pub(super) started_there: std::sync::atomic::AtomicBool,
+    /// When a list last asked that kernel how it holds the launch.
+    pub(super) asked_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// That kernel's latest answer; `None` before one, or once it lists the launch no more.
+    pub(super) there: std::sync::Mutex<Option<super::ExecState>>,
+}
+
+impl Placed {
+    pub(super) fn asked_at(&self) -> Option<std::time::Instant> {
+        *self.asked_at.lock().expect("placed launch poisoned")
+    }
+
+    pub(super) fn mark_asked(&self) {
+        *self.asked_at.lock().expect("placed launch poisoned") = Some(std::time::Instant::now());
+    }
+
+    pub(super) fn seen_there(&self, state: Option<super::ExecState>) {
+        if matches!(
+            state,
+            Some(super::ExecState::Running | super::ExecState::Finished)
+        ) {
+            self.started_there
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        *self.there.lock().expect("placed launch poisoned") = state;
+    }
+
+    pub(super) fn last_seen_there(&self) -> Option<super::ExecState> {
+        self.there.lock().expect("placed launch poisoned").clone()
+    }
 }
