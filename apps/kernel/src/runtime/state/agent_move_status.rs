@@ -13,12 +13,14 @@ fn apply_agent_move_status(
         return Ok(agent);
     }
     agent.set_agent_move(status);
-    app.agents().restore_agent(agent.clone());
+    // Commit the status event BEFORE mutating the live agent so a persistence failure can never
+    // leave a phantom `WaitingForTurn` status on the live agent when the wait is dropped.
     app.durable_state_store().append_event(
         "agent.updated",
         Some(agent.id().into()),
         serde_json::json!({"agent": agent, "source": "agent_move_status"}),
     )?;
+    app.agents().restore_agent(agent.clone());
     Ok(agent)
 }
 
@@ -31,7 +33,7 @@ impl KernelRuntimeState {
         let agent = self
             .with_app_side_effect(|app| apply_agent_move_status(app, agent_id, status))
             .await?;
-        self.owned.session_snapshot(agent.session_id())?;
+        let _ = self.owned.session_snapshot(agent.session_id());
         Ok(agent)
     }
 
@@ -43,7 +45,9 @@ impl KernelRuntimeState {
         let agent = self
             .with_authorized_app_side_effect(|app| apply_agent_move_status(app, agent_id, status))
             .await?;
-        self.owned.session_snapshot(agent.session_id())?;
+        // Best-effort snapshot refresh: status is already durably and live-committed, so a
+        // projection failure must not abort handing the accepted wait to the kernel.
+        let _ = self.owned.session_snapshot(agent.session_id());
         Ok(agent)
     }
 

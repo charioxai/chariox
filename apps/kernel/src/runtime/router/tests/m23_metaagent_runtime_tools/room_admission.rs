@@ -2595,3 +2595,99 @@ fn row275_revoked_deferred_move_admission_releases_fence_and_promotes_queued_pro
         }
     });
 }
+
+#[test]
+fn row275_deferred_move_persistence_failure_leaves_agent_unmarked_and_releases_fence() {
+    run_large_stack_async_test("row275-defer-persist-fail", || async {
+        let env = TestMetaRuntimeEnv::new("row275-defer-persist-fail");
+        let workspace = env.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, controller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let child = app
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("busy-child"),
+            )
+            .unwrap();
+        app.agents()
+            .set_parent_agent(
+                child.id(),
+                Some(crate::agent::AgentRef::local(controller.id())),
+            )
+            .unwrap();
+        let controller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            controller.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let _child_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            child.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let auth = controller_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let mut bound = router.clone();
+        bound.runtime_state = router
+            .runtime_state
+            .with_room_provider_origin(Some(controller.id()), Some(controller_run.id()));
+
+        // Fail durable event persistence after runtime bootstrap, right before the deferred move.
+        app.lock()
+            .await
+            .durable_state_store()
+            .set_writer_fatal_for_test(true);
+
+        let result = bound
+            .dispatch_meta_run_command(
+                &auth,
+                serde_json::json!({"command": "agent move busy-child --local"}),
+            )
+            .await;
+        assert!(
+            !result.as_ref().is_ok_and(|r| r.ok),
+            "deferred move must fail when status event persistence fails: {result:?}"
+        );
+        let result_debug = format!("{result:?}");
+        assert!(
+            result_debug.contains("durable_state.fenced")
+                || result_debug.contains("durable writer"),
+            "expected durable persistence failure, got: {result_debug}"
+        );
+        assert!(
+            app.lock()
+                .await
+                .agents()
+                .get_agent(child.id())
+                .unwrap()
+                .agent_move()
+                .is_none(),
+            "failed event append must never leave a phantom WaitingForTurn status on the live agent"
+        );
+        assert!(
+            !router
+                .runtime_state
+                .agent_move_dispatch_fenced(session.id(), child.id()),
+            "failed event append must release the dispatch fence so status and fence agree"
+        );
+    });
+}
