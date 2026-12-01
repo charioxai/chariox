@@ -350,7 +350,8 @@ async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it(
         )
         .await
         .unwrap();
-    // Listing the agent's jobs, held rows included, opens no body of a job it did not hold.
+    // Listing the agent's jobs, held rows included, opens no job body: a job that finishes during
+    // the list is never read whole (reviewer P2).
     driver.body_reads.lock().unwrap().clear();
     let list = state
         .dispatch_job_tool(None, "chariox.jobs.list", &serde_json::json!({}), &task)
@@ -370,10 +371,7 @@ async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it(
             .await
             .unwrap();
     }
-    assert!(
-        !opened.contains(&own) && !opened.contains(&done),
-        "jobs.list opened a body it did not hold: {opened:?}"
-    );
+    assert!(opened.is_empty(), "jobs.list opened job bodies: {opened:?}");
     let action = status["next_action"].as_str().unwrap();
     assert!(
         action.starts_with("Held for memory: it needs 1 GB (its declared need) and 0 GB is free."),
