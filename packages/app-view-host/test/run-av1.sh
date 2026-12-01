@@ -38,7 +38,8 @@ step() {
   df -h /
   free -h
 } >"$evidence/source-and-resources.txt"
-apps_root=${CHARIOX_APPS_ROOT:-$(cd "$oss_root/.." && pwd)}
+apps_root=$(realpath "${CHARIOX_APPS_ROOT:-$oss_root/..}")
+export CHARIOX_APPS_ROOT="$apps_root"
 excalidraw_dir="$apps_root/chariox-app-excalidraw"
 univer_dir="$apps_root/chariox-app-univer"
 for dir in "$excalidraw_dir" "$univer_dir"; do

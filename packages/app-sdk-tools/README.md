@@ -120,6 +120,12 @@ behavior or ordinary/managed parity. R3 supplies the actual worker, R4 the
 installer, R6 the broker-backed WASI interfaces; their real kernel/client drills
 are required before Stage 1 acceptance. No MP item is closed by these checks.
 
+Standalone App repositories run their Rust component drills against this crate
+(`chariox_app_sdk_tools::catalog_path` and `packages/app-wit/wit`) via
+`node packages/app-sdk-tools/run-component-drill.mjs <path/to/drill.rs> [-- <cargo test args...>]`
+(for example, `scripts/run-component-drill.mjs` in `chariox-app-excalidraw`,
+`chariox-app-documents-wasm`, and `chariox-app-todo`).
+
 Each template includes `app.json`, tool schemas and a minimal view entry. Place
 the compiled component at `bundle/runtime/app.wasm` before packaging. Replace
 `com.example` and the publisher metadata with the normal registered publisher;

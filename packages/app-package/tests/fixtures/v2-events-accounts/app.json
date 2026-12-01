@@ -36,27 +36,56 @@
   "events": "schemas/events.json",
   "uiActions": "schemas/ui-actions.json",
   "idempotentTools": [
-    "list_items"
+    "list_items",
+    "preview_close_pull_request",
+    "preview_delete_branch",
+    "preview_merge_pull_request"
   ],
   "capabilities": {
     "network": [
       {
         "origin": "https://api.github.com",
         "methods": [
+          "DELETE",
           "GET",
-          "POST"
+          "PATCH",
+          "POST",
+          "PUT"
         ],
         "credential": "service",
         "routes": [
           {
             "method": "GET",
-            "path": "/items",
+            "path": "/repos/{owner}/{repo}/pulls",
             "safety": "read"
           },
           {
+            "method": "GET",
+            "path": "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs",
+            "safety": "read",
+            "redirectHosts": [
+              "*.blob.core.windows.net"
+            ]
+          },
+          {
             "method": "POST",
-            "path": "/items",
+            "path": "/repos/{owner}/{repo}/issues/{number}/comments",
             "safety": "write"
+          },
+          {
+            "method": "PUT",
+            "path": "/repos/{owner}/{repo}/pulls/{number}/merge",
+            "safety": "destructive"
+          },
+          {
+            "method": "PATCH",
+            "path": "/repos/{owner}/{repo}/pulls/{number}",
+            "safety": "destructive"
+          },
+          {
+            "method": "DELETE",
+            "path": "/repos/{owner}/{repo}/git/refs/heads/{branch}",
+            "safety": "destructive"
           }
         ]
       }

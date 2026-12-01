@@ -85,8 +85,16 @@ without the leading slash. Example names below (`github`, `review-workflow`,
 
 ### 1. Install the App
 
-Build and install the standalone App from `charioxai/chariox-app-github` as described in
-[Kernel App development](APPS_DEV_PUSH.md), for example `/app dev "/path/to/chariox-app-github"`,
+Build the standalone App from `charioxai/chariox-app-github` into an external directory
+(the raw checkout has no built `bundle/ui/index.html` or bundled icon), then install it
+as described in [Kernel App development](APPS_DEV_PUSH.md):
+
+```sh
+pnpm --dir /path/to/chariox-app-github --ignore-workspace install --frozen-lockfile
+CHARIOX_OSS_ROOT=/path/to/chariox node /path/to/chariox-app-github/scripts/build-package.mjs "$HOME/.chariox/dev/github-app-build"
+```
+
+Then run `/app dev "$HOME/.chariox/dev/github-app-build"`,
 or install a signed release with `/app install "github.cxapp"`. A release
 signed by a publisher key the kernel does not trust yet needs the owner to trust that
 key first with `/app publisher enroll "publisher.json"`. `/app list` shows the
