@@ -67,6 +67,12 @@ fn session_lifecycle_round_trip_cleans_runtime_state() {
             .state(),
         ProviderRunState::Ended
     );
+    // Room end makes one removal attempt; kernel maintenance finishes a pending reap.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.pty().has_process(run.id()) && std::time::Instant::now() < deadline {
+        app.finish_pending_provider_retirements();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(!app.pty().has_process(run.id()));
 }
 

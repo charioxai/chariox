@@ -6,36 +6,6 @@
     "reason": "known, tracked: submit_line_for_key marks a submitted terminal line under the registry mutex on the runtime thread when input is written"
   },
   {
-    "path": "apps/kernel/src/runtime/claude_setup_token_login.rs",
-    "fn": "reconcile",
-    "call": "remove_process",
-    "reason": "known, tracked (healthnext r2 gap): PtyManager::remove_process -> unbind_key takes the registry mutex inline in a with_app_side_effect closure on the runtime thread; moving the removal to with_app_side_effect_blocking needs a Send + 'static closure, not a one-liner"
-  },
-  {
-    "path": "apps/kernel/src/runtime/provider_auth_control.rs",
-    "fn": "reconcile_running_terminal_provider_auth",
-    "call": "remove_process",
-    "reason": "known, tracked (healthnext r2 gap): PtyManager::remove_process -> unbind_key takes the registry mutex inline in a with_app_side_effect closure on the runtime thread; moving the removal to with_app_side_effect_blocking needs a Send + 'static closure, not a one-liner"
-  },
-  {
-    "path": "apps/kernel/src/runtime/provider_auth_control.rs",
-    "fn": "execute_get_provider_login_status_request",
-    "call": "remove_process",
-    "reason": "known, tracked (healthnext r2 gap): PtyManager::remove_process -> unbind_key takes the registry mutex inline in a with_app_side_effect closure on the runtime thread; moving the removal to with_app_side_effect_blocking needs a Send + 'static closure, not a one-liner"
-  },
-  {
-    "path": "apps/kernel/src/runtime/provider_auth_control.rs",
-    "fn": "execute_cancel_provider_login_request",
-    "call": "remove_process",
-    "reason": "known, tracked (healthnext r2 gap): PtyManager::remove_process -> unbind_key takes the registry mutex inline in a with_app_side_effect closure on the runtime thread; moving the removal to with_app_side_effect_blocking needs a Send + 'static closure, not a one-liner"
-  },
-  {
-    "path": "apps/kernel/src/runtime/provider_login_terminal.rs",
-    "fn": "reconcile_failed_claude_login",
-    "call": "remove_process",
-    "reason": "known, tracked (healthnext r2 gap): PtyManager::remove_process -> unbind_key takes the registry mutex inline in a with_app_side_effect closure on the runtime thread; moving the removal to with_app_side_effect_blocking needs a Send + 'static closure, not a one-liner"
-  },
-  {
     "path": "apps/kernel/src/runtime/state/agent_archive_runtime_state.rs",
     "fn": "finish_agent_archive",
     "call": "remove_run",
