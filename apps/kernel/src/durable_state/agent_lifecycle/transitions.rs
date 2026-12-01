@@ -733,7 +733,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 return Err(error("stale held-turn end"));
             }
             super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
-            super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, true)?;
+            super::replies::held_turn_ended(tx, &t.room_id, &t.task_id, &prompt)?;
             Ok(Outcome::Task(t))
         }
         Operation::Settle {

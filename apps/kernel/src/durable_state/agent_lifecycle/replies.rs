@@ -303,6 +303,25 @@ pub(super) fn turn_ended(
     Ok(())
 }
 
+/// A turn held for a background call ended and its task stays Working for the notification turn,
+/// which reuses the prompt. What the held turn read settles now; the messages it sent stay behind
+/// this boundary, so none of them answers a request the notification turn reads.
+pub(super) fn held_turn_ended(
+    tx: &Transaction<'_>,
+    room: &str,
+    task: &str,
+    prompt: &str,
+) -> Result<(), DaemonError> {
+    turn_ended(tx, room, task, prompt, true)?;
+    tx.execute(
+        "INSERT INTO agent_held_turn_ends SELECT ?1,?2,COALESCE(MAX(sequence),0) FROM agent_inbox WHERE true
+         ON CONFLICT(task_id) DO UPDATE SET prompt_id=excluded.prompt_id,through_sequence=excluded.through_sequence",
+        params![task, prompt],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 /// The outcome the bound turn left for a request whose delivery was unresolved when it ended.
 fn ended_turn_outcome(
     tx: &Transaction<'_>,
@@ -369,7 +388,8 @@ fn read_turn_answer(
     })
 }
 
-/// The last message turn `prompt` of `task` sent the asker after the request, as its public answer.
+/// The last message turn `prompt` of `task` sent the asker after the request, and after any earlier
+/// held turn of the same prompt ended, as its public answer.
 fn message_to_asker(
     tx: &Transaction<'_>,
     request: &InboxEvent,
@@ -383,6 +403,7 @@ fn message_to_asker(
         .query_row(
             "SELECT json_extract(i.payload,'$.payload.message') FROM agent_delegation_messages m JOIN agent_inbox i ON i.sequence=m.sequence
              WHERE m.task_id=?1 AND m.prompt_id=?6 AND i.sequence>?2 AND i.room_id=?3 AND i.agent_id=?4 AND i.source_id=?5
+             AND i.sequence>COALESCE((SELECT through_sequence FROM agent_held_turn_ends WHERE task_id=?1 AND prompt_id=?6),0)
              AND json_extract(i.payload,'$.kind')='message'
              AND json_extract(i.payload,'$.payload.message') IS NOT NULL
              ORDER BY i.sequence DESC LIMIT 1",
