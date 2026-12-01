@@ -348,3 +348,179 @@ async fn row664_a_second_restart_after_the_continuation_was_admitted_still_start
     recover_and_await_the_continuation(&runtime, &turn).await;
     runtime.shutdown_cleanup().await.unwrap();
 }
+
+const NODE_INSTRUCTIONS: &str = "Row664 node instructions: report the page title only.";
+
+/// A workflow node's turn loads the kernel browser and ends; the kernel stops before the
+/// continuation runs.
+async fn workflow_loader_turn_before_a_restart(
+    name: &str,
+    config: &crate::config::DaemonConfig,
+) -> LoaderTurn {
+    let worktree = crate::test_support::TestWorktree::new(name);
+    let mut app = crate::test_support::bootstrap_authenticated_app(config.clone()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let workflow = app
+        .sessions_mut()
+        .create_workflow(session.id(), Some("row664-workflow".into()))
+        .unwrap();
+    app.sessions_mut()
+        .apply_workflow_design_op(
+            session.id(),
+            crate::local::WorkflowDesignOp::SchemaAdd {
+                workflow_id: workflow.id().into(),
+                schema: crate::session::WorkflowSchemaDefinition::new(
+                    "row664-title",
+                    None,
+                    None,
+                    serde_json::json!({
+                        "type": "object",
+                        "required": ["row664_title"],
+                        "properties": {"row664_title": {"type": "string"}},
+                    }),
+                ),
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID.into(),
+        )
+        .unwrap();
+    app.sessions_mut()
+        .set_workflow_run_output_schema_ref(
+            session.id(),
+            workflow.id(),
+            Some("row664-title".into()),
+        )
+        .unwrap();
+    let node = app
+        .sessions_mut()
+        .add_workflow_node(session.id(), workflow.id(), agent.id())
+        .unwrap();
+    app.sessions_mut()
+        .update_workflow_node_instructions(
+            session.id(),
+            workflow.id(),
+            node.id(),
+            Some(NODE_INSTRUCTIONS.into()),
+        )
+        .unwrap();
+    app.sessions_mut()
+        .set_workflow_node_can_complete_run(session.id(), workflow.id(), node.id(), true)
+        .unwrap();
+    let endpoint = app
+        .sessions_mut()
+        .create_workflow_endpoint(session.id(), workflow.id(), node.id(), Some("entry".into()))
+        .unwrap();
+    let workflow_run = app
+        .sessions_mut()
+        .invoke_workflow_endpoint(
+            session.id(),
+            workflow.id(),
+            endpoint.id(),
+            Some("open example.com in my browser".into()),
+        )
+        .unwrap();
+    // The node's turn launches an inert provider.
+    app.agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "dev-stub",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(Mutex::new(app)),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    runtime
+        .owned
+        .workflow_schedule_entry_node(session.id(), &workflow_run)
+        .unwrap();
+    // The node's turn waits for its provider; this fixture's provider stays inert.
+    let run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(session.id(), agent.id())
+        .expect("the node's turn has a provider run");
+    let run = runtime
+        .owned
+        .provider_store
+        .mark_run_running(run.id())
+        .unwrap();
+    runtime
+        .owned
+        .advance_next_queued_prompt_dispatch(session.id(), agent.id(), run.id())
+        .unwrap()
+        .expect("the node's turn starts");
+    // As in the plain fixture: a provider that caches its tool list, so loading tools
+    // promises a continuation.
+    runtime
+        .with_app_side_effect(|app| {
+            app.agents_mut()
+                .set_agent_runtime_profile_with_account_profile(
+                    agent.id(),
+                    "claude",
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                )
+        })
+        .await
+        .unwrap();
+    let prompt = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(
+            &runtime
+                .owned
+                .session_store
+                .get_session(session.id())
+                .unwrap(),
+            agent.id(),
+        )
+        .expect("the node's turn is the agent's turn");
+    assert_eq!(prompt.workflow_run_id(), Some(workflow_run.id()));
+    assert!(prompt.hidden_system_context().contains(NODE_INSTRUCTIONS));
+    drop(runtime);
+    stop_after_the_loader_call(router, &run, &prompt, StoppedAt::TurnEnded).await;
+    LoaderTurn {
+        session_id: session.id().into(),
+        agent_id: agent.id().into(),
+        prompt_id: prompt.id().into(),
+        _worktree: worktree,
+    }
+}
+
+/// Review 1882 P1 (:125): the Room history keeps only the visible part of a workflow node's
+/// turn. A restarted catalog continuation of that turn still carries the node's instructions
+/// and the run's output contract, as the turn was launched with.
+#[tokio::test]
+async fn row664_a_restarted_workflow_continuation_keeps_its_node_instructions_and_output_contract()
+{
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = workflow_loader_turn_before_a_restart("row664-workflow", &config).await;
+    let (router, _token) = restarted_kernel(&config, &turn).await;
+    let runtime = router.runtime_state();
+    let (continuation, _) = recover_and_await_the_continuation(&runtime, &turn).await;
+    let delivered = format!(
+        "{}\n{}",
+        continuation.prompt(),
+        continuation.hidden_system_context()
+    );
+    assert!(
+        delivered.contains(NODE_INSTRUCTIONS),
+        "the node instructions: {delivered}"
+    );
+    assert!(
+        delivered.contains("row664-title") && delivered.contains("row664_title"),
+        "the run's output contract: {delivered}"
+    );
+    runtime.shutdown_cleanup().await.unwrap();
+}

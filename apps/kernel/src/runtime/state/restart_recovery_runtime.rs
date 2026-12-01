@@ -1881,10 +1881,7 @@ fn restart_recovery_prompt_material(
     let hidden_system_context = match workflow_rendered_prompt {
         Some(rendered_prompt) => join_restart_recovery_context(
             prompt.hidden_system_context(),
-            &format!(
-                "Authoritative durable workflow turn interrupted by a kernel restart:\n\n{}",
-                workflow_dispatch_prompt.unwrap_or(rendered_prompt)
-            ),
+            &workflow_turn_recovery_context(workflow_dispatch_prompt.unwrap_or(rendered_prompt)),
         ),
         None => prompt.hidden_system_context().to_string(),
     };
@@ -1895,12 +1892,30 @@ fn restart_recovery_prompt_material(
     }
 }
 
+/// What a turn resumed after a restart carries of the workflow node turn it belongs to.
+pub(super) fn workflow_turn_recovery_context(dispatch_prompt: &str) -> String {
+    format!(
+        "Authoritative durable workflow turn interrupted by a kernel restart:\n\n{dispatch_prompt}"
+    )
+}
+
 fn workflow_turn_rendered_prompt(
     session: &crate::session::RuntimeSession,
     prompt: &crate::session::PromptQueueItem,
 ) -> Option<String> {
-    let workflow_run_id = prompt.workflow_run_id()?;
-    let workflow_node_run_id = prompt.workflow_node_run_id()?;
+    workflow_node_turn_rendered_prompt(
+        session,
+        prompt.workflow_run_id()?,
+        prompt.workflow_node_run_id()?,
+    )
+}
+
+/// The turn a workflow node was launched with, as its run recorded it.
+pub(super) fn workflow_node_turn_rendered_prompt(
+    session: &crate::session::RuntimeSession,
+    workflow_run_id: &str,
+    workflow_node_run_id: &str,
+) -> Option<String> {
     session
         .workflow_runs()
         .iter()
@@ -1913,7 +1928,7 @@ fn workflow_turn_rendered_prompt(
         .map(str::to_string)
 }
 
-fn join_restart_recovery_context(existing: &str, recovery: &str) -> String {
+pub(super) fn join_restart_recovery_context(existing: &str, recovery: &str) -> String {
     match existing.trim() {
         "" => recovery.to_string(),
         existing => format!("{existing}\n\n{recovery}"),

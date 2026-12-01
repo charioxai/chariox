@@ -151,9 +151,25 @@ impl KernelRuntimeState {
                 "the request of the loader turn is not in the Room history",
             ));
         };
-        let context = super::provider_mcp_continuation_runtime::catalog_continuation_context(
+        let mut context = super::provider_mcp_continuation_runtime::catalog_continuation_context(
             &continuation.mcp_name,
         )?;
+        // The history row is only the visible part of a workflow node's turn; the node's
+        // instructions and output contract come from the turn its run recorded.
+        if let Some((run, node)) = self.owned.agent_workflow_task_context(task)? {
+            let Some(turn) = super::restart_recovery_runtime::workflow_node_turn_rendered_prompt(
+                &session, &run, &node,
+            ) else {
+                self.report_lost_catalog_continuation(&continuation, task.provider_run_id.clone());
+                return Err(crate::durable_state::agent_lifecycle::error(
+                    "the workflow node turn of the loader turn is not recorded",
+                ));
+            };
+            context = super::restart_recovery_runtime::join_restart_recovery_context(
+                &context,
+                &super::restart_recovery_runtime::workflow_turn_recovery_context(&turn),
+            );
+        }
         let kernel = self.with_room_provider_origin(None, None);
         match owed {
             OwedCatalogContinuation::Bound(_) => {
