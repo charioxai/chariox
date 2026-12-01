@@ -1768,6 +1768,11 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
             "source_completed" | "source_lost" | "peer_event"
         ) && p.kind == e.kind
         {
+            // A creator can hear its peer's end through a plain follow before the spawn's own
+            // follow is enrolled; that one receipt then gains the answer the creator is owed.
+            let answered = e.kind == "peer_event"
+                && p.payload.get("public_answer").is_none()
+                && e.payload.get("public_answer").is_some();
             let mut left = p.payload.clone();
             let mut right = e.payload.clone();
             if let (Some(left), Some(right)) = (left.as_object_mut(), right.as_object_mut()) {
@@ -1775,8 +1780,14 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
                 left.remove("task_ids");
                 right.remove("task_id");
                 right.remove("task_ids");
+                if answered {
+                    right.remove("public_answer");
+                }
             }
             if left == right {
+                if answered {
+                    p.payload["public_answer"] = e.payload["public_answer"].clone();
+                }
                 let mut ids = std::collections::BTreeSet::new();
                 for value in [&p.payload, &e.payload] {
                     if let Some(id) = value["task_id"].as_str() {

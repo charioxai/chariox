@@ -222,21 +222,26 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
 
 /// Runs a turn of `peer` on `b` that answers, and ends it as a provider settlement does.
 async fn end_peer_turn_with_answer(b: &Kernel, peer: &str) {
-    let (_, prompt_id) = running_turn(&mut *b.app.lock().await, &b.room, peer);
-    let run = b
-        .router
+    end_turn_with_answer(&b.app, &b.router, &b.room, peer).await;
+}
+
+/// Runs a turn of `peer` in `room` that answers, and ends it as a provider settlement does.
+async fn end_turn_with_answer(
+    app: &Arc<Mutex<DaemonApp>>,
+    router: &CommandRouter,
+    room: &str,
+    peer: &str,
+) {
+    let (_, prompt_id) = running_turn(&mut *app.lock().await, room, peer);
+    let run = router
         .runtime_state
-        .agent_turn_run_for_tests(&b.room, peer)
+        .agent_turn_run_for_tests(room, peer)
         .unwrap();
-    let mut prompt = crate::history::SessionHistoryEntry::user_prompt(
-        &b.room,
-        &prompt_id,
-        peer,
-        "install Chrome",
-    );
+    let mut prompt =
+        crate::history::SessionHistoryEntry::user_prompt(room, &prompt_id, peer, "install Chrome");
     prompt.merge_key = Some(format!("prompt:{prompt_id}"));
     let output = crate::history::SessionHistoryEntry::provider_output(
-        &b.room,
+        room,
         &run,
         Some(peer),
         crate::terminal::TerminalOutputKind::ProviderOutput,
@@ -244,14 +249,14 @@ async fn end_peer_turn_with_answer(b: &Kernel, peer: &str) {
         "Installed google-chrome-stable 158; the installer exited 0.",
     );
     for entry in [prompt, output] {
-        b.router
+        router
             .operational_history_store
             .append_transcript(&entry, Default::default())
             .unwrap();
     }
-    b.router
+    router
         .runtime_state
-        .end_agent_turn_for_tests(&b.room, peer, false)
+        .end_agent_turn_for_tests(room, peer, false)
         .await
         .unwrap();
 }

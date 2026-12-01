@@ -389,7 +389,10 @@ impl KernelRuntimeState {
         };
         // The follow is held here before the other kernel creates the peer, so a first turn that
         // ends before the answer arrives is recorded and reaches the follow once the peer is known.
+        // A follow an earlier attempt holds keeps the peer it names while this one is on its way,
+        // so an end arriving meanwhile still reaches the creator as its creator.
         let held = match (&follow, &task) {
+            (Some(follow), Some(_)) if still_held.is_some() => Some(follow.subscription_id.clone()),
             (Some(follow), Some((task, prompt))) => {
                 let pending = PeerAgentStamp {
                     kernel_id: kernel.into(),

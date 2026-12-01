@@ -45,6 +45,121 @@ fn a_corrupt_follow_of_another_task_does_not_hold_back_a_healthy_follows_end() {
     });
 }
 
+/// `kernel` answers the second spawn only after the spawned peer's turn ended and its outcomes
+/// reached the creator.
+fn link_ending_the_peer_turn_before_the_second_spawn_answers(kernel: &Kernel) {
+    let (app, router, room) = (
+        kernel.app.clone(),
+        kernel.router.clone(),
+        kernel.room.clone(),
+    );
+    let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    peer_agent_link_for_tests::register(
+        &kernel.id,
+        &kernel.name,
+        Arc::new(
+            move |from: String, owner: String, request: RelayPeerRequest| {
+                let (app, router, room) = (app.clone(), router.clone(), room.clone());
+                let spawns = spawns.clone();
+                Box::pin(async move {
+                    let spawn = matches!(request, RelayPeerRequest::SpawnRoomPeer { .. });
+                    let answer = router.relay_peer_agent(&from, &owner, request).await;
+                    let second =
+                        spawn && spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;
+                    if let (true, Ok(RelayPeerResponse::RoomPeerSpawned { agent, .. })) =
+                        (second, &answer)
+                    {
+                        end_turn_with_answer(&app, &router, &room, &agent.agent_id).await;
+                        router.runtime_state.deliver_peer_agent_outcomes().await;
+                    }
+                    answer
+                })
+            },
+        ),
+    );
+}
+
+/// Review 1869: the creator also follows its peer, and repeats the spawn in the same turn. The
+/// peer's turn ends while the repeat is on its way: the spawn's follow still names the peer, so
+/// the creator hears the end once, with the answer, and the repeat answers the same peer.
+#[test]
+fn a_peer_end_while_a_repeated_spawn_is_on_its_way_reaches_its_creator_with_the_answer() {
+    run_peer_test("peer-follow-creator-repeat", || async {
+        let (a, b) = two_kernels(
+            "peer-follow-creator-repeat",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        link_ending_the_peer_turn_before_the_second_spawn_answers(&b);
+        let task = with_task(&a).await;
+        let spawn = format!(
+            "agent spawn installer --room {} --kernel {}",
+            b.room, b.name
+        );
+        let first = a.command(spawn.clone()).await.expect("the spawn answers");
+        let peer = first["response"]["spawned"]["agent"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{first}"))
+            .to_owned();
+        a.subscribe(
+            &task,
+            serde_json::json!({"source_id": peer, "room": b.room, "kernel": b.name}),
+        )
+        .await
+        .expect("the creator also follows its peer");
+
+        let repeated = a.command(spawn).await.expect("the repeat answers");
+        assert_eq!(repeated["response"]["spawned"]["agent"], peer.as_str());
+        let events = a.peer_events_after_delivery(1).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
+        assert!(b.outbox_drained().await, "A took both deliveries");
+        unlink(&[&a, &b]);
+    });
+}
+
+/// Review 1869: the first spawn's answer is lost, the creator follows the peer it made, and the
+/// peer's turn ends before the spawn is retried. The retry enrolls the spawn's follow and the
+/// creator's one receipt of that end gains the answer.
+#[test]
+fn a_peer_end_heard_before_a_lost_spawn_answer_is_retried_gives_its_creator_one_receipt_with_the_answer(
+) {
+    run_peer_test("peer-follow-creator-lost-spawn", || async {
+        let (a, b) = two_kernels(
+            "peer-follow-creator-lost-spawn",
+            AgentPermissionLevel::Yolo,
+            AgentPermissionLevel::Yolo,
+        );
+        let created = super::offline::link_losing_the_first_spawn_answer(&b);
+        let task = with_task(&a).await;
+        let spawn = format!(
+            "agent spawn installer --room {} --kernel {}",
+            b.room, b.name
+        );
+        let uncertain = a.command(spawn.clone()).await.unwrap_err();
+        assert!(uncertain.contains("uncertain"), "{uncertain}");
+        let peer = created.lock().unwrap().clone().expect("B created the peer");
+        a.subscribe(
+            &task,
+            serde_json::json!({"source_id": peer, "room": b.room, "kernel": b.name}),
+        )
+        .await
+        .expect("the creator follows the peer it made");
+        end_peer_turn_with_answer(&b, &peer).await;
+        assert_eq!(a.peer_events_after_delivery(1).await.len(), 1);
+        assert!(b.outbox_drained().await, "A took both deliveries");
+
+        let retried = a
+            .command(spawn)
+            .await
+            .expect("the retry enrolls the spawn's follow");
+        assert_eq!(retried["response"]["spawned"]["agent"], peer.as_str());
+        let events = a.peer_events().await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
+        unlink(&[&a, &b]);
+    });
+}
 
 /// Review 1869: the kernel that created a peer moves the spawn's subscription to another agent
 /// with a plain follow at a newer generation. That agent's answer is not owed to it.
