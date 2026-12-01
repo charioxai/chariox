@@ -425,13 +425,20 @@ impl KernelRuntimeOwnedState {
         // Worker cleanup has already acknowledged destruction. Leased runs are
         // home projections, absent from provider_store: retain their ended state
         // for readers and clear routing before another agent's cleanup uses it.
+        // The end is published before the Room lets go of the run: a failed launch
+        // that hands the Room back to it rechecks it and gives the Room up again,
+        // and a newer owner of the Room keeps it.
         if agent.remote_execution().is_some() {
             for mut run in self.provider_run_projection.list_for_session(&session_id) {
                 if run.agent_instance_id() == Some(agent_id) {
                     run.mark_ended();
-                    self.clear_active_provider_run_session_pointer(&session_id, run.id())?;
-                    self.clear_prompt_activity(run.id());
+                    #[cfg(test)]
+                    pause_leased_removal(run.id());
+                    let run_id = run.id().to_string();
                     self.provider_run_projection.update(run);
+                    self.session_store
+                        .hand_back_active_provider_run(&session_id, &run_id, None)?;
+                    self.clear_prompt_activity(&run_id);
                 }
             }
         }
@@ -701,5 +708,28 @@ mod tests {
                 archived
             );
         }
+    }
+}
+
+/// Test hook: removing a leased agent waits here, after its run (named by id) is marked ended and
+/// before that end is published, until the test lets it go.
+#[cfg(test)]
+pub(super) static LEASED_REMOVAL_PAUSE: std::sync::Mutex<
+    Option<(
+        String,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn pause_leased_removal(run_id: &str) {
+    let pause = LEASED_REMOVAL_PAUSE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_if(|(run, ..)| run == run_id);
+    if let Some((_, reached, release)) = pause {
+        let _ = reached.send(());
+        let _ = release.recv();
     }
 }
