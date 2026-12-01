@@ -38,9 +38,10 @@ const jobs = () => execFileSync("find", [a.dir, "-path", "*/jobs/job-*.json"]).t
 const completions = () => query(`SELECT payload FROM agent_inbox WHERE agent_id = '${room.agent}' ORDER BY sequence`)
   .map(row => JSON.parse(row.payload)).filter(event => event.kind === "source_completed")
 // The job runs until the harness has seen its turn end with it still running, then is released;
-// the timeout only bounds cleanup when an assertion fails first.
+// the timeout only bounds cleanup when an assertion fails first. The job runs in the drill
+// workspace, so it checks the fixed basename and the state root may hold any character.
 const release = join(work, "release-job-234")
-const PROMPT = `Call chariox.jobs.run once with {"command":["timeout","600","/bin/sh","-c","until [ -e ${release} ]; do sleep 0.2; done; echo job-234-done"],"wait_s":0}. Then end your turn with the reply JOB-STARTED. When Chariox wakes you because that job finished, call chariox.jobs.status for it once and reply with JOB-FINISHED followed by its exit code, nothing else.`
+const PROMPT = `Call chariox.jobs.run once with {"command":["timeout","600","/bin/sh","-c","until [ -e release-job-234 ]; do sleep 0.2; done; echo job-234-done"],"wait_s":0}. Then end your turn with the reply JOB-STARTED. When Chariox wakes you because that job finished, call chariox.jobs.status for it once and reply with JOB-FINISHED followed by its exit code, nothing else.`
 
 try {
   await drill.submit(PROMPT)
