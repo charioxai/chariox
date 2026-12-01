@@ -1332,6 +1332,8 @@ impl KernelRuntimeState {
             )
             .await;
         }
+        // A new program has no run for the turn: it ends on the run it was delivered to, which
+        // is the run a leased turn's home reads its end from.
         let provider_run_id = if failed_delivery.is_some() {
             None
         } else {
@@ -1339,6 +1341,11 @@ impl KernelRuntimeState {
                 .provider_store
                 .get_run_for_agent(session_id, agent_id)
                 .map(|run| run.id().to_string())
+                .or_else(|| {
+                    prompt
+                        .durable_delivery_provider_run_id()
+                        .map(str::to_string)
+                })
         };
         self.owned.workflow_cancel_prompt(session_id, prompt)?;
         let queue_head_deferred = self

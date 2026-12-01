@@ -1,0 +1,113 @@
+//! A hot reload keeps the agents this worker runs for other kernels. Leases, leased agents and
+//! their hidden backing Rooms live only in memory, so the stopping program writes them into the
+//! handover and the next one takes them back before it serves anyone: the home's next request
+//! finds the same lease, and the turn the swap handed over continues on the same backing agent.
+use super::*;
+use crate::agent::AgentInstance;
+use crate::execution_lease::{ExecutionLease, LeasedAgent};
+use crate::session::{DurablePromptPrivateState, RuntimeSession};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct LeaseHandover {
+    lease: ExecutionLease,
+    leased_agent: LeasedAgent,
+    // The hidden backing Room with its prompts as they stand: the running turn is still active.
+    session: RuntimeSession,
+    prompt_private_states: Vec<DurablePromptPrivateState>,
+    agent: AgentInstance,
+    execution_caller: Option<LeaseCallerBinding>,
+    agent_caller: Option<LeaseCallerBinding>,
+}
+
+impl DaemonApp {
+    /// The leased agents as the next program takes them over, before shutdown interrupts their
+    /// turns and drops their attachments (those go over as every client's attachment does).
+    pub(super) fn lease_handovers(&self) -> Vec<LeaseHandover> {
+        self.leased_agents
+            .values()
+            .filter_map(|leased_agent| {
+                let lease = self.execution_leases.get(&leased_agent.lease_id)?;
+                let mut session = self
+                    .sessions
+                    .get_session(&leased_agent.backing_session_id)
+                    .ok()?;
+                self.prompt_state_owner.project_into_session(&mut session);
+                let agent = self.agents.get_agent(&leased_agent.backing_agent_id).ok()?;
+                Some(LeaseHandover {
+                    lease: lease.clone(),
+                    leased_agent: leased_agent.clone(),
+                    prompt_private_states: session.durable_prompt_private_states(),
+                    session,
+                    agent,
+                    execution_caller: self.execution_lease_callers.get(&lease.id).cloned(),
+                    agent_caller: self.leased_agent_callers.get(&leased_agent.id).cloned(),
+                })
+            })
+            .collect()
+    }
+
+    /// Takes back the leased agents the previous program handed over. One that does not belong
+    /// to this worker is left out with its reason: the home leases its agent again.
+    pub(super) fn restore_handed_over_leases(&mut self) {
+        for handover in crate::hot_reload::take_leases() {
+            let leased_agent_id = handover.leased_agent.id.clone();
+            if let Err(error) = self.restore_handed_over_lease(handover) {
+                crate::logging::error_with_fields(
+                    "hot_reload",
+                    "a handed-over leased agent could not be restored; its home leases it again",
+                    serde_json::json!({
+                        "leased_agent_id": leased_agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+    }
+
+    fn restore_handed_over_lease(&mut self, handover: LeaseHandover) -> Result<(), DaemonError> {
+        let LeaseHandover {
+            lease,
+            leased_agent,
+            mut session,
+            prompt_private_states,
+            agent,
+            execution_caller,
+            agent_caller,
+        } = handover;
+        if lease.worker_kernel_id != self.config.daemon_id
+            || leased_agent.lease_id != lease.id
+            || leased_agent.backing_session_id != session.id()
+            || leased_agent.backing_agent_id != agent.id()
+            || agent.session_id() != session.id()
+            || session.owner_user_id() != lease.owner_user_id
+            || agent.owner_user_id() != lease.owner_user_id
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "restore handed-over leased agent",
+                message:
+                    "the handed-over lease does not match its leased agent, backing Room and agent"
+                        .into(),
+            });
+        }
+        // As a restarted kernel finds any Room: no run is active until recovery claims the
+        // handed-over one, and its clients attach again.
+        session.reconcile_after_kernel_restart();
+        session.restore_durable_prompt_private_states(&prompt_private_states);
+        let session = self.sessions.restore_ephemeral_session(session)?;
+        self.prompt_state_owner.restore_session_state(&session);
+        self.agents.restore_agent(agent);
+        if let Some(caller) = execution_caller {
+            self.execution_lease_callers
+                .insert(lease.id.clone(), caller);
+        }
+        if let Some(caller) = agent_caller {
+            self.leased_agent_callers
+                .insert(leased_agent.id.clone(), caller);
+        }
+        self.execution_leases.insert(lease.id.clone(), lease);
+        self.leased_agents
+            .insert(leased_agent.id.clone(), leased_agent);
+        Ok(())
+    }
+}

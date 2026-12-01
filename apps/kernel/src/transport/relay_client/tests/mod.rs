@@ -28,5 +28,7 @@ mod worker_steer_receipt_restart;
 mod lease_context_refresh;
 mod lease_dir_after_restart;
 mod lease_fresh_dir_after_restart;
+#[cfg(unix)]
+mod lease_hot_reload;
 mod machine_rebind;
 mod skills_stale_lease;

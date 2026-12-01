@@ -374,10 +374,12 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .ok_or_else(|| DaemonError::ExecutionLeaseNotFound {
                 lease_id: leased_agent.lease_id.clone(),
             })?;
+        // After a hot reload the store is new: the turn's run is the one the swap handed over.
         let ended = self
             .app
             .providers
             .get_latest_run_for_agent(backing_session_id, backing_agent_id)
+            .or_else(|| handed_over_run(backing_session_id, backing_agent_id))
             .ok_or_else(|| DaemonError::LocalTransport {
                 operation: "relaunch leased provider",
                 message: format!(
@@ -479,4 +481,17 @@ impl<'a> RemoteLeaseRuntime<'a> {
         );
         Ok(request)
     }
+}
+
+#[cfg(unix)]
+fn handed_over_run(
+    session_id: &str,
+    agent_id: &str,
+) -> Option<crate::provider::RuntimeProviderRun> {
+    crate::hot_reload::unclaimed_run_for_agent(session_id, agent_id)
+}
+
+#[cfg(not(unix))]
+fn handed_over_run(_: &str, _: &str) -> Option<crate::provider::RuntimeProviderRun> {
+    None
 }

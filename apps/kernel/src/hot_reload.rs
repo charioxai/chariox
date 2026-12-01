@@ -71,6 +71,9 @@ struct Handover {
     // Provider runs the owner cut off from the gateway: a handed-over run keeps its
     // id and tool token, so the revocation has to survive the swap with it.
     revoked_reach_runs: Vec<String>,
+    // The agents this worker runs for other kernels: their leases and backing Rooms live in
+    // memory only, and the home goes on with the same lease.
+    leases: Vec<crate::app::LeaseHandover>,
     // A pipe holding the providers' launch credentials: they stay in memory.
     credentials_fd: Option<i32>,
     // A memory file holding the unlocked Vault keys, so a program update does
@@ -92,6 +95,7 @@ impl Handover {
             admission: Vec::new(),
             user_domain: Default::default(),
             revoked_reach_runs: Vec::new(),
+            leases: Vec::new(),
             credentials_fd: None,
             vault_fd: None,
             listeners: lock(&LISTENERS).clone(),
@@ -257,6 +261,7 @@ static RECEIVED_ATTACHMENTS: Mutex<Vec<AttachmentHandover>> = Mutex::new(Vec::ne
 static RECEIVED_USER_DOMAIN: Mutex<Option<crate::runtime::kernel_browser_host::LoadedHandover>> =
     Mutex::new(None);
 static RECEIVED_REVOKED_REACH_RUNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static RECEIVED_LEASES: Mutex<Vec<crate::app::LeaseHandover>> = Mutex::new(Vec::new());
 // The handed-over runs' tool identities, from the handover until a recovered prompt claims the run:
 // their processes are alive and keep calling the kernel's tools with the token they have.
 static UNCLAIMED_RUNS: Mutex<BTreeMap<String, crate::provider::RuntimeProviderRun>> =
@@ -367,6 +372,7 @@ pub fn receive() {
             "terminals": handover.terminals.len(),
             "provider_runs": handover.providers.iter().map(|p| &p.run_id).collect::<Vec<_>>(),
             "attachments": handover.attachments.len(),
+            "leased_agents": handover.leases.len(),
         }),
     );
     *lock(&UNCLAIMED_RUNS) = handover
@@ -396,6 +402,7 @@ pub fn receive() {
     *lock(&RECEIVED_ATTACHMENTS) = handover.attachments;
     *lock(&RECEIVED_USER_DOMAIN) = Some(handover.user_domain);
     *lock(&RECEIVED_REVOKED_REACH_RUNS) = handover.revoked_reach_runs;
+    *lock(&RECEIVED_LEASES) = handover.leases;
 }
 
 // What `receive` has to say: the logger starts after it, so it is written once the logger is up.
@@ -463,6 +470,11 @@ pub(crate) fn take_attachments() -> Vec<crate::attachment::RuntimeAttachment> {
             )
         })
         .collect()
+}
+
+/// The leased agents the previous program handed over, once.
+pub(crate) fn take_leases() -> Vec<crate::app::LeaseHandover> {
+    std::mem::take(&mut *lock(&RECEIVED_LEASES))
 }
 
 pub(crate) fn has_received_handover() -> bool {
@@ -935,6 +947,23 @@ impl PreparedForTests {
     }
 }
 
+/// The next program, started in process from the handover this swap prepared: the parts that
+/// carry no descriptors go through the document as `receive` reads it.
+#[cfg(test)]
+pub(crate) fn pass_prepared_to_next_program_for_tests(prepared: PreparedForTests) {
+    let handover = std::mem::take(&mut lock(&PREPARED).as_mut().expect("a prepared swap").handover);
+    drop(prepared);
+    let body = serde_json::to_vec(&Handover {
+        format: HANDOVER_FORMAT,
+        ..handover
+    })
+    .expect("the handover is written");
+    let read = read_handover(&body).expect("the next program reads the handover");
+    *lock(&RECEIVED_ATTACHMENTS) = read.handover.attachments;
+    *lock(&RECEIVED_USER_DOMAIN) = Some(read.handover.user_domain);
+    *lock(&RECEIVED_LEASES) = read.handover.leases;
+}
+
 #[cfg(test)]
 impl Drop for PreparedForTests {
     fn drop(&mut self) {
@@ -1043,6 +1072,12 @@ pub(crate) fn hand_over_revoked_reach_runs(runs: impl IntoIterator<Item = String
 }
 
 /// Keeps the attachments of a stopping session for the next program.
+pub(crate) fn hand_over_leases(leases: Vec<crate::app::LeaseHandover>) {
+    if let Some(prepared) = lock(&PREPARED).as_mut() {
+        prepared.handover.leases.extend(leases);
+    }
+}
+
 pub(crate) fn hand_over_attachments(attachments: &[crate::attachment::RuntimeAttachment]) {
     if let Some(prepared) = lock(&PREPARED).as_mut() {
         prepared
