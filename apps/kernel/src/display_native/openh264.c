@@ -121,7 +121,8 @@ void *cx_openh264_open(int width,int height,int bitrate,int threads,int max_qp,d
     SEncParamExt *p=&h->p;
     int quiet=WELS_LOG_QUIET; /* The worker's stderr carries no codec traces. */
     if ((*e)->SetOption(e,ENCODER_OPTION_TRACE_LEVEL,&quiet)||(*e)->GetDefaultParams(e,p)) {cx_openh264_close(h);return NULL;}
-    p->iUsageType=CAMERA_VIDEO_REAL_TIME;p->iPicWidth=width;p->iPicHeight=height;p->iTargetBitrate=bitrate;p->iRCMode=RC_OFF_MODE;p->fMaxFrameRate=60;
+    /* LOW_COMPLEXITY matches x264 ultrafast so 60fps canvas regions do not saturate one CPU core. */
+    p->iUsageType=CAMERA_VIDEO_REAL_TIME;p->iComplexityMode=LOW_COMPLEXITY;p->iPicWidth=width;p->iPicHeight=height;p->iTargetBitrate=bitrate;p->iRCMode=RC_OFF_MODE;p->fMaxFrameRate=60;
     p->iTemporalLayerNum=1;p->iSpatialLayerNum=1;p->uiIntraPeriod=0;p->iNumRefFrame=1;p->eSpsPpsIdStrategy=CONSTANT_ID;
     p->bPrefixNalAddingCtrl=false;p->bEnableSSEI=false;p->iEntropyCodingModeFlag=0;p->iPaddingFlag=0;
     p->bEnableFrameSkip=false;p->iMaxBitrate=UNSPECIFIED_BIT_RATE;p->bEnableSceneChangeDetect=false;p->bEnableLongTermReference=false;
