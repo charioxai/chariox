@@ -155,7 +155,7 @@ fn a_waiting_task_with_no_armed_wake_shows_its_reason_and_deadline() {
 fn the_pane_shows_the_agent_state_never_a_task() {
     for (state, reason, kind, text) in [
         ("waiting", "", "Waiting", "Waiting for the next event"),
-        ("blocked", "", "Waiting", "Waiting for the next event"),
+        ("blocked", "", "Blocked", "Waiting for the next event"),
         (
             "cancelled",
             "Stopped by an agent",
@@ -173,5 +173,53 @@ fn the_pane_shows_the_agent_state_never_a_task() {
         );
         let visible = format!("{} {} {:?}", shown[0].kind, shown[0].text, shown[0].detail);
         assert!(!visible.to_lowercase().contains("task"), "{visible}");
+    }
+}
+
+/// Row 816: a person sees working, idle, waiting, BLOCKED and done; a cancelled goal reads done.
+#[test]
+fn a_goal_shows_the_five_person_states_and_cancelled_reads_done() {
+    let goal = |id: &str, state: &str| {
+        serde_json::json!({
+            "task_id": id, "room_id": "room", "agent_id": "agent", "prompt_id": id,
+            "provider_run_id": null, "revision": 1, "state": state, "reason": "",
+            "obligations": [], "wait": null, "last_progress_at_ms": 1, "correction_used": false,
+            "pending_prompt_id": null,
+            "goal": {
+                "schema_version": 1, "id": format!("goal:{id}"), "owner_user_id": "owner",
+                "room_id": "room", "agent_id": "agent", "objective": "Ship it",
+                "original_prompt_id": id, "objective_revision": 1, "created_at_ms": 1,
+                "active_elapsed_ms": 0, "waiting_elapsed_ms": 0, "state_since_ms": 1,
+                "check_in_minutes": 5, "next_check_in_ms": null, "paused": false,
+                "continuation_sequence": 0, "check_count": 0, "evaluation": null,
+                "final_answer": null, "evidence": [],
+            },
+        })
+    };
+    let (mut session, agent) = room_with_a_task("done", "", None);
+    for (state, word) in [
+        ("working", "/goal · WORKING"),
+        ("waiting", "/goal · WAITING"),
+        ("blocked", "/goal · BLOCKED"),
+        ("done", "/goal · DONE"),
+        ("cancelled", "/goal · DONE"),
+    ] {
+        // A later finished turn keeps the goal off the "Stopped" row the latest cancelled work gets.
+        let later = serde_json::json!({
+            "task_id": "later", "room_id": "room", "agent_id": "agent", "prompt_id": "later",
+            "provider_run_id": null, "revision": 1, "state": "done", "reason": "",
+            "obligations": [], "wait": null, "last_progress_at_ms": 1, "correction_used": false,
+            "pending_prompt_id": null,
+        });
+        session.set_agent_tasks(vec![
+            serde_json::from_value(goal("goal", state)).unwrap(),
+            serde_json::from_value(later).unwrap(),
+        ]);
+        let kinds = stripes(&session, &agent, &[])
+            .into_iter()
+            .map(|stripe| stripe.kind)
+            .filter(|kind| kind.starts_with("/goal"))
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, [word], "{state}");
     }
 }

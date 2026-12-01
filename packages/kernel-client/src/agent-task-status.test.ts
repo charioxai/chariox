@@ -98,3 +98,10 @@ test("a completion check waiting for the Vault unlock says what it waits for", (
   assert.deepEqual(sessionAgentTaskStatus({ agent_work: [evaluating] } as RuntimeSession, "agent"),
     { label: "WORKING", tone: "working" })
 })
+
+// Row 816: a person sees working, idle, waiting, BLOCKED and done; cancelled work reads done.
+test("cancelled work reads DONE, never CANCELLED", () => {
+  const cancelled = { ...task("cancelled"), obligations: [], wait: null }
+  assert.equal(agentTaskStatus({ agent_work: [cancelled] }, "agent")!.label, "DONE")
+  assert.equal(agentTaskStatus({ agent_work: [{ ...cancelled, state: "blocked", reason: "needs a key" }] }, "agent")!.label, "BLOCKED: needs a key")
+})

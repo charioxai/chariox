@@ -276,7 +276,7 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
                     .as_ref()
                     .and_then(|wait| wait.deadline_ms)
                     .filter(|deadline| *deadline < OPEN_ENDED_MS),
-                ..stripe(format!("wait:{}", task.task_id), "Waiting", text, None)
+                ..stripe(format!("wait:{}", task.task_id), "Blocked", text, None)
             });
         }
         // An ordinary task that yielded to a source shows what it waits for. One that armed a wake is
@@ -310,8 +310,8 @@ fn execution_state_word(state: &ExecutionState) -> &'static str {
         ExecutionState::Working => "WORKING",
         ExecutionState::Waiting => "WAITING",
         ExecutionState::Blocked => "BLOCKED",
-        ExecutionState::Done => "DONE",
-        ExecutionState::Cancelled => "CANCELLED",
+        // A person sees five states (working, idle, waiting, BLOCKED, done): cancelled work is done.
+        ExecutionState::Done | ExecutionState::Cancelled => "DONE",
     }
 }
 
