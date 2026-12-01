@@ -3505,3 +3505,236 @@ async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_ex
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_lost_activation_reply_then_lease_expiry_recovers_home_and_allows_return() {
+    let (mut fixture, session, original) = crash_fixture().await;
+    let journal = fixture.workers[0]
+        .lock()
+        .await
+        .config
+        .private_runtime_state_root()
+        .join("agent-moves");
+    std::fs::create_dir_all(&journal).unwrap();
+    let marker = journal.join("crash-after-phase-for-test");
+    std::fs::write(&marker, "target:active").unwrap();
+
+    let request = crate::local::LocalDaemonRequest::MoveAgentToRemote(
+        crate::local::MoveAgentToRemoteRequest {
+            session_id: session.clone(),
+            agent_ref: fixture.agent_id.clone(),
+            machine_ref: fixture.presences[0].machine_id.clone(),
+        },
+    );
+    let home = fixture.home.clone();
+    let task = tokio::spawn(async move {
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity(home, 8);
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "row804m-lost-activate",
+            None,
+            None,
+            &request,
+        );
+        router.dispatch(command, request).await
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while marker.exists() {
+            assert!(
+                !task.is_finished(),
+                "Move ended before worker persisted target:active"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker must reach target:active boundary");
+    task.abort();
+    let _ = task.await;
+
+    // Home never received the activation acknowledgement (stays Committed), while the worker
+    // already persisted active=true and its commit receipt.
+    reboot_app(&fixture.home).await;
+    reboot_worker(&mut fixture).await;
+    fixture
+        .home
+        .lock()
+        .await
+        .remote_relay_inventory_projection_store()
+        .update(Default::default(), fixture.presences.clone());
+
+    let retained_workspace = {
+        let mut worker = fixture.workers[0].lock().await;
+        let targets = worker.agent_moves.targets();
+        assert_eq!(targets.len(), 1);
+        assert!(
+            targets[0].ready && targets[0].active && targets[0].composition.commit.is_some(),
+            "worker must have persisted activation before reply loss"
+        );
+        let backing = targets[0].backing.as_ref().unwrap();
+        let workspace = PathBuf::from(
+            backing
+                .agent
+                .worktree_id()
+                .unwrap_or(backing.session.worktree_id()),
+        );
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1, "activated worker lease must expire");
+        let after = worker.agent_moves.targets();
+        assert!(
+            after[0].retired
+                && after[0].active
+                && after[0].lease_expired
+                && after[0].composition.commit.is_some(),
+            "expiry after activation must retain active commit receipt and Return eligibility"
+        );
+        workspace
+    };
+    reboot_worker(&mut fixture).await;
+    std::fs::write(
+        retained_workspace.join("input"),
+        b"survived lost activation reply and expiry\n",
+    )
+    .unwrap();
+
+    // Home retries the unsettled Committed Move: ActivateTarget replays the durable commit
+    // receipt WITHOUT reopening execution admission on the expired worker lease.
+    move_request(&fixture, &session, true).await;
+    {
+        let worker = fixture.workers[0].lock().await;
+        assert!(
+            worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+            "replaying durable commit receipt must not reopen execution admission on expired lease"
+        );
+    }
+    let settled = move_journal(&fixture, &session).await;
+    assert_eq!(settled["phase"]["phase"], "complete");
+
+    // Return-to-local now succeeds cleanly and recovers the retained workspace files.
+    let returned = move_request(&fixture, &session, false).await;
+    assert!(matches!(
+        returned,
+        crate::local::LocalDaemonResponse::AgentMovedToLocal { .. }
+    ));
+    let home = fixture.home.lock().await;
+    let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+    assert!(agent.remote_execution().is_none());
+    let returned_path = PathBuf::from(agent.worktree_id().unwrap());
+    assert_ne!(returned_path, original);
+    assert_eq!(
+        std::fs::read(returned_path.join("input")).unwrap(),
+        b"survived lost activation reply and expiry\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_activation_and_expiry_boundary_preserves_both_orderings_atomically() {
+    // Ordering A: activation commits first, then concurrent expiry runs (and stale pre-activation
+    // clone cannot overwrite activation).
+    {
+        let (fixture, session, _) = crash_fixture().await;
+        interrupt_public_move(&fixture, &session, "committed").await;
+        let worker = fixture.workers[0].lock().await;
+        let pre_activation = worker.agent_moves.targets()[0].clone();
+        assert!(pre_activation.ready && !pre_activation.active && !pre_activation.retired);
+        let identity = pre_activation.capture.identity.clone();
+        let readiness = pre_activation.composition.readiness.clone().unwrap();
+        let leased_id = pre_activation
+            .backing
+            .as_ref()
+            .unwrap()
+            .leased_agent
+            .id
+            .clone();
+
+        let committed = worker
+            .agent_moves
+            .commit_target_activation(&identity, &readiness, 12_345)
+            .expect("activation commits atomically");
+        assert_eq!(committed.committed_at_ms, 12_345);
+
+        let mut stale_expired = pre_activation.clone();
+        stale_expired.retired = true;
+        stale_expired.lease_expired = false;
+        assert!(
+            worker.agent_moves.save_target(stale_expired).is_err(),
+            "stale pre-activation clone must never overwrite a committed activation"
+        );
+
+        worker
+            .agent_moves
+            .expire_backing(&leased_id)
+            .expect("expiry evaluates live target under store mutex");
+        let after = worker.agent_moves.target(&identity.operation_id).unwrap();
+        assert!(
+            after.retired
+                && after.active
+                && after.lease_expired
+                && after.composition.commit.as_ref() == Some(&committed),
+            "expiry after activation preserves active commit receipt and Return eligibility"
+        );
+        let replayed = worker
+            .agent_moves
+            .commit_target_activation(&identity, &readiness, 99_999)
+            .expect("replaying activation returns exact durable commit receipt");
+        assert_eq!(replayed, committed);
+        assert!(
+            worker
+                .agent_moves
+                .reconcilable_backing_caller(&leased_id)
+                .is_some(),
+            "activated target retired by expiry remains Return-reconcilable"
+        );
+    }
+
+    // Ordering B: expiry wins first, then concurrent activation runs and fails with pre-activation
+    // expiry error without resurrecting activation or Return eligibility.
+    {
+        let (fixture, session, _) = crash_fixture().await;
+        interrupt_public_move(&fixture, &session, "committed").await;
+        let worker = fixture.workers[0].lock().await;
+        let pre_activation = worker.agent_moves.targets()[0].clone();
+        let identity = pre_activation.capture.identity.clone();
+        let readiness = pre_activation.composition.readiness.clone().unwrap();
+        let leased_id = pre_activation
+            .backing
+            .as_ref()
+            .unwrap()
+            .leased_agent
+            .id
+            .clone();
+
+        worker
+            .agent_moves
+            .expire_backing(&leased_id)
+            .expect("expiry wins before activation");
+        let err = worker
+            .agent_moves
+            .commit_target_activation(&identity, &readiness, 12_345)
+            .expect_err("activation after pre-activation expiry must fail")
+            .to_string();
+        assert!(
+            err.contains("expired before activation and was retired"),
+            "unexpected error: {err}"
+        );
+        let after = worker.agent_moves.target(&identity.operation_id).unwrap();
+        assert!(
+            after.retired
+                && !after.active
+                && !after.lease_expired
+                && after.composition.commit.is_none(),
+            "pre-activation expiry stays permanently retired with no commit or Return eligibility"
+        );
+        assert!(
+            worker
+                .agent_moves
+                .reconcilable_backing_caller(&leased_id)
+                .is_none(),
+            "unactivated expired target exposes no Return caller bindings"
+        );
+    }
+}

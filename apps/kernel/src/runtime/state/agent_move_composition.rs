@@ -164,6 +164,13 @@ impl KernelRuntimeState {
             ));
         }
         if target.retired {
+            if target.active && target.lease_expired {
+                if let Some(receipt) = target.composition.commit {
+                    // Replay the exact durable commit receipt for an activated target retired by
+                    // lease expiry so Home settles the Move without reopening execution admission.
+                    return Ok(receipt);
+                }
+            }
             if !target.active && target.composition.commit.is_none() {
                 return Err(move_error(
                     "Move target lease expired before activation and was retired",
@@ -177,7 +184,6 @@ impl KernelRuntimeState {
             return Ok(receipt);
         }
         if !target.ready
-            || target.retired
             || (identity.home_kernel_id != identity.target_kernel_id && target.backing.is_none())
         {
             return Err(move_error(
@@ -202,15 +208,11 @@ impl KernelRuntimeState {
                 "Move resources changed before activation; prepare again",
             ));
         }
-        let mut target = self.ensure_agent_move_target_identity(identity)?;
-        let commit = AgentMoveCommitReceipt {
-            readiness: readiness.clone(),
-            committed_at_ms: crate::session::unix_epoch_ms(),
-        };
-        target.active = true;
-        target.composition.commit = Some(commit.clone());
-        self.owned.agent_moves.save_target(target)?;
-        Ok(commit)
+        self.owned.agent_moves.commit_target_activation(
+            identity,
+            readiness,
+            crate::session::unix_epoch_ms(),
+        )
     }
 }
 

@@ -282,6 +282,8 @@ impl AgentMoveStore {
                 old.capture != target.capture
                     || old.destination_root != target.destination_root
                     || (old.retired && !target.retired)
+                    || (old.active && !target.active)
+                    || (old.composition.commit.is_some() && target.composition.commit.is_none())
             })
         {
             return Err(error(
@@ -620,34 +622,141 @@ impl AgentMoveStore {
         self.lock().targets.values().cloned().collect()
     }
 
+    pub(crate) fn commit_target_activation(
+        &self,
+        identity: &AgentMoveIdentity,
+        readiness: &AgentMoveReadiness,
+        committed_at_ms: u64,
+    ) -> Result<AgentMoveCommitReceipt, DaemonError> {
+        let operation_id = identity.operation_id.clone();
+        let (commit, newly_activated) = {
+            let mut records = self.lock();
+            let target = records
+                .targets
+                .get(&operation_id)
+                .ok_or_else(|| error("Move target is not prepared"))?;
+            if target.capture.identity != *identity {
+                return Err(error("Move target generation changed"));
+            }
+            if target.composition.readiness.as_ref() != Some(readiness)
+                || &readiness.identity != identity
+            {
+                return Err(error(
+                    "Move activation requires its exact verified readiness receipt",
+                ));
+            }
+            if target.retired {
+                if target.active && target.lease_expired {
+                    if let Some(receipt) = target.composition.commit.clone() {
+                        // Replay the exact durable commit receipt for an activated target whose
+                        // lease later expired so Home can finish settling and allow Return-to-local
+                        // without reopening execution admission.
+                        return Ok(receipt);
+                    }
+                }
+                if !target.active && target.composition.commit.is_none() {
+                    return Err(error(
+                        "Move target lease expired before activation and was retired",
+                    ));
+                }
+                return Err(error(
+                    "This Move target was cancelled; start a new generation",
+                ));
+            }
+            if let Some(receipt) = target.composition.commit.clone() {
+                return Ok(receipt);
+            }
+            if !target.ready
+                || (identity.home_kernel_id != identity.target_kernel_id
+                    && target.backing.is_none())
+            {
+                return Err(error(
+                    "Move target is not attached; finish resource preparation before committing",
+                ));
+            }
+            let commit = AgentMoveCommitReceipt {
+                readiness: readiness.clone(),
+                committed_at_ms,
+            };
+            let mut updated = target.clone();
+            updated.active = true;
+            updated.composition.commit = Some(commit.clone());
+            atomic_save(&self.record_path(&operation_id, "target"), &updated)?;
+            records.targets.insert(operation_id.clone(), updated);
+            (commit, true)
+        };
+        if newly_activated {
+            #[cfg(test)]
+            self.crash_at_named_boundary_for_test("target:active");
+            self.remove_workspace_archive(&operation_id)?;
+        }
+        Ok(commit)
+    }
+
     pub(crate) fn retire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
-        for mut target in self.targets().into_iter().filter(|target| {
-            target
-                .backing
-                .as_ref()
-                .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
-        }) {
-            target.retired = true;
-            target.lease_expired = false;
-            self.save_target(target)?;
+        let mut cleanup = Vec::new();
+        {
+            let mut records = self.lock();
+            let ids: Vec<String> = records
+                .targets
+                .iter()
+                .filter_map(|(id, target)| {
+                    target
+                        .backing
+                        .as_ref()
+                        .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
+                        .then(|| id.clone())
+                })
+                .collect();
+            for id in ids {
+                if let Some(mut updated) = records.targets.get(&id).cloned() {
+                    updated.retired = true;
+                    updated.lease_expired = false;
+                    atomic_save(&self.record_path(&id, "target"), &updated)?;
+                    records.targets.insert(id.clone(), updated);
+                    cleanup.push(id);
+                }
+            }
+        }
+        for id in cleanup {
+            self.remove_workspace_archive(&id)?;
         }
         Ok(())
     }
 
     pub(crate) fn expire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
-        for mut target in self.targets().into_iter().filter(|target| {
-            !target.retired
-                && target
-                    .backing
-                    .as_ref()
-                    .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
-        }) {
-            target.retired = true;
-            // Only committed (ready && active) targets may be reconciled through Return-to-local.
-            // Unactivated prepared targets stay permanently retired so worker restart never
-            // reinstates an expired execution lease or its caller bindings.
-            target.lease_expired = target.ready && target.active;
-            self.save_target(target)?;
+        let mut cleanup = Vec::new();
+        {
+            let mut records = self.lock();
+            let ids: Vec<String> = records
+                .targets
+                .iter()
+                .filter_map(|(id, target)| {
+                    (!target.retired
+                        && target
+                            .backing
+                            .as_ref()
+                            .is_some_and(|backing| backing.leased_agent.id == leased_agent_id))
+                    .then(|| id.clone())
+                })
+                .collect();
+            for id in ids {
+                if let Some(mut updated) = records.targets.get(&id).cloned() {
+                    updated.retired = true;
+                    // Only committed (ready && active) targets may be reconciled through
+                    // Return-to-local. Unactivated prepared targets stay permanently retired so
+                    // worker restart never reinstates an expired execution lease or its caller
+                    // bindings. Evaluated against the live record under the store mutex so
+                    // expiry can never overwrite a concurrent activation with a stale clone.
+                    updated.lease_expired = updated.ready && updated.active;
+                    atomic_save(&self.record_path(&id, "target"), &updated)?;
+                    records.targets.insert(id.clone(), updated);
+                    cleanup.push(id);
+                }
+            }
+        }
+        for id in cleanup {
+            self.remove_workspace_archive(&id)?;
         }
         Ok(())
     }
@@ -657,13 +766,30 @@ impl AgentMoveStore {
         backing_session_id: &str,
         backing_agent_id: &str,
     ) -> Result<(), DaemonError> {
-        for mut target in self.targets().into_iter().filter(|target| {
-            target.backing_session_id.as_deref() == Some(backing_session_id)
-                && target.backing_agent_id.as_deref() == Some(backing_agent_id)
-        }) {
-            target.retired = true;
-            target.lease_expired = false;
-            self.save_target(target)?;
+        let mut cleanup = Vec::new();
+        {
+            let mut records = self.lock();
+            let ids: Vec<String> = records
+                .targets
+                .iter()
+                .filter_map(|(id, target)| {
+                    (target.backing_session_id.as_deref() == Some(backing_session_id)
+                        && target.backing_agent_id.as_deref() == Some(backing_agent_id))
+                    .then(|| id.clone())
+                })
+                .collect();
+            for id in ids {
+                if let Some(mut updated) = records.targets.get(&id).cloned() {
+                    updated.retired = true;
+                    updated.lease_expired = false;
+                    atomic_save(&self.record_path(&id, "target"), &updated)?;
+                    records.targets.insert(id.clone(), updated);
+                    cleanup.push(id);
+                }
+            }
+        }
+        for id in cleanup {
+            self.remove_workspace_archive(&id)?;
         }
         Ok(())
     }
