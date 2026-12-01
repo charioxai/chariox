@@ -229,25 +229,229 @@ export function isMirrorPageSettled(info, expectedTarget, preferMirror = true) {
   return false;
 }
 
+// Self-contained per-lane carrier observer shared directly by probe-chariox.mjs (via addInitScript) and unit tests.
+// Counters are strictly monotonic; local-auth:* authorization/renewal frames are isolated from mirror/display lanes.
+export function createCarrierObserver({ kernelPort = null, relayOrigin = null } = {}) {
+  const decoder = new TextDecoder('utf-8');
+  let relayHost = null;
+  try { relayHost = relayOrigin ? new URL(relayOrigin).host : null; } catch {}
+  const isDirectUrl = u => Number.isInteger(kernelPort) && (u.includes(`127.0.0.1:${kernelPort}`) || u.includes(`localhost:${kernelPort}`));
+  const isRelayUrl = u => Boolean(relayHost && u.includes(relayHost));
+  const byteLen = data => {
+    if (typeof data === 'string') return data.length;
+    if (data && typeof data.byteLength === 'number') return data.byteLength;
+    if (data && typeof data.size === 'number') return data.size;
+    return 0;
+  };
+  const toUint8 = data => {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    return null;
+  };
+  const classifyText = text => {
+    if (/"kind"\s*:\s*"(?:client_subscribe|client_unsubscribe|client_event|daemon_event)"/i.test(text)
+      || /"type"\s*:\s*"(?:daemon_event|subscribe|unsubscribe)"/i.test(text)
+      || /"encrypted_event"/i.test(text)) {
+      return 'display';
+    }
+    if (/"kind"\s*:\s*"(?:client_request|client_response)"/i.test(text)
+      || /"type"\s*:\s*"(?:daemon_request|daemon_response|client_request|client_response)"/i.test(text)
+      || /"encrypted_(?:request|response)"/i.test(text)) {
+      const m = text.match(/"request_id"\s*:\s*"([^"]+)"/);
+      if (m && m[1].startsWith('local-auth:')) return 'auth';
+      return 'mirror';
+    }
+    return null;
+  };
+  const classifyBinaryPayload = bytes => {
+    if (!bytes || bytes.length === 0) return null;
+    // Relay v96/v98 opaque binary event: CXR1 (67,88,82,49)
+    if (bytes.length >= 4 && bytes[0] === 67 && bytes[1] === 88 && bytes[2] === 82 && bytes[3] === 49) {
+      return 'display';
+    }
+    // Relay v98 opaque binary response: CXR2 (67,88,82,50) + uint32BE headerLen + UTF-8 JSON header
+    if (bytes.length >= 8 && bytes[0] === 67 && bytes[1] === 88 && bytes[2] === 82 && bytes[3] === 50) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const hlen = view.getUint32(4);
+      if (hlen >= 2 && 8 + hlen <= bytes.length) {
+        try {
+          const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + hlen)));
+          if (String(header?.request_id ?? '').startsWith('local-auth:')) return 'auth';
+        } catch {}
+      }
+      return 'mirror';
+    }
+    return 'display';
+  };
+  const classifyWsBinary = data => {
+    const bytes = toUint8(data);
+    if (!bytes || bytes.length === 0) return null;
+    // Relay chunked binary frame: CXB1 (67,88,66,49) + id(4) + offset(4) + total(4) + payload
+    if (bytes.length >= 16 && bytes[0] === 67 && bytes[1] === 88 && bytes[2] === 66 && bytes[3] === 49) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const offset = view.getUint32(8);
+      if (offset > 0) return null; // Already classified at offset 0.
+      return classifyBinaryPayload(bytes.subarray(16));
+    }
+    return classifyBinaryPayload(bytes);
+  };
+  const state = {
+    wsDownBytes: 0,
+    wsUpBytes: 0,
+    wsUrls: [],
+    wsSockets: [],
+    relayWsDown: 0,
+    relayWsUp: 0,
+    relayAuthFrames: 0,
+    relayMirrorFrames: 0,
+    relayDisplayFrames: 0,
+    directWsDown: 0,
+    directWsUp: 0,
+    directMirrorFrames: 0,
+    directDisplayFrames: 0,
+    rtcDownBytes: 0,
+    rtcUpBytes: 0,
+    rtcOpenCount: 0,
+    rtcCloseCount: 0,
+    rtcLabels: [],
+  };
+  const sockets = new Map();
+  const channels = new Map();
+  let nextId = 1;
+  const concatBytes = parts => {
+    let total = 0;
+    for (const p of parts) total += p.length;
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const p of parts) { out.set(p, pos); pos += p.length; }
+    return out;
+  };
+  const bumpLane = (isRelay, isDirect, lane) => {
+    if (!lane) return;
+    if (isRelay) {
+      if (lane === 'auth') state.relayAuthFrames++;
+      else if (lane === 'mirror') state.relayMirrorFrames++;
+      else if (lane === 'display') state.relayDisplayFrames++;
+    } else if (isDirect) {
+      if (lane === 'mirror') state.directMirrorFrames++;
+      else if (lane === 'display') state.directDisplayFrames++;
+    }
+  };
+  return {
+    state,
+    onWsOpen(url = '') {
+      const id = nextId++;
+      const sock = { url, downBytes: 0, upBytes: 0, isRelay: isRelayUrl(url), isDirect: isDirectUrl(url) };
+      sockets.set(id, sock);
+      if (url && state.wsUrls.length < 64) state.wsUrls.push(url);
+      if (state.wsSockets.length < 512) state.wsSockets.push(sock);
+      return id;
+    },
+    onWsFrame(id, data, outbound) {
+      const sock = sockets.get(id);
+      if (!sock) return;
+      const len = byteLen(data);
+      if (outbound) {
+        state.wsUpBytes += len;
+        sock.upBytes += len;
+        if (sock.isRelay) state.relayWsUp += len;
+        else if (sock.isDirect) state.directWsUp += len;
+      } else {
+        state.wsDownBytes += len;
+        sock.downBytes += len;
+        if (sock.isRelay) state.relayWsDown += len;
+        else if (sock.isDirect) state.directWsDown += len;
+      }
+      const lane = typeof data === 'string' ? classifyText(data) : classifyWsBinary(data);
+      bumpLane(sock.isRelay, sock.isDirect, lane);
+    },
+    onRtcOpen(label = '') {
+      const id = nextId++;
+      channels.set(id, { label, outParts: [], inParts: [] });
+      state.rtcOpenCount++;
+      if (label && state.rtcLabels.length < 64) state.rtcLabels.push(label);
+      return id;
+    },
+    onRtcClose(id) {
+      if (!channels.has(id)) return;
+      state.rtcCloseCount++;
+    },
+    onRtcFrame(id, data, outbound) {
+      const ch = channels.get(id);
+      if (!ch) return;
+      const len = byteLen(data);
+      if (outbound) state.rtcUpBytes += len;
+      else state.rtcDownBytes += len;
+      if (typeof data === 'string') {
+        bumpLane(false, true, classifyText(data));
+        return;
+      }
+      const bytes = toUint8(data);
+      if (!bytes || bytes.length === 0) return;
+      // DataChannelSocket framing: 0=LAST, 1=MORE, 2=PING, 3=PONG
+      const kind = bytes[0];
+      if (kind === 2 || kind === 3) return;
+      if (kind !== 0 && kind !== 1) return;
+      const parts = outbound ? ch.outParts : ch.inParts;
+      parts.push(bytes.subarray(1));
+      if (kind === 0) {
+        const assembled = concatBytes(parts);
+        parts.length = 0;
+        if (assembled.length === 0) return;
+        let lane = null;
+        try { lane = classifyText(decoder.decode(assembled)); } catch {}
+        if (!lane) lane = classifyBinaryPayload(assembled);
+        bumpLane(false, true, lane);
+      }
+    },
+    snapshot(paintMode = null) {
+      return {
+        relayWsDown: state.relayWsDown,
+        relayWsUp: state.relayWsUp,
+        relayAuthFrames: state.relayAuthFrames,
+        relayMirrorFrames: state.relayMirrorFrames,
+        relayDisplayFrames: state.relayDisplayFrames,
+        relayDataFrames: state.relayMirrorFrames + state.relayDisplayFrames,
+        directWsDown: state.directWsDown,
+        directWsUp: state.directWsUp,
+        directMirrorFrames: state.directMirrorFrames,
+        directDisplayFrames: state.directDisplayFrames,
+        rtcDown: state.rtcDownBytes,
+        rtcUp: state.rtcUpBytes,
+        rtcOpen: state.rtcOpenCount,
+        rtcCloseCount: state.rtcCloseCount,
+        paintMode,
+      };
+    },
+  };
+}
+
 export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false } = {}) {
   if (!before || !after) {
     return { route: 'missing', mirrorRoute: 'missing', displayRoute: 'missing' };
   }
   const relayWsDown = Math.max(0, Number(after.relayWsDown ?? 0) - Number(before.relayWsDown ?? 0));
   const relayWsUp = Math.max(0, Number(after.relayWsUp ?? 0) - Number(before.relayWsUp ?? 0));
-  // Lane-specific relay counters exclude short-lived direct-grant renewal sockets (<=2 requests, no subscribe/event, closed).
+  const relayAuthFrames = Math.max(0, Number(after.relayAuthFrames ?? 0) - Number(before.relayAuthFrames ?? 0));
   const relayMirrorFrames = Math.max(0, Number(after.relayMirrorFrames ?? after.relayDataFrames ?? 0) - Number(before.relayMirrorFrames ?? before.relayDataFrames ?? 0));
   const relayDisplayFrames = Math.max(0, Number(after.relayDisplayFrames ?? 0) - Number(before.relayDisplayFrames ?? 0));
   const relayDataFrames = relayMirrorFrames + relayDisplayFrames;
   const directWsDown = Math.max(0, Number(after.directWsDown ?? 0) - Number(before.directWsDown ?? 0));
   const directWsUp = Math.max(0, Number(after.directWsUp ?? 0) - Number(before.directWsUp ?? 0));
+  const directMirrorFrames = Math.max(0, Number(after.directMirrorFrames ?? 0) - Number(before.directMirrorFrames ?? 0));
+  const directDisplayFrames = Math.max(0, Number(after.directDisplayFrames ?? 0) - Number(before.directDisplayFrames ?? 0));
   const rtcDown = Math.max(0, Number(after.rtcDown ?? 0) - Number(before.rtcDown ?? 0));
   const rtcUp = Math.max(0, Number(after.rtcUp ?? 0) - Number(before.rtcUp ?? 0));
   const rtcCloseDelta = Math.max(0, Number(after.rtcCloseCount ?? 0) - Number(before.rtcCloseCount ?? 0));
   const directTotal = directWsDown + directWsUp + rtcDown + rtcUp;
+  const hasDirectLaneCounters = after.directMirrorFrames !== undefined || after.directDisplayFrames !== undefined;
   const hasRelayMirror = relayMirrorFrames > 0 || (after.relayMirrorFrames === undefined && after.relayDataFrames === undefined && relayWsDown + relayWsUp > 2048);
   const hasRelayDisplay = relayDisplayFrames > 0;
   const hasRelayLane = hasRelayMirror || hasRelayDisplay;
+  const hasDirectMirror = hasDirectLaneCounters ? directMirrorFrames > 0 : directTotal > 0;
+  const hasDirectDisplay = hasDirectLaneCounters ? directDisplayFrames > 0 : directTotal > 0;
+  const hasDirectLane = hasDirectMirror || hasDirectDisplay;
   const laneRoute = (hasRelay, hasDirect) => (
     localOnly
       ? (after.rtcOpen > 0 && rtcCloseDelta === 0 && !hasRelay ? 'direct' : hasRelay ? 'relay' : after.rtcOpen > 0 ? 'direct' : 'relay')
@@ -259,17 +463,20 @@ export function buildCellCarrierRecord(before, after, { localOnly = false, mirro
             ? 'relay'
             : 'missing'
   );
-  const mirrorRoute = mirrorUsed ? laneRoute(hasRelayMirror, directTotal > 0) : undefined;
-  const displayRoute = displayUsed ? laneRoute(hasRelayDisplay || (displayUsed && !mirrorUsed && hasRelayLane), directTotal > 0) : undefined;
-  const route = laneRoute(hasRelayLane, directTotal > 0);
+  const mirrorRoute = mirrorUsed ? laneRoute(hasRelayMirror, hasDirectMirror) : undefined;
+  const displayRoute = displayUsed ? laneRoute(hasRelayDisplay, hasDirectDisplay) : undefined;
+  const route = laneRoute(hasRelayLane, hasDirectLane);
   return {
     relayWsDown,
     relayWsUp,
+    relayAuthFrames,
     relayDataFrames,
     relayMirrorFrames,
     relayDisplayFrames,
     directWsDown,
     directWsUp,
+    directMirrorFrames,
+    directDisplayFrames,
     rtcDown,
     rtcUp,
     route,
@@ -277,6 +484,67 @@ export function buildCellCarrierRecord(before, after, { localOnly = false, mirro
     ...(displayRoute ? { displayRoute } : {}),
     ...(localOnly ? { localOnly: true } : {}),
   };
+}
+
+export async function waitSettledWidth({
+  readWidth,
+  wantW,
+  prevW = null,
+  tolerancePx = 160,
+  settleMs = 350,
+  pollMs = 50,
+  timeoutMs = 8000,
+  sleep = ms => new Promise(r => setTimeout(r, ms)),
+  now = () => Date.now(),
+}) {
+  const deadline = now() + timeoutMs;
+  let stableW = null;
+  let stableSince = 0;
+  while (now() < deadline) {
+    const curW = await readWidth();
+    const matches = Number.isFinite(curW)
+      && Math.abs(curW - wantW) <= tolerancePx
+      && (prevW === null || Math.abs(curW - prevW) > 100);
+    if (matches) {
+      if (stableW === curW && now() - stableSince >= settleMs) return curW;
+      if (stableW !== curW) { stableW = curW; stableSince = now(); }
+    } else {
+      stableW = null;
+    }
+    await sleep(pollMs);
+  }
+  return null;
+}
+
+// Confirm source geometry stays identical before and after capturing a C9 reference PNG; recapture on delayed reflow.
+export async function captureSettledReference({
+  readWidth,
+  capture,
+  wantW,
+  prevW = null,
+  tolerancePx = 160,
+  settleMs = 350,
+  postWaitMs = 500,
+  pollMs = 50,
+  timeoutMs = 10000,
+  sleep = ms => new Promise(r => setTimeout(r, ms)),
+  now = () => Date.now(),
+}) {
+  const deadline = now() + timeoutMs;
+  while (now() < deadline) {
+    const remaining = Math.max(pollMs, deadline - now());
+    const settledW = await waitSettledWidth({ readWidth, wantW, prevW, tolerancePx, settleMs, pollMs, timeoutMs: remaining, sleep, now });
+    if (settledW === null) return null;
+    if (postWaitMs > 0) await sleep(postWaitMs);
+    const beforeCaptureW = await readWidth();
+    if (beforeCaptureW !== settledW) continue;
+    const file = await capture();
+    const afterCaptureW = await readWidth();
+    if (afterCaptureW === beforeCaptureW) {
+      return { width: afterCaptureW, file };
+    }
+  }
+  return null;
 }
 
 export function validateResizeTransition({ beforeW, afterW, expectedStartW, expectedEndW, tolerancePx = 40 } = {}) {

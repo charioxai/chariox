@@ -10,7 +10,7 @@ import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
 import { visibleSourcePage } from './probe-config.mjs';
-import { clampPhysicalRoi, evaluateResizeSample, resolveTrialPlan, summarize, validateResizeTransition } from './probe-cells.mjs';
+import { captureSettledReference, clampPhysicalRoi, evaluateResizeSample, resolveTrialPlan, summarize, validateResizeTransition, waitSettledWidth } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -288,47 +288,45 @@ try {
   async function runResizeCell(label) {
     console.error(`[sk] ${label}`);
     const samples = [];
-    const waitSettledSourceWidth = async (wantW, prevW = null, tolerancePx = 160, timeoutMs = 8000) => {
-      const deadline = Date.now() + timeoutMs;
-      let stableW = null;
-      let stableSince = 0;
-      while (Date.now() < deadline) {
-        const curW = await cdpEval('window.innerWidth').catch(() => null);
-        const matches = Number.isFinite(curW)
-          && Math.abs(curW - wantW) <= tolerancePx
-          && (prevW === null || Math.abs(curW - prevW) > 100);
-        if (matches) {
-          if (stableW === curW && Date.now() - stableSince >= 350) return curW;
-          if (stableW !== curW) { stableW = curW; stableSince = Date.now(); }
-        } else {
-          stableW = null;
-        }
-        await page.waitForTimeout(50);
-      }
-      return null;
-    };
+    const readSourceWidth = () => cdpEval('window.innerWidth').catch(() => null);
+    const sleepMs = ms => page.waitForTimeout(ms);
     try {
       await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
       await page.waitForTimeout(2000);
       await dismissWikiBanner();
-      const largeW = await waitSettledSourceWidth(viewportW);
-      if (!largeW) throw new Error(`C9 large reference width not settled (want=${viewportW})`);
-      await page.waitForTimeout(500);
       const baseSurf = await surface().boundingBox();
       const smallTargetW = viewportW > 1500 ? 1440 : Math.max(900, viewportW - 320);
       const smallTargetH = viewportH > 960 ? 900 : Math.max(600, viewportH - 160);
       const roi = clampPhysicalRoi({ x: baseSurf.x + Math.min(420, Math.round(smallTargetW * 0.35)), y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
-      const c9LargeTarget = await captureTarget(roi, 'target-selkies-c9-large.png');
+      const largeRef = await captureSettledReference({
+        readWidth: readSourceWidth,
+        capture: () => captureTarget(roi, 'target-selkies-c9-large.png'),
+        wantW: viewportW,
+        sleep: sleepMs,
+      });
+      if (!largeRef) throw new Error(`C9 large reference width not settled (want=${viewportW})`);
+      const { width: largeW, file: c9LargeTarget } = largeRef;
       await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
-      const smallW = await waitSettledSourceWidth(smallTargetW, largeW);
-      if (!smallW || Math.abs(largeW - smallW) <= 100) {
-        throw new Error(`C9 distinct target sizes not confirmed (largeW=${largeW} smallW=${smallW})`);
+      const smallRef = await captureSettledReference({
+        readWidth: readSourceWidth,
+        capture: () => captureTarget(roi, 'target-selkies-c9-small.png'),
+        wantW: smallTargetW,
+        prevW: largeW,
+        sleep: sleepMs,
+      });
+      if (!smallRef || Math.abs(largeW - smallRef.width) <= 100) {
+        throw new Error(`C9 distinct target sizes not confirmed (largeW=${largeW} smallW=${smallRef?.width ?? 'null'})`);
       }
-      await page.waitForTimeout(500);
-      const c9SmallTarget = await captureTarget(roi, 'target-selkies-c9-small.png');
+      const { width: smallW, file: c9SmallTarget } = smallRef;
       await page.setViewportSize({ width: viewportW, height: viewportH });
       // Poll specifically for the calibrated largeW (+/-40px) so transient widths cannot abort restore.
-      const restoredW = await waitSettledSourceWidth(largeW, smallW, 40);
+      const restoredW = await waitSettledWidth({
+        readWidth: readSourceWidth,
+        wantW: largeW,
+        prevW: smallW,
+        tolerancePx: 40,
+        sleep: sleepMs,
+      });
       if (!restoredW) {
         throw new Error(`C9 restore to large size not confirmed (largeW=${largeW})`);
       }
