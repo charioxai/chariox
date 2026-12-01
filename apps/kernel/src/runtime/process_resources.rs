@@ -244,14 +244,14 @@ impl Run {
         use std::os::unix::process::CommandExt;
         let join = self.joining();
         // SAFETY: the hook makes only async-signal-safe calls.
-        unsafe { command.pre_exec(move || join()) };
+        unsafe { command.pre_exec(join) };
     }
 
     #[cfg(unix)]
     pub(crate) fn join_async(&self, command: &mut tokio::process::Command) {
         let join = self.joining();
         // SAFETY: the hook makes only async-signal-safe calls.
-        unsafe { command.pre_exec(move || join()) };
+        unsafe { command.pre_exec(join) };
     }
 
     #[cfg(target_os = "linux")]
