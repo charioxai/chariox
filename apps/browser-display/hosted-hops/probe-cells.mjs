@@ -53,7 +53,7 @@ export function summarize(values) {
   };
 }
 
-export function compareCell(spec, cRuns, sRuns) {
+export function compareCell(spec, cRuns, sRuns, checks = {}) {
   const cAll = cRuns.flat().filter(Number.isFinite);
   const sAll = sRuns.flat().filter(Number.isFinite);
   const cAgg = summarize(cAll);
@@ -62,6 +62,39 @@ export function compareCell(spec, cRuns, sRuns) {
   const sRunP50s = sRuns.map(r => percentile(r, 50)).filter(Number.isFinite);
   const cRunP95s = cRuns.map(r => percentile(r, 95)).filter(Number.isFinite);
   const sRunP95s = sRuns.map(r => percentile(r, 95)).filter(Number.isFinite);
+
+  const expectedTrialsPerRun = Number(checks.expectedTrialsPerRun ?? 0);
+  const pairedRuns = Math.min(cRuns.length, sRuns.length);
+  const expectedRuns = Number(checks.expectedRuns ?? pairedRuns);
+  const minPairedRuns = Number(checks.minPairedRuns ?? expectedRuns);
+  const cAttempts = expectedTrialsPerRun > 0 ? expectedTrialsPerRun * cRuns.length : cAgg.count;
+  const sAttempts = expectedTrialsPerRun > 0 ? expectedTrialsPerRun * sRuns.length : sAgg.count;
+  const cFailedTrials = Math.max(0, cAttempts - cAgg.count);
+  const sFailedTrials = Math.max(0, sAttempts - sAgg.count);
+  const completePairs = Array.from({ length: pairedRuns }, (_, i) => {
+    const cCount = (cRuns[i] ?? []).filter(Number.isFinite).length;
+    const sCount = (sRuns[i] ?? []).filter(Number.isFinite).length;
+    return expectedTrialsPerRun > 0 ? cCount >= expectedTrialsPerRun && sCount >= expectedTrialsPerRun : cCount > 0 && sCount > 0;
+  }).filter(Boolean).length;
+
+  const incompleteReasons = [];
+  if (pairedRuns < minPairedRuns || completePairs < minPairedRuns) {
+    incompleteReasons.push(`complete_pairs=${completePairs}/${minPairedRuns}`);
+  }
+  if (cFailedTrials > 0) incompleteReasons.push(`chariox_missing_trials=${cFailedTrials}/${cAttempts}`);
+  if (sFailedTrials > 0) incompleteReasons.push(`selkies_missing_trials=${sFailedTrials}/${sAttempts}`);
+  for (const [arm, list] of [['chariox', checks.charioxRuns], ['selkies', checks.selkiesRuns]]) {
+    if (!Array.isArray(list)) continue;
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      if (r.exitCode !== 0 || (r.status && r.status !== 'OK')) {
+        incompleteReasons.push(`${arm}_run${i + 1}_exit=${r.exitCode}(${r.status ?? 'unknown'})`);
+      }
+      if (arm === 'chariox' && checks.expectedCarrier && r.carrier && r.carrier !== checks.expectedCarrier) {
+        incompleteReasons.push(`chariox_run${i + 1}_carrier=${r.carrier}!=${checks.expectedCarrier}`);
+      }
+    }
+  }
 
   let p50Ratio = null;
   let p95Ratio = null;
@@ -72,20 +105,22 @@ export function compareCell(spec, cRuns, sRuns) {
     if (cAgg.p95 !== null && sAgg.p95 !== null && sAgg.p95 > 0) p95Ratio = cAgg.p95 / sAgg.p95;
     pass = p50Ratio !== null && p95Ratio !== null && p50Ratio <= 0.9 && p95Ratio <= 0.9;
   } else {
-    // Higher is better (FPS): pass if Chariox >= 1.1x Selkies, or both >= 54 fps (display-saturated 60Hz)
-    // For strict 10% faster on throughput: S/C <= 0.9 OR (C >= 55 && C >= S).
+    // Higher is better (FPS): pass if Chariox >= 1.1x Selkies, or display-saturated (>= 55 fps and >= Selkies).
     if (cAgg.p50 !== null && sAgg.p50 !== null && sAgg.p50 > 0) p50Ratio = cAgg.p50 / sAgg.p50;
     if (cAgg.p95 !== null && sAgg.p95 !== null && sAgg.p95 > 0) p95Ratio = cAgg.p95 / sAgg.p95;
     pass = p50Ratio !== null && (p50Ratio >= 1.1 || (cAgg.p50 >= 55 && cAgg.p50 >= sAgg.p50));
   }
 
+  const complete = incompleteReasons.length === 0;
   return {
     ...spec,
-    chariox: { ...cAgg, run_p50_spread: cRunP50s.length ? [Math.min(...cRunP50s), Math.max(...cRunP50s)] : null, run_p95_spread: cRunP95s.length ? [Math.min(...cRunP95s), Math.max(...cRunP95s)] : null },
-    selkies: { ...sAgg, run_p50_spread: sRunP50s.length ? [Math.min(...sRunP50s), Math.max(...sRunP50s)] : null, run_p95_spread: sRunP95s.length ? [Math.min(...sRunP95s), Math.max(...sRunP95s)] : null },
+    chariox: { ...cAgg, attempts: cAttempts, failed_trials: cFailedTrials, run_p50_spread: cRunP50s.length ? [Math.min(...cRunP50s), Math.max(...cRunP50s)] : null, run_p95_spread: cRunP95s.length ? [Math.min(...cRunP95s), Math.max(...cRunP95s)] : null },
+    selkies: { ...sAgg, attempts: sAttempts, failed_trials: sFailedTrials, run_p50_spread: sRunP50s.length ? [Math.min(...sRunP50s), Math.max(...sRunP50s)] : null, run_p95_spread: sRunP95s.length ? [Math.min(...sRunP95s), Math.max(...sRunP95s)] : null },
+    complete_pairs: completePairs,
+    incomplete_reasons: incompleteReasons,
     p50_ratio: p50Ratio,
     p95_ratio: p95Ratio,
-    status: pass ? 'PASS' : 'FAIL',
+    status: !complete ? 'INCOMPLETE' : pass ? 'PASS' : 'FAIL',
   };
 }
 

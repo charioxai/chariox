@@ -61,7 +61,7 @@ const save = () => writeFile(path.join(evidenceDir, 'chariox-results.json'), JSO
 
 function observeScript() {
   const at = () => performance.timeOrigin + performance.now();
-  globalThis.__cxProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0, painted: 0, navigated: 0, rtts: [], navDiagnostics: [] };
+  globalThis.__cxProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0, wsUrls: [], painted: 0, navigated: 0, rtts: [], navDiagnostics: [] };
   document.addEventListener('chariox-browser-diagnostic', e => {
     const d = e?.detail;
     if (!d || !/^(?:navigation_|handover_)/.test(String(d.stage ?? ''))) return;
@@ -106,6 +106,9 @@ function observeScript() {
   globalThis.WebSocket = new Proxy(NativeWS, {
     construct(T, args) {
       const ws = Reflect.construct(T, args);
+      if (typeof args[0] === 'string' && globalThis.__cxProbe.wsUrls.length < 32) {
+        globalThis.__cxProbe.wsUrls.push(args[0]);
+      }
       const origSend = ws.send.bind(ws);
       ws.send = data => {
         const len = typeof data === 'string' ? data.length : (data?.byteLength ?? data?.size ?? 0);
@@ -957,6 +960,18 @@ try {
   report.cpu_total = cpuSpan(cpuStartAll, await cpu.sample());
   const pMetrics = await page.evaluate(() => globalThis.__cxProbe);
   report.bytes = { ws_down: pMetrics.wsDownBytes, ws_up: pMetrics.wsUpBytes };
+  const wsUrls = Array.isArray(pMetrics.wsUrls) ? pMetrics.wsUrls : [];
+  const relayHost = cfg.relayOrigin ? new URL(cfg.relayOrigin).host : null;
+  const usedDirect = Number.isInteger(cfg.kernelPort)
+    ? wsUrls.some(u => u.includes(`127.0.0.1:${cfg.kernelPort}`) || u.includes(`localhost:${cfg.kernelPort}`))
+    : false;
+  const usedRelay = relayHost ? wsUrls.some(u => u.includes(relayHost)) : false;
+  report.ws_urls = wsUrls;
+  report.carrier = usedDirect ? 'direct' : usedRelay ? 'relay' : 'unknown';
+  report.expected_carrier = cfg.forceCarrier ?? (cfg.shaped ? 'relay' : 'direct');
+  if (report.expected_carrier && report.carrier !== report.expected_carrier) {
+    report.errors.push(`carrier_mismatch: expected=${report.expected_carrier} actual=${report.carrier}`);
+  }
   report.nav_diagnostics = pMetrics.navDiagnostics ?? [];
   report.network = network ? await network.snapshot() : { rttMs: rtts.length ? Math.min(...rtts) : null, rttSamplesMs: rtts };
   report.status = 'OK';

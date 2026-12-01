@@ -240,11 +240,13 @@ async function runCharioxArm(runIndex, runDir) {
         if (out.includes('dark')) hostColorScheme = 'dark';
       } catch {}
     }
+    const expectedCarrier = shaped ? 'relay' : (suite.forceCarrier ?? 'direct');
     await writeFile(probeCfgPath, JSON.stringify({
       webOrigin: `http://127.0.0.1:${webPort}`,
       relayOrigin: relayPublicWss,
+      kernelPort,
       daemonId,
-      forceCarrier: shaped ? 'relay' : (suite.forceCarrier ?? 'relay'),
+      forceCarrier: expectedCarrier,
       shaped,
       oneWayDelayMs,
       uplinkMbps,
@@ -490,10 +492,40 @@ try {
     await new Promise(res => setTimeout(res, 1500));
   }
 
+  const expectedCarrier = shaped ? 'relay' : (suite.forceCarrier ?? 'direct');
+  const expectedTrials = {
+    C1_click: suite.clickTrials ?? 10,
+    C2a_key_static: suite.typingTrials ?? 20,
+    C2b_key_animated: suite.animTypingTrials ?? 10,
+    C3a_url_suggest: suite.navTrials ?? 4,
+    C3b_url_enter: suite.navTrials ?? 4,
+    C4_link_click: suite.navTrials ?? 4,
+    C5a_tab_switch: suite.tabTrials ?? 4,
+    C5b_tab_new: suite.tabTrials ?? 4,
+    C5c_tab_close: suite.tabTrials ?? 4,
+    C6a_back: suite.navTrials ?? 4,
+    C6b_forward: suite.navTrials ?? 4,
+    C7a_scroll_first: suite.scrollLatencyTrials ?? 8,
+    C7b_scroll_120_20_fps: 1,
+    C7c_scroll_120_60_fps: 1,
+    C7d_scroll_16_60_fps: 1,
+    C7e_scroll_fling_fps: 1,
+    C8_text_select: suite.dragTrials ?? 5,
+    C9_resize: suite.resizeTrials ?? 4,
+    C10a_hover: suite.hoverTrials ?? 8,
+    C10b_anim_fps: 1,
+  };
+  const armChecks = {
+    expectedRuns: runs,
+    minPairedRuns: suite.minPairedRuns ?? runs,
+    expectedCarrier,
+    charioxRuns: charioxResults.map(r => ({ exitCode: r.exit_code ?? 0, status: r.status, carrier: r.carrier, errors: r.errors ?? [] })),
+    selkiesRuns: selkiesResults.map(r => ({ exitCode: r.exit_code ?? 0, status: r.status, errors: r.errors ?? [] })),
+  };
   const comparison = CELL_SPECS.map(spec => {
     const cPerRun = charioxResults.map(res => res.cells?.[spec.id]?.samples ?? []);
     const sPerRun = selkiesResults.map(res => res.cells?.[spec.id]?.samples ?? []);
-    return compareCell(spec, cPerRun, sPerRun);
+    return compareCell(spec, cPerRun, sPerRun, { ...armChecks, expectedTrialsPerRun: expectedTrials[spec.id] ?? 1 });
   });
 
   const allRtts = charioxResults.flatMap(r => r.network?.calibration?.echoRttsMs ?? r.network?.rttSamplesMs ?? []).filter(Number.isFinite);
