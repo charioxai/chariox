@@ -797,10 +797,13 @@ fn settled_sender_cannot_start_a_new_agent_turn_with_old_tool_credentials() {
             .await
             .expect("late call should return a clear rejection");
         assert!(!result.ok);
-        assert!(result
-            .payload
-            .to_string()
-            .contains("sender turn is no longer running"));
+        // Row 30: the refusal names the next step, not only the failure.
+        assert_eq!(
+            result.payload["error"].as_str(),
+            Some("sender has no running turn. Send the message from a running turn using the origin_prompt_id supplied for that turn."),
+            "{}",
+            result.payload
+        );
         let snapshot = router
             .runtime_state
             .session_snapshot(session.id())
@@ -916,6 +919,13 @@ fn message_from_previous_turn_cannot_start_a_target_during_successor_turn() {
         assert!(
             !stale.ok,
             "late T1 call started target: {:?}",
+            stale.payload
+        );
+        // Row 30: a stale sender is told the current turn and how to retry.
+        assert_eq!(
+            stale.payload["error"].as_str().map(str::to_owned),
+            Some(format!("stale sender turn. The current turn is `{second_id}`. Retry send_agent_message with origin_prompt_id set to `{second_id}`.")),
+            "{}",
             stale.payload
         );
         let snapshot = router

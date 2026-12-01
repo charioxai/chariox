@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::state::agent_lifecycle_runtime::sender_turn_refusal;
 use sha2::{Digest, Sha256};
 
 impl KernelRuntimeState {
@@ -233,14 +234,12 @@ impl KernelRuntimeState {
         let Some(sender_prompt_id) =
             self.running_agent_message_sender_prompt(session.id(), sender.id())?
         else {
-            return Ok(agent_message_failure(
-                "sender turn is no longer running; agent message was not sent",
-            ));
+            return Ok(agent_message_failure(sender_turn_refusal(None)));
         };
         if args.origin_prompt_id != sender_prompt_id {
-            return Ok(agent_message_failure(
-                "agent message belongs to a different sender turn; message was not sent",
-            ));
+            return Ok(agent_message_failure(sender_turn_refusal(Some(
+                &sender_prompt_id,
+            ))));
         }
         self.owned
             .ensure_agent_before_deadline(session.id(), target.id())?;
@@ -329,9 +328,7 @@ impl KernelRuntimeState {
                 sender.id(),
                 &sender_prompt_id,
             )? {
-                return Ok(agent_message_failure(
-                    "sender turn is no longer running; agent message was not sent",
-                ));
+                return Ok(agent_message_failure(sender_turn_refusal(None)));
             }
             self.enqueue_prompt_dispatch(&dispatch).await?;
             let mut sequence = None;
@@ -403,9 +400,7 @@ impl KernelRuntimeState {
             sender.id(),
             &sender_prompt_id,
         )? {
-            return Ok(agent_message_failure(
-                "sender turn is no longer running; agent message was not sent",
-            ));
+            return Ok(agent_message_failure(sender_turn_refusal(None)));
         }
         if let Some(provider_run_id) = self
             .steer_remote_agent_message(session.id(), &prompt, None, false)
@@ -436,9 +431,7 @@ impl KernelRuntimeState {
             sender.id(),
             &sender_prompt_id,
         )? {
-            return Ok(agent_message_failure(
-                "sender turn is no longer running; agent message was not sent",
-            ));
+            return Ok(agent_message_failure(sender_turn_refusal(None)));
         }
         let mut submission = self
             .submit_prepared_prompt_with_queue_policy(
@@ -523,7 +516,7 @@ impl KernelRuntimeState {
         Ok(attachment.id().to_string())
     }
 
-    fn running_agent_message_sender_prompt(
+    pub(super) fn running_agent_message_sender_prompt(
         &self,
         session_id: &str,
         sender_id: &str,
