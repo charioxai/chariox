@@ -215,10 +215,10 @@ impl KernelRuntimeState {
                 )
                 .await
             }
-            None if crate::secret::chariox_encrypted_vault_status(&path)?.unlocked => {
-                Ok(VaultUnlockGuard::not_required())
-            }
             None => {
+                if let Some(guard) = VaultUnlockGuard::for_existing_unlock(path.clone(), "")? {
+                    return Ok(guard);
+                }
                 // After a source kernel restart the in-memory carry entry is gone:
                 // - A recovered automatic install carries both an explicit `launch_id` and its
                 //   persisted acquiring Room (`session_id`), so it reasks directly in that Room.

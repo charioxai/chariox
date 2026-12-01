@@ -198,12 +198,24 @@ pub enum SeedVaultImportOutcome {
     PreExisting,
 }
 
+fn default_whole_file_rollback_allowed() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SeedVaultOwnershipMarker {
     owner_id: String,
     publication_id: String,
     kdf: VaultKdfConfig,
+    #[serde(default = "default_whole_file_rollback_allowed")]
+    whole_file_rollback_allowed: bool,
+}
+
+pub(crate) fn seed_vault_marker_path(vault_path: &Path) -> PathBuf {
+    let mut os = vault_path.as_os_str().to_os_string();
+    os.push(".chariox-seed-import");
+    PathBuf::from(os)
 }
 
 fn read_seed_ownership_marker(marker_path: &Path) -> Option<SeedVaultOwnershipMarker> {
@@ -280,22 +292,58 @@ fn vault_matches_publication(
         })
 }
 
-/// Checks inside the caller's Vault write lock whether `owner_id` currently owns the on-disk
-/// seed marker matching `existing`. Any other writer (ordinary Vault write or a separate import
-/// context) fails this check so its write clears `publication_id` and ends whole-file rollback
-/// ownership.
-pub(super) fn seed_marker_matches_publication(
-    marker_path: &Path,
-    owner_id: &str,
+/// Called inside the Vault write lock during every ordinary/import plaintext write.
+/// If a sibling seed-ownership marker exists and the current writer is NOT that marker's owner
+/// (i.e. an ordinary Vault write or a separate import context), atomically revokes whole-file
+/// rollback deletion (`whole_file_rollback_allowed = false`) while keeping `publication_id` on
+/// the Vault file so the seed creator can still reopen its own Vault across a restart until
+/// Cloud completion or rekey/replacement.
+pub(super) fn record_vault_write_under_lock(
+    vault_path: &Path,
     existing: &EncryptedVaultFile,
+    active_owner: Option<(&Path, &str)>,
+) -> Result<(), DaemonError> {
+    let canonical_marker = seed_vault_marker_path(vault_path);
+    let mut markers_to_check = vec![canonical_marker.clone()];
+    if let Some((active_marker, _)) = active_owner {
+        if active_marker != canonical_marker.as_path() {
+            markers_to_check.push(active_marker.to_path_buf());
+        }
+    }
+    for marker_path in markers_to_check {
+        let Some(mut marker) = read_seed_ownership_marker(&marker_path) else {
+            continue;
+        };
+        let is_owner = active_owner.is_some_and(|(active_marker, owner_id)| {
+            active_marker == marker_path.as_path()
+                && marker.owner_id == owner_id
+                && !marker.publication_id.is_empty()
+                && existing.publication_id.as_deref() == Some(marker.publication_id.as_str())
+                && existing.kdf == marker.kdf
+        });
+        if !is_owner && marker.whole_file_rollback_allowed {
+            marker.whole_file_rollback_allowed = false;
+            write_seed_ownership_marker(&marker_path, &marker)?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns true ONLY when the durable ownership marker names `owner_id`, whole-file rollback
+/// has not been revoked by an independent Vault write or separate import, AND the on-disk Vault
+/// file still matches this seed's `publication_id` and `kdf`.
+pub fn seed_vault_rollback_deletable(
+    path: impl AsRef<Path>,
+    marker_path: impl AsRef<Path>,
+    owner_id: &str,
 ) -> bool {
-    let Some(marker) = read_seed_ownership_marker(marker_path) else {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
+    let Some(marker) = read_seed_ownership_marker(marker_path.as_ref()) else {
         return false;
     };
-    !marker.publication_id.is_empty()
-        && marker.owner_id == owner_id
-        && existing.publication_id.as_deref() == Some(marker.publication_id.as_str())
-        && existing.kdf == marker.kdf
+    marker.owner_id == owner_id
+        && marker.whole_file_rollback_allowed
+        && vault_matches_publication(&path, &marker.publication_id, &marker.kdf)
 }
 
 /// Returns true ONLY when the durable ownership marker names `owner_id` AND the on-disk Vault
@@ -413,6 +461,7 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
         owner_id: owner_id.to_string(),
         publication_id: publication_id.clone(),
         kdf: seed.kdf.clone(),
+        whole_file_rollback_allowed: true,
     };
     write_seed_ownership_marker(marker_path, &marker)?;
     if let Err(error) = write_vault_file(
@@ -485,9 +534,11 @@ pub fn rollback_seed_owned_vault(
         let _ = fs::remove_file(marker_path);
         return Ok(false);
     }
-    if !vault_matches_publication(&path, &marker.publication_id, &marker.kdf) {
-        // Stale pre-rename marker or owner-rekeyed Vault: the Vault file on disk no longer belongs
-        // to this seed publication. Clean only the stale marker and leave the Vault intact.
+    if !marker.whole_file_rollback_allowed
+        || !vault_matches_publication(&path, &marker.publication_id, &marker.kdf)
+    {
+        // Either another writer (owner secret or separate import) wrote into this Vault, or the
+        // Vault was rekeyed/replaced: clean only the marker and leave the Vault file intact.
         let _ = fs::remove_file(marker_path);
         return Ok(false);
     }
@@ -680,6 +731,7 @@ mod tests {
                 owner_id: "ctx-interrupted".to_string(),
                 publication_id: "pub-interrupted-1".to_string(),
                 kdf: seed.kdf.clone(),
+                whole_file_rollback_allowed: true,
             },
         )
         .unwrap();
@@ -724,6 +776,7 @@ mod tests {
                 owner_id: "ctx-interrupted-same-seed".to_string(),
                 publication_id: "pub-interrupted-2".to_string(),
                 kdf: seed.kdf.clone(),
+                whole_file_rollback_allowed: true,
             },
         )
         .unwrap();

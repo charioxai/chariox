@@ -7,6 +7,10 @@ use super::*;
 #[derive(Debug)]
 pub(crate) struct VaultUnlockGuard {
     path: Option<std::path::PathBuf>,
+    /// Monotonic unlock generation observed or claimed when this guard was created.
+    /// Always revalidated in `still_unlocked()` so a timed carry hold never reuses a
+    /// replacement unlock (such as a later single-use unlock) without re-entering acquisition.
+    observed_generation: Option<u64>,
     /// Atomically claimed monotonic unlock generation when this guard locks on drop (`None` when
     /// the guard does not own locking the Vault).
     lock_on_drop_generation: Option<u64>,
@@ -49,41 +53,45 @@ impl VaultUnlockGuard {
     pub(crate) fn unlocked_for_operation(path: std::path::PathBuf, unlock_generation: u64) -> Self {
         Self {
             path: Some(path),
+            observed_generation: Some(unlock_generation),
             lock_on_drop_generation: Some(unlock_generation),
             unlocked_via: None,
         }
     }
 
-    fn unlocked_until_expiry(path: std::path::PathBuf) -> Self {
+    fn unlocked_until_expiry(path: std::path::PathBuf, unlock_generation: u64) -> Self {
         Self {
             path: Some(path),
+            observed_generation: Some(unlock_generation),
             lock_on_drop_generation: None,
             unlocked_via: None,
         }
     }
 
-    /// The open Vault for this operation of `holder`; `None` when it is open only for another
-    /// holder's operation that took its single-use ("once") unlock.
+    /// The open Vault for this operation of `holder`; `None` when it is locked or open only for
+    /// another holder's operation that took its single-use ("once") unlock.
     pub(crate) fn for_existing_unlock(
         path: std::path::PathBuf,
         holder: &str,
     ) -> Result<Option<Self>, DaemonError> {
-        // A client "once" unlock belongs to the next operation, including an
-        // agent call resumed by another window's unlock notification.
-        if let Some(unlock_generation) =
-            crate::secret::take_chariox_vault_single_use_unlock(&path, holder)?
-        {
-            Ok(Some(Self::unlocked_for_operation(path, unlock_generation)))
-        } else if crate::secret::chariox_vault_held_for_another(&path, Some(holder))? {
-            Ok(None)
-        } else {
-            Ok(Some(Self::unlocked_until_expiry(path)))
+        // Atomically claim a single-use unlock or observe the current timed/persistent generation
+        // under the unlock mutex so replacement unlocks always trigger fresh acquisition.
+        match crate::secret::claim_chariox_vault_unlock_for_guard(&path, holder)? {
+            crate::secret::VaultGuardClaim::SingleUse(generation) => {
+                Ok(Some(Self::unlocked_for_operation(path, generation)))
+            }
+            crate::secret::VaultGuardClaim::TimedOrPersistent(generation) => {
+                Ok(Some(Self::unlocked_until_expiry(path, generation)))
+            }
+            crate::secret::VaultGuardClaim::HeldForAnother
+            | crate::secret::VaultGuardClaim::Locked => Ok(None),
         }
     }
 
     pub(super) fn not_required() -> Self {
         Self {
             path: None,
+            observed_generation: None,
             lock_on_drop_generation: None,
             unlocked_via: None,
         }
@@ -120,14 +128,14 @@ impl VaultUnlockGuard {
         self.lock_on_drop_generation = None;
     }
 
-    /// No guard keeps the vault open: a lease can expire and another
-    /// operation's guard locks it for everyone. Re-check before reuse.
+    /// No guard keeps the vault open: a lease can expire, another operation's guard can lock it,
+    /// or the owner can lock and reopen under a stricter lease (e.g. single-use). Revalidate the
+    /// exact observed generation before reusing a carry hold.
     pub(crate) fn still_unlocked(&self) -> bool {
         self.path.as_ref().is_none_or(|path| {
             crate::secret::chariox_encrypted_vault_status(path).is_ok_and(|status| status.unlocked)
-                && self.lock_on_drop_generation.is_none_or(|expected| {
-                    crate::secret::current_chariox_encrypted_vault_generation(path)
-                        == Some(expected)
+                && self.observed_generation.is_some_and(|expected| {
+                    crate::secret::current_chariox_encrypted_vault_generation(path) == Some(expected)
                 })
         })
     }
@@ -488,18 +496,29 @@ impl KernelRuntimeState {
         agent_id: Option<&str>,
         operation: &'static str,
     ) -> Result<VaultUnlockGuard, DaemonError> {
-        if let Some(path) = self.client_single_use_unlock_path()? {
-            // "Ask every time": the owner's client unlocked for this one operation.
-            if let Some(guard) =
-                VaultUnlockGuard::for_existing_unlock(path, agent_id.unwrap_or_default())?
-            {
-                return Ok(guard);
-            }
+        let vault = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        if vault.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
+            return Ok(VaultUnlockGuard::not_required());
+        }
+        let holder = agent_id.or(command.agent_id.as_deref()).unwrap_or_default();
+        let vault_path = expand_vault_path(&vault.path);
+        // Atomically claim a single-use unlock OR observe an existing timed/persistent unlock
+        // generation so carry-holds always revalidate against the exact unlock they observed.
+        if let Some(guard) = VaultUnlockGuard::for_existing_unlock(vault_path.clone(), holder)? {
+            return Ok(guard);
         }
         let Some((session_id, agent_id)) = self
             .preflight_vault_unlock_for_command_context(command, session_id, agent_id, operation)
             .await?
         else {
+            if let Some(guard) = VaultUnlockGuard::for_existing_unlock(vault_path, holder)? {
+                return Ok(guard);
+            }
             return Ok(VaultUnlockGuard::not_required());
         };
         self.ensure_vault_unlocked_for_agent(&session_id, &agent_id, operation)

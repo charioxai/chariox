@@ -1478,18 +1478,48 @@ fn separate_import_commit_preserves_vault_when_seed_creator_rolls_back() {
         Some(SECOND_TOKEN)
     );
     assert!(
-        !crate::managed_context::target_vault::seed_vault_owned_by_context(
+        !crate::managed_context::target_vault::seed_vault_deletable_on_rollback(
             &transfer.target.config,
             context_a
         ),
-        "import B's write under a different context_id ends import A's whole-file Vault ownership"
+        "import B's write under a different context_id revokes import A's whole-file Vault deletion permission"
+    );
+    assert!(
+        crate::managed_context::target_vault::seed_vault_owned_by_context(
+            &transfer.target.config,
+            context_a
+        ),
+        "import A retains seed-bound reopen permission across a restart until completion or rekey"
     );
 
-    // 3. Cloud rejects Import A's completion and triggers terminal rollback for Import A.
+    // 3. Target restarts while Import A still awaits Cloud completion: Import A's retry must
+    // reopen its seed-created Vault cleanly (not fail with target_vault_locked) while preserving B.
+    crate::secret::lock_chariox_encrypted_vault(&target_vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&target_vault)
+            .unwrap()
+            .unlocked
+    );
+    let receipt_a_retry = transfer
+        .apply(&exported_a)
+        .expect("import A retry after B write and target restart must reopen its own seed Vault");
+    assert_eq!(
+        serde_json::to_string(&receipt_a).unwrap(),
+        serde_json::to_string(&receipt_a_retry).unwrap(),
+        "reopened retry preserves exact receipt and Cloud manifest digest"
+    );
+    assert_eq!(
+        transfer.target.vault_token(&profile_b).as_deref(),
+        Some(SECOND_TOKEN),
+        "import A retry preserves import B's committed login"
+    );
+
+    // 4. Cloud rejects Import A's completion and triggers terminal rollback for Import A.
     // Rollback must remove Import A's profile while preserving the Vault and Import B's committed profile.
     transfer.target.enter();
     rollback_managed_context_package_application(
-        &receipt_a,
+        &receipt_a_retry,
         &transfer.target.config.relay_private_key,
         Some(&transfer.target_accounts()),
         None,
@@ -1514,5 +1544,12 @@ fn separate_import_commit_preserves_vault_when_seed_creator_rolls_back() {
         transfer.target.vault_token(&profile_b).as_deref(),
         Some(SECOND_TOKEN),
         "Import B's committed login remains intact and readable"
+    );
+    assert!(
+        !crate::managed_context::target_vault::seed_vault_owned_by_context(
+            &transfer.target.config,
+            context_a
+        ),
+        "terminal rollback cleans Import A's marker"
     );
 }

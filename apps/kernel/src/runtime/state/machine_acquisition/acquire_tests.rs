@@ -1264,3 +1264,84 @@ fn single_use_guard_captures_generation_atomically_across_unlock_replacement() {
     crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn timed_carry_hold_revalidates_and_claims_replacement_single_use_unlock_on_export() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let room_id = runs[0].session_id().to_string();
+    let agent_id = runs[0].agent_instance_id().unwrap().to_string();
+    let grant = state.insert_access_grant_for_test(&room_id);
+
+    // 1. Open the Vault with a timed lease and run acquire preflight so it stores a non-relocking
+    // carry-hold tied to that timed unlock generation.
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::TtlMinutes(30),
+    )
+    .expect("timed unlock before preflight");
+
+    let request = rent("req-timed-then-single", Some("small"), Some("south"));
+    let mut cmd = rental_command(&request, Some(&grant));
+    cmd.session_id = Some(room_id.clone());
+    cmd.agent_id = Some(agent_id);
+    let router = state.job_router.as_ref().unwrap();
+    let _ = crate::runtime::control_plane::execute_acquire(
+        &state.owned.config_projection.snapshot(),
+        &state,
+        &cmd,
+        router.kernel_gateway(),
+        &request,
+    )
+    .await
+    .expect("acquire with timed Vault unlock succeeds");
+
+    let binding = state
+        .agent_install_binding("allocation-1")
+        .expect("allocation bound");
+
+    // 2. Before export runs, the owner locks the Vault and reopens it with "ask every time"
+    // (SingleUse). The stale timed carry-hold must NOT bypass the single-use claim.
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("owner locks timed Vault");
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::SingleUse,
+    )
+    .expect("owner reopens with single-use");
+    assert!(crate::secret::chariox_vault_single_use_unlocked(&vault_path).unwrap());
+
+    // 3. Export runs: the stale timed carry-hold fails generation revalidation, re-enters normal
+    // acquisition, and claims the replacement SingleUse unlock.
+    let export_guard = state
+        .vault_for_login_export(
+            binding.context.session_id.as_deref(),
+            binding.context.launch_id.as_deref(),
+        )
+        .await
+        .expect("export claims replacement single-use unlock");
+    assert!(
+        export_guard.locks_on_drop(),
+        "export must claim the replacement single-use unlock instead of reusing the stale timed hold"
+    );
+    assert!(
+        !crate::secret::chariox_vault_single_use_unlocked(&vault_path).unwrap(),
+        "single-use unlock must be consumed by export rather than left available to later operations"
+    );
+
+    // 4. Dropping the export guard relocks the Vault cleanly.
+    drop(export_guard);
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault status after export drop")
+            .unlocked,
+        "dropping the export guard locks the claimed single-use Vault"
+    );
+}

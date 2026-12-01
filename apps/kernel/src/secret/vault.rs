@@ -22,7 +22,7 @@ mod key_seed;
 pub use key_seed::{
     create_or_reopen_vault_from_key_seed_marked, create_vault_from_key_seed,
     export_vault_key_seed, finish_seed_vault_ownership, rollback_seed_owned_vault,
-    vault_owned_by_seed, SeedVaultImportOutcome, VaultKeySeed,
+    seed_vault_rollback_deletable, vault_owned_by_seed, SeedVaultImportOutcome, VaultKeySeed,
 };
 
 const VAULT_FILE_VERSION: u32 = 1;
@@ -748,6 +748,55 @@ pub fn chariox_vault_single_use_unlocked(path: impl AsRef<Path>) -> Result<bool,
         .is_some_and(|vault| vault.single_use && !vault.is_expired(now_ms)))
 }
 
+/// Result of atomically inspecting/claiming an existing Vault unlock under the unlock mutex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VaultGuardClaim {
+    /// Claimed a single-use unlock with this monotonic generation; dropping the guard must relock
+    /// if this generation is still active.
+    SingleUse(u64),
+    /// Observed a timed or kernel-shutdown unlock with this monotonic generation; dropping the
+    /// guard does not relock, but reuse must revalidate that this generation is still active.
+    TimedOrPersistent(u64),
+    /// Held exclusively by another operation's single-use claim.
+    HeldForAnother,
+    /// Not currently unlocked (or expired).
+    Locked,
+}
+
+/// Atomically claims a single-use unlock or observes an existing timed/persistent unlock and its
+/// monotonic generation under the unlock mutex.
+pub(crate) fn claim_chariox_vault_unlock_for_guard(
+    path: impl AsRef<Path>,
+    holder: &str,
+) -> Result<VaultGuardClaim, DaemonError> {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
+    let mut unlocked = unlocked_vaults()
+        .lock()
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    let now_ms = crate::session::unix_epoch_ms();
+    match unlocked.get_mut(&path) {
+        Some(vault) if vault.is_expired(now_ms) => {
+            unlocked.remove(&path);
+            Ok(VaultGuardClaim::Locked)
+        }
+        Some(vault) => {
+            if std::mem::take(&mut vault.single_use) {
+                vault.held_by = Some(holder.to_owned());
+                Ok(VaultGuardClaim::SingleUse(vault.generation))
+            } else if vault
+                .held_by
+                .as_deref()
+                .is_some_and(|held_by| held_by != holder)
+            {
+                Ok(VaultGuardClaim::HeldForAnother)
+            } else {
+                Ok(VaultGuardClaim::TimedOrPersistent(vault.generation))
+            }
+        }
+        None => Ok(VaultGuardClaim::Locked),
+    }
+}
+
 /// Transfer relocking to the operation guard once, returning the claimed unlock generation
 /// atomically under the unlock mutex. Nested Vault use within that operation must not close
 /// the Vault before the outer operation ends. `holder` names who took it: only its own uses
@@ -1312,13 +1361,17 @@ fn write_vault_plaintext(
     let seed_owner = SEED_IMPORT_VAULT_WRITE_OWNER.with(|slot| slot.borrow().clone());
     let (kdf, publication_id) = if path.exists() {
         let existing = read_vault_file(path)?;
-        let preserve = seed_owner.as_ref().is_some_and(|(marker_path, owner_id)| {
-            key_seed::seed_marker_matches_publication(marker_path, owner_id, &existing)
-        });
-        (
-            existing.kdf,
-            if preserve { existing.publication_id } else { None },
-        )
+        key_seed::record_vault_write_under_lock(
+            path,
+            &existing,
+            seed_owner
+                .as_ref()
+                .map(|(marker_path, owner_id)| (marker_path.as_path(), owner_id.as_str())),
+        )?;
+        // Keep `publication_id` on plaintext writes so the seed creator can still reopen its own
+        // Vault after a restart until Cloud completion or rekey/replacement; whole-file deletion
+        // permission was already revoked in the sibling marker above for any non-owner write.
+        (existing.kdf, existing.publication_id)
     } else {
         (kdf_profile.new_kdf_config(), None)
     };

@@ -83,6 +83,20 @@ pub(crate) fn seed_vault_owned_by_context(config: &DaemonConfig, context_id: &st
     crate::secret::vault_owned_by_seed(&vault_path, &marker, context_id)
 }
 
+/// Returns true when `context_id` still has whole-file rollback deletion permission for its
+/// seed-created target Vault (revoked immediately on any independent Vault write or separate
+/// import write, while reopen permission survives until completion or rekey/replacement).
+#[cfg(test)]
+pub(crate) fn seed_vault_deletable_on_rollback(config: &DaemonConfig, context_id: &str) -> bool {
+    let vault = &config.user_config.credential_vault;
+    if vault.backend != CredentialVaultBackend::CharioxEncrypted {
+        return false;
+    }
+    let vault_path = crate::secret::normalize_vault_path(std::path::PathBuf::from(&vault.path));
+    let marker = seed_vault_marker_path(&vault_path);
+    crate::secret::seed_vault_rollback_deletable(&vault_path, &marker, context_id)
+}
+
 pub(crate) fn seed_vault_marker_path_for_config(config: &DaemonConfig) -> Option<std::path::PathBuf> {
     let vault = &config.user_config.credential_vault;
     if vault.backend != CredentialVaultBackend::CharioxEncrypted {
