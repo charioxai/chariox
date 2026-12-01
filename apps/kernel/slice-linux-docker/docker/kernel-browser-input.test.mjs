@@ -550,10 +550,44 @@ test('BrowserBack/BrowserForward reuse cached history without focus emulation or
   const { browser, sent } = fixture();
   let captureCalls = 0;
   browser.inputCapture.run = async (_c, _s, fn) => { captureCalls++; return fn(); };
-  browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }, { id: 30 }] }]]);
+  browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }, { id: 30 }] }]]);
   await inputHostTab(browser, tab, { kind: 'key', key: 'BrowserBack' });
   assert.equal(captureCalls, 0, 'history navigation skips focus-emulation wrapper');
   assert(!sent.some(x => x.method === 'Page.getNavigationHistory'), 'cached history skips extra Page.getNavigationHistory');
   assert.deepEqual(sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [{ method: 'Page.navigateToHistoryEntry', params: { entryId: 10 } }]);
   assert.equal(browser.navigationHistoryByTarget.has(tab.target_id), false, 'cache entry is consumed on navigation');
+});
+
+test('mirrored BrowserBack preserves resolved guard, stale revision reads live, and timeout never double-traverses', async () => {
+  // 1. Mirrored BrowserBack key runs after resolveMirror and enforces its guard.
+  const m = fixture();
+  let guarded = 0;
+  m.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 11 }, { id: 22 }] }]]);
+  await inputHostTab(m.browser, tab, { kind: 'mirror' }, { resolveMirror: async () => ({ input: { kind: 'key', key: 'BrowserBack' }, guard: async () => { guarded++; } }) });
+  assert.equal(guarded, 1);
+  assert.deepEqual(m.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [{ method: 'Page.navigateToHistoryEntry', params: { entryId: 11 } }]);
+  assert(!m.sent.some(x => x.method === 'Input.dispatchKeyEvent'));
+
+  // 2. Stale historyRevision (same-document pushState) falls back to live Page.getNavigationHistory.
+  const s = fixture();
+  const { connection: sConn } = await s.browser.resolvePageTarget();
+  const sSend = sConn.send;
+  sConn.send = async (method, params) => method === 'Page.getNavigationHistory' ? { currentIndex: 2, entries: [{ id: 1 }, { id: 2 }, { id: 3 }] } : sSend(method, params);
+  s.browser.historyRevisionByTarget = new Map([[tab.target_id, 5]]);
+  s.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 4, currentIndex: 1, entries: [{ id: 1 }, { id: 2 }] }]]);
+  await inputHostTab(s.browser, tab, { kind: 'key', key: 'BrowserBack' });
+  assert.deepEqual(s.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [{ method: 'Page.navigateToHistoryEntry', params: { entryId: 2 } }]);
+
+  // 3. Uncertain CDP timeout propagates without issuing a second Page.navigateToHistoryEntry.
+  const t = fixture();
+  const { connection: tConn } = await t.browser.resolvePageTarget();
+  const tSend = tConn.send;
+  let navCalls = 0;
+  tConn.send = async (method, params) => {
+    if (method === 'Page.navigateToHistoryEntry') { navCalls++; throw Object.assign(new Error('timeout'), { code: 'browser_cdp_timeout' }); }
+    return tSend(method, params);
+  };
+  t.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }] }]]);
+  await assert.rejects(inputHostTab(t.browser, tab, { kind: 'key', key: 'BrowserBack' }), { code: 'browser_cdp_timeout' });
+  assert.equal(navCalls, 1, 'timed-out history traversal must not retry a second traversal');
 });

@@ -769,7 +769,7 @@ export class Mirror2 {
           ops.push({ ...op, nodes: [...op.nodes, ...frames.records] }, ...frames.ops); resources.push(...(frames.resources ?? []));
         } else ops.push(op);
       }
-      const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab);
+      const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, !this.bulkReady(stream) || this.sheetsDue(stream));
       return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...children.ops]), resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
     let resources = [];
@@ -797,6 +797,13 @@ export class Mirror2 {
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
         const settle = stream.movedAt + SETTLE_MS - Date.now(), refine = settle > 0 && this.refinePending(stream) ? settle + 1 : 500;
         await this.syncScriptFonts(world, tab);
+        // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
+        // arrived during the await delivers pending sheets or resources immediately instead of parking.
+        if (this.sheetsDue(stream)) break;
+        if (this.bulkReady(stream)) {
+          resources = await this.materialize(world, stream, null, source.loaded);
+          if (resources.length) break;
+        }
         const waitMs = Math.max(1, Math.min(500, refine, deadline - Date.now()));
         const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream);
         const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${waitMs},true)` : `${world.ref}.waitDrain(${waitMs})`, true);
@@ -1001,7 +1008,17 @@ export class Mirror2 {
   // A packet's resource budget; smaller within a second of viewer input.
   // Resource bytes ride a packet without DOM changes, a streaming viewport-first rest, or (P9) any packet without recent
   // input: a settling document's images then follow its DOM in the same packets, and an echo never queues behind them.
-  resourcesRide(stream, source) { return this.empty(stream, source) || this.streamingRest(stream, source) || (!this.recentInput(stream) && !(source.snapshot_complete === true && source.ops?.length > 0)); }
+  resourcesRide(stream, source) {
+    if (this.empty(stream, source) || this.streamingRest(stream, source)) { stream.resourceDeferredAt = 0; return true; }
+    if (this.recentInput(stream)) return false;
+    if (source.snapshot_complete === true && source.ops?.length > 0) {
+      const now = Date.now();
+      stream.resourceDeferredAt ||= now;
+      if (now - stream.resourceDeferredAt < 1000) return false;
+    }
+    stream.resourceDeferredAt = 0;
+    return true;
+  }
   // P9: every due full sheet rides one packet up to the packet budget; each used to cost a credit round trip.
   async dueSheets(world, stream, replaced) {
     const sheets = []; let budget = this.packetBytes(stream);
@@ -1139,11 +1156,12 @@ export class Mirror2 {
     };
     const out = []; let bytes = 0;
     const targetId = stream ? this.host.tabs?.get?.(stream.tab_id)?.target_id : null;
+    const expectedDoc = world?.frame?.loaderId ?? stream?.document_id;
     for (const entry of due) {
       if (bytes >= budget) break;
-      if (targetId && stream?.document_id) {
+      if (targetId && expectedDoc) {
         const live = this.host.browser?.documentIdsByTarget?.get?.(targetId);
-        if (live && live !== stream.document_id) break;
+        if (live && live !== expectedDoc) break;
       }
       entry.triedAt = stream?.loadedCount;
       if (entry.state !== 'ok') {

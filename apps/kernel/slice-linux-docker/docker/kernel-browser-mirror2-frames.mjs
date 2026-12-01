@@ -166,7 +166,7 @@ export class MirrorFrames {
   // The world an entry's owner element lives in.
   hostWorld(stream, entry) { return entry.hostSlot ? stream.frameSlots.get(entry.hostSlot)?.child : this.mirror.parentWorld(stream); }
   // Deltas of attached children; a navigated child is re-snapshotted under its owner.
-  async drain(stream, policy, tab) {
+  async drain(stream, policy, tab, holdBulk = false) {
     const out = { ops: [], resources: [], changed: [] };
     // Each child attached when the credit began, once: a re-mounted child re-enters the map and is drained next credit.
     for (const [owner, entry] of [...stream.frames]) {
@@ -174,8 +174,9 @@ export class MirrorFrames {
       try {
         const loaderId = await this.loaderId(entry.child);
         if (loaderId !== entry.loaderId) throw new Error('navigated');
-        let raw = await this.mirror.evaluate(entry.child, `${entry.child.ref}.drain()`, false, undefined, true);
-        if (raw.closed_candidates && await this.mirror.markClosedHosts(entry.child, raw)) { raw = this.mirror.merge(raw, await this.mirror.evaluate(entry.child, `${entry.child.ref}.drain()`, false, undefined, true)); }
+        const drainExpr = holdBulk ? `${entry.child.ref}.drain(true)` : `${entry.child.ref}.drain()`;
+        let raw = await this.mirror.evaluate(entry.child, drainExpr, false, undefined, true);
+        if (raw.closed_candidates && await this.mirror.markClosedHosts(entry.child, raw)) { raw = this.mirror.merge(raw, await this.mirror.evaluate(entry.child, drainExpr, false, undefined, true)); }
         if (raw.resync) throw new Error('resync');
         delete raw.closed_candidates; delete raw.full_pending; // Controller-private discovery signal never enters the strict rebased delta schema.
         // Row 486: a child frame's media playing joins the page's header (a player in a cross-origin frame plays for its Tab).

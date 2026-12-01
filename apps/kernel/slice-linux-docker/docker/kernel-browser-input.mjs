@@ -130,13 +130,16 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     // BrowserBack/BrowserForward keys keep history in the kernel so every client navigates the same history;
     // Alt-arrow stays ordinary page input (macOS Option-arrow moves the caret by word).
     // History navigation is browser-level and needs no focus-emulation wrap; reuse the header's cached
-    // history entry for the current document when available (falling back to live Page.getNavigationHistory).
-    if (input.kind === "key" && (input.key === "BrowserBack" || input.key === "BrowserForward")) {
-      const delta = input.key === "BrowserBack" ? -1 : 1;
+    // history entry only when both loaderId and same-document historyRevision match, and never retry
+    // after an uncertain dispatch (such as a CDP timeout) that may already have moved the history index.
+    const dispatchHistoryKey = async key => {
+      const delta = key === "BrowserBack" ? -1 : 1;
       const cache = browser.navigationHistoryByTarget;
       const cached = cache?.get(tab.target_id);
-      const hit = cached && cached.documentId === tab.document_id;
+      const revision = browser.historyRevisionByTarget?.get(tab.target_id) ?? 0;
+      const hit = Boolean(cached && cached.documentId === tab.document_id && cached.revision === revision);
       if (cached) cache.delete(tab.target_id);
+      (browser.historyRevisionByTarget ??= new Map()).set(tab.target_id, revision + 1);
       let entry = hit ? cached.entries?.[cached.currentIndex + delta] : undefined;
       if (!hit) {
         const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
@@ -145,12 +148,19 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       if (entry) {
         try { await sendInput("Page.navigateToHistoryEntry", { entryId: entry.id }); }
         catch (error) {
-          if (!hit || error?.code === "stale_document_reference" || error?.code === "browser_action_cancelled") throw error;
+          // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
+          const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
+          if (!invalidEntry) throw error;
           const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
           const fresh = history.entries?.[history.currentIndex + delta];
           if (fresh) await sendInput("Page.navigateToHistoryEntry", { entryId: fresh.id });
         }
       }
+    };
+    const effective = resolved && !resolved.perform ? resolved.input : input;
+    if (!resolved?.perform && effective.kind === "key" && (effective.key === "BrowserBack" || effective.key === "BrowserForward")) {
+      if (resolved) mirrorGuard = guarded(inputGuard ? async () => { await inputGuard(); await resolved.guard?.(); } : resolved.guard);
+      await dispatchHistoryKey(effective.key);
       return;
     }
     // A wheel needs no page focus: it does not wait for the renderer to resume focus emulation.

@@ -1695,6 +1695,7 @@ export class BrowserCdpClient {
         this.viewportByTarget.delete(targetId);
         this.focusWorldsByTarget.delete(targetId);
         this.navigationHistoryByTarget?.delete(targetId);
+        this.historyRevisionByTarget?.delete(targetId);
         this.pagePermissions?.dropTarget(targetId);
         this.pageFonts.dropTarget(targetId);
         this.dialogDefaults.delete(targetId);
@@ -1715,12 +1716,17 @@ export class BrowserCdpClient {
     if (message?.method === "Page.navigatedWithinDocument") {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.
       const targetId = this.targetsBySession.get(message.sessionId);
-      if (targetId) this.navigationHistoryByTarget?.delete(targetId);
+      if (targetId) {
+        this.navigationHistoryByTarget?.delete(targetId);
+        (this.historyRevisionByTarget ??= new Map()).set(targetId, (this.historyRevisionByTarget?.get(targetId) ?? 0) + 1);
+      }
       const entry = this.suspendedPageFrames.get(targetId) ?? this.pageFramesByTarget.get(targetId);
       if (entry?.frame.id === message.params?.frameId) {
         this.suspendedPageFrames.delete(targetId);
         const url = typeof message.params?.url === "string" && message.params.url ? message.params.url : entry.frame.url;
-        this.pageFramesByTarget.set(targetId, url === entry.frame.url ? entry : { ...entry, frame: { ...entry.frame, url } });
+        // Update the cached frame's URL in place so in-flight document-owner checks preserve entry identity.
+        if (url !== entry.frame.url) entry.frame = { ...entry.frame, url };
+        this.pageFramesByTarget.set(targetId, entry);
       }
     }
     if (message?.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
@@ -1730,6 +1736,7 @@ export class BrowserCdpClient {
         this.documentIdsByTarget.set(targetId, documentId);
         this.suspendedPageFrames.delete(targetId);
         this.navigationHistoryByTarget?.delete(targetId);
+        (this.historyRevisionByTarget ??= new Map()).set(targetId, (this.historyRevisionByTarget?.get(targetId) ?? 0) + 1);
         const navigatedAt = performance.timeOrigin + performance.now();
         this.pageFramesByTarget.set(targetId, { connection: this.connection, sessionId: message.sessionId, frame: message.params.frame, navigatedAt });
         const waiters = this.commitWaiters.get(targetId);
