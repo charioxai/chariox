@@ -51,6 +51,8 @@ const report = {
   uplink_mbps: cfg.shaped ? Number(cfg.uplinkMbps ?? 8) : null,
   cells: {},
   paint_modes: [],
+  nav_breakdown: {},
+  nav_diagnostics: [],
   bytes: { ws_down: 0, ws_up: 0 },
   errors: [],
 };
@@ -59,7 +61,14 @@ const save = () => writeFile(path.join(evidenceDir, 'chariox-results.json'), JSO
 
 function observeScript() {
   const at = () => performance.timeOrigin + performance.now();
-  globalThis.__cxProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0, painted: 0, navigated: 0, rtts: [] };
+  globalThis.__cxProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0, painted: 0, navigated: 0, rtts: [], navDiagnostics: [] };
+  document.addEventListener('chariox-browser-diagnostic', e => {
+    const d = e?.detail;
+    if (!d || !/^(?:navigation_|handover_)/.test(String(d.stage ?? ''))) return;
+    if (globalThis.__cxProbe.navDiagnostics.length < 300) {
+      globalThis.__cxProbe.navDiagnostics.push({ at: at(), stage: d.stage, reason: d.reason, detail: d.detail });
+    }
+  }, true);
   globalThis.__cxArmKind = null;
   const hookedTargets = new WeakSet();
   const hookTarget = target => {
@@ -374,17 +383,24 @@ try {
     try {
       await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
       await dismissWikiBanner();
-      let dayBox = null, nightBox = null;
-      for (let w = 0; w < 20 && (!dayBox || !nightBox); w++) {
-        dayBox ??= (await boxInPage('#skin-client-pref-skin-theme-value-day')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-day"]'));
-        nightBox ??= (await boxInPage('#skin-client-pref-skin-theme-value-night')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-night"]'));
-        if (!dayBox || !nightBox) await page.waitForTimeout(150);
+      const readThemeBoxes = async () => ({
+        dayBox: (await boxInPage('#skin-client-pref-skin-theme-value-day')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-day"]')),
+        nightBox: (await boxInPage('#skin-client-pref-skin-theme-value-night')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-night"]')),
+      });
+      let dayBox = null, nightBox = null, prevY = null;
+      for (let w = 0; w < 25; w++) {
+        ({ dayBox, nightBox } = await readThemeBoxes());
+        if (dayBox && nightBox && (dayBox.width >= 18 || (prevY !== null && Math.abs(dayBox.y - prevY) < 1 && w >= 6))) break;
+        prevY = dayBox?.y ?? null;
+        await page.waitForTimeout(150);
       }
       const surf = await activeSurface().boundingBox();
       console.error('[cx] C1 boxes', JSON.stringify({ dayBox, nightBox, surf }));
       if (dayBox && nightBox) {
         await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
         await page.waitForTimeout(1200);
+        const settled = await readThemeBoxes();
+        if (settled.dayBox && settled.nightBox) ({ dayBox, nightBox } = settled);
         const bgRoi = { x: Math.round(surf.x + 12), y: Math.round(surf.y + 120), width: 32, height: 32 };
         for (let i = 0; i < clickTrials; i++) {
           const dark = i % 2 === 0;
@@ -635,6 +651,7 @@ try {
             await armPixels(headRoi, 'latency', { target_file: targetFile, threshold: 20, columns: 4 }, 'key');
             await page.keyboard.press('Enter');
             const res = await pixels.result();
+            (report.nav_breakdown.C3b ??= []).push({ trial: i, toWiki, input_at: res.input_at, latency_ms: res.latency_ms, first_change_ms: res.first_change_latency_ms, heading_ink_ms: res.target_heading_ink?.latency_ms });
             if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
             else report.errors.push(`C3b trial ${i}: ${res.reason ?? 'null'}`);
             await page.waitForTimeout(1000);
@@ -688,6 +705,7 @@ try {
             await armPixels(headRoi, 'latency', { target_file: c6WikiTarget, threshold: 20, columns: 4 }, 'click');
             await backBtn.click();
             const bRes = await pixels.result();
+            (report.nav_breakdown.C6a ??= []).push({ trial: i, input_at: bRes.input_at, latency_ms: bRes.latency_ms, first_change_ms: bRes.first_change_latency_ms, heading_ink_ms: bRes.target_heading_ink?.latency_ms });
             if (Number.isFinite(bRes.latency_ms)) backSamples.push(bRes.latency_ms);
             else report.errors.push(`C6a trial ${i}: ${bRes.reason ?? 'null'}`);
             await page.waitForTimeout(900);
@@ -695,6 +713,7 @@ try {
             await armPixels(headRoi, 'latency', { target_file: destTarget, threshold: 20, columns: 4 }, 'click');
             await fwdBtn.click();
             const fRes = await pixels.result();
+            (report.nav_breakdown.C6b ??= []).push({ trial: i, input_at: fRes.input_at, latency_ms: fRes.latency_ms, first_change_ms: fRes.first_change_latency_ms, heading_ink_ms: fRes.target_heading_ink?.latency_ms });
             if (Number.isFinite(fRes.latency_ms)) fwdSamples.push(fRes.latency_ms);
             else report.errors.push(`C6b trial ${i}: ${fRes.reason ?? 'null'}`);
             await page.waitForTimeout(900);
@@ -713,6 +732,7 @@ try {
             await page.mouse.click(lb.x + lb.width / 2, lb.y + lb.height / 2);
             await page.mouse.move(surf.x + 12, surf.y + 120);
             const lRes = await pixels.result();
+            (report.nav_breakdown.C4 ??= []).push({ trial: i, input_at: lRes.input_at, latency_ms: lRes.latency_ms, first_change_ms: lRes.first_change_latency_ms, heading_ink_ms: lRes.target_heading_ink?.latency_ms });
             if (Number.isFinite(lRes.latency_ms)) linkSamples.push(lRes.latency_ms);
             else report.errors.push(`C4 trial ${i}: ${lRes.reason ?? 'null'}`);
             await page.waitForTimeout(1000);
@@ -918,6 +938,7 @@ try {
   report.cpu_total = cpuSpan(cpuStartAll, await cpu.sample());
   const pMetrics = await page.evaluate(() => globalThis.__cxProbe);
   report.bytes = { ws_down: pMetrics.wsDownBytes, ws_up: pMetrics.wsUpBytes };
+  report.nav_diagnostics = pMetrics.navDiagnostics ?? [];
   report.network = network ? await network.snapshot() : { rttMs: rtts.length ? Math.min(...rtts) : null, rttSamplesMs: rtts };
   report.status = 'OK';
   await ctx.close();
