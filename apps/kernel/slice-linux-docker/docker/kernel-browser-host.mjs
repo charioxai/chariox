@@ -1304,7 +1304,8 @@ export class KernelBrowserHost {
       if (!agentRequest) throw new UserDomainRefusal("not_granted");
       return waitForPage(this, command, scope, signal);
     }
-    let tab = command.op === 'input' && typeof command.document_id === 'string' || ['navigate', 'resize', 'note_selection', 'pointer_cursor', 'save'].includes(command.op)
+    const historyKey = command.op === 'input' && command.input?.kind === 'key' && ['BrowserBack', 'BrowserForward'].includes(command.input?.key);
+    let tab = command.op === 'input' && (typeof command.document_id === 'string' || historyKey) || ['navigate', 'resize', 'note_selection', 'pointer_cursor', 'save'].includes(command.op)
       ? await slowMark(this.timing, 'input_wait display_target', this.displayTarget(command,nativeInputDocumentTarget(this,command,scope,nativeDisplay),INPUT_DOCUMENT_WAIT_MS))
       : command.op === 'show_tab' ? this.ownedTab(command) : await this.target(command);
     assertNotCancelled(signal);
@@ -1385,8 +1386,11 @@ export class KernelBrowserHost {
       // MP-08/MP-10/MP-11: a human navigation selects this owned desktop tab.
       // Retire native claims before physical focus can show a different page.
       if(this.chromium.desktop&&!command._agent_input&&!command.focused_agent){
-        this.foreground.reset();await this.closeCompositors();
-        await this.browser.manageTab({...binding,action:'activate'},{signal});
+        const alreadyFront = this.activeTarget === tab.target_id && await this.nativeFront(tab, { cached: true }).catch(() => false);
+        if (!alreadyFront) {
+          this.foreground.reset();await this.closeCompositors();
+          await this.browser.manageTab({...binding,action:'activate'},{signal});
+        }
       }
       const navigated = await this.browser.navigate({ ...binding, url: navigationUrl(command.url) }, { signal });
       this.webBotAuthRestoreUrls.delete(tab.tab_id);
@@ -1528,6 +1532,24 @@ export class KernelBrowserHost {
       if (['scroll', 'key'].includes(command.input.kind) && command._display_input === true) return this.observe(this.tabState(), null, scope);
       // B3-perf: a hover move cannot open, close or retarget a Tab either (up to one per frame while the pointer moves).
       if (hoverMove(command)) return this.observe(this.tabState(), null, scope);
+      // Mirror inputs and history keys on the already-active native Tab do not need a synchronous all-tab reconcile
+      // blocking the input lane (mirror_input only returns { accepted: true }; target/frame events update state).
+      const activeMirrorFront = !agentRequest && !uploadResult && this.activeTarget === tab.target_id && this.tabGroups?.cachedActive?.() === tab.target_id;
+      if (command.input.kind === 'mirror' && activeMirrorFront) {
+        const actionKind = command.input.action?.kind;
+        if (['key', 'text', 'composition', 'set', 'scroll', 'scroll_to', 'selection', 'move', 'leave', 'focus', 'blur'].includes(actionKind)) {
+          return this.observe(this.tabState(), null, scope);
+        }
+        const timer = setTimeout(() => { void this.reconcile().catch(() => {}); }, 100);
+        timer.unref?.();
+        return this.observe(this.tabState(), null, scope);
+      }
+      // History navigation commits asynchronously; don't hammer CDP with all-tab reconcile while BFCache restores.
+      if (historyKey && activeMirrorFront) {
+        const timer = setTimeout(() => { void this.reconcile().catch(() => {}); }, 100);
+        timer.unref?.();
+        return this.observe(this.tabState(), null, scope);
+      }
       // A human mirror/display click without file upload does not block mirror2's echo drain behind a synchronous
       // Tab-list reconcile: target creation/destruction events and a short background reconcile update state_wait.
       if (command.input.kind === 'click' && command._display_input === true && !uploadResult) {
