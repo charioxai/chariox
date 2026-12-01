@@ -141,6 +141,7 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     'packages/app-wasm-worker/**',
     'packages/app-wit/**',
     'packages/event-protocol/**',
+    'apps/cli/**',
     'apps/kernel/**',
     'apps/relay/**',
     'docker/publication/Dockerfile',
@@ -155,6 +156,9 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     assert.ok(prPaths.includes(required), `pull_request paths must include ${required}`);
   }
   for (const directInput of [
+    'apps/cli/src/qrcode-terminal.d.ts',
+    'apps/cli/src/release-build.ts',
+    'apps/cli/src/trigger-add-command.ts',
     'patches/ureq/Cargo.toml',
     'patches/@opentui__core@0.1.87.patch',
     'rust-toolchain.toml',
