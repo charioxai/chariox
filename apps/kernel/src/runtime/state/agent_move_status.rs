@@ -172,7 +172,7 @@ impl KernelRuntimeState {
         let agent_moves = self.owned.agent_moves.clone();
         let outcome = self
             .with_app_side_effect(|app| {
-                if agent_moves.waiting.contains(&wait_key) {
+                if agent_moves.waiting.has_active_claim(&wait_key) {
                     return Ok(StaleClearResult::ReplacementWaitActive);
                 }
                 let agent = app.agents().get_agent(agent_id)?;

@@ -3415,3 +3415,157 @@ fn row275_fallback_abort_cannot_clear_live_immediate_move_that_still_proceeds() 
         );
     });
 }
+
+#[test]
+fn row275_shared_claim_serializes_immediate_and_deferred_move_admission_in_both_orders() {
+    run_large_stack_async_test("row275-shared-move-claim", || async {
+        let env = TestMetaRuntimeEnv::new("row275-shared-move-claim");
+        let workspace = env.root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, controller) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let child = app
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_alias("race-child"),
+            )
+            .unwrap();
+        app.agents()
+            .set_parent_agent(
+                child.id(),
+                Some(crate::agent::AgentRef::local(controller.id())),
+            )
+            .unwrap();
+        let controller_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            controller.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        let _child_run = launch_test_provider(
+            &mut app,
+            session.id(),
+            child.id(),
+            "dev-stub",
+            "dev-stub",
+            "room-model",
+        );
+        app.prompt_owner_complete_active_prompt_only(session.id(), child.id())
+            .expect("make child idle");
+        let auth = controller_run
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_owned();
+
+        let app = Arc::new(Mutex::new(app));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let mut bound = router.clone();
+        bound.runtime_state = router
+            .runtime_state
+            .with_room_provider_origin(Some(controller.id()), Some(controller_run.id()));
+
+        // Order A: Immediate Return claims the agent while idle and blocks on app.lock() before
+        // publishing Moving; a new turn starts and deferred remote Move tries to register —
+        // shared claim MUST reject the deferred Move rather than accepting and silently losing it.
+        {
+            let mut held_app = app.lock().await;
+            let imm_bound = bound.clone();
+            let imm_auth = auth.clone();
+            let imm_task = tokio::spawn(async move {
+                imm_bound
+                    .dispatch_meta_run_command(
+                        &imm_auth,
+                        serde_json::json!({"command": "agent move race-child --local"}),
+                    )
+                    .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+            crate::test_support::admit_room_test_turn(&mut held_app, session.id(), child.id());
+            let deferred_while_immediate = bound
+                .dispatch_meta_run_command(
+                    &auth,
+                    serde_json::json!({"command": "agent move race-child --machine missing-worker"}),
+                )
+                .await;
+            assert!(
+                !deferred_while_immediate.as_ref().is_ok_and(|r| r.ok),
+                "deferred Move must be rejected while an immediate Move holds the shared claim: {deferred_while_immediate:?}"
+            );
+
+            drop(held_app);
+            let _ = imm_task.await.unwrap();
+        }
+
+        // Order B: Deferred remote Move claims the agent while busy (blocking on app.lock() before
+        // publishing WaitingForTurn), then the turn completes so immediate Return enters the idle
+        // path — shared claim MUST reject immediate Return and preserve the deferred remote Move.
+        {
+            let mut held_app = app.lock().await;
+            let def_bound = bound.clone();
+            let def_auth = auth.clone();
+            let def_task = tokio::spawn(async move {
+                def_bound
+                    .dispatch_meta_run_command(
+                        &def_auth,
+                        serde_json::json!({"command": "agent move race-child --machine missing-worker"}),
+                    )
+                    .await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+            held_app
+                .prompt_owner_complete_active_prompt_only(session.id(), child.id())
+                .expect("complete child turn while deferred Move holds claim");
+            let immediate_while_deferred = bound
+                .dispatch_meta_run_command(
+                    &auth,
+                    serde_json::json!({"command": "agent move race-child --local"}),
+                )
+                .await;
+            assert!(
+                !immediate_while_deferred.as_ref().is_ok_and(|r| r.ok),
+                "immediate Move must be rejected when deferred admission won the shared claim: {immediate_while_deferred:?}"
+            );
+
+            drop(held_app);
+            let def_res = def_task
+                .await
+                .unwrap()
+                .expect("accepted deferred Move succeeds");
+            assert!(def_res.ok, "{def_res:?}");
+
+            // Deferred Move runs to settlement (Failed on missing-worker) rather than being silently discarded.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let settled_failed = matches!(
+                    app.lock()
+                        .await
+                        .agents()
+                        .get_agent(child.id())
+                        .unwrap()
+                        .agent_move()
+                        .map(|status| &status.stage),
+                    Some(crate::agent_move::AgentMoveStage::Failed { .. })
+                );
+                if settled_failed {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "deferred Move must execute and report its outcome rather than being silently discarded"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    });
+}

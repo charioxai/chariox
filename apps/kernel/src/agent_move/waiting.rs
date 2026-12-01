@@ -16,9 +16,14 @@ struct Waits {
     by_key: BTreeMap<String, WaitEntry>,
 }
 
+enum WaitKind {
+    Deferred { status_generation: u64 },
+    Immediate,
+}
+
 struct WaitEntry {
     id: u64,
-    status_generation: u64,
+    kind: WaitKind,
 }
 
 /// Held by the task that waits; dropping it ends the wait.
@@ -29,6 +34,14 @@ pub(crate) struct MoveWait {
     status_generation: u64,
 }
 
+/// Held by an immediate Move from admission through settlement so deferred admission and
+/// immediate admission share one atomic per-agent claim.
+pub(crate) struct ImmediateMoveClaim {
+    moves: WaitingMoves,
+    key: String,
+    id: u64,
+}
+
 impl WaitingMoves {
     fn lock(&self) -> std::sync::MutexGuard<'_, Waits> {
         self.0
@@ -36,7 +49,7 @@ impl WaitingMoves {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// None when this agent already has a Move waiting.
+    /// None when this agent already has a Move waiting or in immediate admission.
     pub(crate) fn begin(&self, key: String, status_generation: u64) -> Option<MoveWait> {
         let mut waits = self.lock();
         if waits.by_key.contains_key(&key) {
@@ -48,7 +61,7 @@ impl WaitingMoves {
             key.clone(),
             WaitEntry {
                 id,
-                status_generation,
+                kind: WaitKind::Deferred { status_generation },
             },
         );
         Some(MoveWait {
@@ -59,7 +72,39 @@ impl WaitingMoves {
         })
     }
 
+    /// Atomically claims the agent for an immediate Move; fails (`None`) if a deferred Move wait
+    /// or another immediate Move already owns the agent.
+    pub(crate) fn begin_immediate(&self, key: String) -> Option<ImmediateMoveClaim> {
+        let mut waits = self.lock();
+        if waits.by_key.contains_key(&key) {
+            return None;
+        }
+        waits.next += 1;
+        let id = waits.next;
+        waits.by_key.insert(
+            key.clone(),
+            WaitEntry {
+                id,
+                kind: WaitKind::Immediate,
+            },
+        );
+        Some(ImmediateMoveClaim {
+            moves: self.clone(),
+            key,
+            id,
+        })
+    }
+
+    /// True when this agent has an active deferred Move wait fencing prompt dispatch.
     pub(crate) fn contains(&self, key: &str) -> bool {
+        self.lock()
+            .by_key
+            .get(key)
+            .is_some_and(|entry| matches!(entry.kind, WaitKind::Deferred { .. }))
+    }
+
+    /// True when this agent has any active Move claim (deferred wait or immediate Move).
+    pub(crate) fn has_active_claim(&self, key: &str) -> bool {
         self.lock().by_key.contains_key(key)
     }
 
@@ -70,11 +115,29 @@ impl WaitingMoves {
     }
 
     /// Returns the cancelled wait's status generation when a waiting Move was cancelled.
+    /// Never cancels an active immediate Move claim (those are serialized under the operation lock).
     pub(crate) fn cancel_with_generation(&self, key: &str) -> Option<u64> {
-        self.lock()
+        let mut waits = self.lock();
+        if !waits
             .by_key
-            .remove(key)
-            .map(|entry| entry.status_generation)
+            .get(key)
+            .is_some_and(|entry| matches!(entry.kind, WaitKind::Deferred { .. }))
+        {
+            return None;
+        }
+        waits.by_key.remove(key).and_then(|entry| match entry.kind {
+            WaitKind::Deferred { status_generation } => Some(status_generation),
+            WaitKind::Immediate => None,
+        })
+    }
+}
+
+impl Drop for ImmediateMoveClaim {
+    fn drop(&mut self) {
+        let mut waits = self.moves.lock();
+        if waits.by_key.get(&self.key).map(|entry| entry.id) == Some(self.id) {
+            waits.by_key.remove(&self.key);
+        }
     }
 }
 

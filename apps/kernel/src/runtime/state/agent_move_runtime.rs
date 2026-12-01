@@ -214,24 +214,32 @@ impl KernelRuntimeState {
         let agent_id = agent.id().to_string();
         let deferred = wait.is_some();
         let wait_key = crate::agent_move::wait_key(session_id, &agent_id);
-        if !deferred && self.owned.agent_moves.waiting.contains(&wait_key) {
+        if !deferred && self.owned.agent_moves.waiting.has_active_claim(&wait_key) {
             return Err(move_error(
                 "This agent already has a Move waiting for its turn to end. Cancel it before requesting another",
             ));
         }
         // Serialize Move admission, `Moving` publication, transaction execution, and settlement
-        // under the per-agent home operation lock so an immediate Move cannot race with fallback
-        // `abort_agent_move` or overwrite an already-accepted deferred Move wait.
+        // under the per-agent home operation lock, and acquire the shared atomic claim with
+        // deferred wait registration before publishing `Moving`.
         let _operation = self
             .owned
             .agent_moves
             .operation(format!("home:{session_id}:{agent_id}"))
             .await;
-        if !deferred && self.owned.agent_moves.waiting.contains(&wait_key) {
-            return Err(move_error(
-                "This agent already has a Move waiting for its turn to end. Cancel it before requesting another",
-            ));
-        }
+        let _immediate_claim = if deferred {
+            None
+        } else {
+            Some(
+                self.owned
+                    .agent_moves
+                    .waiting
+                    .begin_immediate(wait_key)
+                    .ok_or_else(|| {
+                        move_error("This agent already has a Move waiting for its turn to end. Cancel it before requesting another")
+                    })?,
+            )
+        };
         let (wait, move_generation) = if let Some(wait) = wait {
             match self
                 .publish_agent_move_status_for_wait_transition(
