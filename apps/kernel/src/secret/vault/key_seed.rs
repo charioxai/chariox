@@ -122,6 +122,7 @@ pub fn create_vault_from_key_seed(
         nonce: base64_encode(&[0; NONCE_LEN]),
         ciphertext: base64_encode(&[0; AUTH_TAG_LEN]),
         publication_id: None,
+        seed_rollback_deletable: None,
     };
     validate_vault_file(&probe)?;
     let aad = seed_aad(
@@ -159,6 +160,7 @@ pub fn create_vault_from_key_seed(
         key.as_ref(),
         &VaultPlaintext::default(),
         seed.kdf.clone(),
+        None,
         None,
     )?;
     let expires_at_ms = unlock_expiry_ms(lease, crate::session::unix_epoch_ms());
@@ -198,24 +200,12 @@ pub enum SeedVaultImportOutcome {
     PreExisting,
 }
 
-fn default_whole_file_rollback_allowed() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SeedVaultOwnershipMarker {
     owner_id: String,
     publication_id: String,
     kdf: VaultKdfConfig,
-    #[serde(default = "default_whole_file_rollback_allowed")]
-    whole_file_rollback_allowed: bool,
-}
-
-pub(crate) fn seed_vault_marker_path(vault_path: &Path) -> PathBuf {
-    let mut os = vault_path.as_os_str().to_os_string();
-    os.push(".chariox-seed-import");
-    PathBuf::from(os)
 }
 
 fn read_seed_ownership_marker(marker_path: &Path) -> Option<SeedVaultOwnershipMarker> {
@@ -292,46 +282,40 @@ fn vault_matches_publication(
         })
 }
 
-/// Called inside the Vault write lock during every ordinary/import plaintext write.
-/// If a sibling seed-ownership marker exists and the current writer is NOT that marker's owner
-/// (i.e. an ordinary Vault write or a separate import context), atomically revokes whole-file
-/// rollback deletion (`whole_file_rollback_allowed = false`) while keeping `publication_id` on
-/// the Vault file so the seed creator can still reopen its own Vault across a restart until
-/// Cloud completion or rekey/replacement.
-pub(super) fn record_vault_write_under_lock(
-    vault_path: &Path,
-    existing: &EncryptedVaultFile,
-    active_owner: Option<(&Path, &str)>,
-) -> Result<(), DaemonError> {
-    let canonical_marker = seed_vault_marker_path(vault_path);
-    let mut markers_to_check = vec![canonical_marker.clone()];
-    if let Some((active_marker, _)) = active_owner {
-        if active_marker != canonical_marker.as_path() {
-            markers_to_check.push(active_marker.to_path_buf());
-        }
-    }
-    for marker_path in markers_to_check {
-        let Some(mut marker) = read_seed_ownership_marker(&marker_path) else {
-            continue;
-        };
-        let is_owner = active_owner.is_some_and(|(active_marker, owner_id)| {
-            active_marker == marker_path.as_path()
-                && marker.owner_id == owner_id
-                && !marker.publication_id.is_empty()
-                && existing.publication_id.as_deref() == Some(marker.publication_id.as_str())
-                && existing.kdf == marker.kdf
-        });
-        if !is_owner && marker.whole_file_rollback_allowed {
-            marker.whole_file_rollback_allowed = false;
-            write_seed_ownership_marker(&marker_path, &marker)?;
-        }
-    }
-    Ok(())
+fn vault_deletable_by_seed(
+    path: &Path,
+    expected_publication_id: &str,
+    expected_kdf: &VaultKdfConfig,
+) -> bool {
+    !expected_publication_id.is_empty()
+        && read_vault_file(path).ok().is_some_and(|existing| {
+            existing.seed_rollback_deletable == Some(true)
+                && existing.publication_id.as_deref() == Some(expected_publication_id)
+                && existing.kdf == *expected_kdf
+        })
 }
 
-/// Returns true ONLY when the durable ownership marker names `owner_id`, whole-file rollback
-/// has not been revoked by an independent Vault write or separate import, AND the on-disk Vault
-/// file still matches this seed's `publication_id` and `kdf`.
+/// Checks inside the caller's Vault write lock whether `owner_id` currently owns the on-disk
+/// seed marker matching `existing`. Fail-safe: any unreadable/corrupted marker or non-owner
+/// write returns `false`, causing `write_vault_plaintext` to clear `seed_rollback_deletable`
+/// atomically inside the same Vault file publication.
+pub(super) fn seed_marker_matches_publication(
+    marker_path: &Path,
+    owner_id: &str,
+    existing: &EncryptedVaultFile,
+) -> bool {
+    let Some(marker) = read_seed_ownership_marker(marker_path) else {
+        return false;
+    };
+    !marker.publication_id.is_empty()
+        && marker.owner_id == owner_id
+        && existing.publication_id.as_deref() == Some(marker.publication_id.as_str())
+        && existing.kdf == marker.kdf
+}
+
+/// Returns true ONLY when the durable ownership marker names `owner_id` AND the on-disk Vault
+/// file still carries `seed_rollback_deletable == Some(true)` together with this seed's
+/// `publication_id` and `kdf`.
 pub fn seed_vault_rollback_deletable(
     path: impl AsRef<Path>,
     marker_path: impl AsRef<Path>,
@@ -342,8 +326,7 @@ pub fn seed_vault_rollback_deletable(
         return false;
     };
     marker.owner_id == owner_id
-        && marker.whole_file_rollback_allowed
-        && vault_matches_publication(&path, &marker.publication_id, &marker.kdf)
+        && vault_deletable_by_seed(&path, &marker.publication_id, &marker.kdf)
 }
 
 /// Returns true ONLY when the durable ownership marker names `owner_id` AND the on-disk Vault
@@ -396,6 +379,7 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
         nonce: base64_encode(&[0; NONCE_LEN]),
         ciphertext: base64_encode(&[0; AUTH_TAG_LEN]),
         publication_id: None,
+        seed_rollback_deletable: None,
     };
     validate_vault_file(&probe)?;
     let aad = seed_aad(
@@ -461,7 +445,6 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
         owner_id: owner_id.to_string(),
         publication_id: publication_id.clone(),
         kdf: seed.kdf.clone(),
-        whole_file_rollback_allowed: true,
     };
     write_seed_ownership_marker(marker_path, &marker)?;
     if let Err(error) = write_vault_file(
@@ -470,6 +453,7 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
         &VaultPlaintext::default(),
         seed.kdf.clone(),
         Some(publication_id.clone()),
+        Some(true),
     ) {
         // Only drop the ownership marker if the Vault file was NOT published into place. If
         // `write_vault_file` returned an error after `rename` (e.g. parent dir sync failure),
@@ -534,11 +518,10 @@ pub fn rollback_seed_owned_vault(
         let _ = fs::remove_file(marker_path);
         return Ok(false);
     }
-    if !marker.whole_file_rollback_allowed
-        || !vault_matches_publication(&path, &marker.publication_id, &marker.kdf)
-    {
-        // Either another writer (owner secret or separate import) wrote into this Vault, or the
-        // Vault was rekeyed/replaced: clean only the marker and leave the Vault file intact.
+    if !vault_deletable_by_seed(&path, &marker.publication_id, &marker.kdf) {
+        // Either another writer (owner secret or separate import) atomically cleared
+        // `seed_rollback_deletable` in the Vault file, or the Vault was rekeyed/replaced:
+        // clean only the marker and leave the Vault file intact.
         let _ = fs::remove_file(marker_path);
         return Ok(false);
     }
@@ -731,7 +714,6 @@ mod tests {
                 owner_id: "ctx-interrupted".to_string(),
                 publication_id: "pub-interrupted-1".to_string(),
                 kdf: seed.kdf.clone(),
-                whole_file_rollback_allowed: true,
             },
         )
         .unwrap();
@@ -776,7 +758,6 @@ mod tests {
                 owner_id: "ctx-interrupted-same-seed".to_string(),
                 publication_id: "pub-interrupted-2".to_string(),
                 kdf: seed.kdf.clone(),
-                whole_file_rollback_allowed: true,
             },
         )
         .unwrap();
@@ -964,6 +945,72 @@ mod tests {
                 .get_secret("owner_svc", "independent_token")
                 .unwrap(),
             "keep-owner-secret"
+        );
+        lock_chariox_encrypted_vault(&target).ok();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_marker_during_independent_write_still_prevents_whole_file_rollback() {
+        let dir = scratch("unreadable-marker-rollback");
+        let (source, target, marker) = (
+            dir.join("source.json"),
+            dir.join("target.json"),
+            dir.join("target.json.chariox-seed-import"),
+        );
+        light_vault(&source, "correct horse");
+        let source_private = relay_crypto::generate_private_key_base64();
+        let target_private = relay_crypto::generate_private_key_base64();
+        let target_public =
+            relay_crypto::public_key_from_private_key_base64(&target_private).unwrap();
+        let seed =
+            export_vault_key_seed(&source, "source", &source_private, "target", &target_public)
+                .expect("seal");
+
+        let outcome = create_or_reopen_vault_from_key_seed_marked(
+            &target,
+            &marker,
+            "ctx-marker-err",
+            &seed,
+            "target",
+            &target_private,
+            VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        assert_eq!(outcome, SeedVaultImportOutcome::CreatedByThisImport);
+        assert!(seed_vault_rollback_deletable(&target, &marker, "ctx-marker-err"));
+
+        // Corrupt/hide the marker file to simulate a transient marker read error during an
+        // independent Vault write (or separate import write), then restore the original marker
+        // before terminal rollback. Because `seed_rollback_deletable` is cleared atomically inside
+        // the Vault file itself, rollback MUST still preserve the Vault and the written secret.
+        let saved_marker = fs::read(&marker).unwrap();
+        fs::write(&marker, b"{not valid json").unwrap();
+        let store = CharioxEncryptedCredentialVaultStore::new(target.clone());
+        store
+            .set_secret("owner_svc", "written_during_marker_err", "keep-secret")
+            .expect("independent write commits atomically without relying on marker rewrite");
+        fs::write(&marker, &saved_marker).unwrap();
+
+        assert!(
+            vault_owned_by_seed(&target, &marker, "ctx-marker-err"),
+            "seed creator still retains reopen permission across restart until completion or rekey"
+        );
+        assert!(
+            !seed_vault_rollback_deletable(&target, &marker, "ctx-marker-err"),
+            "atomic Vault publication revoked whole-file deletion permission even when marker was unreadable"
+        );
+        let deleted = rollback_seed_owned_vault(&target, &marker, "ctx-marker-err").unwrap();
+        assert!(
+            !deleted,
+            "terminal rollback must never unlink Vault after an independent write committed"
+        );
+        assert!(target.exists());
+        assert_eq!(
+            store
+                .get_secret("owner_svc", "written_during_marker_err")
+                .unwrap(),
+            "keep-secret"
         );
         lock_chariox_encrypted_vault(&target).ok();
         let _ = fs::remove_dir_all(dir);

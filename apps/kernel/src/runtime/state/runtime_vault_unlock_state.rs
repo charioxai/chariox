@@ -106,6 +106,11 @@ impl VaultUnlockGuard {
         self.lock_on_drop_generation.is_some()
     }
 
+    /// Whether this guard actually binds a Vault unlock (false for `not_required()`).
+    pub(super) fn has_vault_path(&self) -> bool {
+        self.path.is_some()
+    }
+
     /// Keeps the unlock this guard owns open for `hold`, so a "just this once" unlock outlasts
     /// the operation's longest step instead of running out before it.
     pub(super) fn keep_open_for(&self, hold: std::time::Duration) -> Result<(), DaemonError> {
@@ -516,12 +521,43 @@ impl KernelRuntimeState {
             .preflight_vault_unlock_for_command_context(command, session_id, agent_id, operation)
             .await?
         else {
-            if let Some(guard) = VaultUnlockGuard::for_existing_unlock(vault_path, holder)? {
-                return Ok(guard);
-            }
             return Ok(VaultUnlockGuard::not_required());
         };
         self.ensure_vault_unlocked_for_agent(&session_id, &agent_id, operation)
+            .await
+    }
+
+    /// Ensures the Vault is actually open for a credential export command. Unlike preflight, an
+    /// export must never piggyback on a single-use unlock held by another operation: when the
+    /// Vault is locked or held for another holder, it enters the Room unlock wait/card flow
+    /// (or fails closed with `vault_locked` when no Room is available).
+    pub(super) async fn ensure_vault_unlocked_for_export_command(
+        &self,
+        command: &crate::runtime::command::KernelCommand,
+        operation: &'static str,
+    ) -> Result<VaultUnlockGuard, DaemonError> {
+        let vault = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        if vault.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
+            return Ok(VaultUnlockGuard::not_required());
+        }
+        let holder = command.agent_id.as_deref().unwrap_or_default();
+        let vault_path = expand_vault_path(&vault.path);
+        if let Some(guard) = VaultUnlockGuard::for_existing_unlock(vault_path, holder)? {
+            return Ok(guard);
+        }
+        let session_id = command
+            .session_id
+            .as_deref()
+            .ok_or_else(super::vault_unlock_request::vault_locked_error)?;
+        let agent_id = self
+            .vault_prompt_agent(session_id, command.agent_id.as_deref(), operation)
+            .await?;
+        self.ensure_vault_unlocked_for_agent(session_id, &agent_id, operation)
             .await
     }
 

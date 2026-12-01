@@ -1345,3 +1345,105 @@ async fn timed_carry_hold_revalidates_and_claims_replacement_single_use_unlock_o
         "dropping the export guard locks the claimed single-use Vault"
     );
 }
+
+#[tokio::test]
+async fn timed_carry_hold_routes_to_room_wait_when_replacement_single_use_is_held_for_another() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
+
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let room_id = runs[0].session_id().to_string();
+    let agent_id = runs[0].agent_instance_id().unwrap().to_string();
+    let grant = state.insert_access_grant_for_test(&room_id);
+
+    // 1. Open Vault with a timed lease and run acquire preflight so it stores a timed carry-hold.
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::TtlMinutes(30),
+    )
+    .expect("timed unlock before preflight");
+
+    let request = rent("req-timed-held-other", Some("small"), Some("south"));
+    let mut cmd = rental_command(&request, Some(&grant));
+    cmd.session_id = Some(room_id.clone());
+    cmd.agent_id = Some(agent_id.clone());
+    let router = state.job_router.as_ref().unwrap();
+    let _ = crate::runtime::control_plane::execute_acquire(
+        &state.owned.config_projection.snapshot(),
+        &state,
+        &cmd,
+        router.kernel_gateway(),
+        &request,
+    )
+    .await
+    .expect("acquire with timed Vault unlock succeeds");
+
+    let binding = state
+        .agent_install_binding("allocation-1")
+        .expect("allocation bound");
+
+    // 2. Owner locks Vault, reopens with SingleUse, and ANOTHER agent claims that SingleUse unlock
+    // before export runs.
+    crate::secret::lock_chariox_encrypted_vault(&vault_path).expect("lock timed Vault");
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault_path,
+        &vault_pass,
+        crate::secret::VaultUnlockLease::SingleUse,
+    )
+    .expect("reopen with single-use");
+    let other_agent_guard =
+        crate::runtime::state::VaultUnlockGuard::for_existing_unlock(vault_path.clone(), "other-agent")
+            .expect("other agent claims replacement single-use unlock")
+            .expect("other agent guard");
+    assert!(other_agent_guard.locks_on_drop());
+
+    // 3. Export runs: stale timed carry-hold fails generation validation, atomic claim sees
+    // HeldForAnother, so export MUST NOT piggyback on other_agent_guard — it routes to the Room
+    // unlock card instead.
+    let export_state = state.clone();
+    let export_session = binding.context.session_id.clone();
+    let export_launch = binding.context.launch_id.clone();
+    let export_task = tokio::spawn(async move {
+        export_state
+            .vault_for_login_export(export_session.as_deref(), export_launch.as_deref())
+            .await
+    });
+
+    let export_card = wait_for_vault_unlock_card(&state, &room_id, &agent_id).await;
+
+    // 4. Other agent finishes and drops its guard (locking the Vault) while export is waiting for
+    // its own card; resolving the card gives export its own relocking guard cleanly.
+    drop(other_agent_guard);
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault locked when other agent finished")
+            .unlocked
+    );
+    state
+        .resolve_terminal_runtime_interaction(
+            &room_id,
+            export_card.id(),
+            "unlock_once",
+            Some(&vault_pass),
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+        )
+        .await
+        .expect("resolve export unlock card");
+    let export_guard = export_task
+        .await
+        .unwrap()
+        .expect("export receives its own Vault unlock guard");
+    assert!(export_guard.still_unlocked());
+    assert!(export_guard.locks_on_drop());
+    drop(export_guard);
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault locked after export guard drop")
+            .unlocked
+    );
+}

@@ -115,6 +115,12 @@ impl KernelRuntimeState {
             });
             entry.ask = command.clone();
             entry.launched = next_launch();
+            if !guard.has_vault_path() {
+                // Preflight observed the Vault open on another launch's hold without owning an
+                // unlock of its own: keep `entry.ask` for this launch's Room, and let export
+                // acquire its own unlock when it runs.
+                return;
+            }
             let live = entry
                 .held
                 .as_ref()
@@ -207,10 +213,8 @@ impl KernelRuntimeState {
         }
         match ask {
             Some(command) => {
-                self.ensure_vault_unlocked_for_command_context(
+                self.ensure_vault_unlocked_for_export_command(
                     &command,
-                    None,
-                    None,
                     "provider_account_portability",
                 )
                 .await

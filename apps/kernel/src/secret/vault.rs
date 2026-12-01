@@ -372,7 +372,7 @@ pub fn unlock_chariox_encrypted_vault(
     } else {
         let kdf = VaultKdfProfile::default().new_kdf_config();
         let key = derive_key(passphrase, &kdf)?;
-        write_vault_file(&path, key.as_ref(), &VaultPlaintext::default(), kdf, None)?;
+        write_vault_file(&path, key.as_ref(), &VaultPlaintext::default(), kdf, None, None)?;
         key
     };
     unlocked_vaults()
@@ -524,7 +524,7 @@ pub(crate) fn create_chariox_encrypted_vault_for_test(
     }
     .new_kdf_config();
     let key = derive_key(passphrase, &kdf)?;
-    write_vault_file(path, key.as_ref(), &VaultPlaintext::default(), kdf, None)
+    write_vault_file(path, key.as_ref(), &VaultPlaintext::default(), kdf, None, None)
 }
 
 // MP-11: deterministic expiry while a management interaction is pending.
@@ -631,7 +631,9 @@ pub fn change_chariox_encrypted_vault_passphrase(
         &plaintext,
         kdf.clone(),
         // Owner passphrase rotation explicitly ends any pending managed-context seed import's
-        // whole-file ownership so a later terminal import rollback never unlinks the rekeyed Vault.
+        // reopen and whole-file rollback ownership so a later terminal import rollback never
+        // unlinks or reopens the rekeyed Vault.
+        None,
         None,
     );
     // A write can fail after its rename, at the directory sync. The new file
@@ -1331,10 +1333,11 @@ thread_local! {
 }
 
 /// Runs managed-context seed-import Vault writes scoped to `(marker_path, owner_id)`.
-/// Inside the Vault write lock, `write_vault_plaintext` preserves `publication_id` ONLY when
-/// `owner_id` owns the on-disk seed marker matching the Vault file. Any ordinary Vault write
-/// or write from a separate import clears `publication_id` and immediately ends whole-file
-/// seed rollback ownership.
+/// Inside the Vault write lock, `write_vault_plaintext` preserves `seed_rollback_deletable`
+/// ONLY when `owner_id` owns the on-disk seed marker matching the Vault file. Any ordinary
+/// Vault write, separate import write, or unreadable marker clears `seed_rollback_deletable`
+/// atomically in the same Vault file publication while keeping `publication_id` so the seed
+/// creator retains reopen permission across restarts until Cloud completion or rekey/replacement.
 pub(crate) fn with_seed_import_vault_writes<T>(
     marker_path: PathBuf,
     owner_id: &str,
@@ -1359,23 +1362,35 @@ fn write_vault_plaintext(
     kdf_profile: &VaultKdfProfile,
 ) -> Result<(), DaemonError> {
     let seed_owner = SEED_IMPORT_VAULT_WRITE_OWNER.with(|slot| slot.borrow().clone());
-    let (kdf, publication_id) = if path.exists() {
+    let (kdf, publication_id, seed_rollback_deletable) = if path.exists() {
         let existing = read_vault_file(path)?;
-        key_seed::record_vault_write_under_lock(
-            path,
-            &existing,
-            seed_owner
-                .as_ref()
-                .map(|(marker_path, owner_id)| (marker_path.as_path(), owner_id.as_str())),
-        )?;
-        // Keep `publication_id` on plaintext writes so the seed creator can still reopen its own
-        // Vault after a restart until Cloud completion or rekey/replacement; whole-file deletion
-        // permission was already revoked in the sibling marker above for any non-owner write.
-        (existing.kdf, existing.publication_id)
+        // Fail-safe: if the marker cannot be read or decoded, or belongs to a different owner,
+        // whole-file rollback deletion is atomically revoked inside this Vault publication while
+        // `publication_id` stays intact for seed-bound reopen across restarts.
+        let preserve_rollback_deletable =
+            seed_owner.as_ref().is_some_and(|(marker_path, owner_id)| {
+                key_seed::seed_marker_matches_publication(marker_path, owner_id, &existing)
+            });
+        (
+            existing.kdf,
+            existing.publication_id,
+            if preserve_rollback_deletable {
+                existing.seed_rollback_deletable
+            } else {
+                None
+            },
+        )
     } else {
-        (kdf_profile.new_kdf_config(), None)
+        (kdf_profile.new_kdf_config(), None, None)
     };
-    write_vault_file(path, key, plaintext, kdf, publication_id)
+    write_vault_file(
+        path,
+        key,
+        plaintext,
+        kdf,
+        publication_id,
+        seed_rollback_deletable,
+    )
 }
 
 fn read_vault_file(path: &Path) -> Result<EncryptedVaultFile, DaemonError> {
@@ -1401,6 +1416,7 @@ fn write_vault_file(
     plaintext: &VaultPlaintext,
     kdf: VaultKdfConfig,
     publication_id: Option<String>,
+    seed_rollback_deletable: Option<bool>,
 ) -> Result<(), DaemonError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -1438,6 +1454,7 @@ fn write_vault_file(
         nonce: base64_encode(&nonce),
         ciphertext: base64_encode(&ciphertext),
         publication_id,
+        seed_rollback_deletable,
     };
     let serialized = serde_json::to_vec_pretty(&file)
         .map_err(|error| secret_error(format!("failed to serialize Chariox vault: {error}")))?;
@@ -2207,6 +2224,11 @@ struct EncryptedVaultFile {
     /// an owner-created Vault (even one seeded from the same source) with the import's Vault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_id: Option<String>,
+    /// True only on a seed-created Vault file until the first ordinary Vault write or separate
+    /// import write. Stored in the same atomic Vault publication so whole-file rollback deletion
+    /// permission is revoked atomically with the write itself without a second marker write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed_rollback_deletable: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
