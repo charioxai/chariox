@@ -153,6 +153,8 @@ fn opened_since(
 #[test]
 fn failed_attach_releases_descriptors_and_reaps_its_child() {
     crate::test_support::isolated_env_test!();
+    // The kernel's own cgroup holds one descriptor for its life, not per attach.
+    crate::runtime::containment::establish().unwrap();
     let mut manager = PtyManager::new();
     let before = descriptors();
     let mut unreaped = Vec::new();
