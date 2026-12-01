@@ -58,6 +58,16 @@ impl ExecPlacement for SecondKernel {
     fn cancel<'a>(&'a self, id: &'a str) -> PlacementFuture<'a, ()> {
         Box::pin(async move { self.service.cancel("room", id) })
     }
+    fn state<'a>(&'a self, id: &'a str) -> PlacementFuture<'a, Option<ExecState>> {
+        Box::pin(async move {
+            Ok(self
+                .service
+                .list("room")
+                .into_iter()
+                .find(|exec| exec.exec_id == id)
+                .map(|exec| exec.state))
+        })
+    }
 }
 
 fn second_kernel(cwd: &Path, refuse: bool) -> (RoomExecService, Arc<SecondKernel>) {
@@ -247,4 +257,46 @@ async fn capacity_freed_at_home_does_not_start_a_placed_launch() {
     );
     assert_eq!(outcome, ExecOutcome::Exited { code: 0 });
     assert_eq!(second.list("room").len(), 1);
+}
+
+/// Row 526: a held launch placed on another kernel that holds it there too. Its own kernel took it
+/// as running once the other kernel accepted it, so the owner's list never named the hold; listed,
+/// it reads as held with that kernel's wait.
+#[tokio::test]
+async fn a_launch_placed_on_a_kernel_that_holds_it_lists_as_held_with_that_wait() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    let second = limited(0, u64::MAX / 2);
+    let target = Arc::new(SecondKernel {
+        service: second.clone(),
+        cwd: away.path().to_path_buf(),
+        refuse: false,
+    });
+    let id = open_held(&first, home.path(), "true", None);
+    queued(&first, &id).await;
+    first.place("room", &id, "kernel-a", target).unwrap();
+    let remote = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(exec) = second.list("room").into_iter().next() {
+                if matches!(exec.state, ExecState::Queued { .. })
+                    && first.list("room")[0].state == ExecState::Running
+                {
+                    return exec;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the other kernel takes the launch and holds it");
+
+    let listed = first.list_with_placed("room").await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].exec_id, id, "it keeps its own exec id here");
+    assert_eq!(
+        listed[0].state, remote.state,
+        "listed here as the other kernel holds it"
+    );
+    first.cancel("room", &id).unwrap();
 }

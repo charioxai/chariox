@@ -36,10 +36,14 @@ pub(crate) trait ExecPlacement: Send + Sync {
         wait: Duration,
     ) -> PlacementFuture<'a, ExecOutput>;
     fn cancel<'a>(&'a self, exec_id: &'a str) -> PlacementFuture<'a, ()>;
+    /// The launch's state there, as that kernel lists it; `None` once it lists it no more.
+    fn state<'a>(&'a self, exec_id: &'a str) -> PlacementFuture<'a, Option<super::ExecState>>;
 }
 
 /// One decision to run a held launch elsewhere, taken while it was queued.
 pub(super) struct Placed {
     pub(super) target: Arc<dyn ExecPlacement>,
     pub(super) attributed_agent: Option<String>,
+    /// The launch's exec id there, once that kernel took it.
+    pub(super) remote_id: std::sync::OnceLock<String>,
 }
