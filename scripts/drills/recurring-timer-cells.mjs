@@ -50,7 +50,7 @@ try {
   await ask(d1, 'Call the chariox events_timer tool once with delay_ms 120000, interval_ms 120000 and label "NW554-REC1". Do NOT call events_yield and do not wait. End your turn at once with the single word ARMED. If a wake for NW554-REC1 arrives later, reply with the single word TICK.')
   await ask(d2, 'Call the chariox events_timer tool once with delay_ms 120000, interval_ms 120000 and label "NW554-REC2". Then call events_timer once more with delay_ms 1500000 and label "NW554-HOLD", then call events_yield waiting on the NW554-HOLD registration only. Do not answer until it wakes you.')
   // Restart only when the agents are in the states the cells are about: d1's turn completed, d2's task waiting.
-  const taskStates = async r => ((await k.session(r.R)).agent_tasks ?? []).filter(t => t.agent_id === r.agent).map(t => t.state)
+  const taskStates = async r => ((await k.session(r.R)).agent_work ?? []).filter(t => t.agent_id === r.agent).map(t => t.state)
   await until(async () => !!(await wakeOf(d1, "NW554-REC1")) && !!(await wakeOf(d2, "NW554-REC2")) && !!(await wakeOf(d2, "NW554-HOLD")), "both recurring timers armed", 300000)
   await until(async () => (await turnsOf(d1)).some(turn => turn.lifecycle === "completed") && (await taskStates(d2)).includes("waiting"), "d1's turn completed and d2's task waiting", 300000)
   const before = { d1: await wakeOf(d1, "NW554-REC1"), d2: await wakeOf(d2, "NW554-REC2") }

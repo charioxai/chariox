@@ -18,7 +18,7 @@ const waiting = { task_id: "t", room_id: "room", owner_user_id: "o", agent_id: "
   last_progress_at_ms: 0, correction_used: false, pending_prompt_id: null } satisfies AgentTaskExecution
 
 test("MP-08/MP-09/MP-10/MP-11 A03 waiting status names the next armed wake", () => {
-  const session = { agent_tasks: [waiting], agent_wakes: [
+  const session = { agent_work: [waiting], agent_wakes: [
     wake({ id: "late", label: "deploy", next_due_ms: Date.UTC(2026, 9, 7, 12, 59) }),
     wake({ id: "soon" }),
     wake({ id: "done", state: "fired", next_due_ms: null }),

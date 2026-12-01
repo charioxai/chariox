@@ -451,9 +451,9 @@ async fn exact_owner_task_cancellation_preserves_other_waits_and_active_prompt()
     let notices = store
         .agent_inbox(&original.room_id, &original.agent_id, 0)
         .unwrap();
-    let notice = notices.iter().find(|e| e.kind == "task_cancelled").unwrap();
+    let notice = notices.iter().find(|e| e.kind == "work_cancelled").unwrap();
     assert_eq!(notice.state, "pending");
-    assert_eq!(notice.payload["cancelled_task_id"], original.task_id);
+    assert_eq!(notice.payload["cancelled_work_id"], original.task_id);
     assert_eq!(notice.payload["reason"], "Stopped by you");
     store
         .agent_lifecycle(Operation::Begin {
@@ -476,7 +476,7 @@ async fn exact_owner_task_cancellation_preserves_other_waits_and_active_prompt()
         "{hint}"
     );
     f.router.dispatch_authenticated_runtime_tool_call("sudo-fixture-bearer", "chariox.events.ack", serde_json::json!({
-        "task_id":"unrelated-turn", "origin_prompt_id":"unrelated-turn", "sequence":notice.sequence, "handled":true,
+        "work_id":"unrelated-turn", "origin_prompt_id":"unrelated-turn", "sequence":notice.sequence, "handled":true,
     })).await.unwrap();
     let hint = f
         .state
@@ -910,7 +910,7 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
             "sudo-fixture-bearer",
             "chariox.events.timer",
             serde_json::json!({
-                "task_id":original_prompt, "origin_prompt_id":original_prompt,
+                "work_id":original_prompt, "origin_prompt_id":original_prompt,
                 "label":"Unsubscribed review timer", "delay_ms":3_600_000,
             }),
         )
@@ -923,7 +923,7 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
             "sudo-fixture-bearer",
             "chariox.events.unsubscribe",
             serde_json::json!({
-                "task_id":original_prompt, "origin_prompt_id":original_prompt,
+                "work_id":original_prompt, "origin_prompt_id":original_prompt,
                 "registration_id":timer["registration_id"],
             }),
         )
@@ -1014,7 +1014,7 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
                 "sudo-fixture-bearer",
                 "chariox.events.inbox",
                 serde_json::json!({
-                    "task_id":next_prompt, "origin_prompt_id":next_prompt, "after":0,
+                    "work_id":next_prompt, "origin_prompt_id":next_prompt, "after":0,
                 }),
             )
             .await

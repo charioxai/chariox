@@ -358,7 +358,7 @@ function promptStateHasActivePrompt(state: SessionAgentPromptStateLike | null | 
 
 // MP-08 / MP-09 / MP-10 / MP-11 A02: older unfinished tasks survive newer answers.
 function sessionAgentStatusTask(session: RuntimeSession | null | undefined, agentId: string): { task: AgentTaskExecution; open: number } | null {
-  const tasks = (session?.agent_tasks ?? []).filter((task) => task.agent_id === agentId)
+  const tasks = (session?.agent_work ?? []).filter((task) => task.agent_id === agentId)
   if (!tasks.length) return null
   const unfinished = tasks.filter((task) => task.state !== "done" && task.state !== "cancelled")
   const goals = tasks.filter((task) => task.goal)
@@ -404,5 +404,5 @@ export function sessionAgentLedgerStatus(session: RuntimeSession | null | undefi
 
 // MP-08 / MP-09 / MP-10 / MP-11 A12: client display clock, never scheduling authority.
 export function sessionHasActiveGoalClock(session: RuntimeSession | null | undefined): boolean {
-  return (session?.agent_tasks ?? []).some(task => task.goal && !task.goal.paused && (task.state === "working" || task.state === "waiting"))
+  return (session?.agent_work ?? []).some(task => task.goal && !task.goal.paused && (task.state === "working" || task.state === "waiting"))
 }

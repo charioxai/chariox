@@ -104,7 +104,7 @@ async fn a_coordinator_follows_a_lane_task_in_another_room_until_it_ends() {
             &token,
             "chariox.events.subscribe",
             serde_json::json!({
-                "task_id": coordinator.prompt.id(),
+                "work_id": coordinator.prompt.id(),
                 "origin_prompt_id": coordinator.prompt.id(),
                 "source_id": lane.prompt.id(),
                 "room": lane.room,

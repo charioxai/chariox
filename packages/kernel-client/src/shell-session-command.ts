@@ -72,17 +72,17 @@ export async function executeSessionCommand(
         data: { sessions },
       }
     }
-    case "tasks": {
+    case "work": {
       if (!context.sessionId) {
         return { ok: false, message: "open the Room with `session use <ref>` first" }
       }
       const cursor = args.length === 0 ? null : Number(args[0])
       if (args.length > 1 || (cursor !== null && (!Number.isSafeInteger(cursor) || cursor < 1))) {
-        return { ok: false, message: "usage: session tasks [before]" }
+        return { ok: false, message: "usage: session work [before]" }
       }
       const response = await deps.client.send(listFinishedRoomTasksRequest(context.sessionId, cursor))
       const page = expectVariant<{
-        tasks: NonNullable<RuntimeSession["agent_tasks"]>
+        tasks: NonNullable<RuntimeSession["agent_work"]>
         next_before: number | null
       }>(response, "FinishedRoomTasks")
       return { ok: true, format: "json", message: JSON.stringify(page, null, 2), data: page }
@@ -306,7 +306,7 @@ export async function executeSessionCommand(
       }
     }
     default:
-      return { ok: false, message: "usage: session list|status|tasks|new|attach|use|members|invites|invite|join|revoke-invite|mode|permissions" }
+      return { ok: false, message: "usage: session list|status|work|new|attach|use|members|invites|invite|join|revoke-invite|mode|permissions" }
   }
 }
 

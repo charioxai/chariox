@@ -104,7 +104,7 @@ async function main() {
     for (let i = 0; i < 40 && !task; i++) {
       await delay(250)
       const state = (await rpc({ GetSessionState: { session_id: home } })).SessionState
-      task = (state.agent_tasks ?? state.session?.agent_tasks ?? []).filter(t => t.agent_id === creator && t.state === "working").at(-1)
+      task = (state.agent_work ?? state.session?.agent_work ?? []).filter(t => t.agent_id === creator && t.state === "working").at(-1)
     }
     assert(task, "the creator has a running turn")
     let origin = task.prompt_id

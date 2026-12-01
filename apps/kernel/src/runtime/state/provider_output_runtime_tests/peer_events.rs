@@ -21,7 +21,7 @@ async fn follow(team: &Family, follower: usize, source: &str) -> serde_json::Val
             &token,
             "chariox.events.subscribe",
             serde_json::json!({
-                "task_id": kid.task.task_id,
+                "work_id": kid.task.task_id,
                 "origin_prompt_id": kid.child_prompt.id(),
                 "source_id": source,
             }),
@@ -489,7 +489,7 @@ async fn three_peers_finishing_together_give_one_wake_and_one_turn() {
             &token,
             "chariox.events.yield",
             serde_json::json!({
-                "task_id": kid.task.task_id,
+                "work_id": kid.task.task_id,
                 "origin_prompt_id": kid.child_prompt.id(),
                 "registration_ids": registrations,
                 "inbox_cursor": 0,

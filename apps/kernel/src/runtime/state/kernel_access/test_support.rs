@@ -1161,7 +1161,7 @@ async fn a_holder_answers_kernel_decisions_except_one_that_needs_the_passkey() {
             app,
         );
     let grant = state.insert_access_grant_for_test(session.id());
-    for id in ["task-blocked-t1-1", "resource-acquisition-1", "protected-1"] {
+    for id in ["work-blocked-t1-1", "resource-acquisition-1", "protected-1"] {
         let resume = RuntimeInteractionChoice::new("resume", "Resume", "resume", None);
         let (tx, _rx) = tokio::sync::oneshot::channel();
         state
@@ -1200,7 +1200,7 @@ async fn a_holder_answers_kernel_decisions_except_one_that_needs_the_passkey() {
             .unwrap(),
         )
     };
-    for id in ["task-blocked-t1-1", "resource-acquisition-1"] {
+    for id in ["work-blocked-t1-1", "resource-acquisition-1"] {
         state
             .authorize_external_request(&grant, &answer(id))
             .expect("a holder answers a kernel decision for the person");

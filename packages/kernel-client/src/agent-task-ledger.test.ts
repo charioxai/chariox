@@ -45,12 +45,12 @@ const waiting = task({
 })
 
 test("a waiting task shows its deadline and next wake; working and finished tasks add nothing", () => {
-  const status = sessionAgentLedgerStatus(session({ agent_tasks: [waiting], agent_wakes: [wake()] }), "a1")
+  const status = sessionAgentLedgerStatus(session({ agent_work: [waiting], agent_wakes: [wake()] }), "a1")
   assert.equal(status?.deadline_ms, DEADLINE)
   assert.match(status!.label, /^WAITING ON build UNTIL 2026-10-19T12:30:15.000Z · NEXT WAKE tick AT /)
-  assert.equal(sessionAgentLedgerStatus(session({ agent_tasks: [task()] }), "a1"), null)
-  assert.equal(sessionAgentLedgerStatus(session({ agent_tasks: [task({ state: "done" }), task({ task_id: "t2", state: "cancelled" })] }), "a1"), null)
-  assert.equal(sessionAgentLedgerStatus(session({ agent_tasks: [waiting] }), "other"), null)
+  assert.equal(sessionAgentLedgerStatus(session({ agent_work: [task()] }), "a1"), null)
+  assert.equal(sessionAgentLedgerStatus(session({ agent_work: [task({ state: "done" }), task({ task_id: "t2", state: "cancelled" })] }), "a1"), null)
+  assert.equal(sessionAgentLedgerStatus(session({ agent_work: [waiting] }), "other"), null)
 })
 
 test("a blocked task wins over a waiting one and counts open obligations", () => {
@@ -58,30 +58,30 @@ test("a blocked task wins over a waiting one and counts open obligations", () =>
     task_id: "t2", state: "blocked", reason: "needs owner",
     obligations: [{ id: "o", kind: "wake", resource_id: null, completion_task_id: null, status: "open", dispatch_state: "accepted" }],
   })
-  const status = sessionAgentLedgerStatus(session({ agent_tasks: [waiting, blocked] }), "a1")
+  const status = sessionAgentLedgerStatus(session({ agent_work: [waiting, blocked] }), "a1")
   assert.deepEqual(status, { label: "BLOCKED: needs owner (1 obligations)", tone: "error" })
 })
 
 test("a waiting task with an invalid deadline is blocked, never silently dormant", () => {
   const broken = task({ state: "waiting", wait: { ...waiting.wait!, deadline_ms: 0 } })
-  const status = sessionAgentLedgerStatus(session({ agent_tasks: [broken] }), "a1")
+  const status = sessionAgentLedgerStatus(session({ agent_work: [broken] }), "a1")
   assert.deepEqual([status?.label, status?.tone], ["BLOCKED: Invalid wait deadline", "error"])
 })
 
 test("a waiting task without a deadline waits for its sources and shows no clock", () => {
   const open = task({ state: "waiting", wait: { ...waiting.wait!, deadline_ms: null } })
-  const status = sessionAgentLedgerStatus(session({ agent_tasks: [open] }), "a1")
+  const status = sessionAgentLedgerStatus(session({ agent_work: [open] }), "a1")
   assert.ok(status?.tone === "idle" && !status.label.includes("UNTIL"), String(status?.label))
-  assert.ok(sessionAgentTaskStatus(session({ agent_tasks: [open] }), "a1")?.deadline_ms === undefined)
+  assert.ok(sessionAgentTaskStatus(session({ agent_work: [open] }), "a1")?.deadline_ms === undefined)
 })
 
 test("the pane badge shows the wait with a static clock and otherwise stays the ordinary badge", () => {
-  const waitingSession = session({ agent_tasks: [waiting] })
+  const waitingSession = session({ agent_work: [waiting] })
   assert.equal(sessionAgentTaskStatus(waitingSession, "a1")?.deadline_ms, DEADLINE)
   const agent = { id: "a1", state: "Idle" } as never
   const badge = (value: RuntimeSession) => sessionAgentPaneStatusBadgeForSession({ session: value, agent, activeLabel: null })
   assert.equal(badge(waitingSession).label, "WAITING UNTIL 12:30:15Z")
-  assert.equal(badge(session({ agent_tasks: [task({ state: "done" })] })).label, "IDLE")
+  assert.equal(badge(session({ agent_work: [task({ state: "done" })] })).label, "IDLE")
   assert.equal(badge(session()).label, "IDLE")
 })
 
@@ -89,9 +89,9 @@ test("an older wait or block never masks a running turn on the same agent", () =
   const agent = { id: "a1", state: "Idle" } as never
   const blocked = task({ task_id: "t2", state: "blocked", reason: "needs owner" })
   for (const retained of [waiting, blocked]) {
-    const idle = session({ agent_tasks: [retained] })
+    const idle = session({ agent_work: [retained] })
     const running = session({
-      agent_tasks: [retained],
+      agent_work: [retained],
       prompt_states: { a1: { active_prompt: { prompt_id: "p2" } } },
     } as never)
     const badge = (value: RuntimeSession, extra: object = {}) =>
@@ -113,14 +113,14 @@ test("an older wait or block never masks a running turn on the same agent", () =
 test("agent list and inspect show a running turn over an older retained wait", () => {
   const agent = { id: "a1", agent_ref: "a1", session_id: "room", provider: "codex", state: "Idle" } as never
   const running = session({
-    agent_tasks: [waiting],
+    agent_work: [waiting],
     prompt_states: { a1: { active_prompt: { prompt_id: "p2" } } },
   } as never)
-  for (const [value, expected] of [[running, /\[Working;/], [session({ agent_tasks: [waiting] }), /\[WAITING ON build/]] as const) {
+  for (const [value, expected] of [[running, /\[Working;/], [session({ agent_work: [waiting] }), /\[WAITING ON build/]] as const) {
     assert.match(formatAgentListSummary([agent], [], {}, { session: value }), expected)
   }
   assert.match(formatAgentInspectSummary(agent, [], null, {}, { session: running }).split("\n")[0]!, /\[Working\]/)
-  assert.match(formatAgentInspectSummary(agent, [], null, {}, { session: session({ agent_tasks: [waiting] }) }).split("\n")[0]!, /\[WAITING ON build/)
+  assert.match(formatAgentInspectSummary(agent, [], null, {}, { session: session({ agent_work: [waiting] }) }).split("\n")[0]!, /\[WAITING ON build/)
 })
 
 test("agent inspection, list, and pane keep the kernel's deadline-ended status", () => {
@@ -128,7 +128,7 @@ test("agent inspection, list, and pane keep the kernel's deadline-ended status",
   const typedAgent = agent as RuntimeSession["agents"][number]
   const activity = { status: "ended_deadline", prompt_status: "none", busy: false, unread_idle_output: false } as const
   const stopped = session({ agents: [typedAgent], agent_activity: { a1: activity } })
-  const retained = { ...stopped, agent_tasks: [waiting] }
+  const retained = { ...stopped, agent_work: [waiting] }
   const badge = sessionAgentPaneStatusBadgeForSession({
     session: retained, agent: typedAgent, activeLabel: "Reading", isStreaming: true, busyLatch: true,
   })
@@ -148,14 +148,14 @@ test("agent inspection, list, and pane keep the kernel's deadline-ended status",
 })
 
 test("a task update applies once by revision and only to known agents of its room", () => {
-  const base = session({ agent_tasks: [task()] })
+  const base = session({ agent_work: [task()] })
   const updated = withAgentTaskUpdate(base, "room", task({ revision: 2, state: "waiting" }))
-  assert.deepEqual(updated.agent_tasks?.map((item) => [item.task_id, item.revision]), [["t1", 2]])
+  assert.deepEqual(updated.agent_work?.map((item) => [item.task_id, item.revision]), [["t1", 2]])
   assert.equal(withAgentTaskUpdate(updated, "room", task({ revision: 2, state: "done" })), updated)
   assert.equal(withAgentTaskUpdate(base, "room", task({ agent_id: "stranger", revision: 9 })), base)
   assert.equal(withAgentTaskUpdate(base, "other", task({ room_id: "other", revision: 9 })), base)
   const added = withAgentTaskUpdate(base, "room", task({ task_id: "t2", revision: 1 }))
-  assert.deepEqual(added.agent_tasks?.map((item) => item.task_id), ["t1", "t2"])
+  assert.deepEqual(added.agent_work?.map((item) => item.task_id), ["t1", "t2"])
 })
 
 test("wake lines render the driver's summary, proof of life and the last receipt", () => {

@@ -28,7 +28,7 @@ if(busy){const e=await submit(rig,'run');await rig.waitFor(A,e.entry_id,isTermin
 const out=await tool('chariox.room.run_command',{command:`workflow run ${A} entry ${prompt}`});
 const txt=JSON.stringify(out).slice(0,400);
 await sleep(2500);
-let s=await st();const tasks=(s.agent_tasks??[]).filter(t=>t.agent_id===agentId);
+let s=await st();const tasks=(s.agent_work??[]).filter(t=>t.agent_id===agentId);
 const ents0=await rig.allEntries(A);const q0=(await st()).queued_workflow_prompts;
 const pre={cmd:txt,q0:q0?.length??q0,tasks:tasks.map(t=>({id:t.task_id,status:t.status,rev:t.revision,res:JSON.stringify(t).match(/gate_[0-9a-f]+/g)?.slice(0,2)})),entries:ents0.map(e=>e.entry_id.slice(0,12)+':'+e.disposition)};
 console.log('PRE',JSON.stringify(pre));
@@ -37,7 +37,7 @@ const qpB=jq(rig,"select json_extract(payload_json,'$.status'),count(*) from dur
 let cancel;try{cancel=await rig.send({CancelAgentTask:{session_id:rig.sessionId,attachment_id:att,task_id:task.task_id,revision:task.revision}});cancel=JSON.stringify(cancel).slice(0,300)}catch(e){cancel='ERR '+String(e).slice(0,300)}
 await sleep(4000);
 s=await st();const ents=await rig.allEntries(A);const rs=await runs(rig);
-const post={cancel,tasks:(s.agent_tasks??[]).filter(t=>t.agent_id===agentId).map(t=>({id:t.task_id,status:t.status})),entries:ents.map(e=>e.entry_id.slice(0,12)+':'+e.disposition+'/'+(e.failure??'')),runs:rs.map(r=>r.status),handoffs:await handoffs(rig),qp:jq(rig,"select json_extract(payload_json,'$.status'),count(*) from durable_workflow_hot_entities where entity_kind='queued_prompt' group by 1"),qpBefore:qpB,orphanDeferred:ents.filter(e=>!isTerminal(e)).length,queued:(s.queued_workflow_prompts??'n/a'),taskKeys:Object.keys(task),taskNow:JSON.stringify((s.agent_tasks??[]).find(t=>t.task_id===task.task_id)).slice(0,500)};
+const post={cancel,tasks:(s.agent_work??[]).filter(t=>t.agent_id===agentId).map(t=>({id:t.task_id,status:t.status})),entries:ents.map(e=>e.entry_id.slice(0,12)+':'+e.disposition+'/'+(e.failure??'')),runs:rs.map(r=>r.status),handoffs:await handoffs(rig),qp:jq(rig,"select json_extract(payload_json,'$.status'),count(*) from durable_workflow_hot_entities where entity_kind='queued_prompt' group by 1"),qpBefore:qpB,orphanDeferred:ents.filter(e=>!isTerminal(e)).length,queued:(s.queued_workflow_prompts??'n/a'),taskKeys:Object.keys(task),taskNow:JSON.stringify((s.agent_work??[]).find(t=>t.task_id===task.task_id)).slice(0,500)};
 console.log('POST',JSON.stringify(post));
 const agentEnts=ents.filter(e=>!busy||e.entry_id===ents.at(-1).entry_id);const last=ents.at(-1);
 const ok=isTerminal(last)&&post.orphanDeferred===0&&(busy?(last.disposition==='cancelled'||last.disposition==='queued'):last.disposition==='cancelled')&&(busy?post.handoffs<=2:post.handoffs===0);

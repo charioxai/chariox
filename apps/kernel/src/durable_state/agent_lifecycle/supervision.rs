@@ -478,7 +478,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
             }
             for mut e in events {
-                if e.state == "pending" && e.kind == "task_cancelled" {
+                if e.state == "pending" && e.kind == "work_cancelled" {
                     continue;
                 }
                 if e.state == "submitting"
@@ -679,7 +679,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             // Admission must not abandon a goal, owned work, or an uncertain receipt. The rows of
             // the later turn itself are its own delivery, not work left behind.
             let unresolved: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') IS NOT ?3 AND (json_extract(payload,'$.state') IN ('blocked','submitting','uncertain') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'task_cancelled')) ELSE 1 END)",
+                "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') IS NOT ?3 AND (json_extract(payload,'$.state') IN ('blocked','submitting','uncertain') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled')) ELSE 1 END)",
                 params![t.room_id, t.agent_id, later_prompt], |r| r.get(0),
             ).map_err(sql)?;
             // A Blocked task is not waiting: its pending prompt and wait are what its ended
@@ -1044,9 +1044,9 @@ pub(super) fn cancel_intent(
         &task.agent_id,
         &task.task_id,
         "owner-cancelled",
-        "task_cancelled",
+        "work_cancelled",
         serde_json::json!({
-            "cancelled_task_id": task.task_id,
+            "cancelled_work_id": task.task_id,
             "reason": task.reason,
             "message": if by_agent {
                 "Another agent cancelled this work and everything it kept open. Keep it cancelled; a message from an agent is new work."

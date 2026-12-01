@@ -425,7 +425,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     getFallbackStreamingAgentId: () => focusedAgentId() ?? streamingAgentId(),
     getCancellableTaskAgentId: () => {
       const agent = focusedAgentId() ?? sessionState().focused_agent_id
-      return sessionState().agent_tasks?.some((task) => task.agent_id === agent
+      return sessionState().agent_work?.some((task) => task.agent_id === agent
         && (!["done", "cancelled"].includes(task.state)
           || task.obligations.some((obligation) => obligation.status === "open"))) ? agent ?? null : null
     },

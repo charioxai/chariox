@@ -97,7 +97,7 @@ async function stop(signal = 'SIGTERM') {
 }
 const state = async room => (await rpc({ GetSessionState: { session_id: room } })).SessionState
 const cards = async room => ((await state(room)).session.active_interactions ?? [])
-const tasks = async room => { const s = await state(room); return s.agent_tasks ?? s.session.agent_tasks ?? [] }
+const tasks = async room => { const s = await state(room); return s.agent_work ?? s.session.agent_work ?? [] }
 const agents = async room => (await state(room)).session.agents ?? []
 // What the person runs: `chariox agent resume [cancel] AGENT` through the CLI's own verb entry.
 function cli(...args) {
@@ -132,7 +132,7 @@ try {
     await start(Number(id.slice(1)) + 1)
     const blocked = await until(async () => (await tasks(room)).find(task => task.agent_id === agent && task.state === 'blocked'), `${id} blocked task`, 220_000).catch(async error => { console.error(JSON.stringify({ tasks: await tasks(room), agent, session: (({ prompt_queue, active_prompts, queued_prompts, agents }) => ({ prompt_queue, active_prompts, queued_prompts, agents: agents?.map(a => ({ id: a.id, state: a.state })) }))((await state(room)).session) })); throw error })
     const open = await cards(room)
-    const noCard = open.every(card => !card.id.startsWith('task-blocked-') && card.title !== 'Agent needs your action')
+    const noCard = open.every(card => !card.id.startsWith('work-blocked-') && card.title !== 'Agent needs your action')
     const unblock = blocked.unblock
     cell(`${id}-row`, noCard && !!unblock?.resume_command && !!unblock?.cancel_command, { reason: blocked.reason, unblock, cards: open.map(card => card.id) })
     const ran = cli('agent', 'resume', ...(verb === 'cancel' ? ['cancel'] : []), `worker-${id.toLowerCase()}`, '--session', room)

@@ -1536,7 +1536,7 @@ async fn call(
     task: &AgentTaskExecution,
     extra: serde_json::Value,
 ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
-    let mut args = serde_json::json!({"task_id": task.task_id, "origin_prompt_id": task.prompt_id});
+    let mut args = serde_json::json!({"work_id": task.task_id, "origin_prompt_id": task.prompt_id});
     args.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
@@ -2024,10 +2024,7 @@ async fn waitprior_mixed_yield_names_the_exact_retry() {
     .await
     .unwrap()
     .payload;
-    assert_eq!(
-        listed["other_tasks"][0]["id"],
-        earlier_watch.registration_id
-    );
+    assert_eq!(listed["other_work"][0]["id"], earlier_watch.registration_id);
     assert_eq!(listed["registrations"][0]["id"], current.registration_id);
 
     let refused = call(
@@ -2167,7 +2164,7 @@ async fn waitprior_adopts_two_retained_watches_and_keeps_one_receipt_each() {
     .await
     .unwrap()
     .payload;
-    assert_eq!(listed["other_tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["other_work"].as_array().unwrap().len(), 2);
     call(
         &f,
         &token,
@@ -2188,7 +2185,7 @@ async fn waitprior_adopts_two_retained_watches_and_keeps_one_receipt_each() {
         assert!(earlier.wait.is_none() && earlier.obligations.is_empty());
         assert_eq!(
             earlier.reason,
-            format!("adopted by task_id {}", task.task_id)
+            format!("adopted by work_id {}", task.task_id)
         );
         assert_eq!(
             f.store().agent_wake(&wake.id).unwrap().unwrap().task_id,
@@ -2274,7 +2271,7 @@ async fn event_tools_cancel_a_timer_and_block_for_the_owner() {
     assert!(
         refusal
             .to_string()
-            .contains(&format!("task_id is `{}`", task.task_id)),
+            .contains(&format!("work_id is `{}`", task.task_id)),
         "the agent needs this turn's task id to correct its call: {refusal}"
     );
     assert_eq!(f.task(&task.task_id).state, ExecutionState::Working);
@@ -3520,7 +3517,7 @@ async fn an_agents_question_is_a_reply_card_and_the_reply_resumes_the_task() {
     let card = session
         .active_interactions()
         .iter()
-        .find(|card| card.id().starts_with("task-blocked-"))
+        .find(|card| card.id().starts_with("work-blocked-"))
         .cloned()
         .expect("the question is a card");
     assert_eq!(card.title(), Some("Question"));
@@ -3596,7 +3593,7 @@ async fn answer_a_question(
     let card = session
         .active_interactions()
         .iter()
-        .find(|card| card.id().starts_with("task-blocked-"))
+        .find(|card| card.id().starts_with("work-blocked-"))
         .cloned()
         .expect("the question is a card");
     let settle = || async {

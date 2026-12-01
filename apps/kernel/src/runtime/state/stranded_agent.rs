@@ -167,7 +167,7 @@ impl KernelRuntimeOwnedState {
             )
         }) {
             return Ok(Some(format!(
-                "its work (task_id {}) is {:?}",
+                "its work (work_id {}) is {:?}",
                 task.task_id, task.state
             )));
         }
@@ -189,7 +189,7 @@ impl KernelRuntimeOwnedState {
             })
             .map(|wake| {
                 format!(
-                    "wake `{}` ({}) of task_id {} is {}",
+                    "wake `{}` ({}) of work_id {} is {}",
                     wake.label, wake.kind, wake.task_id, wake.state
                 )
             }))

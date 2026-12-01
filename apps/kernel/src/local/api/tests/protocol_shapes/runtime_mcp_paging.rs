@@ -9,7 +9,7 @@ fn runtime_mcp_paging_accepts_continuation_arguments() {
     let bytes = include_bytes!("runtime-mcp-paging-1014.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "6fe57561cce583f682506b52b1d064aaae094efd81a4d22d7db52de1b7db182c",
+        "591ce1bafb929f4710c83a6ce98d753f4724b1dc5b13e40b148957c1a2b18b2c",
     );
     let fixture: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

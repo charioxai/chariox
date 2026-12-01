@@ -65,7 +65,7 @@ fn why_unavailable(
     holder: &AgentTaskExecution,
     reg: &Registration,
 ) -> Result<Option<String>, DaemonError> {
-    let watch = format!("`{}` of task_id `{}`", reg.id, holder.task_id);
+    let watch = format!("`{}` of work_id `{}`", reg.id, holder.task_id);
     if !reg.live {
         return Ok(Some(format!(
             "Registration {watch} has ended. Read its outcome in chariox.events.inbox."
@@ -158,7 +158,7 @@ pub(super) fn transfer(
         .map_err(sql)?;
     }
     own.extend(moved);
-    let reason = format!("adopted by task_id {}", task.task_id);
+    let reason = format!("adopted by work_id {}", task.task_id);
     if holder.wait.is_some() {
         settled_waits::close(tx, &mut holder, reason)?;
     } else {

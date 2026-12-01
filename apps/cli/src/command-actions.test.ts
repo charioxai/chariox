@@ -412,8 +412,8 @@ test("parseMcpInstallConfig supports stdio and streamable HTTP MCPs", () => {
 // MP-08 / MP-09 / MP-10 / MP-11 A12: retain sudo and the displayed goal revision.
 test("nested sudo goal controls preserve elevation through the goal submission path", async () => {
   const session = makeSession()
-  session.agent_tasks = [{ task_id: "work", agent_id: "agent-1", state: "blocked", revision: 4,
-    goal: { id: "goal:work" } }] as unknown as NonNullable<RuntimeSession["agent_tasks"]>
+  session.agent_work = [{ task_id: "work", agent_id: "agent-1", state: "blocked", revision: 4,
+    goal: { id: "goal:work" } }] as unknown as NonNullable<RuntimeSession["agent_work"]>
   const submitted: Array<[string, string]> = []
   const handlers = createCommandActionHandlers(makeCommandDeps({
     sessionState: () => session, focusedAgentId: () => "agent-1",

@@ -173,7 +173,7 @@ impl KernelRuntimeState {
         Ok(json!({
             "now_ms": now,
             "wake": wake_entry(&wake),
-            "task": holder.map(|t| wait_row(&t)),
+            "work": holder.map(|t| wait_row(&t)),
         }))
     }
 }

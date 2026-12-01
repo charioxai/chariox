@@ -123,7 +123,7 @@ impl Tree {
     }
 
     fn blocked_card_id(task: &AgentTaskExecution) -> String {
-        format!("task-blocked-{}-{}", task.task_id, task.blocked_revision)
+        format!("work-blocked-{}-{}", task.task_id, task.blocked_revision)
     }
 
     fn blocked_events(&self, agent: &str) -> Vec<InboxEvent> {

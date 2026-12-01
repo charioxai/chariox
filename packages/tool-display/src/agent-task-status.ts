@@ -6,7 +6,7 @@ export type AgentTaskStatus = {
   deadline_ms?: number
   tone: "working" | "idle" | "error"
 }
-export type AgentTaskStatusSession = { agent_tasks?: unknown; agent_wakes?: unknown }
+export type AgentTaskStatusSession = { agent_work?: unknown; agent_wakes?: unknown }
 
 function records(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> =>
@@ -23,7 +23,7 @@ function date(value: unknown): string | null {
     ? new Date(value).toISOString() : null
 }
 export function agentTaskStatus(session: AgentTaskStatusSession | null | undefined, agentId: string): AgentTaskStatus | null {
-  const tasks = records(session?.agent_tasks).filter((task) => task.agent_id === agentId && STATES.has(String(task.state)))
+  const tasks = records(session?.agent_work).filter((task) => task.agent_id === agentId && STATES.has(String(task.state)))
   if (!tasks.length) return null
   const unfinished = tasks.filter((task) => task.state !== "done" && task.state !== "cancelled")
   const task = unfinished.find((task) => task.state === "blocked")

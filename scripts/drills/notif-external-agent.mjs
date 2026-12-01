@@ -281,7 +281,7 @@ sleep 600
   const event = JSON.parse(file("wait-1.out")).events.find(e => e.type === "notification")
   assert.equal(event.value.source_kind, "owner_action")
   assert.equal(event.value.display_name, "Agent needs your action")
-  assert(/^task-blocked-/.test(event.refs.interaction_id), "the decision of a blocked task")
+  assert(/^work-blocked-/.test(event.refs.interaction_id), "the decision of a blocked task")
   assert(event.refs.task_id, "the task")
   assert.equal(JSON.parse(file("wait-1.out")).events.filter(e => e.type === "notification").length, 1, "exactly one notification")
   assert.equal(file("answer.rc").trim(), "0", `the holder answered the decision: ${file("answer.err")}`)

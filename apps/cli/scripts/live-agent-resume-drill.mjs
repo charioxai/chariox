@@ -444,9 +444,9 @@ try {
       const timerPrompt = 'Use chariox.events.timer once to arm a 10 minute timer labelled resume-cancel. Then use chariox.events.yield to wait for it. Keep the task waiting.'
       await sendWithVault(api.submitPromptRequest(room, attachment, cancelAgent, timerPrompt, []))
       await waitFor('parked timer', async () => { s = await snapshot(); return (s.agent_wakes ?? []).some(wake => wake.agent_id === cancelAgent && wake.state === 'scheduled') })
-      await waitFor('parked timer task', async () => { s = await snapshot(); return (s.agent_tasks ?? []).some(task => task.agent_id === cancelAgent && task.state === 'waiting') })
+      await waitFor('parked timer task', async () => { s = await snapshot(); return (s.agent_work ?? []).some(task => task.agent_id === cancelAgent && task.state === 'waiting') })
       s = await snapshot()
-      cancelTask = s.agent_tasks.find(task => task.agent_id === cancelAgent && task.state === 'waiting')
+      cancelTask = s.agent_work.find(task => task.agent_id === cancelAgent && task.state === 'waiting')
       assert.ok(cancelTask, 'parked timer task missing')
       records.cancel_target = {
         session_id: room,
@@ -471,16 +471,16 @@ try {
             s = await snapshot()
             return s.agent_wakes?.some(w => w.id === wake.id && w.state === 'cancelled')
           })
-          const stillWaiting = s.agent_tasks?.some(t => t.task_id === cancelTask.task_id && t.state === 'waiting')
+          const stillWaiting = s.agent_work?.some(t => t.task_id === cancelTask.task_id && t.state === 'waiting')
           assert.ok(stillWaiting, 'timer cancellation should preserve the parked owner task')
 
         }
         else {
-          stopResult = await automation.send('workspace_shell_exec', { command: `stop task ${cancelTask.task_id} ${cancelTask.revision}` })
+          stopResult = await automation.send('workspace_shell_exec', { command: `stop work ${cancelTask.task_id} ${cancelTask.revision}` })
         }
         assert.equal(stopResult.snapshot?.session?.id, room, 'CLI shell command returned a different session')
         if (options['cancel-mode'] !== 'timer')
-          await waitFor('CLI task cancellation', async () => { s = await snapshot(); return s.agent_tasks?.some(t => t.task_id === cancelTask.task_id && t.state === 'cancelled') })
+          await waitFor('CLI task cancellation', async () => { s = await snapshot(); return s.agent_work?.some(t => t.task_id === cancelTask.task_id && t.state === 'cancelled') })
       }
       else {
         const cancel = unwrap(await client.send(api.cancelAgentTaskRequest(room, attachment, cancelTask.task_id, cancelTask.revision)), 'AgentTaskUpdated')

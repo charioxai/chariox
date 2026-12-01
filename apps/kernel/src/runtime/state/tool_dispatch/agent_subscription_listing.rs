@@ -12,7 +12,7 @@ impl KernelRuntimeState {
     ) -> Result<Value, DaemonError> {
         let history = list_page::include_history(args)?;
         let current = list_page::cursor_number(args, "registrations_cursor")?;
-        let others = list_page::cursor_number(args, "other_tasks_cursor")?;
+        let others = list_page::cursor_number(args, "other_work_cursor")?;
         let store = &self.owned.durable_state_store;
         let read = |before, other_tasks| {
             let rows = store.agent_registration_page(
@@ -51,9 +51,9 @@ impl KernelRuntimeState {
             .collect();
         Ok(json!({
             "waits": waits,
-            "task": task_listing_row(task.clone(), history, 16 * 1024),
+            "work": task_listing_row(task.clone(), history, 16 * 1024),
             "registrations": registrations, "next_registrations_cursor": next_registrations_cursor,
-            "other_tasks": other_tasks, "next_other_tasks_cursor": next_other_tasks_cursor,
+            "other_work": other_tasks, "next_other_work_cursor": next_other_tasks_cursor,
         }))
     }
 }

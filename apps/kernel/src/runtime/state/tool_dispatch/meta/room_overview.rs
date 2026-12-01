@@ -45,7 +45,7 @@ impl KernelRuntimeState {
                 "workflows": if include_workflows { session.workflows().to_vec() } else { Vec::new() },
                 "workflow_runs": workflow_runs,
                 "activity": activity,
-                "agent_tasks": tasks,
+                "agent_work": tasks,
                 "pending_interactions": session.active_interactions().iter().filter(|interaction| {
                     !interaction.provider_login_is_human_only()
                         && interaction.agent_id().map_or(agent.owner_user_id() == session.owner_user_id(), |id| visible_ids.contains(id))

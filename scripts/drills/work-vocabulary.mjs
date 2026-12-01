@@ -1,0 +1,182 @@
+// Row 816 (local protocol 1023): agents and people see work, not tasks. Drives a real private kernel and its dev-stub
+// provider: the Room snapshot carries `agent_work`, the agent tools take `work_id` and answer the renamed keys, the shared
+// shell's `session work` and `stop work` reach the kernel, and the cancelled agent reads `work_cancelled`.
+// Usage: node scripts/drills/work-vocabulary.mjs <kernel binary> <expected host> <private state parent> [evidence dir]
+// Run on a dedicated test host with the shared kernel client built.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { hostname } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { bindProviderMcpFixture, PROVIDER_MCP_FIXTURE_MODEL as model } from '../../apps/cli/scripts/lib/provider-mcp-fixture.mjs'
+import { LocalIpcClient } from '../../packages/kernel-client/dist/ipc.js'
+import * as requests from '../../packages/kernel-client/dist/ipc-requests.js'
+import { createDefaultShellContext, parseShellCommand } from '../../packages/kernel-client/dist/shell-core.js'
+import { executeShellCommand } from '../../packages/kernel-client/dist/shell-executor.js'
+
+const [binary, expectedHost, stateParent, evidence] = process.argv.slice(2)
+assert(binary && hostname() === expectedHost, 'usage: work-vocabulary.mjs <binary> <host> <state parent> [evidence dir]')
+assert(stateParent?.startsWith('/root/.chariox/dev/'), 'private lane state required')
+await mkdir(stateParent, { recursive: true, mode: 0o700 })
+const root = await mkdtemp(join(stateParent, 'cell-'))
+const ports = []
+for (let i = 0; i < 5; i++) {
+  const server = createServer()
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  ports.push(server.address().port)
+  await new Promise(resolve => server.close(resolve))
+}
+const env = {
+  PATH: process.env.PATH,
+  HOME: join(root, 'home'),
+  TMPDIR: join(root, 'tmp'),
+  SHELL: '/bin/bash',
+  IS_SANDBOX: '1',
+  CHARIOX_PROVIDER_DEV_STUB: '1',
+  CHARIOX_ROOM_AGENT_TOOLS: '1',
+  CHARIOX_HOME: join(root, 'chariox'),
+  CHARIOX_LOG_DIR: join(root, 'logs'),
+  CHARIOX_SESSION_HISTORY_DIR: join(root, 'history'),
+  CHARIOX_DAEMON_SOCKET: join(root, 'kernel.sock'),
+  CHARIOX_DAEMON_ALIAS: 'private-work-vocabulary',
+  CHARIOX_KERNEL_PORT: String(ports[0]),
+  CHARIOX_MCP_PORT: String(ports[1]),
+  CHARIOX_OPENCODE_PORT: String(ports[2]),
+  CHARIOX_CODEX_PORT: String(ports[3]),
+  CHARIOX_KERNEL_BROWSER_PORT: String(ports[4]),
+}
+const workspace = join(root, 'work')
+for (const path of [env.HOME, env.TMPDIR, env.CHARIOX_HOME, workspace]) await mkdir(path, { mode: 0o700 })
+await writeFile(join(env.CHARIOX_HOME, 'config.toml'), `
+[credential_vault]
+backend = "chariox_encrypted"
+path = "${env.CHARIOX_HOME}/vault.json"
+unlock_policy = "kernel_init"
+[state]
+path = "${env.CHARIOX_HOME}/state.db"
+`, { mode: 0o600 })
+
+const log = await open(join(root, 'kernel.log'), 'w', 0o600)
+const kernel = spawn(binary, [], { env, stdio: ['ignore', log.fd, log.fd] })
+const finished = new Promise((resolve, reject) => { kernel.once('exit', resolve); kernel.once('error', reject) })
+const client = new LocalIpcClient(`ws://127.0.0.1:${ports[0]}/kernel`, { localAuthEnvironment: env, controlRequestRetryDeadlineMs: 1000 })
+const rpc = async request => {
+  const result = await client.send(request)
+  assert(!result.Error, result.Error?.message)
+  return result
+}
+async function until(probe, reason, ms = 30_000) {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    assert(kernel.exitCode === null && kernel.signalCode === null, 'private kernel exited')
+    const result = await probe()
+    if (result) return result
+    await delay(200)
+  }
+  throw Error(`Timed out waiting for ${reason}`)
+}
+const transcript = []
+const shell = async (context, line) => {
+  const result = await executeShellCommand(parseShellCommand(line), context, { client })
+  transcript.push(`$ ${line}\n${result.message}\n`)
+  return result
+}
+
+try {
+  await until(() => rpc({ RelayStatus: null }).then(r => r.RelayStatus, () => null), 'kernel')
+  const { session, agent } = (await rpc({
+    CreateSession: {
+      workspace_id: workspace, worktree_id: workspace, alias: 'work-vocabulary',
+      agent_defaults: { provider: 'dev-stub', model, account_profile: 'default', permission_level: 'yolo' },
+    },
+  })).SessionCreated
+  const room = session.id
+  const attachment = (await rpc({
+    AttachToSession: { session_id: room, client_id: 'work-owner', capability_level: 'FullTerminal' },
+  })).SessionAttached.attachment.id
+  const launch = await rpc(requests.launchProviderRunsRequest([{
+    sessionId: room, provider: 'dev-stub', accountProfile: 'default', model, effort: 'low',
+    agentId: agent.id, native: { nativeTui: true },
+  }], 1))
+  const id = launch.ProviderRunsLaunchAccepted.provider_runs[0].provider_run.id
+  const run = await until(async () => {
+    const result = Object.values(await rpc(requests.getProviderRunRequest(id)))[0]
+    const r = result.provider_run ?? result
+    if (r.state === 'Running') return r
+  }, 'dev-stub provider')
+  const { fixtureMcp } = bindProviderMcpFixture(run, {
+    client: { send: rpc, subscribeToKernelEvents: (...a) => client.subscribeToKernelEvents(...a), onKernelEvent: client.onKernelEvent.bind(client) },
+    requests, sessionId: room, attachmentId: attachment,
+  })
+  const working = async () => {
+    const state = (await rpc({ GetSessionState: { session_id: room } })).SessionState
+    const snapshot = state.session ?? state
+    assert.equal(snapshot.agent_tasks, undefined, 'the Room snapshot has no agent_tasks')
+    return (snapshot.agent_work ?? []).find(t => t.agent_id === agent.id && t.state === 'working')
+  }
+  await rpc(requests.submitPromptRequest(room, attachment, agent.id, 'Keep this fixture turn open.', []))
+  const work = await until(working, 'working agent_work entry')
+  console.log(`W1 PASS: the Room snapshot lists the agent's work as agent_work (${work.task_id}).`)
+
+  const call = async (name, args) => {
+    const response = await fixtureMcp.call('tools/call', { name, arguments: args }, { rawEnvelope: true, timeoutMs: 40_000 })
+    const error = response.error?.message ?? (response.result?.isError ? response.result.content.find(b => b.type === 'text')?.text : null)
+    return error ? { error } : { page: JSON.parse(response.result.content.find(b => b.type === 'text').text) }
+  }
+  const turn = { work_id: work.task_id, origin_prompt_id: work.prompt_id }
+  const roster = await call('chariox.list_session_agents', {})
+  assert(!roster.error, roster.error)
+  assert(Array.isArray(roster.page.agent_work) && 'next_work_cursor' in roster.page && !('agent_tasks' in roster.page))
+  const one = await call('chariox.list_session_agents', { work_id: work.task_id })
+  assert.equal(one.page?.work_id, work.task_id, one.error)
+  const listed = await call('chariox.events.subscriptions', turn)
+  assert(!listed.error, listed.error)
+  assert('work' in listed.page && Array.isArray(listed.page.other_work) && 'next_other_work_cursor' in listed.page)
+  assert(!('task' in listed.page) && !('other_tasks' in listed.page))
+  const old = await call('chariox.events.subscriptions', { task_id: work.task_id, origin_prompt_id: work.prompt_id })
+  assert.match(old.error ?? '', /`work_id`/, 'the old task_id argument is refused and names work_id')
+  console.log('W2 PASS: agent tools take work_id and answer agent_work, next_work_cursor, work and other_work; task_id is refused.')
+
+  const context = { ...createDefaultShellContext({ workspace, worktree: workspace }), sessionId: room, attachmentId: attachment, agentId: agent.id }
+  const revision = (await working())?.revision ?? work.revision
+  const stopped = await shell(context, `stop work ${work.task_id} ${revision}`)
+  assert.equal(stopped.ok, true, stopped.message)
+  assert.equal(stopped.message, `cancelled work ${work.task_id}`)
+  const listedWork = await shell(context, 'session work')
+  assert.equal(listedWork.ok, true, listedWork.message)
+  assert(JSON.parse(listedWork.message).tasks.some(t => t.task_id === work.task_id && t.state === 'cancelled'))
+  const oldWords = await shell(context, 'session tasks')
+  assert.equal(oldWords.ok, false)
+  const oldStop = await shell(context, `stop task ${work.task_id} ${revision}`)
+  assert.equal(oldStop.ok, false)
+  console.log('W3 PASS: the shared shell stops work with `stop work` and lists it with `session work`; the task words are refused.')
+
+  await rpc(requests.submitPromptRequest(room, attachment, agent.id, 'Keep this second fixture turn open.', []))
+  const next = await until(async () => { const w = await working(); return w && w.task_id !== work.task_id && w }, 'second working entry')
+  const inbox = await call('chariox.events.inbox', { work_id: next.task_id, origin_prompt_id: next.prompt_id, after: 0 })
+  assert(!inbox.error, inbox.error)
+  const notice = inbox.page.events.find(e => e.kind === 'work_cancelled')
+  assert(notice, `a work_cancelled notice reaches the agent: ${JSON.stringify(inbox.page.events.map(e => e.kind))}`)
+  assert.equal(notice.payload.cancelled_work_id, work.task_id)
+  assert(!inbox.page.events.some(e => e.kind === 'task_cancelled'))
+  console.log('W4 PASS: the cancelled agent reads a work_cancelled notice naming cancelled_work_id.')
+  if (evidence) {
+    await mkdir(evidence, { recursive: true })
+    await writeFile(join(evidence, 'cli-session-work-stop-work.txt'), transcript.join('\n'))
+  }
+} finally {
+  try {
+    await client.close()
+  } finally {
+    if (kernel.pid > 1 && kernel.exitCode === null && kernel.signalCode === null) {
+      kernel.kill('SIGTERM')
+      await Promise.race([finished, delay(5_000)])
+      if (kernel.exitCode === null && kernel.signalCode === null) kernel.kill('SIGKILL')
+    }
+    await finished
+    await log.close()
+    await rm(root, { recursive: true, force: true })
+  }
+}

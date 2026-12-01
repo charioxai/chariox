@@ -1233,7 +1233,7 @@ and Deny only), because a grant would sit on the worker, out of the parent's rea
 
 
 Local protocol 452 projects independent
-`agent_tasks` in the shared session snapshot. The kernel owns their SQLite
+`agent_work` in the shared session snapshot. The kernel owns their SQLite
 ledger, attributed inbox, obligations and exact provider acceptance receipts.
 Task prompt IDs stay stable through admission, queueing, promotion and replay;
 provider-native settlement must reconcile the same task. New user work cannot
@@ -1376,14 +1376,14 @@ recipient handles the request in another task, the sender receives a
 messages do not settle requested replies or create courtesy feedback loops.
 
 A blocked task is status, not a card (Local 1015, the Landing 14 union). The projected task in
-`RuntimeSession.agent_tasks` carries `unblock {steps, resume_command, cancel_command}` (never stored; set only
+`RuntimeSession.agent_work` carries `unblock {steps, resume_command, cancel_command}` (never stored; set only
 while the task is `blocked`, for a task the owner settles by command): what unblocks it, `agent resume <agent>` and
 `agent resume cancel <agent>`. The agent's row shows blocked, the reason and these words. A helper's parent is told
 once, with an urgent `child_blocked` inbox event
 `{child_agent_id, child_alias, task_id, reason, unblock, resume_command, cancel_command, needs_answer: false}`;
 a root agent has no one to tell. The person (`chariox agent resume [cancel] <agent>`, `UpdateAgentConfig.usage_limit`)
 and the agents above the blocked agent resume (`agent resume <agent>`) or cancel (`agent resume cancel <agent>`)
-it: the same authority that answered the retired **Agent needs your action** decision (`task-blocked-…`), which is
+it: the same authority that answered the retired **Agent needs your action** decision (`work-blocked-…`), which is
 no longer raised, and an older one is withdrawn. A card is raised only for what no command can give: the
 agent's own question (below), a secret, a login, a payment or a consent each have their own kind of card.
 A block the agent raises
@@ -1404,7 +1404,7 @@ task; an older independent wait still receives its source completion or deadline
 wake. Historical task ordering is not an agent stop disposition.
 The agent's **Question** decision is the one kernel-operation decision that is not terminal-only: an external access holder, or an owner's agent driving the Room through reach, answers it with `RespondToInteraction`, and its outside event carries the question instead of a pointer. Every other kernel-operation decision stays terminal-only.
 Legacy `/agent task` commands still address Meta tasks;
-they are not selectors for regular `agent_tasks`. Process/timer watcher sources
+they are not selectors for regular `agent_work`. Process/timer watcher sources
 belong to PR3 and leased delivery reconciliation to PR10; unsupported leased
 paths fail visibly instead of fabricating acceptance.
 
@@ -1416,7 +1416,7 @@ The interval defaults to 10 minutes and accepts 1–60. `/sudo /goal` uses the
 existing fresh elevation interaction; goal and elevation duration remain
 independent. Delegates inherit neither goal mode nor elevation.
 
-`agent_tasks[].goal` has schema version 1 and binds its immutable goal/task ID
+`agent_work[].goal` has schema version 1 and binds its immutable goal/task ID
 to owner, room, agent and original prompt. It persists the protected objective,
 objective revision, elapsed active/wait time, interval/next due, continuation
 sequence, evaluation intent/result, check count and verified final answer/evidence.
@@ -6258,7 +6258,7 @@ The kernel keeps one durable task per provider turn and one durable wake per
 kernel-owned wake source (`kind` names the driver, for example `timer`). Both are
 additive; no client minimum is raised, and an old client simply ignores them.
 
-- `RuntimeSession.agent_tasks` is the session's `AgentTaskExecution` list: every
+- `RuntimeSession.agent_work` is the session's `AgentTaskExecution` list: every
   unfinished task plus the 32 most recent finished ones. A task has a `state`
   (`working`, `waiting`, `blocked`, `done`, `cancelled`), its open `obligations`,
   its `wait` (registration ids and finite `deadline_ms`), a monotonic `revision`
@@ -7491,7 +7491,7 @@ The wire changes are small:
 - The kernel sends the same name to the connected service with an agent's `acquire` (`requested_by`; the kernel
   fills it from its own record of the caller, a request cannot carry it), so the service lists the machine under it.
 - The event requests and `RespondToInteraction` are room-level for a reach caller; an event request with a `kernel`
-  is refused (`events_local_only`). The "Agent needs your action" decision (`task-blocked-…`) is answerable by a
+  is refused (`events_local_only`). The "Agent needs your action" decision (`work-blocked-…`) is answerable by a
   holder or reach driver, and its outside event carries `question`.
 - `CreateSession` is room-level for the owner's agents on every kernel. A guest's agent never reaches.
 
@@ -7797,7 +7797,7 @@ a wake (a timer, a watched process, any driver source) or the follow of another
 agent, named by the id `liveness.waiting_events[].cancel_wake_id` carries. It
 preserves the task and uses the normal source cancellation receipt to inform the
 agent; a watched process settles on its physical exit. The shared shell exposes
-these controls as `stop task <task-id> <revision>` and `stop timer <wake-id>`;
+these controls as `stop work <work-id> <revision>` and `stop timer <wake-id>`;
 bare `stop` keeps its active-turn or focused-task behavior.
 
 An unconditional, targetless `CancelActivePrompt` still stops an active turn;

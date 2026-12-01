@@ -311,7 +311,7 @@ async fn older_wait_after_newer_cancellation(deadline: bool) {
         .agent_inbox(session.id(), agent.id(), 0)
         .unwrap()
         .into_iter()
-        .partition(|event| event.kind == "task_cancelled");
+        .partition(|event| event.kind == "work_cancelled");
     // The owner's cancellation is context for the next turn, never a turn itself.
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].state, "pending");

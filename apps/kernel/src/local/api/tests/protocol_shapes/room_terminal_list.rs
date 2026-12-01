@@ -8,7 +8,7 @@ fn room_terminal_list_unavailable_snapshot_and_hash() {
     let bytes = include_bytes!("room-terminal-list-unavailable-1016.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "78552d31a082dba9154c7dde8207e2e7697fe89acb6956e8c7f9ca9c9fa79404"
+        "4c01f38e2ba37973cc0054171d22c54a5d84e426f29685775ad02253c6d9a50e"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

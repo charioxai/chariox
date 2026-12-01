@@ -15,7 +15,7 @@ use crate::session::{
 /// A deadline at or past this is open-ended and shows no countdown.
 const OPEN_ENDED_MS: u64 = 253_370_764_800_000;
 /// A blocked task's own decision card; the card shows it, so no Blocked stripe does.
-const BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
+const BLOCKED_TASK_DECISION_PREFIX: &str = "work-blocked-";
 
 pub(crate) fn stripes(
     session: &RuntimeSession,

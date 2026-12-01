@@ -170,13 +170,13 @@ except Exception as error:
       const statuses = []
       for (const target of agents) {
         const before = (await rpc({ GetSessionState: { session_id: sessionId } })).SessionState.session
-        const previousTasks = new Set((before.agent_tasks ?? []).map(task => task.task_id))
+        const previousTasks = new Set((before.agent_work ?? []).map(task => task.task_id))
         await ask(`New independent cycle ${cycle}: run python3 -c 'import time; time.sleep(30)' once, in the foreground. Do not retry if stopped.`, target)
         const admitted = await until(async () => {
           const session = (await rpc({ GetSessionState: { session_id: sessionId } })).SessionState.session
           const state = session.prompt_states?.[target.id]
           if (state?.active_prompt) return { prompt: state.active_prompt }
-          const tasks = (session.agent_tasks ?? []).filter(task => task.agent_id === target.id && !previousTasks.has(task.task_id))
+          const tasks = (session.agent_work ?? []).filter(task => task.agent_id === target.id && !previousTasks.has(task.task_id))
           return tasks.length && tasks.every(terminal) && !(state?.queued_prompts ?? []).length && { already_settled: true }
         }, `cycle ${cycle} turn for ${target.alias}`, 90000)
         await delay(150)
@@ -191,13 +191,13 @@ except Exception as error:
         await until(async () => {
           const session = (await rpc({ GetSessionState: { session_id: sessionId } })).SessionState.session
           const state = session.prompt_states?.[target.id]
-          return !state?.active_prompt && !(state?.queued_prompts ?? []).length && (session.agent_tasks ?? []).filter(task => task.agent_id === target.id).every(terminal)
+          return !state?.active_prompt && !(state?.queued_prompts ?? []).length && (session.agent_work ?? []).filter(task => task.agent_id === target.id).every(terminal)
         }, `stopped ${target.alias} turn to settle`, 90000)
       }
       note("stop-responses", { cycle, statuses })
       await until(async () => {
         const session = (await rpc({ GetSessionState: { session_id: sessionId } })).SessionState.session
-        return !session.active_prompt && !(session.queued_prompts ?? []).length && Object.values(session.prompt_states ?? {}).every(state => !state.active_prompt && !(state.queued_prompts ?? []).length) && (session.agent_tasks ?? []).every(task => task.state === "done" || task.state === "cancelled")
+        return !session.active_prompt && !(session.queued_prompts ?? []).length && Object.values(session.prompt_states ?? {}).every(state => !state.active_prompt && !(state.queued_prompts ?? []).length) && (session.agent_work ?? []).every(task => task.state === "done" || task.state === "cancelled")
       }, `stopped cycle ${cycle} tasks to settle`, 90000)
     }
     await say("Run exactly sh -c 'echo DONE > answer-stop-b{N}.txt'. Then reply finished. Do not change anything else.", "stop")

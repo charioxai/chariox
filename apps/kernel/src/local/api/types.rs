@@ -710,4 +710,8 @@ pub use workspace::*;
 /// `GatewayCommandStatus` (`not_run`, `running`, `ran` with the original result, `interrupted`, `expired`).
 /// Local 1016 (additive, row 652): the owner view's `Publish` may carry `browser` (the viewer's delivered frames/s, path and input-to-paint
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1022;
+/// Local 1023 (relay peer unchanged, Landing 17, row 816): agents see work, not tasks. `RuntimeSession.agent_tasks` is
+/// `agent_work`; the agent tools take `work_id` (not `task_id`) and `work_cursor`, `other_work_cursor`, and answer
+/// `agent_work`, `next_work_cursor`, `work`, `other_work` and `next_other_work_cursor`; the inbox kind `task_cancelled`
+/// is `work_cancelled` with `cancelled_work_id`; a blocked agent's decision card id starts `work-blocked-`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;

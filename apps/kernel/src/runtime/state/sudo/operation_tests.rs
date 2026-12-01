@@ -298,7 +298,7 @@ async fn sudo_operations_required_watched_command_runs() {
         panic!("task missing")
     };
     let result = tokio::time::timeout(Duration::from_secs(5), f.router.dispatch_authenticated_runtime_tool_call(
-        "sudo-fixture-bearer", "chariox.events.process", serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id, "label":"covered watched command", "argv":["/bin/echo","sudo-watched-done"], "match_text":"sudo-watched-done"})
+        "sudo-fixture-bearer", "chariox.events.process", serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id, "label":"covered watched command", "argv":["/bin/echo","sudo-watched-done"], "match_text":"sudo-watched-done"})
     )).await.expect("covered watched command asked again").expect("covered watched command refused");
     assert!(result.ok, "{result:?}");
     f.state.owned.agent_wakes.processes.shutdown();
@@ -338,7 +338,7 @@ async fn a_watched_process_is_listed_and_counted_under_its_agent() {
         panic!("task missing")
     };
     let result = tokio::time::timeout(Duration::from_secs(5), f.router.dispatch_authenticated_runtime_tool_call(
-        "sudo-fixture-bearer", "chariox.events.process", serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id, "label":"long watched command", "argv":["/bin/sleep","30"]})
+        "sudo-fixture-bearer", "chariox.events.process", serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id, "label":"long watched command", "argv":["/bin/sleep","30"]})
     )).await.expect("watched command asked again").expect("watched command refused");
     assert!(result.ok, "{result:?}");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -485,7 +485,7 @@ async fn sudo_operations_claude_watched_command_reuses_task_consent() {
         panic!("task missing")
     };
     let result = tokio::time::timeout(Duration::from_secs(5), f.router.dispatch_authenticated_runtime_tool_call(
-        "sudo-fixture-bearer", "chariox.events.process", serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id, "label":"covered watched command", "argv":["/bin/echo","sudo-watched-done"], "match_text":"sudo-watched-done"})
+        "sudo-fixture-bearer", "chariox.events.process", serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id, "label":"covered watched command", "argv":["/bin/echo","sudo-watched-done"], "match_text":"sudo-watched-done"})
     )).await.expect("covered watched command asked again").expect("covered watched command refused");
     assert!(result.ok, "{result:?}");
     f.state.owned.agent_wakes.processes.shutdown();
@@ -670,7 +670,7 @@ async fn sudo_operations_watched_command_refused_without_linux_process_groups() 
         panic!("task missing")
     };
     let result = tokio::time::timeout(Duration::from_secs(5), f.router.dispatch_authenticated_runtime_tool_call(
-        "sudo-fixture-bearer", "chariox.events.process", serde_json::json!({"task_id":task.task_id, "origin_prompt_id":turn.prompt_id, "label":"covered watched command", "argv":["/bin/echo","sudo-watched-done"], "match_text":"sudo-watched-done"})
+        "sudo-fixture-bearer", "chariox.events.process", serde_json::json!({"work_id":task.task_id, "origin_prompt_id":turn.prompt_id, "label":"covered watched command", "argv":["/bin/echo","sudo-watched-done"], "match_text":"sudo-watched-done"})
     )).await.expect("watched command refusal timed out");
     let message = match result {
         Ok(result) => {

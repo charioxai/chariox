@@ -355,7 +355,7 @@ pub(super) fn adopt(
     }
     if terminal(&wake) || wake.state == "cancelling" {
         return Err(error(format!(
-            "Registration `{}` of task_id `{}` is ending. Read its outcome in chariox.events.inbox and retry with any remaining live registrations.",
+            "Registration `{}` of work_id `{}` is ending. Read its outcome in chariox.events.inbox and retry with any remaining live registrations.",
             registration.id, holder.task_id,
         )));
     }

@@ -247,7 +247,7 @@ fn parse_request(args: &serde_json::Value) -> Result<RunJobRequest, DaemonError>
     let object = arguments
         .as_object_mut()
         .ok_or_else(|| ledger::error("job arguments must be an object"))?;
-    object.remove("task_id");
+    object.remove("work_id");
     object.remove("origin_prompt_id");
     serde_json::from_value(arguments)
         .map_err(|error| ledger::error(format!("Invalid job request: {error}")))

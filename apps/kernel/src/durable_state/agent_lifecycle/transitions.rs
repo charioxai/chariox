@@ -636,7 +636,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             let mut t = load(tx, &task)?;
             if t.prompt_id != prompt {
                 return Err(error(
-                    "stale blocked intent: use this turn's task_id and origin_prompt_id",
+                    "stale blocked intent: use this turn's work_id and origin_prompt_id",
                 ));
             }
             if !matches!(t.state, ExecutionState::Working | ExecutionState::Blocked) {

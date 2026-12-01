@@ -129,7 +129,7 @@ impl KernelRuntimeOwnedState {
         let mut text = super::agent_task_projection::task_correction_text(task);
         let steps = self.task_settle_steps(task)?;
         if !steps.is_empty() {
-            text.push_str(&format!(" Settle each by these exact calls: {}. Use this turn's task_id and origin_prompt_id for every events call.", steps.join("; ")));
+            text.push_str(&format!(" Settle each by these exact calls: {}. Use this turn's work_id and origin_prompt_id for every events call.", steps.join("; ")));
         }
         Ok(text)
     }

@@ -71,7 +71,7 @@ On the reply wake, or when the reply already completed:
       const requested = [d.a, d.b].some(kernel => readInbox(kernel).some(r => r.reply_requested && r.source_id === room.agent))
       if (idle && !continuedReply && batch.length === 3 && batch.every(r => r.state === "handled") && !requested) {
         continuedReply = true
-        const continuation = common + `The first inbox phase is complete: your preceding turn read and acknowledged the three completions. Continue the independent report/reply phase now. Use this turn's current task_id and origin_prompt_id. If report.json is not written, first preserve the exact three event objects and ack result from your previous accepted inbox tool result in ${reportPath}; do not reread handled completions. Continue these remaining original steps:\n` + brief.slice(brief.indexOf("5. Unsubscribe"))
+        const continuation = common + `The first inbox phase is complete: your preceding turn read and acknowledged the three completions. Continue the independent report/reply phase now. Use this turn's current work_id and origin_prompt_id. If report.json is not written, first preserve the exact three event objects and ack result from your previous accepted inbox tool result in ${reportPath}; do not reread handled completions. Continue these remaining original steps:\n` + brief.slice(brief.indexOf("5. Unsubscribe"))
         save("reply-phase-prompt.json", { reason: "batch handled; initialize independent requested-reply phase", prompt: continuation })
         await d.submit(continuation)
         record("reply-phase-started", { entry: d.tui ? "TUI prompt handler" : "local IPC" })
