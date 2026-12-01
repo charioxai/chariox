@@ -6577,8 +6577,11 @@ mod lost_worker_run {
                 .into_iter()
                 .find(|task| task.prompt_id == fixture.dispatch.prompt_id)
                 .filter(|task| task.state == ExecutionState::Cancelled);
-            if active.as_ref().map(|prompt| prompt.id()) == Some(successor_prompt_id.as_str())
-                && ended.is_some()
+            if active.as_ref().is_some_and(|prompt| {
+                prompt.id() == successor_prompt_id
+                    && prompt.durable_delivery_phase()
+                        == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+            }) && ended.is_some()
             {
                 assert!(
                     !session
@@ -6586,6 +6589,11 @@ mod lost_worker_run {
                         .iter()
                         .any(|i| i.id().starts_with("task-blocked-")),
                     "a lost turn ends without an owner card"
+                );
+                assert_ne!(
+                    owned.agent_store.get_agent(&fixture.agent_id).unwrap().state(),
+                    crate::agent::AgentState::Error,
+                    "the worker took the successor, so the lost turn no longer holds the agent in Error"
                 );
                 break;
             }

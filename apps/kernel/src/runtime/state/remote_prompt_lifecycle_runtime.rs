@@ -1154,6 +1154,11 @@ impl KernelRuntimeState {
                     target_agent_id,
                     Some(provider_run_id.clone()),
                 )?;
+            // As on an ordinary acknowledgement: the worker took the successor, so the failed
+            // turn no longer holds the agent in Error.
+            owned
+                .agent_store
+                .clear_local_prompt_error(target_agent_id)?;
             owned.mark_active_prompt_delivery(
                 session_id,
                 target_agent_id,
