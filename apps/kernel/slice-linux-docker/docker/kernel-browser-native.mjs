@@ -149,11 +149,17 @@ export class LinuxCapture {
     return true;
    }
    hold.before=raw.signature;hold.beforeAt=raw.captured_ms;
-   hold.recheck=setTimeout(()=>{if(this.paintHold===hold)this.wake(true);},20);hold.recheck.unref?.();
+   hold.recheck=setTimeout(()=>{if(this.paintHold===hold)this.wake(true);},10);hold.recheck.unref?.();
    return false;
   }
   if(oneColour(raw.pixels))return false;
-  if(raw.signature===hold.before&&raw.captured_ms-hold.beforeAt<20)return false;
+  // Never publish the pre-paint old page early on an unchanged signature: keep rechecking until
+  // Chrome actually paints new pixels, firstContentfulPaint arrives, or PAINT_HOLD_MS bounds it.
+  if(raw.signature===hold.before){
+   clearTimeout(hold.recheck);
+   hold.recheck=setTimeout(()=>{if(this.paintHold===hold)this.wake(true);},10);hold.recheck.unref?.();
+   return false;
+  }
   clearTimeout(hold.timer);clearTimeout(hold.recheck);this.paintHold=null;this.paintedAt=raw.captured_ms;
   this.timing('native_paint_hold_end pixels',performance.timeOrigin+performance.now());
   return true;
@@ -162,7 +168,7 @@ export class LinuxCapture {
  park(parked){
   parked=Boolean(parked);
   if(parked===Boolean(this.parked)||!this.valid()||!this.child||this.child.stdin.destroyed)return;
-  this.parked=parked;this.control({pause:parked},true);
+  this.parked=parked;if(parked)this.lastPublishedSample=null;this.control({pause:parked},true);
  }
  async start(){
   if(!this.valid()||!Number.isSafeInteger(this.pid)||this.pid<=1)throw Error('MD-DISPLAY: native surface not owned');
