@@ -28,8 +28,8 @@ impl Drop for ProviderExitGroup {
     }
 }
 
-/// A provider process launched in its own session leads its own group: `leader`
-/// and its birth `start` name that group for as long as the leader is unreaped.
+/// A provider process launched in its own session leads it: `leader` and its
+/// birth `start` name that session for as long as the leader is unreaped.
 pub(crate) fn record(leader: u32, start: String) -> ProviderExitGroup {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -40,9 +40,11 @@ pub(crate) fn record(leader: u32, start: String) -> ProviderExitGroup {
     ProviderExitGroup(id)
 }
 
-/// Kills every recorded group that still has exactly the members its leader's
-/// session launched (never group 0 or 1, nor a reused or foreign one), and returns
-/// how many were signalled. Only for the deadline exit: it does not wait or reap.
+/// Kills every process each recorded leader's session still owns: its group,
+/// other groups of the session (a terminal's foreground job) and their
+/// descendants, each by its witnessed birth (never PID 0 or 1, nor a reused or
+/// foreign process). Returns how many sessions were ended. Only for the
+/// deadline exit: it does not wait or reap.
 pub(crate) fn end_all() -> usize {
     let leaders: Vec<_> = records()
         .lock()
@@ -53,10 +55,9 @@ pub(crate) fn end_all() -> usize {
     leaders
         .into_iter()
         .filter(|(leader, start)| {
-            ProcessWitness::session_leader(*leader, start.clone())
-                .into_signals()
-                .kill_group()
-                .unwrap_or(false)
+            let mut signals = ProcessWitness::session_leader(*leader, start.clone()).into_signals();
+            // A member that cannot be inspected must not keep the rest frozen.
+            signals.kill_owned_processes().is_ok() || signals.kill_group().unwrap_or(false)
         })
         .count()
 }
