@@ -38,14 +38,20 @@ step() {
   df -h /
   free -h
 } >"$evidence/source-and-resources.txt"
+apps_root=${CHARIOX_APPS_ROOT:-$(cd "$oss_root/.." && pwd)}
+excalidraw_dir="$apps_root/chariox-app-excalidraw"
+univer_dir="$apps_root/chariox-app-univer"
+for dir in "$excalidraw_dir" "$univer_dir"; do
+  if [[ ! -d "$dir" ]]; then echo "Missing standalone App checkout: $dir (set CHARIOX_APPS_ROOT)" >&2; exit 2; fi
+done
 cd "$oss_root"
-step install-excalidraw corepack pnpm --dir examples/apps/excalidraw install --ignore-workspace --frozen-lockfile --ignore-scripts
-step install-univer corepack pnpm --dir examples/apps/univer install --ignore-workspace --frozen-lockfile --ignore-scripts --config.auto-install-peers=false
+step install-excalidraw corepack pnpm --dir "$excalidraw_dir" install --ignore-workspace --frozen-lockfile --ignore-scripts
+step install-univer corepack pnpm --dir "$univer_dir" install --ignore-workspace --frozen-lockfile --ignore-scripts --config.auto-install-peers=false
 step verifier node --test --test-concurrency=1 packages/app-view-host/test/*.test.mjs
 # The installs skip lifecycle scripts, but the Univer licence inventory hashes esbuild with its native binary in place.
-step install-univer-esbuild sh -c 'cd examples/apps/univer && node "$(node -p "require.resolve(\"esbuild/install.js\")")"'
-step build-excalidraw node examples/apps/excalidraw/scripts/build-view.mjs "$scratch/builds/excalidraw" --client-view
-step build-univer node examples/apps/univer/scripts/build-view.mjs "$scratch/builds/univer" --client-view
+step install-univer-esbuild sh -c 'cd "$1" && node "$(node -p "require.resolve(\"esbuild/install.js\")")"' _ "$univer_dir"
+step build-excalidraw node "$excalidraw_dir/scripts/build-view.mjs" "$scratch/builds/excalidraw" --client-view
+step build-univer node "$univer_dir/scripts/build-view.mjs" "$scratch/builds/univer" --client-view
 cd "$cloud_root"
 step install-cloud corepack pnpm install --frozen-lockfile --ignore-scripts
 step check-shared-host node apps/web/scripts/sync-app-view-host.mjs --check

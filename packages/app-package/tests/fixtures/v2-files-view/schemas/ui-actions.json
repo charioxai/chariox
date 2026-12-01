@@ -1,0 +1,14 @@
+{
+  "uiActions": [
+    {
+      "name": "read_item",
+      "description": "Read fixture item.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "effect": "read"
+    }
+  ]
+}

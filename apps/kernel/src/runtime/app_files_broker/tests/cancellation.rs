@@ -69,12 +69,17 @@ fn cancelled_queued_file_keeps_admission_until_writer_drains_and_never_publishes
     });
 }
 
-// Exercise the App's actual cleanup against a real prepared broker replacement.
+// Exercise export staging directory cleanup against a real prepared broker replacement.
 mod export_cleanup {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/apps/excalidraw/backend/src/export_cleanup.rs"
-    ));
+    use std::{io, path::Path};
+
+    pub fn remove(path: &Path) -> io::Result<()> {
+        // This directory belongs to one export. A cancelled broker replacement may
+        // still pin a temporary file inside it while the durable writer drains.
+        // Unlink that entry too: publication requires the prepared inode to remain
+        // at its original name, and removing the parent prevents later creation.
+        std::fs::remove_dir_all(path.parent().expect("reserved export directory"))
+    }
 }
 
 #[test]

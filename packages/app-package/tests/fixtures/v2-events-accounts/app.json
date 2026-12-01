@@ -1,0 +1,75 @@
+{
+  "schema": "chariox.app.v2",
+  "appId": "com.example.events-accounts",
+  "version": "1.0.0",
+  "displayName": "Events Accounts Fixture",
+  "icon": "ui/icon.svg",
+  "publisher": {
+    "id": "com.example",
+    "keyId": "developer-1",
+    "name": "Developer"
+  },
+  "appContractVersion": 2,
+  "resourcePolicy": "chariox.app.resources.v1",
+  "world": "chariox:app/app@1.1.0",
+  "requiredFeatures": [
+    "wasm-component",
+    "ui-actions",
+    "directed-events",
+    "credentialed-http",
+    "event-routing",
+    "workspace"
+  ],
+  "runtime": {
+    "engine": "wasm",
+    "component": "runtime/app.wasm"
+  },
+  "build": {
+    "language": "typescript",
+    "toolchain": "node-lts",
+    "sdkVersion": "0.1.0"
+  },
+  "ui": {
+    "entry": "ui/index.html"
+  },
+  "tools": "schemas/tools.json",
+  "events": "schemas/events.json",
+  "uiActions": "schemas/ui-actions.json",
+  "idempotentTools": [
+    "list_items"
+  ],
+  "capabilities": {
+    "network": [
+      {
+        "origin": "https://api.github.com",
+        "methods": [
+          "GET",
+          "POST"
+        ],
+        "credential": "service",
+        "routes": [
+          {
+            "method": "GET",
+            "path": "/items",
+            "safety": "read"
+          },
+          {
+            "method": "POST",
+            "path": "/items",
+            "safety": "write"
+          }
+        ]
+      }
+    ],
+    "eventRouting": {
+      "generator": "dev.example.service",
+      "incoming": [
+        "item_updated"
+      ],
+      "maxRoutes": 20
+    },
+    "workspace": {
+      "credential": "service"
+    }
+  }
+}

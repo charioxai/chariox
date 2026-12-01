@@ -1,0 +1,14 @@
+{
+  "uiActions": [
+    {
+      "name": "list_items",
+      "description": "List service items.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "effect": "read"
+    }
+  ]
+}
