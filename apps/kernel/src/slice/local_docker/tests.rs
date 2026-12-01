@@ -1828,6 +1828,9 @@ elif args and args[0] == 'inspect' and not any(flag in args for flag in ['-f','-
                  'FinishedAt':'2026-09-30T00:02:00Z'}}]))
 elif args and args[0] == 'exec' and any('profileProcessCount' in arg for arg in args):
     print(json.dumps({'disposition':'clear','profileProcessCount':0}))
+elif args and args[0] == 'exec' and args[-2:] == ['id','-u']:
+    # The slice user's id, read before its cgroup is handed to it.
+    print('1001')
 elif args == ['system','dial-stdio']:
     # Docker keeps its HTTP input open while waiting for the reply.
     while True:
