@@ -89,7 +89,7 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       const ports = await Promise.all([freePort(), freePort(), freePort(), freePort()])
       const localEnv = { ...env, ...cloudEnv, ...kernelEnvironment, HOME: join(dir,"home"), TMPDIR: join(dir,"tmp"), XDG_CONFIG_HOME: join(dir,"config"), XDG_CACHE_HOME: join(dir,"cache"), XDG_STATE_HOME: join(dir,"state"), CHARIOX_HOME: join(dir,"chariox"), CHARIOX_LOG_DIR: join(dir,"logs"), CHARIOX_SESSION_HISTORY_DIR: join(dir,"history"), CHARIOX_DAEMON_SOCKET: `/var/tmp/aod2/ao-${process.pid}-${name}.sock`, CHARIOX_DAEMON_ALIAS: `ao-${name}`, CHARIOX_MACHINE_ALIAS: `ao-machine-${name}`, CHARIOX_KERNEL_PORT: String(ports[0]), CHARIOX_MCP_PORT: String(ports[1]), CHARIOX_OPENCODE_PORT: String(ports[2]), CHARIOX_CODEX_PORT: String(ports[3]) }
       mkdirSync("/var/tmp/aod2", { recursive: true })
-      start(required("--kernel-binary"), [], localEnv, name)
+      const kernelProcess = start(required("--kernel-binary"), [], localEnv, name)
       const url = `ws://127.0.0.1:${ports[0]}/kernel`, client = new LocalIpcClient(url, { localAuthEnvironment: localEnv, controlRequestRetryDeadlineMs: 1000 })
       clients.push(client)
       const rpc = async request => {
@@ -103,7 +103,7 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
       await rpc({ CreateCredentialVault: { origin: { kind: "passphrase", passphrase } } })
       await rpc({ UnlockCredentialVault: { passphrase, duration: { kind: "until_kernel_stops" }, surface: "terminal" } })
       record("kernel-ready", { name, kernel: status.daemon_id })
-      return { dir, env: localEnv, url, client, rpc, status }
+      return { dir, env: localEnv, url, client, rpc, status, passphrase, process: kernelProcess, start: () => start(required("--kernel-binary"), [], localEnv, name) }
     }
     const a = await kernel("a"), b = await kernel("b")
     const provider = flags.get("--provider") ?? "codex", model = provider === "codex" ? "gpt-6-luna" : "claude-haiku-5-5"
