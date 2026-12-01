@@ -70,6 +70,9 @@ fn cancelled_queued_file_keeps_admission_until_writer_drains_and_never_publishes
 }
 
 // Exercise export staging directory cleanup against a real prepared broker replacement.
+// The standalone Excalidraw repository (`charioxai/chariox-app-excalidraw`) exercises its
+// production `export_cleanup::remove` helper directly against open prepared replacement
+// temp files in `backend/src/export_cleanup.rs` and `test/files-drill.rs`.
 mod export_cleanup {
     use std::{io, path::Path};
 

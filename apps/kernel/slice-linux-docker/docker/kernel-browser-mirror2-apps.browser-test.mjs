@@ -1,4 +1,4 @@
-// MP-08/MP-10/MP-11: real Todo App assets, App Tab interception and v2 CDP path.
+// MP-08/MP-10/MP-11: synthetic App view assets, App Tab interception and v2 CDP path.
 // Supplementary controller regression; hosted client/relay acceptance is separate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
