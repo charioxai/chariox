@@ -1313,6 +1313,8 @@ export class Mirror2 {
       // The cover's still that the viewer shows (now or before) must itself be proven opaque: a moving cover proven on one frame
       // and captured on the next can be transparent there.
       if (covers[b.id] && stream.opaqueStills.has(covers[b.id])) continue;
+      // An unloaded <video poster> without native controls paints only its poster, which the viewer already renders from record.res.
+      if (b.posterOnly && !stream.realStills.has(b.id)) continue;
       const slot = slotOf(b.id), owner = slot ? stream.frameSlots.get(slot)?.child : world, share = Math.floor(budget / (index < uncovered ? uncovered - index : order.length - index));
       const own = b.foreign || !owner ? null : await this.evaluate(owner, `${owner.ref}.elementPixels(${JSON.stringify(slot ? localId(b.id) : b.id)},${scale},${share})`, true).catch(() => null);
       if (!own) stream.opaqueStills.delete(b.id); // no still of its own this time: it proves nothing

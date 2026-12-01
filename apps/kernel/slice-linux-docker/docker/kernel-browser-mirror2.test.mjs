@@ -1932,3 +1932,15 @@ test('style attribute tokens are not selectors',()=>{
  const css='--native-state:defined;--fragment:target;color:red';
  assert.equal(rewrite(css),css);
 });
+
+test('posterOnly video region skips cdp_crop screenshot on reset', async () => {
+ let shots = 0;
+ const host = { pageSize, scales: new Map(), screenshot: async () => { shots++; throw new Error('unexpected screenshot'); } };
+ const mirror = new Mirror2({ host });
+ mirror.opaqueBoxes = async () => [{ id: 'n5', box: [10, 10, 250, 159], view: [1280, 800], posterOnly: true }];
+ mirror.evaluate = async () => null;
+ const stream = { frames: new Map(), frameSlots: new Map(), tilesAt: 0 };
+ const tiles = await mirror.tiles({ connection: {}, sessionId: 's', ref: 'm' }, { tab_id: 't' }, stream, true, true, false);
+ assert.deepEqual(tiles, []);
+ assert.equal(shots, 0);
+});
