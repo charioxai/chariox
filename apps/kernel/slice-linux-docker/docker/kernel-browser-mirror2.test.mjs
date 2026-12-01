@@ -2540,3 +2540,70 @@ test('observer bounds tile deferral per tile so an active sibling tile cannot st
  assert.equal(sawTileBSize, true, 'sibling tile A updates must not starve tile B geometry measurement past 500ms');
  obs.dispose();
 });
+
+test('observer skips synchronous scrollX/scrollY layout reads on urgent non-scroll attribute echoes', async () => {
+ const vm = await import('node:vm');
+ const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+ const observers = [];
+ class FakeMutationObserver { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} }
+ class FakePerformanceObserver { observe() {} disconnect() {} }
+ const mkEl = (tag, attrs = {}) => {
+  const map = new Map(Object.entries(attrs));
+  const el = {
+   nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+   parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+   attributes: [],
+   getAttribute: n => map.get(n) ?? null,
+   hasAttribute: n => map.has(n),
+   matches: () => false,
+   addEventListener() {}, removeEventListener() {},
+   getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 }),
+  };
+  el.attributes = [...map.entries()].map(([name, value]) => ({ name, value }));
+  return el;
+ };
+ const html = mkEl('html', { class: 'day' }), body = mkEl('body');
+ html.childNodes.push(body); body.parentNode = html;
+ const listeners = new Map();
+ const doc = {
+  nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+  compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+  fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+  styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+  getSelection: () => null, getElementsByTagName: () => [html, body],
+  addEventListener: (t, fn) => { (listeners.get(t) ?? listeners.set(t, []).get(t)).push(fn); },
+  dispatch: (t, ev) => { for (const fn of listeners.get(t) ?? []) fn(ev); },
+ };
+ html.parentNode = doc;
+ for (const n of [html, body]) n.ownerDocument = doc;
+ let scrollReads = 0, curY = 120;
+ const win = {
+  document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+  AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+  devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800,
+  get scrollX() { scrollReads++; return 0; },
+  get scrollY() { scrollReads++; return curY; },
+  performance: { now: () => 1000 },
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+  addEventListener() {}, removeEventListener() {}, URL,
+  setTimeout: () => 0, clearTimeout() {},
+ };
+ win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+ vm.runInNewContext(mirror2ObserverExpression(), win);
+ const obs = win.__charioxMirror2.get('s1');
+ const snap = obs.snapshot([]);
+ assert.deepEqual(Array.from(snap.scroll), [0, 120]);
+ const readsAfterSnap = scrollReads;
+ // Urgent root class mutation (theme toggle) must reuse cachedScroll without reading scrollX/scrollY.
+ observers[0].cb([{ type: 'attributes', target: html, attributeName: 'class' }]);
+ const urgentDelta = obs.drain(false);
+ assert.equal(scrollReads, readsAfterSnap, 'urgent non-scroll echo must not force scrollX/scrollY layout read');
+ assert.deepEqual(Array.from(urgentDelta.scroll), [0, 120]);
+ // Scroll event updates cachedScroll immediately.
+ curY = 480;
+ doc.dispatch('scroll', { target: doc });
+ const scrollDelta = obs.drain(false);
+ assert.deepEqual(Array.from(scrollDelta.scroll), [0, 480]);
+ assert.ok(scrollReads > readsAfterSnap);
+ obs.dispose();
+});
