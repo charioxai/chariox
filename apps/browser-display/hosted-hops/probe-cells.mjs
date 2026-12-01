@@ -467,14 +467,26 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
         bumpLane(false, true, lane);
       }
     },
-    displayWindow(startMs, endMs, subIds = []) {
-      const allowed = new Set((Array.isArray(subIds) ? subIds : []).filter(Boolean));
+    displayWindow(startMs, endMs, subSpec = []) {
+      const windows = [];
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && Array.isArray(subSpec)) {
+        for (const item of subSpec) {
+          if (typeof item === 'string' && item) {
+            windows.push({ subId: item, lo: startMs, hi: endMs });
+          } else if (item && typeof item === 'object' && typeof item.subId === 'string' && item.subId) {
+            const lo = Math.max(startMs, Number.isFinite(item.startMs) ? item.startMs : startMs);
+            const hi = Math.min(endMs, Number.isFinite(item.endMs) ? item.endMs : endMs);
+            if (lo <= hi) windows.push({ subId: item.subId, lo, hi });
+          }
+        }
+      }
       let relayDisplayFrames = 0;
       let directDisplayFrames = 0;
-      if (allowed.size > 0 && Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      if (windows.length > 0) {
         for (const ev of displayEvents) {
           if (ev.at < startMs || ev.at > endMs) continue;
-          if (!allowed.has(ev.subId)) continue;
+          const active = windows.some(w => w.subId === ev.subId && ev.at >= w.lo && ev.at <= w.hi);
+          if (!active) continue;
           if (ev.transport === 'relay') relayDisplayFrames++;
           else if (ev.transport === 'direct') directDisplayFrames++;
         }
@@ -512,7 +524,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
   };
 }
 
-export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false, displaySubId = null, displaySubIds = null, displayWindow = null } = {}) {
+export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false, displaySubId = null, displaySubIds = null, displayWindow = null, requireDisplayWindow = false } = {}) {
   if (!before || !after) {
     return { route: 'missing', mirrorRoute: 'missing', displayRoute: 'missing' };
   }
@@ -534,6 +546,9 @@ export function buildCellCarrierRecord(before, after, { localOnly = false, mirro
   if (displayWindow && typeof displayWindow === 'object') {
     relayDisplayFrames = Math.max(0, Number(displayWindow.relayDisplayFrames ?? 0));
     directDisplayFrames = Math.max(0, Number(displayWindow.directDisplayFrames ?? 0));
+  } else if (requireDisplayWindow) {
+    relayDisplayFrames = 0;
+    directDisplayFrames = 0;
   } else if (after.pageDisplaySubs && typeof after.pageDisplaySubs === 'object') {
     if (explicitIds.size > 0) {
       relayDisplayFrames = 0;

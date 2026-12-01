@@ -560,16 +560,18 @@ test('C9 height validation rejects absent height when ackH is finite and rejects
   assert.equal(evaluateResizeSample({ latency_ms: 235, matched_target: true }, { confirmed: true, ms: 260, lastNotAtTargetMs: 200 }), 235);
 
   // Continuous post-layout correlation skips an intermediate crop match before confirmedAt and keeps the later valid paint.
+  // With pixel-probe target_matches suppressing stationary held crops (frame_diff === 0), an intermediate crop held across
+  // confirmedAt emits only its initial presentation (1110ms) and is rejected, whereas a distinct final paint (1135ms) passes.
   const t0 = 1000;
   assert.equal(
-    selectPostLayoutResizeSample([{ at: 1110 }, { at: 1135 }], t0, { confirmed: true, confirmedAt: 1120 }),
+    selectPostLayoutResizeSample([{ at: 1110, frame_diff: 400 }, { at: 1135, frame_diff: 120 }], t0, { confirmed: true, confirmedAt: 1120 }),
     135,
     'must ignore intermediate match at 110ms and score final post-layout paint at 135ms',
   );
   assert.equal(
-    selectPostLayoutResizeSample([{ at: 1110 }], t0, { confirmed: true, confirmedAt: 1120 }),
+    selectPostLayoutResizeSample([{ at: 1110, frame_diff: 400 }], t0, { confirmed: true, confirmedAt: 1120 }),
     null,
-    'must reject when only a pre-layout intermediate crop matched',
+    'must reject when an intermediate crop stays held across confirmation with no distinct post-layout paint',
   );
 });
 
@@ -631,9 +633,29 @@ test('C10b displayWindow isolates measured stage traffic to the exact pixel inte
   clock = 3000;
   obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-stage' })), false);
   obs.onWsFrame(relayWs, cxr1Event('sub-stage-relay'), false);
-  const mixedWin = obs.displayWindow(1000, 5000, ['sub-stage', 'sub-stage-relay']);
-  const caught = buildCellCarrierRecord(start, end, { mirrorUsed: false, displayUsed: true, displaySubIds: ['sub-stage', 'sub-stage-relay'], displayWindow: mixedWin });
+  const mixedWin = obs.displayWindow(1000, 5000, [
+    { subId: 'sub-stage', startMs: 1000, endMs: 5000 },
+    { subId: 'sub-stage-relay', startMs: 2500, endMs: 3500 },
+  ]);
+  const caught = buildCellCarrierRecord(start, end, { mirrorUsed: false, displayUsed: true, displaySubIds: ['sub-stage', 'sub-stage-relay'], displayWindow: mixedWin, requireDisplayWindow: true });
   assert.equal(caught.displayRoute, 'mixed', 'transient relay display attachment inside the interval must be detected');
   assert.equal(caught.relayDisplayFrames, 1);
   assert.equal(caught.directDisplayFrames, 1);
+
+  // Paint-mode switch across cutoff: a fallback subscription that received a frame at 4990 BEFORE becoming
+  // active at 5010 (after the 5000 cutoff) has an empty intersection with [1000, 5000] and gets 0 credit.
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-fallback', subscription_scope: 'kernel_browser_display' }), true);
+  clock = 4990;
+  obs.onWsFrame(relayWs, cxr1Event('sub-fallback'), false);
+  const switchAcrossCutoff = obs.displayWindow(1000, 5000, [
+    { subId: 'sub-stage', startMs: 1000, endMs: 5000 },
+    { subId: 'sub-fallback', startMs: 5010, endMs: 5050 },
+  ]);
+  assert.equal(switchAcrossCutoff.relayDisplayFrames, 0, 'frame on a fallback activated after cutoff must not be retroactively credited');
+  assert.equal(switchAcrossCutoff.directDisplayFrames, 1);
+
+  // Missing window read with requireDisplayWindow=true fails closed to displayRoute=missing instead of cumulative counters.
+  const failedWin = buildCellCarrierRecord(start, end, { mirrorUsed: false, displayUsed: true, displaySubIds: ['sub-stage'], displayWindow: null, requireDisplayWindow: true });
+  assert.equal(failedWin.displayRoute, 'missing', 'failed displayWindow read must not fall back to cumulative counters');
+  assert.equal(failedWin.directDisplayFrames, 0);
 });

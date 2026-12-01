@@ -1175,8 +1175,8 @@ try {
       report.cells.C10a_hover = { samples: hoverSamples, summary: summarize(hoverSamples) };
       await recordCellCarrier(['C10a_hover'], c10aCarrierStart, { mirrorUsed: true, displayUsed: true });
 
-      // C10b 60fps canvas animation: track ONLY #stage (or full-page video fallback) across reconnects,
-      // and filter carrier events to the exact [begin, begin + 4000] pixel-measurement window.
+      // C10b 60fps canvas animation: track timed active intervals for #stage (or full-page video fallback),
+      // intersecting each binding's active interval with [begin, begin + 4000] and failing closed if window read fails.
       const stageBox = (await boxInPage('#stage')) ?? { x: surf.x, y: surf.y + 120, width: 1280, height: 600 };
       let c10bCarrierStart = null;
       let c10bCarrierEnd = null;
@@ -1187,16 +1187,15 @@ try {
         await armPixels(animRoi, 'frames', {}, 'click');
         await page.evaluate(() => {
           globalThis.__cxC10bStop?.();
-          const seen = new Set();
+          const bindings = [];
+          let activeBinding = null;
           const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
           let observedDoc = null;
           let docMo = null;
-          const collect = () => {
+          const currentSubId = () => {
             const paintMode = surface?.dataset?.paintMode ?? null;
             if (paintMode === 'video') {
-              const id = surface?.querySelector('canvas[data-display-sub-id]')?.dataset?.displaySubId;
-              if (id) seen.add(id);
-              return;
+              return surface?.querySelector('canvas[data-display-sub-id]')?.dataset?.displaySubId ?? null;
             }
             const rootDoc = surface?.querySelector('iframe[title="Mirrored kernel browser page"]:not([inert])')?.contentDocument ?? null;
             if (rootDoc !== observedDoc) {
@@ -1204,39 +1203,45 @@ try {
               docMo = null;
               observedDoc = rootDoc;
               if (rootDoc?.documentElement) {
-                docMo = new MutationObserver(() => collect());
+                docMo = new MutationObserver(() => sample());
                 docMo.observe(rootDoc.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-chariox-display-sub-id'] });
               }
             }
-            const stage = rootDoc?.querySelector('#stage');
-            const stageId = stage?.dataset?.charioxDisplaySubId;
-            if (stageId) seen.add(stageId);
+            return rootDoc?.querySelector('#stage')?.dataset?.charioxDisplaySubId ?? null;
           };
-          collect();
-          const smo = surface ? new MutationObserver(() => collect()) : null;
+          const sample = (at = Date.now()) => {
+            const id = currentSubId();
+            if (activeBinding?.subId === id) return;
+            if (activeBinding) { activeBinding.endMs = at; activeBinding = null; }
+            if (id) {
+              activeBinding = { subId: id, startMs: at, endMs: null };
+              bindings.push(activeBinding);
+            }
+          };
+          sample();
+          const smo = surface ? new MutationObserver(() => sample()) : null;
           smo?.observe(surface, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-paint-mode', 'data-display-sub-id', 'inert'] });
-          globalThis.__cxC10bStop = () => {
-            collect();
+          globalThis.__cxC10bStop = (cutoffMs = Date.now()) => {
+            sample(cutoffMs);
+            if (activeBinding) { activeBinding.endMs = cutoffMs; activeBinding = null; }
             docMo?.disconnect();
             smo?.disconnect();
             globalThis.__cxC10bStop = null;
-            return [...seen];
+            return bindings;
           };
         }).catch(() => {});
         const cpuBefore = await cpu.sample();
         c10bCarrierStart = await snapshotCarrierCounts('#stage');
-        for (const id of c10bCarrierStart?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
         const begin = Date.now();
         const end = begin + 4000;
         pixels.begin(begin);
         await page.waitForTimeout(4000);
-        const observedIds = await page.evaluate(() => globalThis.__cxC10bStop?.() ?? []).catch(() => []);
-        for (const id of observedIds) c10bSubIds.add(id);
+        const bindings = await page.evaluate(cutoffMs => globalThis.__cxC10bStop?.(cutoffMs) ?? [], end).catch(() => []);
+        for (const b of bindings) if (b?.subId) c10bSubIds.add(b.subId);
         c10bCarrierEnd = await snapshotCarrierCounts('#stage');
-        for (const id of c10bCarrierEnd?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
-        c10bWindow = await page.evaluate(({ startMs, endMs, subIds }) => (
-          globalThis.__cxCarrier?.displayWindow?.(startMs, endMs, subIds) ?? null
-        ), { startMs: begin, endMs: end, subIds: [...c10bSubIds] }).catch(() => null);
+        c10bWindow = await page.evaluate(({ startMs, endMs, intervals }) => (
+          globalThis.__cxCarrier?.displayWindow?.(startMs, endMs, intervals) ?? null
+        ), { startMs: begin, endMs: end, intervals: bindings }).catch(() => null);
         const nativeFrames = await pixels.end(begin, end);
         report.cells.C10b_anim_fps = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length, cpu: cpuSpan(cpuBefore, await cpu.sample()) };
       } else {
@@ -1249,6 +1254,7 @@ try {
         displayUsed: true,
         displaySubIds: [...c10bSubIds],
         displayWindow: c10bWindow,
+        requireDisplayWindow: true,
       });
     } catch (e) { report.errors.push(`C2b/C10: ${e.message}`); }
     for (const id of ['C2b_key_animated', 'C10a_hover', 'C10b_anim_fps']) {

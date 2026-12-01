@@ -46,7 +46,7 @@ try:
     line,buffer=buffer.split(b'\n',1);cmd=json.loads(line)
     if cmd['op']=='geometry':emit({'kind':'geometry','id':cmd['id'],'bounds':physical_window(),'root':root_geometry()})
     elif cmd['op']=='arm':
-     roi=cmd['roi'];base=grab(roi);active={'id':cmd['id'],'roi':roi,'base':base,'at':time.time()*1000,'input':None,'changes':[],'luminance_samples':[],'last':base,'mode':cmd.get('mode','latency'),'threshold':cmd.get('threshold',15),'columns':cmd.get('columns',2),'caret_columns':cmd.get('caret_columns',2),'mask':np.zeros(base.shape[:2],dtype=bool)}
+     roi=cmd['roi'];base=grab(roi);active={'id':cmd['id'],'roi':roi,'base':base,'at':time.time()*1000,'input':None,'changes':[],'luminance_samples':[],'last':base,'was_target_ok':False,'mode':cmd.get('mode','latency'),'threshold':cmd.get('threshold',15),'columns':cmd.get('columns',2),'caret_columns':cmd.get('caret_columns',2),'mask':np.zeros(base.shape[:2],dtype=bool)}
      if cmd.get('luminance'):
       lo,hi=cmd['luminance'];assert 0<=lo<hi<=255
       if cmd.get('first_target_change'):
@@ -115,7 +115,14 @@ try:
    mean=float(pixels[:,:,:3].mean());
    if active['input'] is not None and len(active['luminance_samples'])<1500:active['luminance_samples'].append({'at':now,'mean':mean,'diff':diff})
    lo,hi=active.get('luminance',(0,255));target_ok=target_ok and lo<=mean<=hi
-   if diff>=active['threshold'] and len(columns)>=active['columns'] and target_ok and not caret_only:
+   if active['mode']=='target_matches':
+    frame_diff=int((np.any(np.abs(pixels[:,:,:3].astype(np.int16)-active['last'][:,:,:3].astype(np.int16))>24,axis=2)&~active['mask']).sum())
+    if frame_diff>0:active['last']=pixels
+    qualifies=diff>=active['threshold'] and len(columns)>=active['columns'] and target_ok and not caret_only
+    if qualifies and (not active['was_target_ok'] or frame_diff>0):
+     active['changes'].append({'at':now,'changed_pixels':diff,'frame_diff':frame_diff,'changed_columns':len(columns),'changed_rows':len(rows)})
+    active['was_target_ok']=bool(qualifies)
+   elif diff>=active['threshold'] and len(columns)>=active['columns'] and target_ok and not caret_only:
     if active['mode']=='frames':active['changes'].append({'at':now,'changed_pixels':diff});active['last']=pixels
     elif not active['changes'] or now-active['changes'][-1]['at']>3:active['changes'].append({'at':now,'changed_pixels':diff,'changed_columns':len(columns),'changed_rows':len(rows)})
    if active and active['mode']=='latency' and active['input'] is not None:

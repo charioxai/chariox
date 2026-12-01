@@ -452,7 +452,9 @@ try {
         const reflowPromise = (async () => {
           if (beforeW === null || beforeH === null) return { confirmed: false, width: null, height: null, confirmedAt: null };
           const deadline = Date.now() + 8000;
+          let lastSourceNotMatchingAt = t0;
           while (Date.now() < deadline) {
+            const pollStart = performance.timeOrigin + performance.now();
             const [cur, ack] = await Promise.all([readSourceSize(), readServerResolution()]);
             if (cur && ack && ack.seq > beforeSeq && ack.at >= t0 && validateResizeTransition({
               beforeW,
@@ -466,7 +468,10 @@ try {
               ackW: ack.width,
               ackH: ack.height,
             })) {
-              return { confirmed: true, width: cur.width, height: cur.height, confirmedAt: ack.at };
+              return { confirmed: true, width: cur.width, height: cur.height, confirmedAt: Math.max(ack.at, lastSourceNotMatchingAt) };
+            }
+            if (!cur || !ack || cur.width !== ack.width || cur.height !== ack.height) {
+              lastSourceNotMatchingAt = pollStart;
             }
             await page.waitForTimeout(25);
           }
