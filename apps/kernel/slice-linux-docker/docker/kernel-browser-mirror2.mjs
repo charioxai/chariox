@@ -599,23 +599,15 @@ export class Mirror2 {
     assertNotCancelled(signal);
     // MP-08/MP-10/MP-11: negotiate native preview before any observer/CSS work.
     // It is an ordinary protected display, never a raster in the mirror packet.
-    const tabPreview = [...(this.host.displays?.values?.() ?? [])].find(d => d.tab_id === tab.tab_id && d.tabDisplay && !d.closing);
     const previousDocument = stream.document_id ?? stream.initialDocument;
     if (stream.navigationPreview && previousDocument && stream.previewDocument !== tab.document_id && previousDocument !== tab.document_id) {
       stream.previewDocument = tab.document_id;
       this.regions.retireStream(stream);
-      // When a live Tab display preview covers this navigation, keep Chrome's main thread and the
-      // uplink completely clear of mirror CDP/DOM work until the preview ships its first frame.
-      if (!tabPreview) this.prewarmNavigation(stream, tab, patience);
+      this.prewarmNavigation(stream, tab, patience);
       return this.previewPacket(stream, command, scope, tab.tab_id, tab.document_id, started);
     }
-    // MP-08/MP-10: native preview and mirror preparation run concurrently once the preview's
-    // first painted frame has left the kernel (bounded so mirror handover never stalls if preview fails).
-    const previewYield = !kept && stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && typeof tabPreview?.waitPreviewDelivered === 'function';
-    if (previewYield) {
-      await tabPreview.waitPreviewDelivered(tab.document_id, PREVIEW_PAINT_HOLD_MS, signal);
-      assertNotCancelled(signal);
-    }
+    // MP-08/MP-10: native preview and mirror preparation run concurrently.
+    // An optional producer that never starts must not delay the usable mirror.
     const browser = this.host.browser;
     let prewarmed = null;
     if (!kept && stream.prewarm?.documentId === tab.document_id) {
@@ -654,8 +646,8 @@ export class Mirror2 {
     // still keeps the previous page. A new subscription has no previous page to keep.
     // When a live native preview covers this document, yield briefly until FCP so snapshot() does not block
     // Chrome's first paint on the renderer main thread or contend with the preview's initial keyframe.
-    const hasPreview = this.host.compositors?.has?.(tab.tab_id) || Boolean(tabPreview);
-    const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && hasPreview && !previewYield;
+    const hasPreview = this.host.compositors?.has?.(tab.tab_id) || [...(this.host.displays?.values?.() ?? [])].some(d => d.tab_id === tab.tab_id && d.tabDisplay);
+    const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && hasPreview;
     if (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint)) {
       const budget = previewHold ? PREVIEW_PAINT_HOLD_MS : PAINT_HOLD_MS;
       await this.evaluate(world, paintHoldExpression(Math.max(0, budget - (world.navigatedAt ? timestamp() - world.navigatedAt : 0))), true).catch(() => {});

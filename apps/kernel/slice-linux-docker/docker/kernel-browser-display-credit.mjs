@@ -21,7 +21,6 @@ const frameKinds={video:1,stripes:2,tiles:3,png:4};
 // never stops changing (an animation) video is always in hand, and the canvas would never become exact again.
 const SETTLING_MS=1000;
 export function nativePatchable(stream,sample,producer=stream.producer,now=performance.now()){
- if(stream.tabDisplay)return false;
  return !(producer?.holdsVideo&&now-(stream.keyAt??-Infinity)<SETTLING_MS)&&stream.canPatchNative(sample);
 }
 // Row 341 (A): the exact still at the viewer's density, once per page picture (the native raster's signature), document,
@@ -247,7 +246,7 @@ async function displayCreditOnce(host, stream, command, signal) {
   // Diagnostics (labels only): what forced this key.
   if(frame?.key)stream.keyAt=performance.now();
   if(frame?.key){host.timing?.(`display_key ${stream.keyReason??stream.encoder?.keyCause??stream.producer?.keyCause??'encoder'}`,timestamp());stream.keyReason=undefined;if(stream.producer)stream.producer.keyCause=undefined;if(stream.encoder)stream.encoder.keyCause=undefined;}
-  if(frame){if(stream.tabDisplay)stream.markPreviewDelivered?.(frame.document_id);stream.compositorMasks=JSON.stringify(source.raw?.[displayMaskRegions]??[]);stream.compositorSerial=source.refinement_serial ?? source.serial;if(source.input_triggered)stream.deliveredInputEpoch=epoch;if(stream.exact&&source.raw?.nativeCommit){source.raw.nativeCommit(stream.encoder.nativeSession,!source.moves);stream.compositorCommittedSerial=stream.compositorSerial;}}
+  if(frame){stream.compositorMasks=JSON.stringify(source.raw?.[displayMaskRegions]??[]);stream.compositorSerial=source.refinement_serial ?? source.serial;if(source.input_triggered)stream.deliveredInputEpoch=epoch;if(stream.exact&&source.raw?.nativeCommit){source.raw.nativeCommit(stream.encoder.nativeSession,!source.moves);stream.compositorCommittedSerial=stream.compositorSerial;}}
   compositor?.plans?.(stream.exact&&!stream.shiftHold&&stream.compositorMasks==='[]');
   return { generation: host.generation, frame_sent: frame !== null, display_frame: frame };
 }
