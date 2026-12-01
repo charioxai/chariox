@@ -169,7 +169,7 @@ export class BrowserDisplayPresenter {
           this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true });
           this.videoSequence = null;
         }
-        if (!frame.key && (this.videoSequence === null || this.sequence !== frame.sequence-1 || this.documentId !== frame.document_id)) throw Error('MD-DISPLAY: video base lost; subscribe afresh');
+        if (!frame.key && (this.videoSequence === null || this.sequence !== frame.sequence-1 || !this.binding.tab_display && this.documentId !== frame.document_id)) throw Error('MD-DISPLAY: video base lost; subscribe afresh');
         let output, timer;
         try {
           output = globalThis.Worker ? await this.prepared.get(frame) : await new Promise((resolve,reject) => {
