@@ -1303,6 +1303,9 @@ export class Mirror2 {
     const send = (id, { opaque, ...tile }) => { const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex'); if (stream.tileHashes.get(id) === digest) return; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); };
     // T3: a region an opaque still covers from above (coveredBy) is never seen: the regions on top take the budget first, and a
     // covered one is skipped while its cover's still in the viewer was proven opaque (opaqueStills); otherwise it is captured.
+    // Skip redundant 1 Hz lossless PNG stills for regions already painted by an active live region video display.
+    if (!reset && this.regions?.hasActiveDisplay) boxes = boxes.filter(b => !this.regions.hasActiveDisplay(stream, b.id));
+    if (!boxes.length) return [];
     const main = boxes.filter(b => !b.foreign && !slotOf(b.id)).map(b => b.id);
     const covers = main.length > 1 ? await this.evaluate(world, `${world.ref}.coveredBy(${JSON.stringify(main)})`, true).catch(() => ({})) ?? {} : {};
     const order = [...boxes.filter(b => !covers[b.id]), ...boxes.filter(b => covers[b.id])], uncovered = order.length - Object.keys(covers).length;

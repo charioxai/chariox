@@ -137,8 +137,9 @@ export class LinuxCapture {
  // that paint. (The last readback before the commit is no baseline: an omnibox closing or a link's focus ring changes it.)
  painted(hold,raw){
   if(raw.captured_ms<hold.at)return false;
-  if(hold.before===undefined){hold.before=raw.signature;return false;}
-  if(raw.signature===hold.before||oneColour(raw.pixels))return false;
+  if(hold.before===undefined){hold.before=raw.signature;hold.beforeAt=raw.captured_ms;return false;}
+  if(oneColour(raw.pixels))return false;
+  if(raw.signature===hold.before&&raw.captured_ms-hold.beforeAt<80)return false;
   clearTimeout(hold.timer);this.paintHold=null;this.paintedAt=raw.captured_ms;
   this.timing('native_paint_hold_end pixels',performance.timeOrigin+performance.now());
   return true;
