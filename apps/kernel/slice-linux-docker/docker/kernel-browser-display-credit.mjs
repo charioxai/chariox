@@ -247,7 +247,7 @@ async function displayCreditOnce(host, stream, command, signal) {
   // Diagnostics (labels only): what forced this key.
   if(frame?.key)stream.keyAt=performance.now();
   if(frame?.key){host.timing?.(`display_key ${stream.keyReason??stream.encoder?.keyCause??stream.producer?.keyCause??'encoder'}`,timestamp());stream.keyReason=undefined;if(stream.producer)stream.producer.keyCause=undefined;if(stream.encoder)stream.encoder.keyCause=undefined;}
-  if(frame){stream.compositorMasks=JSON.stringify(source.raw?.[displayMaskRegions]??[]);stream.compositorSerial=source.refinement_serial ?? source.serial;if(source.input_triggered)stream.deliveredInputEpoch=epoch;if(stream.exact&&source.raw?.nativeCommit){source.raw.nativeCommit(stream.encoder.nativeSession,!source.moves);stream.compositorCommittedSerial=stream.compositorSerial;}}
+  if(frame){if(stream.tabDisplay)stream.markPreviewDelivered?.(frame.document_id);stream.compositorMasks=JSON.stringify(source.raw?.[displayMaskRegions]??[]);stream.compositorSerial=source.refinement_serial ?? source.serial;if(source.input_triggered)stream.deliveredInputEpoch=epoch;if(stream.exact&&source.raw?.nativeCommit){source.raw.nativeCommit(stream.encoder.nativeSession,!source.moves);stream.compositorCommittedSerial=stream.compositorSerial;}}
   compositor?.plans?.(stream.exact&&!stream.shiftHold&&stream.compositorMasks==='[]');
   return { generation: host.generation, frame_sent: frame !== null, display_frame: frame };
 }

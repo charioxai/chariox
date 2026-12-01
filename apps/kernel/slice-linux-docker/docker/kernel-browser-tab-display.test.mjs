@@ -77,3 +77,16 @@ test('row 401 F1: a screencast region credit with no producer wakes on the sourc
  assert.ok(passes.length>=2,`a second credit pass follows the first frame (passes at ${passes.map(t=>t.toFixed(1)).join(', ')} ms)`);
  assert.ok(passes[1]<40,`the credit woke on the frame, not after a blind sleep (second pass at ${passes[1]?.toFixed(1)} ms)`);
 });
+test('Tab display waitPreviewDelivered wakes immediately when markPreviewDelivered records the matching document',async()=>{
+ const stream=Object.assign(Object.create(DisplayStream.prototype),{tab_id:'t',tabDisplay:true});
+ const at=performance.now();
+ const waiting=stream.waitPreviewDelivered('doc-2',500);
+ setTimeout(()=>stream.markPreviewDelivered('doc-1'),5);
+ setTimeout(()=>stream.markPreviewDelivered('doc-2'),15);
+ await waiting;
+ const elapsed=performance.now()-at;
+ assert.ok(elapsed>=12&&elapsed<200,`woke on doc-2 delivery, not doc-1 or timeout (${elapsed.toFixed(1)} ms)`);
+ const immediateAt=performance.now();
+ await stream.waitPreviewDelivered('doc-2',500);
+ assert.ok(performance.now()-immediateAt<10,'already-delivered document resolves immediately');
+});

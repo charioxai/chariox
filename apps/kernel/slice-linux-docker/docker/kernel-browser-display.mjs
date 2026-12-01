@@ -545,9 +545,30 @@ export class DisplayStream {
       const timer = setTimeout(done, ms); waiters.add(done);
     });
   }
+  markPreviewDelivered(documentId) {
+    if (!documentId) return;
+    this.previewDeliveredDoc = documentId;
+    if (!this.previewWaiters) return;
+    for (const wake of [...this.previewWaiters]) wake(documentId);
+  }
+  waitPreviewDelivered(documentId, ms, signal) {
+    if (!documentId || this.previewDeliveredDoc === documentId || this.closing || signal?.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+      const waiters = this.previewWaiters ??= new Set();
+      const done = doc => {
+        if (doc !== undefined && doc !== documentId) return;
+        clearTimeout(timer); signal?.removeEventListener('abort', onAbort); waiters.delete(done); resolve();
+      };
+      const onAbort = () => done();
+      const timer = setTimeout(() => done(), ms); timer.unref?.();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      waiters.add(done);
+    });
+  }
   close() {
     if(this.closing)return this.closing;
     clearTimeout(this.timer);this.endLease();this.park(false);this.park(false,true);this.invalidate();
+    if (this.previewWaiters) { for (const wake of [...this.previewWaiters]) wake(); this.previewWaiters = null; }
     // Stop offering work before closing the encoder that releases active work.
     this.closing=Promise.allSettled([this.producer?.close(),this.refiner?.close(),this.pixels.close(),this.encoder.close()]).then(results=>{
       const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason);
