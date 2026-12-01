@@ -63,7 +63,11 @@ pub(crate) fn projected_session_state_response(
     )?;
     Ok(LocalDaemonResponse::SessionState {
         room_workflows,
-        agent_activity: redact_agent_activity_for_session(agent_activity, &redacted_session),
+        agent_activity: redact_agent_activity_for_session(
+            agent_activity,
+            &redacted_session,
+            caller_user_id,
+        ),
         agent_activity_revision,
         processes: runtime_state.room_agent_processes(&redacted_session),
         jobs: runtime_state

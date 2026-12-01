@@ -144,6 +144,7 @@ impl SessionSnapshotProjection {
             crate::runtime::session_projection_refresh::redact_agent_activity_for_session(
                 self.agent_activity,
                 &self.session,
+                user_id,
             );
         if self
             .provider_run

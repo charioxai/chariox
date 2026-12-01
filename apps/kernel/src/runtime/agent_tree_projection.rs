@@ -99,9 +99,24 @@ fn redact_parameters(node: &mut AgentTreeNode) {
     node.usage_limit_stop = None;
 }
 
+/// Whether the viewer of a tree in `session` sees an agent of `owner` that lives in `room_id`: its
+/// own in any Room, another user's only in `session` and once the viewer may view agent traces.
+/// `member` and `is_viewers` are as for [`tree_for_viewer`].
+pub(crate) fn sees_tree_agent(
+    session: &RuntimeSession,
+    member: &str,
+    is_viewers: &dyn Fn(&str) -> bool,
+    owner: &str,
+    room_id: &str,
+) -> bool {
+    is_viewers(owner)
+        || (room_id == session.id() && session.can_view_tree_agent_owned_by(member, owner))
+}
+
 /// What the viewer reads of `tree`, by the rule the session projection applies to agents: an agent
 /// of the viewer is whole; another user's agent shows only to a collaborator who may view traces
-/// and then without provider and model unless the collaborator may view parameters.
+/// and then without provider and model unless the collaborator may view parameters. A node's
+/// waits name no running child the viewer may not see.
 /// `member` is the identity the room stores for the viewer and `is_viewers` says whether an agent
 /// owner is the viewer, so the enrolled owner of a pre-enrollment room reads as its `local` owner.
 pub(crate) fn tree_for_viewer(
@@ -120,16 +135,20 @@ pub(crate) fn tree_for_viewer(
             .find(|agent| agent.id() == agent_id)
             .is_some_and(|agent| is_viewers(agent.owner_user_id()))
     };
+    let sees =
+        |owner: &str, room_id: &str| sees_tree_agent(session, member, is_viewers, owner, room_id);
     tree.nodes.retain(|node| {
         agents
             .iter()
             .find(|agent| agent.id() == node.agent_id)
-            .is_some_and(|agent| {
-                is_viewers(agent.owner_user_id())
-                    || (agent.session_id() == session.id()
-                        && session.can_view_tree_agent_owned_by(member, agent.owner_user_id()))
-            })
+            .is_some_and(|agent| sees(agent.owner_user_id(), agent.session_id()))
     });
+    for node in &mut tree.nodes {
+        node.liveness = node.liveness.take().and_then(|mut liveness| {
+            liveness.hide_children(|child| sees(&child.owner_user_id, &child.room_id));
+            (!liveness.is_quiet()).then_some(liveness)
+        });
+    }
     if !level.can_view_agent_parameters() {
         for node in &mut tree.nodes {
             if !viewers_agent(&node.agent_id) {

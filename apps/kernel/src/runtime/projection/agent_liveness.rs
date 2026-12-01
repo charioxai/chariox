@@ -33,12 +33,34 @@ pub struct AgentLiveness {
     /// Working, with no transcript activity for [`STALLED_AFTER_MS`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stalled: bool,
+    /// The running children `waiting_events` lists, kept so a viewer's copy can drop those the
+    /// viewer may not see. Never sent: a client reads them as those events.
+    #[serde(skip)]
+    pub(crate) running_children: Vec<RunningChild>,
 }
 
 /// The longest wait label a list row carries.
 const WAIT_LINE_LABEL_CHARS: usize = 24;
 
 impl AgentLiveness {
+    /// These waits as a viewer reads them: without the running children `visible` refuses, and
+    /// named by the oldest child left when a refused child named them.
+    pub(crate) fn hide_children(&mut self, visible: impl Fn(&RunningChild) -> bool) {
+        let named_by_children = children_wait(&self.running_children.iter().collect::<Vec<_>>());
+        let (shown, hidden): (Vec<_>, Vec<_>) = std::mem::take(&mut self.running_children)
+            .into_iter()
+            .partition(|child| visible(child));
+        if !hidden.is_empty() {
+            let hidden_events = hidden.iter().map(child_event).collect::<Vec<_>>();
+            self.waiting_events
+                .retain(|event| !hidden_events.contains(event));
+            if self.waiting_on == named_by_children {
+                self.waiting_on = children_wait(&shown.iter().collect::<Vec<_>>());
+            }
+        }
+        self.running_children = shown;
+    }
+
     /// The one-line wait of a list row, for example `timer: check the build`; `None` for an
     /// agent that waits on nothing. The whole wait (every source, whole command text) stays in
     /// the agent's own `liveness`.
@@ -99,8 +121,7 @@ impl AgentLiveness {
                     since_ms: started_at_ms,
                     due_at_ms: None,
                 }),
-                waiting_events: Vec::new(),
-                stalled: false,
+                ..Self::default()
             };
         }
         Self {
@@ -112,8 +133,8 @@ impl AgentLiveness {
                 since_ms: floored.unwrap_or(now_ms),
                 due_at_ms: None,
             }),
-            waiting_events: Vec::new(),
             stalled: quiet_since.is_some_and(|at| now_ms.saturating_sub(at) > STALLED_AFTER_MS),
+            ..Self::default()
         }
     }
 }
@@ -327,6 +348,7 @@ pub(crate) fn annotate_waits(
         events.extend(children.iter().copied().map(child_event));
         events.sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
         activity.liveness.waiting_events = events;
+        activity.liveness.running_children = children.into_iter().cloned().collect();
     }
 }
 
@@ -758,10 +780,14 @@ pub(crate) struct YieldedSources {
 
 /// A sub-agent, in any Room, whose task has not ended. Its end wakes its parent as
 /// `child_finished`, so the parent waits on it once its own turn has ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunningChild {
     pub parent_id: String,
     pub agent_id: String,
     pub task_id: String,
+    /// The Room it lives in and its owner: who may see it, by the rule of the sub-agent tree.
+    pub room_id: String,
+    pub owner_user_id: String,
     /// "sub-agent <name>", as the pane names it.
     pub label: String,
     /// When the child was last given work.
@@ -815,6 +841,8 @@ fn running_children(
             parent_id: parent_id.to_owned(),
             agent_id: agent.id().to_owned(),
             task_id: task.task_id.clone(),
+            room_id: agent.session_id().to_owned(),
+            owner_user_id: agent.owner_user_id().to_owned(),
             label: agent_label(agent),
             since_ms: agent
                 .last_prompt_sent_at_ms()
@@ -1193,6 +1221,8 @@ mod tests {
             parent_id: "a".into(),
             agent_id: agent.into(),
             task_id: format!("task-{agent}"),
+            room_id: "room".into(),
+            owner_user_id: "owner".into(),
             label: format!("sub-agent {agent}"),
             since_ms,
         };
