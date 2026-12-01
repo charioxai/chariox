@@ -145,8 +145,11 @@ export class VideoSink {
    this.frameRaf=undefined;this.frameDrawn=false;
    if(this.closed||!this.pending.length)return;
    // The waiting frame is drawn after this frame's commit, so the next compositor frame shows it.
+   // With skipDraw, the caller draws into its own standard canvas inside onPresented, which should
+   // land inside this rAF callback before paint rather than missing the vsync via setTimeout(0).
    this.frameDrawn=true;this.armFrame(view);
-   setTimeout(()=>{if(!this.closed)this.commitOldest();},0);
+   if(this.skipDraw)this.commitOldest();
+   else setTimeout(()=>{if(!this.closed)this.commitOldest();},0);
   };
   this.frameRaf=view.requestAnimationFrame(end);
   timer=setTimeout(()=>{if(!ended){this.cancelFrame?.(this.frameRaf);end();}},50);
