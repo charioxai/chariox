@@ -1302,9 +1302,8 @@ fn import_provider_accounts(
             }
             for login in vault_logins {
                 let binding = &request.expected_binding;
-                match target
-                    .registry
-                    .install_vault_login_replica(
+                match crate::secret::with_seed_import_vault_writes(|| {
+                    target.registry.install_vault_login_replica(
                         &target.config,
                         &target.owner_user_id,
                         &binding.plan.context_id,
@@ -1317,7 +1316,8 @@ fn import_provider_accounts(
                         },
                         login,
                     )
-                    .and_then(|receipt| {
+                })
+                .and_then(|receipt| {
                         accounts.push(receipt.clone());
                         target.registry.record_transfer_origin(
                             &target.owner_user_id,

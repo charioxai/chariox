@@ -385,6 +385,7 @@ pub fn unlock_chariox_encrypted_vault(
                 expires_at_ms,
                 single_use: lease == VaultUnlockLease::SingleUse,
                 held_by: None,
+                generation: next_unlock_generation(),
             },
         );
     Ok(CharioxVaultUnlockStatus {
@@ -425,6 +426,7 @@ pub fn unlock_existing_chariox_encrypted_vault(
                 expires_at_ms,
                 single_use: lease == VaultUnlockLease::SingleUse,
                 held_by: None,
+                generation: next_unlock_generation(),
             },
         );
     Ok(Some(CharioxVaultUnlockStatus {
@@ -543,6 +545,36 @@ pub fn lock_chariox_encrypted_vault(path: impl AsRef<Path>) -> Result<(), Daemon
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?
         .remove(&path);
     Ok(())
+}
+
+pub(crate) fn current_chariox_encrypted_vault_generation(path: impl AsRef<Path>) -> Option<u64> {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
+    let now_ms = crate::session::unix_epoch_ms();
+    let unlocked = unlocked_vaults().lock().ok()?;
+    unlocked
+        .get(&path)
+        .filter(|vault| !vault.is_expired(now_ms))
+        .map(|vault| vault.generation)
+}
+
+/// Locks the Vault ONLY if the currently installed unlock still matches `expected_generation`,
+/// ensuring a superseded guard's expiration or drop can never close a newer unlock.
+pub(crate) fn lock_chariox_encrypted_vault_if_generation(
+    path: impl AsRef<Path>,
+    expected_generation: u64,
+) -> Result<bool, DaemonError> {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
+    let mut unlocked = unlocked_vaults()
+        .lock()
+        .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
+    if unlocked
+        .get(&path)
+        .is_some_and(|vault| vault.generation == expected_generation)
+    {
+        unlocked.remove(&path);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Changes the passphrase of an encrypted Vault.
@@ -851,6 +883,7 @@ pub(crate) fn adopt_vault_unlocks(body: &[u8]) -> Result<usize, DaemonError> {
                 expires_at_ms: (expires_at_ms != u64::MAX).then_some(expires_at_ms),
                 single_use,
                 held_by: None,
+                generation: next_unlock_generation(),
             },
         ));
     }
@@ -1240,15 +1273,38 @@ fn read_vault_plaintext(path: &Path, key: &[u8]) -> Result<VaultPlaintext, Daemo
     decrypt_vault_payload(&file, key)
 }
 
+thread_local! {
+    static PRESERVE_SEED_VAULT_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs managed-context seed-import Vault writes while preserving the seed's `publication_id`.
+/// Any ordinary Vault write outside this scope clears `publication_id` so independent owner
+/// credentials saved before Cloud completion immediately end whole-file import rollback ownership.
+pub(crate) fn with_seed_import_vault_writes<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PRESERVE_SEED_VAULT_PUBLICATION.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = PRESERVE_SEED_VAULT_PUBLICATION.with(|flag| flag.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
 fn write_vault_plaintext(
     path: &Path,
     key: &[u8],
     plaintext: &VaultPlaintext,
     kdf_profile: &VaultKdfProfile,
 ) -> Result<(), DaemonError> {
+    let preserve = PRESERVE_SEED_VAULT_PUBLICATION.with(|flag| flag.get());
     let (kdf, publication_id) = if path.exists() {
         let existing = read_vault_file(path)?;
-        (existing.kdf, existing.publication_id)
+        (
+            existing.kdf,
+            if preserve { existing.publication_id } else { None },
+        )
     } else {
         (kdf_profile.new_kdf_config(), None)
     };
@@ -1802,6 +1858,7 @@ fn remember_transferred_vault_key(
                 expires_at_ms: None,
                 single_use: false,
                 held_by: None,
+                generation: next_unlock_generation(),
             },
         );
     Ok(())
@@ -2130,6 +2187,13 @@ struct VaultPlaintext {
     secrets: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+static NEXT_VAULT_UNLOCK_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn next_unlock_generation() -> u64 {
+    NEXT_VAULT_UNLOCK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone)]
 struct UnlockedVault {
     key: Zeroizing<[u8; KEY_LEN]>,
@@ -2137,6 +2201,8 @@ struct UnlockedVault {
     single_use: bool,
     /// Who took a single-use unlock: the Vault is open for that holder's operation only.
     held_by: Option<String>,
+    /// Monotonic token identifying this specific unlock so superseded guards never lock a newer unlock.
+    generation: u64,
 }
 
 impl UnlockedVault {
@@ -2228,6 +2294,7 @@ mod tests {
                     expires_at_ms: Some(0),
                     single_use: false,
                     held_by: None,
+                    generation: next_unlock_generation(),
                 },
             );
             let result = extend_chariox_encrypted_vault(&path, lease);
@@ -2357,6 +2424,7 @@ mod tests {
                 expires_at_ms: None,
                 single_use: false,
                 held_by: None,
+                generation: next_unlock_generation(),
             },
         );
         let result = extend_chariox_encrypted_vault(&path, VaultUnlockLease::TtlMinutes(30));

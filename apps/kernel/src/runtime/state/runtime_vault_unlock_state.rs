@@ -8,6 +8,8 @@ use super::*;
 pub(crate) struct VaultUnlockGuard {
     path: Option<std::path::PathBuf>,
     lock_on_drop: bool,
+    /// Monotonic unlock generation this guard belongs to, so a superseded guard never locks a newer unlock.
+    unlock_generation: Option<u64>,
     /// Where the owner unlocked, when the Vault was opened by someone else's window while this call waited.
     unlocked_via: Option<crate::local::VaultUnlockSurface>,
 }
@@ -45,17 +47,21 @@ impl VaultManaged {
 
 impl VaultUnlockGuard {
     fn unlocked_for_operation(path: std::path::PathBuf) -> Self {
+        let unlock_generation = crate::secret::current_chariox_encrypted_vault_generation(&path);
         Self {
             path: Some(path),
             lock_on_drop: true,
+            unlock_generation,
             unlocked_via: None,
         }
     }
 
     fn unlocked_until_expiry(path: std::path::PathBuf) -> Self {
+        let unlock_generation = crate::secret::current_chariox_encrypted_vault_generation(&path);
         Self {
             path: Some(path),
             lock_on_drop: false,
+            unlock_generation,
             unlocked_via: None,
         }
     }
@@ -81,6 +87,7 @@ impl VaultUnlockGuard {
         Self {
             path: None,
             lock_on_drop: false,
+            unlock_generation: None,
             unlocked_via: None,
         }
     }
@@ -117,6 +124,10 @@ impl VaultUnlockGuard {
     pub(crate) fn still_unlocked(&self) -> bool {
         self.path.as_ref().is_none_or(|path| {
             crate::secret::chariox_encrypted_vault_status(path).is_ok_and(|status| status.unlocked)
+                && self.unlock_generation.is_none_or(|expected| {
+                    crate::secret::current_chariox_encrypted_vault_generation(path)
+                        == Some(expected)
+                })
         })
     }
 }
@@ -134,8 +145,19 @@ impl Drop for VaultUnlockGuard {
             return;
         }
         if let Some(path) = self.path.as_ref() {
-            let _ = crate::secret::lock_chariox_encrypted_vault(path);
-            let _ = crate::secret::clear_vault_secret_process_cache();
+            let locked_own = match self.unlock_generation {
+                Some(expected) => {
+                    crate::secret::lock_chariox_encrypted_vault_if_generation(path, expected)
+                        .unwrap_or(false)
+                }
+                None => {
+                    let _ = crate::secret::lock_chariox_encrypted_vault(path);
+                    true
+                }
+            };
+            if locked_own {
+                let _ = crate::secret::clear_vault_secret_process_cache();
+            }
         }
     }
 }

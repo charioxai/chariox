@@ -26,9 +26,12 @@ pub(crate) use http_boundary::HttpSecretBoundary;
 use http_boundary::{decode_http_response, http_error};
 mod vault;
 pub(crate) use vault::chariox_vault_held_for_another;
+pub(crate) use vault::current_chariox_encrypted_vault_generation;
 pub(crate) use vault::hold_chariox_vault_unlock_until;
+pub(crate) use vault::lock_chariox_encrypted_vault_if_generation;
 pub(crate) use vault::remove_installed_transferred_vault;
 pub(crate) use vault::take_chariox_vault_single_use_unlock;
+pub(crate) use vault::with_seed_import_vault_writes;
 use vault::vault_store_for_config;
 pub(crate) use vault::vault_store_for_config as web_bot_auth_vault_store;
 #[cfg(unix)]

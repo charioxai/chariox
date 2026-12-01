@@ -152,6 +152,24 @@ impl KernelRuntimeState {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_vault_carry_holds_for_test(&self) -> usize {
+        let Some(path) = self.carry_vault_path() else {
+            return 0;
+        };
+        let lapsed: Vec<Held> = {
+            let mut entries = locked_entries();
+            entries
+                .iter_mut()
+                .filter(|((entry_path, _), _)| *entry_path == path)
+                .filter_map(|(_, entry)| entry.held.take())
+                .collect()
+        };
+        let count = lapsed.len();
+        drop(lapsed);
+        count
+    }
+
     /// The Vault, open for one export. Takes the unlock preflight held; when that lapsed or was
     /// used, asks again with the unlock card of the session that launched the machine. An export
     /// with a launch key takes only that launch's hold; one with neither a key nor a known session

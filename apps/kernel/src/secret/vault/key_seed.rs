@@ -172,6 +172,7 @@ pub fn create_vault_from_key_seed(
                 expires_at_ms,
                 single_use: lease == VaultUnlockLease::SingleUse,
                 held_by: None,
+                generation: next_unlock_generation(),
             },
         );
     Ok(CharioxVaultUnlockStatus {
@@ -380,6 +381,7 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
                             expires_at_ms,
                             single_use: lease == VaultUnlockLease::SingleUse,
                             held_by: None,
+                            generation: next_unlock_generation(),
                         },
                     );
                 return Ok(SeedVaultImportOutcome::ReusedOwnSeed);
@@ -421,6 +423,7 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
                 expires_at_ms,
                 single_use: lease == VaultUnlockLease::SingleUse,
                 held_by: None,
+                generation: next_unlock_generation(),
             },
         );
     Ok(SeedVaultImportOutcome::CreatedByThisImport)
@@ -791,9 +794,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, SeedVaultImportOutcome::CreatedByThisImport);
-        CharioxEncryptedCredentialVaultStore::new(target.clone())
-            .set_secret("svc", "imported_login", "secret-val")
-            .unwrap();
+        with_seed_import_vault_writes(|| {
+            CharioxEncryptedCredentialVaultStore::new(target.clone())
+                .set_secret("svc", "imported_login", "secret-val")
+        })
+        .unwrap();
         lock_chariox_encrypted_vault(&target).unwrap();
 
         assert!(

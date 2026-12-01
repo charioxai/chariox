@@ -760,6 +760,14 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
         .as_str()
         .expect("derived request_id")
         .to_string();
+    let original_launch_id = state
+        .prior_agent_acquire_attempt(&derived_request_id)
+        .expect("durable acquire attempt recorded before posting")
+        .launch_id;
+    assert!(
+        original_launch_id.starts_with(&format!("agent-acquire:{derived_request_id}:")),
+        "durable posting must record the per-attempt launch_id, got {original_launch_id}"
+    );
     assert!(
         state.agent_install_binding("allocation-1").is_none(),
         "allocation_ref was never received before the simulated restart"
@@ -805,16 +813,10 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
         list_binding.context.session_id.as_deref(),
         Some(session_id.as_str())
     );
-    let expected_prefix = format!("agent-acquire:{derived_request_id}:");
-    let recovered_launch_id = list_binding
-        .context
-        .launch_id
-        .clone()
-        .expect("recovered launch_id");
-    assert!(
-        recovered_launch_id.starts_with(&expected_prefix)
-            && recovered_launch_id.len() > expected_prefix.len(),
-        "recovered launch_id must match per-attempt prefix {expected_prefix}, got {recovered_launch_id}"
+    assert_eq!(
+        list_binding.context.launch_id.as_deref(),
+        Some(original_launch_id.as_str()),
+        "List discovery must recover the exact original preflight launch_id"
     );
 
     // Clear the binding again and verify read-only Status (`Get`) also recovers the exact Room + launch_id.
@@ -840,7 +842,8 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
     );
     assert_eq!(
         binding.context.launch_id.as_deref(),
-        Some(recovered_launch_id.as_str())
+        Some(original_launch_id.as_str()),
+        "Get discovery must recover the exact original preflight launch_id"
     );
 }
 
@@ -1173,5 +1176,29 @@ async fn concurrent_preflights_from_two_rooms_use_distinct_launch_ids_so_export_
         .expect("resolve Room 1 export unlock card");
     let guard = export_task.await.unwrap().expect("export acquires Vault unlock from Room 1");
     assert!(guard.still_unlocked());
+
+    // Expiring Room 2's superseded preflight carry-hold while Room 1's newer export unlock is in
+    // use must NEVER lock the Vault out from under Room 1's active export guard.
+    assert!(
+        state.expire_vault_carry_holds_for_test() >= 1,
+        "Room 2's superseded carry-hold was still armed before expiration"
+    );
+    assert!(
+        guard.still_unlocked(),
+        "expiring a superseded preflight hold must not close Room 1's newer Vault unlock"
+    );
+    assert!(
+        crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault status")
+            .unlocked,
+        "Vault remains unlocked for the active export after superseded hold drops"
+    );
+    drop(guard);
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault status after export guard drop")
+            .unlocked,
+        "dropping Room 1's own single-use export guard locks the Vault cleanly"
+    );
     crate::secret::lock_chariox_encrypted_vault(&vault_path).ok();
 }

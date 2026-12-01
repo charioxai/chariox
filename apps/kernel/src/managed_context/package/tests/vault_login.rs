@@ -1350,3 +1350,80 @@ fn seed_vault_import_keeps_manifest_digest_stable_and_recovers_after_lost_cloud_
     .expect("rollback after commit is a no-op");
     assert!(target_vault.exists());
 }
+
+#[test]
+fn independent_vault_write_without_rekey_preserves_vault_during_managed_context_rollback() {
+    crate::test_support::isolated_env_test!();
+    use crate::secret::CredentialVaultStore;
+
+    let transfer = Transfer::with_unopened_target("independent-vault-write-rollback");
+    let profile_id = transfer
+        .source
+        .vault_login_profile("Vault token", FIRST_TOKEN);
+    let target_vault = PathBuf::from(&transfer.target.config.user_config.credential_vault.path);
+    assert!(!target_vault.exists());
+
+    let context_id = "context-independent-write";
+    let seed = transfer.vault_seed_for(&transfer.target);
+    let exported = transfer.export_with_kernel_and_seed(
+        context_id,
+        &[&profile_id],
+        ManagedContextPackageKernel::Empty,
+        Some(Box::new(seed)),
+    );
+
+    // 1. Seed import creates the target Vault and installs the imported provider login.
+    let receipt = transfer.apply(&exported).expect("seed apply succeeds");
+    assert!(target_vault.exists());
+    assert_eq!(
+        transfer.target.vault_token(&profile_id).as_deref(),
+        Some(FIRST_TOKEN)
+    );
+
+    // 2. Before Cloud completion, the owner saves an unrelated credential directly into the open
+    // seed-created Vault WITHOUT rekeying.
+    let target_store = crate::secret::CharioxEncryptedCredentialVaultStore::new(target_vault.clone());
+    target_store
+        .set_secret("owner_svc", "independent_token", "keep-owner-secret")
+        .expect("owner saves unrelated credential in open Vault");
+
+    // 3. Cloud rejects completion and triggers terminal managed-context rollback. Rollback must
+    // preserve the Vault file and the owner's unrelated credential while removing only the
+    // imported provider login.
+    transfer.target.enter();
+    rollback_managed_context_package_application(
+        &receipt,
+        &transfer.target.config.relay_private_key,
+        Some(&transfer.target_accounts()),
+        None,
+        None,
+    )
+    .expect("managed-context package rollback succeeds");
+    crate::managed_context::target_vault::rollback_seed_created_target_vault_for_context(
+        &transfer.target.config,
+        context_id,
+    )
+    .expect("seed Vault rollback preserves Vault with independent owner write");
+
+    assert!(
+        target_vault.exists(),
+        "Vault with independent owner write must never be unlinked on terminal rollback"
+    );
+    assert!(
+        transfer.target.vault_token(&profile_id).is_none(),
+        "imported provider login was still rolled back"
+    );
+    assert_eq!(
+        target_store
+            .get_secret("owner_svc", "independent_token")
+            .expect("independent owner credential remains readable"),
+        "keep-owner-secret"
+    );
+    assert!(
+        !crate::managed_context::target_vault::seed_vault_owned_by_context(
+            &transfer.target.config,
+            context_id
+        ),
+        "seed ownership ended when the owner wrote an independent credential"
+    );
+}
