@@ -171,6 +171,14 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
         db.execute_batch("ALTER TABLE agent_source_occurrences ADD COLUMN public_answer TEXT")
             .map_err(sql)?;
     }
+    // Local 1023 (row 816): a cancellation notice stored before the rename is the same passive notice after a hot
+    // reload, never a wake. Its kind and key are moved once; a kernel that stored none changes nothing.
+    db.execute_batch(
+        "UPDATE agent_inbox SET payload=json_set(json_remove(payload,'$.payload.cancelled_task_id'),
+             '$.kind','work_cancelled','$.payload.cancelled_work_id',json_extract(payload,'$.payload.cancelled_task_id'))
+         WHERE json_valid(payload) AND json_extract(payload,'$.kind')='task_cancelled'",
+    )
+    .map_err(sql)?;
     index_task_lookups(db)?;
     outside::initialize(db)?;
     created_peers::initialize(db)?;
