@@ -3,42 +3,72 @@
 //! service manager that stops only the kernel's own process (systemd
 //! `KillMode=process`) ends nothing else.
 //!
-//! Every provider process spawns under an [`Admission`], held across the OS
-//! spawn and the record only, never across the provider's own setup. The stop's
-//! start and the deadline exit close admission once each spawn in progress has
-//! recorded its process, so no provider runs unrecorded when the exit reads the
-//! records, and none starts after.
+//! Every provider process spawns under an [`Admission`], which holds nothing
+//! while the OS spawn runs: that spawn can wait on the shared spawn owner
+//! without end, and the stop must not. Once the spawn returns, a [`Recording`]
+//! covers only the record of its process. The stop's start closes admission
+//! without waiting; the deadline exit waits only for the recordings in
+//! progress, so a provider whose spawn has returned is recorded before the exit
+//! reads the records.
 //!
 //! The record's lock is held only to add, change, drop or copy entries, never
 //! across a signal or a read of `/proc`, so a stop stuck anywhere else cannot
 //! hold it.
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::error::DaemonError;
 use crate::runtime::owned_process_signals::ProcessWitness;
 
-static CLOSED: RwLock<bool> = RwLock::new(false);
-
-/// Held while one provider process spawns and is recorded.
-pub(crate) struct Admission {
-    _open: RwLockReadGuard<'static, bool>,
+struct Gate {
+    closed: bool,
+    recording: usize,
 }
+
+static GATE: Mutex<Gate> = Mutex::new(Gate {
+    closed: false,
+    recording: 0,
+});
+static RECORDED: Condvar = Condvar::new();
+
+fn gate() -> MutexGuard<'static, Gate> {
+    GATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lets one provider process spawn.
+pub(crate) struct Admission(());
 
 /// Refused once the kernel has begun to stop.
 pub(crate) fn admit() -> Result<Admission, DaemonError> {
-    let closed = CLOSED.read().unwrap_or_else(PoisonError::into_inner);
-    if *closed {
+    if gate().closed {
         return Err(kernel_stopping());
     }
-    Ok(Admission { _open: closed })
+    Ok(Admission(()))
 }
 
-/// Returns once each spawn in progress has recorded its process; every later
-/// one is refused.
+impl Admission {
+    /// Call as soon as the spawn returned its process, and keep the result
+    /// until the process is recorded.
+    pub(crate) fn spawned(self) -> Recording {
+        gate().recording += 1;
+        Recording(())
+    }
+}
+
+/// Held from a provider spawn's return until its process is recorded.
+pub(crate) struct Recording(());
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        gate().recording -= 1;
+        RECORDED.notify_all();
+    }
+}
+
+/// Every later admission is refused; waits for no spawn.
 pub(crate) fn close() {
-    *CLOSED.write().unwrap_or_else(PoisonError::into_inner) = true;
+    gate().closed = true;
 }
 
 pub(crate) fn kernel_stopping() -> DaemonError {
@@ -97,10 +127,17 @@ pub(crate) fn record(witness: ProcessWitness) -> ProviderExitGroup {
 /// and their descendants, each by its witnessed birth (never PID 0 or 1, nor a
 /// reused or foreign process). Returns how many sessions were ended. Only for
 /// the deadline exit, which has spent its budget: the sweep's cost does not grow
-/// with the processes it ends (`owned_process_signals::end_witnessed`).
+/// with the processes it ends (`owned_process_signals::end_witnessed`). A spawn
+/// still inside the OS spawn is not waited for, so its process is not seen.
 #[cfg(target_os = "linux")]
 pub(crate) fn end_all() -> usize {
-    close();
+    let mut gate = gate();
+    gate.closed = true;
+    // Only the record of a returned spawn: it reads `/proc` and inserts here.
+    while gate.recording > 0 {
+        gate = RECORDED.wait(gate).unwrap_or_else(PoisonError::into_inner);
+    }
+    drop(gate);
     let witnesses: Vec<_> = records()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

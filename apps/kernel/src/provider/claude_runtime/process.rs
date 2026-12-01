@@ -493,6 +493,7 @@ pub(super) fn spawn_claude_child(
             message: format!("failed to start Claude Code for `{provider_run_id}`: {error}"),
         }
     })?;
+    let recording = admission.spawned();
     crate::logging::info_with_fields(
         "daemon.provider.claude_process",
         "Claude process spawned",
@@ -511,7 +512,7 @@ pub(super) fn spawn_claude_child(
             ),
         }
     })?;
-    drop(admission);
+    drop(recording);
     #[cfg(test)]
     pause_after_spawn_for_test();
     let resources = match prepared.start(child.child.id()) {
