@@ -63,7 +63,9 @@ test('compareCell marks complete paired runs PASS when <= 0.90x P50 and P95', ()
 test('resolveTrialPlan aligns default probe counts with compareCell completeness', () => {
   const plan = resolveTrialPlan({});
   assert.equal(plan.C3a_url_suggest, 6);
+  assert.equal(plan.C3b_url_enter, 4);
   assert.equal(plan.C4_link_click, 3);
+  assert.equal(plan.C5a_tab_switch, 4);
   assert.equal(plan.C5b_tab_new, 3);
   assert.equal(plan.C5c_tab_close, 3);
   assert.equal(plan.C6a_back, 3);
@@ -120,4 +122,16 @@ test('classifyCharioxCarrier detects WebRTC direct data channel alongside relay 
   assert.equal(relay.transport, 'relay-ws');
   assert.equal(relay.bytes.active_down, 25_000_000);
   assert.equal(relay.bytes.active_up, 4_000_000);
+
+  const relayWithRtcProbe = classifyCharioxCarrier({
+    wsUrls: ['wss://127.0.0.1:4444/relay'],
+    wsSockets: [{ url: 'wss://127.0.0.1:4444/relay', downBytes: 25_000_000, upBytes: 4_000_000 }],
+    wsDownBytes: 25_000_000,
+    wsUpBytes: 4_000_000,
+    rtcOpenCount: 1,
+    rtcDownBytes: 128,
+    rtcUpBytes: 64,
+  }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444' });
+  assert.equal(relayWithRtcProbe.carrier, 'relay', 'small RTC admission traffic does not override relay-served browser data');
+  assert.equal(relayWithRtcProbe.transport, 'relay-ws');
 });

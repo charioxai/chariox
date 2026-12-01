@@ -303,16 +303,18 @@ try {
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
         await page.setViewportSize({ width: w, height: h });
-        // Wait until remote Chrome actually reflowed width AND viewer presented settled pixels
+        // Require confirmed remote Chrome reflow AND viewer settled pixels (symmetric with Chariox).
+        let reflowConfirmed = false;
         const deadline = Date.now() + 8000;
         while (Date.now() < deadline) {
           const curW = await cdpEval('window.innerWidth').catch(() => null);
-          if (curW && beforeW && Math.abs(curW - beforeW) > 100) break;
+          if (curW && beforeW && Math.abs(curW - beforeW) > 100) { reflowConfirmed = true; break; }
           await page.waitForTimeout(20);
         }
         const res = await pixels.result();
         const afterMs = (performance.timeOrigin + performance.now()) - t0;
-        if (Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, afterMs));
+        if (reflowConfirmed && Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, afterMs));
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflowConfirmed} latency=${res.latency_ms ?? 'null'}`);
         await page.waitForTimeout(1200);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });

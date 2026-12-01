@@ -474,17 +474,27 @@ try {
     await mkdir(runDir, { recursive: true });
     const charioxFirst = r % 2 === 1;
     console.log(`=== Paired Run ${r}/${runs} (${charioxFirst ? 'Chariox first' : 'Selkies first'}) ===`);
+    const mergeResize = (sk, skResize) => {
+      const ok = skResize?.status === 'OK' && (skResize?.exit_code ?? 0) === 0;
+      sk.cells.C9_resize = ok ? (skResize.cells?.C9_resize ?? { samples: [] }) : { samples: [] };
+      if (!ok) {
+        sk.status = 'FAIL';
+        sk.exit_code = skResize?.exit_code || 1;
+        sk.errors = [...(sk.errors ?? []), `selkies-resize failed: status=${skResize?.status ?? 'unknown'} exit=${skResize?.exit_code ?? 'unknown'}`];
+      }
+      if (skResize?.errors?.length) sk.errors = [...(sk.errors ?? []), ...skResize.errors.map(e => `resize: ${e}`)];
+    };
     if (charioxFirst) {
       charioxResults.push(await runCharioxArm(r, runDir));
       await new Promise(res => setTimeout(res, 1500));
       const sk = await runSelkiesArm(r, runDir);
       const skResize = await runSelkiesArm(r, runDir, { resizeMode: true });
-      sk.cells.C9_resize = skResize.cells?.C9_resize ?? { samples: [] };
+      mergeResize(sk, skResize);
       selkiesResults.push(sk);
     } else {
       const sk = await runSelkiesArm(r, runDir);
       const skResize = await runSelkiesArm(r, runDir, { resizeMode: true });
-      sk.cells.C9_resize = skResize.cells?.C9_resize ?? { samples: [] };
+      mergeResize(sk, skResize);
       selkiesResults.push(sk);
       await new Promise(res => setTimeout(res, 1500));
       charioxResults.push(await runCharioxArm(r, runDir));

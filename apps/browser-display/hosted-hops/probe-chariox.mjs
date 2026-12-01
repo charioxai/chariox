@@ -477,12 +477,22 @@ try {
         await page.waitForTimeout(150);
       }
       const surf = await activeSurface().boundingBox();
+      if (dayBox && nightBox && nightBox.y + nightBox.height > surf.y + surf.height - 6) {
+        const dy = Math.min(260, Math.ceil(nightBox.y + nightBox.height - (surf.y + surf.height - 24)));
+        await page.mouse.move(surf.x + surf.width * 0.5, surf.y + surf.height * 0.5);
+        await page.mouse.wheel(0, dy);
+        await page.waitForTimeout(500);
+        ({ dayBox, nightBox } = await readThemeBoxes());
+      }
       console.error('[cx] C1 boxes', JSON.stringify({ dayBox, nightBox, surf }));
       if (dayBox && nightBox) {
         await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
         await page.waitForTimeout(1200);
+        await dismissWikiBanner();
         const settled = await readThemeBoxes();
         if (settled.dayBox && settled.nightBox) ({ dayBox, nightBox } = settled);
+        await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
+        await page.waitForTimeout(500);
         const bgRoi = { x: Math.round(surf.x + 12), y: Math.round(surf.y + Math.min(520, Math.max(120, surf.height - 80))), width: 32, height: 32 };
         for (let i = 0; i < clickTrials; i++) {
           await dismissWikiBanner();
@@ -1021,15 +1031,17 @@ try {
         pixels.begin(t0);
         await page.setViewportSize({ width: w, height: h });
         const res = await pixels.result();
-        // Also ensure remote page actually resized if mirror is active
+        // Require confirmed source reflow before recording the resize sample (symmetric with Selkies).
+        let reflowConfirmed = false;
         const deadline = Date.now() + 5000;
         while (beforeW && Date.now() < deadline) {
           const curW = await mirrorInnerWidth();
-          if (curW && Math.abs(curW - beforeW) > 100) break;
+          if (curW && Math.abs(curW - beforeW) > 100) { reflowConfirmed = true; break; }
           await page.waitForTimeout(20);
         }
         const reflowMs = (performance.timeOrigin + performance.now()) - t0;
-        if (Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, reflowMs));
+        if (reflowConfirmed && Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, reflowMs));
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflowConfirmed} latency=${res.latency_ms ?? 'null'}`);
         await page.waitForTimeout(1000);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });
