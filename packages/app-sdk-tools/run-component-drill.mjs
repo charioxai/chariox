@@ -72,7 +72,7 @@ path = ${tomlEscape(drillPath)}
     ...extraArgs,
   ];
   const result = spawnSync('cargo', cargoArgs, { stdio: 'inherit', env });
-  process.exit(result.status ?? 1);
+  process.exitCode = result.error ? 1 : (result.status ?? 1);
 } finally {
   rmSync(tempRoot, { recursive: true, force: true });
 }

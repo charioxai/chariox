@@ -91,10 +91,26 @@ as described in [Kernel App development](APPS_DEV_PUSH.md):
 
 ```sh
 pnpm --dir /path/to/chariox-app-github --ignore-workspace install --frozen-lockfile
-CHARIOX_OSS_ROOT=/path/to/chariox node /path/to/chariox-app-github/scripts/build-package.mjs "$HOME/.chariox/dev/github-app-build"
+CHARIOX_OSS_ROOT=/path/to/chariox node /path/to/chariox-app-github/scripts/build-package.mjs /absolute/path/to/github-app-build
 ```
 
-Then run `/app dev "$HOME/.chariox/dev/github-app-build"`,
+For a **local** TUI (where the local kernel compiles `app.ts` during dev push), run `/app dev`
+with that expanded absolute path (the TUI does not expand shell variables such as `$HOME`):
+
+```
+/app dev "/absolute/path/to/github-app-build"
+```
+
+For a **remote** TUI, either compile the WASM component into the staged bundle first before
+running `/app dev`:
+
+```sh
+mkdir -p /absolute/path/to/github-app-build/bundle/runtime
+node /path/to/chariox/packages/app-sdk-tools/build-js.mjs \
+  /absolute/path/to/github-app-build/app.ts \
+  /absolute/path/to/github-app-build/bundle/runtime/app.wasm
+```
+
 or install a signed release with `/app install "github.cxapp"`. A release
 signed by a publisher key the kernel does not trust yet needs the owner to trust that
 key first with `/app publisher enroll "publisher.json"`. `/app list` shows the
