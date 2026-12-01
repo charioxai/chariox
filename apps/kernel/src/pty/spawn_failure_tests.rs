@@ -18,11 +18,13 @@ impl portable_pty::SlavePty for SpawnRefused {
 
 #[test]
 fn resource_refusals_keep_wrapped_errno_out_of_the_client() {
+    let run = crate::runtime::process_resources::Run::new("spawn-failure-test").unwrap();
     for context in [false, true] {
         for errno in [libc::EMFILE, libc::ENFILE, libc::EAGAIN, libc::ENOMEM] {
             let error = crate::process_spawn::spawn_pty(
                 Box::new(SpawnRefused(errno, context)),
                 CommandBuilder::new("/bin/cat"),
+                &run,
             )
             .unwrap_err();
             let refusal = spawn_failed("private-run", &error);
@@ -180,7 +182,6 @@ fn failed_attach_releases_descriptors_and_reaps_its_child() {
                 errno,
             }),
             child,
-            None,
             resources,
             None,
         );

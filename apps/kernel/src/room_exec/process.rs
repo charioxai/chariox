@@ -28,7 +28,8 @@ impl Drop for Process {
     fn drop(&mut self) {
         // The witness checks each current member and its birth before signalling.
         let _ = self.signals.kill_group();
-        let _ = self.signals.kill_owned_processes();
+        // Whatever the command started, in any session, ends with its run.
+        self.domain.end_processes();
     }
 }
 
@@ -103,6 +104,12 @@ fn spawn_with_environment(
             format!("cannot prepare command resource domain: {failure}"),
         )
     })?;
+    let run = prepared.run().map_err(|failure| {
+        error(
+            "exec_spawn_failed",
+            format!("cannot prepare command resource domain: {failure}"),
+        )
+    })?;
     let (program, args) = prepared.command(argv[0].clone(), argv[1..].to_vec());
     let mut command = crate::process_spawn::async_command(program);
     command
@@ -140,12 +147,16 @@ fn spawn_with_environment(
             Ok(())
         });
     }
+    // Before exec: whatever the command starts, in any session, is in its run.
+    #[cfg(unix)]
+    run.join_async(&mut command);
     let mut child = command.spawn().map_err(|failure| {
         error(
             "exec_spawn_failed",
             format!("cannot start command: {failure}; check the program and working directory"),
         )
     })?;
+    run.started(child.id().expect("owned child"));
     let mut signals = match OwnedProcessSignals::for_claimed_tokio_session_child(&child, &claim) {
         Ok(signals) => signals,
         Err(failure) => {
@@ -159,8 +170,8 @@ fn spawn_with_environment(
     let domain = match prepared.start(child.id().expect("owned child")) {
         Ok(domain) => domain,
         Err(failure) => {
+            // Its run ends with `prepared`.
             let _ = signals.kill_group();
-            let _ = signals.kill_owned_processes();
             let _ = child.start_kill();
             return Err(error(
                 "exec_spawn_failed",
@@ -430,10 +441,14 @@ async fn supervise(
             Err(failure) => break Some(failure.to_string()),
         }
     };
-    let cleanup = process
-        .signals
-        .kill_group()
-        .and_then(|_| process.signals.kill_owned_processes());
+    let cleanup = process.signals.kill_group().and_then(|_| {
+        // Whatever the command started, in any session, ends with its run.
+        if process.domain.end_processes() {
+            Ok(())
+        } else {
+            Err(io::Error::other("the command's processes have not exited"))
+        }
+    });
     if cleanup.is_err() {
         // The handle still owns the unreaped child even when group inspection
         // fails; cancel its root rather than wait forever for a live command.

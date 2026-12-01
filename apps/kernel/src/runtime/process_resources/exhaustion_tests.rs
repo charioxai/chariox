@@ -161,7 +161,7 @@ fn root_runaway(
             "3000".into(),
         ],
     );
-    let mut command = std::process::Command::new(program);
+    let mut command = prepared.joined(std::process::Command::new(program));
     command
         .args(args)
         .stderr(std::fs::File::create(dir.join("job.err")).unwrap());

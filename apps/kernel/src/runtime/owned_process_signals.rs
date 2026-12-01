@@ -35,17 +35,6 @@ pub(crate) struct ProcessWitness {
 }
 
 impl ProcessWitness {
-    /// A child launched by a successful setsid, known only by its birth.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn session_leader(pid: u32, start: String) -> Self {
-        Self {
-            root: pid,
-            exclusive_session: Some(pid),
-            owned: BTreeMap::from([(pid, start)]),
-            marker: None,
-        }
-    }
-
     pub(crate) fn pid(&self) -> u32 {
         self.root
     }
@@ -105,27 +94,6 @@ impl OwnedProcessSignals {
     /// Its identity is only as good as the moment of this snapshot.
     pub(crate) fn for_pid(pid: u32) -> io::Result<Self> {
         Self::capture_pid(pid, false, None)
-    }
-
-    /// The retained PTY child reserves this PID until its manager reaps it.
-    pub(crate) fn for_pty_child(child: &dyn portable_pty::Child) -> io::Result<Self> {
-        let pid = child
-            .process_id()
-            .ok_or_else(|| io::Error::other("PTY child PID unavailable"))?;
-        Self::capture_pid(pid, false, None)
-    }
-
-    pub(crate) fn has_running_owned_processes(&self) -> io::Result<bool> {
-        #[cfg(target_os = "linux")]
-        return self.all_exited().map(|exited| !exited);
-        #[cfg(not(target_os = "linux"))]
-        Ok(snapshot()?.iter().any(|row| {
-            !row.exited
-                && self
-                    .owned
-                    .get(&row.pid)
-                    .is_some_and(|start| !start.is_empty() && row.start == *start)
-        }))
     }
 
     fn capture(
@@ -340,58 +308,14 @@ impl OwnedProcessSignals {
         Ok(true)
     }
 
-    /// Kills each process group holding one of `members`, when every process in
-    /// it is owned: a member the deadline sweep could not pin still ends, in its
-    /// leader's group, a terminal's foreground job or a session of its own.
-    /// True when a group was signalled.
-    #[cfg(target_os = "linux")]
-    fn kill_groups_of(
-        &mut self,
-        members: &std::collections::BTreeSet<u32>,
-        rows: &[ProcessIdentity],
-    ) -> bool {
-        self.refresh_from(rows);
-        let groups: std::collections::BTreeSet<u32> = rows
-            .iter()
-            .filter(|row| members.contains(&row.pid) && self.matches(row))
-            .map(|row| row.group)
-            .collect();
-        let mut killed = false;
-        for group in groups {
-            if group <= 1
-                || group > i32::MAX as u32
-                || rows
-                    .iter()
-                    .any(|row| row.group == group && !self.matches(row))
-            {
-                continue;
-            }
-            killed |= send_signal(-(group as i32), Signal::Kill).is_ok();
-        }
-        killed
-    }
-
     pub(crate) fn kill_group(&mut self) -> io::Result<bool> {
         self.group_with(&snapshot()?, send_signal)
     }
 
+    /// For a tree that is not a run (a Setup script, a watcher, what a hot
+    /// reload left behind): a run ends with its cgroup or process group.
     pub(crate) fn kill_owned_processes(&mut self) -> io::Result<()> {
         self.kill_owned_with(snapshot, send_process_signal)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn signal_owned_processes(&mut self, signal: i32) -> io::Result<()> {
-        let rows = snapshot()?;
-        self.refresh_from(&rows);
-        for pid in self.parents_first(&rows) {
-            if let Some(row) = snapshot()?
-                .iter()
-                .find(|row| row.pid == pid && self.matches(row))
-            {
-                send_process_signal_with(row, signal)?;
-            }
-        }
-        Ok(())
     }
 
     /// Freezes the whole tree before ending any member: a waiting parent whose child is killed
@@ -424,158 +348,6 @@ impl OwnedProcessSignals {
         let rows = inspect()?;
         for pid in self.parents_first(&rows).into_iter().rev() {
             self.signal_current(pid, Signal::Kill, &mut inspect, &mut send)?;
-        }
-        Ok(())
-    }
-
-    /// One attempt to end a retiring provider's tree that never waits: callers hold the
-    /// kernel's app lock and poll again. Ok(true): every member has exited (a zombie has).
-    /// Ok(false): not yet; every witness stays, and members already frozen stay frozen.
-    pub(crate) fn retire_owned_processes(&mut self) -> io::Result<bool> {
-        Ok(
-            self.retire_with(snapshot, send_process_signal, member_settled)?
-                && !self.has_running_owned_processes()?,
-        )
-    }
-
-    /// Teardown with nobody to poll again: keeps retiring through recoverable errors until the
-    /// tree has ended or `deadline` passes, then ends what is left of the retained tree
-    /// without the stop confirmation.
-    pub(crate) fn end_for_teardown(&mut self, deadline: std::time::Instant) {
-        if retry_until(|| self.retire_owned_processes(), deadline) {
-            return;
-        }
-        let unresolved = self.end_retained_with(member_state, send_process_signal);
-        if !unresolved.is_empty() {
-            // They carry this kernel's owner marker: the next kernel's dead-kernel sweep ends them.
-            crate::logging::warn_with_fields(
-                "daemon.provider",
-                "retiring provider processes left for the dead-kernel leftovers sweep",
-                serde_json::json!({ "root": self.root, "pids": unresolved }),
-            );
-        }
-    }
-
-    /// The teardown deadline fallback, from the retained identities alone: each member is read
-    /// by its own birth, and only one confirmed stopped is killed. A member still running gets
-    /// SIGSTOP and, like one that cannot be read or signalled, is returned unresolved.
-    fn end_retained_with(
-        &self,
-        mut state: impl FnMut(u32, &str) -> io::Result<Option<bool>>,
-        mut send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
-    ) -> Vec<u32> {
-        let mut unresolved = Vec::new();
-        for (pid, start) in &self.owned {
-            let row = ProcessIdentity {
-                pid: *pid,
-                parent: 0,
-                group: 0,
-                session: 0,
-                start: start.clone(),
-                exited: false,
-            };
-            let ended = match state(*pid, start) {
-                Ok(None) => true,
-                Ok(Some(true)) => send(&row, Signal::Kill).is_ok(),
-                Ok(Some(false)) => {
-                    let _ = send(&row, Signal::Stop);
-                    false
-                }
-                Err(_) => false,
-            };
-            if !ended {
-                unresolved.push(*pid);
-            }
-        }
-        unresolved
-    }
-
-    /// Freezes every member, then kills nothing until each is confirmed stopped or gone by its
-    /// birth and a following read admits no new member: a stopped tree cannot fork, so no child
-    /// is missed. Stops just sent are read back once; Ok(false) when that read still finds a
-    /// member running, and nothing was killed.
-    fn retire_with(
-        &mut self,
-        mut inspect: impl FnMut() -> io::Result<Vec<ProcessIdentity>>,
-        mut send: impl FnMut(&ProcessIdentity, Signal) -> io::Result<()>,
-        mut settled: impl FnMut(&ProcessIdentity) -> io::Result<bool>,
-    ) -> io::Result<bool> {
-        self.retiring = true;
-        let mut stopped_now = false;
-        let mut confirmed = None;
-        // A frozen tree only shrinks, so the reads are few.
-        for _ in 0..8 {
-            let rows = inspect()?;
-            self.refresh_from(&rows);
-            let members = self.parents_first(&rows);
-            let mut all_settled = true;
-            for row in members
-                .iter()
-                .filter_map(|pid| rows.iter().find(|row| row.pid == *pid))
-            {
-                if !settled(row)? {
-                    all_settled = false;
-                    send(row, Signal::Stop)?;
-                }
-            }
-            if !all_settled {
-                if stopped_now {
-                    return Ok(false);
-                }
-                stopped_now = true;
-                confirmed = None;
-            } else if confirmed.as_ref() == Some(&members) {
-                for pid in members.into_iter().rev() {
-                    self.signal_current(pid, Signal::Kill, &mut inspect, &mut send)?;
-                }
-                return Ok(true);
-            } else {
-                confirmed = Some(members);
-            }
-        }
-        Ok(false)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn all_exited(&self) -> io::Result<bool> {
-        for (pid, start) in &self.owned {
-            let row = witnessed_row(*pid)?;
-            if !witnessed_exit(start, row)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn pin_owned_processes_into(
-        &mut self,
-        handles: &mut OwnedProcessHandles,
-    ) -> io::Result<()> {
-        let rows = snapshot()?;
-        self.refresh_from(&rows);
-        for row in &rows {
-            if row.start.is_empty()
-                && self.owned.contains_key(&row.pid)
-                && !handles.0.contains_key(&row.pid)
-            {
-                return Err(io::Error::other(
-                    "owned process identity is unreadable before pinning",
-                ));
-            }
-            if !self.matches(row) || handles.0.contains_key(&row.pid) {
-                continue;
-            }
-            if let Some(handle) = pin_process(row)? {
-                // Publish each verified handle immediately. A subsequent pin
-                // failure must retain both old and newly acquired ownership.
-                handles.0.insert(row.pid, std::sync::Arc::new(handle));
-            }
-        }
-        for (pid, start) in &self.owned {
-            if !handles.0.contains_key(pid) && !witnessed_exit(start, witnessed_row(*pid)?)? {
-                return Err(io::Error::other("live owned process could not be pinned"));
-            }
         }
         Ok(())
     }
@@ -713,141 +485,6 @@ impl OwnedProcessSignals {
         send_process_signal(row, Signal::Kill)?;
         Ok(true)
     }
-}
-
-/// Verified handles, shared with the stop deadline's record without a new descriptor.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Default)]
-pub(crate) struct OwnedProcessHandles(BTreeMap<u32, std::sync::Arc<std::os::fd::OwnedFd>>);
-
-/// The deadline sweep's hold on one recorded provider session. It keeps no
-/// descriptor of its own: the kernel may be short of them when the deadline
-/// comes, so each member is pinned only to send it one signal.
-#[cfg(target_os = "linux")]
-struct SweptSession {
-    signals: OwnedProcessSignals,
-    /// Handles the session's owner already holds; they need no new descriptor.
-    held: OwnedProcessHandles,
-    frozen: std::collections::BTreeSet<u32>,
-    unpinned: std::collections::BTreeSet<u32>,
-}
-
-/// Ends what each witness still owns, for the stop's deadline exit; it does not
-/// wait or reap. One host-wide census per round serves every witness. Each
-/// member found is frozen through its held handle or one pinned by its
-/// witnessed birth, and every frozen member is then killed the same way. A
-/// frozen member cannot fork, so a round finds new members only where one
-/// forked before it froze; discovery ends with the first round that finds none.
-/// A member that could not be pinned (no descriptor left) still ends with its
-/// process group, whichever group that is, when the whole group is owned.
-/// Returns how many witnesses still had a live process.
-#[cfg(target_os = "linux")]
-pub(crate) fn end_witnessed(owners: Vec<(ProcessWitness, OwnedProcessHandles)>) -> usize {
-    use std::os::fd::AsRawFd;
-    // The deadline exit has nothing left to try when a signal is refused.
-    let send = |handle: std::os::fd::RawFd, signal| {
-        let _ = send_handle_signal(handle, signal);
-    };
-    let mut sessions: Vec<_> = owners
-        .into_iter()
-        .map(|(witness, held)| SweptSession {
-            signals: witness.into_signals(),
-            held,
-            frozen: Default::default(),
-            unpinned: Default::default(),
-        })
-        .collect();
-    for session in &mut sessions {
-        for (pid, handle) in &session.held.0 {
-            if !handle_exited(handle) {
-                send(handle.as_raw_fd(), libc::SIGSTOP);
-                session.frozen.insert(*pid);
-            }
-        }
-    }
-    // An unreadable census ends discovery; what is frozen by then is still killed.
-    while let Ok(rows) = snapshot() {
-        let mut found = false;
-        for session in &mut sessions {
-            session.signals.refresh_from(&rows);
-            // Parents first: a frozen parent forks no further member.
-            for pid in session.signals.parents_first(&rows) {
-                if session.frozen.contains(&pid) {
-                    continue;
-                }
-                match pin_birth(pid, &session.signals.owned[&pid]) {
-                    Ok(Some(handle)) => {
-                        send(handle.as_raw_fd(), libc::SIGSTOP);
-                        session.frozen.insert(pid);
-                        session.unpinned.remove(&pid);
-                        found = true;
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        session.unpinned.insert(pid);
-                    }
-                }
-            }
-        }
-        if !found {
-            break;
-        }
-    }
-    for session in &mut sessions {
-        for pid in &session.frozen {
-            if let Some(handle) = session.held.0.get(pid) {
-                send(handle.as_raw_fd(), libc::SIGKILL);
-                continue;
-            }
-            match pin_birth(*pid, &session.signals.owned[pid]) {
-                Ok(Some(handle)) => send(handle.as_raw_fd(), libc::SIGKILL),
-                Ok(None) => {}
-                Err(_) => {
-                    session.unpinned.insert(*pid);
-                }
-            }
-        }
-    }
-    let mut rows = None;
-    let mut ended = 0;
-    for mut session in sessions {
-        let mut live = !session.frozen.is_empty();
-        if !session.unpinned.is_empty() {
-            let rows = rows.get_or_insert_with(|| snapshot().unwrap_or_default());
-            live |= session.signals.kill_groups_of(&session.unpinned, rows);
-        }
-        ended += usize::from(live);
-    }
-    ended
-}
-
-#[cfg(target_os = "linux")]
-impl OwnedProcessHandles {
-    pub(crate) fn signal(&self, signal: i32) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        for (pid, handle) in &self.0 {
-            if *pid <= 1 {
-                return Err(io::Error::other("reserved child signal target"));
-            }
-            send_handle_signal(handle.as_raw_fd(), signal)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn all_exited(&self) -> bool {
-        self.0.values().all(|handle| handle_exited(handle))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn handle_exited(handle: &std::os::fd::OwnedFd) -> bool {
-    use std::os::fd::AsRawFd;
-    let mut fd = libc::pollfd {
-        fd: handle.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    unsafe { libc::poll(&mut fd, 1, 0) == 1 }
 }
 
 #[cfg(target_os = "linux")]
@@ -1091,21 +728,8 @@ fn send_signal(_: i32, _: Signal) -> io::Result<()> {
     Err(io::Error::other("owned signals unsupported"))
 }
 
-#[cfg(all(test, target_os = "linux"))]
-thread_local! {
-    static CENSUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many host-wide process censuses this thread has taken.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn censuses_on_this_thread() -> usize {
-    CENSUSES.with(std::cell::Cell::get)
-}
-
 #[cfg(target_os = "linux")]
 fn snapshot() -> io::Result<Vec<ProcessIdentity>> {
-    #[cfg(test)]
-    CENSUSES.with(|count| count.set(count.get() + 1));
     let mut rows = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let entry = entry?;
@@ -1832,34 +1456,6 @@ mod tests {
         assert!(witnessed_exit("birth", Some(row(42, 1, 42, "new-birth"))).unwrap());
         assert!(witnessed_exit("birth", None).unwrap());
         assert!(witnessed_exit("birth", Some(row(42, 1, 42, ""))).is_err());
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn repeated_pins_retain_the_same_process_handles() {
-        use std::os::fd::AsRawFd;
-        let mut child = crate::process_spawn::command("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let mut owner = OwnedProcessSignals::for_child(&child).unwrap();
-        let mut handles = OwnedProcessHandles::default();
-        owner.pin_owned_processes_into(&mut handles).unwrap();
-        let before: Vec<_> = handles
-            .0
-            .iter()
-            .map(|(pid, handle)| (*pid, handle.as_raw_fd()))
-            .collect();
-        let repinned = owner.pin_owned_processes_into(&mut handles);
-        let after: Vec<_> = handles
-            .0
-            .iter()
-            .map(|(pid, handle)| (*pid, handle.as_raw_fd()))
-            .collect();
-        crate::runtime::child_shutdown::stop(&mut child, "repin_fixture").unwrap();
-        assert!(repinned.is_ok());
-        assert!(!before.is_empty());
-        assert_eq!(before, after);
     }
 
     /// A process can only rename itself, so a shell does it and then waits.

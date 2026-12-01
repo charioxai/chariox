@@ -41,35 +41,24 @@ fn reject_numeric_pid_signals() -> io::Result<()> {
 }
 
 #[test]
-fn individual_owned_signals_do_not_use_reusable_numeric_pids() {
-    let mut outcomes = Vec::new();
-    for operation in [
-        "signal_owned_processes",
-        "kill_child",
-        "kill_owned_processes",
-    ] {
-        let mut child = crate::process_spawn::command("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let mut owner = OwnedProcessSignals::for_child(&child).unwrap();
-        let result = std::thread::spawn(move || {
-            reject_numeric_pid_signals()?;
-            match operation {
-                "signal_owned_processes" => owner.signal_owned_processes(libc::SIGSTOP),
-                "kill_child" => owner.kill_child().map(|_| ()),
-                _ => owner.kill_owned_processes(),
-            }
-        })
-        .join();
-        // Cleanup runs outside the restricted thread, including after a test failure.
-        let _ = child.kill();
-        child.wait().unwrap();
-        outcomes.push((operation, result.unwrap()));
-    }
+fn an_owned_child_signal_does_not_use_a_reusable_numeric_pid() {
+    let mut child = crate::process_spawn::command("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut owner = OwnedProcessSignals::for_child(&child).unwrap();
+    let result = std::thread::spawn(move || {
+        reject_numeric_pid_signals()?;
+        owner.kill_child().map(|_| ())
+    })
+    .join();
+    // Cleanup runs outside the restricted thread, including after a test failure.
+    let _ = child.kill();
+    child.wait().unwrap();
+    let result = result.unwrap();
     assert!(
-        outcomes.iter().all(|(_, result)| result.is_ok()),
-        "individual signals must address pinned process handles: {outcomes:?}"
+        result.is_ok(),
+        "a child signal must address its pinned process handle: {result:?}"
     );
 }
 

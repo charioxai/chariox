@@ -56,6 +56,8 @@ struct OwnedChild {
     handing_over: bool,
     /// What the output showed when supervision stopped for a hot reload.
     handed_over: Option<OutputSnapshot>,
+    /// The run of a command no resource watch holds (a privileged one).
+    run: Option<crate::runtime::process_resources::Run>,
 }
 
 impl OwnedChild {
@@ -83,6 +85,12 @@ impl OwnedChild {
     fn adopted(pid: u32, birth: u64, wake: &str, origin: Origin, pipes: Vec<OwnedFd>) -> Self {
         Self::of(Leader::Adopted(pid), birth, wake, origin, pipes)
     }
+    /// Keeps `run` for as long as the command is supervised.
+    fn holding(mut self, run: crate::runtime::process_resources::Run) -> Self {
+        self.run = Some(run);
+        self
+    }
+
     fn of(child: Leader, birth: u64, wake: &str, origin: Origin, pipes: Vec<OwnedFd>) -> Self {
         Self {
             child,
@@ -97,6 +105,7 @@ impl OwnedChild {
             pipes,
             handing_over: false,
             handed_over: None,
+            run: None,
         }
     }
     fn fail_settlement(&mut self) {
@@ -336,11 +345,18 @@ fn spawn(
     removed: &[String],
     resources: &crate::runtime::process_resources::PreparedDomain,
 ) -> std::io::Result<Child> {
-    spawn_owned_session(command(wake, argv, cwd, env, removed, resources)?)
+    spawn_owned_session(
+        command(wake, argv, cwd, env, removed, resources)?,
+        &resources.run()?,
+    )
 }
 
-/// The child leads its own session, so the kernel owns its whole group.
-fn spawn_owned_session(mut command: Command) -> std::io::Result<Child> {
+/// The child leads its own session, so the kernel owns its whole group, and
+/// joins `run`, which the caller keeps.
+fn spawn_owned_session(
+    mut command: Command,
+    run: &crate::runtime::process_resources::Run,
+) -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
     #[cfg(target_os = "linux")]
     // SAFETY: prctl is async-signal-safe; the child dies with the kernel.
@@ -352,7 +368,7 @@ fn spawn_owned_session(mut command: Command) -> std::io::Result<Child> {
             Ok(())
         });
     }
-    crate::process_spawn::spawn_command(command)
+    crate::process_spawn::spawn_command(command, run)
 }
 
 /// Counts the process under its agent's share of the memory ceiling and lists
@@ -884,7 +900,7 @@ impl KernelRuntimeState {
 #[cfg(test)]
 mod tests {
     pub(super) fn test_resources() -> crate::runtime::process_resources::PreparedDomain {
-        crate::runtime::process_resources::PreparedDomain::for_tests()
+        crate::runtime::process_resources::PreparedDomain::new("test").unwrap()
     }
 
     use super::*;

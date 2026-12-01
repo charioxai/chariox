@@ -162,6 +162,14 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         std::env::remove_var(name);
     }
     let config_load_ms = config_started.elapsed().as_millis();
+    // Before any child: the kernel's own cgroup contains every provider process.
+    #[cfg(target_os = "linux")]
+    if let Err(cause) = chariox_kernel::runtime::containment::establish() {
+        eprintln!(
+            "{} ({cause})",
+            chariox_kernel::runtime::containment::REFUSAL
+        );
+    }
     let shutdown = chariox_kernel::shutdown::ShutdownWatchdog::install().map_err(|error| {
         chariox_kernel::DaemonError::LocalTransport {
             operation: "shutdown watchdog",
@@ -188,6 +196,9 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
     chariox_kernel::shutdown::stage("process log writer");
     drop(_process_logs);
     shutdown.finish(runtime_abandoned);
+    // A provider start queued when the stop began has no Room left to end it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    chariox_kernel::runtime::containment::end_runs();
     result
 }
 

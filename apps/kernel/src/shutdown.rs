@@ -133,10 +133,10 @@ pub fn begin() {
         state.started.get_or_insert_with(Instant::now);
         shared.changed.notify_one();
         drop(state);
-        // No provider process is admitted from here. An account server has no
-        // Room whose cleanup would refuse it, and a stop the deadline cuts off
-        // ends only the processes recorded.
-        crate::runtime::provider_exit_groups::close();
+        // The deadline is armed: from here no process starts. A spawn already
+        // handed to the spawn owner still runs, into its run, which the stop
+        // or its deadline ends.
+        crate::process_spawn::close();
     }
 }
 
@@ -216,6 +216,22 @@ fn blocking_names(state: &State) -> String {
     }
 }
 
+/// Standard error, without waiting on a reader that does not read.
+fn write_without_waiting(message: &str) {
+    #[cfg(unix)]
+    // SAFETY: standard error and a buffer that outlives the calls. The flag
+    // stays set: the process ends right after.
+    unsafe {
+        let flags = libc::fcntl(libc::STDERR_FILENO, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(libc::STDERR_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
+    }
+    #[cfg(not(unix))]
+    eprint!("{message}");
+}
+
 fn watch(shared: Arc<Shared>, budget: Duration) {
     let mut state = shared.state.lock().expect("shutdown state");
     let mut reload_slow_reported = false;
@@ -239,15 +255,14 @@ fn watch(shared: Arc<Shared>, budget: Duration) {
                 let stage = state.stage;
                 let tasks = blocking_names(&state);
                 drop(state);
+                // The regular logger may itself be blocked on its sink, and
+                // so may standard error: the diagnostic never waits.
+                write_without_waiting(&format!("kernel shutdown budget exhausted after {} ms; abandoning {stage} and remaining shutdown work; outstanding blocking jobs: {tasks}; ending every provider process and the kernel\n", budget.as_millis()));
                 // The abandoned cleanup would have ended the providers; nothing
-                // else does when only this process is stopped.
-                #[cfg(target_os = "linux")]
-                let ended = crate::runtime::provider_exit_groups::end_all();
-                #[cfg(not(target_os = "linux"))]
-                let ended = 0;
-                // The regular logger may itself be blocked on its sink. Keep
-                // the final diagnostic independent of it and of the runtime.
-                eprintln!("kernel shutdown budget exhausted after {} ms; abandoning {stage} and remaining shutdown work; outstanding blocking jobs: {tasks}; ended {ended} provider sessions; exiting 0", budget.as_millis());
+                // else does when only this process is stopped. One write ends
+                // every run and this process (`runtime::containment`).
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                crate::runtime::containment::end_everything();
                 std::process::exit(0);
             }
             (state, _) = shared
@@ -278,9 +293,13 @@ pub(crate) mod deadline_exit_test {
     /// then exits once its stdin closes.
     pub(crate) const LAUNCHER_OF_A_HELPER: &str = "read _; python3 -c 'import os, sys, time; os.setsid(); open(sys.argv[1], \"a\").write(str(os.getpid()) + \"\\n\"); time.sleep(301)' \"$0\" & read _";
 
-    /// Set only in the re-run child: where its provider processes write their PIDs.
+    /// Set only in the re-run child: where its provider processes write their
+    /// PIDs. The child is a kernel of its own: the run it was started in is its
+    /// cgroup, which its deadline ends.
     pub(crate) fn pid_file() -> Option<PathBuf> {
-        std::env::var_os(PID_FILE).map(PathBuf::from)
+        let pid_file = std::env::var_os(PID_FILE).map(PathBuf::from)?;
+        crate::runtime::containment::establish().expect("the test kernel's own cgroup");
+        Some(pid_file)
     }
 
     fn pids(pid_file: &Path) -> Vec<i32> {
@@ -306,6 +325,39 @@ pub(crate) mod deadline_exit_test {
     /// In the child: once `count` provider processes run, the stop's deadline exits it.
     pub(crate) fn exit_at_the_deadline(pid_file: &Path, count: usize) -> ! {
         wait_for_providers(pid_file, count);
+        deadline()
+    }
+
+    /// As `exit_at_the_deadline`, with only `free` descriptors left to the
+    /// kernel when the deadline comes.
+    pub(crate) fn exit_at_the_deadline_with_free_descriptors(
+        pid_file: &Path,
+        count: usize,
+        free: usize,
+    ) -> ! {
+        wait_for_providers(pid_file, count);
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur = limit.rlim_cur.min(256);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut files = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") {
+            files.push(file);
+        }
+        files.truncate(files.len().saturating_sub(free));
+        let left = std::fs::File::open("/dev/null").map(|_| ()).is_ok();
+        assert_eq!(left, free > 0, "{free} free descriptors were asked for");
+        let _held = files;
+        deadline()
+    }
+
+    fn deadline() -> ! {
         let watchdog = super::ShutdownWatchdog::start(Duration::from_millis(100)).unwrap();
         let mut state = watchdog.shared.state.lock().unwrap();
         state.started = Some(Instant::now());
@@ -319,15 +371,28 @@ pub(crate) mod deadline_exit_test {
     /// Runs test `name` as that child and returns the provider PIDs still running
     /// after it exited (ended in the end, by their exact PID) with its diagnostic.
     pub(crate) fn run(name: &str, count: usize) -> (Vec<i32>, String) {
+        use std::os::unix::process::ExitStatusExt;
         let root = crate::test_support::TestWorktree::new("deadline-exit");
         let pid_file = root.path().join("provider-pids");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        // The child kernel's cgroup: a run of this one, so its deadline ends
+        // only what it started.
+        let kernel = crate::runtime::process_resources::Run::new("deadline-exit-test").unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", name, "--nocapture"])
             .env(PID_FILE, &pid_file)
-            .output()
-            .unwrap();
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        kernel.join(&mut command);
+        let output = command.spawn().unwrap().wait_with_output().unwrap();
+        drop(kernel);
         let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(output.status.success(), "{diagnostic}");
+        // One write ended the child kernel with all it started.
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{diagnostic}");
+        assert!(
+            diagnostic.contains("ending every provider process and the kernel"),
+            "{diagnostic}"
+        );
         let pids = pids(&pid_file);
         assert_eq!(pids.len(), count, "{diagnostic}");
         // Ended means gone, or a zombie its new parent has yet to reap.
@@ -354,6 +419,24 @@ pub(crate) mod deadline_exit_test {
             }
         }
         (survivors, diagnostic)
+    }
+
+    /// Runs test `name` as a child kernel that ends on its own; returns its
+    /// diagnostic.
+    pub(crate) fn run_to_completion(name: &str) -> String {
+        let kernel = crate::runtime::process_resources::Run::new("stop-test").unwrap();
+        let root = crate::test_support::TestWorktree::new("stop-test");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", name, "--nocapture"])
+            .env(PID_FILE, root.path().join("provider-pids"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        kernel.join(&mut command);
+        let output = command.spawn().unwrap().wait_with_output().unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{diagnostic}");
+        diagnostic
     }
 }
 
@@ -389,7 +472,6 @@ mod tests {
             diagnostic.contains("abandoning Files blocking writer"),
             "{diagnostic}"
         );
-        assert!(diagnostic.contains("exiting 0"), "{diagnostic}");
     }
 
     /// The deadline exit skips the cleanup that ends providers; under systemd
@@ -435,10 +517,6 @@ mod tests {
             survivors.is_empty(),
             "{survivors:?} outlived the deadline exit: {diagnostic}"
         );
-        assert!(
-            diagnostic.contains("ended 1 provider sessions"),
-            "{diagnostic}"
-        );
     }
 
     #[test]
@@ -479,7 +557,6 @@ mod tests {
         );
         assert!(diagnostic.contains("at provider sessions"), "{diagnostic}");
         assert!(!diagnostic.contains("abandoning"), "{diagnostic}");
-        assert!(!diagnostic.contains("exiting 0"), "{diagnostic}");
     }
 
     #[test]
