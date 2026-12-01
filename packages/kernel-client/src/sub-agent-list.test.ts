@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AgentTree, AgentTreeNode, AgentTreeState } from "./kernel-types-runtime.js"
-import { subAgentPanels, subAgentRows, subAgentStripe, visibleSubAgentRows } from "./sub-agent-list.js"
+import { cancelRunningSubAgentsRequests, subAgentPanels, subAgentRows, subAgentStripe, visibleSubAgentRows } from "./sub-agent-list.js"
 
 const node = (id: string, parent: string | null, state: AgentTreeState, extra: Partial<AgentTreeNode> = {}): AgentTreeNode => ({
   agent_id: id, parent_agent_id: parent ?? "room-agent", kernel_id: null, alias: id, provider: "p", model: null,
@@ -33,7 +33,7 @@ test("AO-UI-01 needs you leads, then running, waiting and done; plural of need",
     node("a1", null, "running"), node("a2", null, "running"), node("a3", null, "waiting", { needs_user: true }),
     node("a4", null, "waiting"), node("a5", null, "ended"), node("a6", null, "idle"),
   ])
-  assert.deepEqual(subAgentStripe(mixed), { text: "1 sub-agent needs you · 2 running · 1 waiting · 2 done", needsYou: true })
+  assert.deepEqual(subAgentStripe(mixed), { text: "1 sub-agent needs you · 2 running · 1 waiting · 2 done", needsYou: true, running: [{ agentId: "a1" }, { agentId: "a2" }] })
   const two = tree([node("a1", null, "waiting", { needs_user: true }), node("a2", null, "waiting", { needs_user: true })])
   assert.equal(subAgentStripe(two)!.text, "2 sub-agents need you")
   assert.equal(subAgentStripe(tree([node("a1", null, "ended"), node("a2", null, "error"), node("a3", null, "idle")]))!.text, "3 sub-agents done")
@@ -97,4 +97,18 @@ test("row 524 rows and panels carry the wait status; an idle node is idle, a nee
   assert.ok(subAgentRows(t, now)[0]!.status.startsWith("waiting: timer 'check' (due "))
   assert.deepEqual(flat(subAgentRows(t, now)).slice(1), ["a2:needs you", "a3:idle", "a4:stalled: no provider activity for 15 min"])
   assert.deepEqual(flat(subAgentPanels(t, now)).slice(1), ["a2:waiting", "a3:idle", "a4:stalled: no provider activity for 15 min"])
+})
+
+test("row 816: the stripe's × stops every running sub-agent through Stop, each in its own Room, and nothing else", () => {
+  const t = tree([
+    node("a1", null, "running"), node("a2", null, "starting", { room_id: "other-room" }), node("a3", null, "waiting"),
+    node("a4", null, "waiting", { needs_user: true }), node("a5", null, "ended"),
+  ])
+  const stripe = subAgentStripe(t)!
+  assert.equal(stripe.text, "1 sub-agent needs you · 2 running · 1 waiting · 1 done")
+  assert.deepEqual(cancelRunningSubAgentsRequests(stripe, "room", "terminal"), [
+    { CancelActivePrompt: { session_id: "room", attachment_id: "terminal", target_agent_id: "a1" } },
+    { CancelActivePrompt: { session_id: "other-room", attachment_id: "terminal", target_agent_id: "a2" } },
+  ])
+  assert.deepEqual(cancelRunningSubAgentsRequests(subAgentStripe(tree([node("a1", null, "waiting")]))!, "room", "terminal"), [])
 })

@@ -2,6 +2,7 @@
 // tree revision is the source for reads; Room snapshots only reconcile membership. This file also routes the keys.
 import { createEffect, createSignal, onCleanup, untrack } from "solid-js"
 import { SubAgentsController } from "@chariox/kernel-client/sub-agents-controller"
+import { cancelRunningSubAgentsRequests } from "@chariox/kernel-client/sub-agent-list"
 import { dialogTextWidth } from "./cli-dialog-panel-size.js"
 import type { LocalIpcClient } from "./ipc.js"
 import type { RuntimeInteraction, RuntimeSession } from "./cli-types.js"
@@ -13,7 +14,11 @@ export function createCliSubAgentsComposition(deps: {
   client: LocalIpcClient
   session(): RuntimeSession
   attached(): boolean
+  /** This terminal's attachment in the Room; the ×'s Stops are sent under it. */
+  attachmentId(): string | null
   focusedAgentId(): string | null
+  /** Reports a Stop of the × the kernel refused. */
+  failed(error: unknown): void
   width(): number
 }) {
   const [revision, setRevision] = createSignal(0)
@@ -72,7 +77,19 @@ export function createCliSubAgentsComposition(deps: {
     },
     stripeFor(agentId: string | null | undefined) {
       const stripe = deps.attached() ? controller.stripe(agentId) : null
-      return stripe && { ...stripe, open: () => { controller.select(agentId ?? null); controller.openCard() } }
+      return stripe && {
+        text: stripe.text, needsYou: stripe.needsYou, running: stripe.running.length,
+        open: () => { controller.select(agentId ?? null); controller.openCard() },
+        cancelRunning: () => {
+          const attachment = deps.attachmentId()
+          if (!deps.attached() || !attachment) return
+          // The Room is read at the click, so a stripe drawn before the person left cannot stop another Room's agents.
+          void Promise.all(cancelRunningSubAgentsRequests(stripe, deps.session().id, attachment).map(async request => {
+            const reply = await deps.client.send<Record<string, unknown>>(request)
+            if (!("PromptCancelled" in reply) && !("NothingToStop" in reply)) throw Error("The kernel did not confirm the Stop.")
+          })).catch(deps.failed)
+        },
+      }
     },
     cardRows: () => subAgentsCardRows(controller.lines(), controller.selectedIndex, new Set(controller.lines().filter(row => controller.isCollapsed(row.id)).map(row => row.id)), dialogTextWidth(deps.width())),
     closeCard: () => controller.closeCard(),

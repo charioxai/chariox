@@ -1,5 +1,6 @@
 // What the sub-agents stripe, list card and sub-view show, selected from the kernel's `AgentTree`: plain counts,
 // one state word per agent, the hierarchy in creation order. Status only; a decision is never read here.
+import { cancelActivePromptRequest } from "./ipc-terminal-runtime-requests.js"
 import type { AgentTree, AgentTreeNode } from "./kernel-types-runtime.js"
 import { agentStatusLine } from "./wait-reason.js"
 
@@ -26,6 +27,8 @@ export type SubAgentPanel = Omit<SubAgentRow, "children">
 export interface SubAgentStripe {
   readonly text: string
   readonly needsYou: boolean
+  /** The sub-agents in a turn now, with the Room each runs in when it is not the room agent's: what the stripe's × stops. */
+  readonly running: readonly { readonly agentId: string; readonly roomId?: string }[]
 }
 
 const wordOf = (node: AgentTreeNode): Exclude<SubAgentWord, "needs you"> => {
@@ -98,5 +101,13 @@ export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
   const text = parts.filter(([n]) => n > 0)
     .map(([n, word], index) => index === 0 ? `${n} ${n === 1 ? "sub-agent" : "sub-agents"} ${word === "needs you" && n > 1 ? "need you" : word}` : `${n} ${word}`)
     .join(" · ")
-  return { text, needsYou: needsYou > 0 }
+  const running = tree.nodes.filter(node => wordOf(node) === "running")
+    .map(node => node.room_id ? { agentId: node.agent_id, roomId: node.room_id } : { agentId: node.agent_id })
+  return { text, needsYou: needsYou > 0, running }
+}
+
+/** The stripe's ×: one Stop per running sub-agent, the same `CancelActivePrompt` a Stop of that agent sends, each in
+ * the Room the sub-agent runs in. The kernel checks each against the owner as for any Stop. */
+export function cancelRunningSubAgentsRequests(stripe: SubAgentStripe, sessionId: string, attachmentId: string) {
+  return stripe.running.map(node => cancelActivePromptRequest(node.roomId ?? sessionId, attachmentId, node.agentId))
 }

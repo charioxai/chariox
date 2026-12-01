@@ -594,7 +594,7 @@ export function CharioxCliApp(props: { bootstrap: BootstrapState }) {
     getCwd: () => process.cwd(),
     flashFooter: (message, tone, display) => flashFooter(message, tone, display),
   })
-  const subAgents = createCliSubAgentsComposition({ client, session: sessionState, attached: isAttached, focusedAgentId, width: () => dimensions().width })
+  const subAgents = createCliSubAgentsComposition({ client, session: sessionState, attached: isAttached, attachmentId: () => attachmentState()?.id ?? null, focusedAgentId, width: () => dimensions().width, failed: error => appLogger?.error("sub_agents_cancel_failed", { error: formatError(error) }) })
   const {
     assignDialogOverlayBox, closeActiveDialogOverlay, closeHotkeys, closeSessionBrowserDialog,
     closeTerminalPairingDialog, captureCopyKey, capturePaste, replayCopyKey, discardCopyInput, copyPromptSelection, dialogOverlayOpen, handleHotkeysToggleShortcut,
