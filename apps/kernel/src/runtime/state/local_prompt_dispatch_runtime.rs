@@ -3,7 +3,6 @@
 //! This module owns writing admitted prompts or cancellation signals to local provider runtimes,
 //! including structured prompt I/O and provider-runtime lane spawning.
 
-use super::owned::OwnedPromptCancellation;
 use super::structured_prompt_dispatch::SteerReceipt;
 use super::*;
 
