@@ -1945,6 +1945,54 @@ test('posterOnly video region skips cdp_crop screenshot on reset', async () => {
  assert.equal(shots, 0);
 });
 
+test('navigation_preview and reset carry committed frame URL when a history or redirect commit lands before reconciliation', async () => {
+ const { KernelBrowserHost } = await import('./kernel-browser-host.mjs');
+ const host = Object.create(KernelBrowserHost.prototype);
+ host.generation = 1;
+ host.tabs = new Map([['t1', { tab_id: 't1', target_id: 'target-1', document_id: 'doc-a', url: 'https://a.example/', title: 'A' }]]);
+ // Simulate Page.frameNavigated committing page B (redirect or Back/Forward) before reconcile() updates stored tab.
+ host.browser = {
+  connection: { isOpen: () => true },
+  documentIdsByTarget: new Map([['target-1', 'doc-b']]),
+  currentPageFrame: targetId => targetId === 'target-1'
+   ? { sessionId: 's1', frame: { id: 'f1', loaderId: 'doc-b', url: 'https://b.example/redirected' } }
+   : null,
+ };
+ const resolved = await host.mirrorTarget({ tab_id: 't1', generation: 1 });
+ assert.equal(resolved.document_id, 'doc-b');
+ assert.equal(resolved.url, 'https://b.example/redirected');
+
+ // Verify Mirror2 navigation_preview and reset both emit the committed URL paired with doc-b, never stale page A URL.
+ const policy = {};
+ const world = { connection: host.browser.connection, sessionId: 's1', contextId: 1, ref: 'm', frame: { id: 'f1', loaderId: 'doc-b', url: 'https://b.example/redirected' } };
+ host.protection = policy;
+ host.pageSize = pageSize;
+ host.scales = new Map([['t1', 1]]);
+ host.layoutRevisions = new Map();
+ const streams = new Map();
+ const mirror = new Mirror2({ host, streams, require: () => stream });
+ mirror.world = async () => world;
+ mirror.protectTargets = async () => {};
+ mirror.prefetchSheets = () => {};
+ mirror.snapshotOnce = async () => ({ root: 'n1', nodes: [{ id: 'n1', parent: null, kind: 'document' }], ops: [], sheets: [], resources: [], scroll: [0, 0], focused: null, selection: null, snapshot_complete: true });
+ mirror.sheetOps = async () => [];
+ mirror.markClosedHosts = async () => {};
+ mirror.askWheel = async () => false;
+ mirror.tiles = async () => [];
+ mirror.encode = async (_s, packet) => packet;
+ const stream = mirror.stream({ id: 'sub1', scope: 'scope', audience: 'owner', tab_id: 't1', expires: Date.now() + 60_000, policy, initialDocument: 'doc-a', navigationPreview: true });
+ streams.set('sub1', stream);
+ stream.document_id = 'doc-a';
+ const preview = await mirror.packet(stream, { subscription_id: 'sub1', generation: 1, after_sequence: 0 }, 'scope', undefined, Date.now(), stream.hurry);
+ assert.equal(preview.fallback, 'navigation_preview');
+ assert.equal(preview.document_id, 'doc-b');
+ assert.equal(preview.url, 'https://b.example/redirected');
+ const reset = await mirror.packet(stream, { subscription_id: 'sub1', generation: 1, after_sequence: preview.sequence }, 'scope', undefined, Date.now(), stream.hurry);
+ assert.equal(reset.reset, true);
+ assert.equal(reset.document_id, 'doc-b');
+ assert.equal(reset.url, 'https://b.example/redirected');
+});
+
 test('discoverClosedHosts batches closedChecked and skips idOfNode when no closed shadow roots exist', async () => {
  const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
  const calls = [];
