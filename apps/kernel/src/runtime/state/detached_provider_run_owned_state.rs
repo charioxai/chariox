@@ -58,8 +58,10 @@ impl KernelRuntimeOwnedState {
                     projected.mark_ended();
                     self.provider_run_projection.update(projected);
                 }
-                self.session_store
-                    .set_active_provider_run(session_id, None)?;
+                self.clear_active_provider_run_session_pointer(
+                    session_id,
+                    &active_provider_run_id,
+                )?;
             }
             Err(error) => return Err(error),
         }

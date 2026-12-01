@@ -378,7 +378,43 @@ async fn a_predecessor_removed_during_a_failed_launchs_cleanup_does_not_get_the_
 /// it; the removal then publishes the end and lets go of the Room, so no ended run keeps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leased_predecessor_removed_during_a_failed_launchs_cleanup_does_not_get_the_room() {
-    let worktree = crate::test_support::TestWorktree::new("pump-selection-hand-back-leased");
+    a_leased_run_ended_during_a_failed_launchs_cleanup(
+        "pump-selection-hand-back-leased",
+        |runtime, _, agent| {
+            runtime
+                .owned
+                .destroy_agent(agent.id(), crate::session::DEFAULT_LOCAL_USER_ID)
+                .map(drop)
+        },
+    )
+    .await;
+}
+
+/// Review P2 on #1854 (r10): the same with the leased agent moved home. The move's commit ends the
+/// projected run while a failed launch's cleanup holds the Room, and that cleanup hands the Room back
+/// before the end is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leased_predecessor_moved_home_during_a_failed_launchs_cleanup_does_not_get_the_room() {
+    a_leased_run_ended_during_a_failed_launchs_cleanup(
+        "pump-selection-hand-back-move-home",
+        |runtime, session_id, agent| {
+            runtime
+                .owned
+                .retire_agent_move_provider_projection(session_id, agent)
+                .map(drop)
+        },
+    )
+    .await;
+}
+
+/// A leased agent's projected run holds the Room; a local launch fails, and its cleanup has
+/// checked that run as the Room's previous run when `end` ends it. `end` pauses after marking the
+/// run ended, before publishing that end; the cleanup then hands the Room back to the run.
+async fn a_leased_run_ended_during_a_failed_launchs_cleanup(
+    name: &str,
+    end: fn(&KernelRuntimeState, &str, &crate::agent::AgentInstance) -> Result<(), DaemonError>,
+) {
+    let worktree = crate::test_support::TestWorktree::new(name);
     let mut app =
         DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).expect("daemon should boot");
     let (session, leased_agent) = crate::app::KernelSessionService::new(&mut app)
@@ -407,6 +443,7 @@ async fn a_leased_predecessor_removed_during_a_failed_launchs_cleanup_does_not_g
             },
         )
         .expect("leased agent should bind");
+    let leased_agent = app.agents.get_agent(leased_agent.id()).unwrap();
     let leased_run_id = "leased:leased-agent-1:worker-run-1";
     let mut worker_run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
         "worker-run-1",
@@ -478,10 +515,10 @@ async fn a_leased_predecessor_removed_during_a_failed_launchs_cleanup_does_not_g
     reached
         .await
         .expect("the cleanup reaches its hand-back of the Room");
-    // The removal stops after marking the leased run ended, before publishing that end.
+    // The end stops after marking the leased run ended, before publishing it.
     let (removal_reached_tx, removal_reached) = std::sync::mpsc::channel();
     let (removal_release, removal_release_rx) = std::sync::mpsc::channel();
-    *super::super::agent_lifecycle_owned_state::LEASED_REMOVAL_PAUSE
+    *super::super::provider_focus_owned_state::PROJECTED_RUN_END_PAUSE
         .lock()
         .unwrap() = Some((
         leased_run_id.to_owned(),
@@ -490,17 +527,13 @@ async fn a_leased_predecessor_removed_during_a_failed_launchs_cleanup_does_not_g
     ));
     let removal = {
         let runtime = runtime.clone();
-        let agent_id = leased_agent.id().to_owned();
-        tokio::task::spawn_blocking(move || {
-            runtime
-                .owned
-                .destroy_agent(&agent_id, crate::session::DEFAULT_LOCAL_USER_ID)
-        })
+        let session_id = session_id.clone();
+        tokio::task::spawn_blocking(move || end(&runtime, &session_id, &leased_agent))
     };
     tokio::task::spawn_blocking(move || removal_reached.recv())
         .await
         .unwrap()
-        .expect("the removal reaches the leased run's end");
+        .expect("the end reaches the leased run");
     release.send(()).unwrap();
     cleanup.await.unwrap();
     assert_eq!(
@@ -509,7 +542,7 @@ async fn a_leased_predecessor_removed_during_a_failed_launchs_cleanup_does_not_g
         "the cleanup handed the Room back to the leased run, still published as running"
     );
     removal_release.send(()).unwrap();
-    removal.await.unwrap().expect("the leased agent is removed");
+    removal.await.unwrap().expect("the leased run is ended");
 
     assert_eq!(
         runtime
@@ -518,12 +551,12 @@ async fn a_leased_predecessor_removed_during_a_failed_launchs_cleanup_does_not_g
             .get(leased_run_id)
             .map(|run| run.state()),
         Some(crate::provider::ProviderRunState::Ended),
-        "the removed agent's leased run ended"
+        "the leased run ended"
     );
     assert_eq!(
         active_run(),
         None,
-        "the Room does not point at the removed agent's ended run"
+        "the Room does not point at the leased agent's ended run"
     );
 }
 
