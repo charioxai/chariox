@@ -2207,3 +2207,27 @@ test('unacked large packet holds continuation and deferred sheets while deliveri
  assert.ok(p2.ops.some(op => op.op === 'css' && op.id === 9), 'deferred sheet is delivered right after ack');
  await p3Promise;
 });
+
+test('v2 mirror_subscribe inlines initial_packet when early snapshot finishes promptly', async () => {
+ const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+ const policy = { targets: [] }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.com/' };
+ const connection = { isOpen: () => true, send: async () => ({}) };
+ const host = {
+  protection: policy, generation: 1, pageSize, scales: new Map(),
+  viewport: () => ({ width: 1280, height: 800, device_scale_factor: 1 }),
+  mirrorTarget: async () => tab,
+  browser: {
+   connection,
+   documentIdsByTarget: new Map([['T', 'D1']]),
+   resolvePageTarget: async () => ({ connection, sessionId: 'S' }),
+   inputCapture: { hold: async () => async () => {} },
+  },
+ };
+ const service = new MirrorService(host);
+ const fakeReset = { wire: 2, subscription_id: 'sub', tab_id: 't', generation: 1, document_id: 'D1', sequence: 1, base_sequence: null, reset: true, snapshot_complete: true, css_width: 1280, css_height: 800, device_scale_factor: 1, scroll: [0, 0], focused: null, selection: null, resources: [], tiles: [] };
+ service.v2.begin = stream => { stream.early = Promise.resolve(fakeReset); stream.earlyPolicy = policy; stream.earlyLayout = service.v2.layoutKey(stream.tab_id); };
+ const sub = await service.subscribe({ tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2 }, 'scope');
+ assert.deepEqual(sub.initial_packet, fakeReset, 'fast early packet is inlined in mirror_subscribe reply');
+ const stream = service.streams.get(sub.subscription_id);
+ assert.ok(stream.early, 'older clients that ignore initial_packet can still consume stream.early via mirror_next(0)');
+});

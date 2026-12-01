@@ -487,7 +487,7 @@ export class Mirror2 {
     const lost = this.lost(stream, command, scope, resend);
     if (lost) return lost;
     // MP-11: a packet built before a protection change never reaches the viewer.
-    if (stream.early && (stream.earlyPolicy !== this.host.protection || stream.earlyLayout !== this.layoutKey(stream.tab_id))) stream.early = null;
+    if (stream.early && (command.after_sequence > 0 || stream.earlyPolicy !== this.host.protection || stream.earlyLayout !== this.layoutKey(stream.tab_id))) stream.early = null;
     if (stream.early && command.after_sequence === 0 && command.resend === undefined) {
       const run = stream.early; stream.early = null;
       if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); }

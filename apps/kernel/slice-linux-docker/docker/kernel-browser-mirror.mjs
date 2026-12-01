@@ -70,7 +70,8 @@ export class MirrorService {
     this.expire();if(this.streams.size>=8||![1,2].includes(command.device_scale_factor)||![undefined,1,2].includes(command.wire))throw new Error('MP-11: mirror negotiation bounds');
     // MP-08/MP-10: a v2 viewer reads only its own Tab's live document; a full all-tab reconcile
     // waits for busy (loading) pages and delayed every new Tab's and Tab switch's first paint.
-    const tab=await (command.wire===2&&this.host.displayTarget?this.host.displayTarget(command):this.host.target(command)),scale=this.host.viewport().device_scale_factor;
+    const resolveTarget=command.wire===2?(this.host.mirrorTarget??this.host.displayTarget):null;
+    const tab=await (resolveTarget?resolveTarget.call(this.host,command):this.host.target(command)),scale=this.host.viewport().device_scale_factor;
     if(this.host.scales.has(tab.tab_id) && this.host.scales.get(tab.tab_id)!==scale)throw new Error('MP-08: canonical mirror geometry already selected');
     // MP-08/MP-10: target() reconciles the kernel-owned viewport. An
     // attached mirror is an observer and must never resize the shared page.
@@ -90,8 +91,19 @@ export class MirrorService {
       try{await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument:tab.document_id,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
 
       catch(error){await releaseRender().catch(()=>{});throw error;}
-      this.v2.begin(this.streams.get(subscription_id),scope,this.host.generation);
-      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{})};}
+      const stream=this.streams.get(subscription_id);
+      this.v2.begin(stream,scope,this.host.generation);
+      // Inline the early first packet in the subscribe reply when ready quickly so a newly opened
+      // Tab saves a full WAN RTT before its first paint; slow builds fall back to mirror_next(0).
+      let initial_packet;
+      if(stream?.early){
+        let timer;
+        try{
+          const ready=await Promise.race([stream.early,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),250);})]);
+          if(ready&&this.streams.get(subscription_id)===stream&&stream.earlyPolicy===this.host.protection&&stream.earlyLayout===this.v2.layoutKey(stream.tab_id))initial_packet=ready;
+        }catch{}finally{clearTimeout(timer);}
+      }
+      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(initial_packet?{initial_packet}:{}),...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{})};}
     this.streams.set(subscription_id,{scope,audience,tab_id:tab.tab_id,sequence:0,epochs:[],previous:null,resources:new Map(),cache:new Map(),hasher:new MirrorTreeHasher(),fallback:new Set(),expires:Date.now()+lifetime,policy:null});
     return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale};
     } catch(error) {await this.host.releaseLayout?.(tab.tab_id,subscription_id);throw error;}
