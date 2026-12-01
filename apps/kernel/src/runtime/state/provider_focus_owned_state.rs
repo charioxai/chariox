@@ -265,21 +265,27 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
-    /// The Room lets go of `provider_run_id` only while it still names that run, in one step: a
-    /// newer owner that took the Room meanwhile keeps it.
     pub(super) fn clear_active_provider_run_session_pointer(
         &self,
         session_id: &str,
         provider_run_id: &str,
     ) -> Result<(), DaemonError> {
-        self.session_store
-            .hand_back_active_provider_run(session_id, provider_run_id, None)?;
+        if self
+            .session_store
+            .get_session(session_id)?
+            .active_provider_run_id()
+            == Some(provider_run_id)
+        {
+            self.session_store
+                .set_active_provider_run(session_id, None)?;
+        }
         Ok(())
     }
 
-    /// Ends a projected (leased) run. Its end is published before the Room lets go of it: a failed
-    /// launch that hands the Room back to the run in between rechecks it, sees it ended and gives
-    /// the Room up again.
+    /// Ends a projected (leased) run. Its end is published before the Room lets go of it, and the
+    /// Room lets go only while it still names that run: a failed launch that hands the Room back
+    /// to the run in between rechecks it, sees it ended and gives the Room up again, and a newer
+    /// owner of the Room keeps it.
     pub(super) fn end_projected_provider_run(
         &self,
         session_id: &str,
@@ -290,7 +296,8 @@ impl KernelRuntimeOwnedState {
         #[cfg(test)]
         pause_projected_run_end(&run_id);
         self.provider_run_projection.update(run);
-        self.clear_active_provider_run_session_pointer(session_id, &run_id)?;
+        self.session_store
+            .hand_back_active_provider_run(session_id, &run_id, None)?;
         self.clear_prompt_activity(&run_id);
         Ok(())
     }
