@@ -896,6 +896,7 @@ export class KernelBrowserHost {
       const activeId = [...this.tabs.values()].find(t => t.target_id === this.activeTarget)?.tab_id ?? null;
       this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
       const state = this.tabState();
+      if (!background) this.mirror?.v2?.prewarmOpen?.(tab);
       void this.save().catch(() => {});
       return { ...state, tab_id: tabId };
     }

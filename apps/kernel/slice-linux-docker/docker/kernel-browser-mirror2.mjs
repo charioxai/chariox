@@ -557,6 +557,23 @@ export class Mirror2 {
     })().catch(() => null);
     stream.prewarm = { documentId: docId, promise };
   }
+  // Overlap isolated-world creation and observer installation with the WAN RTT between
+  // open() replying and mirror_subscribe arriving for a newly opened foreground Tab.
+  prewarmOpen(tab) {
+    if (!tab?.target_id || !tab?.document_id) return;
+    const browser = this.host.browser;
+    if (!browser) return;
+    void (async () => {
+      const cached = browser.currentPageFrame?.(tab.target_id);
+      const { connection, sessionId } = cached ?? await browser.resolvePageTarget(tab.target_id);
+      const frame = cached?.frame ?? (await connection.send('Page.getFrameTree', {}, sessionId))?.frameTree?.frame;
+      if (!frame || frame.loaderId !== tab.document_id) return;
+      const world = await browser.ensureFocusWorld(connection, sessionId, tab.target_id, frame);
+      if (!world?.contextId || world.mirror2Installed) return;
+      const installed = await connection.send('Runtime.evaluate', { expression: `typeof globalThis.__charioxMirror2?.get === "function" || ${mirror2ObserverExpression()}`, ...worldContext(world), returnByValue: true }, sessionId);
+      if (!installed.exceptionDetails && installed.result?.value === true) world.mirror2Installed = true;
+    })().catch(() => {});
+  }
   // The viewer keeps its native preview of a document until the DOM mirror can be built. This reset only says "still preparing".
   previewPacket(stream, command, scope, tabId, documentId, started, url = undefined) {
     if (this.service.require(command.subscription_id, scope, command.generation) !== stream || this.host.generation !== command.generation) throw new Error('MP-11: stale mirror subscription');
