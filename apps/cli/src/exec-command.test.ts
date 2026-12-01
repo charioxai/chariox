@@ -627,3 +627,27 @@ test("exec asks for no hold once its deadline has passed", { timeout: 5_000 }, a
   assert.equal(lists, 0, "no hold is asked for after the deadline")
   assert.deepEqual(warnings, [])
 })
+
+test("exec keeps asking for the hold while its launch is only starting", { timeout: 5_000 }, async () => {
+  let reads = 0
+  let lists = 0
+  const send = async (body: Record<string, unknown>) => {
+    const op = (body.RunCommand as { operation: { operation: string } }).operation.operation
+    if (op === "exec_open") return result({ result: "exec_opened", exec_id: "exec-1" })
+    // Placed on another kernel: first not yet confirmed there, then held there.
+    if (op === "exec_list") return result({ result: "exec_listed", execs: [
+      { exec_id: "exec-1", state: ++lists === 1 ? { kind: "starting" } : { kind: "queued", wait: { reason: "memory", need_bytes: 3 * 1024 ** 3, free_bytes: 0 } }, age_ms: 0, buffered_bytes: 0, command_line: "true", command: ["true"], owner: { kind: "terminal", id: "t" } },
+    ] })
+    if (op === "exec_read") {
+      reads++
+      await new Promise(resolve => setImmediate(resolve))
+      return result({ result: "exec_output", output: { chunks: [], next_cursor: 0, outcome: reads < 4 ? null : { kind: "timed_out", timeout_ms: 30_000, exit: { kind: "not_started" } } } })
+    }
+    return result({ result: "exec_closed" })
+  }
+  const stderr: Buffer[] = []
+  await assert.rejects(runExec(options, send, { stdin: new PassThrough(), stdout: sink([]), stderr: sink(stderr) }),
+    (error: unknown) => error instanceof CommandFailure && error.code === "exec_timed_out"
+      && error.message.endsWith("it was last seen waiting for memory (about 3 GB needed, 0 GB free)"))
+  assert.match(Buffer.concat(stderr).toString(), /waiting to start for memory \(about 3 GB needed, 0 GB free\)/)
+})

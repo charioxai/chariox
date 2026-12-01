@@ -8,6 +8,8 @@ struct SecondKernel {
     service: RoomExecService,
     cwd: PathBuf,
     refuse: bool,
+    /// Never answers what state a launch is in.
+    silent: bool,
 }
 
 impl ExecPlacement for SecondKernel {
@@ -59,6 +61,9 @@ impl ExecPlacement for SecondKernel {
     }
     fn state<'a>(&'a self, id: &'a str) -> PlacementFuture<'a, Option<ExecState>> {
         Box::pin(async move {
+            if self.silent {
+                std::future::pending::<()>().await;
+            }
             Ok(self
                 .service
                 .list("room")
@@ -75,6 +80,7 @@ fn second_kernel(cwd: &Path, refuse: bool) -> (RoomExecService, Arc<SecondKernel
         service: service.clone(),
         cwd: cwd.to_path_buf(),
         refuse,
+        silent: false,
     });
     (service, kernel)
 }
@@ -271,6 +277,7 @@ async fn a_launch_placed_on_a_kernel_that_holds_it_lists_as_held_with_that_wait(
         service: second.clone(),
         cwd: away.path().to_path_buf(),
         refuse: false,
+        silent: false,
     });
     let id = open_held(&first, home.path(), "true", None);
     queued(&first, &id).await;
@@ -298,4 +305,71 @@ async fn a_launch_placed_on_a_kernel_that_holds_it_lists_as_held_with_that_wait(
         "listed here as the other kernel holds it"
     );
     first.cancel("room", &id).unwrap();
+}
+
+/// Places one held launch of `first` on a second kernel that holds it too; `silent`: that kernel
+/// never says what state the launch is in. Returns once the other kernel took it.
+async fn placed_and_held_there(first: &RoomExecService, home: &Path, away: &Path, silent: bool) {
+    let second = limited(0, u64::MAX / 2);
+    let target = Arc::new(SecondKernel {
+        service: second.clone(),
+        cwd: away.to_path_buf(),
+        refuse: false,
+        silent,
+    });
+    let id = open_held(first, home, "true", None);
+    queued(first, &id).await;
+    first.place("room", &id, "kernel-a", target).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !second
+            .list("room")
+            .iter()
+            .any(|exec| matches!(exec.state, ExecState::Queued { .. }))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the other kernel takes the launch and holds it");
+}
+
+/// Reviewer P2 (row 526): a placed launch whose other kernel does not say it started reads as
+/// starting, never as running, so a caller keeps asking for its hold.
+#[tokio::test]
+async fn a_placed_launch_the_other_kernel_has_not_confirmed_reads_as_starting() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    placed_and_held_there(&first, home.path(), away.path(), true).await;
+    let listed = first.list_with_placed("room").await;
+    assert_eq!(listed[0].state, ExecState::Starting, "{listed:?}");
+}
+
+/// Reviewer P2 (row 526): one list asks every other kernel at once, within one bound, however
+/// many do not answer; one that answers still names its hold.
+#[tokio::test]
+async fn a_list_asks_every_placement_target_at_once_within_one_bound() {
+    let home = TempDir::new();
+    let away = TempDir::new();
+    let first = limited(0, u64::MAX / 2);
+    for _ in 0..3 {
+        placed_and_held_there(&first, home.path(), away.path(), true).await;
+    }
+    placed_and_held_there(&first, home.path(), away.path(), false).await;
+    let started = std::time::Instant::now();
+    let listed = first.list_with_placed("room").await;
+    assert!(
+        started.elapsed() < PLACED_STATE_WAIT + Duration::from_secs(2),
+        "the list took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(listed.len(), 4);
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|exec| matches!(exec.state, ExecState::Queued { .. }))
+            .count(),
+        1,
+        "{listed:?}"
+    );
 }
