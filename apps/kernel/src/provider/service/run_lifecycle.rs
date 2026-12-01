@@ -116,15 +116,7 @@ impl ProviderProcessService {
     }
 
     pub(super) fn refuse_launch_while_stopping(&self) -> Result<(), DaemonError> {
-        if self.kernel_stopping {
-            return Err(DaemonError::LocalTransport {
-                operation: "provider_launch",
-                message:
-                    "the kernel is stopping, so it starts no provider; retry after it starts again"
-                        .into(),
-            });
-        }
-        Ok(())
+        self.spawn_gate.refuse_if_closed()
     }
 
     pub(super) fn commit_prepared_run(

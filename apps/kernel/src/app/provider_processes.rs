@@ -113,7 +113,9 @@ impl<'a> ProviderLaunchProcessRuntime<'a> {
         if run.endpoint_mode() != AgentEndpointMode::Managed {
             return Ok(());
         }
-        app.pty.spawn_for_run_with_credentials(run, credentials)?;
+        // The PTY records its process group for the stop's deadline exit as it starts.
+        let spawn_gate = app.providers.spawn_gate();
+        spawn_gate.start(|| app.pty.spawn_for_run_with_credentials(run, credentials))?;
         ProviderProcessTracker::new(app).register_managed_run(run)
     }
 
