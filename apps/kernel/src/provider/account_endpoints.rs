@@ -596,6 +596,10 @@ mod tests {
         in_own_session(&mut wide);
         // As a Claude process runs: in a run of its own.
         let run = crate::runtime::process_resources::Run::new("wide-session").unwrap();
+        #[allow(
+            clippy::zombie_processes,
+            reason = "the deadline exit ends this test kernel and the session together"
+        )]
         let _wide = crate::process_spawn::spawn_command(wide, &run).unwrap();
         deadline_exit_test::wait_for_providers(&pid_file, WIDE);
         let mut launcher = std::process::Command::new("/bin/sh");
