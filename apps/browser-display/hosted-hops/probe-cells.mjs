@@ -249,26 +249,50 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
     if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     return null;
   };
+  const displaySubIds = new Set();
   const classifyText = text => {
-    if (/"kind"\s*:\s*"(?:client_subscribe|client_unsubscribe|client_event|daemon_event)"/i.test(text)
-      || /"type"\s*:\s*"(?:daemon_event|subscribe|unsubscribe)"/i.test(text)
-      || /"encrypted_event"/i.test(text)) {
-      return 'display';
+    const kindMatch = text.match(/"kind"\s*:\s*"([^"]+)"/i);
+    const kind = kindMatch ? kindMatch[1].toLowerCase() : null;
+    if (kind === 'client_subscribe') {
+      const scopeMatch = text.match(/"subscription_scope"\s*:\s*"([^"]+)"/);
+      const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
+      if (scopeMatch && scopeMatch[1] === 'kernel_browser_display') {
+        if (subMatch) displaySubIds.add(subMatch[1]);
+        return 'display';
+      }
+      return null;
     }
-    if (/"kind"\s*:\s*"(?:client_request|client_response)"/i.test(text)
-      || /"type"\s*:\s*"(?:daemon_request|daemon_response|client_request|client_response)"/i.test(text)
-      || /"encrypted_(?:request|response)"/i.test(text)) {
+    if (kind === 'client_unsubscribe') {
+      const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
+      return subMatch && displaySubIds.has(subMatch[1]) ? 'display' : null;
+    }
+    if (kind === 'client_event' || kind === 'daemon_event') {
+      const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
+      return subMatch && displaySubIds.has(subMatch[1]) ? 'display' : null;
+    }
+    if (kind === 'client_request' || kind === 'client_response') {
       const m = text.match(/"request_id"\s*:\s*"([^"]+)"/);
-      if (m && m[1].startsWith('local-auth:')) return 'auth';
-      return 'mirror';
+      const reqId = m ? m[1] : '';
+      if (reqId.startsWith('local-auth:')) return 'auth';
+      if (reqId.startsWith('kb-display:')) return 'display';
+      if (reqId.startsWith('kb-mirror:')) return 'mirror';
+      return null;
     }
     return null;
   };
   const classifyBinaryPayload = bytes => {
     if (!bytes || bytes.length === 0) return null;
-    // Relay v96/v98 opaque binary event: CXR1 (67,88,82,49)
-    if (bytes.length >= 4 && bytes[0] === 67 && bytes[1] === 88 && bytes[2] === 82 && bytes[3] === 49) {
-      return 'display';
+    // Relay v96/v98 opaque binary event: CXR1 (67,88,82,49) + uint32BE headerLen + UTF-8 JSON header
+    if (bytes.length >= 8 && bytes[0] === 67 && bytes[1] === 88 && bytes[2] === 82 && bytes[3] === 49) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const hlen = view.getUint32(4);
+      if (hlen >= 2 && 8 + hlen <= bytes.length) {
+        try {
+          const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + hlen)));
+          return displaySubIds.has(String(header?.subscription_id ?? '')) ? 'display' : null;
+        } catch {}
+      }
+      return null;
     }
     // Relay v98 opaque binary response: CXR2 (67,88,82,50) + uint32BE headerLen + UTF-8 JSON header
     if (bytes.length >= 8 && bytes[0] === 67 && bytes[1] === 88 && bytes[2] === 82 && bytes[3] === 50) {
@@ -277,12 +301,15 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
       if (hlen >= 2 && 8 + hlen <= bytes.length) {
         try {
           const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + hlen)));
-          if (String(header?.request_id ?? '').startsWith('local-auth:')) return 'auth';
+          const reqId = String(header?.request_id ?? '');
+          if (reqId.startsWith('local-auth:')) return 'auth';
+          if (reqId.startsWith('kb-display:')) return 'display';
+          if (reqId.startsWith('kb-mirror:')) return 'mirror';
         } catch {}
       }
-      return 'mirror';
+      return null;
     }
-    return 'display';
+    return null;
   };
   const classifyWsBinary = data => {
     const bytes = toUint8(data);

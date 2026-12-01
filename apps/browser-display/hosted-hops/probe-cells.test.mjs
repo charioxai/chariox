@@ -333,7 +333,7 @@ test('clampPhysicalRoi keeps every crop within the 512px physical sampler limit 
   assert.ok(dpr3.width * 3 <= 512 && dpr3.height * 3 <= 512);
 });
 
-test('createCarrierObserver isolates local-auth renewals across cell boundaries, catches separate-cell relay fallbacks, and tracks direct mirror vs display lanes independently', () => {
+test('createCarrierObserver isolates local-auth renewals across cell boundaries, ignores background Room/inventory traffic, catches separate-cell relay fallbacks, and tracks browser mirror vs display lanes independently', () => {
   const obs = createCarrierObserver({ kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444' });
   const enc = new TextEncoder();
   const dcFrame = (text) => {
@@ -351,8 +351,8 @@ test('createCarrierObserver isolates local-auth renewals across cell boundaries,
     body.set(hdr, 8);
     return body.buffer;
   };
-  const cxr1Event = () => {
-    const hdr = enc.encode(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-1', event_id: 1, sender_public_key: 'pk', nonce: '0123456789abcdef' }));
+  const cxr1Event = (subscriptionId) => {
+    const hdr = enc.encode(JSON.stringify({ kind: 'client_event', subscription_id: subscriptionId, event_id: 1, sender_public_key: 'pk', nonce: '0123456789abcdef' }));
     const body = new Uint8Array(8 + hdr.length + 16);
     body.set([67, 88, 82, 49]); // CXR1
     new DataView(body.buffer).setUint32(4, hdr.length);
@@ -363,62 +363,74 @@ test('createCarrierObserver isolates local-auth renewals across cell boundaries,
   const chId = obs.onRtcOpen('chariox');
   const relayWs = obs.onWsOpen('wss://127.0.0.1:4444/relay');
 
-  // Cell A: clean direct mirror cell + direct-grant renewal REQUEST starts before Cell A ends (still open!).
+  // Register one real browser display subscription and one unrelated inventory subscription.
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'disp-sub-1', subscription_scope: 'kernel_browser_display' })), true);
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'inv-sub-1', subscription_scope: 'kernel_resources' }), true);
+
+  // Cell A: clean direct mirror cell + direct-grant renewal REQUEST starts before Cell A ends (still open!)
+  // + unrelated background Room/inventory relay traffic -> none of it taints Cell A.
   const aStart = obs.snapshot('mirror');
-  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_request', request_id: 'm-1' })), true);
-  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_response', request_id: 'm-1' })), false);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_request', request_id: 'kb-mirror:m-1' })), true);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_response', request_id: 'kb-mirror:m-1' })), false);
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_request', request_id: 'health-uuid-1', encrypted_request: {} }), true);
+  obs.onWsFrame(relayWs, cxr1Event('inv-sub-1'), false);
   const renewWs = obs.onWsOpen('wss://127.0.0.1:4444/relay');
   obs.onWsFrame(renewWs, JSON.stringify({ kind: 'client_request', request_id: 'local-auth:r1', encrypted_request: {} }), true);
   const aEnd = obs.snapshot('mirror');
   const cellA = buildCellCarrierRecord(aStart, aEnd, { mirrorUsed: true, displayUsed: false });
-  assert.equal(cellA.route, 'direct', 'open local-auth renewal crossing cell boundary must not taint Cell A');
+  assert.equal(cellA.route, 'direct', 'open local-auth renewal and background inventory/health traffic must not taint Cell A');
   assert.equal(cellA.mirrorRoute, 'direct');
   assert.equal(cellA.relayMirrorFrames, 0);
   assert.equal(cellA.relayAuthFrames, 1);
 
-  // Cell B: renewal binary CXR2 response arrives here, AND a real relay RPC fallback happens on relayWs -> caught, never masked!
+  // Cell B: renewal binary CXR2 response arrives here, AND a real kb-mirror relay RPC fallback happens on relayWs -> caught, never masked!
   const bStart = obs.snapshot('mirror');
   obs.onWsFrame(renewWs, cxr2Response('local-auth:r1'), false);
-  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_request', request_id: 'm-2' })), true);
-  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_request', request_id: 'rpc-fallback-1', encrypted_request: {} }), true);
-  obs.onWsFrame(relayWs, cxr2Response('rpc-fallback-1'), false);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_request', request_id: 'kb-mirror:m-2' })), true);
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_request', request_id: 'kb-mirror:fallback-1', encrypted_request: {} }), true);
+  obs.onWsFrame(relayWs, cxr2Response('kb-mirror:fallback-1'), false);
   const bEnd = obs.snapshot('mirror');
   const cellB = buildCellCarrierRecord(bStart, bEnd, { mirrorUsed: true, displayUsed: false });
   assert.equal(cellB.route, 'mixed', 'renewal completion must never mask a real relay fallback in Cell B');
   assert.equal(cellB.mirrorRoute, 'mixed');
   assert.equal(cellB.relayMirrorFrames, 2);
 
-  // Cell C: direct mirror traffic alone must NOT satisfy displayRoute when display falls back to relay CXR1.
+  // Cell C: direct mirror + background inventory events on WebRTC must NOT satisfy displayRoute when browser display falls back to relay CXR1.
   const cStart = obs.snapshot('mirror');
-  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_request', request_id: 'm-3' })), true);
-  obs.onWsFrame(relayWs, cxr1Event(), false);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_request', request_id: 'kb-mirror:m-3' })), true);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'inv-sub-1' })), false);
+  obs.onWsFrame(relayWs, cxr1Event('disp-sub-1'), false);
   const cEnd = obs.snapshot('mirror');
   const cellC = buildCellCarrierRecord(cStart, cEnd, { mirrorUsed: true, displayUsed: true });
   assert.equal(cellC.mirrorRoute, 'direct');
-  assert.equal(cellC.displayRoute, 'relay', 'direct mirror bytes must not satisfy display lane');
+  assert.equal(cellC.displayRoute, 'relay', 'background inventory events and direct mirror traffic must not satisfy display lane');
   assert.equal(cellC.route, 'mixed');
 
-  // Cell D: clean direct display-only cell (C10b) with DataChannel daemon_event frames.
-  const dStart = obs.snapshot('video');
-  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'daemon_event', subscription_id: 'd-1' })), false);
-  const dEnd = obs.snapshot('video');
-  const cellD = buildCellCarrierRecord(dStart, dEnd, { mirrorUsed: false, displayUsed: true });
+  // Cell D: background inventory event alone leaves display-only C10b missing; actual disp-sub-1 event satisfies direct display.
+  const d0 = obs.snapshot('video');
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'inv-sub-1' })), false);
+  const d1 = obs.snapshot('video');
+  assert.equal(buildCellCarrierRecord(d0, d1, { mirrorUsed: false, displayUsed: true }).displayRoute, 'missing');
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'disp-sub-1' })), false);
+  const d2 = obs.snapshot('video');
+  const cellD = buildCellCarrierRecord(d1, d2, { mirrorUsed: false, displayUsed: true });
   assert.equal(cellD.displayRoute, 'direct');
   assert.equal(cellD.route, 'direct');
 });
 
-test('captureSettledReference recaptures when a delayed final reflow happens during post-wait or capture', async () => {
+test('captureSettledReference rejects intermediate widths outside applied tolerance and recaptures on delayed reflow', async () => {
   let clock = 0;
   const sleep = async (ms) => { clock += ms; };
   const now = () => clock;
-  // Hold at 1550 for 600ms (passes initial 350ms settle), then settle to 1440 at t=700ms during postWaitMs.
-  const readWidth = async () => (clock < 700 ? 1550 : 1440);
+  // Hold at intermediate 1550 for 2000ms (would have passed a loose 160px tolerance & capture!), then reach 1440.
+  const readWidth = async () => (clock < 2000 ? 1550 : 1440);
   let captures = 0;
   const ref = await captureSettledReference({
     readWidth,
     capture: async () => `ref-${++captures}.png`,
     wantW: 1440,
     prevW: 1920,
+    tolerancePx: 32,
     settleMs: 350,
     postWaitMs: 500,
     pollMs: 50,
@@ -426,21 +438,22 @@ test('captureSettledReference recaptures when a delayed final reflow happens dur
     sleep,
     now,
   });
-  assert.deepEqual(ref, { width: 1440, file: 'ref-1.png' }, 'must re-settle before capturing when width moved during post-wait');
+  assert.deepEqual(ref, { width: 1440, file: 'ref-1.png' }, 'must ignore intermediate 1550 and wait for applied 1440');
 
-  // Also test width moving DURING capture itself -> recaptures cleanly at the final settled width.
+  // Also test width moving slightly within tolerance DURING capture itself (e.g. 1460 -> 1440) -> recaptures cleanly.
   clock = 0;
   let capCount = 0;
-  let widthNow = 1520;
+  let widthNow = 1460;
   const ref2 = await captureSettledReference({
     readWidth: async () => widthNow,
     capture: async () => {
       capCount++;
-      if (capCount === 1) widthNow = 1440; // delayed reflow during first capture
+      if (capCount === 1) widthNow = 1440; // delayed final reflow during first capture
       return `ref2-${capCount}.png`;
     },
     wantW: 1440,
     prevW: 1920,
+    tolerancePx: 32,
     settleMs: 350,
     postWaitMs: 500,
     pollMs: 50,

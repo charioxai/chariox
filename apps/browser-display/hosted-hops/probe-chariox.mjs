@@ -236,8 +236,9 @@ try {
     ignoreHTTPSErrors: true,
     ...(cfg.colorScheme ? { colorScheme: cfg.colorScheme } : {}),
   });
-  await ctx.addInitScript({ content: `globalThis.__createCarrierObserver = ${createCarrierObserver.toString()};` });
-  await ctx.addInitScript(observeScript, { kernelPort: cfg.kernelPort ?? null, relayOrigin: cfg.relayOrigin ?? null });
+  await ctx.addInitScript({
+    content: `(() => {\nconst __createCarrierObserver = ${createCarrierObserver.toString()};\nglobalThis.__createCarrierObserver = __createCarrierObserver;\n(${observeScript.toString()})(${JSON.stringify({ kernelPort: cfg.kernelPort ?? null, relayOrigin: cfg.relayOrigin ?? null })});\n})();`,
+  });
   if (cfg.forceCarrier === 'relay' && cfg.daemonId) {
     await ctx.addInitScript(id => {
       localStorage.setItem(`chariox.kernel.local-direct.${id}`, 'disabled');
@@ -1159,17 +1160,21 @@ try {
       const largeRef = await captureSettledReference({
         readWidth: remoteMirrorWidth,
         capture: () => captureTarget(roi, 'target-chariox-c9-large.png'),
-        wantW: viewportW,
+        wantW: Math.round(baseSurf.width),
+        tolerancePx: 32,
         sleep: sleepMs,
       });
-      if (!largeRef) throw new Error(`C9 large reference width not settled (want=${viewportW})`);
+      if (!largeRef) throw new Error(`C9 large reference width not settled (want=${Math.round(baseSurf.width)})`);
       const { width: largeW, file: c9LargeTarget } = largeRef;
       await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
+      await page.waitForTimeout(150);
+      const smallSurf = await activeSurface().boundingBox();
       const smallRef = await captureSettledReference({
         readWidth: remoteMirrorWidth,
         capture: () => captureTarget(roi, 'target-chariox-c9-small.png'),
-        wantW: smallTargetW,
+        wantW: Math.round(smallSurf.width),
         prevW: largeW,
+        tolerancePx: 32,
         sleep: sleepMs,
       });
       if (!smallRef || Math.abs(largeW - smallRef.width) <= 100) {
@@ -1177,12 +1182,12 @@ try {
       }
       const { width: smallW, file: c9SmallTarget } = smallRef;
       await page.setViewportSize({ width: viewportW, height: viewportH });
-      // Poll specifically for the calibrated largeW (+/-40px) so transient widths cannot abort restore.
+      // Poll specifically for the calibrated largeW (+/-32px) so transient widths cannot abort restore.
       const restoredW = await waitSettledWidth({
         readWidth: remoteMirrorWidth,
         wantW: largeW,
         prevW: smallW,
-        tolerancePx: 40,
+        tolerancePx: 32,
         sleep: sleepMs,
       });
       if (!restoredW) {
