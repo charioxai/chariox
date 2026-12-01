@@ -10,7 +10,7 @@ import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
 import { visibleSourcePage } from './probe-config.mjs';
-import { evaluateResizeSample, resolveTrialPlan, summarize } from './probe-cells.mjs';
+import { evaluateResizeSample, resolveTrialPlan, summarize, validateResizeTransition } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -318,29 +318,45 @@ try {
       await page.waitForTimeout(1000);
       const c9SmallTarget = await captureTarget(roi, 'target-selkies-c9-small.png');
       await page.setViewportSize({ width: viewportW, height: viewportH });
-      await waitSourceWidth(viewportW, smallW);
+      const restoredW = await waitSourceWidth(viewportW, smallW);
+      if (!restoredW || Math.abs(restoredW - largeW) > 40) {
+        throw new Error(`C9 restore to large size not confirmed (restoredW=${restoredW} largeW=${largeW})`);
+      }
       await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
         const small = i % 2 === 0;
         const w = small ? 1440 : viewportW;
         const h = small ? 900 : viewportH;
-        const expectedW = small ? smallW : largeW;
-        const beforeW = await cdpEval('window.innerWidth').catch(() => null);
+        const expectedStartW = small ? largeW : smallW;
+        const expectedEndW = small ? smallW : largeW;
+        let beforeW = null;
+        const startDeadline = Date.now() + 3000;
+        while (Date.now() < startDeadline) {
+          const cur = await cdpEval('window.innerWidth').catch(() => null);
+          if (Number.isFinite(cur) && Math.abs(cur - expectedStartW) <= 40) { beforeW = cur; break; }
+          await page.waitForTimeout(25);
+        }
         await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
         // Arm source reflow observation concurrently with pixel collection and viewport resize.
         const reflowPromise = (async () => {
-          const curW = await waitSourceWidth(expectedW, beforeW, 8000);
-          return curW !== null
-            ? { confirmed: true, width: curW, ms: (performance.timeOrigin + performance.now()) - t0 }
-            : { confirmed: false, width: null, ms: null };
+          if (beforeW === null) return { confirmed: false, width: null, ms: null };
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline) {
+            const curW = await cdpEval('window.innerWidth').catch(() => null);
+            if (validateResizeTransition({ beforeW, afterW: curW, expectedStartW, expectedEndW })) {
+              return { confirmed: true, width: curW, ms: (performance.timeOrigin + performance.now()) - t0 };
+            }
+            await page.waitForTimeout(25);
+          }
+          return { confirmed: false, width: null, ms: null };
         })();
         await page.setViewportSize({ width: w, height: h });
         const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
         const sample = evaluateResizeSample(res, reflow);
         if (sample !== null) samples.push(sample);
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} width=${reflow.width ?? 'null'} latency=${res.latency_ms ?? 'null'}`);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} width=${reflow.width ?? 'null'} beforeW=${beforeW} latency=${res.latency_ms ?? 'null'}`);
         await page.waitForTimeout(1200);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });

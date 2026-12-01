@@ -8,7 +8,7 @@ import { PhysicalPixels } from './native-observer.mjs';
 import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
-import { classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, summarize } from './probe-cells.mjs';
+import { buildCellCarrierRecord, classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, summarize, validateResizeTransition } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -76,6 +76,7 @@ function observeScript() {
     rtcDownBytes: 0,
     rtcUpBytes: 0,
     rtcOpenCount: 0,
+    rtcCloseCount: 0,
     rtcLabels: [],
     painted: 0,
     navigated: 0,
@@ -133,7 +134,13 @@ function observeScript() {
     construct(T, args) {
       const ws = Reflect.construct(T, args);
       const url = typeof args[0] === 'string' ? args[0] : '';
-      const sock = { url, downBytes: 0, upBytes: 0 };
+      const sock = { url, downBytes: 0, upBytes: 0, dataFrames: 0 };
+      const isRelayDataPayload = data => {
+        if (typeof data !== 'string') return byteLen(data) > 0;
+        // Count encrypted kernel RPC / display / mirror envelopes separately from relay heartbeats & WebRTC signaling.
+        return /"type"\s*:\s*"(?:daemon_request|daemon_response|daemon_event|client_request|client_response|subscribe|unsubscribe)"/i.test(data)
+          || /"encrypted_(?:request|response|event)"/i.test(data);
+      };
       if (url && globalThis.__cxProbe.wsUrls.length < 32) {
         globalThis.__cxProbe.wsUrls.push(url);
       }
@@ -145,12 +152,14 @@ function observeScript() {
         const len = byteLen(data);
         globalThis.__cxProbe.wsUpBytes += len;
         sock.upBytes += len;
+        if (isRelayDataPayload(data)) sock.dataFrames++;
         return origSend(data);
       };
       ws.addEventListener('message', e => {
         const len = byteLen(e.data);
         globalThis.__cxProbe.wsDownBytes += len;
         sock.downBytes += len;
+        if (isRelayDataPayload(e.data)) sock.dataFrames++;
       });
       return ws;
     },
@@ -169,6 +178,7 @@ function observeScript() {
     };
     if (ch.readyState === 'open') markOpen();
     ch.addEventListener('open', markOpen);
+    ch.addEventListener('close', () => { globalThis.__cxProbe.rtcCloseCount++; });
     const origSend = ch.send.bind(ch);
     ch.send = data => {
       markOpen();
@@ -468,41 +478,26 @@ try {
     return {
       relayWsDown: sockets.filter(s => isRelay(s.url ?? '')).reduce((n, s) => n + Number(s.downBytes ?? 0), 0),
       relayWsUp: sockets.filter(s => isRelay(s.url ?? '')).reduce((n, s) => n + Number(s.upBytes ?? 0), 0),
+      relayDataFrames: sockets.filter(s => isRelay(s.url ?? '')).reduce((n, s) => n + Number(s.dataFrames ?? 0), 0),
       directWsDown: sockets.filter(s => isDirect(s.url ?? '')).reduce((n, s) => n + Number(s.downBytes ?? 0), 0),
       directWsUp: sockets.filter(s => isDirect(s.url ?? '')).reduce((n, s) => n + Number(s.upBytes ?? 0), 0),
       rtcDown: Number(p.rtcDownBytes ?? 0),
       rtcUp: Number(p.rtcUpBytes ?? 0),
       rtcOpen: Number(p.rtcOpenCount ?? 0),
+      rtcCloseCount: Number(p.rtcCloseCount ?? 0),
+      paintMode: document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface')?.dataset?.paintMode ?? null,
     };
   }, { kernelPort: cfg.kernelPort ?? null, relayOrigin: cfg.relayOrigin ?? null }).catch(() => null);
 
   const cpuStartAll = await cpu.sample();
   const carrierStartAll = await snapshotCarrierCounts();
-  const diffCarrier = (before, after, { localOnly = false } = {}) => {
-    if (!before || !after) return null;
-    const relayWsDown = Math.max(0, after.relayWsDown - before.relayWsDown);
-    const relayWsUp = Math.max(0, after.relayWsUp - before.relayWsUp);
-    const directWsDown = Math.max(0, after.directWsDown - before.directWsDown);
-    const directWsUp = Math.max(0, after.directWsUp - before.directWsUp);
-    const rtcDown = Math.max(0, after.rtcDown - before.rtcDown);
-    const rtcUp = Math.max(0, after.rtcUp - before.rtcUp);
-    const relayTotal = relayWsDown + relayWsUp;
-    const directTotal = directWsDown + directWsUp + rtcDown + rtcUp;
-    const route = localOnly
-      ? (after.rtcOpen > 0 ? 'direct' : 'relay')
-      : (directTotal > 0 && relayTotal > 2048)
-        ? 'mixed'
-        : directTotal > 0
-          ? 'direct'
-          : relayTotal > 0
-            ? 'relay'
-            : 'missing';
-    return { relayWsDown, relayWsUp, directWsDown, directWsUp, rtcDown, rtcUp, route, ...(localOnly ? { localOnly: true } : {}) };
-  };
+  const diffCarrier = (before, after, opts = {}) => buildCellCarrierRecord(before, after, {
+    ...opts,
+    paintModes: [before?.paintMode, after?.paintMode].filter(Boolean),
+  });
   const recordCellCarrier = async (cellIds, before, opts) => {
     const after = await snapshotCarrierCounts();
     const delta = diffCarrier(before, after, opts);
-    if (!delta) return;
     for (const id of cellIds) report.cell_carriers[id] = delta;
   };
 
@@ -1144,23 +1139,40 @@ try {
       await page.waitForTimeout(1000);
       const c9SmallTarget = await captureTarget(roi, 'target-chariox-c9-small.png');
       await page.setViewportSize({ width: viewportW, height: viewportH });
-      await waitRemoteWidth(viewportW, smallW);
+      const restoredW = await waitRemoteWidth(viewportW, smallW);
+      if (!restoredW || Math.abs(restoredW - largeW) > 40) {
+        throw new Error(`C9 restore to large size not confirmed (restoredW=${restoredW} largeW=${largeW})`);
+      }
       await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
         const small = i % 2 === 0;
         const w = small ? 1440 : viewportW;
         const h = small ? 900 : viewportH;
-        const expectedW = small ? smallW : largeW;
-        const beforeW = await remoteMirrorWidth();
+        const expectedStartW = small ? largeW : smallW;
+        const expectedEndW = small ? smallW : largeW;
+        // Verify the source is settled at the expected starting geometry before triggering the resize.
+        let beforeW = null;
+        const startDeadline = Date.now() + 3000;
+        while (Date.now() < startDeadline) {
+          const cur = await remoteMirrorWidth();
+          if (Number.isFinite(cur) && Math.abs(cur - expectedStartW) <= 40) { beforeW = cur; break; }
+          await page.waitForTimeout(25);
+        }
         await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
-        // Arm kernel-confirmed remote viewport width observation concurrently with pixel collection and resize.
+        // Arm kernel-confirmed transition from verified beforeW to calibrated expectedEndW (<=40px tolerance).
         const reflowPromise = (async () => {
-          const curW = await waitRemoteWidth(expectedW, beforeW, 8000);
-          return curW !== null
-            ? { confirmed: true, width: curW, ms: (performance.timeOrigin + performance.now()) - t0 }
-            : { confirmed: false, width: null, ms: null };
+          if (beforeW === null) return { confirmed: false, width: null, ms: null };
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline) {
+            const curW = await remoteMirrorWidth();
+            if (validateResizeTransition({ beforeW, afterW: curW, expectedStartW, expectedEndW })) {
+              return { confirmed: true, width: curW, ms: (performance.timeOrigin + performance.now()) - t0 };
+            }
+            await page.waitForTimeout(25);
+          }
+          return { confirmed: false, width: null, ms: null };
         })();
         await page.setViewportSize({ width: w, height: h });
         const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);

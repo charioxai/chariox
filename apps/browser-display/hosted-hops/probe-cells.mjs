@@ -93,6 +93,7 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
     : null;
   const cellSwitches = new Set(Array.isArray(metrics.cellCarrierSwitches) ? metrics.cellCarrierSwitches : []);
   const cellCarriers = metrics.cellCarriers && typeof metrics.cellCarriers === 'object' ? metrics.cellCarriers : null;
+  let hasCleanCell = false;
   if (cellCarriers) {
     for (const [cellId, delta] of Object.entries(cellCarriers)) {
       if (!delta || typeof delta !== 'object') {
@@ -100,41 +101,43 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
         continue;
       }
       const cRelay = Number(delta.relayWsDown ?? 0) + Number(delta.relayWsUp ?? 0);
+      const cRelayDataFrames = Number(delta.relayDataFrames ?? 0);
       const cDirect = Number(delta.rtcDown ?? 0) + Number(delta.rtcUp ?? 0) + Number(delta.directWsDown ?? 0) + Number(delta.directWsUp ?? 0);
       const routes = [delta.route, delta.mirrorRoute, delta.displayRoute].filter(Boolean);
       const explicitMissing = routes.some(r => r === 'missing' || r === 'unknown');
       const explicitWrong = Boolean(expectedCarrier && routes.some(r => r !== expectedCarrier));
       const explicitMixed = routes.includes('mixed') || (routes.includes('direct') && routes.includes('relay'));
-      // On cells that declare explicit selected mirror/display routes, enforce exact route match (even for small operations).
-      // Fallback byte check catches substantive wrong-carrier bytes when explicit route metadata is absent.
-      const cRelaySubstantive = cRelay > 2048;
-      const cDirectSubstantive = cDirect > 512;
-      const missingEvidence = explicitMissing || (!routes.length && cRelay === 0 && cDirect === 0 && delta.localOnly !== true);
+      const cRelayData = cRelayDataFrames > 0 || (delta.relayDataFrames === undefined && cRelay > 2048);
+      const cDirectData = cDirect > 0;
+      const missingEvidence = explicitMissing || (!routes.length && !cRelayData && !cDirectData && delta.localOnly !== true);
       if (missingEvidence
         || explicitWrong
         || explicitMixed
-        || (cRelaySubstantive && cDirectSubstantive)
-        || (expectedCarrier === 'direct' && cRelaySubstantive)
-        || (expectedCarrier === 'relay' && cDirectSubstantive)) {
+        || (cRelayData && cDirectData)
+        || (expectedCarrier === 'direct' && cRelayData)
+        || (expectedCarrier === 'relay' && cDirectData)) {
         cellSwitches.add(cellId);
+      } else {
+        hasCleanCell = true;
       }
     }
   }
 
-  // Whole-run carrier switch reflects run-wide measured traffic; cell-local route failures stay scoped
-  // to cell_carrier_switches so clean neighboring cells keep their verdicts.
+  // Whole-run carrier switch reflects run-wide measured traffic; when per-cell lane records exist
+  // and clean neighboring cells passed, keep isolated route failures scoped to cell_carrier_switches.
   let carrierSwitch = false;
   let usedRtcDirect = rtcOpen > 0 && rtcTotal > 0 && (!usedRelayWs || rtcTotal > relayWsTotal);
   let measuredMissingExpected = false;
   if (measured) {
-    // Allow tiny (< 2 KB) relay presence/control heartbeats, reject any substantive relay traffic on direct runs
-    // and any direct traffic on relay runs. Never fall back to whole-session bootstrap traffic when the
-    // measured window carried zero bytes on the expected carrier.
-    const relaySubstantive = measuredRelay > 2048;
+    const relayDataFrames = Number(measured.relayDataFrames ?? 0);
+    const relaySubstantive = measured.relayDataFrames !== undefined ? relayDataFrames > 0 : measuredRelay > 2048;
     const directSubstantive = measuredDirect > 512;
-    if (relaySubstantive && directSubstantive) carrierSwitch = true;
-    if (expectedCarrier === 'direct' && relaySubstantive) carrierSwitch = true;
-    if (expectedCarrier === 'relay' && directSubstantive) carrierSwitch = true;
+    const scopedToFailingCells = Boolean(cellCarriers && cellSwitches.size > 0 && hasCleanCell);
+    if (!scopedToFailingCells) {
+      if (relaySubstantive && directSubstantive) carrierSwitch = true;
+      if (expectedCarrier === 'direct' && relaySubstantive) carrierSwitch = true;
+      if (expectedCarrier === 'relay' && directSubstantive) carrierSwitch = true;
+    }
     if (expectedCarrier === 'direct' && measuredDirect === 0) measuredMissingExpected = true;
     if (expectedCarrier === 'relay' && measuredRelay === 0) measuredMissingExpected = true;
   } else if (usedRtcDirect && relayWsTotal > 65536) {
@@ -224,6 +227,55 @@ export function isMirrorPageSettled(info, expectedTarget, preferMirror = true) {
   }
   if (info.mode === 'video' && !preferMirror) return true;
   return false;
+}
+
+export function buildCellCarrierRecord(before, after, { localOnly = false, paintModes = [] } = {}) {
+  if (!before || !after) {
+    return { route: 'missing', mirrorRoute: 'missing', displayRoute: 'missing' };
+  }
+  const relayWsDown = Math.max(0, Number(after.relayWsDown ?? 0) - Number(before.relayWsDown ?? 0));
+  const relayWsUp = Math.max(0, Number(after.relayWsUp ?? 0) - Number(before.relayWsUp ?? 0));
+  const relayDataFrames = Math.max(0, Number(after.relayDataFrames ?? 0) - Number(before.relayDataFrames ?? 0));
+  const directWsDown = Math.max(0, Number(after.directWsDown ?? 0) - Number(before.directWsDown ?? 0));
+  const directWsUp = Math.max(0, Number(after.directWsUp ?? 0) - Number(before.directWsUp ?? 0));
+  const rtcDown = Math.max(0, Number(after.rtcDown ?? 0) - Number(before.rtcDown ?? 0));
+  const rtcUp = Math.max(0, Number(after.rtcUp ?? 0) - Number(before.rtcUp ?? 0));
+  const rtcCloseDelta = Math.max(0, Number(after.rtcCloseCount ?? 0) - Number(before.rtcCloseCount ?? 0));
+  const directTotal = directWsDown + directWsUp + rtcDown + rtcUp;
+  const hasRelayData = relayDataFrames > 0 || (after.relayDataFrames === undefined && relayWsDown + relayWsUp > 2048);
+  const route = localOnly
+    ? (after.rtcOpen > 0 && rtcCloseDelta === 0 && !hasRelayData ? 'direct' : hasRelayData ? 'relay' : after.rtcOpen > 0 ? 'direct' : 'relay')
+    : (hasRelayData && directTotal > 0) || (rtcCloseDelta > 0 && hasRelayData)
+      ? 'mixed'
+      : directTotal > 0
+        ? 'direct'
+        : hasRelayData
+          ? 'relay'
+          : 'missing';
+  const usesVideo = paintModes.includes('video') || paintModes.includes('region');
+  const usesMirror = !paintModes.length || paintModes.includes('mirror');
+  return {
+    relayWsDown,
+    relayWsUp,
+    relayDataFrames,
+    directWsDown,
+    directWsUp,
+    rtcDown,
+    rtcUp,
+    route,
+    ...(usesMirror ? { mirrorRoute: route } : {}),
+    ...(usesVideo ? { displayRoute: route } : {}),
+    ...(localOnly ? { localOnly: true } : {}),
+  };
+}
+
+export function validateResizeTransition({ beforeW, afterW, expectedStartW, expectedEndW, tolerancePx = 40 } = {}) {
+  if (!Number.isFinite(beforeW) || !Number.isFinite(afterW) || !Number.isFinite(expectedStartW) || !Number.isFinite(expectedEndW)) {
+    return false;
+  }
+  if (Math.abs(beforeW - expectedStartW) > tolerancePx) return false;
+  if (Math.abs(afterW - expectedEndW) > tolerancePx) return false;
+  return Math.abs(afterW - beforeW) > 100;
 }
 
 export function evaluateResizeSample(pixelResult, reflow) {

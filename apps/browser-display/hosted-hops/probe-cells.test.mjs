@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareCell, CELL_SPECS, classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan } from './probe-cells.mjs';
+import { buildCellCarrierRecord, compareCell, CELL_SPECS, classifyCharioxCarrier, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, validateResizeTransition } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -252,4 +252,68 @@ test('evaluateResizeSample requires confirmed target reflow without rejecting va
   assert.equal(evaluateResizeSample({ latency_ms: 25, matched_target: false }, { confirmed: true, ms: 420 }), null);
   assert.equal(evaluateResizeSample({ latency_ms: 340, matched_target: true }, { confirmed: true, ms: 420 }), 340);
   assert.equal(evaluateResizeSample({ latency_ms: 460 }, { confirmed: true, ms: 420 }), 460);
+});
+
+test('validateResizeTransition rejects missing baseline, already-at-target, and stalled intermediate widths', () => {
+  // Already-at-target after a missing baseline must be rejected.
+  assert.equal(validateResizeTransition({ beforeW: null, afterW: 1440, expectedStartW: 1920, expectedEndW: 1440 }), false);
+  assert.equal(validateResizeTransition({ beforeW: 1440, afterW: 1440, expectedStartW: 1920, expectedEndW: 1440 }), false);
+  // Stalled intermediate size (1550 for calibrated 1440) must be rejected.
+  assert.equal(validateResizeTransition({ beforeW: 1920, afterW: 1550, expectedStartW: 1920, expectedEndW: 1440 }), false);
+  // Genuine transition between calibrated starting and ending widths passes.
+  assert.equal(validateResizeTransition({ beforeW: 1905, afterW: 1425, expectedStartW: 1905, expectedEndW: 1425 }), true);
+});
+
+test('buildCellCarrierRecord catches small off-route relay data frames, records missing snapshots, and keeps clean neighbors PASS', () => {
+  const cleanDirect = buildCellCarrierRecord(
+    { relayWsDown: 200, relayWsUp: 100, relayDataFrames: 0, directWsDown: 0, directWsUp: 0, rtcDown: 10_000, rtcUp: 1000, rtcOpen: 1, rtcCloseCount: 0 },
+    { relayWsDown: 320, relayWsUp: 160, relayDataFrames: 0, directWsDown: 0, directWsUp: 0, rtcDown: 60_000, rtcUp: 3000, rtcOpen: 1, rtcCloseCount: 0 },
+    { paintModes: ['mirror'] },
+  );
+  assert.equal(cleanDirect.route, 'direct');
+  assert.equal(cleanDirect.mirrorRoute, 'direct');
+
+  // 400-byte off-route relay daemon_request alongside 10 KB direct display traffic must be caught as mixed.
+  const smallRelayLeak = buildCellCarrierRecord(
+    { relayWsDown: 200, relayWsUp: 100, relayDataFrames: 0, directWsDown: 0, directWsUp: 0, rtcDown: 10_000, rtcUp: 1000, rtcOpen: 1, rtcCloseCount: 0 },
+    { relayWsDown: 400, relayWsUp: 300, relayDataFrames: 1, directWsDown: 0, directWsUp: 0, rtcDown: 20_000, rtcUp: 1500, rtcOpen: 1, rtcCloseCount: 0 },
+    { paintModes: ['mirror', 'video'] },
+  );
+  assert.equal(smallRelayLeak.route, 'mixed');
+  assert.equal(smallRelayLeak.mirrorRoute, 'mixed');
+  assert.equal(smallRelayLeak.displayRoute, 'mixed');
+
+  const missingSnap = buildCellCarrierRecord(null, null);
+  assert.equal(missingSnap.route, 'missing');
+
+  // Even when measuredCarrierDelta saw the leaked cell's relay frame, clean neighboring cells keep PASS.
+  const classified = classifyCharioxCarrier({
+    wsUrls: ['wss://127.0.0.1:4444/relay'],
+    wsSockets: [{ url: 'wss://127.0.0.1:4444/relay', downBytes: 12_000, upBytes: 2000 }],
+    wsDownBytes: 12_000,
+    wsUpBytes: 2000,
+    rtcOpenCount: 1,
+    rtcDownBytes: 20_000_000,
+    rtcUpBytes: 800_000,
+    measuredCarrierDelta: { relayWsDown: 5000, relayWsUp: 1000, relayDataFrames: 2, directWsDown: 0, directWsUp: 0, rtcDown: 19_000_000, rtcUp: 700_000 },
+    cellCarriers: {
+      C1_click: cleanDirect,
+      C5c_tab_close: smallRelayLeak,
+      C5b_tab_new: missingSnap,
+    },
+  }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444', expectedCarrier: 'direct' });
+  assert.equal(classified.carrier, 'direct', 'scoped cell failures do not poison clean neighboring cells');
+  assert.deepEqual(classified.cell_carrier_switches.sort(), ['C5b_tab_new', 'C5c_tab_close']);
+
+  const runChecks = {
+    expectedRuns: 1,
+    minPairedRuns: 1,
+    expectedTrialsPerRun: 3,
+    charioxRuns: [{ exitCode: 0, status: 'OK', carrier: classified.carrier, cellCarrierSwitches: classified.cell_carrier_switches }],
+    selkiesRuns: [{ exitCode: 0, status: 'OK' }],
+    expectedCarrier: 'direct',
+  };
+  assert.equal(compareCell(CELL_SPECS.find(c => c.id === 'C1_click'), [[100, 110, 120]], [[350, 360, 390]], runChecks).status, 'PASS');
+  assert.equal(compareCell(tabClose, [[100, 110, 120]], [[350, 360, 390]], runChecks).status, 'INCOMPLETE');
+  assert.equal(compareCell(CELL_SPECS.find(c => c.id === 'C5b_tab_new'), [[100, 110, 120]], [[350, 360, 390]], runChecks).status, 'INCOMPLETE');
 });
