@@ -790,7 +790,7 @@ export class Mirror2 {
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
       if (!reset) await this.refreshFonts(stream, world);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.sheetsDue(stream) && this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.sheetsDue(stream) && this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -816,7 +816,7 @@ export class Mirror2 {
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
-          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : this.fontsDue(stream) ? await this.materialize(world, stream, 'font', more.loaded) : [];
+          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
         }
         if (this.empty(stream, source)) await this.askWheel(stream, world, false);
       }
@@ -1009,15 +1009,7 @@ export class Mirror2 {
   // Resource bytes ride a packet without DOM changes, a streaming viewport-first rest, or (P9) any packet without recent
   // input: a settling document's images then follow its DOM in the same packets, and an echo never queues behind them.
   resourcesRide(stream, source) {
-    if (this.empty(stream, source) || this.streamingRest(stream, source)) { stream.resourceDeferredAt = 0; return true; }
-    if (this.recentInput(stream)) return false;
-    if (source.snapshot_complete === true && source.ops?.length > 0) {
-      const now = Date.now();
-      stream.resourceDeferredAt ||= now;
-      if (now - stream.resourceDeferredAt < 1000) return false;
-    }
-    stream.resourceDeferredAt = 0;
-    return true;
+    return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream);
   }
   // P9: every due full sheet rides one packet up to the packet budget; each used to cost a credit round trip.
   async dueSheets(world, stream, replaced) {

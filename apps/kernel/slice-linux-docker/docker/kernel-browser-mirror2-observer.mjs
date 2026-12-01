@@ -457,10 +457,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // click's own changes leave in the same packet; pointerup/click clears the hold so clicks never stall 50 ms.
         listen('pointerdown', () => { pressedAt = performance.now(); });
         const moved = () => { const { focused, focus_visible, selection, range } = focusState(); if (JSON.stringify([focused, focus_visible, selection, range]) !== reported) wake(); };
-        const soon = () => { if (performance.now() - pressedAt < 100) setTimeout(moved, 12); else moved(); };
+        const later = () => setTimeout(moved, 0);
+        // Defer non-press focusin/selectionchange to the end of the current task so <label>/click
+        // handlers that focus a control and mutate the DOM (e.g. theme toggles) ship in one packet.
+        const soon = () => { if (performance.now() - pressedAt < 100) setTimeout(moved, 12); else later(); };
         listen('focusin', soon);
         // A key (or a press) can turn the focused element's ring on (off) without moving the focus.
-        const later = () => setTimeout(moved, 0); listen('keydown', later);
+        listen('keydown', later);
         listen('pointerup', () => { pressedAt = -Infinity; later(); });
         listen('click', () => { pressedAt = -Infinity; });
         // Popover and dialog transitions (toggle does not bubble: capture sees it); the cursor samples the rest.

@@ -2254,3 +2254,43 @@ test('mirrorTarget supplies pendingNavigationByTarget url when displayTarget sti
  assert.equal(resolved.document_id, 'doc-new');
  assert.equal(resolved.url, 'https://wiki.example/', 'pending destination url fills stale displayTarget url');
 });
+
+test('holdBulk bounds child frame drain and pending fonts while still delivering urgent DOM echoes immediately', async () => {
+ const policy = { targets: [] };
+ const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.com/' };
+ const connection = { isOpen: () => true, send: async () => ({}) };
+ const world = { connection, sessionId: 'S', ref: 'm', frame: { id: 'f', loaderId: 'D1', url: tab.url }, cssFailed: false };
+ const host = {
+  protection: policy, generation: 1, pageSize, scales: new Map([['t', 1]]),
+  tabs: new Map([['t', tab]]),
+  layoutRevisions: new Map(),
+  browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]), whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() {} }) },
+ };
+ const stream = {
+  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, document_id: 'D1', policy, fallback: null,
+  header: {}, resources: new Map([['r1', { key: 'r1', kind: 'font', state: 'new', url: 'https://example.com/a.woff2' }]]),
+  attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+  tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], loadedCount: 1, inputAt: 0,
+ };
+ const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+ const childHoldArgs = [];
+ let fontMaterialized = 0;
+ mirror.frames = {
+  drain: async (_s, _p, _t, holdBulk) => { childHoldArgs.push(holdBulk); return { ops: [], resources: [], changed: [] }; },
+  project: (_s, src) => src,
+ };
+ mirror.materialize = async (_w, _s, kind) => { fontMaterialized++; return [{ key: 'r1', kind: kind ?? 'font', mime_type: 'font/woff2', data_base64: 'AAAA' }]; };
+ mirror.syncScriptFonts = async () => {};
+ mirror.refreshFonts = async () => {};
+ mirror.askWheelBackground = () => {};
+ mirror.tiles = async () => [];
+ mirror.evaluate = async (_w, expr) => {
+  if (expr.includes('.drain(true)')) return { ops: [{ op: 'attr', id: 'n1', name: 'class', value: 'night' }], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1 };
+  return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1 };
+ };
+ const p = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope');
+ assert.equal(p.sequence, 3);
+ assert.ok(p.ops.some(op => op.op === 'attr' && op.value === 'night'), 'urgent DOM echo ships even while bulkSeq is unacked');
+ assert.deepEqual(childHoldArgs, [true], 'child frame drain receives holdBulk=true');
+ assert.equal(fontMaterialized, 0, 'pending font slice waits until bulkSeq is acknowledged');
+});
