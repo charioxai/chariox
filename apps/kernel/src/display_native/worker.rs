@@ -147,6 +147,18 @@ mod region_tests {
             auto.job(10, 50.).is_some(),
             "an older retire keeps a newer record"
         );
+        assert!(auto.take_auto_job(11, 50.).is_some());
+        assert!(
+            auto.take_auto_job(12, 50.).is_none(),
+            "one-shot non-leased auto-encode waits for Node to re-arm"
+        );
+        assert_eq!(
+            auto.current(50.),
+            Some(4),
+            "current generation stays live for a direct lease grant"
+        );
+        auto.arm(state(4, 1e15)).unwrap();
+        assert!(auto.take_auto_job(13, 50.).is_some());
         for bad in [
             json!({"generation":5,"encoder":"../x","bitrate":8000000,"reduced":false,"until_ms":1}),
             json!({"generation":5,"encoder":"motion","bitrate":1,"reduced":false,"until_ms":1}),
@@ -354,6 +366,7 @@ pub(super) struct AutoState {
 pub(super) struct Auto {
     state: Option<AutoState>,
     retired: u64,
+    speculated: bool,
 }
 impl Auto {
     pub(super) fn arm(&mut self, state: AutoState) -> Result<(), String> {
@@ -373,6 +386,7 @@ impl Auto {
             return Ok(());
         }
         self.state = Some(state);
+        self.speculated = false;
         Ok(())
     }
     pub(super) fn retire(&mut self, generation: u64) {
@@ -383,6 +397,7 @@ impl Auto {
             .is_some_and(|s| s.generation <= self.retired)
         {
             self.state = None;
+            self.speculated = false;
         }
     }
     /// The current, unexpired record generation.
@@ -412,6 +427,16 @@ impl Auto {
             },
             s.generation,
         ))
+    }
+    /// One-shot speculative auto-encode for non-leased readbacks: prevents
+    /// stacking multiple unconsumed P-frames ahead of Node and triggering chain_gap IDRs.
+    pub(super) fn take_auto_job(&mut self, serial: u64, now: f64) -> Option<(Encode, u64)> {
+        if self.speculated {
+            return None;
+        }
+        let job = self.job(serial, now)?;
+        self.speculated = true;
+        Some(job)
     }
 }
 fn admit_default() -> bool {
@@ -833,7 +858,12 @@ pub(super) fn run() -> Result<(), String> {
                         let mut d = locked_direct(&direct);
                         d.drain();
                         let leased = d.leased(epoch());
-                        (d.auto.job(serial, epoch()), leased)
+                        let job = if leased.is_some() {
+                            d.auto.job(serial, epoch())
+                        } else {
+                            d.auto.take_auto_job(serial, epoch())
+                        };
+                        (job, leased)
                     };
                     let auto_generation = match job {
                         Some((q, generation)) => {
