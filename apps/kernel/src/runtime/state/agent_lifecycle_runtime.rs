@@ -429,6 +429,29 @@ impl KernelRuntimeOwnedState {
             )),
         }
     }
+    /// The agent ended this loader turn because the kernel promised to refresh its tools and
+    /// continue the request: the turn's task names that continuation from here on. `None` when
+    /// the turn was promised none.
+    pub(super) fn bind_owed_catalog_continuation(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+        run: &str,
+    ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+        let owed = self
+            .pending_mcp_continuations
+            .write()
+            .get(agent)
+            .is_some_and(|pending| {
+                pending.session_id == room && pending.source_prompt_id.as_deref() == Some(prompt)
+            });
+        if !owed {
+            return Ok(None);
+        }
+        self.prepare_catalog_continuation(room, agent, prompt, run)
+            .map(Some)
+    }
     pub(super) fn settle_agent_task_answered_by(
         &self,
         room: &str,
@@ -455,17 +478,10 @@ impl KernelRuntimeOwnedState {
             }
         }
         if !cancelled {
-            let catalog_handoff = self
-                .pending_mcp_continuations
-                .write()
-                .get(agent)
-                .is_some_and(|pending| {
-                    pending.session_id == room
-                        && pending.source_prompt_id.as_deref() == Some(prompt.id())
-                });
-            if catalog_handoff {
+            if let Some(task) =
+                self.bind_owed_catalog_continuation(room, agent, prompt.id(), run)?
+            {
                 let next_prompt = format!("task-catalog:{}", prompt.id());
-                let task = self.prepare_catalog_continuation(room, agent, prompt.id(), run)?;
                 if task.state == ExecutionState::Blocked
                     || (task.state == ExecutionState::Working
                         && task.pending_prompt_id.as_ref() == Some(&next_prompt))

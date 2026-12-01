@@ -128,6 +128,35 @@ impl crate::app::NativePromptHandoffPolicy for KernelRuntimeOwnedState {
         self.background_holds
             .note_output_of_run(run_id, active_prompt);
     }
+
+    fn turn_ends_at_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        run_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) {
+        // The task settles only after the prompt is complete; a kernel that stops in between
+        // must still find the continuation the loader turn was promised.
+        if !self.config_projection.snapshot().room_agent_tools
+            || self.provider_run_projection.is_leased_provider_run(run_id)
+        {
+            return;
+        }
+        let bound = self
+            .ensure_agent_task(session_id, agent_id, prompt, Some(run_id))
+            .and_then(|()| {
+                self.bind_owed_catalog_continuation(session_id, agent_id, prompt.id(), run_id)
+            });
+        if let Err(error) = bound {
+            crate::logging::warn_with_fields(
+                "daemon.agent_lifecycle",
+                "the continuation a stopped loader turn was promised is not durable yet",
+                serde_json::json!({"session_id": session_id, "agent_id": agent_id,
+                    "prompt_id": prompt.id(), "error": error.to_string()}),
+            );
+        }
+    }
 }
 
 impl KernelRuntimeOwnedState {

@@ -462,6 +462,189 @@ async fn row664_a_full_queue_at_restart_still_gets_the_continuation_once_the_loa
     runtime.shutdown_cleanup().await.unwrap();
 }
 
+/// Review 1882 r2 P1 (:230): Claude's Stop hook ends the loader turn, and the bridge pass that
+/// reads it completes the turn's prompt. The kernel stops right after that pass, before anything
+/// else ran: the promise to continue the request must already be durable.
+#[tokio::test]
+async fn row664_a_restart_right_after_claudes_stop_ended_the_loader_turn_still_continues() {
+    use std::io::Write as _;
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let worktree = crate::test_support::TestWorktree::new("row664-native-stop");
+    let mut app = crate::test_support::bootstrap_authenticated_app(config.clone()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    app.agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            agent.id(),
+            "claude",
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    let context = worktree.path().join("context.txt");
+    let events = worktree.path().join("events.jsonl");
+    std::fs::write(&context, "").unwrap();
+    std::fs::write(&events, "").unwrap();
+    let request = crate::provider::LaunchProviderRequest::new(
+        session.id(),
+        "claude",
+        "claude-headless",
+        "default",
+        "haiku",
+    )
+    .with_agent_id(agent.id());
+    let mut run = crate::provider::RuntimeProviderRun::new(
+        "row664-native-stop-run".to_string(),
+        &request,
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "row664-native-stop".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::from([
+                (
+                    "CHARIOX_CLAUDE_NATIVE_CONTEXT".into(),
+                    context.display().to_string(),
+                ),
+                (
+                    "CHARIOX_CLAUDE_NATIVE_EVENTS".into(),
+                    events.display().to_string(),
+                ),
+            ]),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+    let token = "row664-native-stop-token";
+    run.set_runtime_mcp_auth_token(Some(token.into()));
+    run.mark_running();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.update_provider_run_projection(run.clone());
+    spawn_inert_pty_for_run(&mut app, run.id());
+    let source = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "loader-requester",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let crate::session::PromptSubmissionOutcome::Started { prompt } = app
+        .submit_prompt(
+            session.id(),
+            source.id(),
+            Some(agent.id()),
+            "open example.com in my browser",
+            Vec::new(),
+        )
+        .unwrap()
+    else {
+        panic!("the loader turn must start");
+    };
+    let app = Arc::new(Mutex::new(app));
+    let cleanup = InertPtyCleanup {
+        app: Arc::clone(&app),
+        provider_run_id: run.id().into(),
+    };
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(&app),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    runtime
+        .owned
+        .ensure_agent_task(session.id(), agent.id(), &prompt, Some(run.id()))
+        .unwrap();
+    // The output pump is on the turn.
+    runtime
+        .pump_owned_provider_output(session.id(), run.id(), vec![], true)
+        .await
+        .unwrap();
+    // The stopped kernel never got to run the continuation.
+    let stopped_before_continuation = runtime
+        .owned
+        .pending_mcp_continuations
+        .pollers
+        .claim(agent.id())
+        .expect("no continuation runs for this agent yet");
+    let loaded = router
+        .dispatch_authenticated_runtime_tool_call(
+            token,
+            "chariox.load_kernel_browser",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("the agent loads the kernel browser");
+    assert_eq!(loaded.payload["effective"], "after_provider_reload");
+    // Claude's Stop hook ends the turn; bridge passes read it, as the output pump runs them,
+    // until the one that completes the turn's prompt.
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&events)
+            .unwrap(),
+        "{}",
+        serde_json::json!({"hook_event_name": "Stop"})
+    )
+    .unwrap();
+    let mut passes = 0;
+    loop {
+        runtime
+            .with_app_side_effect(|app| {
+                app.process_claude_native_bridge_with_handoff_for_runtime(
+                    session.id(),
+                    run.id(),
+                    &run,
+                    &runtime.owned,
+                )
+            })
+            .await
+            .unwrap();
+        let ended = runtime
+            .owned
+            .session_store
+            .get_session(session.id())
+            .unwrap()
+            .active_prompt_for_agent(agent.id())
+            .is_none();
+        if ended {
+            break;
+        }
+        passes += 1;
+        assert!(passes < 10, "the Stop hook completes the turn's prompt");
+        // The bridge completes the prompt once the Stop's transcript flush window passed.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    }
+    // The kernel stops here, and what it held in memory is gone.
+    runtime
+        .owned
+        .pending_mcp_continuations
+        .write()
+        .remove(agent.id());
+    drop(stopped_before_continuation);
+    runtime.shutdown_cleanup().await.unwrap();
+    drop(runtime);
+    drop(router);
+    drop(cleanup);
+    drop(app);
+    let turn = LoaderTurn {
+        session_id: session.id().into(),
+        agent_id: agent.id().into(),
+        prompt_id: prompt.id().into(),
+        _worktree: worktree,
+    };
+    let (router, _token) = restarted_kernel(&config, &turn).await;
+    let runtime = router.runtime_state();
+    recover_and_await_the_continuation(&runtime, &turn).await;
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
 const NODE_INSTRUCTIONS: &str = "Row664 node instructions: report the page title only.";
 
 /// A workflow node's turn loads the kernel browser and ends; the kernel stops before the
