@@ -49,12 +49,15 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
     for (let n = 0; n < parents.length; n++) for (const [pid, parent] of parents) if (owned.has(parent)) owned.add(pid)
     const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
     const signal = (pid, value) => { try { process.kill(pid, value) } catch (e) { if (e.code !== "ESRCH") throw e } }
+    // Evidence capture may fail (a full volume, an unreadable ledger); teardown runs anyway.
+    try {
     for (const name of captureLedgers ? ["a", "b"] : []) {
       const db = join(root, name, "chariox/history/operational.db")
       if (existsSync(db)) save(`public-history-${name}.json`, JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", db, "SELECT sequence,session_id,agent_id,kind,text,document_json FROM public_history ORDER BY sequence"]).toString() || "[]"))
       const stateDb = join(root, name, "chariox/state.db")
       if (existsSync(stateDb)) save(`all-inbox-${name}.json`, JSON.parse(execFileSync("sqlite3", ["-readonly", "-json", stateDb, "SELECT payload FROM agent_inbox ORDER BY sequence"]).toString() || "[]").map(r => JSON.parse(r.payload)))
     }
+    } finally {
     if (tui) { await tui.send("exit").catch(() => {}); tui.socket.destroy() }
     for (const c of clients) await c.close().catch(() => {})
     for (const p of processes.toReversed()) {
@@ -70,6 +73,7 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
     cloud?.closeAllConnections(); cloud?.close()
     rmSync(root, { recursive: true, force: true })
     record("cleanup", { stateRemoved: !existsSync(root), liveChildren: processes.filter(p => p.exitCode === null && p.signalCode === null).map(p => p.pid) })
+    }
   }
   try {
     const secret = randomBytes(32).toString("base64url"), realm = `ao-${randomUUID()}`
