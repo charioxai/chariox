@@ -781,3 +781,30 @@ fn an_unread_steered_request_returns_to_pending_when_its_turn_hands_over_or_hold
         }
     }
 }
+
+/// The notification turn of a background call reuses the prompt of the turn that launched the
+/// call: a message that launching turn sent the asker does not answer a request the notification
+/// turn reads first.
+#[test]
+fn a_message_the_launching_turn_sent_does_not_answer_a_request_read_in_the_notification_turn() {
+    let f = Fixture::new();
+    let question = ask(&f);
+    send_update(&f);
+    end_held_turn(&f);
+    read(&f, &question);
+    f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "peer".into(),
+        prompt: "pt".into(),
+        run: "peer-run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 6,
+    });
+    let results = reply_results(&f, &question);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(
+        results[0].payload["public_answer"],
+        ReplyOutcome::no_answer("peer")
+    );
+}
