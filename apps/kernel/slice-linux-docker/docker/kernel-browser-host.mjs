@@ -885,8 +885,9 @@ export class KernelBrowserHost {
   }
   async open(url, tabId = `host-tab-${randomUUID()}`, { signal, downloadSession, background = false } = {}) {
     // A background Tab leaves the shown Tab, and the native claim on it, as they are.
-    if (!background) { await this.closeCompositors();this.foreground.reset(); }
-    await this.createTab(url, tabId, { signal, downloadSession, background });
+    const closing = !background ? this.closeCompositors() : null;
+    if (!background) this.foreground.reset();
+    await Promise.all([closing, this.createTab(url, tabId, { signal, downloadSession, background })]);
     const tab = this.tabs.get(tabId);
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
     if (tab && frame?.frame?.loaderId && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
