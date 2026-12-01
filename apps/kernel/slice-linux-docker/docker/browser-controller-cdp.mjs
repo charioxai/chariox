@@ -550,11 +550,11 @@ export class BrowserCdpClient {
       // scrollbars also keep a later session's native content measurement at the emulated size.
       ...(this.applyCanonicalDisplay ? [] : [connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId)]),
       this.frameSessions.start(connection, sessionId),
+      ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
+      this.pageFonts.install(connection, sessionId),
     ]);
     const failed = results.find((result) => result.status === "rejected");
     if (failed) throw failed.reason;
-    await this.pagePermissions?.install(connection, sessionId);
-    await this.pageFonts.install(connection, sessionId);
   }
 
   async configureWriterTargetSession(connection, sessionId) {
