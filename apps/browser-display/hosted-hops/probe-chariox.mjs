@@ -1162,6 +1162,7 @@ try {
         capture: () => captureTarget(roi, 'target-chariox-c9-large.png'),
         wantW: Math.round(baseSurf.width),
         tolerancePx: 32,
+        allowCapped: true,
         sleep: sleepMs,
       });
       if (!largeRef) throw new Error(`C9 large reference width not settled (want=${Math.round(baseSurf.width)})`);
@@ -1175,6 +1176,7 @@ try {
         wantW: Math.round(smallSurf.width),
         prevW: largeW,
         tolerancePx: 32,
+        allowCapped: true,
         sleep: sleepMs,
       });
       if (!smallRef || Math.abs(largeW - smallRef.width) <= 100) {

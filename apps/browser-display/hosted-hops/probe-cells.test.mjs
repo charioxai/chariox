@@ -406,12 +406,21 @@ test('createCarrierObserver isolates local-auth renewals across cell boundaries,
   assert.equal(cellC.displayRoute, 'relay', 'background inventory events and direct mirror traffic must not satisfy display lane');
   assert.equal(cellC.route, 'mixed');
 
-  // Cell D: background inventory event alone leaves display-only C10b missing; actual disp-sub-1 event satisfies direct display.
+  // Cell D: Chrome band events, page subscription registration, and display control ACKs without
+  // delivered page display frames leave display-only C10b missing; actual inbound kb-page:* event satisfies it.
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'kb-chrome:band-1', subscription_scope: 'kernel_browser_display' })), true);
   const d0 = obs.snapshot('video');
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'kb-page:page-1', subscription_scope: 'kernel_browser_display' })), true);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_request', request_id: 'kb-display-ctl:ack-1' })), true);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_response', request_id: 'kb-display-ctl:ack-1' })), false);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'kb-chrome:band-1' })), false);
+  obs.onWsFrame(relayWs, cxr1Event('kb-chrome:band-1'), false);
   obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'inv-sub-1' })), false);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_request', request_id: 'state-poll-uuid' })), true);
   const d1 = obs.snapshot('video');
-  assert.equal(buildCellCarrierRecord(d0, d1, { mirrorUsed: false, displayUsed: true }).displayRoute, 'missing');
-  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'disp-sub-1' })), false);
+  assert.equal(buildCellCarrierRecord(d0, d1, { mirrorUsed: false, displayUsed: true }).displayRoute, 'missing', 'chrome band, control ACKs, and registration without delivered page frames must not satisfy displayRoute');
+  assert.equal(buildCellCarrierRecord(d0, d1, { mirrorUsed: true, displayUsed: false }).mirrorRoute, 'missing', 'untagged state polls and display control requests must not satisfy mirrorRoute');
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'kb-page:page-1' })), false);
   const d2 = obs.snapshot('video');
   const cellD = buildCellCarrierRecord(d1, d2, { mirrorUsed: false, displayUsed: true });
   assert.equal(cellD.displayRoute, 'direct');
@@ -433,6 +442,7 @@ test('captureSettledReference rejects intermediate widths outside applied tolera
     tolerancePx: 32,
     settleMs: 350,
     postWaitMs: 500,
+    postConfirmMs: 150,
     pollMs: 50,
     timeoutMs: 5000,
     sleep,
@@ -440,7 +450,7 @@ test('captureSettledReference rejects intermediate widths outside applied tolera
   });
   assert.deepEqual(ref, { width: 1440, file: 'ref-1.png' }, 'must ignore intermediate 1550 and wait for applied 1440');
 
-  // Also test width moving slightly within tolerance DURING capture itself (e.g. 1460 -> 1440) -> recaptures cleanly.
+  // Width moving within tolerance right AFTER capture (postConfirmMs) triggers a clean recapture.
   clock = 0;
   let capCount = 0;
   let widthNow = 1460;
@@ -448,7 +458,6 @@ test('captureSettledReference rejects intermediate widths outside applied tolera
     readWidth: async () => widthNow,
     capture: async () => {
       capCount++;
-      if (capCount === 1) widthNow = 1440; // delayed final reflow during first capture
       return `ref2-${capCount}.png`;
     },
     wantW: 1440,
@@ -456,10 +465,32 @@ test('captureSettledReference rejects intermediate widths outside applied tolera
     tolerancePx: 32,
     settleMs: 350,
     postWaitMs: 500,
+    postConfirmMs: 150,
+    pollMs: 50,
+    timeoutMs: 5000,
+    sleep: async (ms) => {
+      clock += ms;
+      if (capCount === 1 && widthNow === 1460) widthNow = 1440;
+    },
+    now,
+  });
+  assert.deepEqual(ref2, { width: 1440, file: 'ref2-2.png' }, 'must recapture when width shifts right after capture');
+
+  // Capped Chariox pane narrower than requested viewer width still calibrates cleanly when allowCapped=true.
+  clock = 0;
+  const refCapped = await captureSettledReference({
+    readWidth: async () => 1600,
+    capture: async () => 'ref-capped.png',
+    wantW: 1900,
+    tolerancePx: 32,
+    allowCapped: true,
+    settleMs: 350,
+    postWaitMs: 500,
+    postConfirmMs: 150,
     pollMs: 50,
     timeoutMs: 5000,
     sleep,
     now,
   });
-  assert.deepEqual(ref2, { width: 1440, file: 'ref2-2.png' }, 'must recapture when width changes during capture');
+  assert.deepEqual(refCapped, { width: 1600, file: 'ref-capped.png' });
 });

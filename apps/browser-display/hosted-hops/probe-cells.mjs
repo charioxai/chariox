@@ -249,47 +249,52 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
     if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     return null;
   };
-  const displaySubIds = new Set();
-  const classifyText = text => {
+  const pageDisplaySubIds = new Set();
+  const isPageDisplaySub = subId => Boolean(subId) && !subId.startsWith('kb-chrome:');
+  const classifyText = (text, outbound = false) => {
     const kindMatch = text.match(/"kind"\s*:\s*"([^"]+)"/i);
     const kind = kindMatch ? kindMatch[1].toLowerCase() : null;
     if (kind === 'client_subscribe') {
       const scopeMatch = text.match(/"subscription_scope"\s*:\s*"([^"]+)"/);
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
-      if (scopeMatch && scopeMatch[1] === 'kernel_browser_display') {
-        if (subMatch) displaySubIds.add(subMatch[1]);
-        return 'display';
+      const scope = scopeMatch?.[1];
+      if ((scope === 'kernel_browser_display' || scope === 'kernel_browser_display_resume') && subMatch && isPageDisplaySub(subMatch[1])) {
+        pageDisplaySubIds.add(subMatch[1]);
       }
+      // Registration control frames alone never satisfy delivered display pixel evidence.
       return null;
     }
     if (kind === 'client_unsubscribe') {
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
-      return subMatch && displaySubIds.has(subMatch[1]) ? 'display' : null;
+      if (subMatch) pageDisplaySubIds.delete(subMatch[1]);
+      return null;
     }
     if (kind === 'client_event' || kind === 'daemon_event') {
+      if (outbound) return null;
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
-      return subMatch && displaySubIds.has(subMatch[1]) ? 'display' : null;
+      return subMatch && pageDisplaySubIds.has(subMatch[1]) ? 'display' : null;
     }
     if (kind === 'client_request' || kind === 'client_response') {
       const m = text.match(/"request_id"\s*:\s*"([^"]+)"/);
       const reqId = m ? m[1] : '';
       if (reqId.startsWith('local-auth:')) return 'auth';
-      if (reqId.startsWith('kb-display:')) return 'display';
+      if (reqId.startsWith('kb-display-ctl:')) return null;
       if (reqId.startsWith('kb-mirror:')) return 'mirror';
       return null;
     }
     return null;
   };
-  const classifyBinaryPayload = bytes => {
+  const classifyBinaryPayload = (bytes, outbound = false) => {
     if (!bytes || bytes.length === 0) return null;
     // Relay v96/v98 opaque binary event: CXR1 (67,88,82,49) + uint32BE headerLen + UTF-8 JSON header
     if (bytes.length >= 8 && bytes[0] === 67 && bytes[1] === 88 && bytes[2] === 82 && bytes[3] === 49) {
+      if (outbound) return null;
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       const hlen = view.getUint32(4);
       if (hlen >= 2 && 8 + hlen <= bytes.length) {
         try {
           const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + hlen)));
-          return displaySubIds.has(String(header?.subscription_id ?? '')) ? 'display' : null;
+          return pageDisplaySubIds.has(String(header?.subscription_id ?? '')) ? 'display' : null;
         } catch {}
       }
       return null;
@@ -303,7 +308,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
           const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + hlen)));
           const reqId = String(header?.request_id ?? '');
           if (reqId.startsWith('local-auth:')) return 'auth';
-          if (reqId.startsWith('kb-display:')) return 'display';
+          if (reqId.startsWith('kb-display-ctl:')) return null;
           if (reqId.startsWith('kb-mirror:')) return 'mirror';
         } catch {}
       }
@@ -311,7 +316,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
     }
     return null;
   };
-  const classifyWsBinary = data => {
+  const classifyWsBinary = (data, outbound = false) => {
     const bytes = toUint8(data);
     if (!bytes || bytes.length === 0) return null;
     // Relay chunked binary frame: CXB1 (67,88,66,49) + id(4) + offset(4) + total(4) + payload
@@ -319,9 +324,9 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       const offset = view.getUint32(8);
       if (offset > 0) return null; // Already classified at offset 0.
-      return classifyBinaryPayload(bytes.subarray(16));
+      return classifyBinaryPayload(bytes.subarray(16), outbound);
     }
-    return classifyBinaryPayload(bytes);
+    return classifyBinaryPayload(bytes, outbound);
   };
   const state = {
     wsDownBytes: 0,
@@ -390,7 +395,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
         if (sock.isRelay) state.relayWsDown += len;
         else if (sock.isDirect) state.directWsDown += len;
       }
-      const lane = typeof data === 'string' ? classifyText(data) : classifyWsBinary(data);
+      const lane = typeof data === 'string' ? classifyText(data, outbound) : classifyWsBinary(data, outbound);
       bumpLane(sock.isRelay, sock.isDirect, lane);
     },
     onRtcOpen(label = '') {
@@ -411,7 +416,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
       if (outbound) state.rtcUpBytes += len;
       else state.rtcDownBytes += len;
       if (typeof data === 'string') {
-        bumpLane(false, true, classifyText(data));
+        bumpLane(false, true, classifyText(data, outbound));
         return;
       }
       const bytes = toUint8(data);
@@ -427,8 +432,8 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
         parts.length = 0;
         if (assembled.length === 0) return;
         let lane = null;
-        try { lane = classifyText(decoder.decode(assembled)); } catch {}
-        if (!lane) lane = classifyBinaryPayload(assembled);
+        try { lane = classifyText(decoder.decode(assembled), outbound); } catch {}
+        if (!lane) lane = classifyBinaryPayload(assembled, outbound);
         bumpLane(false, true, lane);
       }
     },
@@ -518,6 +523,7 @@ export async function waitSettledWidth({
   wantW,
   prevW = null,
   tolerancePx = 160,
+  allowCapped = false,
   settleMs = 350,
   pollMs = 50,
   timeoutMs = 8000,
@@ -529,8 +535,9 @@ export async function waitSettledWidth({
   let stableSince = 0;
   while (now() < deadline) {
     const curW = await readWidth();
-    const matches = Number.isFinite(curW)
-      && Math.abs(curW - wantW) <= tolerancePx
+    const withinWant = Number.isFinite(curW) && Math.abs(curW - wantW) <= tolerancePx;
+    const withinCapped = allowCapped && Number.isFinite(curW) && curW >= 400 && curW <= wantW + tolerancePx;
+    const matches = (withinWant || withinCapped)
       && (prevW === null || Math.abs(curW - prevW) > 100);
     if (matches) {
       if (stableW === curW && now() - stableSince >= settleMs) return curW;
@@ -543,15 +550,17 @@ export async function waitSettledWidth({
   return null;
 }
 
-// Confirm source geometry stays identical before and after capturing a C9 reference PNG; recapture on delayed reflow.
+// Confirm source geometry stays identical before, during, and briefly after capturing a C9 reference PNG; recapture on delayed reflow.
 export async function captureSettledReference({
   readWidth,
   capture,
   wantW,
   prevW = null,
   tolerancePx = 160,
+  allowCapped = false,
   settleMs = 350,
   postWaitMs = 500,
+  postConfirmMs = 150,
   pollMs = 50,
   timeoutMs = 10000,
   sleep = ms => new Promise(r => setTimeout(r, ms)),
@@ -560,16 +569,20 @@ export async function captureSettledReference({
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     const remaining = Math.max(pollMs, deadline - now());
-    const settledW = await waitSettledWidth({ readWidth, wantW, prevW, tolerancePx, settleMs, pollMs, timeoutMs: remaining, sleep, now });
+    const settledW = await waitSettledWidth({ readWidth, wantW, prevW, tolerancePx, allowCapped, settleMs, pollMs, timeoutMs: remaining, sleep, now });
     if (settledW === null) return null;
     if (postWaitMs > 0) await sleep(postWaitMs);
     const beforeCaptureW = await readWidth();
     if (beforeCaptureW !== settledW) continue;
     const file = await capture();
     const afterCaptureW = await readWidth();
-    if (afterCaptureW === beforeCaptureW) {
-      return { width: afterCaptureW, file };
+    if (afterCaptureW !== beforeCaptureW) continue;
+    if (postConfirmMs > 0) {
+      await sleep(postConfirmMs);
+      const confirmedW = await readWidth();
+      if (confirmedW !== afterCaptureW) continue;
     }
+    return { width: afterCaptureW, file };
   }
   return null;
 }
