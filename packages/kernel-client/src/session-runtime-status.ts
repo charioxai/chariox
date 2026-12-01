@@ -376,7 +376,7 @@ export function sessionAgentTaskStatus(session: RuntimeSession | null | undefine
   const { task, open } = selected
   if (task.goal) {
     const goal = task.goal
-    const phase = goal.paused ? "PAUSED" : task.state === "working" && goal.evaluation?.result === null && goal.evaluation.prompt_id === (task.pending_prompt_id ?? task.prompt_id) ? "EVALUATING" : task.state.toUpperCase()
+    const phase = goal.paused ? "PAUSED" : task.state === "working" && goal.evaluation?.result === null && goal.evaluation.prompt_id === (task.pending_prompt_id ?? task.prompt_id) ? "EVALUATING" : (task.state === "completed" ? "DONE" : task.state.toUpperCase())
     const elapsed = Number.isFinite(goal.state_since_ms) ? Math.max(0, nowMs - goal.state_since_ms) : 0
     const active = goal.active_elapsed_ms + (task.state === "working" ? elapsed : 0)
     const waiting = goal.waiting_elapsed_ms + (task.state === "waiting" ? elapsed : 0)

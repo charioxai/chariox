@@ -45,7 +45,7 @@ test("active goal survives peer work while terminal history yields to ordinary w
   const session={agent_work:[goal,other]} as unknown as RuntimeSession
   assert.match(sessionAgentTaskStatus(session,"a",2000)!.label,/GOAL WAITING: Review live sites/)
   assert.match(sessionAgentTaskStatus(session,"a",2000)!.label,/0 obligations/)
-  const done={agent_work:[{...goal,state:"done",wait:null},other]} as unknown as RuntimeSession
+  const done={agent_work:[{...goal,state:"completed",wait:null},other]} as unknown as RuntimeSession
   assert.equal(sessionAgentTaskStatus(done,"a",2000)!.label, "WORKING (1 obligations)")
   const history={...done,agent_work:done.agent_work!.filter(task=>task.goal)}
   assert.match(sessionAgentTaskStatus(history,"a",2000)!.label,/GOAL DONE: Review live sites/)

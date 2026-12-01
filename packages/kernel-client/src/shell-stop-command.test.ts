@@ -67,7 +67,7 @@ for (const command of ["stop work missing 1", "stop timer missing"]) {
 test("session work lists the Room's finished work and session tasks is refused", async () => {
   const requests: Record<string, unknown>[] = []
   const context = { ...createDefaultShellContext(), sessionId: "room", attachmentId: "terminal" }
-  const page = { work: [{ work_id: "done-1", state: "done" }], next_before: 7 }
+  const page = { work: [{ work_id: "done-1", state: "completed" }], next_before: 7 }
   const client = { send: async (sent: Record<string, unknown>) => { requests.push(sent); return { FinishedRoomWork: page } } }
   const listed = await executeShellCommand(parseShellCommand("session work 9"), context, { client })
   assert.equal(listed.ok, true)
