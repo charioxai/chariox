@@ -35,6 +35,8 @@ mod linux {
     /// `DelegateSubgroup=kernel`; a kernel started elsewhere moves itself there,
     /// and a hot reload, which keeps the PID, finds itself there already.
     const KERNEL_LEAF: &str = "kernel";
+    /// The kernel's own cgroup, made inside the one it was started in.
+    const OWN_ROOT: &str = "chariox";
 
     struct Root {
         path: PathBuf,
@@ -108,7 +110,12 @@ mod linux {
                 .ok_or_else(|| io::Error::other("the kernel's cgroup has no parent"))?
                 .to_path_buf()
         } else {
-            let leaf = own.join(KERNEL_LEAF);
+            // A cgroup of its own inside the one it was started in, which may
+            // also hold its launcher (a shell, a supervisor): the deadline
+            // ends the kernel's, never the launcher.
+            let root = own.join(OWN_ROOT);
+            create(&root)?;
+            let leaf = root.join(KERNEL_LEAF);
             create(&leaf)?;
             // "0" moves the writing process, with all its threads.
             std::fs::write(leaf.join("cgroup.procs"), "0").map_err(|error| {
@@ -117,7 +124,10 @@ mod linux {
                     format!("cannot move into {}: {error}", leaf.display()),
                 )
             })?;
-            own.to_path_buf()
+            // Alone where it started (its launcher exec'd it), the controllers
+            // can reach its own cgroup; with a launcher beside it they cannot.
+            let _ = enable_controllers(own);
+            root
         };
         let kill = std::fs::OpenOptions::new()
             .write(true)

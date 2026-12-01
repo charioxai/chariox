@@ -252,6 +252,62 @@ impl Domain {
         .is_ok()
     }
 
+    /// Ends `leader` and everything it started that still descends from it,
+    /// in any session or group, and leaves the rest of the run: jobs whose
+    /// parent already left, detached on purpose. The run is frozen while its
+    /// members are read, so none forks or exits and no PID read is reused
+    /// before its signal. Only the run's own members are read. Whether all of
+    /// them are gone.
+    pub fn end_tree_of(&self, leader: u32) -> bool {
+        let frozen = self.freeze(true) && self.wait_frozen();
+        let members = self.pids().unwrap_or_default();
+        let parents: BTreeMap<u32, u32> = members
+            .iter()
+            .filter_map(|pid| Some((*pid, parent_of(*pid)?)))
+            .collect();
+        let mut tree = std::collections::BTreeSet::from([leader]);
+        loop {
+            let before = tree.len();
+            for (pid, parent) in &parents {
+                if tree.contains(parent) {
+                    tree.insert(*pid);
+                }
+            }
+            if tree.len() == before {
+                break;
+            }
+        }
+        tree.retain(|pid| *pid > 1 && members.contains(pid));
+        for pid in &tree {
+            // SAFETY: a member of the frozen run, which cannot exit before this signal.
+            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+        }
+        if frozen {
+            self.freeze(false);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let alive = || {
+            let members = self.pids().unwrap_or_default();
+            tree.iter().any(|pid| members.contains(pid))
+        };
+        while alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        !alive()
+    }
+
+    fn wait_frozen(&self) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let frozen = std::fs::read_to_string(self.path.join("cgroup.events"))
+                .is_ok_and(|text| text.lines().any(|line| line == "frozen 1"));
+            if frozen || std::time::Instant::now() >= deadline {
+                return frozen;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Ends every process of the run, whatever session or group it is in, and
     /// whether nothing runs there any more. Frozen first, so nothing forks
     /// while the kill goes out.
@@ -285,6 +341,13 @@ fn populated(path: &Path) -> bool {
         Ok(text) => text.lines().any(|line| line == "populated 1"),
         Err(error) => error.kind() != io::ErrorKind::NotFound,
     }
+}
+
+/// The parent of a run's member, from its own stat line.
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    rest.split_whitespace().nth(1)?.parse().ok()
 }
 
 fn parse_members(procs: &str) -> Vec<u32> {

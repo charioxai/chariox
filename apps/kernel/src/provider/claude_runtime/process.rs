@@ -28,11 +28,18 @@ impl ClaudeOwnedChild {
         Self { child, run }
     }
 
-    fn poll_stop(&mut self) -> std::io::Result<bool> {
-        let ended = self
-            .run
-            .as_ref()
-            .is_none_or(crate::runtime::process_resources::Run::end);
+    /// `whole_run`: a Stop ends the run with every job the agent detached. A
+    /// restart ends Claude and what still descends from it; the jobs it
+    /// detached stay in the run, which the released watch holds.
+    fn poll_stop(&mut self, whole_run: bool) -> std::io::Result<bool> {
+        let leader = self.child.id();
+        let ended = self.run.as_ref().is_none_or(|run| {
+            if whole_run {
+                run.end()
+            } else {
+                run.end_tree_of(leader)
+            }
+        });
         if self.child.try_wait()?.is_none() {
             self.child.kill_and_wait();
         }
@@ -204,13 +211,13 @@ impl ClaudeRuntimeProcess {
         let mut stopped = child
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .poll_stop()?;
+            .poll_stop(true)?;
         if ownership.retiring && !Arc::ptr_eq(&child, &ownership.current) {
             stopped &= ownership
                 .current
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .poll_stop()?;
+                .poll_stop(true)?;
         }
         if !stopped {
             return Err(std::io::Error::new(
@@ -252,7 +259,7 @@ impl ClaudeRuntimeProcess {
                 self.current()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .poll_stop()
+                    .poll_stop(false)
             };
             match result {
                 Ok(true) => return,

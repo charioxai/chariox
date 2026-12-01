@@ -245,6 +245,62 @@ while IFS= read -r line; do :; done"#,
     );
 }
 
+// The person's Stop is not a restart: it ends the agent's whole run, the job
+// it detached included, which a restart keeps (above).
+#[test]
+fn a_stop_ends_the_job_the_agent_detached_that_a_restart_keeps() {
+    let worktree = crate::test_support::TestWorktree::new("claude-stop-detached-job");
+    let detached = worktree.path().join("detached.pid");
+    let request =
+        LaunchProviderRequest::new("stop-detach-room", "claude", "claude", "default", "sonnet")
+            .with_agent_id("stop-detach-agent");
+    let run = RuntimeProviderRun::new(
+        "stop-detach-run",
+        &request,
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::External,
+            process_label: "claude-stop-detached-job".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec![
+                "-c".into(),
+                format!(
+                    r#"(nohup {} </dev/null >/dev/null 2>&1 &)
+while IFS= read -r line; do :; done"#,
+                    crate::test_support::detached_job("\"$DETACHED\"", 8896),
+                ),
+            ],
+            pty_env: BTreeMap::from([("DETACHED".into(), detached.display().to_string())]),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(worktree.path().to_path_buf()),
+            structured_endpoint: None,
+        },
+    );
+    let binding = initialize_claude_runtime(&run).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let job = loop {
+        if let Some(pid) = std::fs::read_to_string(&detached)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .filter(|pid| *pid > 1)
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the agent's job did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    binding.state.child.retire();
+    let alive = crate::test_support::process_alive;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive(job) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let survived = alive(job);
+    // SAFETY: the positive PID of the job this test started; never a group.
+    unsafe { libc::kill(job, libc::SIGKILL) };
+    assert!(!survived, "a job the agent detached outlived the Stop");
+}
+
 // An agent restarted twice is still one accounting unit: what each run started
 // is limited together, not once per run. Linux-only: it reads cgroup limits.
 #[cfg(target_os = "linux")]

@@ -95,22 +95,20 @@ pub(crate) fn isolate_environment_test(timeout: Duration) -> bool {
             });
         }
     }
+    // The isolated test is a kernel of its own: its run is its cgroup, and
+    // whatever it starts, in any session, ends with it.
+    let run = crate::runtime::process_resources::Run::new("isolated-test")
+        .expect("an isolated test needs the kernel's cgroup");
+    #[cfg(unix)]
+    run.join(&mut command);
     let mut child = command
         .spawn()
         .expect("isolated environment test should start");
-    #[cfg(unix)]
-    let mut signals =
-        crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&child).ok();
+    run.started(child.id());
     let status = child.wait_timeout(timeout).unwrap();
+    run.end();
     if status.is_none() {
-        let pid = i32::try_from(child.id()).expect("isolated child PID fits the signal API");
-        assert!(pid > 1, "refusing to signal a reserved isolated child PID");
-        #[cfg(unix)]
-        if let Some(signals) = signals.as_mut() {
-            // Detached descendants end with the claimed tree below.
-            let _ = signals.kill_group();
-        }
-        // The std Child handle still owns this unreaped, validated positive PID.
+        // The std Child handle still owns this unreaped child.
         let _ = child.kill();
         let _ = child.wait();
     }

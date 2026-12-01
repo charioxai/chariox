@@ -232,32 +232,31 @@ mod tests {
     #[test]
     fn child_first_reap_never_releases_a_waiting_shell_to_fork_again() {
         use crate::runtime::bounded_process::BoundedChildExt as _;
-        use crate::runtime::owned_process_signals::OwnedProcessSignals;
         use std::io::{BufRead, BufReader};
         use std::process::{Child, Stdio};
 
         struct Fixture {
             child: Child,
-            cleanup: OwnedProcessSignals,
+            cleanup: crate::runtime::process_resources::Run,
         }
         impl Drop for Fixture {
             fn drop(&mut self) {
-                let _ = self.cleanup.kill_owned_processes();
+                self.cleanup.end();
                 let _ = self.child.bounded_wait();
             }
         }
 
         let root = crate::test_support::TestTempDir::new("provider-cleanup-child-first");
-        let child = crate::process_spawn::command("sh")
+        let cleanup = crate::runtime::process_resources::Run::new("child-first-test").unwrap();
+        let mut command = crate::process_spawn::command("sh");
+        command
             .args([
                 "-c",
                 r#"sleep 600 & child=$!; echo "$child"; wait "$child"; touch MARKER; sleep 600 & echo "$!" > FORK; wait"#,
             ])
             .current_dir(root.path())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let cleanup = OwnedProcessSignals::for_child(&child).unwrap();
+            .stdout(Stdio::piped());
+        let child = crate::process_spawn::spawn_command(command, &cleanup).unwrap();
         let mut fixture = Fixture { child, cleanup };
         let parent_pid = fixture.child.id();
         let mut line = String::new();

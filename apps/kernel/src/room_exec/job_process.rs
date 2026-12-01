@@ -16,7 +16,7 @@ use super::{
     buffer::PIPE_READ_BYTES, CancelReason, ExecOutcome, ExecStream, Record, RoomExecService,
 };
 use crate::runtime::bounded_process::AsyncChildOwner as _;
-use crate::runtime::owned_process_signals::{OwnedProcessSignals, ProcessWitness};
+use crate::runtime::owned_process_signals::ProcessWitness;
 use crate::runtime::process_resources::{LaunchPermit, OomKill, PreparedDomain, ProcessDomain};
 
 pub(super) type TransferRequest = oneshot::Sender<DetachedProcess>;
@@ -77,8 +77,6 @@ impl StreamsHandover {
     pub(super) fn discard(self) {
         if let ChildState::Running(child) = self.child {
             let pid = child.witness.pid();
-            let mut signals = child.witness.into_signals();
-            let _ = signals.kill_group();
             // Whatever the job started, in any session, ends with its run.
             if let Ok(run) = PreparedDomain::adopted(&child.domain, child.cgroup.as_deref())
                 .and_then(|domain| domain.run())
@@ -97,7 +95,6 @@ enum JobChild {
 
 struct AdoptedChild {
     pid: u32,
-    signals: OwnedProcessSignals,
     domain: Option<ProcessDomain>,
     unit: String,
     memory_stop: Option<u64>,
@@ -105,7 +102,6 @@ struct AdoptedChild {
 
 impl Drop for AdoptedChild {
     fn drop(&mut self) {
-        let _ = self.signals.kill_group();
         if let Some(domain) = &self.domain {
             domain.end_processes();
         }
@@ -128,13 +124,6 @@ impl JobChild {
         }
     }
 
-    fn signals(&mut self) -> &mut OwnedProcessSignals {
-        match self {
-            Self::Started(process) => &mut process.signals,
-            Self::Adopted(process) => &mut process.signals,
-        }
-    }
-
     fn memory_stop(&self) -> Option<u64> {
         let remembered = match self {
             Self::Started(_) => None,
@@ -154,7 +143,7 @@ impl JobChild {
         let cgroup = self.domain().and_then(ProcessDomain::cgroup_path);
         let memory_stop = self.memory_stop();
         ChildHandover {
-            witness: self.signals().witness(),
+            witness: ProcessWitness::launched(self.pid()),
             domain,
             cgroup,
             memory_stop,
@@ -165,7 +154,6 @@ impl JobChild {
         let pid = handover.witness.pid();
         let mut process = AdoptedChild {
             pid,
-            signals: handover.witness.into_signals(),
             domain: None,
             unit: handover.domain,
             memory_stop: handover.memory_stop,
@@ -181,14 +169,12 @@ impl JobChild {
     }
 
     async fn end(&mut self, inspection: Option<io::Error>) -> ChildExit {
-        let cleanup = self.signals().kill_group().and_then(|_| {
-            // Whatever the job started, in any session, ends with its run.
-            if self.domain().is_none_or(ProcessDomain::end_processes) {
-                Ok(())
-            } else {
-                Err(io::Error::other("the job's processes have not exited"))
-            }
-        });
+        // Whatever the job started, in any session, ends with its run.
+        let cleanup = if self.domain().is_none_or(ProcessDomain::end_processes) {
+            Ok(())
+        } else {
+            Err(io::Error::other("the job's processes have not exited"))
+        };
         let status = match self {
             Self::Started(process) => {
                 if cleanup.is_err() {

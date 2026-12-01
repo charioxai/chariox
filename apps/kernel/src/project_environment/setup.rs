@@ -364,32 +364,46 @@ impl SetupRuns {
                 Ok(())
             });
         }
+        // All the script starts, in any session, is in its run and ends with it.
+        let script_run = crate::runtime::process_resources::Run::new("setup")
+            .map_err(|error| format!("Setup could not start: {error}"))?;
+        #[cfg(unix)]
+        script_run.join_async(&mut command);
         let mut child = command
             .spawn()
             .map_err(|_| "Setup could not start bash".to_string())?;
         *lock(&live.pid) = child.id();
+        if let Some(pid) = child.id() {
+            script_run.started(pid);
+        }
+        // The leader's birth names it for a later kernel (a restart, a hot reload).
+        #[cfg(target_os = "linux")]
+        let leader = child.id().and_then(|pid| {
+            Some((
+                pid,
+                crate::runtime::owned_process_signals::linux_start(pid).ok()??,
+            ))
+        });
+        #[cfg(not(target_os = "linux"))]
         let leader =
             crate::runtime::owned_process_signals::OwnedProcessSignals::for_claimed_tokio_session_child(
                 &child, &claim,
             )
+            .ok()
             .map(|signals| signals.root_birth());
-        let saved = leader.ok().and_then(|leader| {
+        let saved = leader.and_then(|leader| {
             let mut run = lock(&live.run);
             run.leader = Some(leader);
             self.persist(&run).ok()
         });
         if saved.is_none() {
-            if let Some(pid) = child.id() {
-                crate::runtime::process_health::terminate_process_tree(pid);
-            }
+            script_run.end();
             let _ = child.supervised_wait().await;
             return Err("Setup could not save its process".to_string());
         }
         // A Stop that arrived before the process existed found no PID to end.
         if live.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Some(pid) = child.id() {
-                crate::runtime::process_health::terminate_process_tree(pid);
-            }
+            script_run.end();
         }
         let secrets: Arc<Vec<(String, Zeroizing<String>)>> = Arc::new(spec.secrets.clone());
         let readers = [
@@ -928,9 +942,15 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         view.state = EnvironmentOperationState::Running;
-        let birth = crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(&child)
-            .unwrap()
-            .root_birth();
+        // Its birth as /proc names it, even once it has exited.
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        let birth = (
+            child.id(),
+            stat.rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+                .unwrap()
+                .to_string(),
+        );
         runs.persist(&StoredRun {
             view,
             script_digest: digest(&["true"]),

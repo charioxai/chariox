@@ -1,15 +1,14 @@
 //! Signals require a retained PID/start witness, including every group member.
-#[cfg(all(test, target_os = "linux"))]
-#[path = "owned_process_signals_pinned_tests.rs"]
-mod pinned_tests;
 #[cfg(target_os = "macos")]
 use crate::runtime::bounded_process::BoundedCommandExt as _;
-use std::{collections::BTreeMap, io, process::Child};
+use std::{collections::BTreeMap, io};
 
 #[derive(Clone, Debug)]
 struct ProcessIdentity {
     pid: u32,
     parent: u32,
+    /// Read only where a session child's birth is captured by a census (macOS).
+    #[cfg(not(target_os = "linux"))]
     group: u32,
     session: u32,
     start: String,
@@ -35,21 +34,23 @@ pub(crate) struct ProcessWitness {
 }
 
 impl ProcessWitness {
-    pub(crate) fn pid(&self) -> u32 {
-        self.root
+    /// A Room job leading the session it was launched in, as the record a hot
+    /// reload hands over names it; its processes are in its run.
+    pub(crate) fn launched(pid: u32) -> Self {
+        #[cfg(target_os = "linux")]
+        let start = linux_start(pid).ok().flatten().unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let start = String::new();
+        Self {
+            root: pid,
+            exclusive_session: Some(pid),
+            owned: BTreeMap::from([(pid, start)]),
+            marker: None,
+        }
     }
 
-    pub(crate) fn into_signals(self) -> OwnedProcessSignals {
-        OwnedProcessSignals {
-            root: self.root,
-            exclusive_session: self.exclusive_session,
-            owned: self.owned,
-            claim: Claim {
-                marker: self.marker,
-                unmarked: Default::default(),
-            },
-            retiring: false,
-        }
+    pub(crate) fn pid(&self) -> u32 {
+        self.root
     }
 }
 
@@ -65,47 +66,9 @@ struct Claim {
 }
 
 impl OwnedProcessSignals {
-    pub(crate) fn witness(&self) -> ProcessWitness {
-        ProcessWitness {
-            root: self.root,
-            exclusive_session: self.exclusive_session,
-            owned: self.owned.clone(),
-            marker: self.claim.marker.clone(),
-        }
-    }
-
-    pub(crate) fn for_child(child: &Child) -> io::Result<Self> {
-        Self::capture(child, false, None)
-    }
-
-    /// Only for a child launched with a successful setsid pre_exec hook.
-    /// Retain that launch witness even after macOS clears the exited leader's session flag.
-    pub(crate) fn for_session_child(child: &Child) -> io::Result<Self> {
-        Self::capture(child, true, None)
-    }
-
-    /// `for_session_child` for a child launched with `claim` in `CLAIM_VARIABLE`.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn for_claimed_session_child(child: &Child, claim: &str) -> io::Result<Self> {
-        Self::capture(child, true, Some(claim))
-    }
-
-    /// A process this kernel did not just spawn (an orphan found by scanning).
-    /// Its identity is only as good as the moment of this snapshot.
-    pub(crate) fn for_pid(pid: u32) -> io::Result<Self> {
-        Self::capture_pid(pid, false, None)
-    }
-
-    fn capture(
-        child: &Child,
-        launched_exclusive_session: bool,
-        claim: Option<&str>,
-    ) -> io::Result<Self> {
-        Self::capture_pid(child.id(), launched_exclusive_session, claim)
-    }
-
     /// The caller launched this async child with a successful setsid hook and `claim` in
-    /// `CLAIM_VARIABLE`.
+    /// `CLAIM_VARIABLE`. Only macOS, where a Setup script's birth is read this way.
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn for_claimed_tokio_session_child(
         child: &tokio::process::Child,
         claim: &str,
@@ -119,6 +82,7 @@ impl OwnedProcessSignals {
         )
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn capture_pid(
         pid: u32,
         launched_exclusive_session: bool,
@@ -228,96 +192,6 @@ impl OwnedProcessSignals {
         }
     }
 
-    pub(crate) fn refresh(&mut self) -> io::Result<()> {
-        self.refresh_from(&snapshot()?);
-        Ok(())
-    }
-
-    /// After the resource domain transfers detached jobs to their agent, the
-    /// old provider must no longer signal those jobs through its saved witnesses.
-    pub(crate) fn release_detached_jobs(&mut self) -> io::Result<()> {
-        self.release_detached_from(&snapshot()?)
-    }
-
-    fn release_detached_from(&mut self, rows: &[ProcessIdentity]) -> io::Result<()> {
-        // A member retirement may have stopped stays its to end, even if it is orphaned since.
-        if self.retiring {
-            return Ok(());
-        }
-        if self.claim.marker.is_some() {
-            return Err(io::Error::other(
-                "a claimed process tree cannot release its launch claim",
-            ));
-        }
-        self.refresh_from(rows);
-        let mut retained = std::collections::BTreeSet::from([self.root]);
-        for (pid, start) in &self.owned {
-            let readable = rows
-                .iter()
-                .find(|row| row.pid == *pid && !row.start.is_empty() && row.start == *start);
-            if readable.is_none_or(|row| {
-                row.group <= 1
-                    || row.session <= 1
-                    || row.parent == 0
-                    || self.exclusive_session == Some(row.session)
-                    || (row.parent > 1
-                        && !rows
-                            .iter()
-                            .any(|parent| parent.pid == row.parent && !parent.start.is_empty()))
-            }) {
-                // Missing or unreadable metadata never authorizes dropping a witness.
-                retained.insert(*pid);
-            }
-        }
-        loop {
-            let added: Vec<_> = rows
-                .iter()
-                .filter(|row| {
-                    self.matches(row)
-                        && retained.contains(&row.parent)
-                        && !retained.contains(&row.pid)
-                })
-                .map(|row| row.pid)
-                .collect();
-            if added.is_empty() {
-                break;
-            }
-            retained.extend(added);
-        }
-        self.owned.retain(|pid, _| retained.contains(pid));
-        Ok(())
-    }
-
-    fn group_with(
-        &mut self,
-        rows: &[ProcessIdentity],
-        send: impl FnOnce(i32, Signal) -> io::Result<()>,
-    ) -> io::Result<bool> {
-        self.refresh_from(rows);
-        let members: Vec<_> = rows.iter().filter(|row| row.group == self.root).collect();
-        if members.is_empty() {
-            return Ok(false);
-        }
-        if self.root <= 1
-            || self.root > i32::MAX as u32
-            || members.iter().any(|row| !self.matches(row))
-        {
-            return Err(io::Error::other("unowned or reused process group member"));
-        }
-        send(-(self.root as i32), Signal::Kill)?;
-        Ok(true)
-    }
-
-    pub(crate) fn kill_group(&mut self) -> io::Result<bool> {
-        self.group_with(&snapshot()?, send_signal)
-    }
-
-    /// For a tree that is not a run (a Setup script, a watcher, what a hot
-    /// reload left behind): a run ends with its cgroup or process group.
-    pub(crate) fn kill_owned_processes(&mut self) -> io::Result<()> {
-        self.kill_owned_with(snapshot, send_process_signal)
-    }
-
     /// Freezes the whole tree before ending any member: a waiting parent whose child is killed
     /// first would otherwise resume and run its next command before its own signal arrives.
     /// Frozen parents cannot resume, so descendants end first and the root, whose exit a caller
@@ -393,6 +267,7 @@ impl OwnedProcessSignals {
     }
 
     /// The launched leader's PID and birth, for a record that outlives this kernel.
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn root_birth(&self) -> (u32, String) {
         (
             self.root,
@@ -472,18 +347,6 @@ impl OwnedProcessSignals {
         };
         guard.kill_owned_with(inspect, send)?;
         Ok(false)
-    }
-
-    pub(crate) fn kill_child(&mut self) -> io::Result<bool> {
-        let rows = snapshot()?;
-        let Some(row) = rows.iter().find(|row| row.pid == self.root) else {
-            return Ok(false);
-        };
-        if !self.matches(row) {
-            return Err(io::Error::other("child PID was reused"));
-        }
-        send_process_signal(row, Signal::Kill)?;
-        Ok(true)
     }
 }
 
@@ -694,16 +557,7 @@ enum Signal {
     Kill,
 }
 
-#[cfg(unix)]
-fn send_signal(pid: i32, signal: Signal) -> io::Result<()> {
-    let signal = match signal {
-        Signal::Stop => libc::SIGSTOP,
-        Signal::Kill => libc::SIGKILL,
-    };
-    send_signal_with(pid, signal)
-}
-
-#[cfg(unix)]
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
 fn send_signal_with(pid: i32, signal: i32) -> io::Result<()> {
     // MP-11: reject system-wide targets even if a future caller loses its witness.
     if pid == i32::MIN || (-1..=1).contains(&pid) {
@@ -769,15 +623,16 @@ fn linux_row(pid: u32, stat: io::Result<Vec<u8>>) -> io::Result<Option<ProcessId
     // A row whose ids are not numbers (a process that is exiting, or one in another PID
     // namespace) is not one of ours, like a row that has vanished: it must not fail the
     // snapshot of every process on the host.
-    let (Ok(parent), Ok(group), Ok(session)) =
-        (fields[1].parse(), fields[2].parse(), fields[3].parse())
-    else {
+    let (Ok(parent), Ok(_group), Ok(session)) = (
+        fields[1].parse(),
+        fields[2].parse::<u32>(),
+        fields[3].parse(),
+    ) else {
         return Ok(None);
     };
     Ok(Some(ProcessIdentity {
         pid,
         parent,
-        group,
         session,
         start: fields[19].into(),
         exited: matches!(fields[0], "Z" | "X"),
@@ -995,7 +850,6 @@ fn unreadable_row(pid: u32) -> Option<ProcessIdentity> {
     (group > 0 && session > 0).then(|| ProcessIdentity {
         pid,
         parent: 0,
-        group: group as u32,
         session: session as u32,
         start: String::new(),
         exited: false,
@@ -1086,7 +940,7 @@ fn snapshot() -> io::Result<Vec<ProcessIdentity>> {
     Ok(rows)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn macos_session_id(
     pid: u32,
     flags: u32,
@@ -1113,6 +967,7 @@ mod tests {
         ProcessIdentity {
             pid,
             parent,
+            #[cfg(not(target_os = "linux"))]
             group,
             session: 0,
             start: start.into(),
@@ -1458,43 +1313,6 @@ mod tests {
         assert!(witnessed_exit("birth", Some(row(42, 1, 42, ""))).is_err());
     }
 
-    /// A process can only rename itself, so a shell does it and then waits.
-    #[cfg(target_os = "linux")]
-    fn spawn_shell_named_invalidly() -> std::process::Child {
-        use std::process::Stdio;
-        let child = std::process::Command::new("sh")
-            .args([
-                "-c",
-                r#"printf '\377\376' > /proc/$$/comm; read line; true"#,
-            ])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stat = format!("/proc/{}/stat", child.id());
-        while !std::fs::read(&stat).unwrap().contains(&0xff) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        child
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn a_foreign_process_with_a_non_utf8_name_does_not_block_a_witness() {
-        let mut foreign = spawn_shell_named_invalidly();
-        let mut own = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let witness = OwnedProcessSignals::for_child(&own);
-        let seen = snapshot();
-        let _ = foreign.kill();
-        let _ = foreign.wait();
-        let _ = own.kill();
-        let _ = own.wait();
-        assert!(witness.is_ok(), "witness failed: {:?}", witness.err());
-        assert!(seen.unwrap().iter().any(|row| row.pid == foreign.id()));
-    }
-
     #[test]
     #[cfg(target_os = "linux")]
     fn a_row_with_non_numeric_ids_is_skipped_not_an_error() {
@@ -1507,119 +1325,6 @@ mod tests {
                 "a row with ids `{ids}` failed the snapshot"
             );
         }
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn an_unreadable_process_still_counts_as_a_group_member_but_is_never_owned() {
-        let denied = || Err(io::Error::from_raw_os_error(libc::EACCES));
-        let own = std::process::id();
-        let hidden = linux_row(own, denied())
-            .unwrap()
-            .expect("row for a live process");
-        assert!(hidden.start.is_empty());
-        assert_eq!(hidden.group, unsafe { libc::getpgrp() } as u32);
-        let mut guard = OwnedProcessSignals {
-            claim: Claim::default(),
-            retiring: false,
-            root: hidden.group,
-            exclusive_session: None,
-            owned: BTreeMap::from([(hidden.group, "root".into())]),
-        };
-        let leader = row(hidden.group, 1, hidden.group, "root");
-        assert!(guard
-            .group_with(&[leader, hidden], |_, _| panic!(
-                "unreadable member signalled"
-            ))
-            .is_err());
-    }
-
-    #[test]
-    fn mp11_review_macos_session_witness_admits_fast_reparented_child() {
-        assert_eq!(
-            macos_session_id(41, 0x20, |_| panic!("leader does not need live getsid")).unwrap(),
-            41
-        );
-        let mut leader = row(41, 10, 41, "precise-leader-birth");
-        leader.session = macos_session_id(41, 0, |_| Ok(0)).unwrap(); // zombie getsid = ESRCH
-        let mut orphan = row(42, 1, 41, "precise-child-birth");
-        orphan.session = macos_session_id(42, 0, |_| Ok(41)).unwrap();
-        let rows = [leader, orphan];
-        let mut guard = OwnedProcessSignals {
-            claim: Claim::default(),
-            retiring: false,
-            root: 41,
-            exclusive_session: Some(41), // retained setsid launch witness
-            owned: BTreeMap::from([(41, rows[0].start.clone())]),
-        };
-        assert!(guard
-            .group_with(&rows, |pid, _| {
-                assert_eq!(pid, -41);
-                Ok(())
-            })
-            .unwrap());
-        let mut foreign = row(43, 1, 41, "foreign-birth");
-        foreign.session = 99;
-        assert!(guard
-            .group_with(&[rows[0].clone(), foreign], |_, _| panic!(
-                "foreign session signalled"
-            ))
-            .is_err());
-        let mut lost = OwnedProcessSignals {
-            claim: Claim::default(),
-            retiring: false,
-            root: 41,
-            exclusive_session: Some(41),
-            owned: BTreeMap::from([(41, rows[0].start.clone())]),
-        };
-        assert!(lost
-            .group_with(&rows[1..], |_, _| panic!(
-                "missing leader witness signalled"
-            ))
-            .is_err());
-        let mut replacement = rows[0].clone();
-        replacement.start = "replacement-leader".into();
-        assert!(lost
-            .group_with(&[replacement, rows[1].clone()], |_, _| panic!(
-                "reused leader admitted children"
-            ))
-            .is_err());
-    }
-
-    #[test]
-    fn mp11_review_failed_group_cleanup_signals_only_current_owned_births() {
-        let mut guard = OwnedProcessSignals {
-            claim: Claim::default(),
-            retiring: false,
-            root: 41,
-            exclusive_session: None,
-            owned: BTreeMap::from([
-                (41, "root".into()),
-                (43, "child".into()),
-                (44, "original".into()),
-            ]),
-        };
-        let rows = vec![
-            row(41, 1, 41, "root"),
-            row(42, 1, 41, "foreign"),
-            row(43, 1, 41, "child"),
-            row(44, 1, 41, "reused"),
-        ];
-        assert!(guard
-            .group_with(&rows, |_, _| panic!("mixed group signalled"))
-            .is_err());
-        let mut signalled = Vec::new();
-        guard
-            .kill_owned_with(
-                || Ok(rows.clone()),
-                |pid, signal| {
-                    signalled.push((pid.pid as i32, signal));
-                    Ok(())
-                },
-            )
-            .unwrap();
-        use Signal::{Kill, Stop};
-        assert_eq!(signalled, [(41, Stop), (43, Stop), (43, Kill), (41, Kill)]);
     }
 
     #[test]
@@ -1796,108 +1501,6 @@ mod tests {
         let read = procargs2_environment(&buffer(1, &large)).unwrap();
         assert_eq!(read.iter().filter(|byte| **byte == 0).count(), 20_000);
     }
-
-    #[test]
-    fn mp11_signal_guard_rejects_reserved_and_overflowed_groups_before_io() {
-        for root in [0, 1, u32::MAX] {
-            let rows = [row(root, 9, root, "birth")];
-            let mut guard = OwnedProcessSignals {
-                claim: Claim::default(),
-                retiring: false,
-                root,
-                exclusive_session: None,
-                owned: BTreeMap::from([(root, "birth".into())]),
-            };
-            assert!(guard
-                .group_with(&rows, |_, _| panic!("invalid group signalled"))
-                .is_err());
-        }
-    }
-
-    #[test]
-    fn mp11_cleanup_retains_detached_descendants_after_a_group_signal() {
-        let rows = vec![
-            row(41, 9, 41, "root"),
-            row(45, 41, 45, "detached"),
-            row(99, 1, 99, "foreign"),
-        ];
-        let mut guard = OwnedProcessSignals {
-            claim: Claim::default(),
-            retiring: false,
-            root: 41,
-            exclusive_session: None,
-            owned: BTreeMap::from([(41, "root".into())]),
-        };
-        let mut sent = Vec::new();
-        guard
-            .group_with(&rows, |pid, signal| {
-                sent.push((pid, signal));
-                Ok(())
-            })
-            .unwrap();
-        guard
-            .kill_owned_with(
-                || Ok(rows.clone()),
-                |pid, signal| {
-                    sent.push((pid.pid as i32, signal));
-                    Ok(())
-                },
-            )
-            .unwrap();
-        use Signal::{Kill, Stop};
-        assert_eq!(
-            sent,
-            [(-41, Kill), (41, Stop), (45, Stop), (45, Kill), (41, Kill)]
-        );
-    }
-
-    #[test]
-    fn mp11_signal_guard_refuses_reused_and_foreign_members() {
-        let mut guard = OwnedProcessSignals {
-            claim: Claim::default(),
-            retiring: false,
-            root: 41,
-            exclusive_session: None,
-            owned: BTreeMap::from([(41, "original".into())]),
-        };
-        let mut sends = 0;
-        assert!(guard
-            .group_with(&[row(41, 1, 41, "reused")], |_, _| {
-                sends += 1;
-                Ok(())
-            })
-            .is_err());
-        assert!(guard
-            .group_with(
-                &[row(41, 1, 41, "original"), row(42, 1, 41, "foreign")],
-                |_, _| {
-                    sends += 1;
-                    Ok(())
-                }
-            )
-            .is_err());
-        assert_eq!(sends, 0);
-        assert!(guard
-            .group_with(
-                &[row(41, 1, 41, "original"), row(43, 41, 41, "child")],
-                |pid, _| {
-                    assert_eq!(pid, -41);
-                    sends += 1;
-                    Ok(())
-                }
-            )
-            .unwrap());
-        assert_eq!(sends, 1);
-        // Once reparented, only the recorded child birth is authorized.
-        assert!(guard
-            .group_with(&[row(43, 1, 41, "child")], |_, _| Ok(()))
-            .unwrap());
-        assert!(guard
-            .group_with(&[row(43, 1, 41, "replacement")], |_, _| panic!(
-                "reused child signalled"
-            ))
-            .is_err());
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -1905,7 +1508,9 @@ mod tests {
 fn mp11_signal_seam_rejects_system_wide_targets_without_signalling() {
     for pid in [i32::MIN, -1, 0, 1] {
         assert_eq!(
-            send_signal(pid, Signal::Kill).unwrap_err().to_string(),
+            send_signal_with(pid, libc::SIGKILL)
+                .unwrap_err()
+                .to_string(),
             "invalid process signal target"
         );
     }

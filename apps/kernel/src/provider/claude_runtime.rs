@@ -748,20 +748,13 @@ fn release_detached_jobs(
     state: &mut ClaudeRuntimeState,
     identity: Option<crate::runtime::kernel_access::process::ProcessIdentity>,
 ) {
-    let (Some(mut resources), Some(agent_id), Some(identity)) =
+    let (Some(mut resources), Some(agent_id), Some(_)) =
         (state.resources.take(), run.agent_instance_id(), identity)
     else {
         return;
     };
-    // Claude leads its own session (setsid at spawn). Sweep it only while that
-    // exact process still holds its PID, so no other process has the session id.
-    let leader = crate::runtime::kernel_access::process::inspect(identity.pid)
-        .ok()
-        .filter(|(current, _)| current.start == identity.start)
-        .and_then(|_| i32::try_from(identity.pid).ok());
-    if let Some(leader) = leader {
-        crate::runtime::process_resources::SessionSweep::capture(leader).stop_with_descendants();
-    }
+    // The restart's stop ends Claude and what still descends from it; the
+    // jobs it detached stay in its run, which this watch now holds.
     resources.release(
         run.session_id(),
         crate::runtime::process_resources::SessionProcessOwner::Agent(agent_id.to_string()),
