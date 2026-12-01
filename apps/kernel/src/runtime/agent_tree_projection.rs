@@ -699,8 +699,7 @@ mod tests {
     #[test]
     fn a_visible_card_names_the_wait_once_an_older_hidden_child_is_dropped() {
         use crate::runtime::projection::{
-            annotate_cards, annotate_waits, AgentWaitKind, RunningChild, SourceLabels,
-            YieldedSources,
+            annotate_cards, annotate_waits, AgentWaitKind, ChildAgent, SourceLabels, YieldedSources,
         };
         use crate::session::{
             RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionKind,
@@ -729,10 +728,10 @@ mod tests {
         .unwrap();
         let mut activity = std::collections::BTreeMap::from([("root".to_owned(), quiet)]);
         let sources = YieldedSources {
-            children: vec![RunningChild {
+            children: vec![ChildAgent {
                 parent_id: "root".into(),
                 agent_id: "w1".into(),
-                task_id: "task-w1".into(),
+                task_id: Some("task-w1".into()),
                 room_id: "private".into(),
                 owner_user_id: "owner".into(),
                 label: "sub-agent w1".into(),
