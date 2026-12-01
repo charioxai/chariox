@@ -87,8 +87,14 @@ impl KernelRuntimeOwnedState {
             .iter()
             .find(|queued| queued.id() == source);
         let run = match queued {
-            Some(queued) => match queued.workflow_run_id() {
-                Some(run) => self.agent_workflow_source(session, run)?,
+            // A queued item names its run before the run exists: open until it does.
+            Some(queued) => match queued
+                .workflow_run_id()
+                .map(|run| self.agent_workflow_source(session, run))
+                .transpose()?
+                .flatten()
+            {
+                Some(run) => Some(run),
                 None if queued.status()
                     == crate::session::WorkflowQueuedPromptStatus::Cancelled =>
                 {

@@ -628,18 +628,18 @@ impl SessionService {
         let endpoint =
             self.resolve_workflow_endpoint_ref(session_id, workflow.id(), endpoint_id)?;
         self.validate_workflow_runnable(session_id, &workflow, &endpoint)?;
-        Ok(WorkflowQueuedPrompt::new(
-            crate::session::WorkflowQueuedPromptInput {
-                id: self.next_workflow_queued_prompt_id(),
-                queue_id,
-                workflow_id: workflow.id().to_string(),
-                endpoint_id: endpoint.id().to_string(),
-                prompt,
-                publication_invocation,
-                source,
-                schedule_id: watchdog_id,
-            },
-        ))
+        let mut queued = WorkflowQueuedPrompt::new(crate::session::WorkflowQueuedPromptInput {
+            id: self.next_workflow_queued_prompt_id(),
+            queue_id,
+            workflow_id: workflow.id().to_string(),
+            endpoint_id: endpoint.id().to_string(),
+            prompt,
+            publication_invocation,
+            source,
+            schedule_id: watchdog_id,
+        });
+        queued.reserve_run_id(&self.next_workflow_run_id());
+        Ok(queued)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1011,7 +1011,7 @@ impl SessionService {
         DaemonError,
     > {
         loop {
-            let workflow_run_id = self.next_workflow_run_id();
+            let unreserved_run_id = self.next_workflow_run_id();
             let workflow_node_run_id = new_workflow_node_run_id();
             let (queued_prompt, runtime_instance) = {
                 let session =
@@ -1034,12 +1034,16 @@ impl SessionService {
                     return Ok(None);
                 }
                 let Some(claimed) =
-                    session.pop_next_workflow_queued_prompt_with_idle_instance(&workflow_run_id)
+                    session.pop_next_workflow_queued_prompt_with_idle_instance(&unreserved_run_id)
                 else {
                     return Ok(None);
                 };
                 claimed
             };
+            let workflow_run_id = queued_prompt
+                .workflow_run_id()
+                .unwrap_or(&unreserved_run_id)
+                .to_string();
             if let Some(watchdog_id) = queued_prompt.watchdog_id() {
                 if !self.prepare_workflow_watchdog_queued_start(session_id, watchdog_id)? {
                     continue;

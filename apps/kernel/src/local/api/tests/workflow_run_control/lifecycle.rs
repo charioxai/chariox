@@ -708,7 +708,11 @@ fn stopping_workflow_dispatches_next_queued_workflow_prompt_inner() {
         parked_prompt.status(),
         crate::session::WorkflowQueuedPromptStatus::Queued
     );
-    assert_eq!(parked_prompt.workflow_run_id(), None);
+    // Row 599: a queued start names the run it becomes, so its starter can match the run's end.
+    let reserved_run_id = parked_prompt
+        .workflow_run_id()
+        .expect("a queued start returns its run id")
+        .to_string();
     let queued_before_stop = harness.with_app(|app| {
         let session = app
             .sessions()
@@ -804,6 +808,7 @@ fn stopping_workflow_dispatches_next_queued_workflow_prompt_inner() {
         advanced.workflow_runs()[0].queue_item_id(),
         Some(parked_prompt.id())
     );
+    assert_eq!(advanced.workflow_runs()[0].id(), reserved_run_id);
     assert_eq!(
         advanced.workflow_runs()[0].invocation_prompt(),
         Some("second queued workflow")
@@ -981,8 +986,19 @@ fn local_request_api_queues_concurrent_invocations_for_one_endpoint_inner() {
     assert!(queued_prompts.iter().all(|prompt| {
         prompt.workflow_id() == workflow.id()
             && prompt.endpoint_id() == endpoint.id()
-            && prompt.workflow_run_id().is_none()
+            && prompt
+                .workflow_run_id()
+                .is_some_and(|run_id| run_id != workflow_runs[0].id())
     }));
+    let reserved = queued_prompts
+        .iter()
+        .filter_map(|prompt| prompt.workflow_run_id())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        reserved.len(),
+        INVOCATION_COUNT - 1,
+        "each queued start has its own run id"
+    );
     let session_state = harness.with_app(|app| {
         app.sessions()
             .get_session(session.id())

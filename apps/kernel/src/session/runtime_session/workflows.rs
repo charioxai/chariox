@@ -1230,9 +1230,11 @@ impl RuntimeSession {
         Some(item)
     }
 
+    /// Claims the next dispatchable item and an idle instance for the run it becomes: its
+    /// reserved run id, or `unreserved_run_id` for an item admitted without one.
     pub fn pop_next_workflow_queued_prompt_with_idle_instance(
         &mut self,
-        workflow_run_id: &str,
+        unreserved_run_id: &str,
     ) -> Option<(WorkflowQueuedPrompt, WorkflowEndpointRuntimeInstance)> {
         self.reconcile_workflow_runtime_instances();
         let best = self
@@ -1268,11 +1270,16 @@ impl RuntimeSession {
                 (std::cmp::Reverse(*priority), *created_at_ms)
             });
         let (index, _, _, instance) = best?;
+        let workflow_run_id = self
+            .workflow_queued_prompts
+            .get_mut(index)?
+            .reserve_run_id(unreserved_run_id)
+            .to_string();
         let instance = self
             .workflow_runtime_instances
             .iter_mut()
             .find(|candidate| candidate.id() == instance.id())
-            .and_then(|candidate| candidate.claim(workflow_run_id).then(|| candidate.clone()))?;
+            .and_then(|candidate| candidate.claim(&workflow_run_id).then(|| candidate.clone()))?;
         let mut item = self.workflow_queued_prompts.remove(index)?;
         item.mark_dispatching();
         Some((item, instance))
