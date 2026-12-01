@@ -114,7 +114,7 @@ async fn run_script(
                 dry_run: false,
                 since_ms: None,
             },
-            claim: format!("watcher:test-{}", std::process::id()),
+            run_record: None,
             limit: Some(limit),
         },
         stop,
@@ -206,4 +206,46 @@ async fn a_run_over_its_time_is_ended_with_its_whole_process_tree() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// What an earlier kernel life left of a watcher's run (a hot reload keeps the
+/// process, its run keeps all it started) ends by the run's recorded path
+/// before the watcher runs again: a job in a session of its own too.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_earlier_lifes_watcher_run_ends_by_its_recorded_path() {
+    use std::io::BufRead;
+    let earlier = crate::runtime::process_resources::Run::new("watcher").unwrap();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "python3 -c 'import os, time; os.setsid(); print(os.getpid(), flush=True); time.sleep(301)' & wait",
+        ])
+        .stdout(std::process::Stdio::piped());
+    let mut script = crate::process_spawn::spawn_command(command, &earlier).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(script.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let job: i32 = line.trim().parse().unwrap();
+    let dir = crate::test_support::TestTempDir::new("watcher-earlier-life");
+    let record = dir.path().join("watcher.run");
+    std::fs::write(&record, earlier.path().as_os_str().as_encoded_bytes()).unwrap();
+    // The earlier life ends without its destructors.
+    std::mem::forget(earlier);
+    super::run::end_run_left_by_an_earlier_life(&record);
+    script.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while crate::test_support::process_alive(job) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let survived = crate::test_support::process_alive(job);
+    // SAFETY: the positive PID of the job this test started; never a group.
+    unsafe { libc::kill(job, libc::SIGKILL) };
+    assert!(
+        !survived,
+        "the earlier life's job outlived the next run's start"
+    );
+    assert!(!record.exists(), "the record of an ended run stayed");
 }

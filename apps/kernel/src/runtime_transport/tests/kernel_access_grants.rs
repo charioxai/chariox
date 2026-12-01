@@ -729,25 +729,27 @@ impl Kernel {
         let mut starting = StartingKernel {
             root: root.clone(),
             child: Some(
-                Command::new(std::env::current_exe().unwrap())
-                    .args(["kernel_access_child_server", "--ignored", "--nocapture"])
-                    .env("CHARIOX_ACCESS_TEST_ROOT", &root)
-                    .env("CHARIOX_ACCESS_TEST_SUDO", if sudo { "1" } else { "0" })
-                    .env(
-                        "CHARIOX_ACCESS_TEST_CREDENTIAL_SESSION",
-                        if credential_session { "1" } else { "0" },
-                    )
-                    .env("CHARIOX_HOME", root.join("state"))
-                    .env("TMPDIR", root.join("tmp"))
-                    .env("HOME", root.join("home"))
-                    .env(crate::runtime::owned_process_signals::CLAIM_VARIABLE, &root)
-                    .envs(extra_env.iter().copied())
-                    .env_remove("CLAUDE_CONFIG_DIR")
-                    .env_remove("CODEX_HOME")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                    .unwrap(),
+                contained(
+                    Command::new(std::env::current_exe().unwrap())
+                        .args(["kernel_access_child_server", "--ignored", "--nocapture"])
+                        .env("CHARIOX_ACCESS_TEST_ROOT", &root)
+                        .env("CHARIOX_ACCESS_TEST_SUDO", if sudo { "1" } else { "0" })
+                        .env(
+                            "CHARIOX_ACCESS_TEST_CREDENTIAL_SESSION",
+                            if credential_session { "1" } else { "0" },
+                        )
+                        .env("CHARIOX_HOME", root.join("state"))
+                        .env("TMPDIR", root.join("tmp"))
+                        .env("HOME", root.join("home"))
+                        .envs(extra_env.iter().copied())
+                        .env_remove("CLAUDE_CONFIG_DIR")
+                        .env_remove("CODEX_HOME")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::inherit()),
+                    &root,
+                )
+                .spawn()
+                .unwrap(),
             ),
         };
         let addr = starting
@@ -911,15 +913,34 @@ const FIXTURE_START_BUDGET: Duration = Duration::from_secs(120);
 const FIXTURE_READY_BUDGET: Duration = Duration::from_secs(120);
 
 /// Stops the fixture process and removes its disposable state. The `Child`
+/// The fixture runs in a run of this test kernel, whose path under `root`
+/// lets its reaper end all it started, in any session.
+fn contained<'a>(command: &'a mut Command, root: &Path) -> &'a mut Command {
+    let run = crate::runtime::process_resources::Run::new("kernel-access-fixture").unwrap();
+    run.join(command);
+    std::fs::write(
+        root.join("run.cgroup"),
+        run.path().as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    // The reaper ends it by its path.
+    std::mem::forget(run);
+    command
+}
+
 /// handle is still unreaped here, so its pid cannot belong to another process.
 fn reap_fixture(child: &mut Child, root: &Path) {
     if child.id() > 1 {
         let _ = child.kill();
     }
     let _ = child.wait();
-    // Provider servers the kernel started run in sessions of their own; the claim
-    // in the fixture's environment names them.
-    crate::test_support::end_claimed_descendants(&root.display().to_string());
+    // Provider servers the kernel started run in sessions of their own; the
+    // fixture's run holds them all.
+    if let Ok(path) = std::fs::read_to_string(root.join("run.cgroup")) {
+        if let Some(run) = crate::runtime::process_resources::Run::adopt(Path::new(&path)) {
+            run.end();
+        }
+    }
     if let Ok(pid) = std::fs::read_to_string(root.join("descendant-pid")) {
         let fields = pid.split_whitespace().collect::<Vec<_>>();
         if let [pid, start] = fields.as_slice() {
@@ -999,15 +1020,15 @@ fn reaping_a_fixture_ends_the_job_its_kernel_detached() {
     let root = std::env::temp_dir().join(format!("a{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&root).unwrap();
     let seconds = 300_000 + std::process::id() % 100_000;
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
+    let mut child = contained(
+        Command::new("sh").arg("-c").arg(format!(
             "{}; exec sleep 600",
             crate::test_support::detached_job("/dev/null", seconds)
-        ))
-        .env(crate::runtime::owned_process_signals::CLAIM_VARIABLE, &root)
-        .spawn()
-        .unwrap();
+        )),
+        &root,
+    )
+    .spawn()
+    .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !crate::test_support::detached_sleeper_running(seconds) {
         assert!(std::time::Instant::now() < deadline, "the job should start");
