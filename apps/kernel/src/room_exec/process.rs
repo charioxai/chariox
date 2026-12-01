@@ -12,7 +12,6 @@ use tokio::sync::{mpsc, watch};
 use super::buffer::PIPE_READ_BYTES;
 use super::{error, CancelReason, CommandExit, ExecOutcome, ExecStream, Record, RoomExecService};
 use crate::error::DaemonError;
-use crate::runtime::owned_process_signals::OwnedProcessSignals;
 
 #[cfg(test)]
 mod tests;
@@ -20,14 +19,11 @@ mod tests;
 pub(super) struct Process {
     pub(super) stdin_file: Option<std::fs::File>,
     pub(super) child: Child,
-    pub(super) signals: OwnedProcessSignals,
     pub(super) domain: crate::runtime::process_resources::ProcessDomain,
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        // The witness checks each current member and its birth before signalling.
-        let _ = self.signals.kill_group();
         // Whatever the command started, in any session, ends with its run.
         self.domain.end_processes();
     }
@@ -131,13 +127,6 @@ fn spawn_with_environment(
     if let Some(project_environment) = project_environment {
         command.envs(project_environment.iter());
     }
-    // Everything the command starts inherits this claim, so cleanup owns a job that detached
-    // before anything looked at the command's tree.
-    let claim = format!("room-exec-{:032x}", rand::random::<u128>());
-    command.env(
-        crate::runtime::owned_process_signals::CLAIM_VARIABLE,
-        &claim,
-    );
     #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
@@ -157,21 +146,10 @@ fn spawn_with_environment(
         )
     })?;
     run.started(child.id().expect("owned child"));
-    let mut signals = match OwnedProcessSignals::for_claimed_tokio_session_child(&child, &claim) {
-        Ok(signals) => signals,
-        Err(failure) => {
-            let _ = child.start_kill();
-            return Err(error(
-                "exec_spawn_failed",
-                format!("cannot retain command ownership: {failure}; retry the command"),
-            ));
-        }
-    };
     let domain = match prepared.start(child.id().expect("owned child")) {
         Ok(domain) => domain,
         Err(failure) => {
             // Its run ends with `prepared`.
-            let _ = signals.kill_group();
             let _ = child.start_kill();
             return Err(error(
                 "exec_spawn_failed",
@@ -186,7 +164,6 @@ fn spawn_with_environment(
     Ok(Process {
         stdin_file: None,
         child,
-        signals,
         domain,
     })
 }
@@ -441,14 +418,12 @@ async fn supervise(
             Err(failure) => break Some(failure.to_string()),
         }
     };
-    let cleanup = process.signals.kill_group().and_then(|_| {
-        // Whatever the command started, in any session, ends with its run.
-        if process.domain.end_processes() {
-            Ok(())
-        } else {
-            Err(io::Error::other("the command's processes have not exited"))
-        }
-    });
+    // Whatever the command started, in any session, ends with its run.
+    let cleanup = if process.domain.end_processes() {
+        Ok(())
+    } else {
+        Err(io::Error::other("the command's processes have not exited"))
+    };
     if cleanup.is_err() {
         // The handle still owns the unreaped child even when group inspection
         // fails; cancel its root rather than wait forever for a live command.

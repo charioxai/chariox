@@ -297,6 +297,46 @@ impl Run {
         let _ = leader;
     }
 
+    /// The run this kernel started (this program or the one before a hot
+    /// reload) at `path`, as `Run::path` named it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adopt(path: &std::path::Path) -> Option<Self> {
+        let unit = path.parent()?.file_name()?.to_string_lossy().into_owned();
+        Some(Self {
+            cgroup: Arc::new(cgroup::Domain::adopt(
+                &pool::Pool::shared().budget().ok()?,
+                &unit,
+                path,
+            )?),
+        })
+    }
+
+    /// The run `pid` runs in, when it is one of this kernel's.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn of_process(pid: u32) -> Option<Self> {
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let relative = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+        Self::adopt(&std::path::Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
+    }
+
+    /// Ends `leader` and what still descends from it, and leaves the jobs it
+    /// detached on purpose in the run (a provider restart, not a Stop). On
+    /// macOS that is the leader's own process group.
+    pub(crate) fn end_tree_of(&self, leader: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.cgroup.end_tree_of(leader);
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Ok(group) = i32::try_from(leader) {
+                if group > 1 {
+                    // SAFETY: the run's leader leads its own group (setsid at spawn).
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                }
+            }
+            true
+        }
+    }
+
     /// Ends every process of the run; whether none runs any more. On macOS
     /// only the run's group ends, and the answer comes from its leader's
     /// owner.

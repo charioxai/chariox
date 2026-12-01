@@ -73,6 +73,18 @@ pub(crate) async fn run(
             Ok(())
         });
     }
+    // All the script starts, in any session, is in its run and ends with it.
+    let script_run = match crate::runtime::process_resources::Run::new("watcher") {
+        Ok(run) => run,
+        Err(e) => {
+            return failed(
+                format!("{} could not start: {e}", spec.manifest.command[0]),
+                String::new(),
+            )
+        }
+    };
+    #[cfg(unix)]
+    script_run.join_async(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -82,7 +94,9 @@ pub(crate) async fn run(
             )
         }
     };
-    let pid = child.id();
+    if let Some(pid) = child.id() {
+        script_run.started(pid);
+    }
     if let Some(mut stdin) = child.stdin.take() {
         // A cursor can be larger than a pipe holds; a script that never reads must not stall.
         tokio::spawn(async move {
@@ -120,16 +134,11 @@ pub(crate) async fn run(
         Err(reason) => Err(reason),
     };
     if outcome.is_err() {
-        if let Some(pid) = pid {
-            crate::runtime::process_health::terminate_process_tree(pid);
-        }
+        script_run.end();
         let _ = child.supervised_wait().await;
     }
     // What the script left in the background ends with its run.
-    let _ = crate::runtime::owned_process_signals::OwnedProcessSignals::end_claimed_tree(
-        &spec.claim,
-        None,
-    );
+    script_run.end();
     let output = match stderr {
         Some(reader) => {
             let abort = reader.abort_handle();

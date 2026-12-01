@@ -398,10 +398,18 @@ impl Drop for PtyManager {
             .values_mut()
             .filter(|process| process.retirement_requested)
         {
-            if process.abort_captured {
-                let _ = end_pty_run(process);
+            let leader = process
+                .child
+                .process_id()
+                .and_then(|pid| i32::try_from(pid).ok());
+            match leader.filter(|_| !process.stop_retiring && process.resources.is_released()) {
+                Some(leader) => {
+                    process.end_leader_tree(leader);
+                }
+                None => {
+                    let _ = end_pty_run(process);
+                }
             }
-            let _ = process.child.kill();
             let _ = process.child.bounded_wait();
         }
     }
@@ -557,8 +565,8 @@ struct PtyProcess {
     stop_retiring: bool,
     #[cfg(test)]
     retirement_hold: Option<Arc<RetirementHoldState>>,
-    /// A prompt abort ends the whole run on removal, the jobs its tools
-    /// detached included; an ordinary end hands those to the agent.
+    /// A prompt abort captured the run: its Stop settlement ends the whole
+    /// run, the jobs its tools detached included.
     abort_captured: bool,
 }
 
@@ -590,6 +598,15 @@ impl PtyProcess {
         self.child
             .process_id()
             .and_then(|pid| i32::try_from(pid).ok())
+    }
+
+    /// Ends the provider and what still descends from it, in any session;
+    /// jobs it detached stay in its run for the agent. Whether those are gone.
+    fn end_leader_tree(&self, leader: i32) -> bool {
+        match (self.resources.run(), u32::try_from(leader)) {
+            (Some(run), Ok(leader)) => run.end_tree_of(leader),
+            _ => true,
+        }
     }
 
     /// Transfers the process's resources, with the jobs its tools detached, to its agent. It
@@ -641,13 +658,11 @@ impl PtyShutdownReaps {
     }
 
     pub(crate) fn finish(mut self) -> Result<(), DaemonError> {
-        use crate::runtime::process_resources::SessionSweep;
-        let live_leaders = self
-            .pending
-            .iter()
-            .filter_map(|reap| reap.process.live_jobs_leader())
-            .collect();
-        SessionSweep::stop_many_with_descendants(live_leaders);
+        for reap in &self.pending {
+            if let Some(leader) = reap.process.live_jobs_leader() {
+                reap.process.end_leader_tree(leader);
+            }
+        }
         let mut first_error = None;
         for reap in &mut self.pending {
             reap.process.hand_jobs_to_agent();
@@ -2002,8 +2017,30 @@ impl PtyManager {
             provider_run_id: provider_run_id.unwrap_or(process_key).to_string(),
             message: error,
         };
-        // A Stop captured the whole run: it ends with every job the agent detached.
-        let ended = !process.abort_captured || end_pty_run(process).map_err(cleanup_error)?;
+        // A Stop settlement owns the whole run: it ends with every job the agent detached. A
+        // replacement or restart is not the agent's end, even after a Stop captured the tree: the
+        // jobs its tools detached become the agent's and stay in the run, and only the provider's
+        // own tree ends. An owner already gone for good (Room end, agent deleted) accepts nothing,
+        // so its whole run ends.
+        let ended = if process.stop_retiring {
+            end_pty_run(process).map_err(cleanup_error)?
+        } else {
+            process.hand_jobs_to_agent();
+            let running = process.exit_code.is_none()
+                && process.signal.is_none()
+                && try_wait_pty_process(process)
+                    .map_err(cleanup_error)?
+                    .is_none();
+            let leader = process
+                .child
+                .process_id()
+                .and_then(|pid| i32::try_from(pid).ok());
+            match leader.filter(|_| running && process.resources.is_released()) {
+                Some(leader) => process.end_leader_tree(leader),
+                None if process.resources.is_released() => true,
+                None => end_pty_run(process).map_err(cleanup_error)?,
+            }
+        };
         #[cfg(test)]
         if let Some(hold) = &process.retirement_hold {
             hold.attempts
