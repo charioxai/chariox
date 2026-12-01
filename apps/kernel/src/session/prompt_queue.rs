@@ -1084,6 +1084,12 @@ impl PromptQueueItem {
             .is_some_and(|metadata| metadata.delivery_failure_owner_cancelled)
     }
 
+    /// A Cancelling mark the kernel set itself: it marked the turn's delivery failure (a refused
+    /// resume) before any Stop. The turn ends with that failure, never as a person's stop.
+    pub(crate) fn cancelling_for_delivery_failure(&self) -> bool {
+        self.durable_delivery_failure_pending() && !self.durable_delivery_failure_owner_cancelled()
+    }
+
     /// Marks the delivery failure pending. Who owns its settlement is decided by the first
     /// mark: a retried mark finds the turn already cancelling by its own hand.
     pub(crate) fn mark_durable_delivery_failure(&mut self, owner_cancelled: bool) {

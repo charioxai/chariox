@@ -1249,7 +1249,11 @@ impl KernelRuntimeState {
                     );
                     let cancelled = failed_prompt_matches
                         && owned
-                            .cancel_active_prompt_only(&dispatch.session_id, &dispatch.agent_id)
+                            .end_failed_delivery_turn_only(
+                                &dispatch.session_id,
+                                &dispatch.agent_id,
+                                failure.clone(),
+                            )
                             .is_ok();
                     let released_claim = if cancelled {
                         owned.clear_prompt_activity(&dispatch.provider_run_id)

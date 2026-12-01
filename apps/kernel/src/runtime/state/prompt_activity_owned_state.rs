@@ -433,7 +433,11 @@ impl KernelRuntimeOwnedState {
                 );
                 // A turn whose end cannot be written yet keeps its activity for the next path.
                 if matches!(
-                    self.cancel_active_prompt_only(&finished.session_id, &finished.agent_id),
+                    self.end_failed_delivery_turn_only(
+                        &finished.session_id,
+                        &finished.agent_id,
+                        failure.clone(),
+                    ),
                     Ok(_) | Err(DaemonError::NoActivePrompt { .. })
                 ) {
                     let _ = self.clear_prompt_activity(&finished.provider_run_id);

@@ -1231,6 +1231,103 @@ mod tests {
         assert_cancelled_workflow_step_stopped(&fixture, &agent_id);
     }
 
+    // Review P2 on #1849 (r9): a refused resume the owner never stopped is marked Cancelling by the
+    // kernel. When the write that blocks its task fails, the fallback ends the turn with the
+    // refusal, and the step is never recorded as stopped by its owner.
+    #[tokio::test]
+    async fn a_refused_resume_whose_task_write_fails_is_not_an_owner_stop() {
+        let fixture = running_workflow_fixture("refusal-task-write-fails").await;
+        let owned = &fixture.runtime.owned;
+        // A failed delivery blocks its task only where agents keep tasks.
+        let mut config = owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        owned.config_projection.update(config);
+        running_step_task(&fixture).await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let prompt_id = admitted_step(&fixture).id().to_string();
+        let run_id = "provider-run-refused-uncancelled";
+        fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .providers_mut()
+            .insert_run_for_test(
+                crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                    run_id,
+                    fixture.session_id.clone(),
+                    Some(agent_id.clone()),
+                    "codex".to_string(),
+                ),
+            );
+        owned
+            .mark_active_prompt_delivery(
+                &fixture.session_id,
+                &agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                Some(run_id.to_string()),
+                Some("stale-thread".to_string()),
+            )
+            .expect("the dispatch is durable");
+        let connection = rusqlite::Connection::open(owned.durable_state_store.path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_blocked_task_insert BEFORE INSERT ON agent_tasks WHEN json_extract(NEW.payload,'$.state')='blocked' BEGIN SELECT RAISE(ABORT,'task write failed'); END;
+                 CREATE TRIGGER fail_blocked_task_update BEFORE UPDATE ON agent_tasks WHEN json_extract(NEW.payload,'$.state')='blocked' BEGIN SELECT RAISE(ABORT,'task write failed'); END;",
+            )
+            .expect("task write failure should install");
+        owned
+            .provider_store
+            .push_finished_structured_prompt_submit_for_test(
+                fixture.session_id.clone(),
+                run_id.to_string(),
+                agent_id.clone(),
+                prompt_id.clone(),
+                Err(crate::error::DaemonError::ProviderRefusal {
+                    message: "no rollout found for thread id stale-thread".to_string(),
+                }),
+            );
+        owned.reap_structured_prompt_jobs();
+
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let run = session
+            .workflow_run(&fixture.workflow_run_id)
+            .expect("the workflow run remains");
+        assert!(
+            !run.failure_events()
+                .iter()
+                .any(|event| event.kind() == crate::session::WorkflowFailureKind::RunStopped),
+            "the refusal is not recorded as the owner's stop: {:?}",
+            run.failure_events()
+        );
+        let settlement = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(event) = owned
+                    .operational_history_store
+                    .load_prompt_settlement_event(&fixture.session_id, &agent_id, &prompt_id)
+                    .unwrap()
+                {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the turn's settlement is recorded");
+        assert_ne!(
+            settlement
+                .metadata
+                .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+                .and_then(serde_json::Value::as_str),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Cancelled.as_str()),
+            "the refused turn keeps its failure, not a cancellation: {settlement:?}"
+        );
+    }
+
     #[tokio::test]
     async fn paused_workflow_survives_late_provider_dispatch_failure() {
         assert_interrupted_workflow_survives_dispatch_failure(true).await;
