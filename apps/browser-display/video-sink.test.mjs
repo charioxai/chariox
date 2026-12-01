@@ -276,7 +276,7 @@ test('skipDraw materializes the last decoded VideoFrame onto the driver canvas b
  assert.deepEqual(snap,[43]);
  sink.close();assert.equal(closed,2);
 });
-test('skipDraw paced frames commit synchronously inside rAF without deferring past vsync via setTimeout',async()=>{
+test('skipDraw paced frames preserve the post-paint boundary when two frames arrive before first paint',async()=>{
  const ticks=[];
  const view={requestAnimationFrame:cb=>{ticks.push(cb);return ticks.length},cancelAnimationFrame(){}};
  const canvas={isConnected:false,width:8,height:8,ownerDocument:{hidden:false,defaultView:view},getContext:()=>({drawImage(){}})};
@@ -289,9 +289,11 @@ test('skipDraw paced frames commit synchronously inside rAF without deferring pa
   const second=sink.commit(frame(2),{width:8,height:8}).then(o=>{secondDone=true;return o;});
   assert.equal(secondDone,false);
   ticks.shift()?.();
-  // Synchronous inside rAF: sink.last already advanced to frame 2 before any timer turn.
-  assert.equal(sink.last.n,2);
+  // Frame 1 is still preserved through the rAF paint boundary before frame 2 commits in the post-paint turn.
+  assert.equal(sink.last.n,1);
+  assert.equal(secondDone,false);
   assert.equal((await second).drawn,true);
+  assert.equal(sink.last.n,2);
   assert.equal(secondDone,true);
  }finally{sink.close()}
 });
