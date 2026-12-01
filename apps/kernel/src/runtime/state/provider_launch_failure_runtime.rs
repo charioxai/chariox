@@ -347,8 +347,6 @@ impl KernelRuntimeState {
             {
                 owned.provider_run_projection.update(outcome.into_run());
             }
-            #[cfg(test)]
-            pause_before_hand_back(started.run.session_id(), started.run.id()).await;
             // Only a launch that still holds the Room's active run hands it back to its
             // predecessor: a later launch in the Room (another agent's recovery) has taken it
             // over and keeps it, with its process.
@@ -357,6 +355,8 @@ impl KernelRuntimeState {
                     .resumable_provider_run(started.run.session_id(), id)
                     .ok()
             });
+            #[cfg(test)]
+            pause_before_hand_back(started.run.session_id(), started.run.id()).await;
             let _ = owned.hand_back_failed_launch(&started.run, previous);
             if advance_workflow_queue {
                 self.spawn_workflow_prompt_dispatches(
@@ -368,8 +368,8 @@ impl KernelRuntimeState {
     }
 }
 
-/// Test hook: the cleanup of a failed run (named by its Room and run) waits here, before it hands
-/// the Room back, until the test that paused it lets it go.
+/// Test hook: the cleanup of a failed run (named by its Room and run) waits here, after it checked
+/// the Room's previous run and before it hands the Room back, until the test lets it go.
 #[cfg(test)]
 pub(super) static HAND_BACK_PAUSE: std::sync::Mutex<
     Option<(

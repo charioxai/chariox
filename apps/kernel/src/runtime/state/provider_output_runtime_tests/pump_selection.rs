@@ -259,6 +259,120 @@ async fn a_launch_that_takes_the_room_during_a_failed_launchs_cleanup_keeps_it()
     );
 }
 
+/// Review P2 on #1854: a launch whose handshake failed still holds the Room, and the Room's
+/// previous run is another agent's parked process. That agent is removed after the cleanup checked
+/// the parked run and before it hands the Room back: the removal ends the run while the Room still
+/// names the failed launch, and the hand-back then leaves the Room with no run, not the ended one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_predecessor_removed_during_a_failed_launchs_cleanup_does_not_get_the_room() {
+    let worktree = crate::test_support::TestWorktree::new("pump-selection-hand-back-removed");
+    let mut app =
+        DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let parked_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("parked"),
+        )
+        .expect("parked agent should spawn");
+    let failed_agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(session.id(), "dev-stub").with_alias("failed"),
+        )
+        .expect("failed agent should spawn");
+    let session_id = session.id().to_string();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let launch = |agent: &str| {
+        crate::provider::LaunchProviderRequest::new(
+            &session_id,
+            "dev-stub",
+            "dev-stub",
+            "default",
+            "default",
+        )
+        .with_agent_id(agent)
+    };
+    let active_run = || {
+        runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap()
+            .active_provider_run_id()
+            .map(str::to_owned)
+    };
+    let parked = runtime
+        .owned
+        .start_provider_launch(launch(parked_agent.id()))
+        .expect("parked agent launches")
+        .run;
+    runtime
+        .owned
+        .provider_store
+        .mark_run_running(parked.id())
+        .unwrap();
+    runtime
+        .owned
+        .provider_store
+        .park_run_provider_only(&session_id, parked.id())
+        .unwrap();
+    let failed = runtime
+        .owned
+        .start_provider_launch(launch(failed_agent.id()))
+        .expect("failed agent launches");
+    assert_eq!(failed.previous_active_run_id.as_deref(), Some(parked.id()));
+    let (reached_tx, reached) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *super::super::provider_launch_failure_runtime::HAND_BACK_PAUSE
+        .lock()
+        .unwrap() = Some((
+        (session_id.clone(), failed.run.id().to_owned()),
+        reached_tx,
+        release_rx,
+    ));
+    let cleanup = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
+            runtime
+                .fail_provider_launch(
+                    &failed,
+                    &DaemonError::LocalTransport {
+                        operation: "provider launch",
+                        message: "handshake failed".into(),
+                    },
+                )
+                .await
+        })
+    };
+    reached
+        .await
+        .expect("the cleanup reaches its hand-back of the Room");
+    runtime
+        .destroy_agent(parked_agent.id(), crate::session::DEFAULT_LOCAL_USER_ID)
+        .await
+        .expect("the parked agent is removed");
+    release.send(()).unwrap();
+    cleanup.await.unwrap();
+
+    assert_eq!(
+        runtime
+            .owned
+            .provider_store
+            .get_run(parked.id())
+            .unwrap()
+            .state(),
+        crate::provider::ProviderRunState::Ended,
+        "the removed agent's run ended"
+    );
+    assert_eq!(
+        active_run(),
+        None,
+        "the Room does not point at the removed agent's ended run"
+    );
+}
+
 #[tokio::test]
 async fn owned_prompt_mirror_refreshes_projected_external_active_prompt() {
     let worktree = crate::test_support::TestWorktree::new("pump-selection-external-mirror");

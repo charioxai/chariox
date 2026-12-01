@@ -235,16 +235,42 @@ impl KernelRuntimeOwnedState {
         let Some((previous, resume)) = previous else {
             return Ok(None);
         };
-        if !resume {
-            self.provider_run_projection.update(previous);
+        // `previous` was checked before the hand-back. Removing its agent in between ends it while
+        // the Room still named the failed launch, so the removal left the pointer alone: a
+        // predecessor that ended or cannot resume gives the Room up again, unless a newer run
+        // took it meanwhile.
+        if resume {
+            return match self
+                .provider_store
+                .resume_run_provider_only(session_id, previous.id())
+            {
+                Ok(outcome) => {
+                    let run = outcome.into_run();
+                    self.provider_run_projection.update(run.clone());
+                    Ok(Some(run))
+                }
+                Err(error) => {
+                    self.session_store.hand_back_active_provider_run(
+                        session_id,
+                        previous.id(),
+                        None,
+                    )?;
+                    Err(error)
+                }
+            };
+        }
+        let ended = self
+            .provider_run_for_activation(session_id, previous.id())
+            .map_or(true, |(current, _)| {
+                current.state() == crate::provider::ProviderRunState::Ended
+            });
+        if ended {
+            self.session_store
+                .hand_back_active_provider_run(session_id, previous.id(), None)?;
             return Ok(None);
         }
-        let run = self
-            .provider_store
-            .resume_run_provider_only(session_id, previous.id())?
-            .into_run();
-        self.provider_run_projection.update(run.clone());
-        Ok(Some(run))
+        self.provider_run_projection.update(previous);
+        Ok(None)
     }
 
     /// The run `run_id` and whether this kernel owns it, if it can take its Room back: a local

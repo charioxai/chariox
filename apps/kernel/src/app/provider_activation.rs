@@ -245,16 +245,36 @@ impl ProviderRunActivationState {
         let Some((previous, resume)) = previous else {
             return Ok(None);
         };
-        if !resume {
-            app.update_provider_run_projection(previous);
+        // A predecessor that ended or cannot resume gives the Room up again, unless a newer run
+        // took it meanwhile; the runtime's hand-back explains the removal it covers.
+        if resume {
+            return match app
+                .providers
+                .resume_run_provider_only(session_id, previous.id())
+            {
+                Ok(outcome) => {
+                    let run = outcome.into_run();
+                    app.update_provider_run_projection(run.clone());
+                    Ok(Some(run))
+                }
+                Err(error) => {
+                    app.sessions
+                        .hand_back_active_provider_run(session_id, previous.id(), None)?;
+                    Err(error)
+                }
+            };
+        }
+        let ended = Self::provider_run_for_activation(app, session_id, previous.id())
+            .map_or(true, |(current, _)| {
+                current.state() == ProviderRunState::Ended
+            });
+        if ended {
+            app.sessions
+                .hand_back_active_provider_run(session_id, previous.id(), None)?;
             return Ok(None);
         }
-        let run = app
-            .providers
-            .resume_run_provider_only(session_id, previous.id())?
-            .into_run();
-        app.update_provider_run_projection(run.clone());
-        Ok(Some(run))
+        app.update_provider_run_projection(previous);
+        Ok(None)
     }
 
     /// The run `run_id` and whether this kernel owns it, if it can take its Room back: a local
