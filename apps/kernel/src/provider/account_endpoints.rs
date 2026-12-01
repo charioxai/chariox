@@ -63,6 +63,21 @@ impl ManagedAccountEndpoint {
         }
     }
 
+    /// Starts an account server; `command` launches it in a session of its own.
+    /// Refused once the kernel has begun to stop: the supervisor's stop and the
+    /// deadline exit end only the servers started before.
+    pub fn spawn(
+        endpoint: String,
+        command: std::process::Command,
+        failed: impl FnOnce(std::io::Error) -> DaemonError,
+    ) -> Result<Self, DaemonError> {
+        let admission = crate::runtime::provider_exit_groups::admit()?;
+        let child = crate::process_spawn::spawn_command(command).map_err(failed)?;
+        let endpoint = Self::new(endpoint, child);
+        drop(admission);
+        Ok(endpoint)
+    }
+
     fn pin_processes(&mut self) -> Result<(), DaemonError> {
         #[cfg(target_os = "linux")]
         {
@@ -789,6 +804,94 @@ mod tests {
         assert!(
             diagnostic.contains("ended 1 provider sessions"),
             "{diagnostic}"
+        );
+    }
+
+    /// An account request queued behind another one reaches its launch only
+    /// after the stop began; the supervisor runs launches one at a time.
+    #[test]
+    fn an_account_server_start_queued_when_the_stop_begins_starts_no_process() {
+        const NAME: &str = "provider::account_endpoints::tests::an_account_server_start_queued_when_the_stop_begins_starts_no_process";
+        let Some(pid_file) = crate::shutdown::deadline_exit_test::pid_file() else {
+            let (survivors, diagnostic) = crate::shutdown::deadline_exit_test::run(NAME, 0);
+            assert!(survivors.is_empty(), "{diagnostic}");
+            return;
+        };
+        let endpoints = std::sync::Arc::new(AccountEndpoints::new("queued-start-fixture"));
+        let (entered, launching) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let busy = std::thread::spawn({
+            let endpoints = endpoints.clone();
+            move || {
+                endpoints.ensure(
+                    "busy".into(),
+                    |_| true,
+                    Duration::from_secs(5),
+                    move || {
+                        entered.send(()).unwrap();
+                        let _ = released.recv();
+                        Err(DaemonError::LocalTransport {
+                            operation: "busy_account_fixture",
+                            message: "released".into(),
+                        })
+                    },
+                )
+            }
+        });
+        launching.recv().unwrap();
+        let queued = std::thread::spawn({
+            let endpoints = endpoints.clone();
+            let pid_file = pid_file.clone();
+            move || {
+                endpoints.ensure(
+                    "queued".into(),
+                    |_| true,
+                    Duration::from_secs(5),
+                    move || {
+                        let mut command = std::process::Command::new("/bin/sh");
+                        command
+                            .args(["-c", crate::shutdown::deadline_exit_test::LEADER])
+                            .arg(&pid_file)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        unsafe {
+                            command.pre_exec(|| {
+                                if libc::setsid() < 0 {
+                                    Err(std::io::Error::last_os_error())
+                                } else {
+                                    Ok(())
+                                }
+                            });
+                        }
+                        ManagedAccountEndpoint::spawn("unused".into(), command, |error| {
+                            DaemonError::LocalTransport {
+                                operation: "queued_account_fixture",
+                                message: error.to_string(),
+                            }
+                        })
+                    },
+                )
+            }
+        });
+        // Let the request reach the supervisor's queue first.
+        std::thread::sleep(Duration::from_millis(200));
+        let _watchdog = crate::shutdown::ShutdownWatchdog::install().unwrap();
+        crate::shutdown::begin();
+        release.send(()).unwrap();
+        assert!(busy.join().unwrap().is_err());
+        let started = queued.join().unwrap();
+        if started.is_ok() {
+            // The server the stop let through is this test's own: end it first.
+            crate::shutdown::deadline_exit_test::wait_for_providers(&pid_file, 1);
+            for pid in std::fs::read_to_string(&pid_file).unwrap().lines() {
+                unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+            }
+        }
+        let error = started.expect_err("an account server started after the stop began");
+        assert!(
+            error.to_string().contains("the kernel is stopping"),
+            "{error}"
         );
     }
 }
