@@ -76,7 +76,7 @@ const DEFLATE_MIN_BYTES = 512;
 // first snapshot waits for its first contentful paint (bounded), so viewers keep the
 // previous page instead of a white, half-parsed one.
 const PAINT_HOLD_MS = 2500;
-const PREVIEW_PAINT_HOLD_MS = 220;
+const PREVIEW_PAINT_HOLD_MS = 450;
 // A page parsing a huge document answers renderer calls only between its tasks. The first snapshot's calls wait for it
 // (the native preview covers the viewer meanwhile) instead of timing out, re-queueing and restarting.
 // The kernel gives the controller 20 s per request (kernel_browser_host.rs, queue wait included): a credit that outlasts it
@@ -646,7 +646,8 @@ export class Mirror2 {
     // still keeps the previous page. A new subscription has no previous page to keep.
     // When a live native preview covers this document, yield briefly until FCP so snapshot() does not block
     // Chrome's first paint on the renderer main thread or contend with the preview's initial keyframe.
-    const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && this.host.compositors?.has?.(tab.tab_id);
+    const hasPreview = this.host.compositors?.has?.(tab.tab_id) || [...(this.host.displays?.values?.() ?? [])].some(d => d.tab_id === tab.tab_id && d.tabDisplay);
+    const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && hasPreview;
     if (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint)) {
       const budget = previewHold ? PREVIEW_PAINT_HOLD_MS : PAINT_HOLD_MS;
       await this.evaluate(world, paintHoldExpression(Math.max(0, budget - (world.navigatedAt ? timestamp() - world.navigatedAt : 0))), true).catch(() => {});
@@ -939,7 +940,7 @@ export class Mirror2 {
   // A packet's resource budget; smaller within a second of viewer input.
   // Resource bytes ride a packet without DOM changes, a streaming viewport-first rest, or (P9) any packet without recent
   // input: a settling document's images then follow its DOM in the same packets, and an echo never queues behind them.
-  resourcesRide(stream, source) { return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream); }
+  resourcesRide(stream, source) { return this.empty(stream, source) || this.streamingRest(stream, source) || (!this.recentInput(stream) && !(source.snapshot_complete === true && source.ops?.length > 0)); }
   // P9: every due full sheet rides one packet up to the packet budget; each used to cost a credit round trip.
   async dueSheets(world, stream, replaced) {
     const sheets = []; let budget = this.packetBytes(stream);
