@@ -1,11 +1,12 @@
 // Row 790: a parent whose turn ended while sub-agents it started still run is waiting on them in the
 // kernel's session state (GetSessionState), returns to working when a child's end wakes it, and is
-// idle once none is left. Real kernel, relay and Claude (haiku); the parent starts its children
-// itself with `agent spawn --task` through chariox.room.run_command.
-// Run under a private systemd unit with a clean environment and an approved Claude account
-// (CLAUDE_TOKEN_FILE, default /root/.claude-lanes/oauth-token.chariox):
+// idle once none is left. Real kernel, relay and provider: Claude (haiku) by default, or Codex
+// (gpt-6-luna, low) with `--provider codex --codex-profile-path <profile>`; the parent starts its
+// children itself with `agent spawn --task` through chariox.room.run_command.
+// Run under a private systemd unit with a clean environment and an approved account
+// (Claude: CLAUDE_TOKEN_FILE, default /root/.claude-lanes/oauth-token.chariox):
 //   node scripts/drills/parent-waits-on-children.mjs --state-root ~/.chariox/dev/<task>/drill \
-//     --evidence-dir <dir> --kernel-binary <kernel> --relay-binary <relay> [--cells 1234[5]]
+//     --evidence-dir <dir> --kernel-binary <kernel> --relay-binary <relay> [--cells 1234[56]]
 // Cells:
 //   1  The parent starts w1 and w2 (each holds a long command) and ends its turn: it is idle and
 //      waiting, its waits list sub-agent w1 and sub-agent w2.
@@ -16,6 +17,9 @@
 //      have ended it is idle with nothing to wait on.
 //   5  The parent starts `away` in a second Room and ends its turn: it waits on sub-agent away;
 //      the owner then stops away.
+//   6  The parent starts `placed` in a second Room and ends its turn; while placed runs, the owner
+//      stops the parent: the stop succeeds, placed's task there is cancelled and its turn stops,
+//      and the parent rests idle with nothing to wait on.
 import assert from "node:assert/strict"
 import { setTimeout as delay } from "node:timers/promises"
 import { cancelActivePromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
@@ -23,9 +27,9 @@ import { createDrill, until } from "./orchestration-acceptance-support.mjs"
 
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i += 2) flags.set(process.argv[i], process.argv[i + 1])
-flags.set("--provider", "claude")
+flags.set("--provider", flags.get("--provider") ?? "claude")
 const cells = [...(flags.get("--cells") ?? "1234")]
-assert(cells.every(cell => "12345".includes(cell)), "--cells is a subset of 12345")
+assert(cells.every(cell => "123456".includes(cell)), "--cells is a subset of 123456")
 const d = await createDrill(flags, { copyClaudeAccount: false })
 const { a, room, provider, model, evidence, record, save } = d
 const results = {}
@@ -67,10 +71,10 @@ async function parentAtRest(label, timeout = 300000) {
   }, `the parent rests (${label})`, timeout)
   return now
 }
-const brief = (name, seconds) => `Run exactly this command with your Bash tool, in the foreground (never in the background), with timeout 900000 ms: timeout ${seconds} tail -f /dev/null . Then reply ${name.toUpperCase()}-DONE as your final answer. Run nothing else.`
+const brief = (name, seconds) => `Run exactly this command with your shell command tool, in the foreground (never in the background), with timeout 900000 ms: timeout ${seconds} tail -f /dev/null . If the tool returns while that command still runs, keep waiting on that same command until it exits. Then reply ${name.toUpperCase()}-DONE as your final answer. Run nothing else.`
 async function parentStarts(children, nonce) {
   const commands = children.map(({ name, seconds, room: placed }) => `agent spawn ${name}${placed ? ` --room ${placed}` : ""} --task '${brief(name, seconds)}'`)
-  await d.submit(`${nonce}: call the chariox.room.run_command tool once for each of these ${commands.length} commands, exactly as written:\n${commands.map(c => `- ${c}`).join("\n")}\nDo not wait for these sub-agents, do not call chariox.events.yield, and do not check on them. As soon as every command has returned, end your turn with the final answer SPAWNED.`)
+  await d.submit(`${nonce}: call the chariox.room.run_command tool once for each of these ${commands.length} commands, exactly as written (they are Room commands for that tool: never run them in a shell, there is no agent program there):\n${commands.map(c => `- ${c}`).join("\n")}\nDo not wait for these sub-agents, do not call chariox.events.yield, and do not check on them. As soon as every command has returned, end your turn with the final answer SPAWNED.`)
   await until(async () => (await parent(`${nonce}-sent`)).turn, `the parent's ${nonce} turn starts`, 120000)
   const ids = {}
   let seen = []
@@ -87,7 +91,8 @@ async function parentStarts(children, nonce) {
 }
 async function attachment(roomId) {
   if (roomId === room.id) return room.attachment
-  return (await a.rpc({ AttachToSession: { session_id: roomId, client_id: "ao-driver", capability_level: "FullTerminal" } })).SessionAttached.attachment.id
+  // A client id of its own: attaching "ao-driver" here would end the driver's attachment to the parent's Room.
+  return (await a.rpc({ AttachToSession: { session_id: roomId, client_id: `ao-driver-${roomId}`, capability_level: "FullTerminal" } })).SessionAttached.attachment.id
 }
 // The owner stops the child's running turn, as `stop` in its sub-agent pane does. The Room's session
 // lists no sub-agent tasks, so the stop names the agent.
@@ -165,7 +170,44 @@ async function cell5() {
   assert(rest.waits.includes("sub-agent away"), `its waits name sub-agent away: ${rest.waits}`)
 }
 
-const run = { 1: cell1, 2: cell2, 3: cell3, 4: cell4, 5: cell5 }
+// The child's own tasks in its Room, as the kernel stores them.
+const tasksOf = (roomId, id) => d.query(`SELECT payload FROM agent_tasks WHERE room_id = '${roomId}' AND agent_id = '${id}'`)
+  .map(row => JSON.parse(row.payload)).map(task => ({ task: task.task_id, state: task.state }))
+const turnIn = async (roomId, id) => Boolean((await viewOf(roomId)).session.prompt_states?.[id]?.active_prompt)
+async function cell6() {
+  const created = (await a.rpc({ CreateSession: { workspace_id: d.work, worktree_id: d.work, alias: "ao-placed", agent_defaults: { provider, account_profile: d.profile, model, effort: "low", permission_level: "yolo" } } })).SessionCreated
+  const placedRoom = created.session.id
+  const { placed } = await parentStarts([{ name: "placed", seconds: 1200, room: placedRoom }], "C6")
+  await until(() => turnIn(placedRoom, placed), "placed's turn runs in its Room", 180000)
+  const before = await parentAtRest("C6-ended")
+  const running = { turn: await turnIn(placedRoom, placed), tasks: tasksOf(placedRoom, placed) }
+  results["6"] = { room: placedRoom, placed, before, running }
+  assert(before.waits.includes("sub-agent placed"), `the parent waits on placed: ${JSON.stringify(before)}`)
+  assert(running.turn, `placed runs in its Room: ${JSON.stringify(running)}`)
+  // The owner's Stop on the parent, as `stop` in its pane sends it: its turn has ended, so the stop
+  // ends its parked task and every delegate it holds.
+  let stop
+  try { stop = Object.keys(await a.rpc(cancelActivePromptRequest(room.id, room.attachment, room.agent)))[0] }
+  catch (error) { stop = `error: ${error.message}` }
+  record("C6-parent-stop", { answer: stop })
+  results["6"].stop = stop
+  // Whatever the stop answered, read what it left: placed's task and turn, then the parent at rest.
+  let after, stopped = true
+  try {
+    await until(async () => {
+      after = { turn: await turnIn(placedRoom, placed), tasks: tasksOf(placedRoom, placed) }
+      return !after.turn && after.tasks.length > 0 && after.tasks.every(t => t.state === "cancelled")
+    }, "placed's task is cancelled and its turn stops", 120000)
+  } catch { stopped = false }
+  const rest = await parentAtRest("C6-after-stop")
+  Object.assign(results["6"], { after, rest, parentTasks: tasksOf(room.id, room.agent) })
+  assert(!stop.startsWith("error"), `the owner's stop of the parent succeeds: ${stop}`)
+  assert(stopped, `placed's task is cancelled and its turn stops: ${JSON.stringify(after)}`)
+  assert.equal(rest.status, "idle")
+  assert(!rest.waiting && !rest.waiting_on && rest.waits.length === 0, `the parent is idle: ${JSON.stringify(rest)}`)
+}
+
+const run = { 1: cell1, 2: cell2, 3: cell3, 4: cell4, 5: cell5, 6: cell6 }
 try {
   for (const cell of cells) {
     try { await run[cell](); results[cell] = { ...results[cell], pass: true }; record(`cell-${cell}-PASS`, results[cell]) }
