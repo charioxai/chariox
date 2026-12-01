@@ -1363,11 +1363,15 @@ ensure_protected_runtime_barrier() {
 # (runtime::containment), which needs the container's cgroup namespace writable
 # by `slice`. Docker mounts it read-only, and every container start mounts it
 # again. A one-shot sidecar in the slice's PID namespace is the only process
-# ever given CAP_SYS_ADMIN (with SYS_CHROOT and CHOWN for nsenter and chown):
-# it enters the slice's mount and cgroup namespaces, remounts its own cgroup
-# read-write, hands that cgroup's root to `slice`, and exits. The slice
-# container, its kernel and providers never hold the capability, and no host
-# cgroup is mounted into the slice.
+# ever given CAP_SYS_ADMIN (with SYS_CHROOT and CHOWN for nsenter and chown,
+# and SYS_PTRACE to open the namespaces of the slice's first process, which
+# runs as `slice`): it enters the slice's mount and cgroup namespaces, mounts
+# the slice's own cgroup there read-write, hands its root to `slice`, and exits.
+# Rootless Docker binds the host's cgroup mount in read-only for good, so it
+# cannot be remounted; the fresh mount goes on a small tmpfs over it, as the
+# same mount cannot sit twice on one mount point. The slice container, its
+# kernel and providers never hold a capability, and no host cgroup is mounted
+# into the slice.
 delegate_slice_cgroup() {
   local slice_uid
   slice_uid="$(run_with_timeout 20 docker exec -u slice "$SLICE_NAME" id -u)" \
@@ -1375,11 +1379,11 @@ delegate_slice_cgroup() {
   [[ "$slice_uid" =~ ^[1-9][0-9]*$ ]] || fail "unexpected slice user id: $slice_uid"
   run_with_timeout 60 docker run --rm "${DRILL_LABELS[@]}" \
     --pid "container:$SLICE_NAME" --network none --user root \
-    --cap-drop ALL --cap-add SYS_ADMIN --cap-add SYS_CHROOT --cap-add CHOWN \
+    --cap-drop ALL --cap-add SYS_ADMIN --cap-add SYS_CHROOT --cap-add CHOWN --cap-add SYS_PTRACE \
     --security-opt apparmor=unconfined --security-opt no-new-privileges \
     --entrypoint nsenter "$SLICE_IMAGE" \
     --target 1 --mount --cgroup -- \
-    sh -ec 'mount -o remount,rw /sys/fs/cgroup && cd /sys/fs/cgroup && chown "$0" . cgroup.procs cgroup.threads cgroup.subtree_control' "$slice_uid" \
+    sh -ec 'mount -t tmpfs -o size=4k,mode=0755 none /sys/fs/cgroup && mount -t cgroup2 -o nosuid,nodev,noexec cgroup2 /sys/fs/cgroup && cd /sys/fs/cgroup && chown "$0" . cgroup.procs cgroup.threads cgroup.subtree_control' "$slice_uid" \
     || fail "could not give the slice kernel a cgroup of its own; stop then start this slice"
 }
 
