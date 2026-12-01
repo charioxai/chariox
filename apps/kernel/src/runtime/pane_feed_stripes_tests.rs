@@ -176,9 +176,9 @@ fn the_pane_shows_the_agent_state_never_a_task() {
     }
 }
 
-/// Row 816: a person sees working, idle, waiting, BLOCKED and done; a cancelled goal reads done.
+/// Row 816: a goal shows its real state; cancelled reads cancelled, never done.
 #[test]
-fn a_goal_shows_the_five_person_states_and_cancelled_reads_done() {
+fn a_goal_shows_its_real_state_and_cancelled_reads_cancelled() {
     let goal = |id: &str, state: &str| {
         serde_json::json!({
             "task_id": id, "room_id": "room", "agent_id": "agent", "prompt_id": id,
@@ -202,7 +202,7 @@ fn a_goal_shows_the_five_person_states_and_cancelled_reads_done() {
         ("waiting", "/goal · WAITING"),
         ("blocked", "/goal · BLOCKED"),
         ("done", "/goal · DONE"),
-        ("cancelled", "/goal · DONE"),
+        ("cancelled", "/goal · CANCELLED"),
     ] {
         // A later finished turn keeps the goal off the "Stopped" row the latest cancelled work gets.
         let later = serde_json::json!({

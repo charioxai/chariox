@@ -99,9 +99,9 @@ test("a completion check waiting for the Vault unlock says what it waits for", (
     { label: "WORKING", tone: "working" })
 })
 
-// Row 816: a person sees working, idle, waiting, BLOCKED and done; cancelled work reads done.
-test("cancelled work reads DONE, never CANCELLED", () => {
+// Row 816: cancelled work shows its real state; "done" is not an agent status.
+test("cancelled work reads CANCELLED, never DONE", () => {
   const cancelled = { ...task("cancelled"), obligations: [], wait: null }
-  assert.equal(agentTaskStatus({ agent_work: [cancelled] }, "agent")!.label, "DONE")
+  assert.equal(agentTaskStatus({ agent_work: [cancelled] }, "agent")!.label, "CANCELLED")
   assert.equal(agentTaskStatus({ agent_work: [{ ...cancelled, state: "blocked", reason: "needs a key" }] }, "agent")!.label, "BLOCKED: needs a key")
 })

@@ -310,8 +310,9 @@ fn execution_state_word(state: &ExecutionState) -> &'static str {
         ExecutionState::Working => "WORKING",
         ExecutionState::Waiting => "WAITING",
         ExecutionState::Blocked => "BLOCKED",
-        // A person sees five states (working, idle, waiting, BLOCKED, done): cancelled work is done.
-        ExecutionState::Done | ExecutionState::Cancelled => "DONE",
+        ExecutionState::Done => "DONE",
+        // Cancelled is the real state; "done" is only the person's mark of output not seen yet.
+        ExecutionState::Cancelled => "CANCELLED",
     }
 }
 

@@ -48,9 +48,7 @@ export function agentTaskStatus(session: AgentTaskStatusSession | null | undefin
   }
   if (state === "blocked") return { state, label: `BLOCKED: ${reason}${suffix}`, tone: "error" }
   if (state === "working" && waitsForOwner(task)) return { state, label: `WORKING: ${reason}${suffix}`, tone: "working" }
-  // A person sees working, idle, waiting, BLOCKED and done: cancelled work reads done.
-  const word = state === "cancelled" ? "DONE" : state.toUpperCase()
-  return { state, label: `${word}${suffix}`, tone: state === "working" ? "working" : "idle" }
+  return { state, label: `${state.toUpperCase()}${suffix}`, tone: state === "working" ? "working" : "idle" }
 }
 
 // The kernel pauses a completion check's bound while it waits on the owner (the Vault unlock).
