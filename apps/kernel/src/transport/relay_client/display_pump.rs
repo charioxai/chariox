@@ -466,8 +466,8 @@ impl DisplayPump {
         self.with(|state| {
             state.sent_frame(1, start);
             state.acknowledge(1, false, start + rtt, Some(0));
-            state.frame_interval = Some(Duration::from_millis(17));
             state.sent_frame(2, start + Duration::from_millis(100));
+            state.frame_interval = Some(Duration::from_millis(17));
             matches!(
                 state.admit(start + Duration::from_millis(100) + in_flight_age),
                 Gate::Open(_)
