@@ -302,6 +302,20 @@ fn summarize_meta_command_response(
             "workflow": summarize_meta_workflow(workflow),
             "endpoint": summarize_meta_workflow_endpoint(endpoint),
         }),
+        // A queued start names the run it becomes, so the starter can match the run's end.
+        LocalDaemonResponse::WorkflowPromptEnqueued {
+            queued_prompt,
+            workflow,
+            endpoint,
+            ..
+        } => serde_json::json!({
+            "type": "WorkflowPromptEnqueued",
+            "workflow_run_id": queued_prompt.workflow_run_id(),
+            "queued_prompt_id": queued_prompt.id(),
+            "queue_id": queued_prompt.queue_id(),
+            "workflow": summarize_meta_workflow(workflow),
+            "endpoint": summarize_meta_workflow_endpoint(endpoint),
+        }),
         LocalDaemonResponse::WorkflowRunsListed {
             workflow_runs,
             next_cursor,
