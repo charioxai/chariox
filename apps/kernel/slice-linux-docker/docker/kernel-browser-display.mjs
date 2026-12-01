@@ -312,13 +312,15 @@ export class DisplayStream {
   // record is renewed only while the frame's synchronous binding still holds.
   renewLease(offer,currentBinding){
     clearInterval(this.leaseTimer);
-    let checking=false,lastLive=this.now();
+    let checking=false,lastLive=this.now(),lastVerified=this.now();
     this.leaseTimer=setInterval(()=>{
       if(!offer.current()||!currentBinding()){this.endLease();return;}
-      if(this.regionTarget?.kind==='region'&&this.regionLease?.publishCurrent&&!checking&&this.now()-lastLive>=200){
+      const checkRegion=this.regionTarget?.kind==='region'&&this.regionLease?.publishCurrent;
+      if(checkRegion&&!checking&&this.now()-lastLive>=200){
         checking=true;lastLive=this.now();
-        void Promise.resolve(this.regionLease.publishCurrent()).then(ok=>{checking=false;if(!ok&&this.leased)this.endLease();},()=>{checking=false;if(this.leased)this.endLease();});
+        void Promise.resolve(this.regionLease.publishCurrent()).then(ok=>{checking=false;if(ok){lastVerified=this.now();}else if(this.leased){this.endLease();}},()=>{checking=false;if(this.leased)this.endLease();});
       }
+      if(checkRegion&&this.now()-lastVerified>=400){this.endLease();return;}
       offer.renew();
     },100);
     this.leaseTimer.unref?.();

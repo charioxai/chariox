@@ -104,6 +104,24 @@ test('L3 a push frame carries the private grant; Node adopts the kernel sequence
    assert.deepEqual(regionRetired,['motion'],'unsteady region retires direct lease at once');
   }finally{await region.close()}
  }
+ {
+  // #1878 review P2: if publishCurrent stalls (e.g. ancestor layout change while CDP is slow), stop renewing and expire the direct lease.
+  const {s:region,retired:regionRetired}=stream('region');
+  region.now=()=>Date.now();
+  try{
+   let renewed=0,resolveCheck;
+   const lease=offer([]);lease.renew=()=>renewed++;
+   region.regionLease={publishCurrent:()=>new Promise(resolve=>{resolveCheck=resolve;})};
+   const first=await region.frame(source(lease,true,true),'d',0,async()=>true,()=>true);
+   assert.ok(first[directLease](),'steady region grants an L3 direct lease');
+   await new Promise(resolve=>setTimeout(resolve,480));
+   assert.deepEqual(regionRetired,['motion'],'stalled region geometry verification ends direct lease');
+   const renewedAtEnd=renewed;
+   await new Promise(resolve=>setTimeout(resolve,150));
+   assert.equal(renewed,renewedAtEnd,'lease is not renewed after geometry verification stalls');
+   resolveCheck?.(true);
+  }finally{await region.close()}
+ }
 });
 
 test('MP-11 the lease renews only while the frame binding still holds',async()=>{
