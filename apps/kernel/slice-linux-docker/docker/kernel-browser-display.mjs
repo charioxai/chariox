@@ -312,7 +312,15 @@ export class DisplayStream {
   // record is renewed only while the frame's synchronous binding still holds.
   renewLease(offer,currentBinding){
     clearInterval(this.leaseTimer);
-    this.leaseTimer=setInterval(()=>{if(!offer.current()||!currentBinding())this.endLease();else offer.renew();},100);
+    let checking=false,lastLive=this.now();
+    this.leaseTimer=setInterval(()=>{
+      if(!offer.current()||!currentBinding()){this.endLease();return;}
+      if(this.regionTarget?.kind==='region'&&this.regionLease?.publishCurrent&&!checking&&this.now()-lastLive>=200){
+        checking=true;lastLive=this.now();
+        void Promise.resolve(this.regionLease.publishCurrent()).then(ok=>{checking=false;if(!ok&&this.leased)this.endLease();},()=>{checking=false;if(this.leased)this.endLease();});
+      }
+      offer.renew();
+    },100);
     this.leaseTimer.unref?.();
   }
   // L3: a credit reaching Node ends any lease; the kernel sent up to afterSequence.
@@ -500,7 +508,7 @@ export class DisplayStream {
     // L3 stage 2b: only a push-delivered whole video frame from the worker's
     // unprotected auto packet, with references on and no repair owed.
     if(payload.kind==='video'){const at=this.now();this.streak=at-this.streakAt<=LEASE_GAP_MS?this.streak+1:1;this.streakAt=at;}
-    if(this.leases&&this.streak>=this.leaseStreak&&offer&&payload.kind==='video'&&payload.native_packet&&source.push_delivery===true&&this.dependencies&&!this.repair&&(!this.regionTarget||['visible_page','browser_chrome','browser_window'].includes(this.regionTarget.kind))){
+    if(this.leases&&this.streak>=this.leaseStreak&&offer&&payload.kind==='video'&&payload.native_packet&&source.push_delivery===true&&this.dependencies&&!this.repair&&(!this.regionTarget||['visible_page','browser_chrome','browser_window','region'].includes(this.regionTarget.kind))){
       const {key,sequence,native_packet,...template}=packet;
       packet[directLease]=()=>{
         if(!offer.current()||!currentBinding())return null;

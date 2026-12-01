@@ -88,9 +88,21 @@ test('L3 a push frame carries the private grant; Node adopts the kernel sequence
   assert.equal(next.sequence,7);assert.deepEqual(retired,['motion']);
   assert.equal((await s.frame(source(offer([]),false),'d',7))[directLease],undefined,'pull credits never lease');
  }finally{await s.close()}
- for(const kind of ['region','browser_auxiliary']){
-  const {s:region}=stream(kind);
-  try{assert.equal((await region.frame(source(offer([]),true,true),'d',0))[directLease],undefined,`${kind} has per-frame-only checks`);}finally{await region.close()}
+ {
+  const {s:aux}=stream('browser_auxiliary');
+  try{assert.equal((await aux.frame(source(offer([]),true,true),'d',0))[directLease],undefined,'browser_auxiliary has per-frame-only checks');}finally{await aux.close()}
+ }
+ {
+  const {s:region,retired:regionRetired}=stream('region');
+  try{
+   let steady=true;
+   region.regionLease={publishCurrent:async()=>steady};
+   const first=await region.frame(source(offer([]),true,true),'d',0,async()=>true,()=>steady);
+   assert.ok(first[directLease](),'steady region grants an L3 direct lease');
+   steady=false;
+   await new Promise(resolve=>setTimeout(resolve,130));
+   assert.deepEqual(regionRetired,['motion'],'unsteady region retires direct lease at once');
+  }finally{await region.close()}
  }
 });
 

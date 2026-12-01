@@ -22,6 +22,11 @@ export class Mirror2Regions {
     }
     return false;
   }
+  endDirectLeases(stream) {
+    for (const lease of this.leases.values()) {
+      if (lease.mirror_subscription_id === stream.id) lease.endDirectLease?.();
+    }
+  }
   // Only unencoded records actually issued to this viewer can become leases.
   record(stream, packet) {
     if (packet.reset || !stream.regionRecords) stream.regionRecords = new Map();
@@ -97,6 +102,7 @@ export class Mirror2Regions {
       let retired=false,display=null;
       const retire=async()=>{
         if(retired)return; retired=true; this.leases.delete(binding_id);
+        display?.endLease?.();
         if(display && this.host.displays.get(display.subscription_id) === display) await this.host.removeDisplay(display.subscription_id);
       };
       const alive=()=>{
@@ -131,7 +137,7 @@ export class Mirror2Regions {
         device_scale_factor:scale,source_revision:stream.issued,input_epoch:request.sequence,
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
-        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),close:retire,
+        isAlive:alive,isCurrent:()=>this.locked(stream,validate),publishCurrent,isSteady:()=>(stream.attrSequence?.get(request.region_id)??0)===verifiedAttrSeq&&(stream.movedAt??0)===verifiedMovedAt,hasDisplay:()=>Boolean(display&&this.host.displays.get(display.subscription_id)===display),endDirectLease:()=>display?.endLease?.(),close:retire,
         // Private attestation evidence from our isolated observer, never from
         // the subscribe request or the viewer's tile/mask coordinates.
         attestationState:()=>this.locked(stream,async()=>{
