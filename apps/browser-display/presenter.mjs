@@ -493,7 +493,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   const ack = (sequence, lost = false) => {
     if (closed) return;
     const candidate={sequence:Math.max(sequence,queuedAck?.sequence??sequence),lost:lost||queuedAck?.lost||false};
-    if (ackInFlight>=2) { queuedAck=candidate;return; }
+    if (ackInFlight>=8) { queuedAck=candidate;return; }
     queuedAck=null;ackInFlight++;ackedAt=performance.now();
     const received=receiptTimes.get(candidate.sequence);
     if(timedAcks&&received!==undefined)candidate.held_ms=Math.min(60000,Math.max(0,Math.floor(performance.timeOrigin+performance.now()-received)));
