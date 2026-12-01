@@ -913,3 +913,41 @@ fn a_reread_without_a_reply_keeps_the_answer_the_held_turn_sent() {
         );
     }
 }
+
+/// Reviewer P1 (#1856): the peer's turn blocks its task, then reads a pending request through the
+/// inbox tools while that prompt still runs. The read binds to the Blocked task, and the end of
+/// the turn gives the asker exactly one outcome.
+#[test]
+fn a_request_read_after_the_turn_blocked_its_task_settles_once_at_the_turns_end() {
+    let f = Fixture::new();
+    let question = ask(&f);
+    f.apply(Operation::Block {
+        task: "pt".into(),
+        prompt: "pt".into(),
+        reason: "need the owner to choose".into(),
+    });
+    f.apply(Operation::MarkShown {
+        room: "room".into(),
+        agent: "peer".into(),
+        sequences: vec![question.sequence],
+        reader: Some(InboxReader {
+            task: "pt".into(),
+            prompt: "pt".into(),
+        }),
+    });
+    f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "peer".into(),
+        prompt: "pt".into(),
+        run: "peer-run".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 6,
+    });
+    let results = reply_results(&f, &question);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(
+        results[0].payload["public_answer"],
+        ReplyOutcome::no_answer("peer")
+    );
+}
