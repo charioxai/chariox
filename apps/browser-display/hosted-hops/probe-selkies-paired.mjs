@@ -315,10 +315,12 @@ try {
       if (!largeW) throw new Error(`C9 large reference width not settled (want=${viewportW})`);
       await page.waitForTimeout(500);
       const baseSurf = await surface().boundingBox();
-      const roi = clampPhysicalRoi({ x: baseSurf.x + 420, y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
+      const smallTargetW = viewportW > 1500 ? 1440 : Math.max(900, viewportW - 320);
+      const smallTargetH = viewportH > 960 ? 900 : Math.max(600, viewportH - 160);
+      const roi = clampPhysicalRoi({ x: baseSurf.x + Math.min(420, Math.round(smallTargetW * 0.35)), y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
       const c9LargeTarget = await captureTarget(roi, 'target-selkies-c9-large.png');
-      await page.setViewportSize({ width: 1440, height: 900 });
-      const smallW = await waitSettledSourceWidth(1440, largeW);
+      await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
+      const smallW = await waitSettledSourceWidth(smallTargetW, largeW);
       if (!smallW || Math.abs(largeW - smallW) <= 100) {
         throw new Error(`C9 distinct target sizes not confirmed (largeW=${largeW} smallW=${smallW})`);
       }
@@ -333,8 +335,8 @@ try {
       await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
         const small = i % 2 === 0;
-        const w = small ? 1440 : viewportW;
-        const h = small ? 900 : viewportH;
+        const w = small ? smallTargetW : viewportW;
+        const h = small ? smallTargetH : viewportH;
         const expectedStartW = small ? largeW : smallW;
         const expectedEndW = small ? smallW : largeW;
         let beforeW = null;
