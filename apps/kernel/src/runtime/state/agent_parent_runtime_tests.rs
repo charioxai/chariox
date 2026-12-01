@@ -103,6 +103,8 @@ async fn leased_tree_under(
     child_level: Level,
 ) -> LeasedTree {
     let mut config = crate::config::DaemonConfig::for_tests();
+    // As configured kernels run: a settled leased Stop records itself through the Room's tasks.
+    config.room_agent_tools = true;
     config.relay_url = Some(RELAY_URL.to_string());
     config.relay_token = Some("relay-token".to_string());
     let home_public_key = config.relay_public_key.clone();
@@ -1367,6 +1369,42 @@ async fn an_owners_stop_during_a_pending_move_keeps_the_agent_stopped() {
         state(),
         (true, false),
         "the owner's later Stop stands: the agent stays stopped and its message held"
+    );
+}
+
+/// Review P1 on #1855: the worker reports that the owner's first Stop settled while the move
+/// waits on the worker. That report is no second Stop: the move still takes the agent up and its
+/// held message runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settled_first_stop_during_a_pending_move_keeps_the_handover() {
+    let mut tree = leased_tree(Mode::Build, Level::Yolo).await;
+    let (high, low) = (tree.high.clone(), tree.low.clone());
+    let state = stop_with_held_message(&tree, &high);
+    let first = tree.spawn_placement(&high, Some(&low));
+    let waiting = tree.next_request().await;
+
+    let handing_over = tree
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&tree.room), Some(&high))
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("the stopped task");
+    assert!(handing_over.handing_over());
+    tree.runtime
+        .owned
+        .cancel_settled_remote_prompt_task(&tree.room, &high, &handing_over.prompt_id)
+        .expect("the settled Stop is recorded");
+
+    tree.answer(waiting).await;
+    tree.answer_worker(first).await;
+    assert_eq!(tree.parent_of(&high), Some(low.clone()));
+    assert_eq!(
+        state(),
+        (false, true),
+        "the move the worker applied takes the agent up: the held message runs"
     );
 }
 
