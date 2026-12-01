@@ -1157,26 +1157,27 @@ try {
       const smallTargetW = viewportW > 1500 ? 1440 : Math.max(900, viewportW - 320);
       const smallTargetH = viewportH > 960 ? 900 : Math.max(600, viewportH - 160);
       const roi = clampPhysicalRoi({ x: baseSurf.x + Math.min(420, Math.round(smallTargetW * 0.35)), y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
+      const maxAppliedCssW = Math.floor((Number(cfg.sourceWidth ?? viewportW * dpr)) / dpr);
+      const largeWantW = Math.min(Math.round(baseSurf.width), maxAppliedCssW);
       const largeRef = await captureSettledReference({
         readWidth: remoteMirrorWidth,
         capture: () => captureTarget(roi, 'target-chariox-c9-large.png'),
-        wantW: Math.round(baseSurf.width),
+        wantW: largeWantW,
         tolerancePx: 32,
-        allowCapped: true,
         sleep: sleepMs,
       });
-      if (!largeRef) throw new Error(`C9 large reference width not settled (want=${Math.round(baseSurf.width)})`);
+      if (!largeRef) throw new Error(`C9 large reference width not settled (want=${largeWantW})`);
       const { width: largeW, file: c9LargeTarget } = largeRef;
       await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
       await page.waitForTimeout(150);
       const smallSurf = await activeSurface().boundingBox();
+      const smallWantW = Math.min(Math.round(smallSurf.width), maxAppliedCssW);
       const smallRef = await captureSettledReference({
         readWidth: remoteMirrorWidth,
         capture: () => captureTarget(roi, 'target-chariox-c9-small.png'),
-        wantW: Math.round(smallSurf.width),
+        wantW: smallWantW,
         prevW: largeW,
         tolerancePx: 32,
-        allowCapped: true,
         sleep: sleepMs,
       });
       if (!smallRef || Math.abs(largeW - smallRef.width) <= 100) {

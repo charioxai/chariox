@@ -886,13 +886,14 @@ export class KernelBrowserHost {
   async open(url, tabId = `host-tab-${randomUUID()}`, { signal, downloadSession, background = false } = {}) {
     // A background Tab leaves the shown Tab, and the native claim on it, as they are.
     const closing = !background ? this.closeCompositors() : null;
-    if (!background) {
-      this.foreground.reset();
-      // Opening a foreground tab supersedes older native restore intent, letting open() take the fast path.
-      this.pendingActive = null;
-    }
+    if (!background) this.foreground.reset();
     await Promise.all([closing, this.createTab(url, tabId, { signal, downloadSession, background })]);
     const tab = this.tabs.get(tabId);
+    // Only after an admitted foreground open succeeds—and never while App recovery or rebinding is pending—
+    // supersede stale human-input pendingActive so open() can take the fast path.
+    if (!background && tab && !this.restoring && this.pendingActive && !(this.pendingActive.apps?.length) && !this.pendingActive.app_origin && !appRestoreOrigin(url)) {
+      this.pendingActive = null;
+    }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
     if (tab && frame?.frame?.loaderId && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
       tab.document_id = frame.frame.loaderId;

@@ -4028,14 +4028,23 @@ test('toolbar BrowserBack/BrowserForward succeed across distinct loaders without
   assert.deepEqual(navigatedEntries, [10, 20], 'refused history calls must not dispatch');
 }));
 
-test('foreground open clears stale pendingActive and takes the fast path without full reconcile', () => using(async ({ host }) => {
+test('foreground open clears stale pendingActive and takes the fast path without full reconcile while preserving App recovery and rejected opens', () => using(async ({ host }) => {
   const first = await host.request({ op: 'open', url: 'https://example.com/one' });
+  // Rejected foreground open must not cancel pending recovery state.
+  const recovery = { tab_id: null, app_origin: 'https://app.todo.invalid', apps: ['https://app.todo.invalid'], until: Date.now() + 30000 };
+  host.pendingActive = recovery;
+  await assert.rejects(host.request({ op: 'open', url: 'javascript:alert(1)' }));
+  assert.equal(host.pendingActive, recovery, 'failed open must leave pending recovery untouched');
+  // Valid foreground open while App recovery is pending must also keep recovery intact.
+  await host.request({ op: 'open', url: 'https://app.todo.invalid/' });
+  assert.equal(host.pendingActive, recovery, 'App rebind open must preserve pending recovery');
+  // Stale human-input pendingActive (no pending Apps or app_origin) is superseded after admitted foreground open succeeds.
   host.pendingActive = { tab_id: first.tab_id, app_origin: null, apps: [], until: Date.now() + 5000, known: new Set() };
   let reconciles = 0;
   const origReconcile = host.reconcile.bind(host);
   host.reconcile = async (...args) => { reconciles++; return origReconcile(...args); };
   const second = await host.request({ op: 'open', url: 'https://example.com/two' });
-  assert.equal(host.pendingActive, null, 'foreground open supersedes prior restore intent');
+  assert.equal(host.pendingActive, null, 'admitted foreground open supersedes stale non-recovery pendingActive');
   assert.equal(reconciles, 0, 'foreground open must take the fast path without full reconcile');
   assert.equal(second.active_tab_id, second.tab_id);
 }, { realCdp: true }));

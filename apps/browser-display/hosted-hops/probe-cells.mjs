@@ -249,8 +249,15 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
     if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     return null;
   };
-  const pageDisplaySubIds = new Set();
+  const pageDisplaySubs = new Map();
+  let latestPageSubId = null;
   const isPageDisplaySub = subId => Boolean(subId) && !subId.startsWith('kb-chrome:');
+  const ensurePageSub = subId => {
+    let rec = pageDisplaySubs.get(subId);
+    if (!rec) { rec = { relay: 0, direct: 0 }; pageDisplaySubs.set(subId, rec); }
+    latestPageSubId = subId;
+    return rec;
+  };
   const classifyText = (text, outbound = false) => {
     const kindMatch = text.match(/"kind"\s*:\s*"([^"]+)"/i);
     const kind = kindMatch ? kindMatch[1].toLowerCase() : null;
@@ -259,27 +266,31 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
       const scope = scopeMatch?.[1];
       if ((scope === 'kernel_browser_display' || scope === 'kernel_browser_display_resume') && subMatch && isPageDisplaySub(subMatch[1])) {
-        pageDisplaySubIds.add(subMatch[1]);
+        ensurePageSub(subMatch[1]);
       }
       // Registration control frames alone never satisfy delivered display pixel evidence.
       return null;
     }
     if (kind === 'client_unsubscribe') {
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
-      if (subMatch) pageDisplaySubIds.delete(subMatch[1]);
+      if (subMatch) {
+        pageDisplaySubs.delete(subMatch[1]);
+        if (latestPageSubId === subMatch[1]) latestPageSubId = [...pageDisplaySubs.keys()].at(-1) ?? null;
+      }
       return null;
     }
     if (kind === 'client_event' || kind === 'daemon_event') {
       if (outbound) return null;
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
-      return subMatch && pageDisplaySubIds.has(subMatch[1]) ? 'display' : null;
+      const subId = subMatch?.[1];
+      return subId && pageDisplaySubs.has(subId) ? { lane: 'display', subId } : null;
     }
     if (kind === 'client_request' || kind === 'client_response') {
       const m = text.match(/"request_id"\s*:\s*"([^"]+)"/);
       const reqId = m ? m[1] : '';
-      if (reqId.startsWith('local-auth:')) return 'auth';
+      if (reqId.startsWith('local-auth:')) return { lane: 'auth' };
       if (reqId.startsWith('kb-display-ctl:')) return null;
-      if (reqId.startsWith('kb-mirror:')) return 'mirror';
+      if (reqId.startsWith('kb-mirror:')) return { lane: 'mirror' };
       return null;
     }
     return null;
@@ -294,7 +305,8 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
       if (hlen >= 2 && 8 + hlen <= bytes.length) {
         try {
           const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + hlen)));
-          return pageDisplaySubIds.has(String(header?.subscription_id ?? '')) ? 'display' : null;
+          const subId = String(header?.subscription_id ?? '');
+          return pageDisplaySubs.has(subId) ? { lane: 'display', subId } : null;
         } catch {}
       }
       return null;
@@ -307,9 +319,9 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
         try {
           const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + hlen)));
           const reqId = String(header?.request_id ?? '');
-          if (reqId.startsWith('local-auth:')) return 'auth';
+          if (reqId.startsWith('local-auth:')) return { lane: 'auth' };
           if (reqId.startsWith('kb-display-ctl:')) return null;
-          if (reqId.startsWith('kb-mirror:')) return 'mirror';
+          if (reqId.startsWith('kb-mirror:')) return { lane: 'mirror' };
         } catch {}
       }
       return null;
@@ -359,15 +371,23 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
     for (const p of parts) { out.set(p, pos); pos += p.length; }
     return out;
   };
-  const bumpLane = (isRelay, isDirect, lane) => {
+  const bumpLane = (isRelay, isDirect, info) => {
+    const lane = typeof info === 'string' ? info : info?.lane;
+    const subId = typeof info === 'object' ? info?.subId : null;
     if (!lane) return;
     if (isRelay) {
       if (lane === 'auth') state.relayAuthFrames++;
       else if (lane === 'mirror') state.relayMirrorFrames++;
-      else if (lane === 'display') state.relayDisplayFrames++;
+      else if (lane === 'display') {
+        state.relayDisplayFrames++;
+        if (subId && pageDisplaySubs.has(subId)) pageDisplaySubs.get(subId).relay++;
+      }
     } else if (isDirect) {
       if (lane === 'mirror') state.directMirrorFrames++;
-      else if (lane === 'display') state.directDisplayFrames++;
+      else if (lane === 'display') {
+        state.directDisplayFrames++;
+        if (subId && pageDisplaySubs.has(subId)) pageDisplaySubs.get(subId).direct++;
+      }
     }
   };
   return {
@@ -437,7 +457,9 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
         bumpLane(false, true, lane);
       }
     },
-    snapshot(paintMode = null) {
+    snapshot(paintMode = null, { displaySubId = null } = {}) {
+      const subCounts = {};
+      for (const [id, c] of pageDisplaySubs) subCounts[id] = { relay: c.relay, direct: c.direct };
       return {
         relayWsDown: state.relayWsDown,
         relayWsUp: state.relayWsUp,
@@ -449,6 +471,8 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
         directWsUp: state.directWsUp,
         directMirrorFrames: state.directMirrorFrames,
         directDisplayFrames: state.directDisplayFrames,
+        pageDisplaySubs: subCounts,
+        activeDisplaySubId: displaySubId ?? latestPageSubId,
         rtcDown: state.rtcDownBytes,
         rtcUp: state.rtcUpBytes,
         rtcOpen: state.rtcOpenCount,
@@ -459,7 +483,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
   };
 }
 
-export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false } = {}) {
+export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false, displaySubId = null } = {}) {
   if (!before || !after) {
     return { route: 'missing', mirrorRoute: 'missing', displayRoute: 'missing' };
   }
@@ -467,12 +491,19 @@ export function buildCellCarrierRecord(before, after, { localOnly = false, mirro
   const relayWsUp = Math.max(0, Number(after.relayWsUp ?? 0) - Number(before.relayWsUp ?? 0));
   const relayAuthFrames = Math.max(0, Number(after.relayAuthFrames ?? 0) - Number(before.relayAuthFrames ?? 0));
   const relayMirrorFrames = Math.max(0, Number(after.relayMirrorFrames ?? after.relayDataFrames ?? 0) - Number(before.relayMirrorFrames ?? before.relayDataFrames ?? 0));
-  const relayDisplayFrames = Math.max(0, Number(after.relayDisplayFrames ?? 0) - Number(before.relayDisplayFrames ?? 0));
+  const targetSubId = displaySubId ?? after.activeDisplaySubId ?? null;
+  let relayDisplayFrames = Math.max(0, Number(after.relayDisplayFrames ?? 0) - Number(before.relayDisplayFrames ?? 0));
+  let directDisplayFrames = Math.max(0, Number(after.directDisplayFrames ?? 0) - Number(before.directDisplayFrames ?? 0));
+  if (targetSubId && after.pageDisplaySubs && typeof after.pageDisplaySubs === 'object') {
+    const afterSub = after.pageDisplaySubs[targetSubId] ?? { relay: 0, direct: 0 };
+    const beforeSub = before.pageDisplaySubs?.[targetSubId] ?? { relay: 0, direct: 0 };
+    relayDisplayFrames = Math.max(0, Number(afterSub.relay ?? 0) - Number(beforeSub.relay ?? 0));
+    directDisplayFrames = Math.max(0, Number(afterSub.direct ?? 0) - Number(beforeSub.direct ?? 0));
+  }
   const relayDataFrames = relayMirrorFrames + relayDisplayFrames;
   const directWsDown = Math.max(0, Number(after.directWsDown ?? 0) - Number(before.directWsDown ?? 0));
   const directWsUp = Math.max(0, Number(after.directWsUp ?? 0) - Number(before.directWsUp ?? 0));
   const directMirrorFrames = Math.max(0, Number(after.directMirrorFrames ?? 0) - Number(before.directMirrorFrames ?? 0));
-  const directDisplayFrames = Math.max(0, Number(after.directDisplayFrames ?? 0) - Number(before.directDisplayFrames ?? 0));
   const rtcDown = Math.max(0, Number(after.rtcDown ?? 0) - Number(before.rtcDown ?? 0));
   const rtcUp = Math.max(0, Number(after.rtcUp ?? 0) - Number(before.rtcUp ?? 0));
   const rtcCloseDelta = Math.max(0, Number(after.rtcCloseCount ?? 0) - Number(before.rtcCloseCount ?? 0));
@@ -523,7 +554,6 @@ export async function waitSettledWidth({
   wantW,
   prevW = null,
   tolerancePx = 160,
-  allowCapped = false,
   settleMs = 350,
   pollMs = 50,
   timeoutMs = 8000,
@@ -535,9 +565,8 @@ export async function waitSettledWidth({
   let stableSince = 0;
   while (now() < deadline) {
     const curW = await readWidth();
-    const withinWant = Number.isFinite(curW) && Math.abs(curW - wantW) <= tolerancePx;
-    const withinCapped = allowCapped && Number.isFinite(curW) && curW >= 400 && curW <= wantW + tolerancePx;
-    const matches = (withinWant || withinCapped)
+    const matches = Number.isFinite(curW)
+      && Math.abs(curW - wantW) <= tolerancePx
       && (prevW === null || Math.abs(curW - prevW) > 100);
     if (matches) {
       if (stableW === curW && now() - stableSince >= settleMs) return curW;
@@ -557,7 +586,6 @@ export async function captureSettledReference({
   wantW,
   prevW = null,
   tolerancePx = 160,
-  allowCapped = false,
   settleMs = 350,
   postWaitMs = 500,
   postConfirmMs = 150,
@@ -569,7 +597,7 @@ export async function captureSettledReference({
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
     const remaining = Math.max(pollMs, deadline - now());
-    const settledW = await waitSettledWidth({ readWidth, wantW, prevW, tolerancePx, allowCapped, settleMs, pollMs, timeoutMs: remaining, sleep, now });
+    const settledW = await waitSettledWidth({ readWidth, wantW, prevW, tolerancePx, settleMs, pollMs, timeoutMs: remaining, sleep, now });
     if (settledW === null) return null;
     if (postWaitMs > 0) await sleep(postWaitMs);
     const beforeCaptureW = await readWidth();
