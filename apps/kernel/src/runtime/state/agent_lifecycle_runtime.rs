@@ -1266,19 +1266,9 @@ impl KernelRuntimeState {
         } else if task.state != ExecutionState::Working {
             // The turn ended: every other finished task of its agent that waits on nothing
             // publishes now, not on a later sweep (row 816). A receipt turn can finish an older
-            // wait: that exact task publishes with this turn's answer, and all of them before
-            // this turn's child_finished lets its parent delete the agent.
-            let handled = if publishes_own {
-                self.owned
-                    .durable_state_store
-                    .agent_handled_source_events_for_turn(
-                        &task.room_id,
-                        &task.agent_id,
-                        &task.prompt_id,
-                    )?
-            } else {
-                Vec::new()
-            };
+            // wait: that exact task publishes with this turn's answer when this turn handled the
+            // wait's newest outcome, and all of them before this turn's child_finished lets its
+            // parent delete the agent.
             // A Room deleted while this turn ended leaves nothing of its agents to publish to.
             let session = self.owned.session_store.get_session(&task.room_id).ok();
             for retained in self
@@ -1289,19 +1279,13 @@ impl KernelRuntimeState {
                 .filter(|retained| retained.task_id != task.task_id)
             {
                 let answered_here = publishes_own
-                    && retained.goal.is_none()
-                    && retained.reason == ledger::RESOLVED_WAIT_REASON
+                    && super::agent_task_completion::resolved_by_receipts(&retained)
                     && !self.owned.agent_task_resources_unsettled(&retained)?
                     && self
                         .owned
                         .durable_state_store
-                        .agent_registrations(&retained.task_id)?
-                        .iter()
-                        .any(|registration| {
-                            handled
-                                .iter()
-                                .any(|event| event.reports_source(&registration.source_id))
-                        });
+                        .agent_task_outcome_turn(&retained)?
+                        .is_some_and(|prompt| prompt == task.prompt_id);
                 if !answered_here {
                     if let Some(session) = &session {
                         self.publish_finished_task(&retained, session).await?;

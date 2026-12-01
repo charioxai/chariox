@@ -107,39 +107,33 @@ impl KernelRuntimeState {
     }
 
     /// The answer a finished task publishes, the same whoever publishes it first. A wait that
-    /// receipt turns resolved takes the answer of the newest of them, the turn whose end closed
-    /// the wait, once that turn is done with nothing left running, as the end of that turn gives
-    /// it: the first recorded answer is kept, so the publisher, running between the turn's prompt
-    /// and its settlement, must not pick another. Any other task answers from its own history.
+    /// receipt turns resolved takes the answer of the turn that handled its newest outcome, the
+    /// turn whose end closed the wait, once that turn is done with nothing left running, as the
+    /// end of that turn gives it: the first recorded answer is kept, so the publisher, running
+    /// between the turn's prompt and its settlement, must not pick another. Any other task
+    /// answers from its own history.
     fn finished_task_answer(
         &self,
         task: &AgentTaskExecution,
     ) -> Result<Option<serde_json::Value>, DaemonError> {
-        if task.goal.is_none()
-            && task.reason == crate::durable_state::agent_lifecycle::RESOLVED_WAIT_REASON
-        {
-            let store = &self.owned.durable_state_store;
-            let sources: Vec<String> = store
-                .agent_registrations(&task.task_id)?
-                .into_iter()
-                .map(|registration| registration.source_id)
-                .collect();
-            let prompts: Vec<String> = store
-                .agent_handled_events_reporting(&task.room_id, &task.agent_id, &sources)?
-                .into_iter()
-                .flat_map(|event| [event.prompt_id, event.target_prompt_id])
-                .flatten()
-                .collect();
-            if let Some(receipt_turn) = store
-                .agent_newest_turn_task(&task.room_id, &task.agent_id, &prompts)?
-                .filter(|turn| turn.task_id != task.task_id && turn.state == ExecutionState::Done)
-            {
-                if !self.owned.agent_task_resources_unsettled(&receipt_turn)? {
-                    return self.owned.public_agent_task_answer(&receipt_turn);
-                }
+        let store = &self.owned.durable_state_store;
+        let outcome_turn = if resolved_by_receipts(task) {
+            store.agent_task_outcome_turn(task)?
+        } else {
+            None
+        };
+        let receipt_turn = match outcome_turn {
+            Some(prompt) => store
+                .agent_turn_task(&task.room_id, &task.agent_id, &prompt)?
+                .filter(|turn| turn.task_id != task.task_id && turn.state == ExecutionState::Done),
+            None => None,
+        };
+        match receipt_turn {
+            Some(turn) if !self.owned.agent_task_resources_unsettled(&turn)? => {
+                self.owned.public_agent_task_answer(&turn)
             }
+            _ => self.owned.public_agent_task_answer(task),
         }
-        self.owned.public_agent_task_answer(task)
     }
 
     pub(super) async fn publish_agent_task_completion(
@@ -227,4 +221,10 @@ fn finished_task_retained(task: Option<&str>, error: &DaemonError) {
         serde_json::json!({"task_id": task,
             "error": crate::secret_redaction::redact_secrets(&error.to_string())}),
     );
+}
+
+/// A task that finished because every source it waited on ended and each outcome was handled.
+pub(super) fn resolved_by_receipts(task: &AgentTaskExecution) -> bool {
+    task.goal.is_none()
+        && task.reason == crate::durable_state::agent_lifecycle::RESOLVED_WAIT_REASON
 }
