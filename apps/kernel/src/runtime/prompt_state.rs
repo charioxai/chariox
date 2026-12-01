@@ -430,7 +430,7 @@ impl PromptStateOwner {
                     None,
                     None,
                 );
-                settled.set_durable_delivery_failure_pending(false);
+                settled.clear_durable_delivery_failure();
                 settled.set_durable_delivery_reconciliation_pending(false);
                 if settled.status() == PromptStatus::Cancelling {
                     // The worker proved that no provider turn needs to be cancelled.
@@ -561,7 +561,11 @@ impl PromptStateOwner {
             state.sudo_process_cutoff = None;
         }
         active.set_status(next_status);
-        active.set_durable_delivery_failure_pending(next_status == PromptStatus::Cancelling);
+        if next_status == PromptStatus::Cancelling {
+            active.mark_durable_delivery_failure(expected_status == PromptStatus::Cancelling);
+        } else {
+            active.clear_durable_delivery_failure();
+        }
         Some(active.clone())
     }
 
@@ -598,7 +602,7 @@ impl PromptStateOwner {
             Some(provider_run_id.to_string()),
             Some(current_provider_session_id.to_string()),
         );
-        active.set_durable_delivery_failure_pending(false);
+        active.clear_durable_delivery_failure();
         Some((previous, active.clone()))
     }
 

@@ -534,7 +534,6 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(FailedPromptResumePreparation::Superseded);
         };
-        let cancelled_first = active_prompt.status() == crate::session::PromptStatus::Cancelling;
         let Some(stale_provider_session_id) = active_prompt
             .durable_delivery_provider_session_id()
             .map(str::to_string)
@@ -547,22 +546,23 @@ impl KernelRuntimeOwnedState {
                 ),
             });
         };
-        if self
-            .compare_and_mark_active_prompt_delivery_failure(
-                session_id,
-                agent_id,
-                prompt_id,
-                provider_run.id(),
-                &stale_provider_session_id,
-                (
-                    active_prompt.status(),
-                    crate::session::PromptStatus::Cancelling,
-                ),
-            )?
-            .is_none()
-        {
+        let Some(marked) = self.compare_and_mark_active_prompt_delivery_failure(
+            session_id,
+            agent_id,
+            prompt_id,
+            provider_run.id(),
+            &stale_provider_session_id,
+            (
+                active_prompt.status(),
+                crate::session::PromptStatus::Cancelling,
+            ),
+        )?
+        else {
             return Ok(FailedPromptResumePreparation::Superseded);
-        }
+        };
+        // The first mark decided whether the owner's cancellation came first; a retry after a
+        // failed resume-state write finds the turn cancelling by that mark, not by the owner.
+        let cancelled_first = marked.durable_delivery_failure_owner_cancelled();
         let cleared = self
             .agent_store
             .clear_provider_resume_state_durably_if_matches(

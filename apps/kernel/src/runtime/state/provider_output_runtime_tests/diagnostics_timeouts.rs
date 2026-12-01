@@ -1058,6 +1058,99 @@ async fn structured_submit_resume_failure_clears_agent_and_session_state() {
     );
 }
 
+/// Review P2 on #1849: Codex refuses the gone thread and the first write that clears it fails.
+/// The retried settlement finds the turn cancelling by the refusal's own mark, not by the owner,
+/// so nobody cancelled and the turn still ends failed.
+#[tokio::test]
+async fn a_resume_refusal_retried_after_a_failed_clear_still_ends_the_turn_failed() {
+    let StaleCodexDispatch {
+        runtime,
+        session_id,
+        agent_id,
+        run_id,
+        prompt_id,
+        _worktree,
+    } = stale_codex_dispatch("diagnostics-refusal-retry").await;
+    runtime
+        .owned
+        .provider_store
+        .push_finished_structured_prompt_submit_for_test(
+            session_id.clone(),
+            run_id.clone(),
+            agent_id.clone(),
+            prompt_id.clone(),
+            Err(crate::error::DaemonError::ProviderRefusal {
+                message: "no rollout found for thread id stale-thread".to_string(),
+            }),
+        );
+    let connection = rusqlite::Connection::open(runtime.owned.durable_state_store.path())
+        .expect("durable database should open for failure injection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_resume_clear_append
+             BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = 'agent.runtime_profile_updated'
+             BEGIN
+               SELECT RAISE(FAIL, 'injected provider resume clear persistence failure');
+             END;",
+        )
+        .expect("resume clear failure trigger should install");
+    runtime.owned.reap_structured_prompt_jobs();
+    let marked = runtime
+        .owned
+        .session_snapshot(&session_id)
+        .unwrap()
+        .active_prompt_for_agent(&agent_id)
+        .cloned()
+        .expect("the failed clear keeps the turn for a retry");
+    assert_eq!(marked.status(), crate::session::PromptStatus::Cancelling);
+    assert!(marked.durable_delivery_failure_pending());
+
+    connection
+        .execute_batch("DROP TRIGGER fail_resume_clear_append;")
+        .expect("resume clear failure trigger should be removed");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            runtime.owned.reap_structured_prompt_jobs();
+            if runtime
+                .owned
+                .session_snapshot(&session_id)
+                .unwrap()
+                .active_prompt_for_agent(&agent_id)
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the retried settlement ends the turn");
+    let settlement = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = runtime
+                .owned
+                .operational_history_store
+                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+                .unwrap()
+            {
+                break event;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn's settlement is recorded");
+    assert_eq!(
+        settlement
+            .metadata
+            .get(crate::history::PROMPT_SETTLEMENT_STATUS_METADATA_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+        "nobody cancelled, so the refusal ends the turn: {settlement:?}"
+    );
+}
+
 /// The owner's cancellation reaches the prompt while its deferred `thread/resume` is in flight, and
 /// Codex then refuses the gone thread: the cancellation owns the turn's end, and the thread is retired.
 #[tokio::test]
