@@ -562,7 +562,7 @@ test("provider login and reauth pass a --method enrollment selection to the kern
     }],
     logoutProvider: async () => ({
       kind: "logged_out",
-      result: { provider: "codex", account_profile: "opaque-secondary-id" },
+      result: { provider: "codex", account_profile: "opaque-secondary-id", local_only: false },
     }),
     startProviderLogin: async (provider, accountProfile, method) => {
       starts.push({
@@ -798,7 +798,7 @@ test("MP-08/MP-10/MP-11 Claude reauth opens OAuth without logging out", async ()
   const calls: string[] = []
   await handleProviderSlashCommand({
     currentProviderId: () => "claude", flashFooter: () => {}, appendNotice: () => {},
-    logoutProvider: async () => { calls.push("logout"); return {kind: "logged_out", result: {provider: "claude", account_profile: "default"}} },
+    logoutProvider: async () => { calls.push("logout"); return {kind: "logged_out", result: {provider: "claude", account_profile: "default", local_only: false}} },
     startProviderLogin: async () => { calls.push("legacy"); return {provider: "claude", account_profile: "default", login_kind: "terminal", login_id: "legacy", auth_url: null, verification_url: null, user_code: null} },
     runProviderSetupToken: async (profile, replace) => { calls.push(`oauth:${profile}:${replace}`); return {provider: "claude", account_profile: profile, login_kind: "terminal_setup_token", login_id: "login-1", auth_url: null, verification_url: null, user_code: null} },
   }, {kind: "provider", raw: "/provider reauth claude", value: "reauth claude"})
@@ -1005,7 +1005,7 @@ test("a pending login copy cannot select or announce success after its connectio
 
 test("logout of a shared login says it only removed this machine's copy and --everywhere is explicit", async () => {
   const notices: string[] = []
-  const requests: Array<{ provider: string; accountProfile?: string; endEverywhere?: boolean }> = []
+  const requests: Array<{ provider: string; accountProfile: string | undefined; endEverywhere: boolean | undefined }> = []
   const deps: ProviderCommandHandlerDeps = {
     currentProviderId: () => "codex",
     flashFooter: () => {},
@@ -1019,14 +1019,14 @@ test("logout of a shared login says it only removed this machine's copy and --ev
       requests.push({ provider, accountProfile, endEverywhere })
       return {
         kind: "logged_out",
-        result: { provider, account_profile: "opaque-copy-id", ...(endEverywhere ? {} : { local_only: true }) },
+        result: { provider, account_profile: "opaque-copy-id", local_only: !endEverywhere },
       }
     },
   }
   await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider logout codex copy", value: "logout codex copy" })
-  assert.match(notices[0], /logged out on this machine only; other machines keep their copy/)
+  assert.match(notices[0] ?? "", /logged out on this machine only; other machines keep their copy/)
   await handleProviderSlashCommand(deps, { kind: "provider", raw: "/provider logout codex copy --everywhere", value: "logout codex copy --everywhere" })
-  assert.doesNotMatch(notices[1], /this machine only/)
+  assert.doesNotMatch(notices[1] ?? "", /this machine only/)
   assert.deepEqual(requests, [
     { provider: "codex", accountProfile: "opaque-copy-id", endEverywhere: false },
     { provider: "codex", accountProfile: "opaque-copy-id", endEverywhere: true },
