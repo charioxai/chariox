@@ -67,11 +67,11 @@ test("MP-07 explicit upgrade is atomic, verifies original pins and rolls back fa
   const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
   const before = await readFile(join(h.root, "install.json")), state = join(h.home, ".chariox/dev/machines/local/sentinel"); await writeFile(state, "private state stays")
   let readyCalls = 0
-  const upgrade = { ...h.options, version: next.version, action: "upgrade", kernelCommand: async () => { if (++readyCalls === 1) return { connected: true }; throw new Error("relay unavailable") } }
+  const upgrade = { ...h.options, version: next.version, action: "upgrade", kernelCommand: async () => { if (++readyCalls === 1) return { connected: true, appTabCutoverBarrier: true }; throw new Error("relay unavailable") } }
   await assert.rejects(installLocal(upgrade), /relay unavailable/)
   assert.deepEqual(await readFile(join(h.root, "install.json")), before)
   assert.equal(await readlink(join(h.root, "current")), `releases/${h.f.digest.slice(7)}`)
-  assert.equal((await installLocal({ ...upgrade, kernelCommand: async () => ({ connected: true }) })).status, "upgraded")
+  assert.equal((await installLocal({ ...upgrade, kernelCommand: async () => ({ connected: true, appTabCutoverBarrier: true }) })).status, "upgraded")
   assert.equal(await readlink(join(h.root, "current")), `releases/${next.digest.slice(7)}`)
   assert.equal(await readFile(state, "utf8"), "private state stays")
 })
@@ -102,7 +102,7 @@ for (const cached of [false, true]) {
         kernelCommand: async () => {
           await held(++readiness === 1)
           if (rollback && readiness === 2) throw new Error("synthetic readiness failure")
-          return { connected: true, kernelId: "kernel", machineId: "machine", userId: "owner", publicKeyThumbprint: "pin" }
+          return { connected: true, appTabCutoverBarrier: true, kernelId: "kernel", machineId: "machine", userId: "owner", publicKeyThumbprint: "pin" }
         },
         serviceManager: async args => {
           if (args[0] === "disable" && ++stops === 2) await held() // Rollback also owns the lock until service restoration completes.
@@ -175,7 +175,7 @@ test("MP-07 interrupted activation rolls back its signed journal before repair a
   const root = join(h.dir, "interrupted"); await mkdir(root); const next = await setupFixture(root, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
   // Retain a verified target from a failed upgrade, then reproduce the post-activation/pre-marker seam.
   let attempts = 0
-  await assert.rejects(installLocal({ ...h.options, version: next.version, action: "upgrade", kernelCommand: async () => { if (++attempts === 1) return { connected: true }; throw new Error("interrupted readiness") } }))
+  await assert.rejects(installLocal({ ...h.options, version: next.version, action: "upgrade", kernelCommand: async () => { if (++attempts === 1) return { connected: true, appTabCutoverBarrier: true }; throw new Error("interrupted readiness") } }))
   await rm(join(h.root, "current")); await symlink(`releases/${next.digest.slice(7)}`, join(h.root, "current"))
   await writeFile(join(h.root, "upgrade.json"), JSON.stringify({ previous, target: next.digest }), { mode: 0o600 })
   assert.equal((await installLocal({ ...h.options, action: "repair" })).releaseDigest, previous.releaseDigest)
@@ -384,4 +384,115 @@ test("Setup's completion text names the full CLI path, the PATH step and the fir
   assert.match(text, /add \/home\/ada\/\.local\/bin to PATH/)
   assert.match(text, /`chariox guide`, then `chariox access request --no-wait`/)
   assert.match(cliCompletionText("/home/ada", "md"), /^Chariox CLI: \/home\/ada\/\.local\/bin\/chariox-md$/m)
+})
+
+test("L17 upgrade unconditionally refuses running unattested pre-L17 hosts and allows explicit offline upgrade only once stopped", async t => {
+  const h = await harness(t); await installLocal(h.options)
+  const nextDir = join(h.dir, "next"); await mkdir(nextDir)
+  const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
+  const before = await readFile(join(h.root, "install.json"))
+
+  // Pre-L17 host without appTabCutoverBarrier is refused unconditionally (even if Tab inventory were empty)
+  // BEFORE stopping the service or creating upgrade.json.
+  for (const preL17Identity of [{ connected: true }, { connected: true, appTabCutoverBarrier: false }]) {
+    h.calls.length = 0
+    let barrierCalled = false
+    await assert.rejects(
+      installLocal({
+        ...h.options,
+        version: next.version,
+        action: "upgrade",
+        kernelCommand: async () => preL17Identity,
+        cutoverBarrier: {
+          begin: async () => { barrierCalled = true },
+          verify: async () => ({ ready: true, blockers: [] }),
+          abort: async () => {},
+        },
+      }),
+      /unattested pre-L17 host.*App Tab cutover barrier/i,
+    )
+    assert.equal(barrierCalled, false, "unattested pre-L17 host must be refused before invoking any barrier")
+    assert.equal(h.calls.some(args => args[0] === "disable"), false, "running pre-L17 host must never be stopped")
+    assert.deepEqual(await readFile(join(h.root, "install.json")), before)
+    await assert.rejects(lstat(join(h.root, "upgrade.json")), { code: "ENOENT" })
+  }
+
+  // Explicit offline upgrade refuses if the service is still active.
+  const unitPath = join(h.home, ".config/systemd/user/chariox-machine-local.service")
+  await assert.rejects(
+    installLocal({
+      ...h.options,
+      version: next.version,
+      action: "upgrade",
+      offlineUpgrade: true,
+      serviceManager: async args => {
+        h.calls.push(args)
+        return `LoadState=loaded\nFragmentPath=${unitPath}\nDropInPaths=\nActiveState=active\nUnitFileState=enabled\n`
+      },
+      kernelCommand: async () => ({ connected: true, appTabCutoverBarrier: true }),
+    }),
+    /offline upgrade requires the existing kernel service to be stopped/i,
+  )
+
+  // Explicit offline upgrade succeeds once the service is stopped (ActiveState=inactive).
+  h.calls.length = 0
+  const upgraded = await installLocal({
+    ...h.options,
+    version: next.version,
+    action: "upgrade",
+    offlineUpgrade: true,
+    serviceManager: async args => {
+      h.calls.push(args)
+      return `LoadState=loaded\nFragmentPath=${unitPath}\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\n`
+    },
+    kernelCommand: async () => ({ connected: true, appTabCutoverBarrier: true }),
+  })
+  assert.equal(upgraded.status, "upgraded")
+  assert.equal(await readlink(join(h.root, "current")), `releases/${next.digest.slice(7)}`)
+})
+
+test("L17 attested upgrade runs cutover barrier before stopping host, aborts cleanly on hold, and holds fence through activation", async t => {
+  const h = await harness(t); await installLocal(h.options)
+  const nextDir = join(h.dir, "next"); await mkdir(nextDir)
+  const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
+
+  // Case 1: barrier holds (dirty draft) -> aborts barrier cleanly and NEVER stops the host.
+  const events = []
+  h.calls.length = 0
+  await assert.rejects(
+    installLocal({
+      ...h.options,
+      version: next.version,
+      action: "upgrade",
+      kernelCommand: async () => ({ connected: true, appTabCutoverBarrier: true }),
+      cutoverBarrier: {
+        begin: async () => { events.push("begin") },
+        verify: async () => { events.push("verify"); return { ready: false, blockers: [{ kind: "dirty_tab", message: "dirty sheet" }] } },
+        abort: async () => { events.push("abort") },
+      },
+    }),
+    /cutover barrier held upgrade.*dirty sheet/i,
+  )
+  assert.deepEqual(events, ["begin", "verify", "abort"])
+  assert.equal(h.calls.some(args => args[0] === "disable"), false, "held cutover must never stop the host")
+
+  // Case 2: barrier verifies clean -> host is stopped while admission fence stays continuously held (no abort).
+  events.length = 0
+  const result = await installLocal({
+    ...h.options,
+    version: next.version,
+    action: "upgrade",
+    kernelCommand: async () => ({ connected: true, appTabCutoverBarrier: true }),
+    serviceManager: async args => {
+      if (args[0] === "disable") events.push("disable")
+      return h.options.serviceManager(args)
+    },
+    cutoverBarrier: {
+      begin: async () => { events.push("begin") },
+      verify: async () => { events.push("verify"); return { ready: true, blockers: [] } },
+      abort: async () => { events.push("abort") },
+    },
+  })
+  assert.equal(result.status, "upgraded")
+  assert.deepEqual(events, ["begin", "verify", "disable"])
 })

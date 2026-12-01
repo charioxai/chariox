@@ -305,17 +305,22 @@ fn require_home_folder(root: Option<&str>) -> Result<(), DaemonError> {
         }),
     }
 }
+fn ready_identity(config: &DaemonConfig) -> Result<Value, DaemonError> {
+    let mut identity = public_identity(config)?;
+    identity["connected"] = json!(true);
+    identity["appTabCutoverBarrier"] = json!(true);
+    Ok(identity)
+}
 pub async fn wait_ready() -> Result<(), DaemonError> {
     require_explicit_root()?;
     let config = DaemonConfig::load_from_env()?;
-    let mut identity = public_identity(&config)?;
+    let identity = ready_identity(&config)?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
         if tokio::time::timeout(std::time::Duration::from_secs(3), ready_once(&config))
             .await
             .is_ok_and(|r| r.is_ok())
         {
-            identity["connected"] = json!(true);
             println!("{identity}");
             return Ok(());
         }
@@ -384,6 +389,38 @@ mod tests {
         }
         assert!(admit_api_url("https://cloud.example").is_ok());
         assert!(admit_api_url("http://127.0.0.1:1234").is_ok());
+    }
+
+    #[test]
+    fn ready_identity_attests_l17_app_tab_cutover_barrier() {
+        let mut config = DaemonConfig::for_tests();
+        let thumbprint =
+            crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example".into(),
+            email: "owner@example.com".into(),
+            account_id: "acct-1".into(),
+            user_id: "owner-1".into(),
+            account_slug: "owner".into(),
+            realm_id: "realm-1".into(),
+            relay_url: "wss://relay.example".into(),
+            issuer_id: "issuer-1".into(),
+            client_id: None,
+            client_alias: None,
+            machine_id: Some(config.host_machine_id.clone()),
+            machine_credential: None,
+            kernel_id: Some(config.daemon_id.clone()),
+            kernel_credential: Some("test-kernel-cred".into()),
+            kernel_unlinked: false,
+            kernel_removal_pending: false,
+            kernel_public_key_thumbprint: Some(thumbprint),
+            cloud_session_token: None,
+            cloud_session_expires_at_ms: None,
+            token_expires_at_ms: None,
+        });
+        let identity = ready_identity(&config).expect("ready identity must build");
+        assert_eq!(identity["connected"], json!(true));
+        assert_eq!(identity["appTabCutoverBarrier"], json!(true));
     }
 }
 

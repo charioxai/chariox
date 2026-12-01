@@ -14,8 +14,9 @@ const here = dirname(fileURLToPath(import.meta.url))
 const digestOf = bytes => `sha256:${createHash("sha256").update(bytes).digest("hex")}`
 const fail = message => { throw new Error(message) }
 export function validateRequest(r) {
-  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).some(k => !["action", "installId", "port", "releaseDigest"].includes(k))) fail("invalid install request")
+  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).some(k => !["action", "installId", "port", "releaseDigest", "offlineUpgrade"].includes(k))) fail("invalid install request")
   if (!["install", "start", "stop", "remove", "upgrade", "repair", "inspect", "preflight"].includes(r.action)) fail("invalid install action")
+  if (r.offlineUpgrade !== undefined && (typeof r.offlineUpgrade !== "boolean" || r.action !== "upgrade")) fail("offlineUpgrade must be a boolean for upgrade requests")
   if (!/^[a-z][a-z0-9-]{0,47}$/.test(r.installId ?? "")) fail("install ID must be 1-48 lowercase letters, digits or hyphens")
   if (!Number.isInteger(r.port) || r.port < 1024 || r.port > 65534 || [43117, 43118, 43119, 43120].includes(r.port)) fail("choose a distinct unprivileged loopback port, other than the ordinary 43118 default")
   if (!/^sha256:[a-f0-9]{64}$/.test(r.releaseDigest ?? "")) fail("a pinned signed release digest is required")
@@ -218,7 +219,7 @@ async function preflightMachine(r, home, stage, serviceManager) {
   return prior
 }
 // serviceManager is a test seam, never supplied by serialized requests or environment flags.
-export async function runMachine(r, { home = process.env.HOME, stage = here, enrollment, enrollKernel, kernelCommand, releaseAdapter, serviceDefinition, prepareServiceEnvironment, servicePersistence = ensureSystemdUserPersistence, agentConfinement = ensureBubblewrap, serviceManager = (args, capture) => command("systemctl", ["--user", ...args], capture) } = {}) {
+export async function runMachine(r, { home = process.env.HOME, stage = here, enrollment, enrollKernel, kernelCommand, cutoverBarrier, releaseAdapter, serviceDefinition, prepareServiceEnvironment, servicePersistence = ensureSystemdUserPersistence, agentConfinement = ensureBubblewrap, serviceManager = (args, capture) => command("systemctl", ["--user", ...args], capture) } = {}) {
   validateRequest(r)
   const verify = releaseAdapter?.verify ?? verifyImage
   const kernelPath = releaseAdapter?.kernelPath ?? "usr/local/bin/chariox-kernel"
@@ -352,7 +353,7 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
     if (!/^\d+$/.test(protocol) || Number(protocol) < 479) fail("chosen release requires owner-managed bootstrap protocol 479 or newer")
     const manifest = JSON.parse(await readFile(join(image, manifestPath)))
     // Keep staging and the exclusive install lock through activation or rollback.
-    if (marker) return await upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env: kernelEnvironment(home, stateRelative, r), service })
+    if (marker) return await upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env: kernelEnvironment(home, stateRelative, r), service, cutoverBarrier })
     const unit = renderUnit(await prepareServiceEnvironment?.())
     const state = await tree(home, stateRelative)
     if (!oldState) await writeFile(join(state, "machine-install-owner.json"), JSON.stringify({ format: FORMAT, installId: r.installId, port: r.port, service }), { flag: "wx", mode: 0o600 })

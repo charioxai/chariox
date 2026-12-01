@@ -36,10 +36,37 @@ export async function recoverUpgrade({ root, markerPath, marker, r, service, sta
       }
   return marker
 }
-export async function upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env, service }) {
+async function assertServiceStopped(serviceManager, service) {
+  const output = await serviceManager(["show", "--property=LoadState,ActiveState", service], true)
+  const fields = Object.fromEntries(String(output ?? "").split("\n").map(line => line.split("=", 2)))
+  const stopped = fields.LoadState === "not-found" || ["inactive", "failed"].includes(fields.ActiveState)
+  if (!stopped) {
+    fail("offline upgrade requires the existing kernel service to be stopped first; save and close open Apps, stop the service, then retry")
+  }
+}
+
+export async function upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env, service, cutoverBarrier }) {
       const invoke = kernelCommand ?? (async args => JSON.parse(await command(join(root, "current", kernelPath), args, true, undefined, env)))
-      const previousIdentity = await invoke(["--owner-managed-ready"])
-      if (!previousIdentity?.connected) fail("current kernel must be ready before upgrade")
+      const offline = r.offlineUpgrade === true
+      let previousIdentity = null
+      if (offline) {
+        await assertServiceStopped(serviceManager, service)
+      } else {
+        previousIdentity = await invoke(["--owner-managed-ready"])
+        if (!previousIdentity?.connected) fail("current kernel must be ready before upgrade")
+        if (previousIdentity.appTabCutoverBarrier !== true) {
+          fail("cannot run automatic in-place upgrade from an unattested pre-L17 host without the App Tab cutover barrier (admission fencing, edit fencing, and background-Tab idle protection); save and close open Apps, then perform an explicit offline upgrade or clean stop and re-provision onto L17")
+        }
+        if (cutoverBarrier) {
+          await cutoverBarrier.begin()
+          const verification = await cutoverBarrier.verify()
+          if (!verification?.ready) {
+            await cutoverBarrier.abort().catch(() => {})
+            const summary = (verification?.blockers ?? []).map(b => b.message ?? b.kind).filter(Boolean).join("; ")
+            fail(`App Tab cutover barrier held upgrade before stopping the host${summary ? `: ${summary}` : ""}`)
+          }
+        }
+      }
       const journalPath = join(root, "upgrade.json")
       const destination = join(root, "releases", r.releaseDigest.slice(7))
       if (await metadata(destination)) await verify(destination, r.releaseDigest, root, stage)
@@ -52,7 +79,7 @@ export async function upgradeRelease({ root, markerPath, marker, r, image, manif
         await serviceManager(["enable", "--now", service])
         // Upgrade/repair never re-enroll or replace mutable identity/state.
         const ready = await invoke(["--owner-managed-ready"])
-        if (!ready?.connected || ["kernelId", "machineId", "userId", "publicKeyThumbprint"].some(key => ready[key] !== previousIdentity[key])) fail("upgraded kernel did not become relay-ready")
+        if (!ready?.connected || (previousIdentity && ["kernelId", "machineId", "userId", "publicKeyThumbprint"].some(key => ready[key] !== previousIdentity[key]))) fail("upgraded kernel did not become relay-ready")
         await replaceMarker(markerPath, { ...previous, releaseDigest: r.releaseDigest, sourceCommit: manifest.sourceCommit, sourceTree: manifest.sourceTree })
         await rm(journalPath)
         return { installId: r.installId, status: "upgraded", releaseDigest: r.releaseDigest }
@@ -60,8 +87,9 @@ export async function upgradeRelease({ root, markerPath, marker, r, image, manif
         await serviceManager(["disable", "--now", service])
         await activate(root, previous.releaseDigest)
         await replaceMarker(markerPath, previous)
-        await serviceManager(["enable", "--now", service])
+        if (!offline) await serviceManager(["enable", "--now", service])
         await rm(journalPath)
+        if (!offline && cutoverBarrier) await cutoverBarrier.abort().catch(() => {})
         throw error
       }
 

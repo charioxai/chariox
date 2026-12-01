@@ -285,6 +285,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controlle
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-dialogs.mjs /opt/chariox-slice/browser-controller-dialogs.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-compatibility.mjs /opt/chariox-slice/browser-controller-compatibility.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-apps.mjs /opt/chariox-slice/browser-controller-apps.mjs
+COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-app-cutover.mjs /opt/chariox-slice/browser-controller-app-cutover.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-app-idle.mjs /opt/chariox-slice/browser-controller-app-idle.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-controller-bar.mjs /opt/chariox-slice/browser-controller-bar.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-app-restore.mjs /opt/chariox-slice/browser-app-restore.mjs
@@ -365,6 +366,7 @@ RUN chmod +x /opt/chariox-slice/browser-cdp.mjs \
     /opt/chariox-slice/browser-controller-dialogs.mjs \
     /opt/chariox-slice/browser-controller-compatibility.mjs \
     /opt/chariox-slice/browser-controller-apps.mjs \
+    /opt/chariox-slice/browser-controller-app-cutover.mjs \
     /opt/chariox-slice/browser-controller-app-idle.mjs \
     /opt/chariox-slice/browser-controller-bar.mjs \
     /opt/chariox-slice/browser-controller-events.mjs \

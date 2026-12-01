@@ -152,9 +152,9 @@ export async function installLocal(options) {
       const marker = JSON.parse(await regular(join(root, "install.json")))
       digest = marker.releaseDigest
     } else digest = await prepareRelease({ stage, version, platform, releaseBase, publicKeyHex })
-    const request = { action: action === "start" ? "repair" : action, installId, port, releaseDigest: digest }
+    const request = { action: action === "start" ? "repair" : action, installId, port, releaseDigest: digest, ...(action === "upgrade" && options.offlineUpgrade === true ? { offlineUpgrade: true } : {}) }
     const adapter = bundleAdapter({ version, platform, extractorSource })
-    const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), ...(servicePersistence ? { servicePersistence } : {}), ...(agentConfinement ? { agentConfinement } : {}), ...(kernelCommand ? { kernelCommand } : {}) }
+    const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), ...(servicePersistence ? { servicePersistence } : {}), ...(agentConfinement ? { agentConfinement } : {}), ...(kernelCommand ? { kernelCommand } : {}), ...(options.cutoverBarrier ? { cutoverBarrier: options.cutoverBarrier } : {}) }
     if (platform === "linux-x64" && options.providerArtifacts && action === "install") {
       deps.prepareServiceEnvironment = () => prepareProviders({
         home, artifacts: options.providerArtifacts, env: options.providerEnv ?? process.env, systemBins: options.providerSystemBins, notice,

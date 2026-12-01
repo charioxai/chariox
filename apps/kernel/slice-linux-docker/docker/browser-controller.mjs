@@ -177,6 +177,10 @@ async function handleBrowserControllerRequestInner(
       if (request.method === "browser.app.reload") return successResponse(request.id, await apps.reload(request.params));
       if (request.method === "browser.app.layout") return successResponse(request.id, await apps.layout(request.params));
       if (request.method === "browser.app.agent") return successResponse(request.id, await apps.agent(request.params));
+      if (request.method === "browser.app.cutover.begin") return successResponse(request.id, await apps.beginCutover(request.params));
+      if (request.method === "browser.app.cutover.resolve") return successResponse(request.id, await apps.resolveCutoverItem(request.params));
+      if (request.method === "browser.app.cutover.verify") return successResponse(request.id, await apps.verifyCutover(request.params));
+      if (request.method === "browser.app.cutover.abort") return successResponse(request.id, await apps.abortCutover(request.params));
     }
     if (request.method === "browser.events.poll") {
       return successResponse(

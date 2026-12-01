@@ -455,6 +455,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/browser-controller-actions.mjs"),
     ),
     (
+        "browser-controller-app-cutover.mjs",
+        include_bytes!("../../slice-linux-docker/docker/browser-controller-app-cutover.mjs"),
+    ),
+    (
         "browser-controller-app-idle.mjs",
         include_bytes!("../../slice-linux-docker/docker/browser-controller-app-idle.mjs"),
     ),

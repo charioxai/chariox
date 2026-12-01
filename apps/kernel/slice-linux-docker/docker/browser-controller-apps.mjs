@@ -13,6 +13,7 @@ import { createConfirmationViews } from "./browser-app-confirmation-views.mjs";
 // an answer for it is never delivered to the next one.
 import { BrowserControllerError } from "./browser-controller-cdp.mjs";
 import { appViewIdleMs, retireIdleAppTabs } from "./browser-controller-app-idle.mjs";
+import { AppCutoverBarrier } from "./browser-controller-app-cutover.mjs";
 import { placeholderOrigin } from "./browser-app-restore.mjs";
 
 // Each installation is a separate registrable domain. A shared parent such as
@@ -116,6 +117,53 @@ const BRIDGE_SOURCE = `(() => {
     }),
   }) });
   (${installAppDrafts.toString()})();
+  // Predecessor App Tab cutover barrier: page-side read-only edit fence and
+  // atomic outgoing draft capture before Page.navigate / Page.reload / cutover.
+  let cutoverFenced = false;
+  const CUTOVER_BLOCKED_EVENTS = ["beforeinput", "input", "keydown", "paste", "drop", "submit"];
+  const blockCutoverEdit = (event) => {
+    if (!cutoverFenced) return;
+    event.preventDefault?.();
+    event.stopImmediatePropagation?.();
+  };
+  Object.defineProperty(globalThis, "__charioxCutoverFence", { value(enabled) {
+    const next = Boolean(enabled);
+    if (next !== cutoverFenced && typeof document !== "undefined") {
+      for (const type of CUTOVER_BLOCKED_EVENTS) {
+        if (next) document.addEventListener?.(type, blockCutoverEdit, true);
+        else document.removeEventListener?.(type, blockCutoverEdit, true);
+      }
+    }
+    cutoverFenced = next;
+    if (typeof document !== "undefined" && document.documentElement) {
+      if (cutoverFenced) document.documentElement.setAttribute("data-chariox-cutover-fenced", "1");
+      else document.documentElement.removeAttribute("data-chariox-cutover-fenced");
+    }
+    return cutoverFenced;
+  } });
+  Object.defineProperty(globalThis, "__charioxCutoverProtectOutgoing", { value: async (reason) => {
+    globalThis.__charioxCutoverFence(true, reason);
+    try { await globalThis.__charioxAppDraftFlushed?.(); } catch {}
+    if (typeof globalThis.__charioxViewAgent?.exportCutoverDraft === "function") {
+      const exported = await globalThis.__charioxViewAgent.exportCutoverDraft(reason);
+      if (exported && typeof exported === "object") return exported;
+    }
+    const localDrafts = {};
+    try {
+      for (let i = 0; i < (globalThis.localStorage?.length ?? 0); i++) {
+        const k = globalThis.localStorage.key(i);
+        if (k && /^chariox\..*draft/i.test(k)) {
+          const v = globalThis.localStorage.getItem(k);
+          if (v && v !== "{}") localDrafts[k] = v;
+        }
+      }
+    } catch {}
+    const keys = Object.keys(localDrafts).sort();
+    if (keys.length > 0) {
+      return { dirty: true, entityId: keys[0], storageKey: keys[0], payload: localDrafts };
+    }
+    return { dirty: false };
+  } });
 })();`;
 
 // prepareUpdate waits at most 5 s; this covers the page's answer on top of it.
@@ -209,7 +257,7 @@ export class AppTabs {
     return true;
   }
 
-  constructor(browser, { restoreGraceMs = 30_000, windowMode = "fullscreen", idleMs = appViewIdleMs(), now = () => performance.now() } = {}) {
+  constructor(browser, { restoreGraceMs = 30_000, windowMode = "fullscreen", idleMs = appViewIdleMs(), now = () => performance.now(), cutover = {} } = {}) {
     this.windowMode = windowMode;
     this.idleMs = idleMs;
     this.now = now;
@@ -226,6 +274,23 @@ export class AppTabs {
     this.nextFullscreenCheck = 0;
     this.restoreGraceMs = restoreGraceMs;
     this.orphanRestores = new Map();
+    this.cutover = new AppCutoverBarrier(cutover);
+  }
+
+  async beginCutover(params = {}) {
+    return this.cutover.begin(this, params);
+  }
+
+  resolveCutoverItem(params) {
+    return this.cutover.resolveItem(params);
+  }
+
+  verifyCutover() {
+    return this.cutover.verify(this);
+  }
+
+  async abortCutover() {
+    return this.cutover.abort(this);
   }
 
   noteActivity(targetId) {
@@ -241,6 +306,7 @@ export class AppTabs {
     if (!entry) throw invalid("unknown App tab");
     const [sessionId, app] = entry;
     if (app.retiring) return { ok: false, code: "view_retired", message: "The idle view closed; read the catalog to open a fresh view" };
+    this.cutover.assertMutationAllowed(app.targetId, { kind: "agent", method: params.call });
     app.lastActivity = this.now();
     const token = randomUUID();
     const { agent, expression, deadline, runsAppCode } = agentCall(params, token);
@@ -286,6 +352,7 @@ export class AppTabs {
   // it started owns the caller until settlement, just like a typed invocation.
   async input(app, agent, dispatch) {
     if (typeof agent !== 'string' || !AGENT_ID.test(agent)) throw invalid("invalid input agent");
+    this.cutover.assertMutationAllowed(app.targetId, { kind: "input", method: "input" });
     if (app.agentRunning) throw new BrowserControllerError("view_busy", "An earlier action in this view is still running; retry when it has finished");
     const sessionId = [...this.apps].find(([, open]) => open === app)?.[0];
     if (!sessionId) throw invalid("unknown App tab");
@@ -334,6 +401,7 @@ export class AppTabs {
   }
 
   async open(params) {
+    return this.cutover.trackOpen(async () => {
     const origin = appOrigin(params?.origin_label);
     if (typeof params?.installation_id !== "string" || !params.installation_id) throw invalid("missing installation");
     if (params.instance_id != null && (typeof params.instance_id !== "string"
@@ -363,19 +431,28 @@ export class AppTabs {
       open.background = open.background && app.background;
       const changed = open.entry !== entry || open.assets.size !== app.assets.size
         || [...app.assets].some(([name, value]) => open.assets.get(name)?.contentType !== value.contentType || open.assets.get(name)?.body !== value.body);
-      Object.assign(open, { entry, assets: app.assets, page: app.page });
-      if (changed) open.ready = false;
-      const metrics = this.browser.appMetrics?.(open.page);
+      const metrics = this.browser.appMetrics?.(app.page);
       if (metrics) await connection.send("Emulation.setDeviceMetricsOverride", metrics, sessionId).catch(() => {});
       if (!app.background) {
         await connection.send("Target.activateTarget", { targetId: open.targetId });
         await this.fullscreen(connection, open.targetId).catch(() => false);
       }
       // MP-08/MP-10: an unchanged Open only focuses the existing editor.
-      // Verified asset changes still navigate and retire the old document.
+      // Verified asset changes fence and copy the outgoing draft before navigating.
       if (changed) {
-        await connection.send("Page.navigate", { url: `${origin}/` }, sessionId);
-        open.ready = true;
+        const previous = { entry: open.entry, assets: open.assets, page: open.page, ready: open.ready };
+        await this.cutover.protectOutgoingDocument(this, sessionId, open, { reason: "navigate" });
+        Object.assign(open, { entry, assets: app.assets, page: app.page, ready: false });
+        try {
+          await connection.send("Page.navigate", { url: `${origin}/` }, sessionId);
+          open.ready = true;
+        } catch (error) {
+          Object.assign(open, previous);
+          await this.cutover.releaseOutgoingFence(this, sessionId, open);
+          throw error;
+        }
+      } else {
+        open.page = app.page;
       }
       return { target_id: open.targetId, origin };
     }
@@ -411,6 +488,7 @@ export class AppTabs {
       throw error;
     }
     return { target_id: targetId, origin };
+    });
   }
 
   async close(params) {
@@ -426,25 +504,37 @@ export class AppTabs {
   }
 
   // An update (or a kernel restart) rebinds an open view: serve the current
-  // generation's assets and reload the page. A normal reload lets the App keep
-  // drafts in its own web storage; the Tab and window stay.
+  // generation's assets and reload the page. Pre-dispatch protection fences
+  // the outgoing document read-only, settles in-flight mutations, and durably
+  // copies any unsaved draft before Page.reload (aborting reload on failure).
   async reload(params) {
     await this.reconcile();
     const entry = [...this.apps.entries()].find(([, app]) => app.targetId === params?.target_id);
     if (!entry) throw invalid("unknown App tab");
     const [sessionId, app] = entry;
+    this.cutover.assertMutationAllowed(app.targetId, { kind: "reload", method: "reload" });
     const next = params.entry ?? "index.html";
-    app.assets = assets(params.assets, next);
-    app.entry = next;
+    const nextAssets = assets(params.assets, next);
+    const previous = { entry: app.entry, assets: app.assets };
     // The old page may be holding an unsaved draft: give it a bounded moment
-    // to save. A page without a handler answers at once; a hung or gone one
-    // is cut off, since the update must not wait for it.
+    // to prepare, then fence read-only and durably copy any outgoing draft
+    // before replacing assets and reloading.
     await this.connection.send("Runtime.evaluate", {
       expression: "globalThis.__charioxViewAgent?.prepareUpdate()", awaitPromise: true, returnByValue: true,
     }, sessionId, { timeoutMs: UPDATE_SAFE_POINT_MS }).catch(() => {});
+    await this.cutover.protectOutgoingDocument(this, sessionId, app, { reason: "reload" });
+    app.assets = nextAssets;
+    app.entry = next;
     // Calls the old page queued are not the new page's: its promises go with it.
     this.calls = this.calls.filter((call) => call.target_id !== app.targetId);
-    await this.connection.send("Page.reload", { ignoreCache: true }, sessionId);
+    try {
+      await this.connection.send("Page.reload", { ignoreCache: true }, sessionId);
+    } catch (error) {
+      app.assets = previous.assets;
+      app.entry = previous.entry;
+      await this.cutover.releaseOutgoingFence(this, sessionId, app);
+      throw error;
+    }
     return { target_id: app.targetId };
   }
 
@@ -492,7 +582,9 @@ export class AppTabs {
       return;
     }
     if (message?.method === "Target.detachedFromTarget") {
+      const detached = this.apps.get(message.params?.sessionId);
       this.apps.delete(message.params?.sessionId);
+      this.cutover.onTargetDetached(detached);
       if (!this.apps.size) this.wakeCalls();
       return;
     }
@@ -503,6 +595,7 @@ export class AppTabs {
       app.pending.clear();
       app.agentRunning = null;
       app.invocation = null;
+      this.cutover.onFrameNavigated(app.targetId);
     } else if (message.method === "Fetch.requestPaused") {
       await this.fulfill(connection, message.sessionId, app, message.params);
     } else if (message.method === "Runtime.bindingCalled" && message.params?.name === BINDING) {
@@ -554,6 +647,11 @@ export class AppTabs {
     if (scoped && !valid) {
       await this.resolve(sessionId, call.id, false, { code: "APP_INVOCATION_EXPIRED",
         message: "The action invocation is unknown or has finished" });
+      return;
+    }
+    if (this.cutover.isCallBlocked(app.targetId, call.method)) {
+      await this.resolve(sessionId, call.id, false, { code: "APP_CUTOVER_FENCED",
+        message: "App edits are fenced read-only while preserving drafts or cutting over" });
       return;
     }
     if (this.calls.length >= MAX_PENDING_CALLS) {

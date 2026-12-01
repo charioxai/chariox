@@ -19,7 +19,7 @@ export async function retireIdleAppTabs(tabs) {
   for (const [session, app] of tabs.apps) {
     // User-domain instances have their own lifetime. Room admission and display
     // leases never confer authority over those instances or another Room.
-    if (app.instanceId !== null || app.retiring) continue;
+    if (app.instanceId !== null || app.retiring || tabs.cutover?.isTargetPinned(app.targetId)) continue;
     if (app.agentCalls || app.agentRunning || app.pending.size || (!app.background && viewing)) {
       app.lastActivity = now;
       continue;
