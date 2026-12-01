@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareCell, CELL_SPECS, classifyCharioxCarrier, resolveTrialPlan } from './probe-cells.mjs';
+import { compareCell, CELL_SPECS, classifyCharioxCarrier, evaluateResizeSample, resolveTrialPlan } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -150,4 +150,55 @@ test('classifyCharioxCarrier detects WebRTC direct data channel alongside relay 
   assert.equal(mixedFallback.carrier_switch, true);
   assert.equal(mixedFallback.bytes.total_down, 22_500_000, 'total_down includes both carriers');
   assert.equal(mixedFallback.bytes.total_up, 920_000, 'total_up includes both carriers');
+
+  // Zero measured traffic on the expected carrier must return unknown rather than falling back to bootstrap bytes.
+  const emptyMeasured = classifyCharioxCarrier({
+    wsUrls: ['wss://127.0.0.1:4444/relay'],
+    wsSockets: [{ url: 'wss://127.0.0.1:4444/relay', downBytes: 4200, upBytes: 1800 }],
+    wsDownBytes: 4200,
+    wsUpBytes: 1800,
+    rtcOpenCount: 1,
+    rtcDownBytes: 5000,
+    rtcUpBytes: 500,
+    measuredCarrierDelta: { relayWsDown: 0, relayWsUp: 0, directWsDown: 0, directWsUp: 0, rtcDown: 0, rtcUp: 0 },
+  }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444', expectedCarrier: 'direct' });
+  assert.equal(emptyMeasured.carrier, 'unknown');
+  assert.equal(emptyMeasured.transport, 'unknown');
+
+  // Per-cell carrier switch invalidates the affected cell even when whole-run totals favor direct.
+  const perCellSwitch = classifyCharioxCarrier({
+    wsUrls: ['wss://127.0.0.1:4444/relay'],
+    wsSockets: [{ url: 'wss://127.0.0.1:4444/relay', downBytes: 12_000, upBytes: 1800 }],
+    wsDownBytes: 12_000,
+    wsUpBytes: 1800,
+    rtcOpenCount: 1,
+    rtcDownBytes: 20_000_000,
+    rtcUpBytes: 800_000,
+    measuredCarrierDelta: { relayWsDown: 1000, relayWsUp: 500, directWsDown: 0, directWsUp: 0, rtcDown: 19_000_000, rtcUp: 700_000 },
+    cellCarriers: {
+      C5c_tab_close: { relayWsDown: 8000, relayWsUp: 200, directWsDown: 0, directWsUp: 0, rtcDown: 100_000, rtcUp: 5000 },
+    },
+  }, { kernelPort: 5555, relayOrigin: 'https://127.0.0.1:4444', expectedCarrier: 'direct' });
+  assert.equal(perCellSwitch.carrier, 'mixed');
+  assert.equal(perCellSwitch.carrier_switch, true);
+  assert.deepEqual(perCellSwitch.cell_carrier_switches, ['C5c_tab_close']);
+
+  const invalidatedCell = compareCell(tabClose, [[100, 110, 120]], [[350, 360, 390]], {
+    expectedRuns: 1,
+    minPairedRuns: 1,
+    expectedTrialsPerRun: 3,
+    charioxRuns: [{ exitCode: 0, status: 'OK', carrier: 'direct', cellCarrierSwitches: ['C5c_tab_close'] }],
+    selkiesRuns: [{ exitCode: 0, status: 'OK' }],
+    expectedCarrier: 'direct',
+  });
+  assert.equal(invalidatedCell.status, 'INCOMPLETE');
+  assert.match(invalidatedCell.incomplete_reasons.join(','), /cell_carrier_switch=C5c_tab_close/);
+});
+
+test('evaluateResizeSample rejects local paint changes that fire before remote reflow completes', () => {
+  assert.equal(evaluateResizeSample({ latency_ms: 25 }, { confirmed: true, ms: 420 }), null);
+  assert.equal(evaluateResizeSample({ latency_ms: 410 }, { confirmed: false, ms: null }), null);
+  assert.equal(evaluateResizeSample({ latency_ms: null }, { confirmed: true, ms: 420 }), null);
+  assert.equal(evaluateResizeSample({ latency_ms: 460 }, { confirmed: true, ms: 420 }), 460);
+  assert.equal(evaluateResizeSample({ latency_ms: 395 }, { confirmed: true, ms: 420 }), 420);
 });

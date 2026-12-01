@@ -91,18 +91,37 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
   const measuredDirect = measured
     ? Number(measured.rtcDown ?? 0) + Number(measured.rtcUp ?? 0) + Number(measured.directWsDown ?? 0) + Number(measured.directWsUp ?? 0)
     : null;
-  const cellSwitches = Array.isArray(metrics.cellCarrierSwitches) ? metrics.cellCarrierSwitches : [];
+  const cellSwitches = new Set(Array.isArray(metrics.cellCarrierSwitches) ? metrics.cellCarrierSwitches : []);
+  const cellCarriers = metrics.cellCarriers && typeof metrics.cellCarriers === 'object' ? metrics.cellCarriers : null;
+  if (cellCarriers) {
+    for (const [cellId, delta] of Object.entries(cellCarriers)) {
+      if (!delta || typeof delta !== 'object') continue;
+      const cRelay = Number(delta.relayWsDown ?? 0) + Number(delta.relayWsUp ?? 0);
+      const cDirect = Number(delta.rtcDown ?? 0) + Number(delta.rtcUp ?? 0) + Number(delta.directWsDown ?? 0) + Number(delta.directWsUp ?? 0);
+      const cRelaySubstantive = cRelay > 2048;
+      const cDirectSubstantive = cDirect > 512;
+      if ((cRelaySubstantive && cDirectSubstantive)
+        || (expectedCarrier === 'direct' && cRelaySubstantive)
+        || (expectedCarrier === 'relay' && cDirectSubstantive)) {
+        cellSwitches.add(cellId);
+      }
+    }
+  }
 
-  let carrierSwitch = cellSwitches.length > 0;
+  let carrierSwitch = cellSwitches.size > 0;
   let usedRtcDirect = rtcOpen > 0 && rtcTotal > 0 && (!usedRelayWs || rtcTotal > relayWsTotal);
+  let measuredMissingExpected = false;
   if (measured) {
     // Allow tiny (< 2 KB) relay presence/control heartbeats, reject any substantive relay traffic on direct runs
-    // and any direct traffic on relay runs.
+    // and any direct traffic on relay runs. Never fall back to whole-session bootstrap traffic when the
+    // measured window carried zero bytes on the expected carrier.
     const relaySubstantive = measuredRelay > 2048;
     const directSubstantive = measuredDirect > 512;
     if (relaySubstantive && directSubstantive) carrierSwitch = true;
     if (expectedCarrier === 'direct' && relaySubstantive) carrierSwitch = true;
     if (expectedCarrier === 'relay' && directSubstantive) carrierSwitch = true;
+    if (expectedCarrier === 'direct' && measuredDirect === 0) measuredMissingExpected = true;
+    if (expectedCarrier === 'relay' && measuredRelay === 0) measuredMissingExpected = true;
   } else if (usedRtcDirect && relayWsTotal > 65536) {
     // Without a per-window delta, > 64 KB on the relay WS alongside an active RTC DataChannel
     // indicates a relay-served mirror lane or a fallback rather than initial signaling.
@@ -111,16 +130,20 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
 
   let carrier = carrierSwitch
     ? 'mixed'
-    : (usedRtcDirect || usedDirectWs ? 'direct' : usedRelayWs ? 'relay' : 'unknown');
+    : measuredMissingExpected
+      ? 'unknown'
+      : (usedRtcDirect || usedDirectWs ? 'direct' : usedRelayWs ? 'relay' : 'unknown');
   const transport = carrierSwitch
     ? 'mixed-direct-relay'
-    : usedRtcDirect
-      ? 'webrtc-datachannel'
-      : usedDirectWs
-        ? 'direct-ws'
-        : usedRelayWs
-          ? 'relay-ws'
-          : 'unknown';
+    : measuredMissingExpected
+      ? 'unknown'
+      : usedRtcDirect
+        ? 'webrtc-datachannel'
+        : usedDirectWs
+          ? 'direct-ws'
+          : usedRelayWs
+            ? 'relay-ws'
+            : 'unknown';
   const totalDown = wsDown + rtcDown;
   const totalUp = wsUp + rtcUp;
   const activeDown = usedRtcDirect
@@ -142,7 +165,7 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
     carrier,
     transport,
     carrier_switch: carrierSwitch,
-    cell_carrier_switches: cellSwitches,
+    cell_carrier_switches: [...cellSwitches],
     bytes: {
       ws_down: wsDown,
       ws_up: wsUp,
@@ -158,6 +181,13 @@ export function classifyCharioxCarrier(metrics = {}, { kernelPort = null, relayO
       total_up: totalUp,
     },
   };
+}
+
+export function evaluateResizeSample(pixelResult, reflow) {
+  if (!reflow?.confirmed || !Number.isFinite(reflow.ms) || !Number.isFinite(pixelResult?.latency_ms)) return null;
+  // Reject local-only paint changes that fired before remote reflow actually completed.
+  if (pixelResult.latency_ms < reflow.ms - 50) return null;
+  return Math.max(pixelResult.latency_ms, reflow.ms);
 }
 
 export function percentile(values, p) {
@@ -218,6 +248,9 @@ export function compareCell(spec, cRuns, sRuns, checks = {}) {
       }
       if (arm === 'chariox' && checks.expectedCarrier && r.carrier && r.carrier !== checks.expectedCarrier) {
         incompleteReasons.push(`chariox_run${i + 1}_carrier=${r.carrier}!=${checks.expectedCarrier}`);
+      }
+      if (arm === 'chariox' && Array.isArray(r.cellCarrierSwitches) && r.cellCarrierSwitches.includes(spec.id)) {
+        incompleteReasons.push(`chariox_run${i + 1}_cell_carrier_switch=${spec.id}`);
       }
     }
   }

@@ -516,7 +516,7 @@ try {
     expectedRuns: runs,
     minPairedRuns: suite.minPairedRuns ?? runs,
     expectedCarrier,
-    charioxRuns: charioxResults.map(r => ({ exitCode: r.exit_code ?? 0, status: r.status, carrier: r.carrier, errors: r.errors ?? [] })),
+    charioxRuns: charioxResults.map(r => ({ exitCode: r.exit_code ?? 0, status: r.status, carrier: r.carrier, cellCarrierSwitches: r.cell_carrier_switches ?? [], errors: r.errors ?? [] })),
     selkiesRuns: mainSelkiesRuns,
   };
   const comparison = CELL_SPECS.map(spec => {

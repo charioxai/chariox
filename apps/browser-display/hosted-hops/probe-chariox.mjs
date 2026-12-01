@@ -8,7 +8,7 @@ import { PhysicalPixels } from './native-observer.mjs';
 import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
-import { classifyCharioxCarrier, resolveTrialPlan, summarize } from './probe-cells.mjs';
+import { classifyCharioxCarrier, evaluateResizeSample, resolveTrialPlan, summarize } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -55,6 +55,7 @@ const report = {
   one_way_delay_ms: cfg.shaped ? Number(cfg.oneWayDelayMs ?? 30) : 0,
   uplink_mbps: cfg.shaped ? Number(cfg.uplinkMbps ?? 8) : null,
   cells: {},
+  cell_carriers: {},
   paint_modes: [],
   nav_breakdown: {},
   nav_diagnostics: [],
@@ -368,15 +369,17 @@ try {
       const info = await activeSurface().evaluate(el => ({
         mode: el.dataset.paintMode,
         url: el.dataset.browserUrl,
+        docId: el.dataset.browserDocument ?? null,
       })).catch(() => null);
       // Require the committed surface URL (dataset.browserUrl), never an uncommitted omnibox string.
       const urlMatches = !expectedHost || Boolean(info?.url && info.url.includes(expectedHost));
       if (info && urlMatches) {
         if (info.mode === 'mirror') {
-          const mirrorReady = await page.evaluate(sel => {
+          const mirrorReady = await page.evaluate(({ sel, expectedDoc }) => {
             const iframe = document.querySelector(sel);
-            return Boolean(iframe?.contentDocument?.body && iframe.dataset.mirrorSequence);
-          }, MIRROR_SEL).catch(() => false);
+            if (!iframe?.contentDocument?.body || !iframe.dataset.mirrorSequence) return false;
+            return !expectedDoc || iframe.dataset.mirrorDocument === expectedDoc;
+          }, { sel: MIRROR_SEL, expectedDoc: info.docId }).catch(() => false);
           if (mirrorReady) {
             report.paint_modes.push({ at: Date.now(), mode: info.mode, url: info.url });
             await page.waitForTimeout(600);
@@ -475,13 +478,29 @@ try {
 
   const cpuStartAll = await cpu.sample();
   const carrierStartAll = await snapshotCarrierCounts();
+  const diffCarrier = (before, after) => (before && after ? {
+    relayWsDown: Math.max(0, after.relayWsDown - before.relayWsDown),
+    relayWsUp: Math.max(0, after.relayWsUp - before.relayWsUp),
+    directWsDown: Math.max(0, after.directWsDown - before.directWsDown),
+    directWsUp: Math.max(0, after.directWsUp - before.directWsUp),
+    rtcDown: Math.max(0, after.rtcDown - before.rtcDown),
+    rtcUp: Math.max(0, after.rtcUp - before.rtcUp),
+  } : null);
+  const recordCellCarrier = async (cellIds, before) => {
+    const after = await snapshotCarrierCounts();
+    const delta = diffCarrier(before, after);
+    if (!delta) return;
+    for (const id of cellIds) report.cell_carriers[id] = delta;
+  };
 
   // --- C1: Click to paint (Wikipedia Day/Night toggle) ---
   console.error('[cx] C1');
   {
+    const cellCarrierStart = await snapshotCarrierCounts();
     const samples = [];
     try {
       await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org', true);
+      await page.waitForTimeout(2500);
       await dismissWikiBanner();
       const readThemeBoxes = async () => ({
         dayBox: (await boxInPage('label[for="skin-client-pref-skin-theme-value-day"]')) ?? (await boxInPage('#skin-client-pref-skin-theme-value-day')),
@@ -504,12 +523,12 @@ try {
       }
       console.error('[cx] C1 boxes', JSON.stringify({ dayBox, nightBox, surf }));
       if (dayBox && nightBox) {
-        await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
+        await page.mouse.click(dayBox.x + 12, dayBox.y + dayBox.height / 2);
         await page.waitForTimeout(1200);
         await dismissWikiBanner();
         const settled = await readThemeBoxes();
         if (settled.dayBox && settled.nightBox) ({ dayBox, nightBox } = settled);
-        await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
+        await page.mouse.click(dayBox.x + 12, dayBox.y + dayBox.height / 2);
         await page.waitForTimeout(500);
         const bgRoi = { x: Math.round(surf.x + 12), y: Math.round(surf.y + Math.min(520, Math.max(120, surf.height - 80))), width: 32, height: 32 };
         for (let i = 0; i < clickTrials; i++) {
@@ -519,7 +538,7 @@ try {
           const dark = i % 2 === 0;
           const target = dark ? nightBox : dayBox;
           const g = await armPixels(bgRoi, 'latency', { luminance: dark ? [0, 110] : [180, 255] }, 'click');
-          await page.mouse.click(target.x + target.width / 2, target.y + target.height / 2);
+          await page.mouse.click(target.x + 12, target.y + target.height / 2);
           const res = await pixels.result();
           if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
           else {
@@ -529,18 +548,19 @@ try {
           await page.waitForTimeout(350);
         }
         // Leave Wikipedia in Day mode for subsequent navigation cells (symmetric with Selkies).
-        await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
+        await page.mouse.click(dayBox.x + 12, dayBox.y + dayBox.height / 2);
         await page.waitForTimeout(400);
         await dismissWikiBanner();
         const finalBoxes = await readThemeBoxes();
         if (finalBoxes.dayBox) dayBox = finalBoxes.dayBox;
-        await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
+        await page.mouse.click(dayBox.x + 12, dayBox.y + dayBox.height / 2);
         await page.waitForTimeout(800);
       } else {
         report.errors.push(`C1: day/night toggle not found (day=${Boolean(dayBox)} night=${Boolean(nightBox)})`);
       }
     } catch (e) { report.errors.push(`C1: ${e.message}`); }
     report.cells.C1_click = { samples, summary: summarize(samples) };
+    await recordCellCarrier(['C1_click'], cellCarrierStart);
     await save();
   }
 
@@ -548,6 +568,7 @@ try {
   console.error('[cx] C7');
   await dismissWikiBanner();
   {
+    const c7CarrierStart = await snapshotCarrierCounts();
     const firstSamples = [];
     const surf = await activeSurface().boundingBox();
     const scrollRoi = { x: Math.round(surf.x + surf.width * 0.35), y: Math.round(surf.y + surf.height * 0.35), width: 140, height: 140 };
@@ -616,6 +637,7 @@ try {
       report.errors.push(`C7e: ${e.message}`);
       report.cells.C7e_scroll_fling_fps = { samples: [], fps: null };
     }
+    await recordCellCarrier(['C7a_scroll_first', 'C7b_scroll_120_20_fps', 'C7c_scroll_120_60_fps', 'C7d_scroll_16_60_fps', 'C7e_scroll_fling_fps'], c7CarrierStart);
     await save();
   }
 
@@ -680,6 +702,7 @@ try {
   // --- C8: Text selection & drag ---
   console.error('[cx] C8');
   {
+    const c8CarrierStart = await snapshotCarrierCounts();
     const samples = [];
     try {
       const surf = await activeSurface().boundingBox();
@@ -709,6 +732,7 @@ try {
       }
     } catch (e) { report.errors.push(`C8: ${e.message}`); }
     report.cells.C8_text_select = { samples, summary: summarize(samples) };
+    await recordCellCarrier(['C8_text_select'], c8CarrierStart);
     await save();
   }
 
@@ -759,6 +783,7 @@ try {
     // C3b: URL bar Enter to first settled picture
     console.error('[cx] C3b');
     {
+      const c3bCarrierStart = await snapshotCarrierCounts();
       const samples = [];
       try {
         if (wikiTarget && mdnTarget) {
@@ -781,12 +806,14 @@ try {
         }
       } catch (e) { report.errors.push(`C3b: ${e.message}`); }
       report.cells.C3b_url_enter = { samples, summary: summarize(samples) };
+      await recordCellCarrier(['C3b_url_enter'], c3bCarrierStart);
       await save();
     }
 
     // C4 (Link click) & C6 (Back / Forward)
     console.error('[cx] C4/C6');
     {
+      const c4c6CarrierStart = await snapshotCarrierCounts();
       const linkSamples = [];
       const backSamples = [];
       const fwdSamples = [];
@@ -955,6 +982,7 @@ try {
       report.cells.C5a_tab_switch = { samples: switchSamples, summary: summarize(switchSamples) };
       report.cells.C5b_tab_new = { samples: newTabSamples, summary: summarize(newTabSamples) };
       report.cells.C5c_tab_close = { samples: closeTabSamples, summary: summarize(closeTabSamples) };
+      await recordCellCarrier(['C4_link_click', 'C6a_back', 'C6b_forward', 'C5a_tab_switch', 'C5b_tab_new', 'C5c_tab_close'], c4c6CarrierStart);
       await save();
     }
   }
@@ -962,6 +990,7 @@ try {
   // --- C2a: Keystroke to paint (static Wikipedia search) ---
   console.error('[cx] C2a');
   {
+    const c2aCarrierStart = await snapshotCarrierCounts();
     const samples = [];
     try {
       await navigateViaBar('https://www.wikipedia.org/', 'www.wikipedia.org', true);
@@ -988,12 +1017,14 @@ try {
       }
     } catch (e) { report.errors.push(`C2a: ${e.message}`); }
     report.cells.C2a_key_static = { samples, summary: summarize(samples) };
+    await recordCellCarrier(['C2a_key_static'], c2aCarrierStart);
     await save();
   }
 
   // --- C2b (Animated keystroke) + C10a (Hover) + C10b (60fps Animated Canvas) ---
   if (cfg.fixtureUrl) {
     console.error('[cx] C2b/C10');
+    const c2bCarrierStart = await snapshotCarrierCounts();
     try {
       await navigateViaBar(cfg.fixtureUrl, '127.0.0.1');
       await page.waitForTimeout(1000);
@@ -1052,26 +1083,35 @@ try {
         report.cells.C10b_anim_fps = { samples: [], fps: null };
       }
     } catch (e) { report.errors.push(`C2b/C10: ${e.message}`); }
+    await recordCellCarrier(['C2b_key_animated', 'C10a_hover', 'C10b_anim_fps'], c2bCarrierStart);
     await save();
   }
 
   // --- C9: Viewport resize to settled picture ---
   console.error('[cx] C9');
   {
+    const c9CarrierStart = await snapshotCarrierCounts();
     const samples = [];
     try {
       await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org', true);
+      await page.waitForTimeout(2000);
       await dismissWikiBanner();
       for (let w = 0; w < 40 && !(await remoteMirrorWidth()); w++) await page.waitForTimeout(100);
       await page.waitForTimeout(800);
+      const baseSurf = await activeSurface().boundingBox();
+      const roi = { x: Math.round(baseSurf.x + 260), y: Math.round(baseSurf.y + 140), width: 320, height: 160 };
+      const c9LargeTarget = await captureTarget(roi, 'target-chariox-c9-large.png');
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.waitForTimeout(1500);
+      const c9SmallTarget = await captureTarget(roi, 'target-chariox-c9-small.png');
+      await page.setViewportSize({ width: viewportW, height: viewportH });
+      await page.waitForTimeout(1500);
       for (let i = 0; i < resizeTrials; i++) {
         const small = i % 2 === 0;
         const w = small ? 1440 : viewportW;
         const h = small ? 900 : viewportH;
-        const surf = await activeSurface().boundingBox();
-        const roi = { x: Math.round(surf.x + Math.min(360, surf.width * 0.25)), y: Math.round(surf.y + 140), width: 320, height: 160 };
         const beforeW = await remoteMirrorWidth();
-        await armPixels(roi, 'latency', { threshold: 25, columns: 6 }, 'click');
+        await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
         await page.setViewportSize({ width: w, height: h });
@@ -1088,30 +1128,25 @@ try {
           return { confirmed: false, ms: null };
         })();
         const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
-        if (reflow.confirmed && Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, reflow.ms));
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} beforeW=${beforeW} latency=${res.latency_ms ?? 'null'}`);
+        const sample = evaluateResizeSample(res, reflow);
+        if (sample !== null) samples.push(sample);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} reflowMs=${reflow.ms?.toFixed?.(1) ?? 'null'} beforeW=${beforeW} latency=${res.latency_ms ?? 'null'}`);
         await page.waitForTimeout(1000);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });
     } catch (e) { report.errors.push(`C9: ${e.message}`); }
     report.cells.C9_resize = { samples, summary: summarize(samples) };
+    await recordCellCarrier(['C9_resize'], c9CarrierStart);
     await save();
   }
 
   report.cpu_total = cpuSpan(cpuStartAll, await cpu.sample());
   const carrierEndAll = await snapshotCarrierCounts();
   const pMetrics = await page.evaluate(() => globalThis.__cxProbe);
-  const measuredCarrierDelta = carrierStartAll && carrierEndAll ? {
-    relayWsDown: Math.max(0, carrierEndAll.relayWsDown - carrierStartAll.relayWsDown),
-    relayWsUp: Math.max(0, carrierEndAll.relayWsUp - carrierStartAll.relayWsUp),
-    directWsDown: Math.max(0, carrierEndAll.directWsDown - carrierStartAll.directWsDown),
-    directWsUp: Math.max(0, carrierEndAll.directWsUp - carrierStartAll.directWsUp),
-    rtcDown: Math.max(0, carrierEndAll.rtcDown - carrierStartAll.rtcDown),
-    rtcUp: Math.max(0, carrierEndAll.rtcUp - carrierStartAll.rtcUp),
-  } : null;
+  const measuredCarrierDelta = diffCarrier(carrierStartAll, carrierEndAll);
   const expectedCarrier = cfg.shaped ? 'relay' : (cfg.forceCarrier ?? 'direct');
   const carrierInfo = classifyCharioxCarrier(
-    { ...pMetrics, measuredCarrierDelta },
+    { ...pMetrics, measuredCarrierDelta, cellCarriers: report.cell_carriers },
     { kernelPort: cfg.kernelPort, relayOrigin: cfg.relayOrigin, expectedCarrier },
   );
   report.bytes = carrierInfo.bytes;
@@ -1121,6 +1156,7 @@ try {
   report.carrier = carrierInfo.carrier;
   report.transport = carrierInfo.transport;
   report.carrier_switch = carrierInfo.carrier_switch;
+  report.cell_carrier_switches = carrierInfo.cell_carrier_switches;
   report.expected_carrier = cfg.forceCarrier ?? (cfg.shaped ? 'relay' : 'direct');
   if (report.expected_carrier && report.carrier !== report.expected_carrier) {
     report.errors.push(`carrier_mismatch: expected=${report.expected_carrier} actual=${report.carrier}`);

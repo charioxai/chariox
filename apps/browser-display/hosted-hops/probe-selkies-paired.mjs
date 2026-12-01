@@ -10,7 +10,7 @@ import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
 import { visibleSourcePage } from './probe-config.mjs';
-import { resolveTrialPlan, summarize } from './probe-cells.mjs';
+import { evaluateResizeSample, resolveTrialPlan, summarize } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -285,21 +285,28 @@ try {
 
   const cpuStartAll = await cpu.sample();
 
-  if (cfg.onlyResize) {
-    console.error('[sk] C9-only');
+  async function runResizeCell(label) {
+    console.error(`[sk] ${label}`);
     const samples = [];
     try {
       await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
+      await page.waitForTimeout(2000);
       await dismissWikiBanner();
-      await page.waitForTimeout(1000);
+      await page.waitForTimeout(800);
+      const baseSurf = await surface().boundingBox();
+      const roi = { x: Math.round(baseSurf.x + 260), y: Math.round(baseSurf.y + 140), width: 320, height: 160 };
+      const c9LargeTarget = await captureTarget(roi, 'target-selkies-c9-large.png');
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.waitForTimeout(1500);
+      const c9SmallTarget = await captureTarget(roi, 'target-selkies-c9-small.png');
+      await page.setViewportSize({ width: viewportW, height: viewportH });
+      await page.waitForTimeout(1500);
       for (let i = 0; i < resizeTrials; i++) {
         const small = i % 2 === 0;
         const w = small ? 1440 : viewportW;
         const h = small ? 900 : viewportH;
         const beforeW = await cdpEval('window.innerWidth').catch(() => null);
-        const surf = await surface().boundingBox();
-        const roi = { x: Math.round(surf.x + Math.min(360, surf.width * 0.25)), y: Math.round(surf.y + 140), width: 320, height: 160 };
-        await armPixels(roi, 'latency', { threshold: 25, columns: 6 }, 'click');
+        await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
         await page.setViewportSize({ width: w, height: h });
@@ -316,13 +323,19 @@ try {
           return { confirmed: false, ms: null };
         })();
         const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
-        if (reflow.confirmed && Number.isFinite(res.latency_ms)) samples.push(Math.max(res.latency_ms, reflow.ms));
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} latency=${res.latency_ms ?? 'null'}`);
+        const sample = evaluateResizeSample(res, reflow);
+        if (sample !== null) samples.push(sample);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} reflowMs=${reflow.ms?.toFixed?.(1) ?? 'null'} latency=${res.latency_ms ?? 'null'}`);
         await page.waitForTimeout(1200);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });
     } catch (e) { report.errors.push(`C9: ${e.message}`); }
     report.cells.C9_resize = { samples, summary: summarize(samples) };
+    await save();
+  }
+
+  if (cfg.onlyResize) {
+    await runResizeCell('C9-only');
     report.status = 'OK';
     await save();
   }
@@ -334,12 +347,13 @@ try {
     try {
       await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
       await refreshRemoteOrigin();
+      await page.waitForTimeout(2500);
       await dismissWikiBanner();
       const day = (await pageControl('label[for="skin-client-pref-skin-theme-value-day"]')) ?? (await pageControl('#skin-client-pref-skin-theme-value-day'));
       const night = (await pageControl('label[for="skin-client-pref-skin-theme-value-night"]')) ?? (await pageControl('#skin-client-pref-skin-theme-value-night'));
       const bg = await mapRect({ x: 12, y: 520, width: 32, height: 32 });
       if (day && night) {
-        await page.mouse.click(day.cx, day.cy);
+        await page.mouse.click(day.x + 12, day.cy);
         await page.waitForTimeout(1200);
         const bgRoi = { x: Math.round(bg.x), y: Math.round(bg.y), width: 32, height: 32 };
         const readTheme = async () => ({
@@ -354,7 +368,7 @@ try {
           const dark = i % 2 === 0;
           const target = dark ? curNight : curDay;
           const g = await armPixels(bgRoi, 'latency', { luminance: dark ? [0, 110] : [180, 255] }, 'click');
-          await page.mouse.click(target.cx, target.cy);
+          await page.mouse.click(target.x + 12, target.cy);
           const res = await pixels.result();
           if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
           else report.errors.push(`C1 trial ${i}: ${res.reason ?? 'null'} base=${g.baseline_mean?.toFixed?.(1)}`);
@@ -363,7 +377,7 @@ try {
         await dismissWikiBanner();
         const finalTheme = await readTheme();
         if (finalTheme.day) curDay = finalTheme.day;
-        await page.mouse.click(curDay.cx, curDay.cy);
+        await page.mouse.click(curDay.x + 12, curDay.cy);
         await page.waitForTimeout(800);
       } else {
         report.errors.push('C1: day/night toggle not found');
@@ -858,30 +872,7 @@ try {
   // Skip inside pinned --enable-resize=false|locked session when supervisor runs a dedicated
   // --enable-resize=true resize session so C9 measures real remote X11 + Chrome viewport reflow.
   if (!cfg.skipResize && !cfg.onlyResize) {
-    console.error('[sk] C9');
-    const samples = [];
-    try {
-      await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
-      await dismissWikiBanner();
-      await page.waitForTimeout(1000);
-      for (let i = 0; i < resizeTrials; i++) {
-        const small = i % 2 === 0;
-        const w = small ? 1440 : viewportW;
-        const h = small ? 900 : viewportH;
-        const surf = await surface().boundingBox();
-        const roi = { x: Math.round(surf.x + Math.min(360, surf.width * 0.25)), y: Math.round(surf.y + 140), width: 320, height: 160 };
-        await armPixels(roi, 'latency', { threshold: 25, columns: 6 }, 'click');
-        const t0 = performance.timeOrigin + performance.now();
-        pixels.begin(t0);
-        await page.setViewportSize({ width: w, height: h });
-        const res = await pixels.result();
-        if (Number.isFinite(res.latency_ms)) samples.push(res.latency_ms);
-        await page.waitForTimeout(1200);
-      }
-      await page.setViewportSize({ width: viewportW, height: viewportH });
-    } catch (e) { report.errors.push(`C9: ${e.message}`); }
-    report.cells.C9_resize = { samples, summary: summarize(samples) };
-    await save();
+    await runResizeCell('C9');
   }
 
   report.cpu_total = cpuSpan(cpuStartAll, await cpu.sample());
