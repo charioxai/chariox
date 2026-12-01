@@ -14,13 +14,15 @@ impl KernelRuntimeState {
         &self,
         room: &str,
     ) -> Vec<crate::runtime::process_resources::SessionProcess> {
-        self.queued_job_processes_for(room, None)
+        self.held_job_processes(room, &summary::read(self, room))
     }
 
-    pub(super) fn queued_job_processes_for(
+    /// The held launches among `headers`. A job's exec id comes from its header, and only a job
+    /// whose launch is queued has its body opened, so no finished job's output is ever read here.
+    pub(super) fn held_job_processes(
         &self,
         room: &str,
-        agent: Option<&str>,
+        headers: &[summary::Summary],
     ) -> Vec<crate::runtime::process_resources::SessionProcess> {
         use crate::runtime::process_resources::{
             ProcessSample, SessionProcess, SessionProcessOwner, SessionProcessState, Waiting,
@@ -31,13 +33,16 @@ impl KernelRuntimeState {
         let execs = self.owned.room_execs.list(room);
         let now = crate::session::unix_epoch_ms();
         let mut rows = vec![];
-        for job in self.session_jobs(room) {
-            if agent.is_some_and(|agent| job.agent_id != agent) {
-                continue;
-            }
-            if job.result.is_some() || job.state == "finished" || job.read_error.is_some() {
-                continue;
-            }
+        let mut live: Vec<_> = headers
+            .iter()
+            .filter(|header| {
+                let job = &header.view;
+                job.result.is_none() && job.state != "finished" && job.read_error.is_none()
+            })
+            .collect();
+        live.sort_by_key(|header| header.view.started_at_ms);
+        for header in live {
+            let job = &header.view;
             if let Some(samples) = driver
                 .remote_samples
                 .lock()
@@ -46,21 +51,21 @@ impl KernelRuntimeState {
             {
                 rows.extend(samples.clone());
             }
-            let Ok(record) = driver.read(&job.job_id) else {
-                continue;
-            };
-            if record.placement != JobPlacement::Local {
-                continue;
-            }
-            let Some(exec) = execs
-                .iter()
-                .find(|exec| Some(&exec.exec_id) == record.exec_id.as_ref())
+            let Some(exec) = header
+                .live_exec()
+                .and_then(|id| execs.iter().find(|exec| exec.exec_id == id))
             else {
                 continue;
             };
             let crate::room_exec::ExecState::Queued { wait } = &exec.state else {
                 continue;
             };
+            let Ok(record) = driver.read(&job.job_id) else {
+                continue;
+            };
+            if record.placement != JobPlacement::Local {
+                continue;
+            }
             let position = rows
                 .iter()
                 .filter(|row| matches!(row.state, SessionProcessState::Held(_)))

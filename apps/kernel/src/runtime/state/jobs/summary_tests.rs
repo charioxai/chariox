@@ -350,10 +350,13 @@ async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it(
         )
         .await
         .unwrap();
+    // Listing the agent's jobs, held rows included, opens no body of a job it did not hold.
+    driver.body_reads.lock().unwrap().clear();
     let list = state
         .dispatch_job_tool(None, "chariox.jobs.list", &serde_json::json!({}), &task)
         .await
         .unwrap();
+    let opened = std::mem::take(&mut *driver.body_reads.lock().unwrap());
     drop(busy);
     rewrite(&saved);
     for id in [&held, &own] {
@@ -367,6 +370,10 @@ async fn a_job_held_for_memory_names_the_room_and_each_reservation_that_took_it(
             .await
             .unwrap();
     }
+    assert!(
+        !opened.contains(&own) && !opened.contains(&done),
+        "jobs.list opened a body it did not hold: {opened:?}"
+    );
     let action = status["next_action"].as_str().unwrap();
     assert!(
         action.starts_with("Held for memory: it needs 1 GB (its declared need) and 0 GB is free."),

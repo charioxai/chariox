@@ -8,15 +8,16 @@ pub(super) const WAIT_ACTION: &str = "Wait for memory or disk pressure to clear;
 impl KernelRuntimeState {
     pub(super) fn own_job_list(&self, task: &AgentTaskExecution) -> serde_json::Value {
         use crate::runtime::process_resources::SessionProcessState;
-        let (jobs, own) = self.own_jobs(&task.room_id, &task.agent_id);
+        let headers = self.own_headers(&task.room_id, &task.agent_id);
         let held: Vec<_> = self
-            .queued_job_processes_for(&task.room_id, Some(&task.agent_id))
+            .held_job_processes(&task.room_id, &headers)
             .into_iter()
             .filter_map(|process| match process.state {
                 SessionProcessState::Held(pressure) => Some((process.process.process_id, pressure)),
                 _ => None,
             })
             .collect();
+        let (jobs, own) = Self::jobs_of(headers);
         let waiting: Vec<_> = held
             .into_iter()
             .map(|(job_id, pressure)| {
@@ -113,10 +114,21 @@ impl KernelRuntimeState {
         room: &str,
         agent: &str,
     ) -> (Vec<crate::local::JobView>, BTreeMap<String, String>) {
-        let headers: Vec<_> = summary::read(self, room)
+        Self::jobs_of(self.own_headers(room, agent))
+    }
+
+    /// The saved job headers of `agent` in `room`.
+    fn own_headers(&self, room: &str, agent: &str) -> Vec<summary::Summary> {
+        summary::read(self, room)
             .into_iter()
             .filter(|header| header.view.agent_id == agent)
-            .collect();
+            .collect()
+    }
+
+    /// The jobs of `headers`, oldest first, and the job of each live exec.
+    fn jobs_of(
+        headers: Vec<summary::Summary>,
+    ) -> (Vec<crate::local::JobView>, BTreeMap<String, String>) {
         let execs = headers
             .iter()
             .filter_map(|header| Some((header.live_exec()?.to_owned(), header.view.job_id.clone())))

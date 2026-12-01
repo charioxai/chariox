@@ -151,6 +151,8 @@ impl JobDriver {
             .join(format!("{id}.json")))
     }
     pub(super) fn read(&self, id: &str) -> Result<Record, DaemonError> {
+        #[cfg(test)]
+        self.body_reads.lock().unwrap().push(id.to_owned());
         let bytes = std::fs::read(self.path(id)?).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 ledger::error(format!(
