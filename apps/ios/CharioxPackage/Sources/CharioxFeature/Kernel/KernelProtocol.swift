@@ -238,7 +238,7 @@ public enum LocalDaemonResponse: Equatable, Sendable, Decodable {
             self = .nothingToStop
             return
         }
-        if let key = container.allKeys.first(where: { $0.stringValue == "AgentTaskUpdated" }) {
+        if let key = container.allKeys.first(where: { $0.stringValue == "AgentWorkUpdated" }) {
             let payload = try container.decode(AgentTaskUpdatedPayload.self, forKey: key)
             self = .agentTaskUpdated(taskID: payload.task.taskID)
             return
@@ -491,6 +491,10 @@ private struct PromptSubmittedPayload: Decodable, Equatable, Sendable {
 
 private struct AgentTaskUpdatedPayload: Decodable, Equatable, Sendable {
     let task: Task
+
+    enum CodingKeys: String, CodingKey {
+        case task = "work"
+    }
 
     struct Task: Decodable, Equatable, Sendable {
         let taskID: String

@@ -40,7 +40,7 @@ test("goal control applies its compact revision without rebuilding transcript", 
   const updated={...state.agent_work![0]!,room_id:"room",revision:8,state:"blocked",goal:{...state.agent_work![0]!.goal!,paused:true}}
   const calls:string[]=[]
   const client=new LocalIpcClient("/unused-goal-test.sock")
-  client.send=async <TResponse>():Promise<TResponse>=>({AgentTaskUpdated:{session_id:"room",task:updated}} as TResponse)
+  client.send=async <TResponse>():Promise<TResponse>=>({AgentWorkUpdated:{session_id:"room",work:updated}} as TResponse)
   const handlers=createCliCommandActionComposition({client,options:{},preferencesState:()=>({}),isAttached:()=>true,sessionState:()=>state,attachmentState:()=>({id:"terminal"}),focusedAgentId:()=>"agent",applySessionState:(next:RuntimeSession)=>{state=next;calls.push("apply")},refreshAgentPanes:async()=>assert.fail("compact control must not rebuild unrelated panes"),rebuildTranscript:()=>assert.fail("compact control must not rebuild transcript"),requestRootRender:()=>calls.push("render"),flashFooter:(message:string)=>assert.fail(message)} as unknown as Parameters<typeof createCliCommandActionComposition>[0])
   await handlers.handleGoalCommand({kind:"goal",raw:"/goal pause",prompt:"pause"})
   assert.equal(state.agent_work![0]!.revision,8)

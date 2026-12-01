@@ -236,25 +236,25 @@ fn compact_task_wire_shapes_are_bound_to_assigned_protocol493() {
         },
     )
     .unwrap();
-    // Local 1023 (row 816): the updated row names its work `work_id`, as the Room's `agent_work` does.
+    // Local 1023 (row 816): the reply and the event are named for work, and the row names its work `work_id`.
     let mut work = raw.clone();
     work["work_id"] = work.as_object_mut().unwrap().remove("task_id").unwrap();
     assert_eq!(
         response,
-        serde_json::json!({"AgentTaskUpdated":{"session_id":"room","task":work}})
+        serde_json::json!({"AgentWorkUpdated":{"session_id":"room","work":work}})
     );
     assert_eq!(
         event,
-        serde_json::json!({"event":"agent_task_updated","session_id":"room","task":work})
+        serde_json::json!({"event":"agent_work_updated","session_id":"room","work":work})
     );
     use sha2::{Digest, Sha256};
     assert_eq!(
         format!("{:x}", Sha256::digest(response.to_string().as_bytes())),
-        "e37967c00f182bd694d0028804956bdb2b9e97a8275fba64244ec8a531c9d100"
+        "5a9fb250853e922df57848c8733f8c1cbfbb6ff32f4087f18f00ae8af464319a"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(event.to_string().as_bytes())),
-        "21eff240385333304f26d3f2560a726b8a3ecdbb9135e561dd097e409b972187"
+        "7eea514215ad2f7c7a8555a7f9b89e6b2e051bcbb682bfdce732e7e6ee468933"
     );
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,
@@ -285,7 +285,7 @@ fn parked_stop_response_semantics_are_versioned() {
     assert_eq!(value, expected);
     assert_eq!(
         format!("{:x}", Sha256::digest(value.to_string().as_bytes())),
-        "a6ad4fee889417ad1754b33d39f26677cc5eda01c3511d164fd2cd1b7f90b0c4"
+        "d5bf29e4ed35f955a0f33c185b1b71c7f1527bc70b0d2e79f6ec61e67bf0cf4a"
     );
 }
 
@@ -297,7 +297,7 @@ fn owner_agent_cancellation_987_snapshot_and_hash() {
     let bytes = include_bytes!("owner-agent-cancellation-987.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "350a372ae7e73f8382fbbb84eee0ebf68a18fb06d1347e021bc51ae40cfa5d23"
+        "7c1403759d369c557f1256a4774edca6cda85146884200c284ad173083bf2d8a"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

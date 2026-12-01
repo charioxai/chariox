@@ -259,17 +259,17 @@ test("kernel event dispatch applies agent task updates and refuses malformed one
     pending_prompt_id: null,
   }
 
-  await harness.controller.handleKernelEvent({ event: "agent_task_updated", session_id: "session-1", task })
+  await harness.controller.handleKernelEvent({ event: "agent_work_updated", session_id: "session-1", work: task })
   await harness.controller.handleKernelEvent({
-    event: "agent_task_updated",
+    event: "agent_work_updated",
     session_id: "session-1",
-    task: { ...task, revision: 0.5 },
+    work: { ...task, revision: 0.5 },
   })
 
   assert.deepEqual(harness.calls, [
-    "activity:kernel_agent_task_updated",
+    "activity:kernel_agent_work_updated",
     "apply-agent-task:session-1:task-1:3",
-    "activity:kernel_agent_task_updated",
+    "activity:kernel_agent_work_updated",
     "notice:Kernel sent a malformed agent state update.:warning",
   ])
 })
@@ -825,8 +825,8 @@ function sliceRecord(id: string): SliceRecord {
 // MP-08 / MP-09 / MP-10 / MP-11 A12: no full-room/history refresh for compact task events.
 test("compact task event reaches the projection without history refresh", async () => {
   const harness=createHarness()
-  await harness.controller.handleKernelEvent({event:"agent_task_updated",session_id:"session-1",task:{work_id:"task",revision:8} as never})
-  assert.deepEqual(harness.calls,["activity:kernel_agent_task_updated","apply-agent-task:session-1:task:8"])
+  await harness.controller.handleKernelEvent({event:"agent_work_updated",session_id:"session-1",work:{work_id:"task",revision:8} as never})
+  assert.deepEqual(harness.calls,["activity:kernel_agent_work_updated","apply-agent-task:session-1:task:8"])
 })
 
 // MP-08 / MP-10 / MP-11: a pushed revision retires persisted catalog snapshots.

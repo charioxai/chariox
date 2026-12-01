@@ -483,8 +483,8 @@ try {
           await waitFor('CLI task cancellation', async () => { s = await snapshot(); return s.agent_work?.some(t => t.task_id === cancelTask.task_id && t.state === 'cancelled') })
       }
       else {
-        const cancel = unwrap(await client.send(api.cancelAgentTaskRequest(room, attachment, cancelTask.task_id, cancelTask.revision)), 'AgentTaskUpdated')
-        assert.equal(cancel.task?.state, 'cancelled')
+        const cancel = unwrap(await client.send(api.cancelAgentTaskRequest(room, attachment, cancelTask.work_id, cancelTask.revision)), 'AgentWorkUpdated')
+        assert.equal(cancel.work?.state, 'cancelled')
       }
       if (automation) {
         await automation.send('workspace_shell_exec', { command: '/agent focus cancel-check' })

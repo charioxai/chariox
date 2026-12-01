@@ -6214,9 +6214,9 @@ agent `archived` flag are removed (Rooms are still archived). Drill: `local::api
 
 `CancelActivePrompt` keeps its request shape. When the targeted agent has no active
 prompt but owns parked tasks (Waiting tasks whose provider turns have ended), the
-kernel cancels all those tasks and answers `AgentTaskUpdated { session_id, task }` instead
+kernel cancels all those tasks and answers `AgentWorkUpdated { session_id, work }` instead
 of `PromptCancelled`. A request that names `expected_prompt_id` never cancels a
-parked task. Shared clients accept `AgentTaskUpdated` as a successful Stop.
+parked task. Shared clients accept `AgentWorkUpdated` as a successful Stop.
 An unconditional Stop with no active prompt and no unfinished task succeeds with `NothingToStop { session_id, agent_id }`. A Stop
 that names `expected_prompt_id` still returns `no_active_prompt` when that
 prompt is no longer active. Shared shell Stop and rendered Claude interruption
@@ -6271,7 +6271,7 @@ additive; no client minimum is raised, and an old client simply ignores them.
   like each `agent_work` row, names its work `work_id` (local 1023).
 - Both lists follow agent trace visibility: a caller who cannot see an agent's
   trace does not receive its tasks or wakes. Empty lists are omitted.
-- Kernel event `agent_task_updated` (`session_id`, `task`) carries one changed
+- Kernel event `agent_work_updated` (`session_id`, `work`; `agent_task_updated` before local 1023) carries one changed
   task. A subscriber that receives it applies it by `task_id` and `revision` and
   need not wait for the next full snapshot. A wake change, or a task leaving the
   bounded list, still sends the full session snapshot, because no event carries it.
@@ -7786,15 +7786,17 @@ runs. A parked state read and the kernel's park of an unwatched display are not 
 
 ### Owner cancellation of retained work — local 987
 
-`CancelAgentTask { session_id, attachment_id, task_id, revision }` lets the room
-owner cancel one exact task at the displayed revision, including when the agent
-has no active provider turn or another task is running. The kernel cancels only
-that task's retained resources and returns `AgentTaskUpdated`. Stale revisions
+`CancelAgentWork { session_id, attachment_id, work_id, revision }` (local 1023;
+`CancelAgentTask { task_id }` before) lets the room owner cancel one exact piece of
+agent work at the displayed revision, including when the agent has no active
+provider turn or other work is running. The kernel cancels only that work's
+retained resources and returns `AgentWorkUpdated { session_id, work }` (local 1023;
+`AgentTaskUpdated { task }` before), the work row named by `work_id`. Stale revisions
 and foreign room or attachment ownership are refused. A completed task cannot
 be cancelled.
 
 `CancelAgentWake { session_id, attachment_id, wake_id }` independently ends one
-event a waiting task holds and returns `AgentTaskUpdated` for its owning task:
+event a waiting task holds and returns `AgentWorkUpdated` for its owning work:
 a wake (a timer, a watched process, any driver source) or the follow of another
 agent, named by the id `liveness.waiting_events[].cancel_wake_id` carries. It
 preserves the task and uses the normal source cancellation receipt to inform the
@@ -8536,9 +8538,9 @@ While a step is pending or running, or `git_init` or `worktree` failed and was n
 Focused checks: `cargo test -p chariox-kernel --test kernel_websocket_runtime_integration room_setup`, `cargo test -p chariox-kernel --lib room_setup`.
 
 Landing 10 carries local daemon protocol 1006 and relay peer 445. An agent's wait
-can be ended by its owner: `CancelAgentWait { session_id, attachment_id, task_id, started_at_ms }` (the room owner's terminal,
-like `CancelAgentTask`) stops what the wait is on (its timers, watched processes and sources), ends the task and answers
-`AgentTaskUpdated`. The agent is not woken: nothing is delivered to its inbox, and on its next turn it simply is no longer
+can be ended by its owner: `CancelAgentWait { session_id, attachment_id, work_id, started_at_ms }` (the room owner's terminal,
+like `CancelAgentWork`) stops what the wait is on (its timers, watched processes and sources), ends the task and answers
+`AgentWorkUpdated`. The agent is not woken: nothing is delivered to its inbox, and on its next turn it simply is no longer
 registered for the wait. The wait's `provider_tool` row (which now also carries `task_id`) is rewritten in place as
 `"status":"completed"` with `woken_by {kind:"cancelled"}`. A goal's wait is refused (stop the goal), and so is a task that has
 other open work. `RoomListItemActivitySummary.waiting` and `AgentRuntimeActivity.waiting` (omitted when false) say that
@@ -8885,8 +8887,8 @@ wait_started_at_ms, cancel_wake_id?}`. A live wake (timer, process, terminal) an
 each other live registration (a sub-agent's end, a workflow run, another task)
 is one entry; `label` is the kernel's plain words ("sub-agent sub-agent-1",
 "timer check the build"). `liveness.waiting_on` keeps naming only the oldest.
-The owner ends the whole wait with `CancelAgentWait{task_id, started_at_ms}`,
-its `task_id` taken from any entry's `work_id`; `cancel_wake_id` is present for a wake and for the follow
+The owner ends the whole wait with `CancelAgentWait{work_id, started_at_ms}`,
+taken from any entry; `cancel_wake_id` is present for a wake and for the follow
 of another agent, the events with an owner cancel of their own
 (`CancelAgentWake`). A sub-agent's end and a workflow run end on their own or
 with the whole wait.

@@ -410,9 +410,9 @@ async fn exact_owner_task_cancellation_preserves_other_waits_and_active_prompt()
     // owner cancels the task that holds the timers; the ended one is refused with its state.
     let refused = cancel_request(
         &f,
-        serde_json::json!({"CancelAgentTask":{
+        serde_json::json!({"CancelAgentWork":{
             "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-            "task_id": original.task_id, "revision": original.revision,
+            "work_id": original.task_id, "revision": original.revision,
         }}),
     )
     .await
@@ -422,9 +422,9 @@ async fn exact_owner_task_cancellation_preserves_other_waits_and_active_prompt()
     let original = other;
     let response = cancel_request(
         &f,
-        serde_json::json!({"CancelAgentTask":{
+        serde_json::json!({"CancelAgentWork":{
             "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-            "task_id": original.task_id, "revision": original.revision,
+            "work_id": original.task_id, "revision": original.revision,
         }}),
     )
     .await
@@ -770,9 +770,9 @@ async fn exact_owner_task_cancellation_rejects_stale_revision_and_foreign_owner(
     let original = waiting_task(&f, "protected-wait");
     assert!(cancel_request(
         &f,
-        serde_json::json!({"CancelAgentTask":{
+        serde_json::json!({"CancelAgentWork":{
             "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-            "task_id": original.task_id, "revision": original.revision - 1,
+            "work_id": original.task_id, "revision": original.revision - 1,
         }})
     )
     .await
@@ -844,8 +844,8 @@ async fn owner_cancellation_rejects_foreign_room_and_attachment() {
         .is_err());
         assert!(cancel_request(
             &f,
-            serde_json::json!({"CancelAgentTask":{
-                "session_id": room, "attachment_id": attachment, "task_id": original.task_id,
+            serde_json::json!({"CancelAgentWork":{
+                "session_id": room, "attachment_id": attachment, "work_id": original.task_id,
                 "revision": original.revision,
             }})
         )
@@ -1062,7 +1062,7 @@ async fn owner_wait_cancellation_ends_the_wait_without_waking_the_agent_and_the_
             .unwrap()
     };
     assert_eq!(row()["status"], "running");
-    assert_eq!(row()["task_id"], original.task_id.as_str());
+    assert_eq!(row()["work_id"], original.task_id.as_str());
     let waiting = |f: &Fixture| {
         f.state
             .owned
@@ -1078,7 +1078,7 @@ async fn owner_wait_cancellation_ends_the_wait_without_waking_the_agent_and_the_
         .unwrap();
     let request = serde_json::json!({"CancelAgentWait":{
         "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-        "task_id": original.task_id, "started_at_ms": wait.started_at_ms,
+        "work_id": original.task_id, "started_at_ms": wait.started_at_ms,
     }});
     let LocalDaemonResponse::AgentTaskUpdated { task, .. } =
         cancel_request(&f, request.clone()).await.unwrap()
@@ -1347,9 +1347,9 @@ async fn exact_owner_task_cancellation_preserves_a_wait_the_fold_leaves_alone() 
     );
     let response = cancel_request(
         &f,
-        serde_json::json!({"CancelAgentTask":{
+        serde_json::json!({"CancelAgentWork":{
             "session_id": f.request.session_id, "attachment_id": f.request.attachment_id,
-            "task_id": original.task_id, "revision": original.revision,
+            "work_id": original.task_id, "revision": original.revision,
         }}),
     )
     .await

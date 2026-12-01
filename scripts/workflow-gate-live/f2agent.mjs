@@ -34,7 +34,7 @@ const pre={cmd:txt,q0:q0?.length??q0,tasks:tasks.map(t=>({id:t.work_id,status:t.
 console.log('PRE',JSON.stringify(pre));
 const task=tasks.find(t=>JSON.stringify(t).includes('gate_'))??tasks[0];
 const qpB=jq(rig,"select json_extract(payload_json,'$.status'),count(*) from durable_workflow_hot_entities where entity_kind='queued_prompt' group by 1");console.log('QP_BEFORE',JSON.stringify(qpB));
-let cancel;try{cancel=await rig.send({CancelAgentTask:{session_id:rig.sessionId,attachment_id:att,task_id:task.work_id,revision:task.revision}});cancel=JSON.stringify(cancel).slice(0,300)}catch(e){cancel='ERR '+String(e).slice(0,300)}
+let cancel;try{cancel=await rig.send({CancelAgentWork:{session_id:rig.sessionId,attachment_id:att,work_id:task.work_id,revision:task.revision}});cancel=JSON.stringify(cancel).slice(0,300)}catch(e){cancel='ERR '+String(e).slice(0,300)}
 await sleep(4000);
 s=await st();const ents=await rig.allEntries(A);const rs=await runs(rig);
 const post={cancel,tasks:(s.agent_work??[]).filter(t=>t.agent_id===agentId).map(t=>({id:t.work_id,status:t.status})),entries:ents.map(e=>e.entry_id.slice(0,12)+':'+e.disposition+'/'+(e.failure??'')),runs:rs.map(r=>r.status),handoffs:await handoffs(rig),qp:jq(rig,"select json_extract(payload_json,'$.status'),count(*) from durable_workflow_hot_entities where entity_kind='queued_prompt' group by 1"),qpBefore:qpB,orphanDeferred:ents.filter(e=>!isTerminal(e)).length,queued:(s.queued_workflow_prompts??'n/a'),taskKeys:Object.keys(task),taskNow:JSON.stringify((s.agent_work??[]).find(t=>t.work_id===task.work_id)).slice(0,500)};

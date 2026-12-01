@@ -1,5 +1,5 @@
 // Cancel chain with a real Codex Room agent (gpt-6-luna low): the agent starts the workflow through its own
-// `chariox.room.run_command` tool, and the owner cancels the agent's task with CancelAgentTask while the node runs.
+// `chariox.room.run_command` tool, and the owner cancels the agent's task with CancelAgentWork while the node runs.
 // One real model turn per run (the node is the dev-stub unless NODE_PROVIDER=codex). F2_UNGATED=1 drops the gate.
 import {Rig,boot,sleep,recorder,isTerminal,runs,handoffs,wfSource} from './lib.mjs';
 import {rmSync,mkdirSync} from 'node:fs';
@@ -34,7 +34,7 @@ if(!task){say('no workflow task');rec('real-agent-cancel-'+(GATED?'gated':'ungat
 const pre={seen,task:{id:task.work_id,state:task.state,rev:task.revision},entries:GATED?(await rig.allEntries(A)).map(e=>e.disposition):'ungated',runs:await snapRuns(),codex:codexKids(),active:(await st()).active_prompt?.status??null};
 say('PRE',JSON.stringify(pre));
 const tc=Date.now();let cancel='pending',answerMs=null;
-rig.send({CancelAgentTask:{session_id:rig.sessionId,attachment_id:att,task_id:task.work_id,revision:task.revision}}).then(r=>{answerMs=Date.now()-tc;cancel='ANSWER '+JSON.stringify(r).slice(0,160);say('cancel answered after',answerMs,'ms')},e=>{answerMs=Date.now()-tc;cancel='ERR '+String(e).slice(0,300);say('cancel error after',answerMs,'ms',cancel)});
+rig.send({CancelAgentWork:{session_id:rig.sessionId,attachment_id:att,work_id:task.work_id,revision:task.revision}}).then(r=>{answerMs=Date.now()-tc;cancel='ANSWER '+JSON.stringify(r).slice(0,160);say('cancel answered after',answerMs,'ms')},e=>{answerMs=Date.now()-tc;cancel='ERR '+String(e).slice(0,300);say('cancel error after',answerMs,'ms',cancel)});
 let post;const marks={};for(let i=0;i<240;i++){await sleep(500);const el=Date.now()-tc;const sx=await st();const ents=GATED?await rig.allEntries(A):[];
   post={cancel,answerMs,afterMs:el,tasks:(sx.agent_work??[]).filter(x=>x.agent_id===agentId).map(x=>x.state),entries:ents.map(e=>e.disposition+'/'+(e.failure??'')),runs:await snapRuns(),codex:codexKids(),handoffs:await handoffs(rig),orphanDeferred:ents.filter(e=>!isTerminal(e)).length,active:sx.active_prompt?.status??null};
   for(const m of [5000,30000,90000])if(el>=m&&!marks[m]){marks[m]=post.codex;say('codex at +'+m/1000+'s',JSON.stringify(post.codex))}

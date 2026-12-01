@@ -964,7 +964,7 @@ fn a12_task_change_is_a_compact_projection_event() {
         .map(|e| serde_json::to_value(e).unwrap())
         .collect();
     assert!(
-        payloads.iter().any(|e| e["event"] == "agent_task_updated"),
+        payloads.iter().any(|e| e["event"] == "agent_work_updated"),
         "a changed task cannot depend on a full room snapshot"
     );
     assert!(payloads.iter().all(|e| e.get("session").is_none()));
@@ -1271,8 +1271,8 @@ fn a_changed_agent_task_is_one_small_event_and_skips_the_full_snapshot() {
         other => panic!("expected one task event, got {other:?}"),
     }
     let wire = serde_json::to_value(&events[0]).unwrap();
-    assert_eq!(wire["event"], "agent_task_updated");
-    assert_eq!(wire["task"]["state"], "waiting");
+    assert_eq!(wire["event"], "agent_work_updated");
+    assert_eq!(wire["work"]["state"], "waiting");
     // A fresh subscriber gets the current job list, even an empty one, and no task delta.
     assert!(matches!(
         session_projection_changed_events(&current, None).as_slice(),

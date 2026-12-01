@@ -44,7 +44,7 @@ type KernelEventDispatchControllerDeps = {
   ) => Promise<void> | void
   applySessionJobs?: (sessionId: string, jobs: import("@chariox/kernel-client/kernel-events").JobView[]) => Promise<void> | void
   applySessionProcesses?: (sessionId: string, processes: import("@chariox/kernel-client/kernel-events").SessionProcess[]) => Promise<void> | void
-  applyAgentTaskUpdated?: (sessionId: string, task: Extract<KernelEvent, { event: "agent_task_updated" }>["task"]) => Promise<void> | void
+  applyAgentTaskUpdated?: (sessionId: string, task: Extract<KernelEvent, { event: "agent_work_updated" }>["work"]) => Promise<void> | void
   applyAgentActivityChanged: (
     sessionId: string,
     agentActivity: Record<string, unknown>,
@@ -163,13 +163,13 @@ export function createKernelEventDispatchController(
       case "session_snapshot":
         await applySessionSnapshot(event)
         return
-      case "agent_task_updated":
-        deps.recordDaemonActivity("kernel_agent_task_updated")
-        if (!event.session_id || !isRecord(event.task) || typeof event.task.work_id !== "string" || !Number.isSafeInteger(event.task.revision)) {
+      case "agent_work_updated":
+        deps.recordDaemonActivity("kernel_agent_work_updated")
+        if (!event.session_id || !isRecord(event.work) || typeof event.work.work_id !== "string" || !Number.isSafeInteger(event.work.revision)) {
           deps.appendNotice("Kernel sent a malformed agent state update.", "warning")
           return
         }
-        await deps.applyAgentTaskUpdated?.(event.session_id, event.task)
+        await deps.applyAgentTaskUpdated?.(event.session_id, event.work)
         return
       case "agent_activity_changed":
         deps.recordDaemonActivity("kernel_agent_activity_changed")

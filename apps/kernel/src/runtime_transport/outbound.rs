@@ -240,7 +240,7 @@ public_events! {
     SessionProcessesChanged => "session_processes_changed",
     SessionJobsChanged => "session_jobs_changed",
     SessionSnapshot => "session_snapshot",
-    AgentTaskUpdated => "agent_task_updated",
+    AgentTaskUpdated => "agent_work_updated",
     AgentActivityChanged => "agent_activity_changed",
     ProviderRunChanged => "provider_run_changed",
     SessionMetadataChanged => "session_metadata_changed",

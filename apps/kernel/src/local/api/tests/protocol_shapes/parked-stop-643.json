@@ -7,9 +7,9 @@
     }
   },
   "response": {
-    "AgentTaskUpdated": {
+    "AgentWorkUpdated": {
       "session_id": "room",
-      "task": {
+      "work": {
         "work_id": "task",
         "room_id": "room",
         "owner_user_id": "owner",

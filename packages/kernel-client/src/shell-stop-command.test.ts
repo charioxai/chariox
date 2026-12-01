@@ -6,7 +6,7 @@ import { executeShellCommand } from "./shell-executor.js"
 
 for (const [response, message] of [
   [{ PromptCancelled: { cancellation: { prompt: { id: "active" } } } }, "cancellation requested for prompt active"],
-  [{ AgentTaskUpdated: { session_id: "room", task: { work_id: "parked", state: "cancelled" } } }, "cancelled work parked"],
+  [{ AgentWorkUpdated: { session_id: "room", work: { work_id: "parked", state: "cancelled" } } }, "cancelled work parked"],
   [{ NothingToStop: { session_id: "room", agent_id: "agent" } }, "nothing to stop"],
 ] as const) {
   test(`shared stop reports ${message}`, async () => {
@@ -23,14 +23,14 @@ for (const [response, message] of [
 }
 
 for (const [command, request, message] of [
-  ["stop work parked 8", { CancelAgentTask: { session_id: "room", attachment_id: "terminal", task_id: "parked", revision: 8 } }, "cancelled work parked"],
-  ["cancel work parked 8", { CancelAgentTask: { session_id: "room", attachment_id: "terminal", task_id: "parked", revision: 8 } }, "cancelled work parked"],
+  ["stop work parked 8", { CancelAgentWork: { session_id: "room", attachment_id: "terminal", work_id: "parked", revision: 8 } }, "cancelled work parked"],
+  ["cancel work parked 8", { CancelAgentWork: { session_id: "room", attachment_id: "terminal", work_id: "parked", revision: 8 } }, "cancelled work parked"],
   ["stop timer review-timer", { CancelAgentWake: { session_id: "room", attachment_id: "terminal", wake_id: "review-timer" } }, "cancelled timer review-timer"],
 ] as const) {
   test(`shared shell ${command} cancels exact retained work`, async () => {
     const requests: Record<string, unknown>[] = []
     const task = { work_id: "parked", state: command.includes("timer") ? "waiting" : "cancelled" }
-    const response = { AgentTaskUpdated: { session_id: "room", task } }
+    const response = { AgentWorkUpdated: { session_id: "room", work: task } }
     const context = { ...createDefaultShellContext(), sessionId: "room", attachmentId: "terminal", agentId: "unrelated-active-agent" }
     const result = await executeShellCommand(parseShellCommand(command), context, {
       client: { send: async (sent) => { requests.push(sent); return response } },
@@ -38,7 +38,7 @@ for (const [command, request, message] of [
     assert.equal(result.ok, true)
     assert.equal(result.message, message)
     assert.deepEqual(requests, [request])
-    assert.deepEqual(result.data, response.AgentTaskUpdated)
+    assert.deepEqual(result.data, response.AgentWorkUpdated)
   })
 }
 
@@ -59,7 +59,7 @@ for (const command of ["stop work missing 1", "stop timer missing"]) {
     const context = { ...createDefaultShellContext(), sessionId: "room", attachmentId: "terminal" }
     await assert.rejects(executeShellCommand(parseShellCommand(command), context, {
       client: { send: async () => ({ NothingToStop: { session_id: "room", agent_id: "agent" } }) },
-    }), /expected AgentTaskUpdated/)
+    }), /expected AgentWorkUpdated/)
   })
 }
 

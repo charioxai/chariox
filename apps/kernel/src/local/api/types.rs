@@ -720,4 +720,6 @@ pub use workspace::*;
 /// transcript row and `agents.run`'s worker, and an agent reads its inbox events with work keys (`work_id`,
 /// `child_work_id`) and `room agents` with `work`. The hidden turn context is `<chariox-work-context>`.
 /// Stored rows and events keep `task_id`. An `AgentTreeNode` names the prompt it runs now (`active_prompt_id`).
+/// `CancelAgentTask {task_id}` is `CancelAgentWork {work_id}`, `CancelAgentWait` takes `work_id`, and the reply and kernel
+/// event `AgentTaskUpdated {task}` / `agent_task_updated` are `AgentWorkUpdated {work}` / `agent_work_updated`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;

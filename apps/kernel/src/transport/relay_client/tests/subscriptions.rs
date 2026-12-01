@@ -1772,10 +1772,10 @@ async fn task_delta_encrypted_relay_subscription_preserves_prompt_completion_and
         let task_event = expect_named_client_event(
             &mut client_socket,
             &subscription_private_key,
-            "agent_task_updated",
+            "agent_work_updated",
         )
         .await;
-        assert_eq!(task_event.1["task"]["state"], "done");
+        assert_eq!(task_event.1["work"]["state"], "done");
         let snapshot = expect_named_client_event(
             &mut client_socket,
             &subscription_private_key,

@@ -22,7 +22,7 @@ const features: Record<string, FeatureMinimum> = {
   RequestKernelAccess: { feature: "Local-kernel access", minimum: 470 },
   CoverKernelAccessProcess: { feature: "Covering a background process", minimum: 641 },
   ControlRoomWorkflowRuns: { feature: "Room workflow run controls", minimum: 491 },
-  CancelAgentTask: { feature: "Owner cancellation", minimum: requests.agentCancellationMinimumProtocolVersion },
+  CancelAgentWork: { feature: "Owner cancellation", minimum: requests.agentCancellationMinimumProtocolVersion },
   CancelAgentWake: { feature: "Owner timer cancellation", minimum: requests.agentCancellationMinimumProtocolVersion },
   SteerActivePrompt: { feature: "Active prompt steering", minimum: requests.activePromptSteeringMinimumProtocolVersion },
   SubmitPrompt: { feature: "Prompt submission", minimum: requests.promptControlReceiptMinimumProtocolVersion },

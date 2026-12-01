@@ -152,6 +152,7 @@ pub struct CancelActivePromptRequest {
 pub struct CancelAgentTaskRequest {
     pub session_id: String,
     pub attachment_id: String,
+    #[serde(rename = "work_id")]
     pub task_id: String,
     pub revision: u64,
 }
@@ -170,6 +171,7 @@ pub struct CancelAgentWakeRequest {
 pub struct CancelAgentWaitRequest {
     pub session_id: String,
     pub attachment_id: String,
+    #[serde(rename = "work_id")]
     pub task_id: String,
     pub started_at_ms: u64,
 }
