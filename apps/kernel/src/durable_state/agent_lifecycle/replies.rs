@@ -158,7 +158,9 @@ pub(super) fn forward_to_sender_room(
     }
 }
 /// Bind a request read during other work to that turn, so the turn's end
-/// settles it without exposing the turn's answer.
+/// settles it without exposing the turn's answer. A steer whose turn ended while its delivery was
+/// unresolved is read here by a later turn, which answers it in place of the outcome the ended
+/// turn left.
 pub(super) fn read_in_turn(
     tx: &Transaction<'_>,
     room: &str,
@@ -167,7 +169,8 @@ pub(super) fn read_in_turn(
 ) -> Result<(), DaemonError> {
     let asks_reply: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3 AND json_extract(payload,'$.reply_requested')=1 AND json_extract(payload,'$.kind')='message' AND json_extract(payload,'$.state')='pending')",
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3 AND json_extract(payload,'$.reply_requested')=1 AND json_extract(payload,'$.kind')='message'
+             AND (json_extract(payload,'$.state')='pending' OR (json_extract(payload,'$.state') IN ('submitting','uncertain') AND sequence IN (SELECT sequence FROM agent_reply_turn_outcomes))))",
             params![room, agent, sql_integer(sequence)?],
             |r| r.get(0),
         )
