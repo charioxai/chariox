@@ -148,12 +148,29 @@ impl KernelRuntimeState {
         identity: &AgentMoveIdentity,
         readiness: &AgentMoveReadiness,
     ) -> Result<AgentMoveCommitReceipt, DaemonError> {
-        let target = self.ensure_agent_move_target_identity(identity)?;
+        let target = self
+            .owned
+            .agent_moves
+            .target(&identity.operation_id)
+            .ok_or_else(|| move_error("Move target is not prepared"))?;
+        if target.capture.identity != *identity {
+            return Err(move_error("Move target generation changed"));
+        }
         if target.composition.readiness.as_ref() != Some(readiness)
             || &readiness.identity != identity
         {
             return Err(move_error(
                 "Move activation requires its exact verified readiness receipt",
+            ));
+        }
+        if target.retired {
+            if !target.active && target.composition.commit.is_none() {
+                return Err(move_error(
+                    "Move target lease expired before activation and was retired",
+                ));
+            }
+            return Err(move_error(
+                "This Move target was cancelled; start a new generation",
             ));
         }
         if let Some(receipt) = target.composition.commit {

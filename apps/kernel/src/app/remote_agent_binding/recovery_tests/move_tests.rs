@@ -3226,18 +3226,88 @@ async fn row804m_prepared_unactivated_move_expiry_does_not_resurrect_on_restart_
 
     reboot_worker(&mut fixture).await;
 
-    let worker = fixture.workers[0].lock().await;
+    {
+        let worker = fixture.workers[0].lock().await;
+        assert!(
+            worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+            "worker restart must not reinstate an expired unactivated Move lease"
+        );
+        assert!(
+            worker
+                .agent_moves
+                .reconcilable_backing_caller(&leased_agent_id)
+                .is_none(),
+            "unactivated expired target must not expose caller bindings for Return reconciliation"
+        );
+    }
+
+    // Retry from the home kernel: ActivateTarget reports expiry before activation, AbortTarget
+    // proves the target never activated, and home rolls back cleanly so the agent is unfenced,
+    // restored at home, and immediately usable again (including a fresh Move generation).
+    let rollback_err = dispatch_move_value(
+        &fixture,
+        serde_json::json!({
+            "MoveAgentToRemote": {
+                "session_id": session,
+                "agent_ref": fixture.agent_id,
+                "machine_ref": fixture.presences[0].machine_id,
+            }
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(
-        worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
-        "worker restart must not reinstate an expired unactivated Move lease"
+        rollback_err.contains("expired before activation") && rollback_err.contains("rolled back"),
+        "expected verified rollback error after pre-activation lease expiry: {rollback_err}"
     );
-    assert!(
-        worker
-            .agent_moves
-            .reconcilable_backing_caller(&leased_agent_id)
-            .is_none(),
-        "unactivated expired target must not expose caller bindings for Return reconciliation"
-    );
+    {
+        let home = fixture.home.lock().await;
+        let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+        assert!(
+            agent.remote_execution().is_none(),
+            "verified rollback must restore agent to home execution"
+        );
+        assert!(
+            agent.agent_move().is_none(),
+            "verified rollback must clear unsettled Move status"
+        );
+        assert!(
+            !home
+                .agent_moves
+                .dispatch_fenced(&session, &fixture.agent_id),
+            "verified rollback must release the home dispatch fence so the agent is usable again"
+        );
+    }
+
+    // Fresh Move generation succeeds cleanly now that the stalled generation rolled back.
+    let moved = dispatch_move_value(
+        &fixture,
+        serde_json::json!({
+            "MoveAgentToRemote": {
+                "session_id": session,
+                "agent_ref": fixture.agent_id,
+                "machine_ref": fixture.presences[1].machine_id,
+            }
+        }),
+    )
+    .await
+    .expect("fresh Move generation succeeds after verified rollback");
+    assert!(matches!(
+        moved,
+        crate::local::LocalDaemonResponse::AgentMovedToRemote { .. }
+    ));
+    {
+        let home = fixture.home.lock().await;
+        assert!(
+            home.agents()
+                .get_agent(&fixture.agent_id)
+                .unwrap()
+                .remote_execution()
+                .is_some(),
+            "agent can be moved cleanly after verified rollback of expired committed Move"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
