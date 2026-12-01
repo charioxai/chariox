@@ -116,7 +116,7 @@ impl Rooms {
     }
 
     async fn use_receipt_provider(&self, provider: &str) {
-        let mut app = self.app.lock().await;
+        let app = self.app.lock().await;
         let old = app
             .providers()
             .get_run_for_agent(&self.peer_room, self.peer.id())

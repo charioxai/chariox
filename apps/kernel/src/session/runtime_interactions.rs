@@ -671,7 +671,7 @@ impl RuntimeInteraction {
         self
     }
 
-    pub(crate) fn as_pane_status(mut self) -> Self {
+    pub(crate) fn with_pane_status(mut self) -> Self {
         self.presentation = RuntimeInteractionPresentation::PaneStatus;
         self
     }

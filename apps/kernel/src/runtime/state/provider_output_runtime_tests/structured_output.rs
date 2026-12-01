@@ -2425,7 +2425,7 @@ async fn assert_received_output_survives_publication_deferral(case: PublicationD
     )
     .unwrap();
     let app = Arc::new(Mutex::new(app));
-    let mut runtime = owned_runtime_state(&app).await;
+    let runtime = owned_runtime_state(&app).await;
     if matches!(case, PublicationDeferral::CancelAfterCapture) {
         let probe = runtime.observe_provider_history_write_for_test(run.id());
         struct ReleaseWrite(Arc<tokio::sync::Notify>);

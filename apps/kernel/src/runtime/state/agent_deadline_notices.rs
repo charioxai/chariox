@@ -374,7 +374,7 @@ impl KernelRuntimeState {
         let already_told = self
             .owned
             .durable_state_store
-            .agent_inbox_occurrence(&deadline.session_id, &parent.id(), &occurrence_id)?
+            .agent_inbox_occurrence(&deadline.session_id, parent.id(), &occurrence_id)?
             .into_iter()
             .any(|event| event.source_id == source);
         if !already_told {
@@ -385,7 +385,7 @@ impl KernelRuntimeState {
             );
             let event = urgent(occurrence(
                 &deadline.session_id,
-                &parent.id(),
+                parent.id(),
                 &source,
                 &occurrence_id,
                 "child_time_limit_ended",
@@ -401,7 +401,7 @@ impl KernelRuntimeState {
         }
         // Boxed: the delivery of this notice can itself be refused by the parent's own ended
         // limit, which walks further up instead of recursing here.
-        Box::pin(self.deliver_agent_inbox(&deadline.session_id, &parent.id())).await?;
+        Box::pin(self.deliver_agent_inbox(&deadline.session_id, parent.id())).await?;
         Ok(())
     }
 

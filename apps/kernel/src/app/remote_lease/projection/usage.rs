@@ -240,7 +240,8 @@ impl RemoteLeaseRuntime<'_> {
         prompt: &str,
         run: &mut crate::provider::RuntimeProviderRun,
     ) {
-        self.bind_worker_turn_usage(leased, &run.id().to_string(), &[], None, Some(prompt), run)
+        let run_id = run.id().to_owned();
+        self.bind_worker_turn_usage(leased, &run_id, &[], None, Some(prompt), run)
             .unwrap();
     }
 

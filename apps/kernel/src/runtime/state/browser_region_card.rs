@@ -3,7 +3,7 @@ use super::*;
 mod room_browser;
 use crate::session::{RuntimeInteractionBrowserRegion, RuntimeInteractionView};
 use crate::transport::runtime_tools::RequestPopupBrowserRegionArgs;
-pub(in crate::runtime::state) use room_browser::{RoomPopupRegionReply, RoomPopupRegionRequest};
+pub(in crate::runtime::state) use room_browser::RoomPopupRegionRequest;
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

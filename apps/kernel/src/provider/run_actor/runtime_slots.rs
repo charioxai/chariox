@@ -35,15 +35,14 @@ pub(super) struct ProviderRunRuntimeRegistry {
     cleared_runs: Arc<Mutex<BTreeSet<String>>>,
     assessment_outputs: Arc<Mutex<BTreeMap<String, crate::provider::ProviderPromptSignalBatch>>>,
     #[cfg(test)]
-    clear_handoff_probe: Arc<
-        Mutex<
-            Option<(
-                std::sync::mpsc::SyncSender<()>,
-                std::sync::mpsc::Receiver<()>,
-            )>,
-        >,
-    >,
+    clear_handoff_probe: Arc<Mutex<Option<ClearHandoffProbe>>>,
 }
+
+#[cfg(test)]
+type ClearHandoffProbe = (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 impl ProviderRunRuntimeRegistry {
     pub(super) fn store_assessment_output(

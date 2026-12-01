@@ -19,6 +19,7 @@ pub struct PersonInboxCard {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum PersonInboxCardBody {
     /// A pending interaction of the Room, as the Room shows it, so answering it here or in the
     /// Room is the same `RespondToInteraction`.

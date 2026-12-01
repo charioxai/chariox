@@ -74,7 +74,7 @@ impl InteractionSurface {
     ) -> RuntimeInteraction {
         match self {
             Self::Card(name) => interaction.with_card_type(name),
-            Self::PaneStatus => interaction.as_pane_status(),
+            Self::PaneStatus => interaction.with_pane_status(),
             Self::Hidden => interaction.hidden(),
         }
     }

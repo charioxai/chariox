@@ -54,8 +54,7 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
     let sibling_run = run("claude-resource-sibling", "x=bytearray(1024)");
     let mut heavy =
         initialize_claude_runtime(&heavy_run).expect("Claude stream launch should succeed");
-    let mut sibling =
-        initialize_claude_runtime(&sibling_run).expect("unrelated stream should launch");
+    let sibling = initialize_claude_runtime(&sibling_run).expect("unrelated stream should launch");
     let activity = crate::app::PromptActivityStore::default();
     activity.write().insert(
         heavy_run.id().into(),

@@ -1126,11 +1126,11 @@ fn assert_leased_usage_model_with_runs(
         panic!("second leased prompt starts")
     };
     let mut second_event = event;
-    if let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+    let crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
         completions,
         provider_run,
         ..
-    } = &mut second_event
+    } = &mut second_event;
     {
         completions[0].home_prompt_id = Some(second.id().into());
         completions[0].message_id = "second-usage-completion".into();

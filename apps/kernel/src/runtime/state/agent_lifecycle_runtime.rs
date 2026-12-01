@@ -1655,7 +1655,7 @@ impl KernelRuntimeState {
         let mut tasks = self.owned.durable_state_store.agent_tasks_to_sweep()?;
         // Live work first: the task with the freshest progress is the newest turn's, and a
         // restored backlog (20A7 11-27: 2466 old tasks of 612 agents) never asks before it.
-        tasks.sort_by(|a, b| b.last_progress_at_ms.cmp(&a.last_progress_at_ms));
+        tasks.sort_by_key(|task| std::cmp::Reverse(task.last_progress_at_ms));
         // A pass that always restarts at the newest task starves the oldest under sustained
         // arrivals (review, 11-28), so the last wait of the budget is reserved for a walk
         // from the oldest end: a finished task that still owes its outcome is reconciled
