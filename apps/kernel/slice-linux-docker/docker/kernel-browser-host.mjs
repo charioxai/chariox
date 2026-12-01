@@ -886,7 +886,11 @@ export class KernelBrowserHost {
   async open(url, tabId = `host-tab-${randomUUID()}`, { signal, downloadSession, background = false } = {}) {
     // A background Tab leaves the shown Tab, and the native claim on it, as they are.
     const closing = !background ? this.closeCompositors() : null;
-    if (!background) this.foreground.reset();
+    if (!background) {
+      this.foreground.reset();
+      // Opening a foreground tab supersedes older native restore intent, letting open() take the fast path.
+      this.pendingActive = null;
+    }
     await Promise.all([closing, this.createTab(url, tabId, { signal, downloadSession, background })]);
     const tab = this.tabs.get(tabId);
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);

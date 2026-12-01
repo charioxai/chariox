@@ -4027,3 +4027,15 @@ test('toolbar BrowserBack/BrowserForward succeed across distinct loaders without
   );
   assert.deepEqual(navigatedEntries, [10, 20], 'refused history calls must not dispatch');
 }));
+
+test('foreground open clears stale pendingActive and takes the fast path without full reconcile', () => using(async ({ host }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/one' });
+  host.pendingActive = { tab_id: first.tab_id, app_origin: null, apps: [], until: Date.now() + 5000, known: new Set() };
+  let reconciles = 0;
+  const origReconcile = host.reconcile.bind(host);
+  host.reconcile = async (...args) => { reconciles++; return origReconcile(...args); };
+  const second = await host.request({ op: 'open', url: 'https://example.com/two' });
+  assert.equal(host.pendingActive, null, 'foreground open supersedes prior restore intent');
+  assert.equal(reconciles, 0, 'foreground open must take the fast path without full reconcile');
+  assert.equal(second.active_tab_id, second.tab_id);
+}, { realCdp: true }));
