@@ -40,15 +40,37 @@ function runPreparation(t, script, fail = '') {
   return { result, calls };
 }
 
+function assertLinuxComponentsSwapOrder(workflow) {
+  const step = memoryStep(workflow);
+  const condition = step.block.match(/^        if:\s*(.+)$/m)?.[1]?.trim();
+  assert.ok(
+    condition === "runner.os == 'Linux'"
+      || condition === "runner.os == 'Linux' && matrix.check == 'components'"
+      || condition === "matrix.check == 'components' && runner.os == 'Linux'",
+    `swap setup must run on the Linux components job, got condition: ${condition ?? '<missing>'}`,
+  );
+  const compileStart = workflow.indexOf('      - name: Test kernel App routing and durable writer');
+  assert.ok(compileStart >= 0, 'Linux components job must run kernel App routing and durable writer tests');
+  assert.ok(step.start < compileStart, 'swap setup must run before kernel libtest compilation');
+  return step;
+}
+
 test('App kernel compilation uses the existing Linux memory prerequisite before compiling', t => {
-  const step = memoryStep(apps);
-  assert.match(step.block, /if:\s*runner\.os\s*==\s*'Linux'/);
-  assert.ok(step.start < apps.indexOf('      - name: Test kernel App routing and durable writer'));
+  const step = assertLinuxComponentsSwapOrder(apps);
   const expected = runPreparation(t, memoryStep(core).script);
   const actual = runPreparation(t, step.script);
   assert.equal(expected.result.status, 0, expected.result.stderr);
   assert.equal(actual.result.status, 0, actual.result.stderr);
   assert.deepEqual(actual.calls, expected.calls, 'the two hosted kernel builds prepare the same memory envelope');
+});
+
+test('restricting swap setup to native-cli leaves Linux components unswapped and is detected', () => {
+  const wrong = apps.replace(
+    "      - name: Add swap for the kernel test build\n        if: runner.os == 'Linux'",
+    "      - name: Add swap for the kernel test build\n        if: runner.os == 'Linux' && matrix.check == 'native-cli'",
+  );
+  assert.notEqual(wrong, apps);
+  assert.throws(() => assertLinuxComponentsSwapOrder(wrong));
 });
 
 test('an unavailable App kernel memory prerequisite fails instead of proceeding unswapped', t => {

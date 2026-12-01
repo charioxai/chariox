@@ -89,7 +89,12 @@ function protocolJobs(source) {
     if (job.check === 'native-cli') {
       assert.equal(contract, undefined);
     } else {
-      assert.ok(job.steps.some(step => step.name === 'Test kernel App routing and durable writer'));
+      const kernelIndex = job.steps.findIndex(step => step.name === 'Test kernel App routing and durable writer');
+      assert.ok(kernelIndex >= 0);
+      if (job.platform === 'ubuntu-latest') {
+        const swapIndex = job.steps.findIndex(step => step.name === 'Add swap for the kernel test build');
+        assert.ok(swapIndex >= 0 && swapIndex < kernelIndex, 'Linux components job must add swap before kernel libtest');
+      }
       assert.ok(contract, `${job.platform} must run protocol and catalog assertions`);
       assert.deepEqual(
         activeCommands(contract),
@@ -220,6 +225,15 @@ test('moving protocol and catalog checks to the native guard is detected', () =>
   const wrong = workflow.replace(
     "name: Check shared protocol snapshots and terminal catalog\n        if: matrix.check == 'components'",
     "name: Check shared protocol snapshots and terminal catalog\n        if: matrix.check == 'native-cli'",
+  );
+  assert.notEqual(wrong, workflow);
+  assert.throws(() => protocolJobs(wrong));
+});
+
+test('restricting swap setup to native-cli is detected in the matrix plan', () => {
+  const wrong = workflow.replace(
+    "      - name: Add swap for the kernel test build\n        if: runner.os == 'Linux'",
+    "      - name: Add swap for the kernel test build\n        if: runner.os == 'Linux' && matrix.check == 'native-cli'",
   );
   assert.notEqual(wrong, workflow);
   assert.throws(() => protocolJobs(wrong));
