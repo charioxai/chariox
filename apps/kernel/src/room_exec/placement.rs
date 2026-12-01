@@ -50,10 +50,13 @@ pub(super) struct Placed {
     pub(super) started_there: std::sync::atomic::AtomicBool,
     /// When a list last asked that kernel how it holds the launch.
     pub(super) asked_at: std::sync::Mutex<Option<std::time::Instant>>,
-    /// A list is asking that kernel now: no other list asks until it has its answer.
-    pub(super) asking: std::sync::atomic::AtomicBool,
+    /// Held while a list asks that kernel: one ask at a time, and a list that waited for another's
+    /// ask can use its answer.
+    pub(super) asking: tokio::sync::Mutex<()>,
     /// That kernel's latest answer; `None` before one, or once it lists the launch no more.
     pub(super) there: std::sync::Mutex<Option<super::ExecState>>,
+    /// When that answer came.
+    pub(super) answered_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl Placed {
@@ -61,18 +64,32 @@ impl Placed {
         *self.asked_at.lock().expect("placed launch poisoned")
     }
 
-    /// Starts this list's ask, unless another list is asking; the ask ends when the guard drops.
-    pub(super) fn begin_ask(&self) -> Option<Asking<'_>> {
-        self.asking
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .ok()?;
+    /// Asks that kernel how it holds the launch, for a list that began at `listed_at`, one list at
+    /// a time. A list that waited for another list's ask uses its answer when it came after this
+    /// list began, and a start confirmed meanwhile is not asked again.
+    pub(super) async fn ask(&self, listed_at: std::time::Instant, deadline: tokio::time::Instant) {
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        let Ok(_asking) = tokio::time::timeout_at(deadline, self.asking.lock()).await else {
+            return;
+        };
+        let answered_at = *self.answered_at.lock().expect("placed launch poisoned");
+        if self
+            .started_there
+            .load(std::sync::atomic::Ordering::Acquire)
+            || answered_at.is_some_and(|at| at >= listed_at)
+        {
+            return;
+        }
         *self.asked_at.lock().expect("placed launch poisoned") = Some(std::time::Instant::now());
-        Some(Asking(self))
+        let Some(remote_id) = self.remote_id.get() else {
+            return;
+        };
+        if let Ok(Ok(there)) = tokio::time::timeout_at(deadline, self.target.state(remote_id)).await
+        {
+            self.seen_there(there);
+        }
     }
 
     pub(super) fn seen_there(&self, state: Option<super::ExecState>) {
@@ -90,20 +107,10 @@ impl Placed {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         *self.there.lock().expect("placed launch poisoned") = state;
+        *self.answered_at.lock().expect("placed launch poisoned") = Some(std::time::Instant::now());
     }
 
     pub(super) fn last_seen_there(&self) -> Option<super::ExecState> {
         self.there.lock().expect("placed launch poisoned").clone()
-    }
-}
-
-/// One list's ask of a placed launch's kernel, in progress.
-pub(super) struct Asking<'a>(&'a Placed);
-
-impl Drop for Asking<'_> {
-    fn drop(&mut self) {
-        self.0
-            .asking
-            .store(false, std::sync::atomic::Ordering::Release);
     }
 }

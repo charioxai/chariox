@@ -535,10 +535,12 @@ impl RoomExecService {
     /// it says the launch runs: held there, it reads as held with that wait; not yet confirmed (no
     /// answer yet, or still starting there), it reads as starting, never as running. One list asks
     /// the other kernels within one bound, at most a few at a time, the launches asked least
-    /// recently first; a launch is asked by one list at a time, and every answer stays with its
-    /// launch, so each list, from any caller, names the latest one known.
+    /// recently first; a launch is asked by one list at a time, a list that finds it being asked
+    /// uses that answer, and every answer stays with its launch, so each list, from any caller,
+    /// names the latest one known.
     pub async fn list_with_placed(&self, session_id: &str) -> Vec<ExecSummary> {
         use futures_util::StreamExt as _;
+        let listed_at = std::time::Instant::now();
         let mut execs = self.list(session_id);
         let mut unconfirmed = execs
             .iter()
@@ -565,22 +567,7 @@ impl RoomExecService {
             .map(|(_, _, placed)| placed.clone())
             .collect::<Vec<_>>();
         futures_util::stream::iter(asks)
-            .map(|placed| async move {
-                if tokio::time::Instant::now() >= deadline {
-                    return;
-                }
-                let Some(_asking) = placed.begin_ask() else {
-                    return;
-                };
-                let Some(remote_id) = placed.remote_id.get() else {
-                    return;
-                };
-                if let Ok(Ok(there)) =
-                    tokio::time::timeout_at(deadline, placed.target.state(remote_id)).await
-                {
-                    placed.seen_there(there);
-                }
-            })
+            .map(|placed| async move { placed.ask(listed_at, deadline).await })
             .buffer_unordered(PLACED_STATE_ASKS)
             .collect::<Vec<()>>()
             .await;
@@ -849,6 +836,7 @@ impl RoomExecService {
             asked_at: Default::default(),
             asking: Default::default(),
             there: Default::default(),
+            answered_at: Default::default(),
         })));
         record.changed.notify_waiters();
         Ok(())
