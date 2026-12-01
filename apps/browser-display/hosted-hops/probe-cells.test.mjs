@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCellCarrierRecord, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, validateResizeTransition } from './probe-cells.mjs';
+import { buildCellCarrierRecord, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, resolveTrialPlan, validateResizeTransition } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -526,4 +526,102 @@ test('captureSettledReference binds to acknowledged source dimensions, supports 
     now,
   });
   assert.deepEqual(ref2, { width: 1438, file: 'ref2-2.png' }, 'must recapture when acknowledged width shifts right after capture');
+
+  // Height-gated calibration waits until BOTH width and height match acknowledged dimensions.
+  clock = 0;
+  const refWH = await captureSettledReference({
+    readWidth: async () => 1440,
+    readAckWidth: async () => 1440,
+    readHeight: async () => (clock < 1500 ? 1080 : 900),
+    readAckHeight: async () => 900,
+    capture: async () => 'ref-wh.png',
+    wantW: 1440,
+    wantH: 900,
+    prevW: 1920,
+    tolerancePx: 0,
+    settleMs: 350,
+    postWaitMs: 200,
+    postConfirmMs: 100,
+    pollMs: 50,
+    timeoutMs: 5000,
+    sleep,
+    now,
+  });
+  assert.deepEqual(refWH, { width: 1440, height: 900, file: 'ref-wh.png' }, 'must wait for acknowledged height as well as width');
+});
+
+test('C9 height validation rejects absent height when ackH is finite and rejects pre-height crop matches', () => {
+  // Absent afterH when ackH is finite must fail (never silently pass).
+  assert.equal(validateResizeTransition({ beforeW: 1920, afterW: 1440, expectedStartW: 1920, expectedEndW: 1440, afterH: null, ackW: 1440, ackH: 900 }), false);
+  // Height-only transition validates when height moves and matches ackH.
+  assert.equal(validateResizeTransition({ beforeW: 1440, afterW: 1440, expectedStartW: 1440, expectedEndW: 1440, beforeH: 1080, afterH: 900, expectedStartH: 1080, expectedEndH: 900, ackW: 1440, ackH: 900 }), true);
+  // Crop match occurring while layout was still proven not at target (latency_ms < lastNotAtTargetMs) is rejected.
+  assert.equal(evaluateResizeSample({ latency_ms: 45, matched_target: true }, { confirmed: true, ms: 260, lastNotAtTargetMs: 200 }), null);
+  assert.equal(evaluateResizeSample({ latency_ms: 235, matched_target: true }, { confirmed: true, ms: 260, lastNotAtTargetMs: 200 }), 235);
+});
+
+test('parseSelkiesStreamResolution uses server-realized stream_resolution and ignores foreign displays or invalid messages', () => {
+  assert.deepEqual(
+    parseSelkiesStreamResolution(JSON.stringify({ type: 'stream_resolution', width: 1440, height: 900 }), 1),
+    { physicalWidth: 1440, physicalHeight: 900, width: 1440, height: 900 },
+  );
+  assert.deepEqual(
+    parseSelkiesStreamResolution(JSON.stringify({ type: 'stream_resolution', width: 2560, height: 1600, displayId: 'primary' }), 2),
+    { physicalWidth: 2560, physicalHeight: 1600, width: 1280, height: 800 },
+  );
+  assert.equal(parseSelkiesStreamResolution(JSON.stringify({ type: 'stream_resolution', width: 1920, height: 1080, displayId: 'secondary' }), 1), null);
+  assert.equal(parseSelkiesStreamResolution(JSON.stringify({ type: 'system_stats', width: 1920, height: 1080 }), 1), null);
+  assert.equal(parseSelkiesStreamResolution('not-json', 1), null);
+});
+
+test('C10b interval carrier accounting catches transient relay attachment between reads and excludes post-interval frames', () => {
+  const obs = createCarrierObserver({ relayOrigin: 'https://relay.example', kernelPort: 5555 });
+  const enc = new TextEncoder();
+  const dcFrame = (text) => {
+    const body = enc.encode(text);
+    const out = new Uint8Array(body.length + 1);
+    out[0] = 0;
+    out.set(body, 1);
+    return out;
+  };
+  const cxr1Event = (subscriptionId) => {
+    const hdr = enc.encode(JSON.stringify({ kind: 'client_event', subscription_id: subscriptionId, event_id: 1, sender_public_key: 'pk', nonce: '0123456789abcdef' }));
+    const body = new Uint8Array(8 + hdr.length + 16);
+    body.set([67, 88, 82, 49]);
+    new DataView(body.buffer).setUint32(4, hdr.length);
+    body.set(hdr, 8);
+    return body.buffer;
+  };
+  const relayWs = obs.onWsOpen('wss://relay.example/ws');
+  const chId = obs.onRtcOpen('chariox');
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-direct', subscription_scope: 'kernel_browser_display' })), true);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-direct' })), false);
+  const start = obs.snapshot('mirror', { displaySubIds: ['sub-direct'], requireExplicitDisplayId: true });
+  // During the 4s interval, a transient relay subscription attaches, delivers a frame, and detaches before end snapshot.
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-transient-relay', subscription_scope: 'kernel_browser_display' }), true);
+  obs.onWsFrame(relayWs, cxr1Event('sub-transient-relay'), false);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-direct' })), false);
+  // End snapshot taken strictly at 4s end (sub-transient-relay is already gone from DOM, but MutationObserver observed it).
+  const end = obs.snapshot('mirror', { displaySubIds: ['sub-direct'], requireExplicitDisplayId: true });
+  // Post-interval relay frame arrives AFTER interval end: must NOT pollute the 4s interval delta.
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-post-interval', subscription_scope: 'kernel_browser_display' }), true);
+  obs.onWsFrame(relayWs, cxr1Event('sub-post-interval'), false);
+
+  // With MutationObserver-captured transient sub ID, mixed relay attachment during the interval is caught.
+  const caught = buildCellCarrierRecord(start, end, {
+    mirrorUsed: false,
+    displayUsed: true,
+    displaySubIds: ['sub-direct', 'sub-transient-relay'],
+  });
+  assert.equal(caught.displayRoute, 'mixed', 'transient relay display attachment during interval must be detected');
+  assert.equal(caught.relayDisplayFrames, 1);
+
+  // Without transient relay attachment, post-interval frame on sub-post-interval is excluded from the interval delta.
+  const clean = buildCellCarrierRecord(start, end, {
+    mirrorUsed: false,
+    displayUsed: true,
+    displaySubIds: ['sub-direct', 'sub-post-interval'],
+  });
+  assert.equal(clean.displayRoute, 'direct', 'post-interval relay frame after end snapshot must not taint the measured interval');
+  assert.equal(clean.relayDisplayFrames, 0);
 });

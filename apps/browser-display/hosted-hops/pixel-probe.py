@@ -106,7 +106,9 @@ try:
    if 'target' in active and active['target_ink_baseline_absent'] and active['input'] is not None and now>=active['input'] and 'first_heading_ink_at'not in active:
     rgb=pixels[:,:,[2,1,0]].mean(axis=2);bg=float(np.median(rgb[active['target_background_mask']]));fraction=float(np.mean((rgb[active['target_ink_mask']]-bg)*active['target_ink_polarity']>24))
     if fraction>=.70:active['first_heading_ink_at']=now;active['first_heading_ink_fraction']=fraction
-   target_ok='target'not in active or float(np.mean(np.any(np.abs(pixels[:,:,[2,1,0]].astype(np.int16)-active['target'].astype(np.int16))>24,axis=2)))<.025
+   target_diff=float(np.mean(np.any(np.abs(pixels[:,:,[2,1,0]].astype(np.int16)-active['target'].astype(np.int16))>24,axis=2))) if 'target' in active else 0.0
+   if 'target' in active and active['input'] is not None and (active.get('min_target_diff') is None or target_diff<active['min_target_diff']):active['min_target_diff']=target_diff
+   target_ok='target'not in active or target_diff<.025
    if active.get('glyph_target'):
     rgb=pixels[:,:,[2,1,0]].mean(axis=2);bg=float(np.median(rgb[active['target_background_mask']]));mask=active['target_ink_mask'];fraction=float(np.mean((rgb[mask]-bg)*active['target_ink_polarity']>24))if mask.any()else 0.0
     target_ok=active['target_ink_baseline_absent'] and fraction>=.70
@@ -119,5 +121,5 @@ try:
    if active and active['mode']=='latency' and active['input'] is not None:
     candidate=next((v for v in active['changes'] if v['at']>=active['input']),None)
     if candidate:emit({'kind':'latency','id':active['id'],'input_at':active['input'],'presented_at':candidate['at'],'latency_ms':candidate['at']-active['input'],'changed_pixels':candidate['changed_pixels'],'changed_columns':candidate['changed_columns'],'changed_rows':candidate['changed_rows'],'caret_columns':active['caret_columns'],'first_qualifying_presented_change_at':active.get('first_change_at'),'first_change_latency_ms':active.get('first_change_at')-active['input']if active.get('first_change_at')else None,'roi':active['roi'],'luminance_samples':active['luminance_samples'],'qualified_mean':mean,'luminance_range':active.get('luminance'),'target_heading_ink':{'method':'known settled-heading foreground mask, >=70% known stroke pixels signed contrast>=24 levels against current heading background; real target chooses dark/light polarity; negative closed-panel stroke match<10%','target_pixels':active.get('target_ink_pixels'),'polarity':active.get('target_ink_polarity'),'baseline_fraction':active.get('target_ink_baseline_fraction'),'baseline_absent':active.get('target_ink_baseline_absent'),'first_fraction':active.get('first_heading_ink_fraction'),'first_presented_at':active.get('first_heading_ink_at'),'latency_ms':active.get('first_heading_ink_at')-active['input']if active.get('first_heading_ink_at')else None}if 'target' in active else None});active=None
-    elif now-active['input']>8000:emit({'kind':'latency','id':active['id'],'input_at':active['input'],'latency_ms':None,'reason':'no qualifying presented pixel change within 8s','roi':active['roi']});active=None
+    elif now-active['input']>8000:emit({'kind':'latency','id':active['id'],'input_at':active['input'],'latency_ms':None,'reason':'no qualifying presented pixel change within 8s','roi':active['roi'],'min_target_diff':active.get('min_target_diff')});active=None
 finally:lib.XCloseDisplay(d)

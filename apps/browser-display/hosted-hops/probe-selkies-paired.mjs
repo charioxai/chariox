@@ -99,7 +99,7 @@ async function cdpEval(expression) {
 
 function observeScript() {
   const at = () => performance.timeOrigin + performance.now();
-  globalThis.__skProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0 };
+  globalThis.__skProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0, streamResolution: null };
   globalThis.__skArmKind = null;
   for (const kind of ['pointerdown', 'keydown', 'wheel', 'pointermove']) {
     window.addEventListener(kind, e => {
@@ -130,6 +130,23 @@ function observeScript() {
       ws.addEventListener('message', e => {
         const len = typeof e.data === 'string' ? e.data.length : (e.data?.byteLength ?? e.data?.size ?? 0);
         globalThis.__skProbe.wsDownBytes += len;
+        if (typeof e.data === 'string' && e.data.startsWith('{') && e.data.includes('stream_resolution')) {
+          try {
+            const obj = JSON.parse(e.data);
+            if (obj?.type === 'stream_resolution' && (obj.displayId || 'primary') === 'primary') {
+              const physW = parseInt(obj.width, 10);
+              const physH = parseInt(obj.height, 10);
+              if (Number.isFinite(physW) && Number.isFinite(physH) && physW > 0 && physH > 0) {
+                globalThis.__skProbe.streamResolution = {
+                  physicalWidth: physW,
+                  physicalHeight: physH,
+                  seq: (globalThis.__skProbe.streamResolution?.seq ?? 0) + 1,
+                  at: at(),
+                };
+              }
+            }
+          } catch {}
+        }
       });
       return ws;
     },
@@ -275,12 +292,19 @@ try {
     return file;
   }
 
-  async function dismissWikiBanner() {
-    const close = await pageControl('.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button');
-    if (close) {
-      await page.mouse.click(close.cx, close.cy);
-      await page.waitForTimeout(800);
+  async function dismissWikiBanner(waitMs = 3500) {
+    const sel = '.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button';
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      const close = await pageControl(sel);
+      if (close) {
+        await page.mouse.click(close.cx, close.cy);
+        await page.waitForTimeout(800);
+        return true;
+      }
+      await page.waitForTimeout(250);
     }
+    return false;
   }
 
   const cpuStartAll = await cpu.sample();
@@ -288,59 +312,77 @@ try {
   async function runResizeCell(label) {
     console.error(`[sk] ${label}`);
     const samples = [];
-    const readSourceWidth = () => cdpEval('window.innerWidth').catch(() => null);
+    const readSourceSize = () => cdpEval('({ width: window.innerWidth, height: window.outerHeight, innerHeight: window.innerHeight })').catch(() => null);
+    const readSourceWidth = async () => (await readSourceSize())?.width ?? null;
+    const readSourceHeight = async () => {
+      const s = await readSourceSize();
+      return s && Number.isFinite(s.innerHeight) && s.innerHeight > 0 && Number.isFinite(s.height) ? s.height : null;
+    };
     const sleepMs = ms => page.waitForTimeout(ms);
     try {
       await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
       await page.waitForTimeout(2000);
-      await dismissWikiBanner();
+      await dismissWikiBanner(4000);
       const baseSurf = await surface().boundingBox();
       const smallTargetW = viewportW > 1500 ? 1440 : Math.max(900, viewportW - 320);
       const smallTargetH = viewportH > 960 ? 900 : Math.max(600, viewportH - 160);
       const roi = clampPhysicalRoi({ x: baseSurf.x + Math.min(420, Math.round(smallTargetW * 0.35)), y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
-      // Read Selkies's realized stream width in source CSS pixels (aligned by Selkies even when the requested viewport is odd).
-      const readRealizedWidth = async (fallbackW) => page.evaluate(({ scale, fb }) => {
-        const el = document.querySelector('canvas, video');
-        const physW = el?.tagName === 'VIDEO' ? el.videoWidth : el?.width;
-        if (Number.isFinite(physW) && physW > 0) return Math.round(physW / scale);
-        return Math.floor(fb / 2) * 2;
-      }, { scale: dpr, fb: fallbackW }).catch(() => Math.floor(fallbackW / 2) * 2);
+      // Read Selkies's server-realized (width, height) from its stream_resolution WebSocket broadcast,
+      // never from the optimistically-resized local <canvas> dimensions.
+      const readServerResolution = async () => page.evaluate(scale => {
+        const r = globalThis.__skProbe?.streamResolution;
+        if (!r || !Number.isFinite(r.physicalWidth) || !Number.isFinite(r.physicalHeight) || r.physicalWidth <= 0 || r.physicalHeight <= 0) return null;
+        return { width: Math.round(r.physicalWidth / scale), height: Math.round(r.physicalHeight / scale) };
+      }, dpr).catch(() => null);
+      const readServerWidth = async () => (await readServerResolution())?.width ?? null;
+      const readServerHeight = async () => (await readServerResolution())?.height ?? null;
       const largeRef = await captureSettledReference({
         readWidth: readSourceWidth,
-        readAckWidth: () => readRealizedWidth(viewportW),
+        readAckWidth: readServerWidth,
+        readHeight: readSourceHeight,
+        readAckHeight: readServerHeight,
         capture: () => captureTarget(roi, 'target-selkies-c9-large.png'),
         wantW: Math.floor(viewportW / 2) * 2,
+        wantH: Math.floor(viewportH / 2) * 2,
         tolerancePx: 0,
         sleep: sleepMs,
       });
-      if (!largeRef) throw new Error(`C9 large reference width not settled (want=${viewportW})`);
-      const { width: largeW, file: c9LargeTarget } = largeRef;
+      if (!largeRef) throw new Error(`C9 large reference size not settled (want=${viewportW}x${viewportH})`);
+      const { width: largeW, height: largeH, file: c9LargeTarget } = largeRef;
       await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
       const smallRef = await captureSettledReference({
         readWidth: readSourceWidth,
-        readAckWidth: () => readRealizedWidth(smallTargetW),
+        readAckWidth: readServerWidth,
+        readHeight: readSourceHeight,
+        readAckHeight: readServerHeight,
         capture: () => captureTarget(roi, 'target-selkies-c9-small.png'),
         wantW: Math.floor(smallTargetW / 2) * 2,
+        wantH: Math.floor(smallTargetH / 2) * 2,
         prevW: largeW,
         tolerancePx: 0,
         sleep: sleepMs,
       });
       if (!smallRef || Math.abs(largeW - smallRef.width) <= 100) {
-        throw new Error(`C9 distinct target sizes not confirmed (largeW=${largeW} smallW=${smallRef?.width ?? 'null'})`);
+        throw new Error(`C9 distinct target sizes not confirmed (large=${largeW}x${largeH} small=${smallRef?.width ?? 'null'}x${smallRef?.height ?? 'null'})`);
       }
-      const { width: smallW, file: c9SmallTarget } = smallRef;
+      const { width: smallW, height: smallH, file: c9SmallTarget } = smallRef;
       await page.setViewportSize({ width: viewportW, height: viewportH });
-      // Poll specifically for the calibrated largeW (+/-32px) so transient widths cannot abort restore.
+      // Poll specifically for the calibrated largeW/largeH so transient dimensions cannot abort restore.
       const restoredW = await waitSettledWidth({
         readWidth: readSourceWidth,
+        readAckWidth: readServerWidth,
+        readHeight: readSourceHeight,
+        readAckHeight: readServerHeight,
         wantW: largeW,
+        wantH: largeH,
         prevW: smallW,
         tolerancePx: 32,
         sleep: sleepMs,
       });
       if (!restoredW) {
-        throw new Error(`C9 restore to large size not confirmed (largeW=${largeW})`);
+        throw new Error(`C9 restore to large size not confirmed (large=${largeW}x${largeH})`);
       }
+      await dismissWikiBanner(500);
       await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
         const small = i % 2 === 0;
@@ -348,34 +390,52 @@ try {
         const h = small ? smallTargetH : viewportH;
         const expectedStartW = small ? largeW : smallW;
         const expectedEndW = small ? smallW : largeW;
-        let beforeW = null;
+        const expectedStartH = small ? largeH : smallH;
+        const expectedEndH = small ? smallH : largeH;
+        let beforeW = null, beforeH = null;
         const startDeadline = Date.now() + 3000;
         while (Date.now() < startDeadline) {
-          const cur = await cdpEval('window.innerWidth').catch(() => null);
-          if (Number.isFinite(cur) && Math.abs(cur - expectedStartW) <= 40) { beforeW = cur; break; }
+          const cur = await readSourceSize();
+          if (cur && Number.isFinite(cur.width) && Math.abs(cur.width - expectedStartW) <= 40 && Number.isFinite(cur.height) && Math.abs(cur.height - expectedStartH) <= 40) {
+            beforeW = cur.width; beforeH = cur.height; break;
+          }
           await page.waitForTimeout(25);
         }
         await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
-        // Arm source reflow observation concurrently with pixel collection and viewport resize.
+        // Arm source reflow and server stream_resolution observation concurrently with pixel collection and viewport resize.
         const reflowPromise = (async () => {
-          if (beforeW === null) return { confirmed: false, width: null, ms: null };
+          if (beforeW === null || beforeH === null) return { confirmed: false, width: null, height: null, ms: null, lastNotAtTargetMs: null };
           const deadline = Date.now() + 8000;
+          let lastNotAtTargetMs = 0;
           while (Date.now() < deadline) {
-            const curW = await cdpEval('window.innerWidth').catch(() => null);
-            if (validateResizeTransition({ beforeW, afterW: curW, expectedStartW, expectedEndW })) {
-              return { confirmed: true, width: curW, ms: (performance.timeOrigin + performance.now()) - t0 };
+            const pollMs = (performance.timeOrigin + performance.now()) - t0;
+            const [cur, ack] = await Promise.all([readSourceSize(), readServerResolution()]);
+            if (cur && ack && validateResizeTransition({
+              beforeW,
+              afterW: cur.width,
+              expectedStartW,
+              expectedEndW,
+              beforeH,
+              afterH: cur.height,
+              expectedStartH,
+              expectedEndH,
+              ackW: ack.width,
+              ackH: ack.height,
+            })) {
+              return { confirmed: true, width: cur.width, height: cur.height, ms: (performance.timeOrigin + performance.now()) - t0, lastNotAtTargetMs };
             }
+            lastNotAtTargetMs = pollMs;
             await page.waitForTimeout(25);
           }
-          return { confirmed: false, width: null, ms: null };
+          return { confirmed: false, width: null, height: null, ms: null, lastNotAtTargetMs };
         })();
         await page.setViewportSize({ width: w, height: h });
         const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
         const sample = evaluateResizeSample(res, reflow);
         if (sample !== null) samples.push(sample);
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} width=${reflow.width ?? 'null'} beforeW=${beforeW} latency=${res.latency_ms ?? 'null'}`);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} size=${reflow.width ?? 'null'}x${reflow.height ?? 'null'} before=${beforeW}x${beforeH} latency=${res.latency_ms ?? 'null'}`);
         await page.waitForTimeout(1200);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });

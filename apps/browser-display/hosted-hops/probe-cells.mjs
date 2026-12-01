@@ -575,7 +575,10 @@ export function buildCellCarrierRecord(before, after, { localOnly = false, mirro
 export async function waitSettledWidth({
   readWidth,
   readAckWidth = null,
+  readHeight = null,
+  readAckHeight = null,
   wantW,
+  wantH = null,
   prevW = null,
   tolerancePx = 160,
   settleMs = 350,
@@ -585,39 +588,52 @@ export async function waitSettledWidth({
   now = () => Date.now(),
 }) {
   const deadline = now() + timeoutMs;
-  let stableW = null;
+  let stableKey = null;
   let stableSince = 0;
   while (now() < deadline) {
     const ackW = readAckWidth ? await readAckWidth() : null;
+    const ackH = readAckHeight ? await readAckHeight() : null;
     const curW = await readWidth();
-    let matches = false;
+    const curH = readHeight ? await readHeight() : null;
+    let matchesW = false;
     if (readAckWidth) {
-      // Bind directly to the kernel-acknowledged dimensions (supporting capped panes and rejecting transient widths).
-      matches = Number.isFinite(ackW) && ackW >= 400
+      // Bind directly to the server/kernel-acknowledged width (supporting capped panes and rejecting transient widths).
+      matchesW = Number.isFinite(ackW) && ackW >= 400
         && Number.isFinite(curW) && curW === ackW
         && (prevW === null || Math.abs(curW - prevW) > 100);
     } else {
-      matches = Number.isFinite(curW)
+      matchesW = Number.isFinite(curW)
         && Math.abs(curW - wantW) <= tolerancePx
         && (prevW === null || Math.abs(curW - prevW) > 100);
     }
-    if (matches) {
-      if (stableW === curW && now() - stableSince >= settleMs) return curW;
-      if (stableW !== curW) { stableW = curW; stableSince = now(); }
+    let matchesH = true;
+    if (readAckHeight) {
+      matchesH = Number.isFinite(ackH) && ackH >= 200
+        && Number.isFinite(curH) && curH === ackH;
+    } else if (readHeight && Number.isFinite(wantH)) {
+      matchesH = Number.isFinite(curH) && Math.abs(curH - wantH) <= tolerancePx;
+    }
+    if (matchesW && matchesH) {
+      const key = `${curW}x${readHeight || readAckHeight ? curH : ''}`;
+      if (stableKey === key && now() - stableSince >= settleMs) return curW;
+      if (stableKey !== key) { stableKey = key; stableSince = now(); }
     } else {
-      stableW = null;
+      stableKey = null;
     }
     await sleep(pollMs);
   }
   return null;
 }
 
-// Confirm source geometry stays identical before, during, and briefly after capturing a C9 reference PNG; recapture on delayed reflow.
+// Confirm source geometry (width and, when tracked, height) stays identical before, during, and briefly after capturing a C9 reference PNG; recapture on delayed reflow.
 export async function captureSettledReference({
   readWidth,
   readAckWidth = null,
+  readHeight = null,
+  readAckHeight = null,
   capture,
   wantW,
+  wantH = null,
   prevW = null,
   tolerancePx = 160,
   settleMs = 350,
@@ -629,39 +645,74 @@ export async function captureSettledReference({
   now = () => Date.now(),
 }) {
   const deadline = now() + timeoutMs;
+  const checkHeight = Boolean(readHeight || readAckHeight);
   while (now() < deadline) {
     const remaining = Math.max(pollMs, deadline - now());
-    const settledW = await waitSettledWidth({ readWidth, readAckWidth, wantW, prevW, tolerancePx, settleMs, pollMs, timeoutMs: remaining, sleep, now });
+    const settledW = await waitSettledWidth({ readWidth, readAckWidth, readHeight, readAckHeight, wantW, wantH, prevW, tolerancePx, settleMs, pollMs, timeoutMs: remaining, sleep, now });
     if (settledW === null) return null;
+    const settledH = readHeight ? await readHeight() : (readAckHeight ? await readAckHeight() : null);
+    if (checkHeight && !Number.isFinite(settledH)) continue;
     if (postWaitMs > 0) await sleep(postWaitMs);
     const beforeCaptureW = await readWidth();
     const beforeAckW = readAckWidth ? await readAckWidth() : settledW;
+    const beforeCaptureH = readHeight ? await readHeight() : settledH;
+    const beforeAckH = readAckHeight ? await readAckHeight() : settledH;
     if (beforeCaptureW !== settledW || beforeAckW !== settledW) continue;
+    if (checkHeight && (beforeCaptureH !== settledH || beforeAckH !== settledH)) continue;
     const file = await capture();
     const afterCaptureW = await readWidth();
     const afterAckW = readAckWidth ? await readAckWidth() : settledW;
+    const afterCaptureH = readHeight ? await readHeight() : settledH;
+    const afterAckH = readAckHeight ? await readAckHeight() : settledH;
     if (afterCaptureW !== beforeCaptureW || afterAckW !== beforeCaptureW) continue;
+    if (checkHeight && (afterCaptureH !== beforeCaptureH || afterAckH !== beforeCaptureH)) continue;
     if (postConfirmMs > 0) {
       await sleep(postConfirmMs);
       const confirmedW = await readWidth();
       const confirmedAckW = readAckWidth ? await readAckWidth() : settledW;
+      const confirmedH = readHeight ? await readHeight() : settledH;
+      const confirmedAckH = readAckHeight ? await readAckHeight() : settledH;
       if (confirmedW !== afterCaptureW || confirmedAckW !== afterCaptureW) continue;
+      if (checkHeight && (confirmedH !== afterCaptureH || confirmedAckH !== afterCaptureH)) continue;
     }
-    return { width: afterCaptureW, file };
+    return { width: afterCaptureW, ...(checkHeight ? { height: afterCaptureH } : {}), file };
   }
   return null;
 }
 
-export function validateResizeTransition({ beforeW, afterW, expectedStartW, expectedEndW, beforeH = null, afterH = null, expectedEndH = null, ackW = null, ackH = null, tolerancePx = 40 } = {}) {
+export function validateResizeTransition({ beforeW, afterW, expectedStartW, expectedEndW, beforeH = null, afterH = null, expectedStartH = null, expectedEndH = null, ackW = null, ackH = null, tolerancePx = 40 } = {}) {
   if (!Number.isFinite(beforeW) || !Number.isFinite(afterW) || !Number.isFinite(expectedStartW) || !Number.isFinite(expectedEndW)) {
     return false;
   }
   if (Math.abs(beforeW - expectedStartW) > tolerancePx) return false;
+  if (Number.isFinite(expectedStartH) && (!Number.isFinite(beforeH) || Math.abs(beforeH - expectedStartH) > tolerancePx)) return false;
   if (Number.isFinite(ackW) && afterW !== ackW) return false;
   if (!Number.isFinite(ackW) && Math.abs(afterW - expectedEndW) > tolerancePx) return false;
-  if (Number.isFinite(ackH) && Number.isFinite(afterH) && afterH !== ackH) return false;
-  if (!Number.isFinite(ackH) && Number.isFinite(expectedEndH) && Number.isFinite(afterH) && Math.abs(afterH - expectedEndH) > tolerancePx) return false;
-  return Math.abs(afterW - beforeW) > 100;
+  // When an explicit acknowledged height is present, missing or mismatched afterH must fail.
+  if (Number.isFinite(ackH) && (!Number.isFinite(afterH) || afterH !== ackH)) return false;
+  if (!Number.isFinite(ackH) && Number.isFinite(expectedEndH) && (!Number.isFinite(afterH) || Math.abs(afterH - expectedEndH) > tolerancePx)) return false;
+  const widthMoved = Math.abs(afterW - beforeW) > 100;
+  const heightMoved = Number.isFinite(beforeH) && Number.isFinite(afterH) && Math.abs(afterH - beforeH) > 80;
+  return widthMoved || heightMoved;
+}
+
+export function parseSelkiesStreamResolution(raw, dpr = 1, expectedDisplayId = 'primary') {
+  if (typeof raw !== 'string' || !raw.startsWith('{')) return null;
+  let obj;
+  try { obj = JSON.parse(raw); } catch { return null; }
+  if (!obj || obj.type !== 'stream_resolution') return null;
+  const disp = obj.displayId || 'primary';
+  if (disp !== expectedDisplayId) return null;
+  const physW = parseInt(obj.width, 10);
+  const physH = parseInt(obj.height, 10);
+  if (!Number.isFinite(physW) || !Number.isFinite(physH) || physW <= 0 || physH <= 0) return null;
+  const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return {
+    physicalWidth: physW,
+    physicalHeight: physH,
+    width: Math.round(physW / scale),
+    height: Math.round(physH / scale),
+  };
 }
 
 // PhysicalPixels enforces <= 512 physical px per axis; size CSS ROIs against actual viewer DPR.
@@ -679,6 +730,8 @@ export function clampPhysicalRoi(roi, dpr = 1, maxPhysicalPx = 500) {
 export function evaluateResizeSample(pixelResult, reflow) {
   if (!reflow?.confirmed || !Number.isFinite(pixelResult?.latency_ms)) return null;
   if (pixelResult?.matched_target === false) return null;
+  // Reject a crop match that occurred while the layout was still proven not to have reached the acknowledged target size.
+  if (Number.isFinite(reflow?.lastNotAtTargetMs) && pixelResult.latency_ms < reflow.lastNotAtTargetMs) return null;
   return pixelResult.latency_ms;
 }
 

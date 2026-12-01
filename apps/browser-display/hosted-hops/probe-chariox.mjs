@@ -439,13 +439,20 @@ try {
     return file;
   }
 
-  // Dismiss Wikipedia fundraising banner if present (symmetric with Selkies).
-  async function dismissWikiBanner() {
-    const closeBox = await boxInPage('.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button');
-    if (closeBox) {
-      await page.mouse.click(closeBox.x + closeBox.width / 2, closeBox.y + closeBox.height / 2);
-      await page.waitForTimeout(800);
+  // Dismiss Wikipedia fundraising banner if present (polls briefly for late-loading CentralNotice, symmetric with Selkies).
+  async function dismissWikiBanner(waitMs = 3500) {
+    const sel = '.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button';
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      const closeBox = await boxInPage(sel);
+      if (closeBox) {
+        await page.mouse.click(closeBox.x + closeBox.width / 2, closeBox.y + closeBox.height / 2);
+        await page.waitForTimeout(800);
+        return true;
+      }
+      await page.waitForTimeout(250);
     }
+    return false;
   }
 
   const snapshotCarrierCounts = async (regionSelector = null) => page.evaluate((sel) => {
@@ -458,7 +465,7 @@ try {
         if (id) ids.push(id);
         return ids;
       }
-      const rootIframe = surface?.querySelector('iframe[title="Mirrored kernel browser page"]');
+      const rootIframe = surface?.querySelector('iframe[title="Mirrored kernel browser page"]:not([inert])');
       const rootDoc = rootIframe?.contentDocument;
       if (!rootDoc) return ids;
       if (sel) {
@@ -491,14 +498,24 @@ try {
     }) ?? null;
   }, regionSelector).catch(() => null);
 
+  const allTrackedDisplaySubIds = new Set();
+  const trackSubIds = snap => {
+    for (const id of snap?.trackedDisplaySubIds ?? []) allTrackedDisplaySubIds.add(id);
+    return snap;
+  };
   const cpuStartAll = await cpu.sample();
-  const carrierStartAll = await snapshotCarrierCounts();
-  const diffCarrier = (before, after, opts = {}) => buildCellCarrierRecord(before, after, {
-    ...opts,
-    paintModes: [before?.paintMode, after?.paintMode].filter(Boolean),
-  });
+  const carrierStartAll = trackSubIds(await snapshotCarrierCounts());
+  const diffCarrier = (before, after, opts = {}) => {
+    trackSubIds(before);
+    trackSubIds(after);
+    for (const id of opts?.displaySubIds ?? []) allTrackedDisplaySubIds.add(id);
+    return buildCellCarrierRecord(before, after, {
+      ...opts,
+      paintModes: [before?.paintMode, after?.paintMode].filter(Boolean),
+    });
+  };
   const recordCellCarrier = async (cellIds, before, opts) => {
-    const after = await snapshotCarrierCounts();
+    const after = trackSubIds(await snapshotCarrierCounts());
     const delta = diffCarrier(before, after, opts);
     for (const id of cellIds) report.cell_carriers[id] = delta;
   };
@@ -1158,28 +1175,73 @@ try {
       report.cells.C10a_hover = { samples: hoverSamples, summary: summarize(hoverSamples) };
       await recordCellCarrier(['C10a_hover'], c10aCarrierStart, { mirrorUsed: true, displayUsed: true });
 
-      // C10b 60fps canvas animation
-      const c10bCarrierStart = await snapshotCarrierCounts('#stage');
+      // C10b 60fps canvas animation: track every #stage display subscription attached during the exact 4s pixel interval.
       const stageBox = (await boxInPage('#stage')) ?? { x: surf.x, y: surf.y + 120, width: 1280, height: 600 };
-      const c10bSubIds = new Set(c10bCarrierStart?.trackedDisplaySubIds ?? []);
+      let c10bCarrierStart = null;
+      let c10bCarrierEnd = null;
+      const c10bSubIds = new Set();
       if (stageBox) {
         const animRoi = await clampRoi({ x: stageBox.x + 12, y: stageBox.y + 12, width: 96, height: 96 });
         await armPixels(animRoi, 'frames', {}, 'click');
+        await page.evaluate(() => {
+          globalThis.__cxC10bStop?.();
+          const seen = new Set();
+          const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
+          const collect = () => {
+            const paintMode = surface?.dataset?.paintMode ?? null;
+            if (paintMode === 'video') {
+              const id = surface?.querySelector('canvas[data-display-sub-id]')?.dataset?.displaySubId;
+              if (id) seen.add(id);
+              return;
+            }
+            const rootDoc = surface?.querySelector('iframe[title="Mirrored kernel browser page"]:not([inert])')?.contentDocument;
+            if (!rootDoc) return;
+            const stage = rootDoc.querySelector('#stage');
+            const stageId = stage?.dataset?.charioxDisplaySubId;
+            if (stageId) seen.add(stageId);
+            for (const el of rootDoc.querySelectorAll('[data-chariox-display-sub-id]')) {
+              const id = el.dataset?.charioxDisplaySubId;
+              if (id) seen.add(id);
+            }
+          };
+          collect();
+          const observers = [];
+          const rootDoc = surface?.querySelector('iframe[title="Mirrored kernel browser page"]:not([inert])')?.contentDocument;
+          if (rootDoc?.documentElement) {
+            const mo = new MutationObserver(() => collect());
+            mo.observe(rootDoc.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-chariox-display-sub-id'] });
+            observers.push(mo);
+          }
+          if (surface) {
+            const smo = new MutationObserver(() => collect());
+            smo.observe(surface, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-paint-mode', 'data-display-sub-id'] });
+            observers.push(smo);
+          }
+          globalThis.__cxC10bStop = () => {
+            collect();
+            for (const mo of observers) mo.disconnect();
+            globalThis.__cxC10bStop = null;
+            return [...seen];
+          };
+        }).catch(() => {});
         const cpuBefore = await cpu.sample();
+        c10bCarrierStart = await snapshotCarrierCounts('#stage');
+        for (const id of c10bCarrierStart?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
         const begin = Date.now();
         pixels.begin(begin);
-        for (let step = 0; step < 8; step++) {
-          await page.waitForTimeout(500);
-          const mid = await snapshotCarrierCounts('#stage');
-          for (const id of mid?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
-        }
+        await page.waitForTimeout(4000);
+        // Align carrier end and MutationObserver harvest strictly to the 4s measurement window (before post-interval drain).
+        const observedIds = await page.evaluate(() => globalThis.__cxC10bStop?.() ?? []).catch(() => []);
+        c10bCarrierEnd = await snapshotCarrierCounts('#stage');
+        for (const id of observedIds) c10bSubIds.add(id);
+        for (const id of c10bCarrierEnd?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
         const nativeFrames = await pixels.end(begin, begin + 4000);
         report.cells.C10b_anim_fps = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length, cpu: cpuSpan(cpuBefore, await cpu.sample()) };
       } else {
+        c10bCarrierStart = await snapshotCarrierCounts('#stage');
+        c10bCarrierEnd = c10bCarrierStart;
         report.cells.C10b_anim_fps = { samples: [], fps: null };
       }
-      const c10bCarrierEnd = await snapshotCarrierCounts('#stage');
-      for (const id of c10bCarrierEnd?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
       report.cell_carriers.C10b_anim_fps = diffCarrier(c10bCarrierStart, c10bCarrierEnd, {
         mirrorUsed: false,
         displayUsed: true,
@@ -1218,43 +1280,54 @@ try {
         return Number.isFinite(w) && w > 0 ? { width: w, height: Number.isFinite(h) && h > 0 ? h : null } : null;
       }).catch(() => null);
       const readAckWidth = async () => (await readAckSize())?.width ?? null;
+      const readAckHeight = async () => (await readAckSize())?.height ?? null;
       const largeRef = await captureSettledReference({
         readWidth: remoteMirrorWidth,
         readAckWidth,
+        readHeight: remoteMirrorHeight,
+        readAckHeight,
         capture: () => captureTarget(roi, 'target-chariox-c9-large.png'),
         wantW: Math.round(baseSurf.width),
+        wantH: Math.round(baseSurf.height),
         tolerancePx: 0,
         sleep: sleepMs,
       });
-      if (!largeRef) throw new Error(`C9 large reference width not settled (want=${Math.round(baseSurf.width)})`);
-      const { width: largeW, file: c9LargeTarget } = largeRef;
+      if (!largeRef) throw new Error(`C9 large reference size not settled (want=${Math.round(baseSurf.width)}x${Math.round(baseSurf.height)})`);
+      const { width: largeW, height: largeH, file: c9LargeTarget } = largeRef;
       await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
       await page.waitForTimeout(150);
       const smallSurf = await activeSurface().boundingBox();
       const smallRef = await captureSettledReference({
         readWidth: remoteMirrorWidth,
         readAckWidth,
+        readHeight: remoteMirrorHeight,
+        readAckHeight,
         capture: () => captureTarget(roi, 'target-chariox-c9-small.png'),
         wantW: Math.round(smallSurf.width),
+        wantH: Math.round(smallSurf.height),
         prevW: largeW,
         tolerancePx: 0,
         sleep: sleepMs,
       });
       if (!smallRef || Math.abs(largeW - smallRef.width) <= 100) {
-        throw new Error(`C9 distinct target sizes not confirmed (largeW=${largeW} smallW=${smallRef?.width ?? 'null'})`);
+        throw new Error(`C9 distinct target sizes not confirmed (large=${largeW}x${largeH} small=${smallRef?.width ?? 'null'}x${smallRef?.height ?? 'null'})`);
       }
-      const { width: smallW, file: c9SmallTarget } = smallRef;
+      const { width: smallW, height: smallH, file: c9SmallTarget } = smallRef;
       await page.setViewportSize({ width: viewportW, height: viewportH });
-      // Poll specifically for the calibrated largeW (+/-32px) so transient widths cannot abort restore.
+      // Poll specifically for the calibrated largeW/largeH so transient dimensions cannot abort restore.
       const restoredW = await waitSettledWidth({
         readWidth: remoteMirrorWidth,
+        readAckWidth,
+        readHeight: remoteMirrorHeight,
+        readAckHeight,
         wantW: largeW,
+        wantH: largeH,
         prevW: smallW,
         tolerancePx: 32,
         sleep: sleepMs,
       });
       if (!restoredW) {
-        throw new Error(`C9 restore to large size not confirmed (largeW=${largeW})`);
+        throw new Error(`C9 restore to large size not confirmed (large=${largeW}x${largeH})`);
       }
       await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
@@ -1263,37 +1336,47 @@ try {
         const h = small ? smallTargetH : viewportH;
         const expectedStartW = small ? largeW : smallW;
         const expectedEndW = small ? smallW : largeW;
+        const expectedStartH = small ? largeH : smallH;
+        const expectedEndH = small ? smallH : largeH;
         // Verify the source is settled at the expected starting geometry before triggering the resize.
-        let beforeW = null;
+        let beforeW = null, beforeH = null;
         const startDeadline = Date.now() + 3000;
         while (Date.now() < startDeadline) {
-          const cur = await remoteMirrorWidth();
-          if (Number.isFinite(cur) && Math.abs(cur - expectedStartW) <= 40) { beforeW = cur; break; }
+          const [curW, curH] = await Promise.all([remoteMirrorWidth(), remoteMirrorHeight()]);
+          if (Number.isFinite(curW) && Math.abs(curW - expectedStartW) <= 40 && Number.isFinite(curH) && Math.abs(curH - expectedStartH) <= 40) {
+            beforeW = curW; beforeH = curH; break;
+          }
           await page.waitForTimeout(25);
         }
         await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
-        // Arm kernel-confirmed transition from verified beforeW to acknowledged width AND height.
+        // Arm kernel-confirmed transition from verified beforeW/beforeH to acknowledged width AND height.
         const reflowPromise = (async () => {
-          if (beforeW === null) return { confirmed: false, width: null, ms: null };
+          if (beforeW === null || beforeH === null) return { confirmed: false, width: null, height: null, ms: null, lastNotAtTargetMs: null };
           const deadline = Date.now() + 8000;
+          let lastNotAtTargetMs = 0;
           while (Date.now() < deadline) {
+            const pollMs = (performance.timeOrigin + performance.now()) - t0;
             const [curW, curH, ack] = await Promise.all([remoteMirrorWidth(), remoteMirrorHeight(), readAckSize()]);
             if (ack && validateResizeTransition({
               beforeW,
               afterW: curW,
               expectedStartW,
               expectedEndW,
+              beforeH,
               afterH: curH,
+              expectedStartH,
+              expectedEndH,
               ackW: ack.width,
               ackH: ack.height,
             })) {
-              return { confirmed: true, width: curW, height: curH, ms: (performance.timeOrigin + performance.now()) - t0 };
+              return { confirmed: true, width: curW, height: curH, ms: (performance.timeOrigin + performance.now()) - t0, lastNotAtTargetMs };
             }
+            lastNotAtTargetMs = pollMs;
             await page.waitForTimeout(25);
           }
-          return { confirmed: false, width: null, ms: null };
+          return { confirmed: false, width: null, height: null, ms: null, lastNotAtTargetMs };
         })();
         await page.setViewportSize({ width: w, height: h });
         const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
@@ -1323,7 +1406,9 @@ try {
       ...c,
     };
   });
-  const measuredCarrierDelta = diffCarrier(carrierStartAll, carrierEndAll);
+  const measuredCarrierDelta = diffCarrier(carrierStartAll, carrierEndAll, {
+    displaySubIds: [...allTrackedDisplaySubIds],
+  });
   const expectedCarrier = cfg.shaped ? 'relay' : (cfg.forceCarrier ?? 'direct');
   const carrierInfo = classifyCharioxCarrier(
     { ...pMetrics, measuredCarrierDelta, cellCarriers: report.cell_carriers },
