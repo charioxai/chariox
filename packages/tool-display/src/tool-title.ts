@@ -106,7 +106,7 @@ export function toolDisplayTitle(update: ToolTranscriptUpdate, patchFiles: reado
     case "task":
     case "agent":
     case "spawnagent":
-      return `${verb("Delegated", "Delegating")} ${toolTitleShort(toolTitleString(input, "description", "prompt")) ?? "a task"}`
+      return `${verb("Delegated", "Delegating")} ${toolTitleShort(toolTitleString(input, "description", "prompt")) ?? "work"}`
   }
   return `${verb("Called", "Calling")} ${toolTitleCalledName(update)}`
 }

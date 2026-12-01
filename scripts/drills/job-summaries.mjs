@@ -88,7 +88,7 @@ try{
  assert(bridge&&Object.hasOwn(bridge,'sha256'),'private MCP fixture responds before admission');
  const tool=async(name,args)=>{
   for(let attempt=0;attempt<3;attempt++){
-   const res=await invoke(name,{...args,work_id:task.task_id,origin_prompt_id:origin});
+   const res=await invoke(name,{...args,work_id:task.work_id,origin_prompt_id:origin});
    if(res.error){
     const next=res.error.message?.match(/origin_prompt_id is `([^`]+)`/);
     if(next){origin=next[1];continue}

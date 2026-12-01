@@ -170,13 +170,13 @@ except Exception as error:
       const statuses = []
       for (const target of agents) {
         const before = (await rpc({ GetSessionState: { session_id: sessionId } })).SessionState.session
-        const previousTasks = new Set((before.agent_work ?? []).map(task => task.task_id))
+        const previousTasks = new Set((before.agent_work ?? []).map(task => task.work_id))
         await ask(`New independent cycle ${cycle}: run python3 -c 'import time; time.sleep(30)' once, in the foreground. Do not retry if stopped.`, target)
         const admitted = await until(async () => {
           const session = (await rpc({ GetSessionState: { session_id: sessionId } })).SessionState.session
           const state = session.prompt_states?.[target.id]
           if (state?.active_prompt) return { prompt: state.active_prompt }
-          const tasks = (session.agent_work ?? []).filter(task => task.agent_id === target.id && !previousTasks.has(task.task_id))
+          const tasks = (session.agent_work ?? []).filter(task => task.agent_id === target.id && !previousTasks.has(task.work_id))
           return tasks.length && tasks.every(terminal) && !(state?.queued_prompts ?? []).length && { already_settled: true }
         }, `cycle ${cycle} turn for ${target.alias}`, 90000)
         await delay(150)

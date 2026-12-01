@@ -146,7 +146,9 @@ pub struct AgentWaitEvent {
     /// When a timer is due; absent for anything else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_at_ms: Option<u64>,
-    /// The task that waits, and when its wait began: the owner ends the whole wait with these.
+    /// The work that waits (`work_id`), and when its wait began: the owner ends the whole wait
+    /// with these.
+    #[serde(rename = "work_id")]
     pub task_id: String,
     pub wait_started_at_ms: u64,
     /// Set when the owner can end this one event alone (a wake, or the follow of a peer): the id to

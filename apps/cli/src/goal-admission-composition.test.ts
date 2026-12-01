@@ -7,7 +7,7 @@ import type { RuntimeSession } from "./cli-types.js"
 
 test("goal admission applies the home revision and repaints through the app render binding", async () => {
   let state = { id: "room", agents: [{ id: "agent", alias: "worker" }] } as RuntimeSession
-  const admitted = { ...state, agent_work: [{ task_id: "prompt", revision: 2 }] } as RuntimeSession
+  const admitted = { ...state, agent_work: [{ work_id: "prompt", revision: 2 }] } as RuntimeSession
   const calls: string[] = []
   const requests: unknown[] = []
   const client = new LocalIpcClient("/unused-goal-test.sock")
@@ -36,7 +36,7 @@ test("goal admission applies the home revision and repaints through the app rend
 
 // MP-08 / MP-09 / MP-10 / MP-11 A12-S02: compact controls preserve unrelated room history.
 test("goal control applies its compact revision without rebuilding transcript", async () => {
-  let state={id:"room",agents:[{id:"agent",alias:"worker"}],agent_work:[{task_id:"prompt",agent_id:"agent",revision:7,state:"working",goal:{id:"goal:prompt"}}]} as RuntimeSession
+  let state={id:"room",agents:[{id:"agent",alias:"worker"}],agent_work:[{work_id:"prompt",agent_id:"agent",revision:7,state:"working",goal:{id:"goal:prompt"}}]} as RuntimeSession
   const updated={...state.agent_work![0]!,room_id:"room",revision:8,state:"blocked",goal:{...state.agent_work![0]!.goal!,paused:true}}
   const calls:string[]=[]
   const client=new LocalIpcClient("/unused-goal-test.sock")

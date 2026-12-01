@@ -172,7 +172,11 @@ pub enum LocalDaemonResponse {
     SessionsListed { sessions: Vec<RuntimeSession>, },
     SessionResolved { session: RuntimeSession, },
     /// MP-08 / MP-09 / MP-10 / MP-11 A12: compact, home-owned control confirmation.
-    AgentTaskUpdated { session_id: String, task: Box<crate::durable_state::agent_lifecycle::AgentTaskExecution> },
+    AgentTaskUpdated {
+        session_id: String,
+        #[serde(with = "crate::durable_state::agent_lifecycle::work_one")]
+        task: Box<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
+    },
     RoomWorkflowRunsControlled {
         results: Vec<RoomWorkflowRunControlResult>,
         inventory: crate::runtime::projection::RoomWorkflowInventory,

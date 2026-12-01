@@ -285,7 +285,8 @@ impl KernelRuntimeState {
         let what = super::super::agent_inbox_wake_text::kind_label(&event.kind);
         let mut summary = format!("{what} from {name}");
         summary.truncate(summary.floor_char_boundary(SUMMARY_LIMIT));
-        let mut payload = event.payload.clone();
+        let mut payload =
+            crate::durable_state::agent_lifecycle::work_payload(event.payload.clone());
         let attachments = payload
             .as_object_mut()
             .and_then(|fields| fields.remove("attachments"))

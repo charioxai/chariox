@@ -131,7 +131,7 @@ try {
   async function invoke(name, arguments_) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const authority = name.startsWith('chariox.events.')
-        ? { work_id: task.task_id, origin_prompt_id: origin }
+        ? { work_id: task.work_id, origin_prompt_id: origin }
         : {}
       const response = await fixtureMcp.call('tools/call', {
         name, arguments: { ...authority, ...arguments_ },
@@ -169,7 +169,7 @@ try {
   assert.equal(smallRoom.agents.length, 1)
   assert.equal(smallRoom.agents[0].id, agent.id)
   assert.equal(smallRoom.agents[0].provider, 'dev-stub')
-  assert.equal(smallRoom.agent_work[0].task_id, task.task_id)
+  assert.equal(smallRoom.agent_work[0].work_id, task.work_id)
   await readPage('chariox.events.cancel_wake', { wake_id: small.wake_id })
   console.log('M2 PASS: one agent, one active task, and one scheduled timer retain their fields.')
 

@@ -136,7 +136,7 @@ try {
     const unblock = blocked.unblock
     cell(`${id}-row`, noCard && !!unblock?.resume_command && !!unblock?.cancel_command, { reason: blocked.reason, unblock, cards: open.map(card => card.id) })
     const ran = cli('agent', 'resume', ...(verb === 'cancel' ? ['cancel'] : []), `worker-${id.toLowerCase()}`, '--session', room)
-    const after = await until(async () => { const task = (await tasks(room)).find(item => item.task_id === blocked.task_id); return task && task.state !== 'blocked' && task }, `${id} settled task`)
+    const after = await until(async () => { const task = (await tasks(room)).find(item => item.work_id === blocked.work_id); return task && task.state !== 'blocked' && task }, `${id} settled task`)
     cell(`${id}-${verb}`, ran.status === 0 && (verb === 'cancel' ? after.state === 'cancelled' : after.state !== 'cancelled'), { cli: ran, state: after.state })
   }
 

@@ -6267,7 +6267,8 @@ additive; no client minimum is raised, and an old client simply ignores them.
   most recent finished ones from the last day, with the driver's one-line
   `summary`, proof of life (`verified_at_ms`), `next_due_ms`, and the receipts of the
   last occurrence (`last_fired_at_ms`, `last_delivery`, `last_delivered_at_ms`,
-  `last_acknowledged_at_ms`). A client shows them and never decides them.
+  `last_acknowledged_at_ms`). A client shows them and never decides them. Each row,
+  like each `agent_work` row, names its work `work_id` (local 1023).
 - Both lists follow agent trace visibility: a caller who cannot see an agent's
   trace does not receive its tasks or wakes. Empty lists are omitted.
 - Kernel event `agent_task_updated` (`session_id`, `task`) carries one changed
@@ -8199,7 +8200,7 @@ Landing 9 sub-agent panes (part of local 1005 and relay peer 444, below) add the
 viewer who may not see parameters), so a client shows a sub-agent's machine, workspace, worktree, provider,
 account, model, variant, mode and permissions without reading each agent. An agent's wait is a row of its
 own transcript: when a wait commits at the end of a turn the kernel writes a `provider_tool` row
-`{"tool":"chariox.wait","id":"wait:<task>:<started_at_ms>","status":"running","input":{"reason","deadline_ms"},
+`{"tool":"chariox.wait","id":"wait:<work>:<started_at_ms>","work_id","status":"running","input":{"reason","deadline_ms"},
 "started_at_ms","finished_at_ms":null}` under the merge key `wait:<task>:<started_at_ms>`; when the agent wakes (or the
 owner stops the task) the kernel rewrites that same row in place (same history sequence) as `"status":"completed"` with
 `finished_at_ms` and `woken_by {kind, source_id}` (`kind` is the inbox event kind that woke it, or `cancelled`). Only a wake that
@@ -8876,13 +8877,13 @@ this feature.
 ### What a waiting agent waits on, and questions to the owner — local 1011
 
 `agent_activity[agent].liveness.waiting_events` lists every event the agent's
-waiting task would wake on, oldest first: `{id, kind, label, since_ms, task_id,
+waiting task would wake on, oldest first: `{id, kind, label, since_ms, work_id,
 wait_started_at_ms, cancel_wake_id?}`. A live wake (timer, process, terminal) and
 each other live registration (a sub-agent's end, a workflow run, another task)
 is one entry; `label` is the kernel's plain words ("sub-agent sub-agent-1",
 "timer check the build"). `liveness.waiting_on` keeps naming only the oldest.
 The owner ends the whole wait with `CancelAgentWait{task_id, started_at_ms}`,
-taken from any entry; `cancel_wake_id` is present for a wake and for the follow
+its `task_id` taken from any entry's `work_id`; `cancel_wake_id` is present for a wake and for the follow
 of another agent, the events with an owner cancel of their own
 (`CancelAgentWake`). A sub-agent's end and a workflow run end on their own or
 with the whole wait.

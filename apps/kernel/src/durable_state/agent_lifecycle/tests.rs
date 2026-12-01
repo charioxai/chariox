@@ -3651,7 +3651,7 @@ fn a_stale_origin_prompt_error_names_the_turn_context_to_use() {
         })
         .unwrap_err();
     assert!(
-        error.to_string().contains("<chariox-task-context>"),
+        error.to_string().contains("<chariox-work-context>"),
         "{error}"
     );
 }

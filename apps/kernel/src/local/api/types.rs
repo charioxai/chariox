@@ -716,4 +716,8 @@ pub use workspace::*;
 /// is `work_cancelled` with `cancelled_work_id`; a blocked agent's decision card id starts `work-blocked-`.
 /// `ListFinishedRoomTasks`/`FinishedRoomTasks {tasks}` are `ListFinishedRoomWork`/`FinishedRoomWork {work}`; each entry
 /// there, in the tools' `agent_work`/`work`, and each registration and wait row names its work `work_id`.
+/// So does each row of `RuntimeSession.agent_work` and `agent_wakes`, a waiting event, the `chariox.wait`
+/// transcript row and `agents.run`'s worker, and an agent reads its inbox events with work keys (`work_id`,
+/// `child_work_id`) and `room agents` with `work`. The hidden turn context is `<chariox-work-context>`.
+/// Stored rows and events keep `task_id`.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;

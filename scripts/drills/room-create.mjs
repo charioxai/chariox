@@ -109,7 +109,7 @@ async function main() {
     assert(task, "the creator has a running turn")
     let origin = task.prompt_id
     for (let attempt = 0; attempt < 3; attempt++) {
-      const envelope = await fixture.call("tools/call", { name: "chariox.room.run_command", arguments: { command, task_id: task.task_id, origin_prompt_id: origin } }, { timeoutMs: 25000, rawEnvelope: true })
+      const envelope = await fixture.call("tools/call", { name: "chariox.room.run_command", arguments: { command, work_id: task.work_id, origin_prompt_id: origin } }, { timeoutMs: 25000, rawEnvelope: true })
       const next = envelope.error?.message?.match(/origin_prompt_id is `([^`]+)`/)
       if (next) { origin = next[1]; continue }
       if (envelope.error) return { ok: false, error: envelope.error.message }

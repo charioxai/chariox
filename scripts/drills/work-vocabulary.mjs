@@ -1,7 +1,8 @@
 // Row 816 (local protocol 1023): agents and people see work, not tasks. Drives a real private kernel and its dev-stub
 // provider: the Room snapshot carries `agent_work`, the agent tools take `work_id` and answer the renamed keys, the shared
 // shell's `session work` and `stop work` reach the kernel, every work entry an agent or `session work` reads is named
-// `work_id` (never `task_id`, never under `tasks`), and the cancelled agent reads `work_cancelled`.
+// `work_id` (never `task_id`, never under `tasks`), and the cancelled agent reads `work_cancelled`. The Room snapshot's
+// work and wakes, a timer's inbox event and a sub-agent's child_finished event say work_id too, never a task key.
 // Usage: node scripts/drills/work-vocabulary.mjs <kernel binary> <expected host> <private state parent> [evidence dir]
 // Run on a dedicated test host with the shared kernel client built.
 import assert from 'node:assert/strict'
@@ -126,61 +127,113 @@ try {
   }
   await rpc(requests.submitPromptRequest(room, attachment, agent.id, 'Keep this fixture turn open.', []))
   const work = await until(working, 'working agent_work entry')
-  console.log(`W1 PASS: the Room snapshot lists the agent's work as agent_work (${work.task_id}).`)
+  const taskKeys = value => JSON.stringify(value).match(/"[a-z_]*task[a-z_]*":/g) ?? []
+  const shown = {}
+  {
+    const snapshot = (await rpc({ GetSessionState: { session_id: room } })).SessionState
+    assert.deepEqual(taskKeys(snapshot.session.agent_work), [], 'the Room snapshot names its work work_id')
+    shown.room = snapshot.session.agent_work.find(w => w.work_id === work.work_id)
+  }
+  console.log(`W1 PASS: the Room snapshot lists the agent's work as agent_work (${work.work_id}), with no task key.`)
 
   const call = async (name, args) => {
     const response = await fixtureMcp.call('tools/call', { name, arguments: args }, { rawEnvelope: true, timeoutMs: 40_000 })
     const error = response.error?.message ?? (response.result?.isError ? response.result.content.find(b => b.type === 'text')?.text : null)
     return error ? { error } : { page: JSON.parse(response.result.content.find(b => b.type === 'text').text) }
   }
-  const turn = { work_id: work.task_id, origin_prompt_id: work.prompt_id }
+  const turn = { work_id: work.work_id, origin_prompt_id: work.prompt_id }
   const roster = await call('chariox.list_session_agents', {})
   assert(!roster.error, roster.error)
   assert(Array.isArray(roster.page.agent_work) && 'next_work_cursor' in roster.page && !('agent_tasks' in roster.page))
-  assert(roster.page.agent_work.some(w => w.work_id === work.task_id), JSON.stringify(roster.page.agent_work))
+  assert(roster.page.agent_work.some(w => w.work_id === work.work_id), JSON.stringify(roster.page.agent_work))
   assert(roster.page.agent_work.every(w => !('task_id' in w)), 'agent_work entries name work_id, never task_id')
-  const one = await call('chariox.list_session_agents', { work_id: work.task_id })
-  assert.equal(one.page?.work_id, work.task_id, one.error)
+  const one = await call('chariox.list_session_agents', { work_id: work.work_id })
+  assert.equal(one.page?.work_id, work.work_id, one.error)
   const listed = await call('chariox.events.subscriptions', turn)
   assert(!listed.error, listed.error)
   assert('work' in listed.page && Array.isArray(listed.page.other_work) && 'next_other_work_cursor' in listed.page)
   assert(!('task' in listed.page) && !('other_tasks' in listed.page))
-  assert.equal(listed.page.work.work_id, work.task_id)
+  assert.equal(listed.page.work.work_id, work.work_id)
   assert(!('task_id' in listed.page.work), 'the work entry names work_id, never task_id')
-  const old = await call('chariox.events.subscriptions', { task_id: work.task_id, origin_prompt_id: work.prompt_id })
+  const old = await call('chariox.events.subscriptions', { task_id: work.work_id, origin_prompt_id: work.prompt_id })
   assert.match(old.error ?? '', /`work_id`/, 'the old task_id argument is refused and names work_id')
   console.log('W2 PASS: agent tools take work_id and answer agent_work, next_work_cursor, work and other_work, each entry named work_id; task_id is refused.')
 
+  const armed = await call('chariox.events.timer', { ...turn, label: 'work vocabulary timer', delay_ms: 1000 })
+  assert(!armed.error, armed.error)
+  const wake = await until(async () => {
+    const snapshot = (await rpc({ GetSessionState: { session_id: room } })).SessionState
+    return (snapshot.session.agent_wakes ?? []).find(w => w.label === 'work vocabulary timer')
+  }, 'the timer in the Room snapshot')
+  assert.equal(wake.work_id, work.work_id)
+  assert.deepEqual(taskKeys(wake), [], 'a wake names its work work_id')
+  const fired = await until(async () => {
+    const read = await call('chariox.events.inbox', { ...turn, after: 0 })
+    return read.page?.events.find(e => e.kind === 'timer_fired' && e.source.id === wake.id)
+  }, 'the timer event in the inbox')
+  assert.equal(fired.payload.work_id, work.work_id)
+  assert.deepEqual(taskKeys(fired.payload), [], 'the timer event names its work work_id')
+  shown.wake = wake
+  shown.timer = fired
+  console.log('W5 PASS: a wake in the Room snapshot and its timer event in the inbox name the work work_id, with no task key.')
+
   const context = { ...createDefaultShellContext({ workspace, worktree: workspace }), sessionId: room, attachmentId: attachment, agentId: agent.id }
   const revision = (await working())?.revision ?? work.revision
-  const stopped = await shell(context, `stop work ${work.task_id} ${revision}`)
+  const stopped = await shell(context, `stop work ${work.work_id} ${revision}`)
   assert.equal(stopped.ok, true, stopped.message)
-  assert.equal(stopped.message, `cancelled work ${work.task_id}`)
+  assert.equal(stopped.message, `cancelled work ${work.work_id}`)
   const listedWork = await shell(context, 'session work')
   assert.equal(listedWork.ok, true, listedWork.message)
   const page = JSON.parse(listedWork.message)
   assert(!('tasks' in page) && Array.isArray(page.work), `session work answers work, not tasks: ${listedWork.message}`)
-  assert(page.work.some(w => w.work_id === work.task_id && w.state === 'cancelled'), listedWork.message)
+  assert(page.work.some(w => w.work_id === work.work_id && w.state === 'cancelled'), listedWork.message)
   assert(page.work.every(w => !('task_id' in w)), 'session work entries name work_id, never task_id')
   const oldWords = await shell(context, 'session tasks')
   assert.equal(oldWords.ok, false)
-  const oldStop = await shell(context, `stop task ${work.task_id} ${revision}`)
+  const oldStop = await shell(context, `stop task ${work.work_id} ${revision}`)
   assert.equal(oldStop.ok, false)
   console.log('W3 PASS: the shared shell stops work with `stop work` and lists it with `session work` (work, work_id); the task words are refused.')
 
   fixtureMcp = await launchFixture()
   await rpc(requests.submitPromptRequest(room, attachment, agent.id, 'Keep this second fixture turn open.', []))
-  const next = await until(async () => { const w = await working(); return w && w.task_id !== work.task_id && w }, 'second working entry')
-  const inbox = await call('chariox.events.inbox', { work_id: next.task_id, origin_prompt_id: next.prompt_id, after: 0 })
+  const next = await until(async () => { const w = await working(); return w && w.work_id !== work.work_id && w }, 'second working entry')
+  const inbox = await call('chariox.events.inbox', { work_id: next.work_id, origin_prompt_id: next.prompt_id, after: 0 })
   assert(!inbox.error, inbox.error)
   const notice = inbox.page.events.find(e => e.kind === 'work_cancelled')
   assert(notice, `a work_cancelled notice reaches the agent: ${JSON.stringify(inbox.page.events.map(e => e.kind))}`)
-  assert.equal(notice.payload.cancelled_work_id, work.task_id)
+  assert.equal(notice.payload.cancelled_work_id, work.work_id)
   assert(!inbox.page.events.some(e => e.kind === 'task_cancelled'))
   console.log('W4 PASS: the cancelled agent reads a work_cancelled notice naming cancelled_work_id.')
+
+  // A sub-agent whose turn is stopped reports child_finished to the room agent.
+  const spawned = Object.values(await rpc({ SpawnAgent: { session_id: room, provider: 'dev-stub', alias: 'vocab-child', model, effort: 'low', execution_mode: null, permission_level: 'yolo', worktree_id: null, kernel_ref: null, slice_ref: null, worktree_placement: null } }))[0]
+  const child = spawned.agent?.id ?? spawned.agent_id
+  assert(child, JSON.stringify(spawned).slice(0, 300))
+  const tree = async () => (await rpc({ ListDescendants: { session_id: room, agent_id: agent.id } })).AgentTree?.tree?.nodes ?? []
+  if (!(await tree()).some(node => node.agent_id === child)) await rpc({ SetAgentParent: { session_id: room, agent_id: child, parent_agent_id: agent.id } })
+  await rpc(requests.submitPromptRequest(room, attachment, child, 'Keep this turn open.', []))
+  await until(async () => (await tree()).some(node => node.agent_id === child && ['running', 'starting'].includes(node.state)), 'the sub-agent in a turn', 60_000)
+  await rpc({ CancelActivePrompt: { session_id: room, attachment_id: attachment, target_agent_id: child } })
+  const childTurn = { work_id: next.work_id, origin_prompt_id: next.prompt_id }
+  const finishedChild = await until(async () => {
+    const read = await call('chariox.events.inbox', { ...childTurn, after: 0 })
+    return read.page?.events.find(e => e.kind === 'child_finished' && e.payload.child_agent_id === child)
+  }, 'child_finished in the room agent inbox', 60_000)
+  assert.equal(typeof finishedChild.payload.child_work_id, 'string')
+  assert.deepEqual(taskKeys(finishedChild.payload), [], 'child_finished names the work child_work_id, never a task key')
+  shown.child = finishedChild
+  console.log('W6 PASS: the room agent reads child_finished with child_work_id and no task key.')
   if (evidence) {
     await mkdir(evidence, { recursive: true })
     await writeFile(join(evidence, 'cli-session-work-stop-work.txt'), transcript.join('\n'))
+    await writeFile(join(evidence, '05-no-task-words.txt'), [
+      'Row 816: what a person or an agent reads of work, from a real built kernel (scripts/drills/work-vocabulary.mjs). No key says task.',
+      '', '1) Room snapshot (GetSessionState session.agent_work, the agent\'s working entry):', JSON.stringify(shown.room, null, 1),
+      '', '2) A wake (Room snapshot session.agent_wakes, the timer the agent armed with chariox.events.timer):', JSON.stringify(shown.wake, null, 1),
+      '', '3) Its inbox event as the agent reads it (chariox.events.inbox):', JSON.stringify(shown.timer, null, 1),
+      '', '4) child_finished in the room agent\'s inbox after its sub-agent was stopped (chariox.events.inbox):', JSON.stringify(shown.child, null, 1),
+      '', '5) Session work (shared shell):', transcript.join('\n'),
+    ].join('\n') + '\n')
   }
 } finally {
   try {

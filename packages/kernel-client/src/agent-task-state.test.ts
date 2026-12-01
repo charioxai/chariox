@@ -5,7 +5,7 @@ import { withAgentTaskUpdate } from "./agent-task-state.js"
 import type { AgentTaskExecution, RuntimeSession } from "./kernel-types-session.js"
 
 test("compact tasks preserve the room and reject replay, foreign room and unknown agent", () => {
-  const task={task_id:"task",room_id:"room",agent_id:"agent",revision:7,state:"working"} as AgentTaskExecution
+  const task={work_id:"task",room_id:"room",agent_id:"agent",revision:7,state:"working"} as AgentTaskExecution
   const session={id:"room",agents:[{id:"agent"}],alias:"Owner room",agent_work:[task],prompt_states:{retained:{}}} as unknown as RuntimeSession
   const update={...task,revision:8,state:"waiting"} as AgentTaskExecution
   const next=withAgentTaskUpdate(session,"room",update)
@@ -18,6 +18,6 @@ test("compact tasks preserve the room and reject replay, foreign room and unknow
   assert.equal(withAgentTaskUpdate(next,"room",{...update,revision:9,room_id:"foreign"}),next)
   assert.equal(withAgentTaskUpdate(next,"room",{...update,revision:9,agent_id:"foreign"}),next)
   assert.equal(withAgentTaskUpdate(next,"room",{...update,revision:NaN}),next)
-  assert.equal(withAgentTaskUpdate(next,"room",{...update,revision:9,task_id:""}),next)
+  assert.equal(withAgentTaskUpdate(next,"room",{...update,revision:9,work_id:""}),next)
   assert.equal(session.agent_work![0]!.revision,7)
 })

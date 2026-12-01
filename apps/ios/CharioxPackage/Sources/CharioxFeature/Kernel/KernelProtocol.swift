@@ -495,8 +495,9 @@ private struct AgentTaskUpdatedPayload: Decodable, Equatable, Sendable {
     struct Task: Decodable, Equatable, Sendable {
         let taskID: String
 
+        // Local 1023 (row 816): the updated work is named `work_id`.
         enum CodingKeys: String, CodingKey {
-            case taskID = "task_id"
+            case taskID = "work_id"
         }
     }
 }

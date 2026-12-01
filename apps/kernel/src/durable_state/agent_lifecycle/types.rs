@@ -140,6 +140,102 @@ pub(crate) fn work_row(mut row: serde_json::Value) -> serde_json::Value {
     }
     row
 }
+/// The key an agent reads for a stored key naming a piece of work: `task_id` is `work_id`,
+/// `child_task_id` is `child_work_id`, `task_state` is `work_state`; other keys are unchanged.
+fn work_key(key: &str) -> Option<String> {
+    let words = key.split('_').collect::<Vec<_>>();
+    words.iter().any(|word| *word == "task").then(|| {
+        words
+            .iter()
+            .map(|word| if *word == "task" { "work" } else { word })
+            .collect::<Vec<_>>()
+            .join("_")
+    })
+}
+fn rename_work_keys(fields: &mut serde_json::Map<String, serde_json::Value>) {
+    let keys = fields
+        .keys()
+        .filter_map(|key| work_key(key).map(|renamed| (key.clone(), renamed)))
+        .collect::<Vec<_>>();
+    for (key, renamed) in keys {
+        if let Some(value) = fields.remove(&key) {
+            fields.insert(renamed, value);
+        }
+    }
+}
+/// An inbox event's payload as an agent reads it. Stored events keep their keys, so they load
+/// after a hot reload; the kernel's own keys read work. Data a source sent below them is the
+/// source's own and stays as it came.
+pub(crate) fn work_payload(mut payload: serde_json::Value) -> serde_json::Value {
+    fn kernel_keys(value: &mut serde_json::Value) {
+        let Some(fields) = value.as_object_mut() else {
+            return;
+        };
+        rename_work_keys(fields);
+        // A child's answer and its turn's outcome (answered in another turn) are the kernel's too.
+        for key in ["answer", "outcome", "answered_in_turn"] {
+            if let Some(inner) = fields.get_mut(key) {
+                kernel_keys(inner);
+            }
+        }
+    }
+    kernel_keys(&mut payload);
+    payload
+}
+/// One piece of agent work in an answer or event a client reads: `work_id` names it, as in the
+/// Room's `agent_work`. The stored row keeps `task_id`.
+pub(crate) mod work_one {
+    use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+    pub(crate) fn serialize<T: Serialize, S: Serializer>(
+        row: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde_json::to_value(row)
+            .map(super::work_row)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+    pub(crate) fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        let mut row = serde_json::Value::deserialize(deserializer)?;
+        if let Some(id) = row.as_object_mut().and_then(|row| row.remove("work_id")) {
+            row["task_id"] = id;
+        }
+        serde_json::from_value(row).map_err(serde::de::Error::custom)
+    }
+}
+/// A Room's agent work and wakes as clients read them in its state: each row names its work
+/// `work_id`. A stored row keeps `task_id`.
+pub(crate) mod work_rows {
+    use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+    pub(crate) fn serialize<T: Serialize, S: Serializer>(
+        rows: &Arc<Vec<T>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        rows.iter()
+            .map(|row| serde_json::to_value(row).map(super::work_row))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+    pub(crate) fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<T>>, D::Error> {
+        Vec::<serde_json::Value>::deserialize(deserializer)?
+            .into_iter()
+            .map(|mut row| {
+                if let Some(id) = row.as_object_mut().and_then(|row| row.remove("work_id")) {
+                    row["task_id"] = id;
+                }
+                serde_json::from_value(row)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Arc::new)
+            .map_err(serde::de::Error::custom)
+    }
+}
 /// Who stops a running turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CancelInitiator {

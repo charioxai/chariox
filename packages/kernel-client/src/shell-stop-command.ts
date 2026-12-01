@@ -38,8 +38,8 @@ export async function executeStopCommand(
       : cancelActivePromptRequest(context.sessionId, attachmentId.attachmentId, context.agentId)
   const response = await deps.client.send(request)
   if ("AgentTaskUpdated" in response) {
-    const payload = response.AgentTaskUpdated as { session_id: string; task: { task_id: string } }
-    return { ok: true, message: kind === "timer" ? `cancelled timer ${id}` : `cancelled work ${payload.task.task_id}`, data: payload }
+    const payload = response.AgentTaskUpdated as { session_id: string; task: { work_id: string } }
+    return { ok: true, message: kind === "timer" ? `cancelled timer ${id}` : `cancelled work ${payload.task.work_id}`, data: payload }
   }
   if (kind === "work" || kind === "timer") {
     throw new Error("unexpected response variant: expected AgentTaskUpdated")

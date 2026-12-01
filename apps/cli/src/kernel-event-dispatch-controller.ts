@@ -165,7 +165,7 @@ export function createKernelEventDispatchController(
         return
       case "agent_task_updated":
         deps.recordDaemonActivity("kernel_agent_task_updated")
-        if (!event.session_id || !isRecord(event.task) || typeof event.task.task_id !== "string" || !Number.isSafeInteger(event.task.revision)) {
+        if (!event.session_id || !isRecord(event.task) || typeof event.task.work_id !== "string" || !Number.isSafeInteger(event.task.revision)) {
           deps.appendNotice("Kernel sent a malformed agent state update.", "warning")
           return
         }

@@ -10,7 +10,7 @@
     "AgentTaskUpdated": {
       "session_id": "room",
       "task": {
-        "task_id": "task",
+        "work_id": "task",
         "room_id": "room",
         "owner_user_id": "owner",
         "agent_id": "agent",

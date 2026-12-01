@@ -167,12 +167,20 @@ pub struct RuntimeSession {
     machine_approval_receipts: Vec<MachineApprovalReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     metaagent_tasks: Vec<MetaagentTask>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::durable_state::agent_lifecycle::work_rows"
+    )]
     agent_work: Arc<Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>>,
     /// Protocol 460: live sudo windows projected for every client's status row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sudo_windows: Vec<crate::local::KernelSudoTurn>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::durable_state::agent_lifecycle::work_rows"
+    )]
     agent_wakes: Arc<Vec<crate::durable_state::agent_lifecycle::AgentWake>>,
     /// Messages from other agents waiting for their recipients' next turn, projected from the inbox; never stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

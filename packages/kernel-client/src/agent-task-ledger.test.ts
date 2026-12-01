@@ -18,7 +18,7 @@ const DEADLINE = Date.UTC(2026, 9, 19, 12, 30, 15)
 
 function task(overrides: Partial<AgentTaskExecution> = {}): AgentTaskExecution {
   return {
-    task_id: "t1", room_id: "room", owner_user_id: "owner", agent_id: "a1", prompt_id: "t1",
+    work_id: "t1", room_id: "room", owner_user_id: "owner", agent_id: "a1", prompt_id: "t1",
     provider_run_id: "run", revision: 1, blocked_revision: 0, state: "working", reason: "",
     obligations: [], wait: null, last_progress_at_ms: 1, correction_used: false, pending_prompt_id: null, ...overrides,
   }
@@ -26,7 +26,7 @@ function task(overrides: Partial<AgentTaskExecution> = {}): AgentTaskExecution {
 
 function wake(overrides: Partial<AgentWake> = {}): AgentWake {
   return {
-    id: "w1", task_id: "t1", room_id: "room", agent_id: "a1", registration_id: "r1", kind: "timer",
+    id: "w1", work_id: "t1", room_id: "room", agent_id: "a1", registration_id: "r1", kind: "timer",
     label: "tick", state: "scheduled", created_at_ms: 1, verified_at_ms: 2, next_due_ms: DEADLINE - 1000,
     interval_ms: null, command: [], match_text: null, matched_at_ms: null, pid: null, exit_code: null,
     summary: "once", detail: null, fire_count: 0, missed_fires: 0, last_fired_at_ms: null,
@@ -49,13 +49,13 @@ test("a waiting task shows its deadline and next wake; working and finished task
   assert.equal(status?.deadline_ms, DEADLINE)
   assert.match(status!.label, /^WAITING ON build UNTIL 2026-10-19T12:30:15.000Z · NEXT WAKE tick AT /)
   assert.equal(sessionAgentLedgerStatus(session({ agent_work: [task()] }), "a1"), null)
-  assert.equal(sessionAgentLedgerStatus(session({ agent_work: [task({ state: "done" }), task({ task_id: "t2", state: "cancelled" })] }), "a1"), null)
+  assert.equal(sessionAgentLedgerStatus(session({ agent_work: [task({ state: "done" }), task({ work_id: "t2", state: "cancelled" })] }), "a1"), null)
   assert.equal(sessionAgentLedgerStatus(session({ agent_work: [waiting] }), "other"), null)
 })
 
 test("a blocked task wins over a waiting one and counts open obligations", () => {
   const blocked = task({
-    task_id: "t2", state: "blocked", reason: "needs owner",
+    work_id: "t2", state: "blocked", reason: "needs owner",
     obligations: [{ id: "o", kind: "wake", resource_id: null, completion_task_id: null, status: "open", dispatch_state: "accepted" }],
   })
   const status = sessionAgentLedgerStatus(session({ agent_work: [waiting, blocked] }), "a1")
@@ -87,7 +87,7 @@ test("the pane badge shows the wait with a static clock and otherwise stays the 
 
 test("an older wait or block never masks a running turn on the same agent", () => {
   const agent = { id: "a1", state: "Idle" } as never
-  const blocked = task({ task_id: "t2", state: "blocked", reason: "needs owner" })
+  const blocked = task({ work_id: "t2", state: "blocked", reason: "needs owner" })
   for (const retained of [waiting, blocked]) {
     const idle = session({ agent_work: [retained] })
     const running = session({
@@ -150,12 +150,12 @@ test("agent inspection, list, and pane keep the kernel's deadline-ended status",
 test("a task update applies once by revision and only to known agents of its room", () => {
   const base = session({ agent_work: [task()] })
   const updated = withAgentTaskUpdate(base, "room", task({ revision: 2, state: "waiting" }))
-  assert.deepEqual(updated.agent_work?.map((item) => [item.task_id, item.revision]), [["t1", 2]])
+  assert.deepEqual(updated.agent_work?.map((item) => [item.work_id, item.revision]), [["t1", 2]])
   assert.equal(withAgentTaskUpdate(updated, "room", task({ revision: 2, state: "done" })), updated)
   assert.equal(withAgentTaskUpdate(base, "room", task({ agent_id: "stranger", revision: 9 })), base)
   assert.equal(withAgentTaskUpdate(base, "other", task({ room_id: "other", revision: 9 })), base)
-  const added = withAgentTaskUpdate(base, "room", task({ task_id: "t2", revision: 1 }))
-  assert.deepEqual(added.agent_work?.map((item) => item.task_id), ["t1", "t2"])
+  const added = withAgentTaskUpdate(base, "room", task({ work_id: "t2", revision: 1 }))
+  assert.deepEqual(added.agent_work?.map((item) => item.work_id), ["t1", "t2"])
 })
 
 test("wake lines render the driver's summary, proof of life and the last receipt", () => {

@@ -6,13 +6,13 @@ import { formatAgentWakeLines, sessionAgentNextWake } from "./agent-wake-status.
 import { sessionAgentTaskStatus } from "./session-runtime-status.js"
 
 function wake(overrides: Partial<AgentWake>): AgentWake {
-  return { id: "w", task_id: "t", room_id: "room", agent_id: "agent", registration_id: "completion-w", kind: "timer",
+  return { id: "w", work_id: "t", room_id: "room", agent_id: "agent", registration_id: "completion-w", kind: "timer",
     label: "check-in", state: "scheduled", created_at_ms: 0, verified_at_ms: 1, next_due_ms: Date.UTC(2026, 9, 7, 12, 30),
     interval_ms: null, command: [], match_text: null, matched_at_ms: null, pid: null, exit_code: null, summary: "", detail: null, fire_count: 0,
     missed_fires: 0, last_fired_at_ms: null, last_sequence: null, last_delivery: null, last_delivered_at_ms: null,
     last_acknowledged_at_ms: null, alerted_sequence: null, ...overrides }
 }
-const waiting = { task_id: "t", room_id: "room", owner_user_id: "o", agent_id: "agent", prompt_id: "t", provider_run_id: null,
+const waiting = { work_id: "t", room_id: "room", owner_user_id: "o", agent_id: "agent", prompt_id: "t", provider_run_id: null,
   revision: 1, blocked_revision: 0, state: "waiting", reason: "timers", obligations: [],
   wait: { registration_ids: ["completion-w"], deadline_ms: Date.UTC(2026, 9, 7, 13), started_at_ms: 0, inbox_cursor: 0, long_wait_notified: false, last_checked_at_ms: 0 },
   last_progress_at_ms: 0, correction_used: false, pending_prompt_id: null } satisfies AgentTaskExecution

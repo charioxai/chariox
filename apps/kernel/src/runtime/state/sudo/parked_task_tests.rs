@@ -1031,7 +1031,9 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
             1,
             "next turn must receive exactly one cancellation receipt"
         );
-        assert_eq!(receipts[0]["payload"]["task_id"], original_prompt);
+        // The agent reads the work its wait belonged to as `work_id` (row 816).
+        assert_eq!(receipts[0]["payload"]["work_id"], original_prompt);
+        assert!(receipts[0]["payload"].get("task_id").is_none());
         assert_eq!(receipts[0]["payload"]["public_answer"]["cancelled"], true);
         cancel_request(&f, request.clone()).await.unwrap();
     }

@@ -102,8 +102,8 @@ pub use types::{
 };
 mod wake_receipts;
 pub(crate) use types::{
-    unresolved_source_outcome, work_row, CancelInitiator, InboxEvent, Operation, Outcome,
-    Registration, UndeliveredDelegateEnd, WakeEnd,
+    unresolved_source_outcome, work_one, work_payload, work_row, work_rows, CancelInitiator,
+    InboxEvent, Operation, Outcome, Registration, UndeliveredDelegateEnd, WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -1674,7 +1674,7 @@ fn current_prompt(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonE
         return Err(error("completion_check cannot mutate work or authority"));
     }
     if task.prompt_id != prompt {
-        return Err(error("origin_prompt_id is not this running turn's. Retry with the work_id and origin_prompt_id from this turn's <chariox-task-context>; never reuse ids from an earlier turn"));
+        return Err(error("origin_prompt_id is not this running turn's. Retry with the work_id and origin_prompt_id from this turn's <chariox-work-context>; never reuse ids from an earlier turn"));
     }
     Ok(())
 }

@@ -168,6 +168,7 @@ pub(crate) enum KernelEvent {
     },
     AgentTaskUpdated {
         session_id: String,
+        #[serde(with = "crate::durable_state::agent_lifecycle::work_one")]
         task: Box<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
     },
     AgentActivityChanged {
@@ -431,7 +432,7 @@ pub(crate) fn kernel_event_trace_payload(event_id: u64, event: &KernelEvent) -> 
         }),
         KernelEvent::AgentTaskUpdated { session_id, task } => serde_json::json!({
             "event_id": event_id, "event": "agent_task_updated", "session_id": session_id,
-            "task_id": task.task_id, "revision": task.revision, "state": task.state,
+            "work_id": task.task_id, "revision": task.revision, "state": task.state,
         }),
         KernelEvent::AgentActivityChanged {
             session_id,

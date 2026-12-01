@@ -83,7 +83,7 @@ export async function executeSessionCommand(
       const response = await deps.client.send(listFinishedRoomWorkRequest(context.sessionId, cursor))
       // Each entry is the Room's agent work as the session state carries it, named by `work_id`.
       const page = expectVariant<{
-        work: (Omit<NonNullable<RuntimeSession["agent_work"]>[number], "task_id"> & { work_id: string })[]
+        work: NonNullable<RuntimeSession["agent_work"]>
         next_before: number | null
       }>(response, "FinishedRoomWork")
       return { ok: true, format: "json", message: JSON.stringify(page, null, 2), data: page }

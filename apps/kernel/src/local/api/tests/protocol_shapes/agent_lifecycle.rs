@@ -60,9 +60,12 @@ fn agent_task_projection_shape_is_bound_to_protocol452() {
     let mut session = room_session();
     session.set_agent_tasks(vec![task.clone()]);
     let value = serde_json::to_value(task).unwrap();
+    // A client reads the Room's work as `work_id`; the stored row keeps `task_id` (row 816).
+    let mut wire = value.clone();
+    wire["work_id"] = wire.as_object_mut().unwrap().remove("task_id").unwrap();
     assert_eq!(
         serde_json::to_value(&session).unwrap()["agent_work"],
-        serde_json::json!([value.clone()])
+        serde_json::json!([wire])
     );
     let expected = serde_json::json!({
         "task_id": "task", "room_id": "room", "owner_user_id": "owner", "agent_id": "agent",
@@ -167,9 +170,12 @@ fn agent_wake_projection_shape_is_bound_to_protocol459() {
     let mut session = room_session();
     session.set_agent_wakes(vec![wake.clone()]);
     let value = serde_json::to_value(wake).unwrap();
+    // A client reads the Room's wakes with `work_id`; the stored row keeps `task_id` (row 816).
+    let mut wire = value.clone();
+    wire["work_id"] = wire.as_object_mut().unwrap().remove("task_id").unwrap();
     assert_eq!(
         serde_json::to_value(&session).unwrap()["agent_wakes"],
-        serde_json::json!([value.clone()])
+        serde_json::json!([wire])
     );
     let expected = serde_json::json!({
         "id": "wake", "task_id": "task", "room_id": "room", "agent_id": "agent",
@@ -230,22 +236,25 @@ fn compact_task_wire_shapes_are_bound_to_assigned_protocol493() {
         },
     )
     .unwrap();
+    // Local 1023 (row 816): the updated row names its work `work_id`, as the Room's `agent_work` does.
+    let mut work = raw.clone();
+    work["work_id"] = work.as_object_mut().unwrap().remove("task_id").unwrap();
     assert_eq!(
         response,
-        serde_json::json!({"AgentTaskUpdated":{"session_id":"room","task":raw}})
+        serde_json::json!({"AgentTaskUpdated":{"session_id":"room","task":work}})
     );
     assert_eq!(
         event,
-        serde_json::json!({"event":"agent_task_updated","session_id":"room","task":raw})
+        serde_json::json!({"event":"agent_task_updated","session_id":"room","task":work})
     );
     use sha2::{Digest, Sha256};
     assert_eq!(
         format!("{:x}", Sha256::digest(response.to_string().as_bytes())),
-        "ef230c68aab61dd3349bbbf3ad433bc80d9d30930863560b02d14530e7d2fc8a"
+        "e37967c00f182bd694d0028804956bdb2b9e97a8275fba64244ec8a531c9d100"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(event.to_string().as_bytes())),
-        "738d4d50e462037fc0c2f8643f1681092cf4e5d881666ae08e6938e00cad4e38"
+        "21eff240385333304f26d3f2560a726b8a3ecdbb9135e561dd097e409b972187"
     );
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,
@@ -276,7 +285,7 @@ fn parked_stop_response_semantics_are_versioned() {
     assert_eq!(value, expected);
     assert_eq!(
         format!("{:x}", Sha256::digest(value.to_string().as_bytes())),
-        "59b2d8a67feda874a06bf870f180e673eaaa1ff4d8fb46393ae230f9cd5b17ab"
+        "a6ad4fee889417ad1754b33d39f26677cc5eda01c3511d164fd2cd1b7f90b0c4"
     );
 }
 
@@ -317,5 +326,45 @@ fn nothing_to_stop_response_snapshot_and_hash() {
     assert_eq!(
         format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())),
         "8511d69685d01591f2a683023242cf342f23537afe6108c43149fb9cdf8b4892"
+    );
+}
+
+/// Row 816: a client reads a Room's wakes with `work_id`, and an agent reads its inbox events with work
+/// keys (`work_id`, `child_work_id`, an answer's and an outcome's `work_id`); stored rows and events keep
+/// `task_id`, so they load after a hot reload. Data a source sent below the kernel's keys stays as it came.
+#[test]
+fn wakes_and_inbox_events_name_their_work_work_id() {
+    let stored = serde_json::json!({
+        "id": "wake", "task_id": "work-1", "room_id": "room", "agent_id": "agent",
+        "registration_id": "reg", "kind": "process", "label": "build", "state": "running",
+        "created_at_ms": 1, "verified_at_ms": null, "next_due_ms": null, "interval_ms": null,
+        "command": ["make"], "match_text": null, "matched_at_ms": null, "pid": null,
+        "exit_code": null, "summary": "", "detail": null, "fire_count": 0, "missed_fires": 0,
+        "last_fired_at_ms": null, "last_sequence": null, "last_delivery": null,
+        "last_delivered_at_ms": null, "last_acknowledged_at_ms": null, "alerted_sequence": null,
+    });
+    let wake: crate::durable_state::agent_lifecycle::AgentWake =
+        serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&wake).unwrap(), stored);
+    let mut session = room_session();
+    session.set_agent_wakes(vec![wake]);
+    let wire = serde_json::to_value(&session).unwrap();
+    assert_eq!(wire["agent_wakes"][0]["work_id"], "work-1");
+    assert!(wire["agent_wakes"][0].get("task_id").is_none());
+
+    let payload = crate::durable_state::agent_lifecycle::work_payload(serde_json::json!({
+        "child_agent_id": "child", "child_task_id": "work-2", "task_id": "work-1",
+        "answer": {"task_id": "work-2", "excerpt": "ok"},
+        "outcome": {"kind": "answered_in_turn", "answered_in_turn": {"task_id": "work-3"}},
+        "detail": {"task_id": "from-the-source"},
+    }));
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "child_agent_id": "child", "child_work_id": "work-2", "work_id": "work-1",
+            "answer": {"work_id": "work-2", "excerpt": "ok"},
+            "outcome": {"kind": "answered_in_turn", "answered_in_turn": {"work_id": "work-3"}},
+            "detail": {"task_id": "from-the-source"},
+        })
     );
 }

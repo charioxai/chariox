@@ -70,7 +70,7 @@ export type AgentWaitEvent = {
   label: string
   since_ms: number
   due_at_ms?: number
-  task_id: string
+  work_id: string
   wait_started_at_ms: number
   cancel_wake_id?: string
 }

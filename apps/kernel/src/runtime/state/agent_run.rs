@@ -128,7 +128,7 @@ impl KernelRuntimeState {
         let mut result = serde_json::json!({
             "name": name,
             "agent": task.agent_id,
-            "task_id": task.task_id,
+            "work_id": task.task_id,
         });
         if task.state == ExecutionState::Done {
             let answer = self

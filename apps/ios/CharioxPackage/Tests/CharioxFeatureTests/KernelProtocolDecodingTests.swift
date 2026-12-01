@@ -629,7 +629,7 @@ import Testing
       "response": {
         "AgentTaskUpdated": {
           "session_id": "session-1",
-          "task": { "task_id": "parked-task", "state": "Cancelled" }
+          "task": { "work_id": "parked-task", "state": "Cancelled" }
         }
       },
       "error": null

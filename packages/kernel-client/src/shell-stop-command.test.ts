@@ -6,7 +6,7 @@ import { executeShellCommand } from "./shell-executor.js"
 
 for (const [response, message] of [
   [{ PromptCancelled: { cancellation: { prompt: { id: "active" } } } }, "cancellation requested for prompt active"],
-  [{ AgentTaskUpdated: { session_id: "room", task: { task_id: "parked", state: "cancelled" } } }, "cancelled work parked"],
+  [{ AgentTaskUpdated: { session_id: "room", task: { work_id: "parked", state: "cancelled" } } }, "cancelled work parked"],
   [{ NothingToStop: { session_id: "room", agent_id: "agent" } }, "nothing to stop"],
 ] as const) {
   test(`shared stop reports ${message}`, async () => {
@@ -29,7 +29,7 @@ for (const [command, request, message] of [
 ] as const) {
   test(`shared shell ${command} cancels exact retained work`, async () => {
     const requests: Record<string, unknown>[] = []
-    const task = { task_id: "parked", state: command.includes("timer") ? "waiting" : "cancelled" }
+    const task = { work_id: "parked", state: command.includes("timer") ? "waiting" : "cancelled" }
     const response = { AgentTaskUpdated: { session_id: "room", task } }
     const context = { ...createDefaultShellContext(), sessionId: "room", attachmentId: "terminal", agentId: "unrelated-active-agent" }
     const result = await executeShellCommand(parseShellCommand(command), context, {
