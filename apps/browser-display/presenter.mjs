@@ -317,10 +317,10 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
     await releaseDisplay(false).catch(()=>{});throw Error('MP-08/MP-11: invalid region negotiation');
   }
   const onTiming = options.onTiming ?? (() => {});
-  // MP-08/MP-10/MP-11: crops and Chrome UI paint into their actual canvas.
-  // Avoid an intermediate media-track compositor and another rAF for regions.
+  // MP-08/MP-10/MP-11: crops, Chrome UI and Tab navigation previews paint into their actual canvas.
+  // Avoid an intermediate media-track compositor and another rAF for interactive displays.
   const presenter = new BrowserDisplayPresenter(canvas, binding, onTiming, warmDecoder,
-    {direct:!options.desktop&&(binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
+    {direct:!options.desktop&&(Boolean(options.tabDisplay)||binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
      // The Chrome UI band keeps its immediate draw (keyboard echo); only the page crop is paced.
      paced:!options.desktop&&(options.target?options.target.kind==='region':binding.source_kind==='region')});
   if(options.scrollPredictionRegion)presenter.prediction=new ScrollPrediction(canvas,options.scrollPredictionRegion,context=>presenter.videoSink.snapshot(context));
