@@ -4,7 +4,7 @@
 //! finds the same lease, and the turn the swap handed over continues on the same backing agent.
 use super::*;
 use crate::agent::AgentInstance;
-use crate::execution_lease::{ExecutionLease, LeasedAgent};
+use crate::execution_lease::{ExecutionLease, LeasedAgent, LeasedWorkflowTurnBinding};
 use crate::session::{DurablePromptPrivateState, RuntimeSession};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,9 @@ pub(crate) struct LeaseHandover {
     // The projection a drain answered and the home has not acknowledged: its output records
     // are consumed, so a home retry after a lost reply is answered from this alone.
     projection_delivery: Option<super::remote_lease::LeasedProjectionDelivery>,
+    // The agent's active and queued remote workflow turns by worker prompt: a provider that goes
+    // on across the swap keeps its run id, and its workflow tools reach the home through these.
+    workflow_turns: BTreeMap<String, LeasedWorkflowTurnBinding>,
 }
 
 impl DaemonApp {
@@ -49,6 +52,12 @@ impl DaemonApp {
                         .leased_projection_deliveries
                         .get(&leased_agent.id)
                         .cloned(),
+                    workflow_turns: self
+                        .leased_workflow_turns
+                        .iter()
+                        .filter(|(_, binding)| binding.leased_agent_id == leased_agent.id)
+                        .map(|(key, binding)| (key.clone(), binding.clone()))
+                        .collect(),
                 })
             })
             .collect()
@@ -82,6 +91,7 @@ impl DaemonApp {
             execution_caller,
             agent_caller,
             projection_delivery,
+            workflow_turns,
         } = handover;
         if lease.worker_kernel_id != self.config.daemon_id
             || leased_agent.lease_id != lease.id
@@ -90,11 +100,14 @@ impl DaemonApp {
             || agent.session_id() != session.id()
             || session.owner_user_id() != lease.owner_user_id
             || agent.owner_user_id() != lease.owner_user_id
+            || workflow_turns
+                .values()
+                .any(|binding| binding.leased_agent_id != leased_agent.id)
         {
             return Err(DaemonError::LocalTransport {
                 operation: "restore handed-over leased agent",
                 message:
-                    "the handed-over lease does not match its leased agent, backing Room and agent"
+                    "the handed-over lease does not match its leased agent, backing Room, agent and workflow turns"
                         .into(),
             });
         }
@@ -113,6 +126,7 @@ impl DaemonApp {
             self.leased_agent_callers
                 .insert(leased_agent.id.clone(), caller);
         }
+        self.leased_workflow_turns.extend(workflow_turns);
         if let Some(delivery) = projection_delivery {
             self.leased_projection_deliveries
                 .insert(leased_agent.id.clone(), delivery);

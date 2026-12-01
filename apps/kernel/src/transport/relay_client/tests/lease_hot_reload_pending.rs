@@ -175,3 +175,75 @@ fn a_drain_reply_lost_before_the_hot_reload_is_answered_again_after_it() {
         );
     });
 }
+
+/// The workflow tool call a leased provider makes with its tool token, as the worker answers it.
+async fn send_workflow_output(app: &Arc<Mutex<DaemonApp>>, token: &str) -> String {
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(app),
+        1,
+    );
+    router
+        .runtime_state()
+        .dispatch_authenticated_runtime_tool_call(
+            token,
+            crate::transport::runtime_tools::VALIDATE_AND_SUBMIT_WORKFLOW_RUN_OUTPUT_TOOL,
+            serde_json::json!({
+                "workflow_output_json": serde_json::json!({"answer": "done"}).to_string(),
+                "delivery_token": "workflow-ack:node-run-1",
+            }),
+        )
+        .await
+        .map(|result| format!("handled: {}", result.payload))
+        .unwrap_or_else(|error| error.to_string())
+}
+
+#[test]
+fn a_remote_workflow_turn_sends_its_output_home_after_the_hot_reload() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-workflow", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let config = worker_config(None);
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let leased = leased_agent(&mut app, "agent-home-1");
+        let context = RemoteWorkflowTurnContext {
+            home_kernel_id: "home-kernel".into(),
+            home_session_id: "session-agent-home-1".into(),
+            home_agent_id: "agent-home-1".into(),
+            workflow_run_id: "workflow-run-1".into(),
+            workflow_node_run_id: "node-run-1".into(),
+            delivery_token: "workflow-ack:node-run-1".into(),
+        };
+        let run = submit(
+            &mut app,
+            &leased,
+            "workflow turn\n",
+            "home-prompt-1",
+            Some(context),
+        );
+        let token = app
+            .providers
+            .get_run(&run)
+            .expect("the leased run")
+            .runtime_mcp_auth_token()
+            .expect("the leased run calls the kernel's tools")
+            .to_string();
+        let app = Arc::new(Mutex::new(app));
+        // This worker has no relay: the call fails where it leaves for the home.
+        let before = send_workflow_output(&app, &token).await;
+
+        // The provider process goes on across the swap with its run id and tool token.
+        let swap = stop_for_hot_reload(&mut *app.lock().await, std::slice::from_ref(&run));
+        drop(app);
+        let app = Arc::new(Mutex::new(next_program(&config, swap)));
+        let after = send_workflow_output(&app, &token).await;
+        crate::hot_reload::forget_unclaimed_run_for_test(&run);
+        app.lock()
+            .await
+            .teardown_provider_processes(Some("managed-dev-stub"), true)
+            .expect("clean the fixture's provider processes");
+        assert_eq!(
+            after, before,
+            "the workflow output takes the same way home after the hot reload as before it"
+        );
+    });
+}
