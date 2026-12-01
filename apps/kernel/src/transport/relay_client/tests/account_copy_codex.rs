@@ -596,7 +596,7 @@ exit 90
         wait_for_copy_peer(relay_registry, &target.daemon_id).await;
         for config in [&source, &target] {
             crate::secret::unlock_chariox_encrypted_vault(
-                &PathBuf::from(&config.user_config.credential_vault.path),
+                PathBuf::from(&config.user_config.credential_vault.path),
                 "fixture-pass",
                 crate::secret::VaultUnlockLease::KernelShutdown,
             )
@@ -761,7 +761,7 @@ exit 90
         let _ = stop_relay.send(());
         let _ = relay_task.await;
         for config in [&source, &target] {
-            crate::secret::lock_chariox_encrypted_vault(&PathBuf::from(
+            crate::secret::lock_chariox_encrypted_vault(PathBuf::from(
                 &config.user_config.credential_vault.path,
             ))
             .unwrap();
@@ -1025,7 +1025,7 @@ exit 90
         wait_for_copy_peer(relay_registry, &target.daemon_id).await;
         for config in [&source, &target] {
             crate::secret::unlock_chariox_encrypted_vault(
-                &PathBuf::from(&config.user_config.credential_vault.path),
+                PathBuf::from(&config.user_config.credential_vault.path),
                 "fixture-pass",
                 crate::secret::VaultUnlockLease::KernelShutdown,
             )

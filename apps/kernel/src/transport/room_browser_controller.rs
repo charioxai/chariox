@@ -259,6 +259,7 @@ pub(crate) struct RoomPopupRegionCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RoomBrowserControllerCommand {
     NoteObservation {
         target_id: String,

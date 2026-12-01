@@ -226,7 +226,7 @@ async fn an_ended_limit_with_a_parent_tells_the_parent_agent_once_and_never_the_
     assert!(
         refused
             .as_ref()
-            .is_err_and(|error| crate::error::is_agent_deadline_refusal(error)),
+            .is_err_and(crate::error::is_agent_deadline_refusal),
         "{refused:?}"
     );
     // The sweep then retires the still-queued message; the notice stays the one occurrence.

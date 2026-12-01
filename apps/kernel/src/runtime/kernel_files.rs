@@ -489,13 +489,14 @@ fn wait_for_turn(
             }
             // The first chunk creates the folders and may still be on its way: only an upload
             // already started here has lost its folder.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if upload_id.is_some_and(|id| upload_attempts::known(id)) {
-                    if let Some(error) = missing_destination(path) {
-                        // This attempt ends here; a retry to the same path starts over.
-                        upload_attempts::forget(partial, upload_id);
-                        return Err(error);
-                    }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && upload_id.is_some_and(upload_attempts::known) =>
+            {
+                if let Some(error) = missing_destination(path) {
+                    // This attempt ends here; a retry to the same path starts over.
+                    upload_attempts::forget(partial, upload_id);
+                    return Err(error);
                 }
             }
             _ => {}

@@ -259,9 +259,7 @@ impl KernelRuntimeState {
         // Re-read the reservation after the network await. A known reservation that
         // expired or was collected cannot fall through to a fresh install.
         let was_reserved = !matches!(&reuse, Ok(AccountCopyReuse::Fresh));
-        if let Err(error) = reuse {
-            return Err(error);
-        }
+        reuse?;
         match self.existing_account_copy(&owner, &binding)? {
             AccountCopyReuse::Cached(copy) => {
                 if matches!(

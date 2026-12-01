@@ -2729,6 +2729,7 @@ pub(super) async fn check(fixture: &LiveWorker, placement: Value) {
 
 // Factory/peer proof with real kernel/relay/stdio/region engine; only external Chromium/CDP is synthetic.
 // This does not replace the retained headed leased-browser typing/media acceptance cell.
+#[allow(clippy::too_many_arguments)]
 async fn check_bound_room_popup(
     fixture: &LiveWorker,
     worker: &Arc<CommandRouter>,
@@ -3254,6 +3255,7 @@ async fn check_bound_room_popup_gates(
 }
 
 // Same real leased factory and peer route as the fixed-answer cell, with a returned custom answer and a lost retry reply.
+#[allow(clippy::too_many_arguments)]
 async fn check_bound_room_popup_custom_replay(
     fixture: &LiveWorker,
     worker: &Arc<CommandRouter>,

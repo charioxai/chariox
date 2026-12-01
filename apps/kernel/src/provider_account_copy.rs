@@ -150,7 +150,6 @@ pub(crate) fn failure(code: &'static str) -> crate::error::DaemonError {
 
 /// Why the Vault gave no stored login: a locked Vault is the owner's to unlock.
 /// Anything else (a missing record, an unreadable file) is a different problem
-
 /// and must not be reported as a lock.
 pub(crate) fn credential_read_failure(
     error: &crate::error::DaemonError,

@@ -87,7 +87,7 @@ fn plural(count: u32) -> String {
 pub(super) fn amount_text(micros: u64, currency: &str) -> String {
     let whole = micros / 1_000_000;
     let fraction = micros % 1_000_000;
-    if micros % 10_000 == 0 {
+    if micros.is_multiple_of(10_000) {
         format!("{whole}.{:02} {currency}", fraction / 10_000)
     } else {
         let fraction = format!("{fraction:06}");
@@ -397,8 +397,6 @@ fn smallest_class(capability: &MachineAllocationCapability) -> Option<String> {
 
 /// The classes a change would leave agents allowed to acquire without asking, planned before anything is asked or written.
 struct ClassPlan {
-    /// The classes allowed now (the smallest alone when the person named none).
-    current: Vec<String>,
     /// The classes allowed after the change.
     target: Vec<String>,
     /// What the setting would hold: empty is "the smallest only" (unset).
@@ -441,7 +439,6 @@ fn plan_no_ask_classes(
     };
     let adds = !target.iter().all(|class| current.contains(class));
     Ok(ClassPlan {
-        current,
         target,
         wanted,
         adds,

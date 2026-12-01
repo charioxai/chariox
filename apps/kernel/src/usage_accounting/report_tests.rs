@@ -3,7 +3,7 @@ use serde_json::json;
 
 fn turn(prompt: &str, agent: &str, parent: Option<&str>, amount: u64) -> TurnUsage {
     let usage = super::super::codex_usage(&json!({"inputTokens":amount,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0})).unwrap();
-    let t = TurnUsage {
+    TurnUsage {
         session_id: "session".into(),
         agent_id: agent.into(),
         parent_agent_id: parent.map(str::to_string),
@@ -14,8 +14,7 @@ fn turn(prompt: &str, agent: &str, parent: Option<&str>, amount: u64) -> TurnUsa
         completed: true,
         usage: Some(usage),
         provider_counters: Some(usage),
-    };
-    t
+    }
 }
 #[test]
 fn mp08_mp10_mp11_cumulative_reset_missing_and_reasoning_are_checked() {

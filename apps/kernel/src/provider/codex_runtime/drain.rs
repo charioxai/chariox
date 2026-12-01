@@ -316,6 +316,23 @@ pub(super) fn codex_turn_should_backfill(
     .is_some()
 }
 
+// MP-08 / MP-10 / MP-11: another thread cannot contribute accounting counters.
+fn usage_matches_thread(
+    notification: &crate::provider::CodexNotification,
+    thread_id: &str,
+) -> bool {
+    match notification {
+        crate::provider::CodexNotification::TokenUsageUpdated {
+            thread_id: observed,
+            ..
+        } => observed == thread_id,
+        crate::provider::CodexNotification::TurnScoped { notification, .. } => {
+            usage_matches_thread(notification, thread_id)
+        }
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -868,22 +885,5 @@ mod tests {
         let request: Value = serde_json::from_str(&text).expect("parse Codex request");
         assert_eq!(request["method"], expected_method);
         request
-    }
-}
-
-// MP-08 / MP-10 / MP-11: another thread cannot contribute accounting counters.
-fn usage_matches_thread(
-    notification: &crate::provider::CodexNotification,
-    thread_id: &str,
-) -> bool {
-    match notification {
-        crate::provider::CodexNotification::TokenUsageUpdated {
-            thread_id: observed,
-            ..
-        } => observed == thread_id,
-        crate::provider::CodexNotification::TurnScoped { notification, .. } => {
-            usage_matches_thread(notification, thread_id)
-        }
-        _ => true,
     }
 }

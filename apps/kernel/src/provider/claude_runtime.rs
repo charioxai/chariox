@@ -1615,7 +1615,7 @@ cat >/dev/null
         let handover: super::ClaudeHandover =
             serde_json::from_value(written).expect("an L12 handover is read");
         crate::hot_reload::adopt_claude_for_tests(run.id(), handover);
-        let mut binding = initialize_claude_runtime(&run).unwrap();
+        let binding = initialize_claude_runtime(&run).unwrap();
         binding.state.child.stop();
     }
 

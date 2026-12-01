@@ -109,6 +109,57 @@ pub(crate) fn first_usable_substitute(
     })
 }
 
+// Workflow waiting retains the reset behavior, with the same per-profile authority as admission.
+pub(crate) fn earliest_reset_ms(
+    registry: &ProviderAccountProfileRegistry,
+    config: &crate::config::DaemonConfig,
+    owner_user_id: &str,
+    agent: &AgentInstance,
+    now_ms: u64,
+) -> Option<u64> {
+    let primary = (
+        agent.provider().to_string(),
+        agent.provider_account_profile().to_string(),
+        agent.model().unwrap_or("default").to_string(),
+    );
+    let substitutes = agent.substitutes().iter().map(|candidate| {
+        (
+            candidate.provider.clone(),
+            candidate
+                .account_profile
+                .clone()
+                .unwrap_or_else(|| "default".to_string()),
+            candidate.model.clone(),
+        )
+    });
+    std::iter::once(primary)
+        .chain(substitutes)
+        .filter_map(|(provider, profile_id, model)| {
+            let provider = crate::provider::canonical_provider_family(&provider)?;
+            let owner = crate::account_profile::provider_account_authority_owner_for_profile(
+                config,
+                registry,
+                owner_user_id,
+                provider,
+                &profile_id,
+            )
+            .ok()?;
+            registry
+                .find(&owner, provider, &profile_id)
+                .ok()
+                .flatten()?
+                .blocked_until(&model, now_ms)
+                .flatten()
+        })
+        .min()
+}
+
+pub(crate) fn reset_label(at_ms: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms as i64)
+        .map(|time| time.format("%b %-d, %H:%M UTC").to_string())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,55 +229,4 @@ mod tests {
             .unwrap()
             .is_some());
     }
-}
-
-// Workflow waiting retains the reset behavior, with the same per-profile authority as admission.
-pub(crate) fn earliest_reset_ms(
-    registry: &ProviderAccountProfileRegistry,
-    config: &crate::config::DaemonConfig,
-    owner_user_id: &str,
-    agent: &AgentInstance,
-    now_ms: u64,
-) -> Option<u64> {
-    let primary = (
-        agent.provider().to_string(),
-        agent.provider_account_profile().to_string(),
-        agent.model().unwrap_or("default").to_string(),
-    );
-    let substitutes = agent.substitutes().iter().map(|candidate| {
-        (
-            candidate.provider.clone(),
-            candidate
-                .account_profile
-                .clone()
-                .unwrap_or_else(|| "default".to_string()),
-            candidate.model.clone(),
-        )
-    });
-    std::iter::once(primary)
-        .chain(substitutes)
-        .filter_map(|(provider, profile_id, model)| {
-            let provider = crate::provider::canonical_provider_family(&provider)?;
-            let owner = crate::account_profile::provider_account_authority_owner_for_profile(
-                config,
-                registry,
-                owner_user_id,
-                provider,
-                &profile_id,
-            )
-            .ok()?;
-            registry
-                .find(&owner, provider, &profile_id)
-                .ok()
-                .flatten()?
-                .blocked_until(&model, now_ms)
-                .flatten()
-        })
-        .min()
-}
-
-pub(crate) fn reset_label(at_ms: u64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms as i64)
-        .map(|time| time.format("%b %-d, %H:%M UTC").to_string())
-        .unwrap_or_default()
 }
