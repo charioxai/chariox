@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::handover::{wake_pair, LineReader};
 use crate::error::DaemonError;
 
-struct ClaudeOwnedChild {
+pub(super) struct ClaudeOwnedChild {
     child: ClaudeChild,
     #[cfg(unix)]
     signals: crate::runtime::owned_process_signals::OwnedProcessSignals,
@@ -22,7 +22,8 @@ struct ClaudeOwnedChild {
 }
 
 impl ClaudeOwnedChild {
-    fn new(mut child: ClaudeChild) -> std::io::Result<Self> {
+    /// Records the child for the stop's deadline exit.
+    pub(super) fn new(mut child: ClaudeChild) -> std::io::Result<Self> {
         #[cfg(unix)]
         let signals = match match &child {
             ClaudeChild::Started(child) => {
@@ -90,9 +91,9 @@ pub(crate) struct ClaudePollLeaseGate {
 }
 
 impl ClaudeRuntimeProcess {
-    pub(super) fn new(child: ClaudeChild) -> std::io::Result<Self> {
-        Ok(Self(Arc::new(Mutex::new(ClaudeProcessOwnership {
-            current: Arc::new(Mutex::new(ClaudeOwnedChild::new(child)?)),
+    pub(super) fn new(child: ClaudeOwnedChild) -> Self {
+        Self(Arc::new(Mutex::new(ClaudeProcessOwnership {
+            current: Arc::new(Mutex::new(child)),
             abort_child: None,
             prompt_abort_context: None,
             retiring: false,
@@ -100,7 +101,7 @@ impl ClaudeRuntimeProcess {
             cleanup_pending: Arc::default(),
             #[cfg(test)]
             poll_lease_gate: None,
-        }))))
+        })))
     }
 
     fn current(&self) -> Arc<Mutex<ClaudeOwnedChild>> {
@@ -275,7 +276,7 @@ impl ClaudeRuntimeProcess {
 
     pub(super) fn replace_with<T>(
         &self,
-        spawn: impl FnOnce() -> Result<(ClaudeChild, T), DaemonError>,
+        spawn: impl FnOnce() -> Result<(ClaudeOwnedChild, T), DaemonError>,
     ) -> Result<T, DaemonError> {
         // Admission and retirement share this lock: a cancelled leased actor
         // cannot start another child after cancellation releases the turn.
@@ -290,10 +291,6 @@ impl ClaudeRuntimeProcess {
             });
         }
         let (child, result) = spawn()?;
-        let child = ClaudeOwnedChild::new(child).map_err(|error| DaemonError::LocalTransport {
-            operation: "claude_capture_replacement_process",
-            message: error.to_string(),
-        })?;
         ownership.current = Arc::new(Mutex::new(child));
         Ok(result)
     }
@@ -377,6 +374,31 @@ pub(super) enum ClaudeRuntimeMessage {
     Stderr(String),
 }
 
+#[cfg(test)]
+type SpawnPause = (mpsc::Sender<()>, Receiver<()>);
+#[cfg(test)]
+static PAUSE_AFTER_SPAWN: Mutex<Option<SpawnPause>> = Mutex::new(None);
+
+/// The next Claude child stops right after its OS spawn and record, before its
+/// setup, says so, and goes on when released. Only for a test run in a process
+/// of its own: every spawn of the process consults it.
+#[cfg(test)]
+pub(crate) fn pause_next_spawn_after_start_for_test() -> (Receiver<()>, mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *PAUSE_AFTER_SPAWN.lock().unwrap() = Some((entered_tx, release_rx));
+    (entered_rx, release_tx)
+}
+
+#[cfg(test)]
+fn pause_after_spawn_for_test() {
+    let pause = PAUSE_AFTER_SPAWN.lock().unwrap().take();
+    if let Some((entered, release)) = pause {
+        let _ = entered.send(());
+        let _ = release.recv();
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Preserve the existing spawn_claude_child operation signature and explicit context arguments"
@@ -394,7 +416,7 @@ pub(super) fn spawn_claude_child(
     output_notifier: &crate::provider::output_ready::ProviderEventNotifier,
 ) -> Result<
     (
-        ClaudeChild,
+        ClaudeOwnedChild,
         ChildStdin,
         ClaudeOutput,
         crate::runtime::process_resources::ProcessDomain,
@@ -462,6 +484,9 @@ pub(super) fn spawn_claude_child(
             Ok(())
         });
     }
+    // The child runs on its own from here, while the setup below can stall: it is
+    // recorded for the stop's deadline exit before anything else.
+    let admission = crate::runtime::provider_exit_groups::admit()?;
     let mut child = crate::process_spawn::spawn_command(command).map_err(|error| {
         DaemonError::LocalTransport {
             operation,
@@ -477,11 +502,22 @@ pub(super) fn spawn_claude_child(
             "operation": operation,
         }),
     );
-    let resources = match prepared.start(child.id()) {
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let mut child = ClaudeOwnedChild::new(ClaudeChild::Started(child)).map_err(|error| {
+        DaemonError::LocalTransport {
+            operation,
+            message: format!(
+                "cannot retain the Claude Code process for `{provider_run_id}`: {error}"
+            ),
+        }
+    })?;
+    drop(admission);
+    #[cfg(test)]
+    pause_after_spawn_for_test();
+    let resources = match prepared.start(child.child.id()) {
         Ok(resources) => resources,
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.bounded_wait();
+            child.child.kill_and_wait();
             return Err(DaemonError::LocalTransport {
                 operation,
                 message: error.to_string(),
@@ -489,29 +525,20 @@ pub(super) fn spawn_claude_child(
         }
     };
     resources.bind_key(provider_run_id);
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| DaemonError::LocalTransport {
-            operation,
-            message: "Claude Code did not expose stdin".to_string(),
-        })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| DaemonError::LocalTransport {
-            operation,
-            message: "Claude Code did not expose stdout".to_string(),
-        })?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| DaemonError::LocalTransport {
-            operation,
-            message: "Claude Code did not expose stderr".to_string(),
-        })?;
-    let mut child = ClaudeChild::Started(child);
+    let stdin = stdin.ok_or_else(|| DaemonError::LocalTransport {
+        operation,
+        message: "Claude Code did not expose stdin".to_string(),
+    })?;
+    let stdout = stdout.ok_or_else(|| DaemonError::LocalTransport {
+        operation,
+        message: "Claude Code did not expose stdout".to_string(),
+    })?;
+    let stderr = stderr.ok_or_else(|| DaemonError::LocalTransport {
+        operation,
+        message: "Claude Code did not expose stderr".to_string(),
+    })?;
     let output = child
+        .child
         .start_output(
             stdout.into(),
             Vec::new(),

@@ -102,12 +102,6 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
     let working_directory = run.working_directory().cloned();
     let output_notifier = crate::provider::output_ready::ProviderEventNotifier::default();
     let child_started_at_ms = crate::session::unix_epoch_ms();
-    let capture = |child| {
-        ClaudeRuntimeProcess::new(child).map_err(|error| DaemonError::LocalTransport {
-            operation: "claude_capture_process_ownership",
-            message: error.to_string(),
-        })
-    };
     let (child, stdin, output, resources, adopted) = match crate::hot_reload::take_claude(run.id())
     {
         Some(handover) => {
@@ -124,9 +118,20 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
                 operation: "adopt_claude_runtime",
                 message: format!("failed to set up inherited Claude Code output: {error}"),
             })?;
-            (capture(child)?, stdin, output, resources, Some(adopted))
+            let child = process::ClaudeOwnedChild::new(child).map_err(|error| {
+                DaemonError::LocalTransport {
+                    operation: "claude_capture_process_ownership",
+                    message: error.to_string(),
+                }
+            })?;
+            (
+                ClaudeRuntimeProcess::new(child),
+                stdin,
+                output,
+                resources,
+                Some(adopted),
+            )
         }
-        // Capturing the child records it for the stop's deadline exit.
         None => spawn_gate.start(|| {
             let (child, stdin, output, resources) = spawn_claude_child(
                 run.id(),
@@ -140,7 +145,13 @@ pub(crate) fn initialize_claude_runtime_with_credentials(
                 "initialize_claude_runtime",
                 &output_notifier,
             )?;
-            Ok((capture(child)?, stdin, output, resources, None))
+            Ok((
+                ClaudeRuntimeProcess::new(child),
+                stdin,
+                output,
+                resources,
+                None,
+            ))
         })?,
     };
     let mut binding = ClaudeRuntimeBinding {
@@ -970,6 +981,8 @@ fn write_claude_hidden_context(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod deadline_exit;
     mod hook_receipts;
     mod model_observation;
     mod process_resources;
@@ -1011,7 +1024,10 @@ mod tests {
             .spawn()
             .expect("fixture child should spawn");
         let stdin = child.stdin.take().expect("fixture stdin should exist");
-        let child = ClaudeRuntimeProcess::new(super::process::ClaudeChild::Started(child)).unwrap();
+        let child = ClaudeRuntimeProcess::new(
+            super::process::ClaudeOwnedChild::new(super::process::ClaudeChild::Started(child))
+                .unwrap(),
+        );
         let output = super::process::ClaudeOutput::detached();
         (
             ClaudeRuntimeState {
