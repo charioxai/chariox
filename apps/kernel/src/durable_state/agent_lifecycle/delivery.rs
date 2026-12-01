@@ -623,7 +623,22 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             // owner Resume. A repeated ACK can then reconcile that disposition
             // without replaying delivery or advancing the same receipt's clock.
             if handled && e.is_source_outcome() {
-                for mut t in live_tasks(tx, &room, &agent)? {
+                // Only a turn still at work closes a wait by handling its outcome. A repeated ACK
+                // after the receipt turn ended names a finished turn: the wait answers for itself.
+                let tasks = live_tasks(tx, &room, &agent)?;
+                let closing_turn = e
+                    .target_prompt_id
+                    .as_deref()
+                    .or(e.prompt_id.as_deref())
+                    .filter(|turn| {
+                        tasks.iter().any(|t| {
+                            t.state == ExecutionState::Working
+                                && (t.prompt_id == *turn
+                                    || t.pending_prompt_id.as_deref() == Some(turn))
+                        })
+                    })
+                    .map(str::to_owned);
+                for mut t in tasks {
                     if t.room_id != room
                         || t.agent_id != agent
                         // MP-08/MP-10/MP-11: a loss ACK cannot override the owner's Blocked decision.
@@ -649,12 +664,8 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         });
                     // A Blocked task awaits its owner: another task's outcome that merely
                     // names it as a subscriber must not move its revision.
-                    let finished_wait = super::settled_waits::finish(
-                        tx,
-                        &mut t,
-                        now,
-                        e.target_prompt_id.as_deref().or(e.prompt_id.as_deref()),
-                    )?;
+                    let finished_wait =
+                        super::settled_waits::finish(tx, &mut t, now, closing_turn.as_deref())?;
                     if changed
                         || finished_wait
                         || (!already_handled && belongs && t.state != ExecutionState::Blocked)

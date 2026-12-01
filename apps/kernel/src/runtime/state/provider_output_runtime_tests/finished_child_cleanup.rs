@@ -738,7 +738,19 @@ async fn kfinish_the_turn_that_handled_the_newest_receipt_answers_the_wait() {
 /// the wait publishes its own answer, not the earlier receipt turn's.
 #[tokio::test]
 async fn kfinish_a_wait_the_sweep_closes_after_its_receipt_turn_publishes_its_own_answer() {
-    let team = family_of("kfinish-sweep-closes", 1, None, true, true).await;
+    wait_closed_after_its_receipt_turn_answers_for_itself("kfinish-sweep-closes", false).await;
+}
+
+/// The same wait, closed instead by a repeated acknowledgement of the handled receipt once the
+/// deadline has passed: the retry still reconciles the wait, but the receipt turn has ended and
+/// cannot answer for it.
+#[tokio::test]
+async fn kfinish_a_wait_a_repeated_ack_closes_after_its_receipt_turn_publishes_its_own_answer() {
+    wait_closed_after_its_receipt_turn_answers_for_itself("kfinish-ack-retry-closes", true).await;
+}
+
+async fn wait_closed_after_its_receipt_turn_answers_for_itself(room: &str, retry_ack: bool) {
+    let team = family_of(room, 1, None, true, true).await;
     let (parent_task, receipt) = parent_waits_and_child_finishes(&team).await;
     let store = &team.runtime.owned.durable_state_store;
     let event_task = store
@@ -805,6 +817,17 @@ async fn kfinish_a_wait_the_sweep_closes_after_its_receipt_turn_publishes_its_ow
         "the sibling holds the wait"
     );
     let deadline = held.wait.as_ref().unwrap().deadline_ms.unwrap();
+    if retry_ack {
+        team.runtime
+            .ack_agent_inbox(
+                &team.room,
+                &team.parent,
+                &serde_json::json!({"sequence": receipt, "handled": true}),
+                deadline + 1,
+            )
+            .await
+            .unwrap();
+    }
     store
         .agent_lifecycle(Operation::Sweep {
             now: deadline + 1,
@@ -816,13 +839,13 @@ async fn kfinish_a_wait_the_sweep_closes_after_its_receipt_turn_publishes_its_ow
     assert_eq!(
         store.agent_task(&parent_task).unwrap().unwrap().state,
         ExecutionState::Done,
-        "the sweep closes the wait at its deadline"
+        "the wait closes at its deadline"
     );
     let answer = publish_in_the_gap(&team, &parent_task).await;
     assert_eq!(
         answer["task_id"],
         parent_task.as_str(),
-        "a wait the sweep closed answers for itself: {answer}"
+        "a wait closed after its receipt turn answers for itself: {answer}"
     );
 }
 
