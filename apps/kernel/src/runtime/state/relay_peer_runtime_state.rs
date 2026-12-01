@@ -276,9 +276,9 @@ impl KernelRuntimeState {
                 worktree_placement,
             );
             match fresh_folder {
-                Some(folder) => {
-                    created.map_err(|error| runtime.remove_unused_fresh_folder(&folder, error))
-                }
+                Some(folder) => created
+                    .map(|agent| runtime.record_created_folder(agent, &folder))
+                    .map_err(|error| runtime.remove_unused_fresh_folder(&folder, error)),
                 None => created,
             }
         })
