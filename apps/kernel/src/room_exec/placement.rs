@@ -50,6 +50,8 @@ pub(super) struct Placed {
     pub(super) started_there: std::sync::atomic::AtomicBool,
     /// When a list last asked that kernel how it holds the launch.
     pub(super) asked_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// A list is asking that kernel now: no other list asks until it has its answer.
+    pub(super) asking: std::sync::atomic::AtomicBool,
     /// That kernel's latest answer; `None` before one, or once it lists the launch no more.
     pub(super) there: std::sync::Mutex<Option<super::ExecState>>,
 }
@@ -59,11 +61,27 @@ impl Placed {
         *self.asked_at.lock().expect("placed launch poisoned")
     }
 
-    pub(super) fn mark_asked(&self) {
+    /// Starts this list's ask, unless another list is asking; the ask ends when the guard drops.
+    pub(super) fn begin_ask(&self) -> Option<Asking<'_>> {
+        self.asking
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()?;
         *self.asked_at.lock().expect("placed launch poisoned") = Some(std::time::Instant::now());
+        Some(Asking(self))
     }
 
     pub(super) fn seen_there(&self, state: Option<super::ExecState>) {
+        if self
+            .started_there
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         if matches!(
             state,
             Some(super::ExecState::Running | super::ExecState::Finished)
@@ -76,5 +94,16 @@ impl Placed {
 
     pub(super) fn last_seen_there(&self) -> Option<super::ExecState> {
         self.there.lock().expect("placed launch poisoned").clone()
+    }
+}
+
+/// One list's ask of a placed launch's kernel, in progress.
+pub(super) struct Asking<'a>(&'a Placed);
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0
+            .asking
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }

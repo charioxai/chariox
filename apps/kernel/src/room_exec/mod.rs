@@ -534,9 +534,11 @@ impl RoomExecService {
     /// [`Self::list`], with each launch placed on another kernel read as that kernel lists it until
     /// it says the launch runs: held there, it reads as held with that wait; not yet confirmed (no
     /// answer yet, or still starting there), it reads as starting, never as running. One list asks
-    /// the other kernels of the launches asked least recently, together, within one bound; every
-    /// answer stays with its launch, so each list, from any caller, names the latest one known.
+    /// the other kernels within one bound, at most a few at a time, the launches asked least
+    /// recently first; a launch is asked by one list at a time, and every answer stays with its
+    /// launch, so each list, from any caller, names the latest one known.
     pub async fn list_with_placed(&self, session_id: &str) -> Vec<ExecSummary> {
+        use futures_util::StreamExt as _;
         let mut execs = self.list(session_id);
         let mut unconfirmed = execs
             .iter()
@@ -552,14 +554,24 @@ impl RoomExecService {
                 (!placed
                     .started_there
                     .load(std::sync::atomic::Ordering::Acquire))
-                .then_some((row, placed))
+                .then(|| (placed.asked_at(), row, placed))
             })
             .collect::<Vec<_>>();
-        unconfirmed.sort_by_key(|(_, placed)| placed.asked_at());
+        // Ordered by when each was last asked, read once: other lists ask meanwhile.
+        unconfirmed.sort_by_key(|(asked_at, row, _)| (*asked_at, *row));
         let deadline = tokio::time::Instant::now() + PLACED_STATE_WAIT;
-        futures_util::future::join_all(unconfirmed.iter().take(PLACED_STATE_ASKS).map(
-            |(_, placed)| async move {
-                placed.mark_asked();
+        let asks = unconfirmed
+            .iter()
+            .map(|(_, _, placed)| placed.clone())
+            .collect::<Vec<_>>();
+        futures_util::stream::iter(asks)
+            .map(|placed| async move {
+                if tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                let Some(_asking) = placed.begin_ask() else {
+                    return;
+                };
                 let Some(remote_id) = placed.remote_id.get() else {
                     return;
                 };
@@ -568,10 +580,11 @@ impl RoomExecService {
                 {
                     placed.seen_there(there);
                 }
-            },
-        ))
-        .await;
-        for (row, placed) in unconfirmed {
+            })
+            .buffer_unordered(PLACED_STATE_ASKS)
+            .collect::<Vec<()>>()
+            .await;
+        for (_, row, placed) in unconfirmed {
             match placed.last_seen_there() {
                 Some(held @ ExecState::Queued { .. }) => execs[row].state = held,
                 Some(ExecState::Running | ExecState::Finished) => {}
@@ -834,6 +847,7 @@ impl RoomExecService {
             remote_id: Default::default(),
             started_there: Default::default(),
             asked_at: Default::default(),
+            asking: Default::default(),
             there: Default::default(),
         })));
         record.changed.notify_waiters();
