@@ -477,8 +477,8 @@ fn detached_events(agent_id: &str, yielded: &YieldedSources) -> Vec<AgentWaitEve
         .collect()
 }
 
-/// The running children of an agent that no waiting task of its own already names: those it left
-/// running when its turn ended.
+/// The running children of an agent that no wait of its waiting tasks already lists: those it left
+/// running when its turn ended, or that it did not yield on.
 fn unyielded_children<'a>(agent_id: &str, yielded: &'a YieldedSources) -> Vec<&'a RunningChild> {
     let registered = |child: &RunningChild| {
         yielded
@@ -486,9 +486,14 @@ fn unyielded_children<'a>(agent_id: &str, yielded: &'a YieldedSources) -> Vec<&'
             .iter()
             .filter(|task| task.agent_id == agent_id && task.state == ExecutionState::Waiting)
             .any(|task| {
+                let selected = task
+                    .wait
+                    .as_ref()
+                    .map_or(&[][..], |wait| &wait.registration_ids[..]);
                 yielded.registrations.iter().any(|registration| {
                     registration.live
                         && registration.task_id == task.task_id
+                        && selected.contains(&registration.id)
                         && (registration.source_id == child.task_id
                             || registration.source_id == child.agent_id)
                 })
@@ -1154,6 +1159,43 @@ mod tests {
         let event = &ended["a"].liveness.waiting_events[0];
         assert_eq!((event.id.as_str(), event.since_ms), ("task-w2", 2_000));
         assert_eq!(event.cancel_wake_id, None);
+    }
+
+    /// Reviewer P2 (row 790): an accepted delegate leaves a live completion registration, and the
+    /// parent then yields on its timer alone. The child is in no rendered wait, so it is listed
+    /// beside the timer.
+    #[test]
+    fn a_running_child_is_listed_beside_a_timer_the_parent_yielded_on_alone() {
+        let mut activity = BTreeMap::from([("a".to_string(), idle_activity())]);
+        activity.get_mut("a").unwrap().status = AgentRuntimeStatus::Idle;
+        let mut timer = wake("a", "t1", "timer", "scheduled", 5_000);
+        timer.registration_id = "reg-timer".into();
+        let sources = YieldedSources {
+            tasks: vec![waiting_task("a", "t1", &["reg-timer"], 5_000)],
+            wakes: vec![timer],
+            registrations: vec![
+                registration("t1", "reg-timer", "timer", true),
+                registration("t1", "reg-child", "task-w1", true),
+            ],
+            children: vec![RunningChild {
+                parent_id: "a".into(),
+                agent_id: "w1".into(),
+                task_id: "task-w1".into(),
+                room_id: "room".into(),
+                owner_user_id: "owner".into(),
+                label: "sub-agent w1".into(),
+                since_ms: 1_000,
+            }],
+        };
+        annotate_waits(&mut activity, &[], &sources, &SourceLabels::default());
+        let labels = activity["a"]
+            .liveness
+            .waiting_events
+            .iter()
+            .map(|event| event.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["sub-agent w1", "timer build"]);
+        assert!(activity["a"].waiting);
     }
 
     #[test]
