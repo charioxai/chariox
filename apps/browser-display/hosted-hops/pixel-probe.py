@@ -74,7 +74,7 @@ try:
      emit({'kind':'armed','id':active['id'],'roi':roi,'at':active['at'],'baseline_mean':float(base[:,:,:3].mean()),'target_already_visible':bool('luminance' in active and active['luminance'][0]<=float(base[:,:,:3].mean())<=active['luminance'][1])})
     elif cmd['op']=='begin' and active and cmd['id']==active['id']:active['input']=cmd['at']
     elif cmd['op']=='end' and active and cmd['id']==active['id']:
-     changes=[v for v in active['changes'] if v['at']>=cmd['start'] and v['at']<=cmd['end']];emit({'kind':'frames','id':active['id'],'changes':changes,'fps':len(changes)/((cmd['end']-cmd['start'])/1000)});active=None
+     changes=[v for v in active['changes'] if v['at']>=cmd['start'] and v['at']<=cmd['end']];emit({'kind':'frames','id':active['id'],'changes':changes,'fps':len(changes)/((cmd['end']-cmd['start'])/1000),'min_target_diff':active.get('min_target_diff')});active=None
     elif cmd['op']=='capture':
      pixels=grab(cmd['roi']);PILImage.fromarray(pixels[:,:,[2,1,0]]).save(cmd['file']);emit({'kind':'capture','id':cmd['id'],'roi':cmd['roi']})
     elif cmd['op']=='drag':

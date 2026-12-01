@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCellCarrierRecord, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, resolveTrialPlan, validateResizeTransition } from './probe-cells.mjs';
+import { buildCellCarrierRecord, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, resolveTrialPlan, selectPostLayoutResizeSample, validateResizeTransition } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -558,6 +558,19 @@ test('C9 height validation rejects absent height when ackH is finite and rejects
   // Crop match occurring while layout was still proven not at target (latency_ms < lastNotAtTargetMs) is rejected.
   assert.equal(evaluateResizeSample({ latency_ms: 45, matched_target: true }, { confirmed: true, ms: 260, lastNotAtTargetMs: 200 }), null);
   assert.equal(evaluateResizeSample({ latency_ms: 235, matched_target: true }, { confirmed: true, ms: 260, lastNotAtTargetMs: 200 }), 235);
+
+  // Continuous post-layout correlation skips an intermediate crop match before confirmedAt and keeps the later valid paint.
+  const t0 = 1000;
+  assert.equal(
+    selectPostLayoutResizeSample([{ at: 1110 }, { at: 1135 }], t0, { confirmed: true, confirmedAt: 1120 }),
+    135,
+    'must ignore intermediate match at 110ms and score final post-layout paint at 135ms',
+  );
+  assert.equal(
+    selectPostLayoutResizeSample([{ at: 1110 }], t0, { confirmed: true, confirmedAt: 1120 }),
+    null,
+    'must reject when only a pre-layout intermediate crop matched',
+  );
 });
 
 test('parseSelkiesStreamResolution uses server-realized stream_resolution and ignores foreign displays or invalid messages', () => {
@@ -574,8 +587,9 @@ test('parseSelkiesStreamResolution uses server-realized stream_resolution and ig
   assert.equal(parseSelkiesStreamResolution('not-json', 1), null);
 });
 
-test('C10b interval carrier accounting catches transient relay attachment between reads and excludes post-interval frames', () => {
-  const obs = createCarrierObserver({ relayOrigin: 'https://relay.example', kernelPort: 5555 });
+test('C10b displayWindow isolates measured stage traffic to the exact pixel interval and excludes unrelated regions and post-cutoff frames', () => {
+  let clock = 1000;
+  const obs = createCarrierObserver({ relayOrigin: 'https://relay.example', kernelPort: 5555, now: () => clock });
   const enc = new TextEncoder();
   const dcFrame = (text) => {
     const body = enc.encode(text);
@@ -594,34 +608,32 @@ test('C10b interval carrier accounting catches transient relay attachment betwee
   };
   const relayWs = obs.onWsOpen('wss://relay.example/ws');
   const chId = obs.onRtcOpen('chariox');
-  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-direct', subscription_scope: 'kernel_browser_display' })), true);
-  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-direct' })), false);
-  const start = obs.snapshot('mirror', { displaySubIds: ['sub-direct'], requireExplicitDisplayId: true });
-  // During the 4s interval, a transient relay subscription attaches, delivers a frame, and detaches before end snapshot.
-  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-transient-relay', subscription_scope: 'kernel_browser_display' }), true);
-  obs.onWsFrame(relayWs, cxr1Event('sub-transient-relay'), false);
-  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-direct' })), false);
-  // End snapshot taken strictly at 4s end (sub-transient-relay is already gone from DOM, but MutationObserver observed it).
-  const end = obs.snapshot('mirror', { displaySubIds: ['sub-direct'], requireExplicitDisplayId: true });
-  // Post-interval relay frame arrives AFTER interval end: must NOT pollute the 4s interval delta.
-  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-post-interval', subscription_scope: 'kernel_browser_display' }), true);
-  obs.onWsFrame(relayWs, cxr1Event('sub-post-interval'), false);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-stage', subscription_scope: 'kernel_browser_display' })), true);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-unrelated', subscription_scope: 'kernel_browser_display' })), true);
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-stage-relay', subscription_scope: 'kernel_browser_display' }), true);
 
-  // With MutationObserver-captured transient sub ID, mixed relay attachment during the interval is caught.
-  const caught = buildCellCarrierRecord(start, end, {
-    mirrorUsed: false,
-    displayUsed: true,
-    displaySubIds: ['sub-direct', 'sub-transient-relay'],
-  });
-  assert.equal(caught.displayRoute, 'mixed', 'transient relay display attachment during interval must be detected');
+  const start = obs.snapshot('mirror', { displaySubIds: ['sub-stage'], requireExplicitDisplayId: true });
+  // Unrelated region receives frames inside [1000, 5000] while stage receives none yet.
+  clock = 2000;
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-unrelated' })), false);
+  // A frame on sub-stage arrives JUST AFTER the pixel cutoff (5005 > 5000) before end snapshot runs.
+  clock = 5005;
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-stage' })), false);
+  const end = obs.snapshot('mirror', { displaySubIds: ['sub-stage'], requireExplicitDisplayId: true });
+
+  // Strict [1000, 5000] window on sub-stage excludes BOTH unrelated region frames AND the post-cutoff frame at 5005.
+  const emptyWin = obs.displayWindow(1000, 5000, ['sub-stage']);
+  const missingStage = buildCellCarrierRecord(start, end, { mirrorUsed: false, displayUsed: true, displaySubIds: ['sub-stage'], displayWindow: emptyWin });
+  assert.equal(missingStage.displayRoute, 'missing', 'unrelated region traffic and post-cutoff frames must not satisfy C10b');
+  assert.equal(missingStage.directDisplayFrames, 0);
+
+  // Transient relay attachment inside [1000, 5000] alongside direct stage frames is caught as mixed.
+  clock = 3000;
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-stage' })), false);
+  obs.onWsFrame(relayWs, cxr1Event('sub-stage-relay'), false);
+  const mixedWin = obs.displayWindow(1000, 5000, ['sub-stage', 'sub-stage-relay']);
+  const caught = buildCellCarrierRecord(start, end, { mirrorUsed: false, displayUsed: true, displaySubIds: ['sub-stage', 'sub-stage-relay'], displayWindow: mixedWin });
+  assert.equal(caught.displayRoute, 'mixed', 'transient relay display attachment inside the interval must be detected');
   assert.equal(caught.relayDisplayFrames, 1);
-
-  // Without transient relay attachment, post-interval frame on sub-post-interval is excluded from the interval delta.
-  const clean = buildCellCarrierRecord(start, end, {
-    mirrorUsed: false,
-    displayUsed: true,
-    displaySubIds: ['sub-direct', 'sub-post-interval'],
-  });
-  assert.equal(clean.displayRoute, 'direct', 'post-interval relay frame after end snapshot must not taint the measured interval');
-  assert.equal(clean.relayDisplayFrames, 0);
+  assert.equal(caught.directDisplayFrames, 1);
 });

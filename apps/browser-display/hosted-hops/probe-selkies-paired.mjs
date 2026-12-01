@@ -10,7 +10,7 @@ import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
 import { visibleSourcePage } from './probe-config.mjs';
-import { captureSettledReference, clampPhysicalRoi, evaluateResizeSample, resolveTrialPlan, summarize, validateResizeTransition, waitSettledWidth } from './probe-cells.mjs';
+import { captureSettledReference, clampPhysicalRoi, parseSelkiesStreamResolution, resolveTrialPlan, selectPostLayoutResizeSample, summarize, validateResizeTransition, waitSettledWidth } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -97,10 +97,28 @@ async function cdpEval(expression) {
   return res?.result?.value;
 }
 
-function observeScript() {
+function observeScript({ parserSrc, scale }) {
   const at = () => performance.timeOrigin + performance.now();
+  const parseResolution = new Function('return ' + parserSrc)();
   globalThis.__skProbe = { inputs: [], wsDownBytes: 0, wsUpBytes: 0, streamResolution: null };
   globalThis.__skArmKind = null;
+  let lastResKey = '';
+  let lastResAt = 0;
+  const recordControlMessage = raw => {
+    const parsed = parseResolution(raw, scale);
+    if (!parsed) return;
+    const nowAt = at();
+    const key = `${parsed.physicalWidth}x${parsed.physicalHeight}`;
+    // Deduplicate when both Worker and selkiesTransport observe the same broadcast.
+    if (key === lastResKey && nowAt - lastResAt < 10) return;
+    lastResKey = key;
+    lastResAt = nowAt;
+    globalThis.__skProbe.streamResolution = {
+      ...parsed,
+      seq: (globalThis.__skProbe.streamResolution?.seq ?? 0) + 1,
+      at: nowAt,
+    };
+  };
   for (const kind of ['pointerdown', 'keydown', 'wheel', 'pointermove']) {
     window.addEventListener(kind, e => {
       if (!e.isTrusted) return;
@@ -117,6 +135,39 @@ function observeScript() {
       globalThis.__vidlatPhysicalInput?.({ at: t, kind });
     }, true);
   }
+  const hookedTransports = new WeakSet();
+  const hookTransport = transport => {
+    if (!transport || hookedTransports.has(transport)) return;
+    hookedTransports.add(transport);
+    try {
+      transport.addEventListener?.('message', e => {
+        if (typeof e?.data === 'string') recordControlMessage(e.data);
+      });
+    } catch {}
+  };
+  // Observe Selkies's active transport handle (WorkerWebSocket by default, or WebSocket fallback) without altering the carrier.
+  let currentTransport = window.selkiesTransport;
+  if (currentTransport) hookTransport(currentTransport);
+  try {
+    Object.defineProperty(window, 'selkiesTransport', {
+      configurable: true,
+      enumerable: true,
+      get() { return currentTransport; },
+      set(v) { currentTransport = v; hookTransport(v); },
+    });
+  } catch {}
+  const NativeWorker = globalThis.Worker;
+  if (typeof NativeWorker === 'function') {
+    globalThis.Worker = new Proxy(NativeWorker, {
+      construct(T, args) {
+        const worker = Reflect.construct(T, args);
+        worker.addEventListener('message', e => {
+          if (e?.data?.type === 'message' && typeof e.data.data === 'string') recordControlMessage(e.data.data);
+        });
+        return worker;
+      },
+    });
+  }
   const NativeWS = WebSocket;
   globalThis.WebSocket = new Proxy(NativeWS, {
     construct(T, args) {
@@ -130,23 +181,7 @@ function observeScript() {
       ws.addEventListener('message', e => {
         const len = typeof e.data === 'string' ? e.data.length : (e.data?.byteLength ?? e.data?.size ?? 0);
         globalThis.__skProbe.wsDownBytes += len;
-        if (typeof e.data === 'string' && e.data.startsWith('{') && e.data.includes('stream_resolution')) {
-          try {
-            const obj = JSON.parse(e.data);
-            if (obj?.type === 'stream_resolution' && (obj.displayId || 'primary') === 'primary') {
-              const physW = parseInt(obj.width, 10);
-              const physH = parseInt(obj.height, 10);
-              if (Number.isFinite(physW) && Number.isFinite(physH) && physW > 0 && physH > 0) {
-                globalThis.__skProbe.streamResolution = {
-                  physicalWidth: physW,
-                  physicalHeight: physH,
-                  seq: (globalThis.__skProbe.streamResolution?.seq ?? 0) + 1,
-                  at: at(),
-                };
-              }
-            }
-          } catch {}
-        }
+        if (typeof e.data === 'string') recordControlMessage(e.data);
       });
       return ws;
     },
@@ -199,7 +234,7 @@ try {
     deviceScaleFactor: dpr,
     ignoreHTTPSErrors: true,
   });
-  await ctx.addInitScript(observeScript);
+  await ctx.addInitScript(observeScript, { parserSrc: parseSelkiesStreamResolution.toString(), scale: dpr });
 
   const page = await ctx.newPage();
   page.setDefaultTimeout(20000);
@@ -211,7 +246,7 @@ try {
   });
   async function armPixels(roi, mode = 'latency', options = {}, kind = armKind) {
     const g = await pixels.arm(page, clampPhysicalRoi(roi, dpr), mode, options);
-    await page.evaluate(k => { globalThis.__skArmKind = k; }, mode === 'frames' ? (kind === 'frames' ? 'frames' : null) : kind);
+    await page.evaluate(k => { globalThis.__skArmKind = k; }, mode === 'frames' || mode === 'target_matches' ? (kind === 'frames' ? 'frames' : null) : kind);
     return g;
   }
 
@@ -327,20 +362,26 @@ try {
       const smallTargetW = viewportW > 1500 ? 1440 : Math.max(900, viewportW - 320);
       const smallTargetH = viewportH > 960 ? 900 : Math.max(600, viewportH - 160);
       const roi = clampPhysicalRoi({ x: baseSurf.x + Math.min(420, Math.round(smallTargetW * 0.35)), y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
-      // Read Selkies's server-realized (width, height) from its stream_resolution WebSocket broadcast,
-      // never from the optimistically-resized local <canvas> dimensions.
-      const readServerResolution = async () => page.evaluate(scale => {
+      // Read Selkies's server-realized (width, height, seq, at) from its stream_resolution broadcast on the
+      // active transport (WorkerWebSocket or WebSocket), never from the optimistically-resized local <canvas>.
+      const readServerResolution = async () => page.evaluate(() => {
         const r = globalThis.__skProbe?.streamResolution;
-        if (!r || !Number.isFinite(r.physicalWidth) || !Number.isFinite(r.physicalHeight) || r.physicalWidth <= 0 || r.physicalHeight <= 0) return null;
-        return { width: Math.round(r.physicalWidth / scale), height: Math.round(r.physicalHeight / scale) };
-      }, dpr).catch(() => null);
-      const readServerWidth = async () => (await readServerResolution())?.width ?? null;
-      const readServerHeight = async () => (await readServerResolution())?.height ?? null;
+        if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) return null;
+        return { width: r.width, height: r.height, seq: r.seq ?? 0, at: r.at ?? 0 };
+      }).catch(() => null);
+      const freshServerWidth = (minSeq = 0) => async () => {
+        const r = await readServerResolution();
+        return r && r.seq > minSeq ? r.width : null;
+      };
+      const freshServerHeight = (minSeq = 0) => async () => {
+        const r = await readServerResolution();
+        return r && r.seq > minSeq ? r.height : null;
+      };
       const largeRef = await captureSettledReference({
         readWidth: readSourceWidth,
-        readAckWidth: readServerWidth,
+        readAckWidth: freshServerWidth(0),
         readHeight: readSourceHeight,
-        readAckHeight: readServerHeight,
+        readAckHeight: freshServerHeight(0),
         capture: () => captureTarget(roi, 'target-selkies-c9-large.png'),
         wantW: Math.floor(viewportW / 2) * 2,
         wantH: Math.floor(viewportH / 2) * 2,
@@ -349,12 +390,13 @@ try {
       });
       if (!largeRef) throw new Error(`C9 large reference size not settled (want=${viewportW}x${viewportH})`);
       const { width: largeW, height: largeH, file: c9LargeTarget } = largeRef;
+      const seqAfterLarge = (await readServerResolution())?.seq ?? 0;
       await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
       const smallRef = await captureSettledReference({
         readWidth: readSourceWidth,
-        readAckWidth: readServerWidth,
+        readAckWidth: freshServerWidth(seqAfterLarge),
         readHeight: readSourceHeight,
-        readAckHeight: readServerHeight,
+        readAckHeight: freshServerHeight(seqAfterLarge),
         capture: () => captureTarget(roi, 'target-selkies-c9-small.png'),
         wantW: Math.floor(smallTargetW / 2) * 2,
         wantH: Math.floor(smallTargetH / 2) * 2,
@@ -366,13 +408,14 @@ try {
         throw new Error(`C9 distinct target sizes not confirmed (large=${largeW}x${largeH} small=${smallRef?.width ?? 'null'}x${smallRef?.height ?? 'null'})`);
       }
       const { width: smallW, height: smallH, file: c9SmallTarget } = smallRef;
+      const seqAfterSmall = (await readServerResolution())?.seq ?? 0;
       await page.setViewportSize({ width: viewportW, height: viewportH });
-      // Poll specifically for the calibrated largeW/largeH so transient dimensions cannot abort restore.
+      // Poll specifically for a fresh server stream_resolution and calibrated largeW/largeH.
       const restoredW = await waitSettledWidth({
         readWidth: readSourceWidth,
-        readAckWidth: readServerWidth,
+        readAckWidth: freshServerWidth(seqAfterSmall),
         readHeight: readSourceHeight,
-        readAckHeight: readServerHeight,
+        readAckHeight: freshServerHeight(seqAfterSmall),
         wantW: largeW,
         wantH: largeH,
         prevW: smallW,
@@ -401,18 +444,17 @@ try {
           }
           await page.waitForTimeout(25);
         }
-        await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
+        const beforeSeq = (await readServerResolution())?.seq ?? 0;
+        await armPixels(roi, 'target_matches', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
-        // Arm source reflow and server stream_resolution observation concurrently with pixel collection and viewport resize.
+        // Require a fresh server stream_resolution broadcast (seq > beforeSeq) AND source reflow to (ackW, ackH).
         const reflowPromise = (async () => {
-          if (beforeW === null || beforeH === null) return { confirmed: false, width: null, height: null, ms: null, lastNotAtTargetMs: null };
+          if (beforeW === null || beforeH === null) return { confirmed: false, width: null, height: null, confirmedAt: null };
           const deadline = Date.now() + 8000;
-          let lastNotAtTargetMs = 0;
           while (Date.now() < deadline) {
-            const pollMs = (performance.timeOrigin + performance.now()) - t0;
             const [cur, ack] = await Promise.all([readSourceSize(), readServerResolution()]);
-            if (cur && ack && validateResizeTransition({
+            if (cur && ack && ack.seq > beforeSeq && ack.at >= t0 && validateResizeTransition({
               beforeW,
               afterW: cur.width,
               expectedStartW,
@@ -424,19 +466,21 @@ try {
               ackW: ack.width,
               ackH: ack.height,
             })) {
-              return { confirmed: true, width: cur.width, height: cur.height, ms: (performance.timeOrigin + performance.now()) - t0, lastNotAtTargetMs };
+              return { confirmed: true, width: cur.width, height: cur.height, confirmedAt: ack.at };
             }
-            lastNotAtTargetMs = pollMs;
             await page.waitForTimeout(25);
           }
-          return { confirmed: false, width: null, height: null, ms: null, lastNotAtTargetMs };
+          return { confirmed: false, width: null, height: null, confirmedAt: null };
         })();
         await page.setViewportSize({ width: w, height: h });
-        const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
-        const sample = evaluateResizeSample(res, reflow);
+        const reflow = await reflowPromise;
+        // Wait briefly after server stream_resolution + source reflow so post-resize video frames composite.
+        await page.waitForTimeout(reflow.confirmed ? 700 : 100);
+        const res = await pixels.end(t0, performance.timeOrigin + performance.now());
+        const sample = selectPostLayoutResizeSample(res.changes, t0, reflow);
         if (sample !== null) samples.push(sample);
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} size=${reflow.width ?? 'null'}x${reflow.height ?? 'null'} before=${beforeW}x${beforeH} latency=${res.latency_ms ?? 'null'}`);
-        await page.waitForTimeout(1200);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} size=${reflow.width ?? 'null'}x${reflow.height ?? 'null'} before=${beforeW}x${beforeH} matches=${res.changes?.length ?? 0} minDiff=${res.min_target_diff ?? 'null'}`);
+        await page.waitForTimeout(500);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });
     } catch (e) { report.errors.push(`C9: ${e.message}`); }

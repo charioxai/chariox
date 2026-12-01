@@ -231,7 +231,7 @@ export function isMirrorPageSettled(info, expectedTarget, preferMirror = true) {
 
 // Self-contained per-lane carrier observer shared directly by probe-chariox.mjs (via addInitScript) and unit tests.
 // Counters are strictly monotonic; local-auth:* authorization/renewal frames are isolated from mirror/display lanes.
-export function createCarrierObserver({ kernelPort = null, relayOrigin = null } = {}) {
+export function createCarrierObserver({ kernelPort = null, relayOrigin = null, now = () => Date.now() } = {}) {
   const decoder = new TextDecoder('utf-8');
   let relayHost = null;
   try { relayHost = relayOrigin ? new URL(relayOrigin).host : null; } catch {}
@@ -363,6 +363,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
   };
   const sockets = new Map();
   const channels = new Map();
+  const displayEvents = [];
   let nextId = 1;
   const concatBytes = parts => {
     let total = 0;
@@ -381,13 +382,21 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
       else if (lane === 'mirror') state.relayMirrorFrames++;
       else if (lane === 'display') {
         state.relayDisplayFrames++;
-        if (subId && pageDisplaySubs.has(subId)) pageDisplaySubs.get(subId).relay++;
+        if (subId && pageDisplaySubs.has(subId)) {
+          pageDisplaySubs.get(subId).relay++;
+          displayEvents.push({ at: now(), transport: 'relay', subId });
+          if (displayEvents.length > 4096) displayEvents.shift();
+        }
       }
     } else if (isDirect) {
       if (lane === 'mirror') state.directMirrorFrames++;
       else if (lane === 'display') {
         state.directDisplayFrames++;
-        if (subId && pageDisplaySubs.has(subId)) pageDisplaySubs.get(subId).direct++;
+        if (subId && pageDisplaySubs.has(subId)) {
+          pageDisplaySubs.get(subId).direct++;
+          displayEvents.push({ at: now(), transport: 'direct', subId });
+          if (displayEvents.length > 4096) displayEvents.shift();
+        }
       }
     }
   };
@@ -458,6 +467,20 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
         bumpLane(false, true, lane);
       }
     },
+    displayWindow(startMs, endMs, subIds = []) {
+      const allowed = new Set((Array.isArray(subIds) ? subIds : []).filter(Boolean));
+      let relayDisplayFrames = 0;
+      let directDisplayFrames = 0;
+      if (allowed.size > 0 && Number.isFinite(startMs) && Number.isFinite(endMs)) {
+        for (const ev of displayEvents) {
+          if (ev.at < startMs || ev.at > endMs) continue;
+          if (!allowed.has(ev.subId)) continue;
+          if (ev.transport === 'relay') relayDisplayFrames++;
+          else if (ev.transport === 'direct') directDisplayFrames++;
+        }
+      }
+      return { relayDisplayFrames, directDisplayFrames };
+    },
     snapshot(paintMode = null, { displaySubId = null, displaySubIds = null, requireExplicitDisplayId = false } = {}) {
       const subCounts = {};
       for (const [id, c] of pageDisplaySubs) subCounts[id] = { relay: c.relay, direct: c.direct };
@@ -489,7 +512,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
   };
 }
 
-export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false, displaySubId = null, displaySubIds = null } = {}) {
+export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false, displaySubId = null, displaySubIds = null, displayWindow = null } = {}) {
   if (!before || !after) {
     return { route: 'missing', mirrorRoute: 'missing', displayRoute: 'missing' };
   }
@@ -508,7 +531,10 @@ export function buildCellCarrierRecord(before, after, { localOnly = false, mirro
   if (explicitIds.size === 0 && fallbackId) explicitIds.add(fallbackId);
   let relayDisplayFrames = Math.max(0, Number(after.relayDisplayFrames ?? 0) - Number(before.relayDisplayFrames ?? 0));
   let directDisplayFrames = Math.max(0, Number(after.directDisplayFrames ?? 0) - Number(before.directDisplayFrames ?? 0));
-  if (after.pageDisplaySubs && typeof after.pageDisplaySubs === 'object') {
+  if (displayWindow && typeof displayWindow === 'object') {
+    relayDisplayFrames = Math.max(0, Number(displayWindow.relayDisplayFrames ?? 0));
+    directDisplayFrames = Math.max(0, Number(displayWindow.directDisplayFrames ?? 0));
+  } else if (after.pageDisplaySubs && typeof after.pageDisplaySubs === 'object') {
     if (explicitIds.size > 0) {
       relayDisplayFrames = 0;
       directDisplayFrames = 0;
@@ -733,6 +759,17 @@ export function evaluateResizeSample(pixelResult, reflow) {
   // Reject a crop match that occurred while the layout was still proven not to have reached the acknowledged target size.
   if (Number.isFinite(reflow?.lastNotAtTargetMs) && pixelResult.latency_ms < reflow.lastNotAtTargetMs) return null;
   return pixelResult.latency_ms;
+}
+
+// Select the first presented pixel match at or after confirmed source/acknowledged layout completion,
+// ignoring earlier intermediate crop matches without discarding valid later paints.
+export function selectPostLayoutResizeSample(matches, t0, reflow) {
+  if (!reflow?.confirmed || !Number.isFinite(reflow?.confirmedAt) || !Number.isFinite(t0) || !Array.isArray(matches)) {
+    return null;
+  }
+  const hit = matches.find(m => Number.isFinite(m?.at) && m.at >= reflow.confirmedAt);
+  if (!hit) return null;
+  return Math.max(0, hit.at - t0);
 }
 
 export function percentile(values, p) {

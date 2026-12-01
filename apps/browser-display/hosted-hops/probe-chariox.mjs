@@ -8,7 +8,7 @@ import { PhysicalPixels } from './native-observer.mjs';
 import { OwnedDisplay } from './viewer-display.mjs';
 import { startViewerNetwork } from './viewer-network.mjs';
 import { CpuSampler, cpuSpan } from '../drill-cpu.mjs';
-import { buildCellCarrierRecord, captureSettledReference, clampPhysicalRoi, classifyCharioxCarrier, createCarrierObserver, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, summarize, validateResizeTransition, waitSettledWidth } from './probe-cells.mjs';
+import { buildCellCarrierRecord, captureSettledReference, clampPhysicalRoi, classifyCharioxCarrier, createCarrierObserver, evaluateResizeSample, isMirrorPageSettled, resolveTrialPlan, selectPostLayoutResizeSample, summarize, validateResizeTransition, waitSettledWidth } from './probe-cells.mjs';
 
 const require = createRequire(process.env.VIDHOPS_TOOLS_PKG ?? '/home/user/probe-tools/package.json');
 const { chromium } = require('playwright-core');
@@ -1175,10 +1175,12 @@ try {
       report.cells.C10a_hover = { samples: hoverSamples, summary: summarize(hoverSamples) };
       await recordCellCarrier(['C10a_hover'], c10aCarrierStart, { mirrorUsed: true, displayUsed: true });
 
-      // C10b 60fps canvas animation: track every #stage display subscription attached during the exact 4s pixel interval.
+      // C10b 60fps canvas animation: track ONLY #stage (or full-page video fallback) across reconnects,
+      // and filter carrier events to the exact [begin, begin + 4000] pixel-measurement window.
       const stageBox = (await boxInPage('#stage')) ?? { x: surf.x, y: surf.y + 120, width: 1280, height: 600 };
       let c10bCarrierStart = null;
       let c10bCarrierEnd = null;
+      let c10bWindow = null;
       const c10bSubIds = new Set();
       if (stageBox) {
         const animRoi = await clampRoi({ x: stageBox.x + 12, y: stageBox.y + 12, width: 96, height: 96 });
@@ -1187,6 +1189,8 @@ try {
           globalThis.__cxC10bStop?.();
           const seen = new Set();
           const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
+          let observedDoc = null;
+          let docMo = null;
           const collect = () => {
             const paintMode = surface?.dataset?.paintMode ?? null;
             if (paintMode === 'video') {
@@ -1194,32 +1198,27 @@ try {
               if (id) seen.add(id);
               return;
             }
-            const rootDoc = surface?.querySelector('iframe[title="Mirrored kernel browser page"]:not([inert])')?.contentDocument;
-            if (!rootDoc) return;
-            const stage = rootDoc.querySelector('#stage');
+            const rootDoc = surface?.querySelector('iframe[title="Mirrored kernel browser page"]:not([inert])')?.contentDocument ?? null;
+            if (rootDoc !== observedDoc) {
+              docMo?.disconnect();
+              docMo = null;
+              observedDoc = rootDoc;
+              if (rootDoc?.documentElement) {
+                docMo = new MutationObserver(() => collect());
+                docMo.observe(rootDoc.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-chariox-display-sub-id'] });
+              }
+            }
+            const stage = rootDoc?.querySelector('#stage');
             const stageId = stage?.dataset?.charioxDisplaySubId;
             if (stageId) seen.add(stageId);
-            for (const el of rootDoc.querySelectorAll('[data-chariox-display-sub-id]')) {
-              const id = el.dataset?.charioxDisplaySubId;
-              if (id) seen.add(id);
-            }
           };
           collect();
-          const observers = [];
-          const rootDoc = surface?.querySelector('iframe[title="Mirrored kernel browser page"]:not([inert])')?.contentDocument;
-          if (rootDoc?.documentElement) {
-            const mo = new MutationObserver(() => collect());
-            mo.observe(rootDoc.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-chariox-display-sub-id'] });
-            observers.push(mo);
-          }
-          if (surface) {
-            const smo = new MutationObserver(() => collect());
-            smo.observe(surface, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-paint-mode', 'data-display-sub-id'] });
-            observers.push(smo);
-          }
+          const smo = surface ? new MutationObserver(() => collect()) : null;
+          smo?.observe(surface, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-paint-mode', 'data-display-sub-id', 'inert'] });
           globalThis.__cxC10bStop = () => {
             collect();
-            for (const mo of observers) mo.disconnect();
+            docMo?.disconnect();
+            smo?.disconnect();
             globalThis.__cxC10bStop = null;
             return [...seen];
           };
@@ -1228,14 +1227,17 @@ try {
         c10bCarrierStart = await snapshotCarrierCounts('#stage');
         for (const id of c10bCarrierStart?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
         const begin = Date.now();
+        const end = begin + 4000;
         pixels.begin(begin);
         await page.waitForTimeout(4000);
-        // Align carrier end and MutationObserver harvest strictly to the 4s measurement window (before post-interval drain).
         const observedIds = await page.evaluate(() => globalThis.__cxC10bStop?.() ?? []).catch(() => []);
-        c10bCarrierEnd = await snapshotCarrierCounts('#stage');
         for (const id of observedIds) c10bSubIds.add(id);
+        c10bCarrierEnd = await snapshotCarrierCounts('#stage');
         for (const id of c10bCarrierEnd?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
-        const nativeFrames = await pixels.end(begin, begin + 4000);
+        c10bWindow = await page.evaluate(({ startMs, endMs, subIds }) => (
+          globalThis.__cxCarrier?.displayWindow?.(startMs, endMs, subIds) ?? null
+        ), { startMs: begin, endMs: end, subIds: [...c10bSubIds] }).catch(() => null);
+        const nativeFrames = await pixels.end(begin, end);
         report.cells.C10b_anim_fps = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length, cpu: cpuSpan(cpuBefore, await cpu.sample()) };
       } else {
         c10bCarrierStart = await snapshotCarrierCounts('#stage');
@@ -1246,6 +1248,7 @@ try {
         mirrorUsed: false,
         displayUsed: true,
         displaySubIds: [...c10bSubIds],
+        displayWindow: c10bWindow,
       });
     } catch (e) { report.errors.push(`C2b/C10: ${e.message}`); }
     for (const id of ['C2b_key_animated', 'C10a_hover', 'C10b_anim_fps']) {
@@ -1348,42 +1351,62 @@ try {
           }
           await page.waitForTimeout(25);
         }
-        await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
+        await armPixels(roi, 'target_matches', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
+        // Watch mirror and ack dataset attributes synchronously in the page so confirmedAt matches
+        // the exact moment BrowserMirror2Renderer applies the acknowledged (width, height) layout.
+        const reflowPromise = page.evaluate(({ mirrorSel, beforeW: bW, beforeH: bH, expectedStartW: sW, expectedEndW: eW, expectedStartH: sH, expectedEndH: eH, validatorSrc }) => {
+          if (bW === null || bH === null) return Promise.resolve({ confirmed: false, width: null, height: null, confirmedAt: null });
+          const validate = new Function('return ' + validatorSrc)();
+          return new Promise(resolve => {
+            const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
+            if (!surface) return resolve({ confirmed: false, width: null, height: null, confirmedAt: null });
+            let done = false;
+            const finish = val => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              clearInterval(poll);
+              mo.disconnect();
+              resolve(val);
+            };
+            const check = () => {
+              const iframe = document.querySelector(mirrorSel);
+              const curW = Number(iframe?.dataset?.mirrorCssWidth);
+              const curH = Number(iframe?.dataset?.mirrorCssHeight);
+              const ackW = Number(surface.dataset?.resizeAckWidth);
+              const ackH = Number(surface.dataset?.resizeAckHeight);
+              if (Number.isFinite(ackW) && ackW > 0 && validate({
+                beforeW: bW,
+                afterW: Number.isFinite(curW) && curW > 0 ? curW : null,
+                expectedStartW: sW,
+                expectedEndW: eW,
+                beforeH: bH,
+                afterH: Number.isFinite(curH) && curH > 0 ? curH : null,
+                expectedStartH: sH,
+                expectedEndH: eH,
+                ackW,
+                ackH: Number.isFinite(ackH) && ackH > 0 ? ackH : null,
+              })) {
+                finish({ confirmed: true, width: curW, height: curH, confirmedAt: performance.timeOrigin + performance.now() });
+              }
+            };
+            const mo = new MutationObserver(() => check());
+            mo.observe(surface, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-mirror-css-width', 'data-mirror-css-height', 'data-resize-ack-width', 'data-resize-ack-height', 'inert'] });
+            const poll = setInterval(check, 25);
+            const timer = setTimeout(() => finish({ confirmed: false, width: null, height: null, confirmedAt: null }), 8000);
+          });
+        }, { mirrorSel: MIRROR_SEL, beforeW, beforeH, expectedStartW, expectedEndW, expectedStartH, expectedEndH, validatorSrc: validateResizeTransition.toString() });
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
-        // Arm kernel-confirmed transition from verified beforeW/beforeH to acknowledged width AND height.
-        const reflowPromise = (async () => {
-          if (beforeW === null || beforeH === null) return { confirmed: false, width: null, height: null, ms: null, lastNotAtTargetMs: null };
-          const deadline = Date.now() + 8000;
-          let lastNotAtTargetMs = 0;
-          while (Date.now() < deadline) {
-            const pollMs = (performance.timeOrigin + performance.now()) - t0;
-            const [curW, curH, ack] = await Promise.all([remoteMirrorWidth(), remoteMirrorHeight(), readAckSize()]);
-            if (ack && validateResizeTransition({
-              beforeW,
-              afterW: curW,
-              expectedStartW,
-              expectedEndW,
-              beforeH,
-              afterH: curH,
-              expectedStartH,
-              expectedEndH,
-              ackW: ack.width,
-              ackH: ack.height,
-            })) {
-              return { confirmed: true, width: curW, height: curH, ms: (performance.timeOrigin + performance.now()) - t0, lastNotAtTargetMs };
-            }
-            lastNotAtTargetMs = pollMs;
-            await page.waitForTimeout(25);
-          }
-          return { confirmed: false, width: null, height: null, ms: null, lastNotAtTargetMs };
-        })();
         await page.setViewportSize({ width: w, height: h });
-        const [res, reflow] = await Promise.all([pixels.result(), reflowPromise]);
-        const sample = evaluateResizeSample(res, reflow);
+        const reflow = await reflowPromise;
+        // Allow post-layout frames to composite after confirmedAt before closing continuous target sampling.
+        await page.waitForTimeout(reflow.confirmed ? 600 : 100);
+        const res = await pixels.end(t0, performance.timeOrigin + performance.now());
+        const sample = selectPostLayoutResizeSample(res.changes, t0, reflow);
         if (sample !== null) samples.push(sample);
-        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} width=${reflow.width ?? 'null'} beforeW=${beforeW} latency=${res.latency_ms ?? 'null'}`);
-        await page.waitForTimeout(1000);
+        else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} size=${reflow.width ?? 'null'}x${reflow.height ?? 'null'} before=${beforeW}x${beforeH} matches=${res.changes?.length ?? 0} minDiff=${res.min_target_diff ?? 'null'}`);
+        await page.waitForTimeout(400);
       }
       await page.setViewportSize({ width: viewportW, height: viewportH });
     } catch (e) { report.errors.push(`C9: ${e.message}`); }
