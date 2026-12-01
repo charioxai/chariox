@@ -547,10 +547,10 @@ async fn another_agent_of_the_room_takes_a_subscription_over_with_its_counters()
     assert_eq!(triggers, vec![reviewer.id().to_owned()]);
 }
 
-/// NC-12: a delivery that comes back to the subscription that caused it is dropped, and the
-/// row and the person's Inbox say the loop was stopped.
+/// Row 599: a delivery back to the agent whose turn started the run is not a loop: the agent
+/// is woken and its row stays healthy, with no pane error.
 #[tokio::test]
-async fn a_delivery_that_comes_back_to_its_subscriber_stops_the_loop_and_sets_its_pane_error() {
+async fn a_delivery_back_to_the_agent_that_started_the_run_wakes_it() {
     let rig = rig().await;
     rig.app_notification().await;
     let room = rig
@@ -588,24 +588,13 @@ async fn a_delivery_that_comes_back_to_its_subscriber_stops_the_loop_and_sets_it
     rig.complete_with_invocation(&workflow, "cycle", "done", invocation);
     rig.pass().await;
 
-    let stopped = row(&rig);
-    assert_eq!(stopped.health, NotificationSubscriptionHealth::LoopStopped);
-    assert!(stopped.loop_stopped_at_ms.is_some());
-    assert_eq!(
-        rig.pane_errors(),
-        vec![crate::session::AgentSubscriptionError {
-            agent_id: rig.agent_id.clone(),
-            subscription_id: id.clone(),
-            health: NotificationSubscriptionHealth::LoopStopped,
-        }]
-    );
-    assert!(
-        rig.inbox_cards().is_empty(),
-        "a stopped loop is status on its row (health), not a card"
-    );
+    let after = row(&rig);
+    assert_eq!(after.health, NotificationSubscriptionHealth::Ok);
+    assert!(after.loop_stopped_at_ms.is_none());
+    assert!(rig.pane_errors().is_empty());
     assert_eq!(
         rig.trace(&id)[0].outcome,
-        NotificationTraceOutcome::LoopStopped
+        NotificationTraceOutcome::Delivered
     );
 }
 

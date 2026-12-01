@@ -2054,9 +2054,10 @@ impl Rig {
     }
 }
 
-// MP-08 / MP-09 / MP-10 / MP-11: an App-notified agent is part of the lineage of the workflows it invokes.
+// Row 599: delivery to an agent is never a loop, so an App-notified agent hears the end of the
+// workflow it starts, whatever lineage that run carries.
 #[tokio::test]
-async fn an_app_notified_agent_cannot_be_notified_back_through_a_workflow_it_invoked() {
+async fn an_app_notified_agent_hears_the_workflow_it_starts() {
     let rig = rig().await;
     rig.app_notification().await;
     let room = rig
@@ -2087,21 +2088,55 @@ async fn an_app_notified_agent_cannot_be_notified_back_through_a_workflow_it_inv
         .owned
         .inherit_agent_notification_ancestry(Some(&rig.agent_id), "entry", None)
         .unwrap();
-    rig.complete_with_invocation(&workflow, "cycle", "done", invocation.clone());
-    rig.pass().await;
     assert!(
-        rig.queued_prompts().is_empty(),
-        "A -> W -> A must be dropped"
+        invocation.is_some(),
+        "the App notification gave the turn a lineage"
     );
-    let mut unrelated = invocation.unwrap();
-    unrelated.input["ancestry"] = serde_json::json!(["agent:someone-else"]);
-    rig.complete_with_invocation(&workflow, "unrelated", "done", Some(unrelated));
+    rig.complete_with_invocation(&workflow, "cycle", "done", invocation);
     rig.pass().await;
-    assert_eq!(
-        rig.queued_prompts().len(),
-        1,
-        "another lineage is still notified"
-    );
+    assert_eq!(rig.queued_prompts().len(), 1, "A -> W -> A reaches A");
+}
+
+// Row 599: an agent woken by W's end may start W again and hears that run too. Its start
+// begins a new loop segment but the lineage keeps counting, so a runaway A -> W -> A stops
+// at the 256 bound: each round adds W and the agent (two entries), the 128th W end is dropped.
+#[tokio::test]
+async fn an_agent_restarting_the_workflow_that_woke_it_hears_each_run_until_the_lineage_bound() {
+    let rig = rig().await;
+    let workflow = rig.workflow_with_exit("pipeline");
+    let source = rig.register(&workflow);
+    rig.runtime
+        .create_agent_trigger(rig.request(&source), "local")
+        .await
+        .unwrap();
+    rig.complete(&workflow, "run-0", "released");
+    rig.pass().await;
+    let mut heard = 0;
+    for round in 1..=256 {
+        assert_eq!(rig.queued_prompts().len(), 1, "round {round}");
+        rig.start_the_queued_notification();
+        let invocation = rig
+            .runtime
+            .owned
+            .inherit_agent_notification_ancestry(Some(&rig.agent_id), "entry", None)
+            .unwrap();
+        rig.complete_with_invocation(&workflow, &format!("run-{round}"), "again", invocation);
+        rig.pass().await;
+        if rig.queued_prompts().is_empty() {
+            break;
+        }
+        heard += 1;
+    }
+    assert_eq!(heard, 127, "the 256 bound stops the ping-pong");
+    let (_, _, diagnostics) = rig
+        .runtime
+        .owned
+        .durable_state_store
+        .notification_inventory("local")
+        .unwrap();
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.code == "workflow_notification_ancestry_limit"));
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: an App notification steered into a running turn joins that turn's lineage.
@@ -2969,17 +3004,12 @@ async fn r7_remote_notification_lineage_precedes_a_lost_steer_acknowledgement() 
     let ancestry: Vec<String> =
         serde_json::from_value(invocation.input["ancestry"].clone()).unwrap();
     assert!(ancestry.contains(&format!("agent:{}", rig.agent_id)));
-    rig.complete_with_invocation(
-        &workflow,
-        "remote-loop",
-        "must be dropped",
-        Some(invocation),
-    );
+    rig.complete_with_invocation(&workflow, "remote-loop", "heard", Some(invocation));
     rig.pass().await;
     assert_eq!(
         rig.queued_prompts().len(),
-        1,
-        "the causal loop cannot notify the same agent again"
+        2,
+        "row 599: the run the steered turn started reaches the agent"
     );
     assert_eq!(
         rig.runtime
@@ -3184,7 +3214,7 @@ async fn r7_app_agent_receipts_recognize_local_and_remote_general_steer() {
                 .create_agent_trigger(rig.request(&source), "local")
                 .await
                 .unwrap();
-            rig.assert_the_cycle_is_dropped(&workflow).await;
+            rig.assert_the_start_carries_the_lineage(&workflow).await;
         }
     }
 }
@@ -3236,7 +3266,7 @@ async fn a_steer_before_the_receipt_settles_keeps_the_steered_turn_lineage() {
             )),
             "remote={remote}"
         );
-        rig.assert_the_cycle_is_dropped(&workflow).await;
+        rig.assert_the_start_carries_the_lineage(&workflow).await;
     }
 }
 
@@ -3414,18 +3444,25 @@ impl Rig {
             .unwrap();
     }
 
-    /// The agent invokes `workflow` from its active turn; the completion must not notify it back.
-    async fn assert_the_cycle_is_dropped(&self, workflow: &str) {
+    /// The agent starts `workflow` from its active turn: the run carries the turn's lineage
+    /// with the agent last, and its end reaches the agent (row 599: not a loop).
+    async fn assert_the_start_carries_the_lineage(&self, workflow: &str) {
         let invocation = self
             .runtime
             .owned
             .inherit_agent_notification_ancestry(Some(&self.agent_id), "entry", None)
-            .unwrap();
-        self.complete_with_invocation(workflow, "cycle", "done", invocation);
+            .unwrap()
+            .expect("the active prompt came from a notification");
+        let ancestry: Vec<String> =
+            serde_json::from_value(invocation.input["ancestry"].clone()).unwrap();
+        assert_eq!(ancestry.last(), Some(&format!("agent:{}", self.agent_id)));
+        let queued = self.queued_prompts().len();
+        self.complete_with_invocation(workflow, "cycle", "done", Some(invocation));
         self.pass().await;
-        assert!(
-            self.queued_prompts().is_empty(),
-            "A -> W -> A must be dropped"
+        assert_eq!(
+            self.queued_prompts().len(),
+            queued + 1,
+            "A -> W -> A reaches A"
         );
     }
 }
@@ -3451,7 +3488,7 @@ async fn a_workflow_invoked_before_the_receipt_settles_keeps_the_notification_li
         &rig.session_id,
         &workflow
     )));
-    rig.assert_the_cycle_is_dropped(&workflow).await;
+    rig.assert_the_start_carries_the_lineage(&workflow).await;
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: a crash between admission and settlement keeps the admitted prompt's lineage.
@@ -3521,7 +3558,7 @@ async fn a_restart_between_admission_and_settlement_keeps_the_notification_linea
                 .await
                 .unwrap();
         }
-        rig.assert_the_cycle_is_dropped(&workflow).await;
+        rig.assert_the_start_carries_the_lineage(&workflow).await;
     }
 }
 
@@ -3625,7 +3662,7 @@ async fn an_admitted_app_receipt_is_settled_from_its_prompt() {
 
 // MP-08 / MP-09 / MP-10 / MP-11: an App notification is in the lineage before the router settles its receipt.
 #[tokio::test]
-async fn an_app_notified_workflow_invoked_before_the_receipt_settles_drops_the_cycle() {
+async fn an_app_notified_workflow_invoked_before_the_receipt_settles_carries_the_lineage() {
     let rig = rig().await;
     rig.admit_app_notification_unsettled().await;
     rig.start_the_queued_notification();
@@ -3639,7 +3676,7 @@ async fn an_app_notified_workflow_invoked_before_the_receipt_settles_drops_the_c
         .create_agent_trigger(rig.request(&source), "local")
         .await
         .unwrap();
-    rig.assert_the_cycle_is_dropped(&workflow).await;
+    rig.assert_the_start_carries_the_lineage(&workflow).await;
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: the commit that releases a rejected Steer's queue hold also ends its lineage.

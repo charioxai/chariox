@@ -1,4 +1,6 @@
-//! Notification lineage follows the active prompt when an agent invokes a workflow.
+//! Notification lineage follows the active prompt when an agent invokes a workflow. The
+//! agent's start is appended every time: it begins a new loop segment (row 599) while the
+//! whole lineage keeps counting toward the 256 bound.
 use super::*;
 use crate::session::WorkflowPublicationInvocationEnvelope;
 
@@ -26,15 +28,15 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(invocation);
         };
-        let identity = format!("agent:{agent}");
         if ancestry.len() >= 256 {
             return Err(crate::durable_state::workflow_notifications::error(
                 "workflow_notification_ancestry_limit",
             ));
         }
-        if !ancestry.contains(&identity) {
-            ancestry.push(identity);
-        }
+        ancestry.push(format!(
+            "{}{agent}",
+            crate::durable_state::workflow_notifications::AGENT_START_PREFIX
+        ));
         let mut invocation = invocation.unwrap_or_else(|| WorkflowPublicationInvocationEnvelope {
             http_method: None,
             publication_id: String::new(),

@@ -119,18 +119,33 @@ fn protect_envelope(
         serde_json::from_value(value).map_err(|_| error("notification encoding failed"))?;
     Ok(env)
 }
-/// The identity a subscription's target contributes to, and is checked against, an
-/// occurrence's ancestry: its workflow, or the agent it prompts.
-pub(crate) fn ancestry_identity(sub: &WorkflowNotificationSubscription) -> String {
+/// The part of an ancestry a loop check reads. An agent's deliberate start (`agent:<id>`)
+/// begins a new lineage, so only the automatic hops after the last one can loop; the whole
+/// ancestry still counts toward the 256 bound.
+pub(crate) fn loop_lineage(ancestry: &[String]) -> &[String] {
+    let start = ancestry
+        .iter()
+        .rposition(|identity| identity.starts_with(AGENT_START_PREFIX))
+        .map_or(0, |index| index + 1);
+    &ancestry[start..]
+}
+
+/// Prefix of the ancestry entry an agent's start adds.
+pub(crate) const AGENT_START_PREFIX: &str = "agent:";
+
+/// The identity a subscription's target is checked against in an occurrence's ancestry: its
+/// workflow, or the outside agent's grant. Delivery to an agent is never a loop (row 599):
+/// what the agent does with it is its own start.
+fn loop_identity(sub: &WorkflowNotificationSubscription) -> Option<String> {
     match sub.target_kind {
-        crate::local::WorkflowNotificationTargetKind::WorkflowEndpoint => {
-            workflow_identity(&sub.target_kernel_id, &sub.session_id, &sub.workflow_id)
-        }
-        crate::local::WorkflowNotificationTargetKind::Agent => {
-            format!("agent:{}", sub.endpoint_id)
-        }
+        crate::local::WorkflowNotificationTargetKind::WorkflowEndpoint => Some(workflow_identity(
+            &sub.target_kernel_id,
+            &sub.session_id,
+            &sub.workflow_id,
+        )),
+        crate::local::WorkflowNotificationTargetKind::Agent => None,
         crate::local::WorkflowNotificationTargetKind::OutsideAgent => {
-            format!("grant:{}", sub.endpoint_id)
+            Some(format!("grant:{}", sub.endpoint_id))
         }
     }
 }
@@ -1253,8 +1268,9 @@ fn accept(
         return Err(error("notification envelope invalid"));
     }
     let parked = subscription_settings::parked_reason(tx, &sub.subscription_id)?.is_some();
-    let identity = ancestry_identity(sub);
-    if !parked && env.ancestry.contains(&identity) {
+    let loops =
+        loop_identity(sub).is_some_and(|identity| loop_lineage(&env.ancestry).contains(&identity));
+    if !parked && loops {
         subscription_settings::loop_stopped_in(tx, sub, env, now)?;
         tx.execute("INSERT INTO workflow_notification_occurrences VALUES (?1,?2,'workflow_notification_loop_dropped') ON CONFLICT(source_id,occurrence_id) DO UPDATE SET diagnostic=excluded.diagnostic",params![env.source_id,env.occurrence_id]).map_err(sql)?;
         tx.execute("UPDATE app_outbox SET state='failed' WHERE source_kind='workflow_completion' AND automation_id=?1 AND occurrence_id=?2",params![sub.subscription_id,env.occurrence_id]).map_err(sql)?;
@@ -1331,19 +1347,21 @@ impl DurableKernelStateStore {
                 row.get::<_, Option<String>>(0)
             })
             .map_err(sql)?;
-        let mut found = false;
-        let mut ancestry = Vec::new();
+        // A turn that joined several occurrences carries the longest of their lineages: the
+        // agent's start begins a new loop segment, so only the count toward the bound remains.
+        let mut longest: Option<Vec<String>> = None;
         for row in rows {
             if let Some(value) = row.map_err(sql)? {
-                found = true;
-                for identity in decode::<Vec<String>>(&value)? {
-                    if !ancestry.contains(&identity) {
-                        ancestry.push(identity);
-                    }
+                let ancestry = decode::<Vec<String>>(&value)?;
+                if longest
+                    .as_ref()
+                    .is_none_or(|kept| kept.len() < ancestry.len())
+                {
+                    longest = Some(ancestry);
                 }
             }
         }
-        Ok(found.then_some(ancestry))
+        Ok(longest)
     }
 
     /// The prompt already admitted for a receipt that is still waiting for settlement.
