@@ -1328,6 +1328,47 @@ async fn detaching_an_agent_whose_move_waits_on_the_worker_keeps_the_owners_stop
     );
 }
 
+/// Review P1 on #1855: the owner Stops the agent again while its move waits on the worker.
+/// That Stop is accepted, so when the worker applies the move the agent stays stopped and its
+/// message stays held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owners_stop_during_a_pending_move_keeps_the_agent_stopped() {
+    use crate::durable_state::agent_lifecycle::Operation;
+    let mut tree = leased_tree(Mode::Build, Level::Yolo).await;
+    let (high, low) = (tree.high.clone(), tree.low.clone());
+    let state = stop_with_held_message(&tree, &high);
+    let first = tree.spawn_placement(&high, Some(&low));
+    let waiting = tree.next_request().await;
+
+    let store = tree.runtime.owned.durable_state_store.clone();
+    let handing_over = store
+        .agent_tasks(Some(&tree.room), Some(&high))
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("the stopped task");
+    assert!(
+        handing_over.handing_over(),
+        "the move holds the Stop for the handover"
+    );
+    store
+        .agent_lifecycle(Operation::CancelTask {
+            task: handing_over.task_id.clone(),
+            owner: USER.into(),
+            revision: handing_over.revision,
+        })
+        .expect("the owner's Stop is accepted");
+
+    tree.answer(waiting).await;
+    tree.answer_worker(first).await;
+    assert_eq!(tree.parent_of(&high), Some(low.clone()));
+    assert_eq!(
+        state(),
+        (true, false),
+        "the owner's later Stop stands: the agent stays stopped and its message held"
+    );
+}
+
 /// Row 363: the same move is placed again while the first request waits on the worker. The
 /// retry's worker update fails, the first one's succeeds: that request finishes the handover
 /// both share, and the held message runs.
