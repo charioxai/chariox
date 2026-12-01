@@ -181,17 +181,12 @@ pub(super) fn read_in_turn(
     if !asks_reply {
         return Ok(());
     }
-    // A validated reader names its task, which may have blocked during the turn still reading.
+    // A validated reader names its task and the prompt still reading, whatever state the task
+    // reached during that turn (blocked, or waiting once the owner answered its card).
     let receiver = live_tasks(tx, room, agent)?
         .into_iter()
         .rfind(|task| match reader {
-            Some(reader) => {
-                matches!(
-                    task.state,
-                    ExecutionState::Working | ExecutionState::Blocked
-                ) && task.task_id == reader.task
-                    && task.prompt_id == reader.prompt
-            }
+            Some(reader) => task.task_id == reader.task && task.prompt_id == reader.prompt,
             None => task.state == ExecutionState::Working,
         });
     if let Some(task) = receiver {
