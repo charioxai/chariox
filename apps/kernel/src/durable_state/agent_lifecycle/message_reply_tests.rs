@@ -808,3 +808,57 @@ fn a_message_the_launching_turn_sent_does_not_answer_a_request_read_in_the_notif
         ReplyOutcome::no_answer("peer")
     );
 }
+
+/// A steer still in flight when its held turn ends is read by the notification turn: that turn's
+/// end settles it, with the message it sent the asker or no answer, never with the outcome the
+/// held turn left, whether the accepted receipt comes before or after the notification turn ends.
+#[test]
+fn an_in_flight_steer_read_in_the_notification_turn_settles_with_that_turns_outcome() {
+    for replies in [true, false] {
+        for accepted_before_end in [true, false] {
+            let case = format!("replies: {replies}, accepted before end: {accepted_before_end}");
+            let f = Fixture::new();
+            let question = ask(&f);
+            f.apply(Operation::Attempt {
+                room: "room".into(),
+                agent: "peer".into(),
+                sequence: question.sequence,
+                prompt: "pt".into(),
+                target: Some("pt".into()),
+                run: None,
+                now: 2,
+                work: None,
+                through: 0,
+            });
+            end_held_turn(&f);
+            read(&f, &question);
+            if replies {
+                send_update(&f);
+            }
+            if accepted_before_end {
+                delivery_receipt(&f, &question, "accepted");
+                assert!(reply_results(&f, &question).is_empty(), "{case}");
+            }
+            f.apply(Operation::Settle {
+                room: "room".into(),
+                agent: "peer".into(),
+                prompt: "pt".into(),
+                run: "peer-run".into(),
+                has_answer: true,
+                cancelled: false,
+                now: 6,
+            });
+            if !accepted_before_end {
+                delivery_receipt(&f, &question, "accepted");
+            }
+            let results = reply_results(&f, &question);
+            assert_eq!(results.len(), 1, "{case}: {results:?}");
+            let expected = if replies {
+                serde_json::json!({"agent_id": "peer", "excerpt": "Yes, both, with geometry samples."})
+            } else {
+                ReplyOutcome::no_answer("peer")
+            };
+            assert_eq!(results[0].payload["public_answer"], expected, "{case}");
+        }
+    }
+}
