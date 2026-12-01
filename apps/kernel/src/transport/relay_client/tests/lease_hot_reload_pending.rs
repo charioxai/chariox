@@ -1,0 +1,177 @@
+//! Row 832 review: what a worker holds for a leased agent between the home's requests goes over
+//! its hot reload with the agent. An unacknowledged projection is answered again, a remote
+//! workflow turn still reaches its home, and a steer accepted for a turn held for capacity is
+//! delivered with that turn. The worker's program is replaced in process: its kernel stops under
+//! a prepared hot reload and the next kernel starts from the handover it left.
+use super::support::*;
+use crate::execution_lease::{LeasedAgent, RemoteWorkflowTurnContext};
+use crate::terminal::TerminalOutputKind;
+use crate::transport::relay_peer::{RelayPeerEvent, RemoteGitTurnContext};
+
+fn worker_config(remote_lease_capacity: Option<usize>) -> DaemonConfig {
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "lease-reload-pending-worker".into();
+    config.accept_remote_leases = true;
+    config.remote_lease_capacity = remote_lease_capacity;
+    config
+}
+
+fn leased_agent(app: &mut DaemonApp, home_agent_id: &str) -> LeasedAgent {
+    let lease = RemoteLeaseRuntime::new(app)
+        .create_execution_lease(
+            "home-kernel",
+            &format!("session-{home_agent_id}"),
+            home_agent_id,
+            false,
+            "user-home",
+        )
+        .expect("execution lease should be created");
+    RemoteLeaseRuntime::new(app)
+        .create_leased_agent(
+            &lease.id,
+            "managed-dev-stub",
+            "default",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("leased agent should be created")
+}
+
+fn home_turn(home_agent_id: &str, home_prompt_id: &str) -> RemoteGitTurnContext {
+    RemoteGitTurnContext {
+        home_session_id: format!("session-{home_agent_id}"),
+        home_agent_id: home_agent_id.to_string(),
+        home_prompt_id: home_prompt_id.to_string(),
+        home_turn_id: format!("turn-{home_prompt_id}"),
+        source_attachment_id: None,
+        workspace_live_sync_mode: None,
+        prompt_origin: Some(crate::session::PromptOrigin::Chariox),
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        prompt_summary: "leased turn".to_string(),
+    }
+}
+
+fn submit(
+    app: &mut DaemonApp,
+    leased: &LeasedAgent,
+    prompt: &str,
+    home_prompt_id: &str,
+    workflow_context: Option<RemoteWorkflowTurnContext>,
+) -> String {
+    let (run, _) = RemoteLeaseRuntime::new(app)
+        .submit_leased_prompt_with_workflow_context(
+            &leased.id,
+            prompt,
+            Vec::new(),
+            workflow_context,
+            Some(home_turn(&leased.home_agent_id, home_prompt_id)),
+            Vec::new(),
+            crate::extension::RemoteExtensionManifest::default(),
+        )
+        .expect("the worker accepts the leased prompt");
+    run
+}
+
+/// The worker stops under a prepared hot reload. `kept_runs` are runs whose provider process the
+/// swap keeps (a Codex or Claude turn goes on); the stub provider keeps none itself.
+fn stop_for_hot_reload(
+    app: &mut DaemonApp,
+    kept_runs: &[String],
+) -> (
+    crate::hot_reload::PreparedForTests,
+    Vec<crate::provider::RuntimeProviderRun>,
+) {
+    let kept = kept_runs
+        .iter()
+        .map(|run_id| {
+            crate::hot_reload::run_after_handover_for_tests(
+                &app.providers.get_run(run_id).expect("the kept run"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let prepared = crate::hot_reload::PreparedForTests::new();
+    app.shutdown_cleanup()
+        .expect("the worker stops for the hot reload");
+    (prepared, kept)
+}
+
+/// The next program starts from the handover, with the same state directory.
+fn next_program(
+    config: &DaemonConfig,
+    (prepared, kept): (
+        crate::hot_reload::PreparedForTests,
+        Vec<crate::provider::RuntimeProviderRun>,
+    ),
+) -> DaemonApp {
+    crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
+    for run in kept {
+        crate::hot_reload::hold_unclaimed_run_for_tests(run);
+    }
+    let app = DaemonApp::bootstrap(config.clone()).expect("the next program starts");
+    app.adopt_handed_over_clients();
+    app
+}
+
+fn provider_output(event: RelayPeerEvent) -> Vec<String> {
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = event;
+    output_chunks
+        .into_iter()
+        .filter(|chunk| chunk.kind == TerminalOutputKind::ProviderOutput)
+        .map(|chunk| String::from_utf8_lossy(&chunk.bytes).into_owned())
+        .collect()
+}
+
+fn drain(
+    app: &mut DaemonApp,
+    leased: &LeasedAgent,
+    run: &str,
+    acknowledged: u64,
+) -> Option<(Vec<String>, u64)> {
+    RemoteLeaseRuntime::new(app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, run, false, true, acknowledged)
+        .expect("the home's drain is answered")
+        .map(|drained| (provider_output(drained.event), drained.sequence))
+}
+
+#[test]
+fn a_drain_reply_lost_before_the_hot_reload_is_answered_again_after_it() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-lost-drain", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let config = worker_config(None);
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let leased = leased_agent(&mut app, "agent-home-1");
+        let run = submit(&mut app, &leased, "leased prompt\n", "home-prompt-1", None);
+        app.terminal_mut().fan_out_output(
+            &leased.backing_session_id,
+            &run,
+            Some(&leased.backing_agent_id),
+            TerminalOutputKind::ProviderOutput,
+            Some("output-part-done".into()),
+            vec![leased.backing_attachment_id.clone()],
+            b"PART_DONE",
+        );
+        let first = drain(&mut app, &leased, &run, 0).expect("the output is drained");
+        assert_eq!(first, (vec!["PART_DONE".to_string()], 1));
+
+        // The reply is lost on the way home; the worker's program is replaced before the retry.
+        let swap = stop_for_hot_reload(&mut app, &[]);
+        drop(app);
+        let mut app = next_program(&config, swap);
+        let again = drain(&mut app, &leased, &run, 0);
+        app.teardown_provider_processes(Some("managed-dev-stub"), true)
+            .expect("clean the fixture's provider processes");
+        assert_eq!(
+            again,
+            Some(first),
+            "the home's retry gets the projection the lost reply carried, under the same number"
+        );
+    });
+}

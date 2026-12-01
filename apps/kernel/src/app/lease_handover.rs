@@ -18,6 +18,9 @@ pub(crate) struct LeaseHandover {
     agent: AgentInstance,
     execution_caller: Option<LeaseCallerBinding>,
     agent_caller: Option<LeaseCallerBinding>,
+    // The projection a drain answered and the home has not acknowledged: its output records
+    // are consumed, so a home retry after a lost reply is answered from this alone.
+    projection_delivery: Option<super::remote_lease::LeasedProjectionDelivery>,
 }
 
 impl DaemonApp {
@@ -42,6 +45,10 @@ impl DaemonApp {
                     agent,
                     execution_caller: self.execution_lease_callers.get(&lease.id).cloned(),
                     agent_caller: self.leased_agent_callers.get(&leased_agent.id).cloned(),
+                    projection_delivery: self
+                        .leased_projection_deliveries
+                        .get(&leased_agent.id)
+                        .cloned(),
                 })
             })
             .collect()
@@ -74,6 +81,7 @@ impl DaemonApp {
             agent,
             execution_caller,
             agent_caller,
+            projection_delivery,
         } = handover;
         if lease.worker_kernel_id != self.config.daemon_id
             || leased_agent.lease_id != lease.id
@@ -104,6 +112,10 @@ impl DaemonApp {
         if let Some(caller) = agent_caller {
             self.leased_agent_callers
                 .insert(leased_agent.id.clone(), caller);
+        }
+        if let Some(delivery) = projection_delivery {
+            self.leased_projection_deliveries
+                .insert(leased_agent.id.clone(), delivery);
         }
         self.execution_leases.insert(lease.id.clone(), lease);
         self.leased_agents
