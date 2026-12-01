@@ -271,7 +271,7 @@ try {
   }
 
   async function dismissWikiBanner() {
-    const close = await pageControl('.frb-icon-close');
+    const close = await pageControl('.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i]');
     if (close) {
       await page.mouse.click(close.cx, close.cy);
       await page.waitForTimeout(800);
@@ -327,7 +327,7 @@ try {
       await dismissWikiBanner();
       const day = (await pageControl('label[for="skin-client-pref-skin-theme-value-day"]')) ?? (await pageControl('#skin-client-pref-skin-theme-value-day'));
       const night = (await pageControl('label[for="skin-client-pref-skin-theme-value-night"]')) ?? (await pageControl('#skin-client-pref-skin-theme-value-night'));
-      const bg = await mapRect({ x: 12, y: 120, width: 32, height: 32 });
+      const bg = await mapRect({ x: 12, y: 520, width: 32, height: 32 });
       if (day && night) {
         await page.mouse.click(day.cx, day.cy);
         await page.waitForTimeout(1200);

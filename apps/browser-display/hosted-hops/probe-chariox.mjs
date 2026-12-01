@@ -292,7 +292,11 @@ try {
         mode: el.dataset.paintMode,
         url: el.dataset.browserUrl,
       })).catch(() => null);
-      if (info && (!expectedHost || (info.url && info.url.includes(expectedHost)))) {
+      const barUrl = expectedHost && info && !(info.url && info.url.includes(expectedHost))
+        ? await addressInput.inputValue().catch(() => '')
+        : '';
+      const urlMatches = !expectedHost || (info?.url && info.url.includes(expectedHost)) || (barUrl && barUrl.includes(expectedHost));
+      if (info && urlMatches) {
         if (info.mode === 'mirror') {
           report.paint_modes.push({ at: Date.now(), mode: info.mode, url: info.url });
           await page.waitForTimeout(600);
@@ -368,7 +372,7 @@ try {
 
   // Dismiss Wikipedia fundraising banner if present
   async function dismissWikiBanner() {
-    const closeBox = await boxInPage('.frb-icon-close');
+    const closeBox = await boxInPage('.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i]');
     if (closeBox) {
       await page.mouse.click(closeBox.x + closeBox.width / 2, closeBox.y + closeBox.height / 2);
       await page.waitForTimeout(800);
@@ -385,8 +389,8 @@ try {
       await navigateViaBar('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
       await dismissWikiBanner();
       const readThemeBoxes = async () => ({
-        dayBox: (await boxInPage('#skin-client-pref-skin-theme-value-day')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-day"]')),
-        nightBox: (await boxInPage('#skin-client-pref-skin-theme-value-night')) ?? (await boxInPage('label[for="skin-client-pref-skin-theme-value-night"]')),
+        dayBox: (await boxInPage('label[for="skin-client-pref-skin-theme-value-day"]')) ?? (await boxInPage('#skin-client-pref-skin-theme-value-day')),
+        nightBox: (await boxInPage('label[for="skin-client-pref-skin-theme-value-night"]')) ?? (await boxInPage('#skin-client-pref-skin-theme-value-night')),
       });
       let dayBox = null, nightBox = null, prevY = null;
       for (let w = 0; w < 25; w++) {
@@ -402,7 +406,7 @@ try {
         await page.waitForTimeout(1200);
         const settled = await readThemeBoxes();
         if (settled.dayBox && settled.nightBox) ({ dayBox, nightBox } = settled);
-        const bgRoi = { x: Math.round(surf.x + 12), y: Math.round(surf.y + 120), width: 32, height: 32 };
+        const bgRoi = { x: Math.round(surf.x + 12), y: Math.round(surf.y + Math.min(520, Math.max(120, surf.height - 80))), width: 32, height: 32 };
         for (let i = 0; i < clickTrials; i++) {
           await dismissWikiBanner();
           const cur = await readThemeBoxes();
@@ -419,6 +423,9 @@ try {
           }
           await page.waitForTimeout(350);
         }
+        // Leave Wikipedia in Day mode for subsequent navigation cells (symmetric with Selkies).
+        await page.mouse.click(dayBox.x + dayBox.width / 2, dayBox.y + dayBox.height / 2);
+        await page.waitForTimeout(400);
         await dismissWikiBanner();
         const finalBoxes = await readThemeBoxes();
         if (finalBoxes.dayBox) dayBox = finalBoxes.dayBox;
