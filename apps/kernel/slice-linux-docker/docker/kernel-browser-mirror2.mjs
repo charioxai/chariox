@@ -544,12 +544,12 @@ export class Mirror2 {
     stream.prewarm = { documentId: docId, promise };
   }
   // The viewer keeps its native preview of a document until the DOM mirror can be built. This reset only says "still preparing".
-  previewPacket(stream, command, scope, tabId, documentId, started) {
+  previewPacket(stream, command, scope, tabId, documentId, started, url = undefined) {
     if (this.service.require(command.subscription_id, scope, command.generation) !== stream || this.host.generation !== command.generation) throw new Error('MP-11: stale mirror subscription');
     const sequence = ++stream.issued;
     stream.resetAt = sequence + 1; // old page epochs can no longer dispatch
     const packet = { wire: 2, subscription_id: command.subscription_id, tab_id: tabId, generation: command.generation,
-      document_id: documentId, sequence, base_sequence: null, reset: true, fallback: 'navigation_preview',
+      document_id: documentId, ...(typeof url === 'string' && url ? { url } : {}), sequence, base_sequence: null, reset: true, fallback: 'navigation_preview',
       snapshot_complete: false, css_width: this.host.pageSize(tabId).width, css_height: this.host.pageSize(tabId).height, device_scale_factor: this.host.scales.get(tabId) ?? 1,
       scroll: [0, 0], focused: null, focus_visible: false, selection: null, page_wheel: false, media_playing: false, resources: [], tiles: [] };
     this.remember(stream, sequence, packet, true);
@@ -604,7 +604,7 @@ export class Mirror2 {
       stream.previewDocument = tab.document_id;
       this.regions.retireStream(stream);
       this.prewarmNavigation(stream, tab, patience);
-      return this.previewPacket(stream, command, scope, tab.tab_id, tab.document_id, started);
+      return this.previewPacket(stream, command, scope, tab.tab_id, tab.document_id, started, tab.url);
     }
     // MP-08/MP-10: native preview and mirror preparation run concurrently.
     // An optional producer that never starts must not delay the usable mirror.
@@ -839,6 +839,7 @@ export class Mirror2 {
     // header field equal to the base packet's are implied; empty lists omitted.
     const header = { snapshot_complete: source?.snapshot_complete === true, ...(stream.viewportFirst ? { snapshot_viewport_complete: source?.snapshot_viewport_complete === true } : {}), font_failures: source?.font_failures ?? [], scroll: source?.scroll ?? [0, 0], focused: source?.focused ?? null, focus_visible: source?.focus_visible === true, selection: source?.selection ?? null, fragment: source?.fragment ?? null, page_wheel: stream.pageWheel === true, media_playing: this.mediaPlaying(stream, source), ...(stream.layoutDelta ? { css_width: size.width, css_height: size.height } : {}) }, sent = Object.fromEntries(Object.entries(header).map(([name, value]) => [name, JSON.stringify(value)]));
     const packet = reset ? { wire: 2, subscription_id: command.subscription_id, tab_id: tab.tab_id, generation: command.generation, document_id: tab.document_id,
+      ...(typeof tab.url === 'string' && tab.url ? { url: tab.url } : {}),
       sequence, base_sequence: null, reset, css_width: size.width, css_height: size.height, device_scale_factor: this.host.scales.get(tab.tab_id) ?? 1, ...header }
       : { wire: 2, sequence, ...Object.fromEntries(Object.entries(header).filter(([name]) => sent[name] !== stream.header?.[name])) };
     if (resources.length) packet.resources = resources;
