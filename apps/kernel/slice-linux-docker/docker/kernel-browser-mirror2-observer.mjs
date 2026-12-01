@@ -449,7 +449,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (root.nodeType === 9) root.defaultView?.addEventListener('hashchange', wake, { passive: true, signal: listening.signal });
         // The composed target: a control inside an open shadow root, not its retargeted host.
         // State the page's own handlers set in reaction (setCustomValidity) is sampled again after them.
-        const formEvent = event => { const target = event.composedPath()[0] ?? event.target; changedForm(target); if (stateNodes.has(mirrored(target))) { dirty.state.add(target); setTimeout(() => { dirty.state.add(target); wake(); }, 0); } if (target.type === 'radio' && target.name) for (const radio of target.getRootNode().querySelectorAll?.('input[type=radio]') ?? []) if (radio.name === target.name) dirty.form.add(radio); wake(); };
+        // For radio/checkbox controls, let the page's synchronous change/click handler run in the same task
+        // (its MutationObserver record wakes immediately) so toggled control + DOM theme/state travel in one packet.
+        const formEvent = event => { const target = event.composedPath()[0] ?? event.target; changedForm(target); if (stateNodes.has(mirrored(target))) { dirty.state.add(target); setTimeout(() => { dirty.state.add(target); wake(); }, 0); } if (target.type === 'radio' && target.name) for (const radio of target.getRootNode().querySelectorAll?.('input[type=radio]') ?? []) if (radio.name === target.name) dirty.form.add(radio); if (target.type === 'radio' || target.type === 'checkbox') setTimeout(wake, 0); else wake(); };
         listen('input', formEvent); listen('change', formEvent); listen('reset', event => { for (const control of event.target.elements ?? []) changedForm(control); wake(); });
         // Focus and selection taken by a pointer press wait (50 ms at most) for the rest of its click, so the
         // click's own changes (a menu rendered a frame later) leave in the same packet; other moves wake now.

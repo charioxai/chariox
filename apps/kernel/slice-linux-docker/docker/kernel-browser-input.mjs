@@ -100,8 +100,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     const guarded = guard => guard && (async () => { assertNotCancelled(signal); await slow('input_guard', guard()); assertNotCancelled(signal); });
     let mirrorGuard=guarded(inputGuard);
     const admitInput = async () => {
-      // CDP fallbacks retain their fresh document barriers; live mirror focus is the final fence.
-      await check(true);
+      // Ordered navigation events prove the current document without an extra Page.getFrameTree round trip;
+      // when no ordered event proof exists, check() falls back to assertCurrentDocument().
+      await check();
       await mirrorGuard?.();
     };
     const stamp = inputTimestamp === undefined ? {} : { timestamp: inputTimestamp };

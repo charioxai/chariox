@@ -353,13 +353,17 @@ export class Mirror2 {
   // One snapshot per world in flight. A snapshot the page has not answered keeps running in the renderer; the credit
   // that gave up on it leaves it pending and the next credit takes its answer instead of queueing a second one.
   // `known`: digests of sheets the viewer retains; the page sends those whole (by reference) instead of pruning them.
-  async snapshotOnce(world, policy, patience, known = [], options = null) {
+  startSnapshot(world, policy, known = [], options = null) {
     if (world.snapshotPending?.policy !== policy) world.snapshotPending = null;
     const args = options ? `${JSON.stringify(known)},${JSON.stringify(options)}` : known.length ? JSON.stringify(known) : '';
     // The sheets this snapshot tells the page the viewer retains (its usedCss answers null for them): the kernel skips asking.
     if (!world.snapshotPending) world.retainedSheets = new Set(known);
     const pending = world.snapshotPending ??= { policy, promise: this.evaluate(world, `${world.ref}.snapshot(${args})`, false, SNAPSHOT_MS, true) };
     pending.promise.catch(() => { if (world.snapshotPending === pending) world.snapshotPending = null; }); // a failed snapshot is not kept
+    return pending;
+  }
+  async snapshotOnce(world, policy, patience, known = [], options = null) {
+    const pending = this.startSnapshot(world, policy, known, options);
     let timer;
     const late = new Promise((_, reject) => { const ms = patience(); timer = setTimeout(() => reject(Object.assign(new Error(`browser CDP method Runtime.evaluate timed out after ${ms}ms`), { code: 'browser_cdp_timeout' })), ms); });
     try { const snap = await Promise.race([pending.promise, late]); if (world.snapshotPending === pending) world.snapshotPending = null; return snap; }
@@ -505,6 +509,24 @@ export class Mirror2 {
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; this.wake(stream); }
   wake(stream) { if (stream.world) this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); }
 
+  // Overlap isolated-world setup, stylesheet prefetch, and initial snapshot with the navigation_preview round trip.
+  prewarmNavigation(stream, tab, patience) {
+    if (stream.prewarm?.documentId === tab.document_id) return;
+    const docId = tab.document_id;
+    const promise = (async () => {
+      const world = await this.world(tab, stream, patience);
+      if (world.cssFailed || stream.previewDocument !== docId) return null;
+      await this.syncScriptFonts(world, tab);
+      if (stream.previewDocument !== docId) return null;
+      const policy = this.host.protection;
+      await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
+      if (stream.previewDocument !== docId) return null;
+      this.prefetchSheets(world);
+      this.startSnapshot(world, policy, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
+      return { world, documentId: docId };
+    })().catch(() => null);
+    stream.prewarm = { documentId: docId, promise };
+  }
   // The viewer keeps its native preview of a document until the DOM mirror can be built. This reset only says "still preparing".
   previewPacket(stream, command, scope, tabId, documentId, started) {
     if (this.service.require(command.subscription_id, scope, command.generation) !== stream || this.host.generation !== command.generation) throw new Error('MP-11: stale mirror subscription');
@@ -565,12 +587,22 @@ export class Mirror2 {
     if (stream.navigationPreview && previousDocument && stream.previewDocument !== tab.document_id && previousDocument !== tab.document_id) {
       stream.previewDocument = tab.document_id;
       this.regions.retireStream(stream);
+      this.prewarmNavigation(stream, tab, patience);
       return this.previewPacket(stream, command, scope, tab.tab_id, tab.document_id, started);
     }
     // MP-08/MP-10: native preview and mirror preparation run concurrently.
     // An optional producer that never starts must not delay the usable mirror.
     const browser = this.host.browser;
-    const world = kept?.world ?? await this.world(tab, stream, patience), policy = this.host.protection;
+    let prewarmed = null;
+    if (!kept && stream.prewarm?.documentId === tab.document_id) {
+      const pending = stream.prewarm;
+      const got = await pending.promise;
+      if (stream.prewarm === pending) stream.prewarm = null;
+      if (got && got.documentId === tab.document_id && got.world.connection === browser.connection && got.world.connection.isOpen?.() !== false && got.world.frame?.loaderId === tab.document_id && (!browser.sessionsByTarget || browser.sessionsByTarget.get(tab.target_id) === got.world.sessionId)) prewarmed = got.world;
+    } else if (stream.prewarm && stream.prewarm.documentId !== tab.document_id) {
+      stream.prewarm = null;
+    }
+    const world = kept?.world ?? prewarmed ?? await this.world(tab, stream, patience), policy = this.host.protection;
     stream.world = world;
     if (world.cssFailed) throw new Error('MP-11: mirror CSS observation unavailable');
     mark('world');
@@ -1329,11 +1361,17 @@ export class Mirror2 {
     const world = cached && cached.connection === this.host.browser.connection && cached.connection.isOpen() && cached.frame?.loaderId === tab.document_id
       ? cached : await this.world(tab, stream);
     const assertEpoch = () => { if (this.service.require(input.subscription_id, scope, generation) !== stream || stream.policy !== this.host.protection || stream.document_id !== tab.document_id || stream.fallback) throw new Error('MP-11: stale mirror protection policy or admitted input'); };
-    const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id); assertEpoch(); const value = await this.evaluate(world, expression); assertEpoch(); return value; };
+    const assertDoc = async () => {
+      const live = this.host.browser.documentIdsByTarget?.get(tab.target_id);
+      if (live === tab.document_id) return;
+      if (live) throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
+      await assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id);
+    };
+    const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); assertEpoch(); const value = await this.evaluate(world, expression); assertEpoch(); return value; };
     const m = world.ref;
     // Nodes of a mirrored cross-origin frame live in that frame's own world.
     const frameOf = id => { const slot = id ? slotOf(id) : 0; if (!slot) return null; const entry = stream.frameSlots.get(slot); if (!entry) throw new Error('MP-11: changed mirror input target'); return entry; };
-    const inFrame = async (entry, expression) => { assertNotCancelled(signal); assertEpoch(); await assertCurrentDocument(world.connection, world.sessionId, tab.target_id, tab.document_id); const value = await this.evaluate(entry.child, expression); assertEpoch(); return value; };
+    const inFrame = async (entry, expression) => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); const value = await this.evaluate(entry.child, expression); assertEpoch(); return value; };
     // A nested frame's owner lives in its host frame's world: the chain runs from the page's own child to the entry.
     const hosts = entry => { const chain = []; for (let at = entry; at;) { chain.unshift(at); if (!at.hostSlot) break; at = stream.frameSlots.get(at.hostSlot); if (!at) throw new Error('MP-11: changed mirror input target'); } return chain; };
     const onHost = (entry, expression) => entry.hostSlot ? inFrame(stream.frameSlots.get(entry.hostSlot), expression) : call(expression);
@@ -1416,10 +1454,10 @@ export class Mirror2 {
       // B4: Chrome's own menu would open in the kernel's window, where no viewer shows it: a one-shot listener in the
       // target document's window (its frame's world for a mirrored frame) cancels the contextmenu the right click fires,
       // after the page's own listeners saw it.
-      if (action.kind === 'click' && action.button === 'right') return { input: { kind: 'click', ...at, button: 'right' }, guard: async () => { await guard(); if (entry) await inFrame(entry, `${m}.menuOff(${JSON.stringify(localId(action.node_id))})`); else await call(`${m}.menuOff(${JSON.stringify(action.node_id)})`); } };
-      if (action.kind === 'click') return { input: { kind: 'click', ...at }, guard };
+      if (action.kind === 'click' && action.button === 'right') return { input: { kind: 'click', ...at, button: 'right' }, fenced: true, guard: async () => { await guard(); if (entry) await inFrame(entry, `${m}.menuOff(${JSON.stringify(localId(action.node_id))})`); else await call(`${m}.menuOff(${JSON.stringify(action.node_id)})`); } };
+      if (action.kind === 'click') return { input: { kind: 'click', ...at }, fenced: true, guard };
       if (!Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) throw new Error('MP-11: invalid mirror input');
-      return { input: { kind: 'scroll', ...at, delta_x: action.delta_x, delta_y: action.delta_y }, guard };
+      return { input: { kind: 'scroll', ...at, delta_x: action.delta_x, delta_y: action.delta_y }, fenced: true, guard };
     }
     if (action.kind === 'scroll_to') {
       if (action.node_id !== undefined && action.node_id !== null && !validId(action.node_id) || !Number.isFinite(action.x) || !Number.isFinite(action.y) || Math.abs(action.x) > 1e7 || Math.abs(action.y) > 1e7) throw new Error('MP-11: invalid mirror input');
