@@ -314,37 +314,28 @@ impl KernelRuntimeState {
             grant_id: entry.requester.as_ref().map(|g| g.grant_id.clone()),
             terminal_id: entry.terminal_id.clone(),
         };
-        let title = if entry.requester.is_none() {
-            "Run one request with sudo".into()
-        } else {
-            format!("{requester_name} wants to run one request with sudo")
-        };
-        let message = format!(
-            "Agent: {}\nSession: {}\nRequest: {}{}\n\nSudo allows critical approvals across this kernel for this request and its continuations after waits, until the work ends, the window expires or the owner revokes it. Unrelated prompts stay outside it.",
-            presentation.agent_name,
-            presentation.session_name,
-            task_description,
+        let request_text = format!(
+            "{task_description}{}",
             super::approval_attachments::approval_text(&request.attachments),
         );
-        let mut interaction = RuntimeInteraction::for_kernel_operation(
-            &entry.entry_id,
-            &entry.entry_id,
-            title,
-            message,
-            vec![
-                RuntimeInteractionChoice::new("refuse", "Refuse", "refuse", None),
-                RuntimeInteractionChoice::new("approve", "Approve", "approve", None)
-                    .requiring_passkey(),
-            ],
-        )
-        .with_timeout_sec(seconds)
-        .with_sudo_request(presentation);
+        let super::super::runtime_interaction_owned_state::InteractionRequest(surface, interaction) =
+            super::super::runtime_interaction_owned_state::InteractionRequest::sudo_task_approval(
+                &entry.entry_id,
+                entry.requester.as_ref().map(|_| requester_name.as_str()),
+                (
+                    &presentation.agent_name,
+                    &presentation.session_name,
+                    &request_text,
+                ),
+                seconds,
+            );
+        let mut interaction = interaction.with_sudo_request(presentation);
         if let Some(requester) = requester {
             interaction = interaction.with_requester(requester);
         }
         let rx = self
             .create_kernel_operation_interaction(
-                crate::runtime::state::InteractionSurface::named("sudo_task_approval"),
+                surface,
                 &entry.session_id,
                 &entry.owner_user_id,
                 interaction,

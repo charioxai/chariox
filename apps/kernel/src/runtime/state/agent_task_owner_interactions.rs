@@ -3,7 +3,6 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState};
 
 pub(super) use crate::session::{is_blocked_task_decision, BLOCKED_TASK_DECISION_PREFIX};
-use crate::session::{RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 
 // Existing question cards called the Dismiss answer "cancel".
 pub(super) const DISMISS_BLOCKED_TASK_CARD: &str = "cancel";
@@ -245,21 +244,15 @@ impl KernelRuntimeState {
             None => reason,
         };
         // The agent sets the box's label and placeholder; with none the card has a plain box.
-        let reply_choice = {
-            crate::session::RuntimeInteractionCustomChoice::new(
-                "reply",
+        let reply_choice =
+            super::runtime_interaction_owned_state::InteractionRequest::question_reply(
                 task.question_reply
                     .as_ref()
-                    .and_then(|reply| reply.label.clone())
-                    .unwrap_or_default(),
+                    .and_then(|reply| reply.label.clone()),
                 task.question_reply
                     .as_ref()
                     .and_then(|reply| reply.placeholder.clone()),
-                Some(1),
-                None,
-            )
-            .with_description("Send your reply; the agent continues.")
-        };
+            );
         if let Some(existing) = session.active_interactions().iter().find(|i| i.id() == id) {
             let live = self
                 .owned
@@ -304,57 +297,30 @@ impl KernelRuntimeState {
             // Hot reload retains the task's decision, but an in-memory reply channel must be reattached.
             self.owned.timeout_runtime_interaction(&task.room_id, &id)?;
         }
-        let mut choices = vec![RuntimeInteractionChoice::new(
-            DISMISS_BLOCKED_TASK_CARD,
-            "Dismiss",
-            DISMISS_BLOCKED_TASK_CARD,
-            None,
-        )
-        .with_description(
-            "Hide this card from the Room. The agent keeps waiting and you can answer in the Inbox.",
-        )];
-        choices.push(
-            RuntimeInteractionChoice::new(
-                STOP_BLOCKED_TASK,
-                name.map_or_else(
-                    || "Cancel wait".to_owned(),
-                    |name| format!("Cancel {name}'s wait"),
-                ),
-                STOP_BLOCKED_TASK,
-                Some(RuntimeInteractionChoiceStyle::Danger),
-            )
-            .with_description(
-                "End this wait and the work it kept open. Anything else the agent does continues.",
-            ),
-        );
         let dismissed = self
             .owned
             .durable_state_store
             .task_card_is_dismissed(&task.task_id, task.blocked_revision)?;
-        let interaction = crate::session::RuntimeInteraction::for_kernel_operation(
-            &id, &id, "Question", &message, choices,
-        )
-        .without_timeout()
-        .with_related_agent_id(task.agent_id.clone())
-        .with_room_dismissed(dismissed)
-        .with_question_reply(reply_choice);
         let interrupted = self
             .owned
             .durable_state_store
             .task_block_is_interrupted(&task.task_id, task.blocked_revision)?;
-        let interaction = if interrupted {
-            interaction.with_level(crate::session::RuntimeInteractionLevel::Critical)
-        } else {
-            interaction
-        };
+        let super::runtime_interaction_owned_state::InteractionRequest(surface, interaction) =
+            super::runtime_interaction_owned_state::InteractionRequest::question(
+                &id,
+                &message,
+                name,
+                (DISMISS_BLOCKED_TASK_CARD, STOP_BLOCKED_TASK),
+                reply_choice,
+                interrupted,
+            );
+        let interaction = interaction
+            .with_related_agent_id(task.agent_id.clone())
+            .with_room_dismissed(dismissed);
 
         let rx = self
             .create_kernel_operation_interaction(
-                if interrupted {
-                    crate::runtime::state::InteractionSurface::PaneStatus
-                } else {
-                    crate::runtime::state::InteractionSurface::named("Question")
-                },
+                surface,
                 &task.room_id,
                 session.owner_user_id(),
                 interaction,
