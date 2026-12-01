@@ -98,15 +98,14 @@ pub(crate) fn ensure_codex_account_endpoint(
                         }
                     });
                 }
-                let child = crate::process_spawn::spawn_command(command).map_err(|error| {
+                ManagedAccountEndpoint::spawn(endpoint, command, |error| {
                     DaemonError::LocalTransport {
                         operation: "ensure_codex_account_endpoint",
                         message: format!(
                             "failed to start profile-specific Codex app-server: {error}"
                         ),
                     }
-                })?;
-                Ok(ManagedAccountEndpoint::new(endpoint, child))
+                })
             },
         )
 }

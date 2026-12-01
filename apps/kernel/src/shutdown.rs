@@ -128,6 +128,10 @@ impl ShutdownWatchdog {
 
 pub fn begin() {
     if let Some(shared) = WATCHDOG.get() {
+        // No provider process starts from here. An account server has no Room
+        // whose cleanup would refuse it, and a stop the deadline cuts off ends
+        // only the processes already recorded.
+        crate::runtime::provider_exit_groups::close();
         STOPPING.store(true, Ordering::Release);
         let mut state = shared.state.lock().expect("shutdown state");
         state.started.get_or_insert_with(Instant::now);

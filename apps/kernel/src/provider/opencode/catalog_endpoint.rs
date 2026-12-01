@@ -162,7 +162,7 @@ pub(crate) fn ensure_opencode_account_endpoint(
                         }
                     });
                 }
-                let child = crate::process_spawn::spawn_command(command).map_err(|error| {
+                let mut endpoint = ManagedAccountEndpoint::spawn(endpoint, command, |error| {
                     DaemonError::LocalTransport {
                         operation: "ensure_opencode_account_endpoint",
                         message: format!(
@@ -170,7 +170,6 @@ pub(crate) fn ensure_opencode_account_endpoint(
                         ),
                     }
                 })?;
-                let mut endpoint = ManagedAccountEndpoint::new(endpoint, child);
                 endpoint.opencode_startup = Some(startup);
                 Ok(endpoint)
             },
