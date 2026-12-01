@@ -591,11 +591,11 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
   await assert.rejects(inputHostTab(t.browser, tab, { kind: 'key', key: 'BrowserBack' }), { code: 'browser_cdp_timeout' });
   assert.equal(navCalls, 1, 'timed-out history traversal must not retry a second traversal');
 
-  // 4. Same-document history push during guard admission forces a live history re-read before dispatch.
+  // 4. Same-document history push during first guard forces a live history re-read before dispatch.
   const g = fixture();
   const { connection: gConn } = await g.browser.resolvePageTarget();
   const gSend = gConn.send;
-  let liveReads = 0;
+  let liveReads = 0, guardCalls = 0;
   gConn.send = async (method, params) => {
     if (method === 'Page.getNavigationHistory') {
       liveReads++;
@@ -607,11 +607,28 @@ test('mirrored BrowserBack preserves resolved guard, stale revision reads live, 
   g.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }] }]]);
   await inputHostTab(g.browser, tab, { kind: 'key', key: 'BrowserBack' }, {
     inputGuard: async () => {
-      // Simulate Page.navigatedWithinDocument bumping the revision during the guard wait.
-      const cur = g.browser.historyRevisionByTarget.get(tab.target_id) ?? 0;
-      g.browser.historyRevisionByTarget.set(tab.target_id, cur + 1);
+      // Simulate a single Page.navigatedWithinDocument bumping the revision during the first guard wait.
+      if (++guardCalls === 1) {
+        const cur = g.browser.historyRevisionByTarget.get(tab.target_id) ?? 0;
+        g.browser.historyRevisionByTarget.set(tab.target_id, cur + 1);
+      }
     },
   });
   assert.equal(liveReads, 1, 'must re-read live history when revision changes during guard admission');
   assert.deepEqual(g.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [{ method: 'Page.navigateToHistoryEntry', params: { entryId: 20 } }]);
+
+  // 5. Continuous history mutations across every guard refuse boundedly with zero stale dispatches.
+  const b = fixture();
+  const { connection: bConn } = await b.browser.resolvePageTarget();
+  const bSend = bConn.send;
+  bConn.send = async (method, params) => method === 'Page.getNavigationHistory' ? { currentIndex: 2, entries: [{ id: 10 }, { id: 20 }, { id: 25 }] } : bSend(method, params);
+  b.browser.historyRevisionByTarget = new Map([[tab.target_id, 0]]);
+  b.browser.navigationHistoryByTarget = new Map([[tab.target_id, { documentId: tab.document_id, revision: 0, currentIndex: 1, entries: [{ id: 10 }, { id: 20 }] }]]);
+  await assert.rejects(inputHostTab(b.browser, tab, { kind: 'key', key: 'BrowserBack' }, {
+    inputGuard: async () => {
+      const cur = b.browser.historyRevisionByTarget.get(tab.target_id) ?? 0;
+      b.browser.historyRevisionByTarget.set(tab.target_id, cur + 1);
+    },
+  }), { code: 'stale_document_reference' });
+  assert.deepEqual(b.sent.filter(x => x.method === 'Page.navigateToHistoryEntry'), [], 'never dispatches a stale entry when revision keeps mutating');
 });

@@ -140,25 +140,6 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
         return history.entries?.[history.currentIndex + delta];
       };
-      const cached = cache?.get(tab.target_id);
-      const revision = revisions.get(tab.target_id) ?? 0;
-      let hit = Boolean(cached && cached.documentId === tab.document_id && cached.revision === revision);
-      if (cached) cache.delete(tab.target_id);
-      const claimedRevision = revision + 1;
-      revisions.set(tab.target_id, claimedRevision);
-      let entry = hit ? cached.entries?.[cached.currentIndex + delta] : await readLive();
-      if (!entry) return;
-      // Admit document and mirror guards first, then recheck the history revision: if a same-document
-      // history event landed during guard admission, re-read live history before dispatching.
-      await admitInput();
-      if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
-        hit = false;
-        revisions.set(tab.target_id, (revisions.get(tab.target_id) ?? 0) + 1);
-        entry = await readLive();
-        if (!entry) return;
-        await admitInput();
-      }
-      assertNotCancelled(signal);
       const dispatch = async entryId => {
         const endDispatch = onDispatch?.();
         try {
@@ -167,18 +148,39 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           return result;
         } finally { endDispatch?.(); }
       };
-      try { await dispatch(entry.id); }
-      catch (error) {
-        // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
-        const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
-        if (!invalidEntry) throw error;
-        const fresh = await readLive();
-        if (fresh) {
-          await admitInput();
-          assertNotCancelled(signal);
-          await dispatch(fresh.id);
+      // Fence every cached or live history read and every awaited guard against the same revision,
+      // re-reading live history up to a bounded retry count if same-document history mutates during
+      // guard admission or Chromium explicitly rejects a cached entryId.
+      let allowCache = true;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const cached = allowCache ? cache?.get(tab.target_id) : undefined;
+        const revision = revisions.get(tab.target_id) ?? 0;
+        const hit = Boolean(cached && cached.documentId === tab.document_id && cached.revision === revision);
+        if (cached) cache.delete(tab.target_id);
+        const claimedRevision = revision + 1;
+        revisions.set(tab.target_id, claimedRevision);
+        const entry = hit ? cached.entries?.[cached.currentIndex + delta] : await readLive();
+        if (!entry) {
+          if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) { allowCache = false; continue; }
+          return;
+        }
+        await admitInput();
+        if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
+          allowCache = false;
+          continue;
+        }
+        assertNotCancelled(signal);
+        try {
+          await dispatch(entry.id);
+          return;
+        } catch (error) {
+          // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
+          const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
+          if (!invalidEntry) throw error;
+          allowCache = false;
         }
       }
+      throw new BrowserActionError("stale_document_reference", "browser history changed during guard admission");
     };
     const effective = resolved && !resolved.perform ? resolved.input : input;
     if (!resolved?.perform && effective.kind === "key" && (effective.key === "BrowserBack" || effective.key === "BrowserForward")) {
