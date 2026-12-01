@@ -395,6 +395,29 @@ test("MP-08/MP-11 typed sudo request collapses technical facts and full task", a
   } finally {h.renderer.destroy()}
 })
 
+// The kernel states sudo's scope and lifetime ahead of the request, so a normal terminal shows
+// them in the first frame even when the request is long.
+test("a sudo card shows its scope and lifetime at 30 rows above a long request", async () => {
+  const h = await createTestRenderer({width: 100, height: 30, useThread: false})
+  const box = new BoxRenderable(h.renderer, {position: "absolute", left: 0, top: 0})
+  h.renderer.root.add(box)
+  const surface = createPasskeyPopupRenderer(h.renderer, noActions)
+  surface.assign(box)
+  try {
+    const request = "Review the release\n" + "full request line\n".repeat(60)
+    const p = Object.assign({...prompt, kind: "sudo" as const, title: "Claude Code wants to run one request with sudo",
+      message: "Sudo allows critical approvals across this kernel for this request's first turn only, until that turn ends, the window expires or the owner revokes it. Unrelated prompts stay outside it.\n\nAgent: Reviewer\nSession: Payments\nRequest: " + request}, {sudo_request: {
+        requester_name: "Claude Code", agent_name: "Reviewer", session_name: "Payments", task_summary: "Review the release",
+        task: request, grant_id: "grant-handle", terminal_id: "terminal-handle",
+      }})
+    surface.render({...view, prompt: p}, {width: 100, height: 30})
+    await h.renderOnce()
+    const flat = h.captureCharFrame().replace(/\s+/g, " ")
+    assert.match(flat, /Sudo allows critical approvals across this kernel for this request's first turn only, until that turn ends, the window expires or the owner revokes it\. Unrelated prompts stay outside it\./)
+    assert.match(flat, /\[ Approve \]/)
+  } finally {h.renderer.destroy()}
+})
+
 test("EA2-01 the access popup names the until-exit choice in words", async () => {
   const h = await createTestRenderer({ width: 100, height: 40, useThread: false })
   const box = new BoxRenderable(h.renderer, { position: "absolute", left: 0, top: 0 })
