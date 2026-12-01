@@ -458,9 +458,12 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
         bumpLane(false, true, lane);
       }
     },
-    snapshot(paintMode = null, { displaySubId = null } = {}) {
+    snapshot(paintMode = null, { displaySubId = null, displaySubIds = null, requireExplicitDisplayId = false } = {}) {
       const subCounts = {};
       for (const [id, c] of pageDisplaySubs) subCounts[id] = { relay: c.relay, direct: c.direct };
+      const trackedIds = Array.isArray(displaySubIds)
+        ? [...new Set(displaySubIds.filter(Boolean))]
+        : (displaySubId ? [displaySubId] : []);
       return {
         relayWsDown: state.relayWsDown,
         relayWsUp: state.relayWsUp,
@@ -473,7 +476,9 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
         directMirrorFrames: state.directMirrorFrames,
         directDisplayFrames: state.directDisplayFrames,
         pageDisplaySubs: subCounts,
-        activeDisplaySubId: displaySubId ?? latestPageSubId,
+        activeDisplaySubId: displaySubId ?? (requireExplicitDisplayId ? null : latestPageSubId),
+        trackedDisplaySubIds: trackedIds,
+        requireExplicitDisplayId,
         rtcDown: state.rtcDownBytes,
         rtcUp: state.rtcUpBytes,
         rtcOpen: state.rtcOpenCount,
@@ -484,7 +489,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null } 
   };
 }
 
-export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false, displaySubId = null } = {}) {
+export function buildCellCarrierRecord(before, after, { localOnly = false, mirrorUsed = true, displayUsed = false, displaySubId = null, displaySubIds = null } = {}) {
   if (!before || !after) {
     return { route: 'missing', mirrorRoute: 'missing', displayRoute: 'missing' };
   }
@@ -492,14 +497,31 @@ export function buildCellCarrierRecord(before, after, { localOnly = false, mirro
   const relayWsUp = Math.max(0, Number(after.relayWsUp ?? 0) - Number(before.relayWsUp ?? 0));
   const relayAuthFrames = Math.max(0, Number(after.relayAuthFrames ?? 0) - Number(before.relayAuthFrames ?? 0));
   const relayMirrorFrames = Math.max(0, Number(after.relayMirrorFrames ?? after.relayDataFrames ?? 0) - Number(before.relayMirrorFrames ?? before.relayDataFrames ?? 0));
-  const targetSubId = displaySubId ?? after.activeDisplaySubId ?? null;
+  const explicitIds = new Set([
+    ...(Array.isArray(displaySubIds) ? displaySubIds : []),
+    ...(displaySubId ? [displaySubId] : []),
+    ...(Array.isArray(before.trackedDisplaySubIds) ? before.trackedDisplaySubIds : []),
+    ...(Array.isArray(after.trackedDisplaySubIds) ? after.trackedDisplaySubIds : []),
+  ].filter(Boolean));
+  const requireExplicit = Boolean(before.requireExplicitDisplayId || after.requireExplicitDisplayId);
+  const fallbackId = !requireExplicit ? (after.activeDisplaySubId ?? null) : null;
+  if (explicitIds.size === 0 && fallbackId) explicitIds.add(fallbackId);
   let relayDisplayFrames = Math.max(0, Number(after.relayDisplayFrames ?? 0) - Number(before.relayDisplayFrames ?? 0));
   let directDisplayFrames = Math.max(0, Number(after.directDisplayFrames ?? 0) - Number(before.directDisplayFrames ?? 0));
-  if (targetSubId && after.pageDisplaySubs && typeof after.pageDisplaySubs === 'object') {
-    const afterSub = after.pageDisplaySubs[targetSubId] ?? { relay: 0, direct: 0 };
-    const beforeSub = before.pageDisplaySubs?.[targetSubId] ?? { relay: 0, direct: 0 };
-    relayDisplayFrames = Math.max(0, Number(afterSub.relay ?? 0) - Number(beforeSub.relay ?? 0));
-    directDisplayFrames = Math.max(0, Number(afterSub.direct ?? 0) - Number(beforeSub.direct ?? 0));
+  if (after.pageDisplaySubs && typeof after.pageDisplaySubs === 'object') {
+    if (explicitIds.size > 0) {
+      relayDisplayFrames = 0;
+      directDisplayFrames = 0;
+      for (const id of explicitIds) {
+        const afterSub = after.pageDisplaySubs[id] ?? { relay: 0, direct: 0 };
+        const beforeSub = before.pageDisplaySubs?.[id] ?? { relay: 0, direct: 0 };
+        relayDisplayFrames += Math.max(0, Number(afterSub.relay ?? 0) - Number(beforeSub.relay ?? 0));
+        directDisplayFrames += Math.max(0, Number(afterSub.direct ?? 0) - Number(beforeSub.direct ?? 0));
+      }
+    } else if (requireExplicit) {
+      relayDisplayFrames = 0;
+      directDisplayFrames = 0;
+    }
   }
   const relayDataFrames = relayMirrorFrames + relayDisplayFrames;
   const directWsDown = Math.max(0, Number(after.directWsDown ?? 0) - Number(before.directWsDown ?? 0));
@@ -630,12 +652,15 @@ export async function captureSettledReference({
   return null;
 }
 
-export function validateResizeTransition({ beforeW, afterW, expectedStartW, expectedEndW, tolerancePx = 40 } = {}) {
+export function validateResizeTransition({ beforeW, afterW, expectedStartW, expectedEndW, beforeH = null, afterH = null, expectedEndH = null, ackW = null, ackH = null, tolerancePx = 40 } = {}) {
   if (!Number.isFinite(beforeW) || !Number.isFinite(afterW) || !Number.isFinite(expectedStartW) || !Number.isFinite(expectedEndW)) {
     return false;
   }
   if (Math.abs(beforeW - expectedStartW) > tolerancePx) return false;
-  if (Math.abs(afterW - expectedEndW) > tolerancePx) return false;
+  if (Number.isFinite(ackW) && afterW !== ackW) return false;
+  if (!Number.isFinite(ackW) && Math.abs(afterW - expectedEndW) > tolerancePx) return false;
+  if (Number.isFinite(ackH) && Number.isFinite(afterH) && afterH !== ackH) return false;
+  if (!Number.isFinite(ackH) && Number.isFinite(expectedEndH) && Number.isFinite(afterH) && Math.abs(afterH - expectedEndH) > tolerancePx) return false;
   return Math.abs(afterW - beforeW) > 100;
 }
 

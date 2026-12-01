@@ -298,10 +298,18 @@ try {
       const smallTargetW = viewportW > 1500 ? 1440 : Math.max(900, viewportW - 320);
       const smallTargetH = viewportH > 960 ? 900 : Math.max(600, viewportH - 160);
       const roi = clampPhysicalRoi({ x: baseSurf.x + Math.min(420, Math.round(smallTargetW * 0.35)), y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
+      // Read Selkies's realized stream width in source CSS pixels (aligned by Selkies even when the requested viewport is odd).
+      const readRealizedWidth = async (fallbackW) => page.evaluate(({ scale, fb }) => {
+        const el = document.querySelector('canvas, video');
+        const physW = el?.tagName === 'VIDEO' ? el.videoWidth : el?.width;
+        if (Number.isFinite(physW) && physW > 0) return Math.round(physW / scale);
+        return Math.floor(fb / 2) * 2;
+      }, { scale: dpr, fb: fallbackW }).catch(() => Math.floor(fallbackW / 2) * 2);
       const largeRef = await captureSettledReference({
         readWidth: readSourceWidth,
+        readAckWidth: () => readRealizedWidth(viewportW),
         capture: () => captureTarget(roi, 'target-selkies-c9-large.png'),
-        wantW: viewportW,
+        wantW: Math.floor(viewportW / 2) * 2,
         tolerancePx: 0,
         sleep: sleepMs,
       });
@@ -310,8 +318,9 @@ try {
       await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
       const smallRef = await captureSettledReference({
         readWidth: readSourceWidth,
+        readAckWidth: () => readRealizedWidth(smallTargetW),
         capture: () => captureTarget(roi, 'target-selkies-c9-small.png'),
-        wantW: smallTargetW,
+        wantW: Math.floor(smallTargetW / 2) * 2,
         prevW: largeW,
         tolerancePx: 0,
         sleep: sleepMs,

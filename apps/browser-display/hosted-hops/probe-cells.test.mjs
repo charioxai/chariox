@@ -262,6 +262,10 @@ test('validateResizeTransition rejects missing baseline, already-at-target, and 
   assert.equal(validateResizeTransition({ beforeW: 1920, afterW: 1550, expectedStartW: 1920, expectedEndW: 1440 }), false);
   // Genuine transition between calibrated starting and ending widths passes.
   assert.equal(validateResizeTransition({ beforeW: 1905, afterW: 1425, expectedStartW: 1905, expectedEndW: 1425 }), true);
+  // With explicit kernel acknowledgement, intermediate width (1460 vs ack 1440) and height-only intermediate (950 vs ack 900) are rejected.
+  assert.equal(validateResizeTransition({ beforeW: 1920, afterW: 1460, expectedStartW: 1920, expectedEndW: 1440, afterH: 900, ackW: 1440, ackH: 900 }), false);
+  assert.equal(validateResizeTransition({ beforeW: 1920, afterW: 1440, expectedStartW: 1920, expectedEndW: 1440, afterH: 950, ackW: 1440, ackH: 900 }), false);
+  assert.equal(validateResizeTransition({ beforeW: 1920, afterW: 1440, expectedStartW: 1920, expectedEndW: 1440, afterH: 900, ackW: 1440, ackH: 900 }), true);
 });
 
 test('buildCellCarrierRecord tolerates direct grant renewal, catches relay fallback, records missing snapshots, and keeps clean neighbors PASS', () => {
@@ -432,15 +436,30 @@ test('createCarrierObserver isolates local-auth renewals across cell boundaries,
 
   // Cell E: relay-to-direct handover on the measured display re-registers a fresh wire ID for the same
   // logical session_id; evidence across both wire registrations stays unified so the mid-cell switch is caught.
-  const e0 = obs.snapshot('video', { displaySubId: 'host-display-measured' });
+  const e0 = obs.snapshot('video', { displaySubId: 'host-display-measured', requireExplicitDisplayId: true });
   obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'kb-page:w-relay', session_id: 'host-display-measured', subscription_scope: 'kernel_browser_display' }), true);
   obs.onWsFrame(relayWs, cxr1Event('kb-page:w-relay'), false);
   obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'kb-page:w-direct', session_id: 'host-display-measured', subscription_scope: 'kernel_browser_display' })), true);
   obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'kb-page:w-direct' })), false);
-  const e1 = obs.snapshot('video', { displaySubId: 'host-display-measured' });
+  const e1 = obs.snapshot('video', { displaySubId: 'host-display-measured', requireExplicitDisplayId: true });
   const cellE = buildCellCarrierRecord(e0, e1, { mirrorUsed: false, displayUsed: true });
   assert.equal(cellE.displayRoute, 'mixed', 'relay-to-direct handover during a cell must be detected across fresh wire IDs');
   assert.equal(cellE.route, 'mixed');
+
+  // Cell F: display failure reconnect replaces the kernel subscription ID (old relay ID -> new direct ID).
+  // Tracking both IDs on the measured surface catches the mixed interval; missing measured ID with live unrelated traffic stays missing.
+  const f0 = obs.snapshot('video', { displaySubIds: ['host-display-old'], requireExplicitDisplayId: true });
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'kb-page:old-w', session_id: 'host-display-old', subscription_scope: 'kernel_browser_display' }), true);
+  obs.onWsFrame(relayWs, cxr1Event('kb-page:old-w'), false);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'kb-page:new-w', session_id: 'host-display-new', subscription_scope: 'kernel_browser_display' })), true);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'kb-page:new-w' })), false);
+  const f1 = obs.snapshot('video', { displaySubIds: ['host-display-new'], requireExplicitDisplayId: true });
+  const cellF = buildCellCarrierRecord(f0, f1, { mirrorUsed: false, displayUsed: true });
+  assert.equal(cellF.displayRoute, 'mixed', 'subscription replacement with relay on old ID and direct on new ID must be caught');
+  const m0 = obs.snapshot('video', { displaySubIds: [], requireExplicitDisplayId: true });
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'kb-page:w-other' })), false);
+  const m1 = obs.snapshot('video', { displaySubIds: [], requireExplicitDisplayId: true });
+  assert.equal(buildCellCarrierRecord(m0, m1, { mirrorUsed: false, displayUsed: true }).displayRoute, 'missing', 'missing measured surface ID must not fall back to unrelated live registration');
 });
 
 test('captureSettledReference binds to acknowledged source dimensions, supports capped panes, and recaptures on delayed reflow', async () => {

@@ -448,18 +448,48 @@ try {
     }
   }
 
-  const snapshotCarrierCounts = async () => page.evaluate(() => {
+  const snapshotCarrierCounts = async (regionSelector = null) => page.evaluate((sel) => {
     const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
     const paintMode = surface?.dataset?.paintMode ?? null;
-    let displaySubId = null;
-    if (paintMode === 'video') {
-      displaySubId = surface?.querySelector('canvas[data-display-sub-id]')?.dataset?.displaySubId ?? null;
-    } else {
-      const iframe = surface?.querySelector('iframe[title="Mirrored kernel browser page"]');
-      displaySubId = iframe?.contentDocument?.querySelector('[data-chariox-region-video][data-chariox-display-sub-id]')?.dataset?.charioxDisplaySubId ?? null;
-    }
-    return globalThis.__cxCarrier?.snapshot(paintMode, { displaySubId }) ?? null;
-  }).catch(() => null);
+    const findDisplaySubIds = () => {
+      const ids = [];
+      if (paintMode === 'video') {
+        const id = surface?.querySelector('canvas[data-display-sub-id]')?.dataset?.displaySubId;
+        if (id) ids.push(id);
+        return ids;
+      }
+      const rootIframe = surface?.querySelector('iframe[title="Mirrored kernel browser page"]');
+      const rootDoc = rootIframe?.contentDocument;
+      if (!rootDoc) return ids;
+      if (sel) {
+        const el = rootDoc.querySelector(sel);
+        const id = el?.dataset?.charioxDisplaySubId;
+        if (id) ids.push(id);
+        return ids;
+      }
+      const visit = (root) => {
+        if (!root?.querySelectorAll) return;
+        for (const el of root.querySelectorAll('[data-chariox-display-sub-id]')) {
+          const id = el.dataset?.charioxDisplaySubId;
+          if (id) ids.push(id);
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) visit(el.shadowRoot);
+          if (el.localName === 'iframe') {
+            try { if (el.contentDocument) visit(el.contentDocument); } catch {}
+          }
+        }
+      };
+      visit(rootDoc);
+      return ids;
+    };
+    const displaySubIds = findDisplaySubIds();
+    return globalThis.__cxCarrier?.snapshot(paintMode, {
+      displaySubId: displaySubIds[0] ?? null,
+      displaySubIds,
+      requireExplicitDisplayId: true,
+    }) ?? null;
+  }, regionSelector).catch(() => null);
 
   const cpuStartAll = await cpu.sample();
   const carrierStartAll = await snapshotCarrierCounts();
@@ -1129,21 +1159,32 @@ try {
       await recordCellCarrier(['C10a_hover'], c10aCarrierStart, { mirrorUsed: true, displayUsed: true });
 
       // C10b 60fps canvas animation
-      const c10bCarrierStart = await snapshotCarrierCounts();
+      const c10bCarrierStart = await snapshotCarrierCounts('#stage');
       const stageBox = (await boxInPage('#stage')) ?? { x: surf.x, y: surf.y + 120, width: 1280, height: 600 };
+      const c10bSubIds = new Set(c10bCarrierStart?.trackedDisplaySubIds ?? []);
       if (stageBox) {
         const animRoi = await clampRoi({ x: stageBox.x + 12, y: stageBox.y + 12, width: 96, height: 96 });
         await armPixels(animRoi, 'frames', {}, 'click');
         const cpuBefore = await cpu.sample();
         const begin = Date.now();
         pixels.begin(begin);
-        await page.waitForTimeout(4000);
+        for (let step = 0; step < 8; step++) {
+          await page.waitForTimeout(500);
+          const mid = await snapshotCarrierCounts('#stage');
+          for (const id of mid?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
+        }
         const nativeFrames = await pixels.end(begin, begin + 4000);
         report.cells.C10b_anim_fps = { samples: [nativeFrames.fps], fps: nativeFrames.fps, frame_count: nativeFrames.changes.length, cpu: cpuSpan(cpuBefore, await cpu.sample()) };
       } else {
         report.cells.C10b_anim_fps = { samples: [], fps: null };
       }
-      await recordCellCarrier(['C10b_anim_fps'], c10bCarrierStart, { mirrorUsed: false, displayUsed: true });
+      const c10bCarrierEnd = await snapshotCarrierCounts('#stage');
+      for (const id of c10bCarrierEnd?.trackedDisplaySubIds ?? []) c10bSubIds.add(id);
+      report.cell_carriers.C10b_anim_fps = diffCarrier(c10bCarrierStart, c10bCarrierEnd, {
+        mirrorUsed: false,
+        displayUsed: true,
+        displaySubIds: [...c10bSubIds],
+      });
     } catch (e) { report.errors.push(`C2b/C10: ${e.message}`); }
     for (const id of ['C2b_key_animated', 'C10a_hover', 'C10b_anim_fps']) {
       if (!report.cell_carriers[id]) report.cell_carriers[id] = buildCellCarrierRecord(null, null);
@@ -1165,11 +1206,18 @@ try {
       const smallTargetW = viewportW > 1500 ? 1440 : Math.max(900, viewportW - 320);
       const smallTargetH = viewportH > 960 ? 900 : Math.max(600, viewportH - 160);
       const roi = clampPhysicalRoi({ x: baseSurf.x + Math.min(420, Math.round(smallTargetW * 0.35)), y: baseSurf.y + 240, width: 360, height: 180 }, dpr);
-      const readAckWidth = async () => page.evaluate(() => {
+      const remoteMirrorHeight = async () => page.evaluate(mirrorSel => {
+        const iframe = document.querySelector(mirrorSel);
+        const h = Number(iframe?.dataset?.mirrorCssHeight);
+        return Number.isFinite(h) && h > 0 ? h : null;
+      }, MIRROR_SEL).catch(() => null);
+      const readAckSize = async () => page.evaluate(() => {
         const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
         const w = Number(surface?.dataset?.resizeAckWidth);
-        return Number.isFinite(w) && w > 0 ? w : null;
+        const h = Number(surface?.dataset?.resizeAckHeight);
+        return Number.isFinite(w) && w > 0 ? { width: w, height: Number.isFinite(h) && h > 0 ? h : null } : null;
       }).catch(() => null);
+      const readAckWidth = async () => (await readAckSize())?.width ?? null;
       const largeRef = await captureSettledReference({
         readWidth: remoteMirrorWidth,
         readAckWidth,
@@ -1226,14 +1274,22 @@ try {
         await armPixels(roi, 'latency', { target_file: small ? c9SmallTarget : c9LargeTarget, threshold: 20, columns: 4 }, 'click');
         const t0 = performance.timeOrigin + performance.now();
         pixels.begin(t0);
-        // Arm kernel-confirmed transition from verified beforeW to calibrated expectedEndW (<=40px tolerance).
+        // Arm kernel-confirmed transition from verified beforeW to acknowledged width AND height.
         const reflowPromise = (async () => {
           if (beforeW === null) return { confirmed: false, width: null, ms: null };
           const deadline = Date.now() + 8000;
           while (Date.now() < deadline) {
-            const curW = await remoteMirrorWidth();
-            if (validateResizeTransition({ beforeW, afterW: curW, expectedStartW, expectedEndW })) {
-              return { confirmed: true, width: curW, ms: (performance.timeOrigin + performance.now()) - t0 };
+            const [curW, curH, ack] = await Promise.all([remoteMirrorWidth(), remoteMirrorHeight(), readAckSize()]);
+            if (ack && validateResizeTransition({
+              beforeW,
+              afterW: curW,
+              expectedStartW,
+              expectedEndW,
+              afterH: curH,
+              ackW: ack.width,
+              ackH: ack.height,
+            })) {
+              return { confirmed: true, width: curW, height: curH, ms: (performance.timeOrigin + performance.now()) - t0 };
             }
             await page.waitForTimeout(25);
           }
