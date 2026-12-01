@@ -26,7 +26,7 @@ pub(crate) struct OwnedProcessSignals {
     retiring: bool,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProcessWitness {
     root: u32,
     exclusive_session: Option<u32>,

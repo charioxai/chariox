@@ -20,9 +20,10 @@ pub(super) struct ManagedAccountEndpoint {
     witnesses: Option<crate::runtime::owned_process_signals::OwnedProcessSignals>,
     #[cfg(target_os = "linux")]
     pin_failed: bool,
-    /// The supervisor's own stop never runs when the stop deadline exits the kernel.
+    /// The supervisor's own stop never runs when the stop deadline exits the
+    /// kernel. Kept current with `witnesses`: the helpers can outlive the launcher.
     #[cfg(target_os = "linux")]
-    _exit_group: Option<crate::runtime::provider_exit_groups::ProviderExitGroup>,
+    exit_group: Option<crate::runtime::provider_exit_groups::ProviderExitGroup>,
 }
 
 impl ManagedAccountEndpoint {
@@ -40,12 +41,11 @@ impl ManagedAccountEndpoint {
                     None
                 }
             };
-        // Every account server is launched by setsid, so it leads its own group.
+        // Every account server is launched by setsid, so it leads its own session.
         #[cfg(target_os = "linux")]
-        let _exit_group = witnesses.as_ref().map(|witnesses| {
-            let (leader, start) = witnesses.root_birth();
-            crate::runtime::provider_exit_groups::record(leader, start)
-        });
+        let exit_group = witnesses
+            .as_ref()
+            .map(|witnesses| crate::runtime::provider_exit_groups::record(witnesses.witness()));
         Self {
             endpoint,
             child,
@@ -59,7 +59,7 @@ impl ManagedAccountEndpoint {
             #[cfg(target_os = "linux")]
             pin_failed: true,
             #[cfg(target_os = "linux")]
-            _exit_group,
+            exit_group,
         }
     }
 
@@ -69,7 +69,7 @@ impl ManagedAccountEndpoint {
             // Keep birth witnesses and the previous pidfds if a later snapshot
             // or pin fails. Missing pidfds never imply that descendants exited.
             self.pin_failed = true;
-            (|| {
+            let pinned = (|| {
                 if self.witnesses.is_none() {
                     self.witnesses = Some(
                         crate::runtime::owned_process_signals::OwnedProcessSignals::for_child(
@@ -81,8 +81,19 @@ impl ManagedAccountEndpoint {
                     .as_mut()
                     .expect("captured startup ownership")
                     .pin_owned_processes_into(&mut self.processes)
-            })()
-            .map_err(|error: std::io::Error| DaemonError::LocalTransport {
+            })();
+            // A failed pin still witnessed what it found.
+            if let Some(witnesses) = &self.witnesses {
+                match &self.exit_group {
+                    Some(exit_group) => exit_group.update(witnesses.witness()),
+                    None => {
+                        self.exit_group = Some(crate::runtime::provider_exit_groups::record(
+                            witnesses.witness(),
+                        ))
+                    }
+                }
+            }
+            pinned.map_err(|error: std::io::Error| DaemonError::LocalTransport {
                 operation: "pin_account_helper",
                 message: format!("cannot retain account helper process ownership: {error}"),
             })?;
@@ -721,6 +732,53 @@ mod tests {
             }
             let child = crate::process_spawn::spawn_command(command).unwrap();
             let _endpoint = ManagedAccountEndpoint::new("unused".into(), child);
+            crate::shutdown::deadline_exit_test::exit_at_the_deadline(&pid_file, 1);
+        }
+        let (survivors, diagnostic) = crate::shutdown::deadline_exit_test::run(NAME, 1);
+        assert!(
+            survivors.is_empty(),
+            "{survivors:?} outlived the deadline exit: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("ended 1 provider sessions"),
+            "{diagnostic}"
+        );
+    }
+
+    /// A launcher can start a helper in a session of its own and exit; the
+    /// supervisor keeps the helper's witnessed birth after reaping the launcher.
+    #[test]
+    fn the_deadline_exit_ends_a_witnessed_helper_after_its_launcher_was_reaped() {
+        const NAME: &str = "provider::account_endpoints::tests::the_deadline_exit_ends_a_witnessed_helper_after_its_launcher_was_reaped";
+        if let Some(pid_file) = crate::shutdown::deadline_exit_test::pid_file() {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    crate::shutdown::deadline_exit_test::LAUNCHER_OF_A_HELPER,
+                ])
+                .arg(&pid_file)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            let mut child = crate::process_spawn::spawn_command(command).unwrap();
+            let mut exit_launcher = child.stdin.take().unwrap();
+            // Its record at spawn names the launcher alone.
+            let mut endpoint = ManagedAccountEndpoint::new("unused".into(), child);
+            std::io::Write::write_all(&mut exit_launcher, b"start\n").unwrap();
+            crate::shutdown::deadline_exit_test::wait_for_providers(&pid_file, 1);
+            endpoint.pin_processes().unwrap();
+            drop(exit_launcher);
+            endpoint.child.wait().unwrap();
             crate::shutdown::deadline_exit_test::exit_at_the_deadline(&pid_file, 1);
         }
         let (survivors, diagnostic) = crate::shutdown::deadline_exit_test::run(NAME, 1);

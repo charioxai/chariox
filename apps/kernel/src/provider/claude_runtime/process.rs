@@ -41,10 +41,7 @@ impl ClaudeOwnedChild {
         };
         // Launched by setsid (an adopted child was too), so it leads its own group.
         #[cfg(target_os = "linux")]
-        let _exit_group = {
-            let (leader, start) = signals.root_birth();
-            crate::runtime::provider_exit_groups::record(leader, start)
-        };
+        let _exit_group = crate::runtime::provider_exit_groups::record(signals.witness());
         Ok(Self {
             child,
             #[cfg(unix)]
