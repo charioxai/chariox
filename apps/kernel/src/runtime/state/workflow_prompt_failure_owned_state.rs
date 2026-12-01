@@ -971,29 +971,25 @@ mod tests {
                 }),
             );
         owned.reap_structured_prompt_jobs();
+        assert_cancelled_workflow_turn_held(&fixture, &agent_id, &prompt_id);
 
-        let session = owned
-            .session_store
-            .get_session(&fixture.session_id)
-            .unwrap();
-        let held = owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, &agent_id)
-            .expect("the owner's cancellation keeps the turn while its stop is not durable");
-        assert_eq!(held.id(), prompt_id);
-        assert_eq!(held.status(), PromptStatus::Cancelling);
-        assert_eq!(
-            session
-                .workflow_run(&fixture.workflow_run_id)
-                .and_then(|run| run
-                    .node_runs()
-                    .iter()
-                    .find(|node| node.id() == fixture.workflow_node_run_id)
-                    .map(|node| node.status())),
-            Some(crate::session::WorkflowNodeRunStatus::Running),
-            "the step stays running until its stop is written"
+        // The reaper ended the refusing run, so a second Stop during the fault reaches the
+        // providerless cancellation. It cannot end the turn before its stop is written either.
+        let second_stop = fixture
+            .runtime
+            .cancel_agent_prompt_if_matches_with_external_authority(
+                &fixture.session_id,
+                &agent_id,
+                &fixture.attachment_id,
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            second_stop.is_err(),
+            "the second Stop reports the stop it could not write"
         );
-        assert!(owned.prompt_workspace_claims.contains(&fixture.claim_id));
+        assert_cancelled_workflow_turn_held(&fixture, &agent_id, &prompt_id);
 
         connection
             .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
@@ -1065,6 +1061,174 @@ mod tests {
             Some(crate::git_observer::CompletedTurnSettlementStatus::Cancelled.as_str()),
             "the owner's cancellation owns the turn's end: {settlement:?}"
         );
+    }
+
+    fn assert_cancelled_workflow_turn_held(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+        prompt_id: &str,
+    ) {
+        let owned = &fixture.runtime.owned;
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let held = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .expect("the cancelled turn stays while its step's stop is not durable");
+        assert_eq!(held.id(), prompt_id);
+        assert_eq!(held.status(), PromptStatus::Cancelling);
+        assert_eq!(
+            workflow_step_status(fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Running),
+            "the step stays running until its stop is written"
+        );
+        assert!(owned.prompt_workspace_claims.contains(&fixture.claim_id));
+    }
+
+    fn workflow_step_status(
+        fixture: &WorkflowFailureFixture,
+    ) -> Option<crate::session::WorkflowNodeRunStatus> {
+        let session = fixture
+            .runtime
+            .owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        session
+            .workflow_run(&fixture.workflow_run_id)
+            .and_then(|run| {
+                run.node_runs()
+                    .iter()
+                    .find(|node| node.id() == fixture.workflow_node_run_id)
+                    .map(|node| node.status())
+            })
+    }
+
+    /// A running workflow step whose turn the owner's Stop has marked Cancelling on a live
+    /// provider run, with the step's stop failing to append.
+    async fn cancelling_workflow_turn_with_failing_stop(
+        label: &str,
+    ) -> (
+        WorkflowFailureFixture,
+        crate::app::KernelPromptAbortDispatch,
+        rusqlite::Connection,
+    ) {
+        let fixture = running_workflow_fixture(label).await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let run_id = format!("provider-run-{label}");
+        fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .providers_mut()
+            .insert_run_for_test(
+                crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                    &run_id,
+                    fixture.session_id.clone(),
+                    Some(agent_id.clone()),
+                    "codex".to_string(),
+                ),
+            );
+        let owned = &fixture.runtime.owned;
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, fixture.prompt.clone(), false)
+            .expect("the workflow prompt becomes active");
+        owned
+            .prompt_state_owner
+            .begin_cancelling_prompt_if_matches(&session, &agent_id, Some(fixture.prompt.id()))
+            .expect("the owner's Stop marks the turn");
+        let (active, queued) = owned.prompt_state_owner.state_parts(&session, &agent_id);
+        owned
+            .mirror_prompt_owner_agent_state(&fixture.session_id, &agent_id, active, queued)
+            .expect("the Room records the cancelling turn");
+        let connection = install_workflow_append_failure(&fixture, "workflow_prompt_cancelled");
+        let dispatch = crate::app::KernelPromptAbortDispatch {
+            session_id: fixture.session_id.clone(),
+            provider_run_id: run_id,
+            prompt_id: fixture.prompt.id().to_string(),
+            source_attachment_id: fixture.attachment_id.clone(),
+            pty_input: b"\x03",
+        };
+        (fixture, dispatch, connection)
+    }
+
+    fn assert_cancelled_workflow_step_stopped(fixture: &WorkflowFailureFixture, agent_id: &str) {
+        let owned = &fixture.runtime.owned;
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, agent_id)
+                .is_none(),
+            "the turn ends once its step's stop is written"
+        );
+        assert_eq!(
+            workflow_step_status(fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Stopped)
+        );
+        assert!(
+            !owned.prompt_workspace_claims.contains(&fixture.claim_id),
+            "the stopped step releases its workspace claim"
+        );
+    }
+
+    // Review P1 on #1849: the provider's confirmed Stop ends a workflow turn only once its step's
+    // stop is written; until then the turn and its claim stay, and the next settlement stops it.
+    #[tokio::test]
+    async fn a_native_stop_keeps_the_workflow_turn_until_its_stop_is_written() {
+        let (fixture, dispatch, connection) =
+            cancelling_workflow_turn_with_failing_stop("native-stop-held").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        fixture
+            .runtime
+            .settle_stopped_native_prompt(&dispatch)
+            .await;
+        assert_cancelled_workflow_turn_held(&fixture, &agent_id, &dispatch.prompt_id);
+
+        connection
+            .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
+            .expect("failure trigger should clear");
+        fixture
+            .runtime
+            .settle_stopped_native_prompt(&dispatch)
+            .await;
+        assert_cancelled_workflow_step_stopped(&fixture, &agent_id);
+    }
+
+    // Review P1 on #1849: the fallback a failed delivery settlement uses to end its turn cannot
+    // end a cancelled workflow turn before its step's stop is written.
+    #[tokio::test]
+    async fn a_fallback_end_keeps_the_cancelled_workflow_turn_until_its_stop_is_written() {
+        let (fixture, dispatch, connection) =
+            cancelling_workflow_turn_with_failing_stop("fallback-end-held").await;
+        let owned = &fixture.runtime.owned;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        assert!(
+            owned
+                .cancel_active_prompt_only(&fixture.session_id, &agent_id)
+                .is_err(),
+            "the end reports the stop it could not write"
+        );
+        assert_cancelled_workflow_turn_held(&fixture, &agent_id, &dispatch.prompt_id);
+
+        connection
+            .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
+            .expect("failure trigger should clear");
+        owned
+            .cancel_active_prompt_only(&fixture.session_id, &agent_id)
+            .expect("the end settles once the stop can be written");
+        assert_cancelled_workflow_step_stopped(&fixture, &agent_id);
     }
 
     #[tokio::test]

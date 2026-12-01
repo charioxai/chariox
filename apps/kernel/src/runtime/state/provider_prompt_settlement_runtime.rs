@@ -475,9 +475,8 @@ impl KernelRuntimeState {
                 true,
             )?;
             // MP-08/MP-10/MP-11: Resume waits for the cancelling prompt to
-            // disappear. Finish its workflow transition before publishing that
-            // disappearance, so settlement cannot stop the resumed invocation.
-            owned.workflow_cancel_prompt(session_id, &active_prompt)?;
+            // disappear; finalizing stops its workflow step before that disappearance,
+            // so settlement cannot stop the resumed invocation.
             let cancellation = self
                 .finalize_cancelled_prompt(
                     session_id,

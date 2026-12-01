@@ -759,7 +759,6 @@ impl KernelRuntimeOwnedState {
             target_agent_id,
             started.cancellation.prompt.id(),
         )?;
-        self.workflow_cancel_prompt(session_id, &started.cancellation.prompt)?;
         let cancellation = self.finalize_local_prompt_cancellation_with_queued_advance(
             session_id,
             target_agent_id,

@@ -456,7 +456,7 @@ impl KernelRuntimeState {
                 agent_id,
                 &prompt,
                 provider_run_id.as_deref(),
-                PromptEnding::Cancelled,
+                PromptEnding::HandedOff,
             )
             .await?;
         if queue_head_deferred {
@@ -1340,7 +1340,6 @@ impl KernelRuntimeState {
                 .get_run_for_agent(session_id, agent_id)
                 .map(|run| run.id().to_string())
         };
-        self.owned.workflow_cancel_prompt(session_id, prompt)?;
         let queue_head_deferred = self
             .release_cancelled_local_prompt_after_restart(
                 session_id,

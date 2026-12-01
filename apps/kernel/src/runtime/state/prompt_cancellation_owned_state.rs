@@ -9,12 +9,15 @@ use super::*;
 pub(super) enum PromptEnding {
     Cancelled,
     InterruptedByRestart(&'static str),
+    /// The turn ends as cancelled while its task, and a workflow node it runs, go on: a wait
+    /// handed off at restart keeps its node live for the wake.
+    HandedOff,
 }
 
 impl PromptEnding {
     pub(super) fn outcome(self) -> crate::provider::TurnOutcome {
         match self {
-            Self::Cancelled => crate::provider::TurnOutcome::cancelled(),
+            Self::Cancelled | Self::HandedOff => crate::provider::TurnOutcome::cancelled(),
             Self::InterruptedByRestart(reason) => {
                 crate::provider::TurnOutcome::interrupted_by_restart(reason)
             }
@@ -23,6 +26,29 @@ impl PromptEnding {
 }
 
 impl KernelRuntimeOwnedState {
+    /// A cancelled workflow turn ends only once its step's stop is durable. Every path that takes
+    /// a Cancelling prompt off its agent asks here first; on an error the exact prompt stays
+    /// Cancelling with its claim, so whichever cancel path runs next writes the same stop.
+    pub(super) fn stop_workflow_step_before_ending_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        expected_prompt_id: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let Some(prompt) = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .filter(|prompt| {
+                prompt.status() == crate::session::PromptStatus::Cancelling
+                    && expected_prompt_id.is_none_or(|expected| prompt.id() == expected)
+            })
+        else {
+            return Ok(());
+        };
+        self.workflow_cancel_prompt(session_id, &prompt)
+    }
+
     pub(super) fn cancel_active_prompt_only(
         &self,
         session_id: &str,
@@ -41,7 +67,8 @@ impl KernelRuntimeOwnedState {
     }
 
     /// Takes the active prompt whatever its status. With a `failure` the turn settles as failed
-    /// and keeps that reason; without one it settles as cancelled.
+    /// and keeps that reason; without one it settles as cancelled once a Cancelling workflow
+    /// turn's stop is durable.
     pub(super) fn end_active_prompt_only_for_provider_run(
         &self,
         session_id: &str,
@@ -55,6 +82,9 @@ impl KernelRuntimeOwnedState {
                 session_id: session_id.to_string(),
                 agent_id: agent_id.to_string(),
             });
+        }
+        if failure.is_none() {
+            self.stop_workflow_step_before_ending_turn(session_id, agent_id, None)?;
         }
         let session = self.session_store.get_session(session_id)?;
         let cancelled = self
@@ -157,6 +187,13 @@ impl KernelRuntimeOwnedState {
                 session_id: session_id.to_string(),
                 agent_id: agent_id.to_string(),
             });
+        }
+        if !matches!(ending, PromptEnding::HandedOff) {
+            self.stop_workflow_step_before_ending_turn(
+                session_id,
+                agent_id,
+                Some(expected_prompt_id),
+            )?;
         }
         // MP-08/MP-10/MP-11: Resume must not observe an empty owner until the
         // interrupted invocation's claim and activity have also settled.
@@ -481,7 +518,7 @@ impl KernelRuntimeOwnedState {
         ending: PromptEnding,
     ) {
         let (status, failure) = match ending {
-            PromptEnding::Cancelled => (
+            PromptEnding::Cancelled | PromptEnding::HandedOff => (
                 crate::git_observer::CompletedTurnSettlementStatus::Cancelled,
                 None,
             ),
@@ -770,7 +807,6 @@ impl KernelRuntimeState {
         } else {
             None
         };
-        let _ = owned.workflow_cancel_prompt(session_id, &prompt);
         let cancellation = owned.finalize_local_prompt_cancellation_deferring_queue_head(
             session_id,
             target_agent_id,

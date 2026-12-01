@@ -134,24 +134,6 @@ impl KernelRuntimeOwnedState {
         })
     }
 
-    /// Whether the owner's cancellation, which reached this delivery before its failure, still
-    /// holds the turn. Its abort settles it, so a settlement that failed must leave it in place.
-    pub(super) fn owner_cancellation_holds_failed_delivery(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        prompt_id: &str,
-    ) -> bool {
-        let Ok(session) = self.session_store.get_session(session_id) else {
-            return false;
-        };
-        self.prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id)
-            .is_some_and(|prompt| {
-                prompt.id() == prompt_id && owner_cancelled_before_delivery_failure(&prompt)
-            })
-    }
-
     pub(super) fn settle_failed_local_prompt_without_advance(
         &self,
         session_id: &str,
@@ -172,11 +154,11 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         }
         // The owner's cancellation reached this delivery before its failure was marked: the
-        // workflow step stops as cancelled, as the normal abort path stops it. Until that stop
-        // is durable the turn stays Cancelling, so the owner's abort can still settle it.
+        // workflow step stops as cancelled, as the abort path stops it, before the failure
+        // blocks the step's task; the turn then ends cancelled below.
         let owner_cancelled_first = owner_cancelled_before_delivery_failure(&active_prompt);
         if owner_cancelled_first {
-            self.workflow_cancel_prompt(session_id, &active_prompt)?;
+            self.stop_workflow_step_before_ending_turn(session_id, agent_id, Some(prompt_id))?;
         }
         self.block_failed_prompt_task(
             session_id,

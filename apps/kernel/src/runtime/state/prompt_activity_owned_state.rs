@@ -431,15 +431,11 @@ impl KernelRuntimeOwnedState {
                         "error": settlement_error.to_string(),
                     }),
                 );
-                // A turn the owner's cancellation holds is its abort's to settle, once the
-                // settlement's writes can commit.
-                if !self.owner_cancellation_holds_failed_delivery(
-                    &finished.session_id,
-                    &finished.agent_id,
-                    &finished.prompt_id,
+                // A turn whose end cannot be written yet keeps its activity for the next path.
+                if matches!(
+                    self.cancel_active_prompt_only(&finished.session_id, &finished.agent_id),
+                    Ok(_) | Err(DaemonError::NoActivePrompt { .. })
                 ) {
-                    let _ =
-                        self.cancel_active_prompt_only(&finished.session_id, &finished.agent_id);
                     let _ = self.clear_prompt_activity(&finished.provider_run_id);
                 }
                 let _ = self.session_snapshot(&finished.session_id);
