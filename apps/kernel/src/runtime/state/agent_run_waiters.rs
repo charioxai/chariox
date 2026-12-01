@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 
 use crate::durable_state::agent_lifecycle::AgentTaskExecution;
 use crate::provider::TurnOutcome;
+use crate::runtime::projection::AwaitedWorker;
 
 pub(crate) struct WorkerEnd {
     pub task: AgentTaskExecution,
@@ -19,22 +20,48 @@ pub(crate) struct WorkerEnd {
     pub public_answer: Option<serde_json::Value>,
 }
 
+/// A call's wait for one worker: what its caller waits on while the call blocks.
+struct Waiter {
+    wait: AwaitedWorker,
+    sender: oneshot::Sender<WorkerEnd>,
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct AgentRunWaiters(
-    Arc<Mutex<BTreeMap<String, oneshot::Sender<WorkerEnd>>>>,
+    Arc<Mutex<BTreeMap<String, Waiter>>>,
     #[cfg(test)] pause_test::ClaimPause,
 );
 
 impl AgentRunWaiters {
-    fn map(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, oneshot::Sender<WorkerEnd>>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Waiter>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The call waits for the end of the worker's task.
-    pub(crate) fn register(&self, worker: &str) -> oneshot::Receiver<WorkerEnd> {
+    /// The call of `caller` waits for the end of the task of its worker `name`.
+    pub(crate) fn register(
+        &self,
+        caller: &str,
+        worker: &str,
+        name: &str,
+    ) -> oneshot::Receiver<WorkerEnd> {
         let (sender, receiver) = oneshot::channel();
-        self.map().insert(worker.to_string(), sender);
+        let wait = AwaitedWorker {
+            caller: caller.to_string(),
+            worker: worker.to_string(),
+            name: name.to_string(),
+            since_ms: crate::session::unix_epoch_ms(),
+        };
+        self.map()
+            .insert(worker.to_string(), Waiter { wait, sender });
         receiver
+    }
+
+    /// Every worker a call still waits for.
+    pub(crate) fn awaited(&self) -> Vec<AwaitedWorker> {
+        self.map()
+            .values()
+            .map(|waiter| waiter.wait.clone())
+            .collect()
     }
 
     /// The call stops waiting: a later end of the worker goes to the event path. Returns the end
@@ -56,10 +83,10 @@ impl AgentRunWaiters {
 
     /// Hands the end to the call waiting on the worker; false when nobody waits any more.
     pub(crate) async fn claim(&self, worker: &str, end: WorkerEnd) -> bool {
-        let sender = self.map().remove(worker);
+        let waiter = self.map().remove(worker);
         #[cfg(test)]
         let held = self.1.hold_claim().await;
-        let sent = sender.is_some_and(|sender| sender.send(end).is_ok());
+        let sent = waiter.is_some_and(|waiter| waiter.sender.send(end).is_ok());
         #[cfg(test)]
         if let Some(sent_signal) = held {
             let _ = sent_signal.send(());

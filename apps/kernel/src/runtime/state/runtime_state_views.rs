@@ -245,6 +245,10 @@ impl KernelRuntimeState {
             ),
             &crate::runtime::projection::SourceLabels::of_session(session),
         );
+        crate::runtime::projection::annotate_worker_waits(
+            &mut activity,
+            &self.owned.agent_run_waiters.awaited(),
+        );
         crate::runtime::projection::annotate_cards(
             &mut activity,
             session,

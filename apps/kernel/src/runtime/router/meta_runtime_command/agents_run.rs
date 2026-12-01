@@ -208,7 +208,9 @@ impl CommandRouter {
         // Registered before the brief is sent, so a worker that answers at once is not missed.
         let waited = WaitedWorker {
             name: worker.name.clone(),
-            end: self.runtime_state.wait_for_worker(&agent),
+            end: self
+                .runtime_state
+                .wait_for_worker(caller.id(), &agent, &worker.name),
             agent,
             taken: None,
             state: self.runtime_state.clone(),

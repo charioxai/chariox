@@ -56,11 +56,14 @@ impl KernelRuntimeState {
         }
     }
 
+    /// `caller`'s call waits for the end of its worker `name`, the agent `worker`.
     pub(crate) fn wait_for_worker(
         &self,
+        caller: &str,
         worker: &str,
+        name: &str,
     ) -> tokio::sync::oneshot::Receiver<WorkerEnd> {
-        self.owned.agent_run_waiters.register(worker)
+        self.owned.agent_run_waiters.register(caller, worker, name)
     }
 
     /// A worker's end that no call took to its caller: the caller hears of it as of any child's

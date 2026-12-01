@@ -371,6 +371,57 @@ pub(crate) fn annotate_cards(
     }
 }
 
+/// A worker a blocked `chariox.agents.run` call waits for: `caller` is the agent whose turn made the
+/// call, `name` the worker's name in it, `since_ms` when the call started waiting on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AwaitedWorker {
+    pub caller: String,
+    pub worker: String,
+    pub name: String,
+    pub since_ms: u64,
+}
+
+/// Names the workers each agent's blocked `chariox.agents.run` call waits for. The agent's turn is
+/// running, but on its workers, not on its provider or the call: each one still running is listed
+/// until its end reaches the call, and the oldest of all a wait names is `waiting_on`.
+pub(crate) fn annotate_worker_waits(
+    activity: &mut BTreeMap<String, AgentRuntimeActivity>,
+    awaited: &[AwaitedWorker],
+) {
+    for wait in awaited {
+        let Some(activity) = activity.get_mut(&wait.caller) else {
+            continue;
+        };
+        let label = format!("sub-agent {}", wait.name);
+        activity.liveness.waiting_events.push(AgentWaitEvent {
+            id: wait.worker.clone(),
+            kind: AgentWaitKind::Source,
+            label: label.clone(),
+            since_ms: wait.since_ms,
+            due_at_ms: None,
+            task_id: String::new(),
+            wait_started_at_ms: wait.since_ms,
+            cancel_wake_id: None,
+        });
+        activity
+            .liveness
+            .waiting_events
+            .sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
+        if activity.liveness.waiting_on.as_ref().is_none_or(|on| {
+            matches!(on.kind, AgentWaitKind::Provider | AgentWaitKind::Tool)
+                || wait.since_ms < on.since_ms
+        }) {
+            activity.liveness.waiting_on = Some(AgentWaitingOn {
+                kind: AgentWaitKind::Source,
+                detail: label,
+                resource: None,
+                since_ms: wait.since_ms,
+                due_at_ms: None,
+            });
+        }
+    }
+}
+
 /// The live wakes of an agent whose task is no longer waiting (it settled, or has a turn running): a
 /// process, job, terminal or timer that outlives its turn. They are what the agent waits on while it
 /// shows idle.
