@@ -3,19 +3,27 @@ use super::{InteractionRequest, InteractionSurface};
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
 
 impl InteractionRequest {
-    /// `requester`: who asks when it is not the person themself.
+    /// `requester`: who asks when it is not the person themself. `durable_work`: the Room carries
+    /// the agent's work across waits; without it sudo covers the first turn only
+    /// (docs/KERNEL_SUDO.md). Scope and lifetime come first so a short terminal shows them.
     pub(in crate::runtime::state) fn sudo_task_approval(
         id: &str,
         requester: Option<&str>,
         (agent, session, request): (&str, &str, &str),
+        durable_work: bool,
         timeout_sec: u64,
     ) -> Self {
         let title = requester.map_or_else(
             || "Run one request with sudo".to_owned(),
             |name| format!("{name} wants to run one request with sudo"),
         );
+        let lifetime = if durable_work {
+            "this request and its continuations after waits, until the work ends"
+        } else {
+            "this request's first turn only, until that turn ends"
+        };
         let message = format!(
-            "Agent: {agent}\nSession: {session}\nRequest: {request}\n\nSudo allows critical approvals across this kernel for this request and its continuations after waits, until the work ends, the window expires or the owner revokes it. Unrelated prompts stay outside it."
+            "Sudo allows critical approvals across this kernel for {lifetime}, the window expires or the owner revokes it. Unrelated prompts stay outside it.\n\nAgent: {agent}\nSession: {session}\nRequest: {request}"
         );
         Self(
             InteractionSurface::named("sudo_task_approval"),

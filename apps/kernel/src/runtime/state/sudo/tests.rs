@@ -1441,6 +1441,44 @@ async fn external_sudo_submit_prompt_accepts_tab_separator() {
         .await;
 }
 
+/// Before approval the card states, first, what sudo covers and until when, as this Room grants
+/// it: with room agent tools the work keeps sudo across its waits; without, only its first turn.
+#[tokio::test]
+async fn the_sudo_card_states_scope_and_lifetime_for_each_room_configuration() {
+    for (room_tools, lifetime) in [
+        (
+            false,
+            "for this request's first turn only, until that turn ends,",
+        ),
+        (
+            true,
+            "for this request and its continuations after waits, until the work ends,",
+        ),
+    ] {
+        let f = fixture_with_options(None, room_tools);
+        let grant_id = f.state.insert_access_grant_for_test(&f.request.session_id);
+        let request = external_request(&f);
+        let state = f.state.clone();
+        let task = tokio::spawn(async move { state.request_kernel_sudo(&grant_id, request).await });
+        let prompt = popup(&f.state).await;
+        assert!(
+            prompt.title.ends_with("run one request with sudo"),
+            "{}",
+            prompt.title
+        );
+        let (scope, request) = prompt.message.split_once("\n\n").unwrap();
+        assert!(
+            scope.starts_with("Sudo allows critical approvals across this kernel ")
+                && scope.contains(lifetime)
+                && scope.contains("the window expires or the owner revokes it")
+                && scope.ends_with("Unrelated prompts stay outside it."),
+            "room tools {room_tools}: {scope}"
+        );
+        assert!(request.starts_with("Agent: "), "{request}");
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn external_sudo_popup_names_os_requester_target_session_and_full_prompt() {
     let f = fixture();
@@ -1493,13 +1531,6 @@ async fn external_sudo_popup_names_os_requester_target_session_and_full_prompt()
         "{}",
         prompt.title
     );
-    for said in [
-        "this request and its continuations",
-        "the window expires",
-        "Unrelated prompts",
-    ] {
-        assert!(prompt.message.contains(said), "{said}: {}", prompt.message);
-    }
     assert!(f.state.passkey_prompts_for("guest").is_empty());
     let mut answer = RespondToInteractionRequest {
         session_id: prompt.session_id.clone(),

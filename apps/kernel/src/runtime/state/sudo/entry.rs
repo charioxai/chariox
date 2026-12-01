@@ -327,6 +327,7 @@ impl KernelRuntimeState {
                     &presentation.session_name,
                     &request_text,
                 ),
+                self.owned.config_projection.snapshot().room_agent_tools,
                 seconds,
             );
         let mut interaction = interaction.with_sudo_request(presentation);
