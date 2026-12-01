@@ -181,11 +181,19 @@ pub(super) fn read_in_turn(
     if !asks_reply {
         return Ok(());
     }
-    let receiver = live_tasks(tx, room, agent)?.into_iter().rfind(|task| {
-        task.state == ExecutionState::Working
-            && reader
-                .is_none_or(|reader| task.task_id == reader.task && task.prompt_id == reader.prompt)
-    });
+    // A validated reader names its task, which may have blocked during the turn still reading.
+    let receiver = live_tasks(tx, room, agent)?
+        .into_iter()
+        .rfind(|task| match reader {
+            Some(reader) => {
+                matches!(
+                    task.state,
+                    ExecutionState::Working | ExecutionState::Blocked
+                ) && task.task_id == reader.task
+                    && task.prompt_id == reader.prompt
+            }
+            None => task.state == ExecutionState::Working,
+        });
     if let Some(task) = receiver {
         // The latest read of a still pending request names the turn whose end settles it.
         tx.execute(
