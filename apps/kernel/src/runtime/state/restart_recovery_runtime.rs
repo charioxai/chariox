@@ -904,6 +904,15 @@ impl KernelRuntimeState {
                     continue;
                 }
                 if prompt.status() == crate::session::PromptStatus::Cancelling {
+                    if let Err(error) = self.withdraw_catalog_continuation_of_cancelled_loader(
+                        session.id(),
+                        agent_id,
+                        &prompt,
+                    ) {
+                        summary.failed_reconciliations += 1;
+                        log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
+                        continue;
+                    }
                     match self
                         .finalize_cancelled_local_prompt_after_restart(
                             session.id(),

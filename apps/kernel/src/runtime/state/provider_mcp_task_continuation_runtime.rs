@@ -144,6 +144,37 @@ impl KernelRuntimeState {
             .await
     }
 
+    /// The kernel stopped while the loader prompt of a task bound to its continuation was being
+    /// cancelled. The cancellation ends the task with it, as it would have without the stop, so no
+    /// later recovery takes the cancelled request up again.
+    pub(super) fn withdraw_catalog_continuation_of_cancelled_loader(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let Some(task) = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?
+            .into_iter()
+            .find(|task| {
+                matches!(OwedCatalogContinuation::of(task),
+                    Some(OwedCatalogContinuation::Bound(source)) if source == prompt.id())
+            })
+        else {
+            return Ok(());
+        };
+        self.owned.durable_state_store.agent_lifecycle(
+            task.noted_cancel_initiator().cancel_task(
+                task.task_id,
+                task.owner_user_id,
+                task.revision,
+            ),
+        )?;
+        Ok(())
+    }
+
     /// Restart recovery retired the loader prompt of a task bound to its continuation. The
     /// continuation, which waited for that prompt to leave, goes on now.
     pub(super) async fn continue_catalog_task_of_retired_loader(

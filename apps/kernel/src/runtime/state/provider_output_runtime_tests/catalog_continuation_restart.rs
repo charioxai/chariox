@@ -26,6 +26,9 @@ enum StoppedAt {
     /// As `RetirementAdmitted`, and the loader prompt was written `Cancelling`; the kernel
     /// stopped before it removed the prompt.
     RetirementCancelling,
+    /// The owner cancelled the bound loader turn (its prompt is `Cancelling`) and the kernel
+    /// stopped before the cancellation ended.
+    OwnerCancelling,
 }
 
 /// The agent loads the kernel browser through its runtime tool in a running turn, which ends
@@ -208,7 +211,10 @@ async fn stop_after_the_loader_call(
             assert_eq!(admitted.prompt_id, continuation, "{admitted:?}");
             assert_eq!(admitted.pending_prompt_id, None, "{admitted:?}");
         }
-        if stopped_at == StoppedAt::RetirementCancelling {
+        if matches!(
+            stopped_at,
+            StoppedAt::RetirementCancelling | StoppedAt::OwnerCancelling
+        ) {
             // The first write of a cancellation: the prompt is marked `Cancelling`, durably.
             let session = runtime.owned.session_store.get_session(session_id).unwrap();
             runtime
@@ -1041,6 +1047,52 @@ async fn row664_a_second_restart_before_the_queue_moved_still_gets_the_continuat
         .count();
     assert_eq!(copies, 1, "one continuation");
     assert_the_task_goes_on_under_the_continuation(&runtime, &turn);
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// The owner cancelled the loader turn after it was bound to its continuation; the kernel stopped
+/// before the cancellation ended. Recovery ends it as the owner asked: no continuation runs.
+#[tokio::test]
+async fn row664_an_owner_cancellation_of_a_bound_loader_turn_stays_a_cancellation() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn =
+        loader_turn_before_a_restart("row664-owner-cancel", &config, StoppedAt::OwnerCancelling)
+            .await;
+    let (router, _token) = restarted_kernel(&config, &turn).await;
+    let runtime = router.runtime_state();
+    let summary = runtime.recover_durable_runtime_after_restart().await;
+    assert_eq!(summary.cancelled_local_prompts_finalized, 1, "{summary:?}");
+    assert_eq!(summary.handed_off_local_prompts_ended, 0, "{summary:?}");
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(
+        session
+            .active_prompt_for_agent(&turn.agent_id)
+            .is_none_or(|prompt| prompt.id() != continuation_id)
+            && !session
+                .queued_prompts_for_agent(&turn.agent_id)
+                .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id)),
+        "a cancelled request does not continue"
+    );
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&turn.session_id), Some(&turn.agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id == turn.prompt_id)
+        .expect("the loader turn's task");
+    assert_ne!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Working,
+        "{task:?}"
+    );
     runtime.shutdown_cleanup().await.unwrap();
 }
 
