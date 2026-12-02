@@ -311,6 +311,26 @@ impl Run {
         })
     }
 
+    /// Ends the run a record at `path` names, which this kernel life or an
+    /// earlier one started, and whether nothing runs there any more. A run
+    /// this kernel cannot take is not ended here: it counts as ended only once
+    /// it is empty, so whoever keeps the record waits for it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn end_recorded(path: &std::path::Path) -> bool {
+        let taken = Self::adopt(path).or_else(|| {
+            Some(Self {
+                cgroup: Arc::new(cgroup::Domain::adopt_earlier_life(
+                    &pool::Pool::shared().budget().ok()?,
+                    path,
+                )?),
+            })
+        });
+        match taken {
+            Some(run) => run.end(),
+            None => !cgroup::populated(path),
+        }
+    }
+
     /// The run `pid` runs in, when it is one of this kernel's.
     #[cfg(target_os = "linux")]
     pub(crate) fn of_process(pid: u32) -> Option<Self> {
@@ -360,6 +380,74 @@ impl Run {
         self.group.end();
         #[cfg(not(target_os = "linux"))]
         true
+    }
+}
+
+/// A command in a run as another kernel left it at
+/// `<root>/runs/unit-*/process-*`, beside this kernel's own cgroup in the one
+/// both were started in: `chariox-<pid>` is an earlier life of this kernel
+/// (a restart), any other name a cgroup that is not this kernel's.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct OtherKernelRun {
+    root: std::path::PathBuf,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) child: std::process::Child,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl OtherKernelRun {
+    pub(crate) fn spawn(root: &str, mut command: std::process::Command) -> Self {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let root = crate::runtime::containment::root()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(root);
+        let path = root
+            .join("runs")
+            .join(format!("unit-{:x}", rand::random::<u64>()))
+            .join(format!("process-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&path).unwrap();
+        let procs = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path.join("cgroup.procs"))
+            .unwrap();
+        let fd = procs.as_raw_fd();
+        // SAFETY: one write on a descriptor this function keeps open through the spawn.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+        };
+        let child = command.spawn().unwrap();
+        Self { root, path, child }
+    }
+
+    /// Whether a process of the run still runs.
+    pub(crate) fn populated(&self) -> bool {
+        cgroup::populated(&self.path)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for OtherKernelRun {
+    fn drop(&mut self) {
+        // Only this test's own cgroup and child.
+        let _ = std::fs::write(self.path.join("cgroup.kill"), "1");
+        let _ = self.child.wait();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while self.populated() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let unit = self.path.parent().unwrap().to_path_buf();
+        for directory in [&self.path, &unit, &self.root.join("runs"), &self.root] {
+            let _ = std::fs::remove_dir(directory);
+        }
     }
 }
 

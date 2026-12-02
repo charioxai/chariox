@@ -250,6 +250,43 @@ fn an_earlier_lifes_watcher_run_ends_by_its_recorded_path() {
     assert!(!record.exists(), "the record of an ended run stayed");
 }
 
+/// A recorded run in a cgroup this kernel cannot take is not ended by the
+/// record: the record stays, and the watcher does not run again, until
+/// nothing runs there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_recorded_run_this_kernel_cannot_take_keeps_its_record_until_it_is_empty() {
+    let mut command = std::process::Command::new("sleep");
+    command
+        .arg("305")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut foreign = crate::runtime::process_resources::OtherKernelRun::spawn(
+        &format!("elsewhere-{:x}", rand::random::<u64>()),
+        command,
+    );
+    let dir = crate::test_support::TestTempDir::new("watcher-foreign-run");
+    let record = dir.path().join("watcher.run");
+    std::fs::write(&record, foreign.path.as_os_str().as_encoded_bytes()).unwrap();
+    let ended_while_running = super::run::end_run_left_by_an_earlier_life(&record);
+    let kept = record.exists();
+    // Only this test's own child.
+    foreign.child.kill().unwrap();
+    foreign.child.wait().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while foreign.populated() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !ended_while_running,
+        "a run that still runs was taken for ended"
+    );
+    assert!(kept, "the record of a run that still runs was dropped");
+    assert!(super::run::end_run_left_by_an_earlier_life(&record));
+    assert!(!record.exists(), "the record of an ended run stayed");
+}
+
 /// A later kernel life ends what an earlier one left only by the run's
 /// record, so a script whose run cannot be recorded never starts.
 #[cfg(target_os = "linux")]
