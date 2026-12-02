@@ -112,13 +112,14 @@ impl Live {
             return false;
         };
         // Every form of the Room list (the plain list, its pages and its first inventory)
-        // shows the owner's other Rooms.
+        // shows the owner's other Rooms; a recall that names no Room searches their history.
         if request_session_scope(request) == Some(SessionMembershipScope::AllSessions)
             || matches!(
                 request,
                 LocalDaemonRequest::ListRoomListSessions(_)
                     | LocalDaemonRequest::GetRoomListSnapshot(_)
             )
+            || crate::runtime::history_executor::recall_across_rooms(request)
         {
             return true;
         }

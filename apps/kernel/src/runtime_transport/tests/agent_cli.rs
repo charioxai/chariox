@@ -482,6 +482,33 @@ async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_ru
                 "room agent tools {room_agent_tools}: the Room list as {listing}: {listed}"
             );
         }
+        // A recall that names no Room searches every Room's history; one in its Room is its own.
+        for recall in [
+            serde_json::json!({"QueryRecall": {}}),
+            serde_json::json!({"SearchRecall": {"query": "deploy"}}),
+            serde_json::json!({"SemanticSearchRecall": {"query": "deploy"}}),
+        ] {
+            let recalled = request(
+                &mut socket,
+                serde_json::json!({"type": "request", "request": recall}),
+            )
+            .await;
+            assert_eq!(
+                recalled["error"]["code"], "kernel_access_denied",
+                "room agent tools {room_agent_tools}: recall without a Room as {recall}: {recalled}"
+            );
+        }
+        let own_recall = request(
+            &mut socket,
+            serde_json::json!({"type": "request", "request": {
+                "QueryRecall": {"session_id": room.session_id},
+            }}),
+        )
+        .await;
+        assert!(
+            own_recall["error"].is_null(),
+            "room agent tools {room_agent_tools}: recall in its own Room: {own_recall}"
+        );
 
         let mut forged = credential.clone();
         forged.push('x');
