@@ -1,6 +1,6 @@
 {
   "claude_tools_listed": 140,
-  "claude_tools_list_json_bytes": 122423,
+  "claude_tools_list_json_bytes": 122538,
   "claude_core_tools": 4,
   "claude_core_json_bytes": 3748,
   "claude_server_instructions_bytes": 368,
@@ -10,7 +10,7 @@
   "claude_worker_runtime_note_bytes": 702,
   "hidden_runtime_note_bytes": 5341,
   "codex_tools_listed": 139,
-  "codex_tools_list_json_bytes": 122036,
+  "codex_tools_list_json_bytes": 122151,
   "opencode_tools_listed": 4,
   "opencode_tools_list_json_bytes": 3618,
   "opencode_worker_tools_listed": 4,
