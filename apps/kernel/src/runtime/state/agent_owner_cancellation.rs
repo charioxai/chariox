@@ -162,9 +162,40 @@ impl KernelRuntimeState {
     ) {
         let stopped = if wake.kind == "process" {
             self.cancel_agent_watched_process(&wake.id).await.map(drop)
+        } else if wake.kind == super::adopted_process_wake::KIND {
+            if let Some(driver) = self.adopted_process_wake_driver.as_ref() {
+                driver.stop_command(wake);
+            }
+            Ok(())
         } else if wake.kind == "timer" {
             // The ledger owns the clock; settling the wake stopped it.
             Ok(())
+        } else if wake.kind == super::terminal_wake::KIND {
+            let stopped = self
+                .owned
+                .agent_wakes
+                .drivers
+                .get(&wake.kind)
+                .and_then(|driver| driver.cancel(wake))
+                .map(drop);
+            // The person's cancel stops the command the terminal runs, as a person's Ctrl-C does.
+            if let Ok(detail) = serde_json::from_value::<super::terminal_wake::TerminalWakeDetail>(
+                wake.detail.clone(),
+            ) {
+                if detail.host_agent.is_none() {
+                    let _ = self
+                        .owned
+                        .room_terminals
+                        .input(
+                            wake.room_id.as_str(),
+                            &detail.terminal_id,
+                            &crate::room_terminal::TerminalActor::User,
+                            b"\x03",
+                        )
+                        .await;
+                }
+            }
+            stopped
         } else {
             self.owned
                 .agent_wakes
@@ -177,6 +208,63 @@ impl KernelRuntimeState {
             tracing::warn!(%error, wake = %wake.id, "cancelled wait source not stopped");
         }
         self.close_cards_following(wake);
+        self.tell_agent_wait_cancelled(wake).await;
+    }
+
+    /// Row 868: the agent learns at its next turn that the person ended its wait, and what of it
+    /// still runs is its to stop. A declared wait's commands that the kernel adopted at the end of
+    /// the same turn are stopped with it.
+    async fn tell_agent_wait_cancelled(
+        &self,
+        wake: &crate::durable_state::agent_lifecycle::AgentWake,
+    ) {
+        let declared = super::turn_start_waits::is_declared(wake);
+        if declared {
+            let adopted = self
+                .owned
+                .durable_state_store
+                .agent_wakes(Some(&wake.room_id), Some(&wake.agent_id))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|other| {
+                    other.task_id == wake.task_id
+                        && other.kind == super::adopted_process_wake::KIND
+                        && matches!(other.state.as_str(), "starting" | "running")
+                });
+            for other in adopted {
+                if let Ok(crate::durable_state::agent_lifecycle::Outcome::Wakes(stopped)) =
+                    self.owned.durable_state_store.agent_lifecycle(
+                        crate::durable_state::agent_lifecycle::Operation::SettleSupersededWake {
+                            id: other.id.clone(),
+                        },
+                    )
+                {
+                    if let (Some(driver), Some(stopped)) =
+                        (self.adopted_process_wake_driver.as_ref(), stopped.first())
+                    {
+                        driver.stop_command(stopped);
+                    }
+                }
+            }
+        }
+        let what = match wake.kind.as_str() {
+            "process" | "terminal" | super::adopted_process_wake::KIND => {
+                "and the kernel stopped the command; do not start it again unless asked"
+            }
+            _ if declared => "; if work you started for it still runs, stop it",
+            _ => "",
+        };
+        self.owned.record_notice_for_agent(
+            &wake.room_id,
+            None,
+            Some(&wake.agent_id),
+            self.owned
+                .attachment_store
+                .list_session_attachment_ids(&wake.room_id),
+            format!("The person cancelled your wait on `{}` {what}", wake.label)
+                .trim_end()
+                .replace(" ;", ";"),
+        );
     }
 }
 

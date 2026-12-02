@@ -37,6 +37,31 @@ pub struct AgentLiveness {
     /// may not see. Never sent: a client reads them as the waits that name them.
     #[serde(skip)]
     pub(crate) child_waits: Vec<ChildWait>,
+    /// Row 868: what the person's Stop of this agent ends besides its turn, oldest first: its
+    /// sub-agents, watched and adopted commands, terminals, jobs, timers and declared waits.
+    /// Every client confirms a Stop with this list; empty means Stop ends nothing else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_ends: Vec<AgentStopTarget>,
+}
+
+/// One thing a Stop of the agent ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStopTarget {
+    pub kind: AgentStopTargetKind,
+    /// How the person knows it: the sub-agent's name, the command, the wait's label.
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStopTargetKind {
+    SubAgent,
+    Command,
+    Terminal,
+    Job,
+    Timer,
+    Declared,
+    Source,
 }
 
 /// The longest wait label a list row carries.
@@ -247,6 +272,9 @@ pub enum AgentWaitKind {
     /// A background command the agent yielded on.
     BackgroundCommand,
     Timer,
+    /// Something the agent said it waits for that the kernel cannot see (`detail`), expected by
+    /// `due_at_ms`; it ends when the agent's next turn starts.
+    Declared,
     /// Another source the agent yielded on.
     Source,
     /// Its command was stopped while growing into a full pool or disk.
@@ -367,7 +395,61 @@ pub(crate) fn annotate_waits(
         events.sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
         activity.liveness.waiting_events = events;
         activity.liveness.child_waits = child_waits;
+        activity.liveness.stop_ends = stop_ends(agent_id, yielded, labels);
     }
+}
+
+/// What a Stop of `agent_id` ends: the open delegates of its tasks (Stop cancels them with their
+/// task) and every live wake of the agent, in the order they began.
+fn stop_ends(
+    agent_id: &str,
+    yielded: &YieldedSources,
+    labels: &SourceLabels,
+) -> Vec<AgentStopTarget> {
+    let mut ends: Vec<(u64, AgentStopTarget)> = Vec::new();
+    for task in yielded
+        .tasks
+        .iter()
+        .filter(|task| task.agent_id == agent_id)
+    {
+        for obligation in task
+            .obligations
+            .iter()
+            .filter(|o| o.kind == "delegate" && o.needs_live_source())
+        {
+            let Some(child) = obligation.resource_id.as_deref() else {
+                continue;
+            };
+            ends.push((
+                task.last_progress_at_ms,
+                AgentStopTarget {
+                    kind: AgentStopTargetKind::SubAgent,
+                    label: labels.of(child),
+                },
+            ));
+        }
+    }
+    for wake in yielded.wakes.iter().filter(|wake| {
+        wake.agent_id == agent_id
+            && matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
+    }) {
+        let kind = match wake.kind.as_str() {
+            "process" | "adopted_process" => AgentStopTargetKind::Command,
+            "terminal" => AgentStopTargetKind::Terminal,
+            "job" => AgentStopTargetKind::Job,
+            "timer" if wake.detail["declared"] == true => AgentStopTargetKind::Declared,
+            "timer" => AgentStopTargetKind::Timer,
+            _ => AgentStopTargetKind::Source,
+        };
+        let label = if wake.label.is_empty() {
+            wake.command.join(" ")
+        } else {
+            wake.label.clone()
+        };
+        ends.push((wake.created_at_ms, AgentStopTarget { kind, label }));
+    }
+    ends.sort_by_key(|(since, _)| *since);
+    ends.into_iter().map(|(_, end)| end).collect()
 }
 
 /// Names the decision cards each agent's turn is held on, by the title the card shows and never
@@ -504,8 +586,9 @@ fn detached_wakes<'a>(
 
 fn wake_wait_kind(wake: &AgentWake) -> (AgentWaitKind, &'static str) {
     match wake.kind.as_str() {
-        "process" => (AgentWaitKind::BackgroundCommand, "command"),
+        "process" | "adopted_process" => (AgentWaitKind::BackgroundCommand, "command"),
         "terminal" => (AgentWaitKind::BackgroundCommand, "terminal"),
+        "timer" if wake.detail["declared"] == true => (AgentWaitKind::Declared, "wait"),
         "timer" => (AgentWaitKind::Timer, "timer"),
         _ => (AgentWaitKind::Source, "event"),
     }
@@ -738,11 +821,7 @@ fn yielded_wait(agent_id: &str, yielded: &YieldedSources) -> Option<AgentWaiting
         .filter(|wake| matches!(wake.state.as_str(), "scheduled" | "starting" | "running"))
         .collect::<Vec<_>>();
     let wake_waits = live_wakes.iter().map(|wake| AgentWaitingOn {
-        kind: match wake.kind.as_str() {
-            "process" | "terminal" => AgentWaitKind::BackgroundCommand,
-            "timer" => AgentWaitKind::Timer,
-            _ => AgentWaitKind::Source,
-        },
+        kind: wake_wait_kind(wake).0,
         detail: if wake.command.is_empty() {
             wake.label.clone()
         } else {
@@ -810,12 +889,7 @@ fn yielded_events(
             .filter(|wake| matches!(wake.state.as_str(), "scheduled" | "starting" | "running"))
             .collect::<Vec<_>>();
         for wake in &live_wakes {
-            let (kind, noun) = match wake.kind.as_str() {
-                "process" => (AgentWaitKind::BackgroundCommand, "command"),
-                "terminal" => (AgentWaitKind::BackgroundCommand, "terminal"),
-                "timer" => (AgentWaitKind::Timer, "timer"),
-                _ => (AgentWaitKind::Source, "event"),
-            };
+            let (kind, noun) = wake_wait_kind(wake);
             let text = if wake.label.is_empty() {
                 wake.command.join(" ")
             } else {
@@ -1245,6 +1319,55 @@ mod tests {
         let mut other = BTreeMap::from([("c".to_string(), idle_activity())]);
         annotate_waits(&mut other, &[], &sources, &SourceLabels::default());
         assert!(other["c"].liveness.waiting_on.is_none());
+    }
+
+    // Row 868: the kernel's one list of what a Stop ends: open delegates and every live wake of
+    // the agent, declared waits and adopted commands included, oldest first; nothing ended.
+    #[test]
+    fn stop_ends_lists_every_live_thing_the_agents_stop_ends() {
+        let mut activity = BTreeMap::from([("a".to_string(), idle_activity())]);
+        let mut delegating = task("a", "t1", "done");
+        delegating.last_progress_at_ms = 500;
+        delegating.obligations = vec![serde_json::from_value(serde_json::json!({
+            "id": "o1", "kind": "delegate", "resource_id": "child-1",
+            "status": "open", "dispatch_state": "admitted"
+        }))
+        .unwrap()];
+        let mut declared = wake("a", "t1", "timer", "scheduled", 3_000);
+        declared.label = "review from Bob".into();
+        declared.detail = serde_json::json!({"declared": true});
+        let mut adopted = wake("a", "t1", "adopted_process", "running", 2_000);
+        adopted.label = "cargo test".into();
+        annotate_waits(
+            &mut activity,
+            &[],
+            &YieldedSources {
+                tasks: vec![delegating],
+                wakes: vec![
+                    declared,
+                    adopted,
+                    wake("a", "t1", "terminal", "running", 4_000),
+                    wake("a", "t1", "process", "exited", 1_000),
+                ],
+                registrations: Vec::new(),
+            },
+            &SourceLabels::from_pairs([("child-1", "sub-agent builder")]),
+        );
+        let ends: Vec<_> = activity["a"]
+            .liveness
+            .stop_ends
+            .iter()
+            .map(|end| (end.kind, end.label.as_str()))
+            .collect();
+        assert_eq!(
+            ends,
+            vec![
+                (AgentStopTargetKind::SubAgent, "sub-agent builder"),
+                (AgentStopTargetKind::Command, "cargo test"),
+                (AgentStopTargetKind::Declared, "review from Bob"),
+                (AgentStopTargetKind::Terminal, "build"),
+            ]
+        );
     }
 
     // W2: a timer wait says when it is due.

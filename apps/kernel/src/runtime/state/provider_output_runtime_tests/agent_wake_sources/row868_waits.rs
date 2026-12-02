@@ -1,0 +1,274 @@
+//! Row 868: the kernel tracks an agent's long work whichever way the agent chose to wait.
+//! Path 2: the agent hands over the PID of a command its shell started; path 3: it declares a
+//! wait the kernel cannot see; path 4: the turn-end net finds a command still below the
+//! provider's shell tool. The person's cancel stops the command, and a provider that wakes the
+//! agent itself is never doubled by the kernel's wake.
+//!
+//! RED on main: every cell (no `pid` hand-over, no declared wait, the net skipped commands below
+//! the provider, an adopted command's end carried no exit code and a cancel never stopped it).
+use super::super::child_finished::{team_with, Team};
+#[cfg(target_os = "linux")]
+use crate::durable_state::agent_lifecycle::AgentWake;
+#[cfg(target_os = "linux")]
+use crate::runtime::state::adopted_process_wake::{self as adopted, Adoption};
+
+#[cfg(target_os = "linux")]
+fn wakes(team: &Team) -> Vec<AgentWake> {
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_wakes(Some(&team.room), Some(&team.child))
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn run(team: &Team) -> crate::provider::RuntimeProviderRun {
+    team.runtime
+        .owned
+        .provider_store
+        .get_run(&team.child_run)
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+/// A command of the agent's run, still the test's child so its zombie keeps its exit status.
+fn command_of_run(team: &Team, script: &str) -> std::process::Child {
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .env("CHARIOX_PROVIDER_RUN_ID", &team.child_run)
+        .envs(
+            crate::provider::process_owner::current_marker()
+                .map(|owner| (crate::provider::process_owner::OWNER_ENV, owner)),
+        )
+        .spawn()
+        .expect("sh starts")
+}
+
+#[cfg(target_os = "linux")]
+async fn until_ended(team: &Team, wake: &str) -> AgentWake {
+    let store = &team.runtime.owned.durable_state_store;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let current = store.agent_wake(wake).unwrap().unwrap();
+        if !matches!(current.state.as_str(), "scheduled" | "starting" | "running")
+            || std::time::Instant::now() > deadline
+        {
+            return current;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ended_payload(team: &Team, wake: &str) -> serde_json::Value {
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.source_id == wake)
+        .map(|event| event.payload)
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_2_a_handed_over_pid_shows_waiting_and_wakes_with_its_exit_code() {
+    let team = team_with("row868-handover", None, false).await;
+    let mut command = command_of_run(&team, "sleep 1; exit 4");
+    let answer = team
+        .runtime
+        .adopt_handed_over_process(
+            &team.task,
+            &run(&team),
+            command.id(),
+            "the test suite".into(),
+        )
+        .expect("the agent's own command is accepted");
+    let wake = answer["wake_id"].as_str().unwrap().to_string();
+    let armed = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_wake(&wake)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        armed.label, "the test suite",
+        "path 2: the wait shows its description"
+    );
+    assert!(
+        matches!(armed.state.as_str(), "starting" | "running"),
+        "path 2: the agent is waiting on it: {armed:?}"
+    );
+    let detail = adopted::AdoptedProcessDriver::detail(&armed).unwrap();
+    assert_eq!(detail.adoption, Adoption::HandedOver);
+
+    let ended = until_ended(&team, &wake).await;
+    assert!(
+        !matches!(ended.state.as_str(), "starting" | "running"),
+        "path 2: the command's end ends the wait: {ended:?}"
+    );
+    assert_eq!(
+        ended.exit_code,
+        Some(4),
+        "path 2: the wake records the exit code"
+    );
+    let payload = ended_payload(&team, &wake);
+    assert_eq!(
+        payload.to_string().contains("\"exit_code\":4"),
+        true,
+        "path 2: the agent is woken with the exit code: {payload}"
+    );
+    let _ = command.wait();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_2_a_pid_outside_the_agents_tree_is_refused_with_what_to_do() {
+    let team = team_with("row868-handover-refused", None, false).await;
+    let mut stranger = std::process::Command::new("sleep")
+        .arg("30")
+        .env_remove("CHARIOX_PROVIDER_RUN_ID")
+        .spawn()
+        .unwrap();
+    for pid in [1, stranger.id()] {
+        let error = team
+            .runtime
+            .adopt_handed_over_process(&team.task, &run(&team), pid, "x".into())
+            .expect_err("a PID that is not the agent's is refused");
+        assert!(
+            error.to_string().contains("echo $!"),
+            "the refusal says what to hand over instead: {error}"
+        );
+    }
+    assert!(
+        wakes(&team).is_empty(),
+        "nothing was armed: {:?}",
+        wakes(&team)
+    );
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_persons_cancel_stops_a_handed_over_command_and_tells_the_agent() {
+    let team = team_with("row868-cancel", None, false).await;
+    let mut command = command_of_run(&team, "sleep 60");
+    let answer = team
+        .runtime
+        .adopt_handed_over_process(&team.task, &run(&team), command.id(), "the build".into())
+        .unwrap();
+    let wake_id = answer["wake_id"].as_str().unwrap().to_string();
+    let wake = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_wake(&wake_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        team.runtime
+            .adopted_process_wake_driver
+            .as_ref()
+            .unwrap()
+            .stop_command(&wake),
+        "the command was running and is asked to stop"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = command.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(status.is_some(), "the person's cancel stopped the command");
+}
+
+#[tokio::test]
+async fn path_3_a_declared_wait_ends_when_the_next_turn_starts_and_holds_no_message() {
+    let team = team_with("row868-declared", None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let mut wake = crate::runtime::state::tool_dispatch::agent_wakes::new_wake(
+        &team.task,
+        "timer",
+        "review from Bob".into(),
+        now,
+    );
+    wake.state = "scheduled".into();
+    wake.next_due_ms = Some(now + 120_000);
+    wake.detail = serde_json::json!({"declared": true});
+    team.runtime
+        .owned
+        .arm_wake_source(&team.task, &wake)
+        .unwrap();
+
+    // The turn that declared it does not end it.
+    team.runtime
+        .end_waits_at_turn_start(&team.room, &team.child, Some(&team.task.prompt_id));
+    let store = &team.runtime.owned.durable_state_store;
+    assert_eq!(
+        store.agent_wake(&wake.id).unwrap().unwrap().state,
+        "scheduled"
+    );
+
+    // Any later turn does, without a wake of its own.
+    team.runtime
+        .end_waits_at_turn_start(&team.room, &team.child, Some("a-later-prompt"));
+    let ended = store.agent_wake(&wake.id).unwrap().unwrap();
+    assert_eq!(
+        ended.state, "cancelled",
+        "path 3: the next turn ended the wait"
+    );
+    assert!(
+        store
+            .agent_inbox(&team.room, &team.child, 0)
+            .unwrap()
+            .iter()
+            .filter(|event| event.source_id == wake.id)
+            .all(|event| event.state == "handled"),
+        "path 3: ending it starts no turn"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_4_a_command_below_the_providers_shell_is_adopted_and_its_servers_are_not() {
+    let team = team_with("row868-net", None, false).await;
+    // A stand-in provider: below it a Claude command shell (it sources the shell snapshot) and an
+    // MCP server of the provider's own.
+    let mut provider = command_of_run(
+        &team,
+        "sh -c 'sleep 60; :' /x/shell-snapshots/snapshot-bash-1.sh & sleep 60 & wait",
+    );
+    let provider_pid = provider.id();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let found = adopted::left_running(
+        &team.child_run,
+        crate::provider::process_owner::current_marker().as_deref(),
+        "claude",
+        &std::collections::BTreeSet::from([provider_pid]),
+        &Default::default(),
+    );
+    let below: Vec<_> = found
+        .iter()
+        .filter(|background| background.adoption == Adoption::BelowProvider)
+        .collect();
+    assert_eq!(
+        below.len(),
+        1,
+        "path 4: only the command shell is the agent's, the server is the provider's: {found:?}"
+    );
+    assert!(
+        below[0].provider_wakes,
+        "Claude wakes the agent for its own background tasks"
+    );
+    let _ = provider.kill();
+    let _ = provider.wait();
+}

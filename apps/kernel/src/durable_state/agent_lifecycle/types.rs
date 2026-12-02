@@ -1131,6 +1131,12 @@ pub(crate) enum Operation {
         prompt: Option<String>,
         pending: bool,
     },
+    /// Row 868: the kernel ends a wake whose purpose is gone (a declared wait once the agent's
+    /// next turn started; a command whose provider woke the agent for it itself). It settles like
+    /// the agent's own cancellation: its receipt is handled and nothing wakes.
+    SettleSupersededWake {
+        id: String,
+    },
     WakeAlerted {
         id: String,
         sequence: u64,

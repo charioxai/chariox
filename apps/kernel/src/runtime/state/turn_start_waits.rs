@@ -1,0 +1,67 @@
+//! Row 868: what the start of an agent's turn ends of its waits, whoever started the turn.
+//!
+//! - A declared wait (`chariox.events.timer` with `declare`) says the agent waits on something the
+//!   kernel cannot see. Any next turn means the agent is working again: the wait is over, and its
+//!   overdue check-in will not come.
+//! - A command below a provider that reports its own background tasks (Claude) is the provider's
+//!   to wake for. When the provider starts the agent's turn itself after such a command ended, the
+//!   kernel's wake for it is settled unseen, so the agent never gets a second turn for one end.
+use super::adopted_process_wake::{self as adopted, identity, AdoptedProcessDriver};
+use super::wake_driver::WakeDriver as _;
+use super::*;
+use crate::durable_state::agent_lifecycle::{AgentWake, Operation};
+
+/// A wait the agent declared on something the kernel cannot see.
+pub(super) fn is_declared(wake: &AgentWake) -> bool {
+    wake.kind == "timer" && wake.detail["declared"] == true
+}
+
+/// A command the provider reports itself that has ended.
+fn provider_reported_end(wake: &AgentWake) -> bool {
+    wake.kind == adopted::KIND
+        && AdoptedProcessDriver::detail(wake).is_ok_and(|detail| {
+            detail.provider_wakes && !identity::running(detail.pid, detail.start_ticks)
+        })
+}
+
+impl KernelRuntimeState {
+    /// A turn of `agent` started; `prompt` is the turn's own prompt when the kernel started it
+    /// (a wait that turn declares is its own), `None` when the provider started it itself.
+    pub(super) fn end_waits_at_turn_start(&self, room: &str, agent: &str, prompt: Option<&str>) {
+        let store = &self.owned.durable_state_store;
+        let Ok(wakes) = store.agent_wakes(Some(room), Some(agent)) else {
+            return;
+        };
+        let of_this_turn = |wake: &AgentWake| {
+            prompt.is_some_and(|prompt| {
+                store
+                    .agent_task(&wake.task_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|task| task.prompt_id == prompt)
+            })
+        };
+        let mut ended = false;
+        for wake in wakes.iter().filter(|wake| {
+            matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
+                && ((is_declared(wake) && !of_this_turn(wake))
+                    || (prompt.is_none() && provider_reported_end(wake)))
+        }) {
+            if wake.kind == adopted::KIND {
+                if let Some(driver) = self.adopted_process_wake_driver.as_ref() {
+                    let _ = driver.cancel(wake);
+                }
+            }
+            match store.agent_lifecycle(Operation::SettleSupersededWake {
+                id: wake.id.clone(),
+            }) {
+                Ok(_) => ended = true,
+                Err(error) => tracing::warn!(%error, wake = %wake.id,
+                    "row 868: a wait the new turn ended could not be settled"),
+            }
+        }
+        if ended {
+            self.refresh_wake_projection(room);
+        }
+    }
+}

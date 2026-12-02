@@ -25,7 +25,8 @@ pub(crate) use agent_liveness::{
     AwaitedWorker, SourceLabels, YieldedSources, STALLED_AFTER_MS,
 };
 pub use agent_liveness::{
-    AgentLiveness, AgentWaitEvent, AgentWaitKind, AgentWaitingOn, SilentAgentHealth,
+    AgentLiveness, AgentStopTarget, AgentStopTargetKind, AgentWaitEvent, AgentWaitKind,
+    AgentWaitingOn, SilentAgentHealth,
 };
 pub(crate) use agent_runtime_projection::{AgentRuntimeProjection, AgentRuntimeProjectionStore};
 pub(crate) use config_projection::{

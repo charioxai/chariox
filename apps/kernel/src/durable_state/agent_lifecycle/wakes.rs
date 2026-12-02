@@ -890,6 +890,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 }
                 wake.summary = crate::secret_redaction::redact_secrets(&summary).into_owned();
             }
+            // Row 868: a driver's command end carries its exit code, read on the wake like a
+            // watched process's.
+            if let Some(code) = payload["exit_code"]
+                .as_i64()
+                .and_then(|c| i32::try_from(c).ok())
+            {
+                wake.exit_code = Some(code);
+            }
             let mut payload = match payload {
                 serde_json::Value::Object(fields) => fields,
                 other => serde_json::Map::from_iter([("detail".to_owned(), other)]),
@@ -1079,6 +1087,21 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
                 }
             }
+            Ok(Outcome::Wakes(vec![wake]))
+        }
+        Operation::SettleSupersededWake { id } => {
+            let mut wake = load_wake(tx, &id)?;
+            if terminal(&wake) {
+                return Ok(Outcome::Wakes(vec![wake]));
+            }
+            let mut t = load(tx, &wake.task_id)?;
+            if let Some(o) = t.obligations.iter_mut().find(|o| o.id == id) {
+                o.status = "cancelled".into();
+            }
+            t.revision += 1;
+            save(tx, &t)?;
+            cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
+            handle_cancel_receipt(tx, &wake)?;
             Ok(Outcome::Wakes(vec![wake]))
         }
         Operation::CancelOwnerWait {

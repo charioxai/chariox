@@ -1576,6 +1576,42 @@ Current implementation notes:
 - current replay is bounded by the daemon's retained recent-event window; if a resume cursor falls outside that window, the M4.5 contract requires an explicit replay-gap response plus a fresh projection snapshot
 - event ids should not be treated as daemon-restart durable until a persisted event log or equivalent projection checkpoint/tail-event store lands
 
+### Waiting on long work, whichever way the agent waits — carried by local 1023 / relay peer 460
+
+Row 868. An agent whose turn ended while long work runs shows as waiting, and clients say
+`Waiting on: <what>`. The agent picks how to wait; the kernel tracks every way:
+
+1. **Kernel-started:** `chariox.events.process` with `argv`, or a terminal plus
+   `chariox.events.terminal`. `events.process` runs on Linux and macOS (process-group ownership
+   from the containment layer; macOS cannot reach a member that left the group).
+2. **Hand over a PID:** `chariox.events.process` with `pid` and `label` (no `argv`). The PID must
+   be a running process of the agent's own run: on Linux it carries the run's
+   `CHARIOX_PROVIDER_RUN_ID` and the kernel's owner marker, on macOS it is below the provider; it
+   started after the provider did; and it is not the provider or the provider's own server. The
+   wake is an `adopted_process` wake with `detail.adoption: "handed_over"`.
+3. **Declare only:** `chariox.events.timer` with `declare: true`: `label` says what, `delay_ms`
+   when the agent expects it. It shows as wait kind `declared` (`detail`, `due_at_ms`), ends
+   unseen when the agent's next turn starts (whoever starts it), holds no message, and wakes the
+   agent once if overdue.
+4. **Automatic net:** at turn end, a process of the run that is still alive becomes an
+   `adopted_process` wake: one left detached (`left_running`), or one still below the provider's
+   shell tool (`below_provider`). The provider's own long-lived processes are excluded per
+   provider: Claude's commands run in a shell that sources its shell snapshot; Codex and OpenCode
+   start each command in a session of its own, while their servers (MCP and language servers,
+   `codex-code-mode-host`, the provider program) do not. Claude reports its own background tasks:
+   such a wake (`provider_wakes: true`) waits 20 s after the command ends and is settled unseen when
+   Claude starts the agent's turn itself, so one end is one turn.
+
+An adopted command's end (`background_command_ended`) carries `exit_code` when the kernel read it
+from the zombie before its parent reaped it, else `null` with a note. The person's cancel
+(`CancelAgentWake`, `CancelAgentWait`) ends the wait and stops what runs: a watched process as
+before, an adopted command and everything below it (TERM, KILL after 3 s, each by PID and start
+time), a terminal's command with Ctrl-C. The agent gets a notice at its next turn (for a declared
+wait: to stop the work it started for it) and is not woken. The wire change is the
+`AgentWaitKind` value `declared` (snapshot `agent-declared-wait-1023.json`). Every agent's runtime
+note carries one line on waiting for long work. Focused checks: `cargo test -p chariox-kernel --lib
+row868` and `node --test packages/kernel-client/dist/wait-reason.test.js`.
+
 ### Same-machine browser carrier (local protocol 520, MP-08/MP-11)
 
 MP-08 / MP-11: at protocol 520, relay-addressed detached/native TUI launches

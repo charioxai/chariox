@@ -23,6 +23,7 @@ impl KernelRuntimeState {
         provider_run_id: &str,
         trace_id: &str,
     ) {
+        self.end_waits_at_turn_start(session_id, agent_id, Some(prompt_id));
         let active_prompt = self
             .owned
             .session_store

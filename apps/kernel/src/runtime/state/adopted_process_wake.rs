@@ -1,89 +1,89 @@
-//! Row 554: a command an agent left running in the background (`nohup cmd &`, a shell loop that
-//! polls) is not watched by anything: the turn ends, the agent is idle, and nothing will ever
-//! start its next turn. At turn end the kernel adopts each such command as a wake of the agent,
-//! so the command's end wakes it.
+//! Commands the kernel did not start but tracks as an agent's wait (rows 554 and 868):
 //!
-//! The kernel did not start these commands, so it never supervises or signals them. It only
-//! looks: a command is the process it was when adopted while its PID still has the start time
-//! the kernel read then (a reused PID is another process), and it has ended once it is gone or a
-//! zombie. Its exit code is not known.
+//! - the agent hands the kernel the PID of a command it started in its own shell
+//!   (`chariox.events.process` with `pid`);
+//! - the agent's turn ends with a command its tools started still running: one it left behind
+//!   (`nohup cmd &`), or one still below its provider (a background task of the provider's shell
+//!   tool). The provider's own long-lived processes (MCP and language servers, Codex's code-mode
+//!   host) are never adopted.
+//!
+//! Each becomes a wake: the agent shows as waiting on it, and its end wakes the agent with its
+//! exit code when the kernel can read it (Linux reads a zombie's status; once its parent has
+//! reaped it, the code is gone). A command is the process it was when adopted while its PID still
+//! has the start time the kernel read then (a reused PID is another process). A provider that
+//! wakes the agent for its own background tasks (Claude) gets the first word: the kernel's wake
+//! for such a command waits a grace period and is settled unseen when the provider woke the agent
+//! itself. The person's cancel stops the command and everything below it.
 use super::wake_driver::{Cancel, Liveness, Recovery, WakeDriver, WakeOccurrence, WakeSink};
 use super::*;
 use crate::durable_state::agent_lifecycle::{AgentWake, WakeEnd};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) mod identity;
+
 pub(super) const KIND: &str = "adopted_process";
-/// How often a live command is looked at.
+/// How often a live command is looked at where no exit notice exists.
 const POLL: std::time::Duration = std::time::Duration::from_secs(1);
 const COMMIT_RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a provider that reports its own background tasks has to start the agent's turn
+/// after one ended, before the kernel wakes the agent instead.
+const PROVIDER_WAKE_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+/// Between asking a stopped command to end and ending it.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 /// Commands adopted at one turn end; a runaway fork loop never becomes a wake each.
 pub(super) const MAX_ADOPTED: usize = 8;
 const COMMAND_CHARS: usize = 160;
+
+/// How the kernel came to track the command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Adoption {
+    /// The agent handed the kernel its PID.
+    HandedOver,
+    /// The turn ended with it detached from the provider and nothing watching it.
+    LeftRunning,
+    /// The turn ended with it still running below the provider's shell tool.
+    BelowProvider,
+}
 
 /// What an adopted wake watches, kept in the wake's `detail`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct AdoptedDetail {
     pub pid: u32,
-    /// The process's start time in clock ticks since boot: with the PID, its identity.
+    /// The process's start time (`identity::Stat::start_ticks`): with the PID, its identity.
     pub start_ticks: u64,
     pub command: String,
+    pub adoption: Adoption,
+    /// The provider wakes the agent itself when this command ends.
+    pub provider_wakes: bool,
 }
 
-/// A background command the agent's turn left behind.
+/// A command the agent's tools started that the kernel can track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Background {
     pub pid: u32,
     pub start_ticks: u64,
     pub command: String,
+    pub adoption: Adoption,
+    pub provider_wakes: bool,
 }
 
-struct Stat {
-    parent: u32,
-    start_ticks: u64,
-    ended: bool,
-}
-
-#[cfg(target_os = "linux")]
-fn stat(pid: u32) -> Option<Stat> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let fields: Vec<&str> = text[text.rfind(')')? + 1..].split_whitespace().collect();
-    Some(Stat {
-        parent: fields.get(1)?.parse().ok()?,
-        start_ticks: fields.get(19)?.parse().ok()?,
-        ended: matches!(fields.first().copied(), Some("Z" | "X")),
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn stat(_pid: u32) -> Option<Stat> {
-    None
-}
-
-/// Whether `pid` is still the process that had `start_ticks`.
-fn running(pid: u32, start_ticks: u64) -> bool {
-    stat(pid).is_some_and(|s| s.start_ticks == start_ticks && !s.ended)
-}
-
-fn environment_has(pid: u32, name: &str, value: Option<&str>) -> bool {
-    let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
-        return false;
-    };
-    let prefix = format!("{name}=");
-    environ
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| entry.strip_prefix(prefix.as_bytes()))
-        .any(|found| value.is_none_or(|value| found == value.as_bytes()))
+impl Background {
+    pub(super) fn detail(&self) -> AdoptedDetail {
+        AdoptedDetail {
+            pid: self.pid,
+            start_ticks: self.start_ticks,
+            command: self.command.clone(),
+            adoption: self.adoption,
+            provider_wakes: self.provider_wakes,
+        }
+    }
 }
 
 fn command_line(pid: u32) -> String {
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let words: Vec<String> = raw
-        .split(|byte| *byte == 0)
-        .filter(|word| !word.is_empty())
-        .map(|word| String::from_utf8_lossy(word).into_owned())
-        .collect();
-    let line = crate::secret_redaction::redact_secrets(&words.join(" ")).into_owned();
+    let line =
+        crate::secret_redaction::redact_secrets(&identity::arguments(pid).join(" ")).into_owned();
     match line.char_indices().nth(COMMAND_CHARS) {
         Some((cut, _)) => format!("{}…", &line[..cut]),
         None if line.is_empty() => format!("process {pid}"),
@@ -91,62 +91,234 @@ fn command_line(pid: u32) -> String {
     }
 }
 
-/// The processes of provider run `run` that the turn left running and nothing watches: they carry
-/// the run's marker and its kernel's (every process the provider started does, however it was detached), they are
-/// not the provider process or anything still below it (its helpers, and the commands it tracks
-/// itself), and no wake of the kernel's covers them (`skip`, or a watched process's own marker).
+/// The provider's shell tool runs each command in a process of its own; everything else a
+/// provider keeps below it is its own infrastructure (MCP and language servers, Codex's code-mode
+/// host, the provider program itself). `arguments` are the process's; `leads_session` says it
+/// leads its own session.
+fn runs_a_tool_command(provider: &str, arguments: &[String], leads_session: bool) -> bool {
+    let program = arguments
+        .first()
+        .and_then(|program| program.rsplit('/').next())
+        .unwrap_or_default();
+    match provider {
+        // Claude's Bash tool sources its shell snapshot in every command shell.
+        "claude" => arguments
+            .iter()
+            .any(|a| a.contains("/shell-snapshots/snapshot-")),
+        // Codex and OpenCode start each command in a session of its own; their servers do not.
+        "codex" => leads_session && !program.starts_with("codex"),
+        "opencode" => leads_session && program != "opencode",
+        _ => false,
+    }
+}
+
+/// Whether `provider` starts the agent's turn itself when a background command of its shell tool
+/// ends (Claude's task notifications).
+fn provider_wakes_for_its_commands(provider: &str) -> bool {
+    provider == "claude"
+}
+
+/// What `pid` below the provider stands for: the highest process between it and the provider
+/// that runs a tool command, or `None` when it is the provider's own.
+fn tool_unit(provider: &str, chain: &[u32], stats: &HashMap<u32, identity::Stat>) -> Option<u32> {
+    chain.iter().rev().copied().find(|pid| {
+        stats.get(pid).is_some_and(|stat| {
+            runs_a_tool_command(provider, &identity::arguments(*pid), stat.session == *pid)
+        })
+    })
+}
+
+/// How the command `unit` reads to the person: a Claude command shell is named by what it runs.
+fn unit_command(provider: &str, unit: &u32, parents: &HashMap<u32, u32>) -> String {
+    if provider == "claude" {
+        if let Some(child) = parents
+            .iter()
+            .filter(|(_, parent)| *parent == unit)
+            .map(|(child, _)| *child)
+            .min()
+        {
+            return command_line(child);
+        }
+    }
+    command_line(*unit)
+}
+
+/// The processes of provider run `run` that its turn left running and nothing watches.
+///
+/// Every process the provider starts carries the run's marker and its kernel's. One that lost
+/// its parent below the provider (`nohup cmd &`) was left behind. One still below the provider is
+/// adopted when it runs a command of the provider's shell tool, never when it is the provider's
+/// own infrastructure; its highest such process stands for it. `skip` are PIDs a wake covers.
 pub(super) fn left_running(
     run: &str,
     owner: Option<&str>,
+    provider: &str,
     provider_pids: &BTreeSet<u32>,
     skip: &BTreeSet<u32>,
 ) -> Vec<Background> {
-    let Ok(listing) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
     let own = std::process::id();
-    // What is still below the kernel is the provider's: its process, its confinement wrapper, its
-    // helpers. Only what the agent's shell left behind has lost that parent.
+    let parents = identity::parents();
+    let stats: HashMap<u32, identity::Stat> = parents
+        .keys()
+        .filter_map(|pid| Some((*pid, identity::stat(*pid)?)))
+        .collect();
     let mut roots = provider_pids.clone();
     roots.insert(own);
-    let pids: Vec<u32> = listing
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .collect();
-    let parents: HashMap<u32, u32> = pids
-        .iter()
-        .filter_map(|pid| Some((*pid, stat(*pid)?.parent)))
-        .collect();
-    let below_provider = |mut pid: u32| {
-        for _ in 0..64 {
-            if roots.contains(&pid) {
-                return true;
-            }
-            match parents.get(&pid) {
-                Some(parent) if *parent > 1 => pid = *parent,
-                _ => return false,
-            }
+    let mut units = BTreeSet::new();
+    let mut found = Vec::new();
+    for pid in parents.keys().copied() {
+        if roots.contains(&pid) || skip.contains(&pid) {
+            continue;
         }
-        true
-    };
-    let mut found: Vec<Background> = pids
-        .into_iter()
-        .filter(|pid| !roots.contains(pid) && !skip.contains(pid))
-        .filter_map(|pid| {
-            let identity = stat(pid).filter(|s| !s.ended)?;
-            // Provider run ids repeat from kernel to kernel: the run's marker counts with its kernel's.
-            (environment_has(pid, "CHARIOX_PROVIDER_RUN_ID", Some(run))
-                && environment_has(pid, crate::provider::process_owner::OWNER_ENV, owner)
-                && !environment_has(pid, super::agent_process_group::WAKE_MARKER_ENV, None)
-                && !below_provider(pid))
-            .then(|| Background {
+        // Provider run ids repeat from kernel to kernel: the run's marker counts with its kernel's.
+        if !identity::environment_has(pid, "CHARIOX_PROVIDER_RUN_ID", Some(run))
+            || !identity::environment_has(pid, crate::provider::process_owner::OWNER_ENV, owner)
+            || identity::environment_has(pid, super::agent_process_group::WAKE_MARKER_ENV, None)
+        {
+            continue;
+        }
+        let Some(stat) = stats.get(&pid) else {
+            continue;
+        };
+        match identity::chain_below(pid, &roots, &parents) {
+            // Below the kernel but not below the provider: the provider's wrapper or helper.
+            Some(chain)
+                if chain
+                    .last()
+                    .and_then(|top| parents.get(top))
+                    .is_none_or(|parent| !provider_pids.contains(parent)) => {}
+            Some(chain) => {
+                let unit = tool_unit(provider, &chain, &stats)
+                    .and_then(|unit| Some((unit, stats.get(&unit)?.start_ticks)));
+                if let Some((unit, start_ticks)) = unit {
+                    if !skip.contains(&unit) && units.insert(unit) {
+                        found.push(Background {
+                            pid: unit,
+                            start_ticks,
+                            command: unit_command(provider, &unit, &parents),
+                            adoption: Adoption::BelowProvider,
+                            provider_wakes: provider_wakes_for_its_commands(provider),
+                        });
+                    }
+                }
+            }
+            None => found.push(Background {
                 pid,
-                start_ticks: identity.start_ticks,
+                start_ticks: stat.start_ticks,
                 command: command_line(pid),
-            })
-        })
-        .collect();
+                adoption: Adoption::LeftRunning,
+                provider_wakes: false,
+            }),
+        }
+    }
     found.sort_by_key(|background| (background.start_ticks, background.pid));
     found
+}
+
+/// Checks a PID the agent handed over: it must be a running process of the agent's own run
+/// (Linux: it carries the run's and the kernel's marker; macOS: it is below the provider), born
+/// after the provider started, and neither the provider nor its own infrastructure. The error
+/// says what the agent can do instead.
+pub(super) fn handed_over(
+    pid: u32,
+    run: &str,
+    owner: Option<&str>,
+    provider: &str,
+    provider_pids: &BTreeSet<u32>,
+) -> Result<Background, String> {
+    let yours =
+        "hand over the PID of a command you started in your own shell (`echo $!` after `cmd &`)";
+    if pid <= 1 || pid == std::process::id() || provider_pids.contains(&pid) {
+        return Err(format!("PID {pid} is not a command of yours; {yours}"));
+    }
+    let Some(stat) = identity::stat(pid).filter(|stat| !stat.ended) else {
+        return Err(format!(
+            "PID {pid} is not running; if your command already ended, read its output"
+        ));
+    };
+    let parents = identity::parents();
+    let below = identity::chain_below(pid, provider_pids, &parents);
+    let ours = if cfg!(target_os = "linux") {
+        identity::environment_has(pid, "CHARIOX_PROVIDER_RUN_ID", Some(run))
+            && identity::environment_has(pid, crate::provider::process_owner::OWNER_ENV, owner)
+    } else {
+        below.is_some()
+    };
+    if !ours {
+        return Err(format!(
+            "PID {pid} was not started by your tools (it is outside your process tree); {yours}"
+        ));
+    }
+    let provider_start = provider_pids
+        .iter()
+        .filter_map(|pid| identity::stat(*pid))
+        .map(|stat| stat.start_ticks)
+        .min();
+    if provider_start.is_some_and(|start| stat.start_ticks < start) {
+        return Err(format!(
+            "PID {pid} started before your provider did, so it is another process that reuses the PID; {yours}"
+        ));
+    }
+    if let Some(chain) = below.as_ref() {
+        let stats: HashMap<u32, identity::Stat> = chain
+            .iter()
+            .filter_map(|pid| Some((*pid, identity::stat(*pid)?)))
+            .collect();
+        if cfg!(target_os = "linux") && tool_unit(provider, chain, &stats).is_none() {
+            return Err(format!(
+                "PID {pid} is your provider's own process (a server it keeps), not a command; {yours}"
+            ));
+        }
+    }
+    Ok(Background {
+        pid,
+        start_ticks: stat.start_ticks,
+        command: command_line(pid),
+        adoption: Adoption::HandedOver,
+        provider_wakes: false,
+    })
+}
+
+/// Waits until the command ends or `stop` is set; its exit code when the kernel could read it.
+/// `None` from a stopped look.
+async fn ended(detail: &AdoptedDetail, stop: &AtomicBool) -> Option<Option<i32>> {
+    #[cfg(target_os = "linux")]
+    let notice = exit_notice(detail.pid);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        if !identity::running(detail.pid, detail.start_ticks) {
+            return Some(identity::exit_code(detail.pid, detail.start_ticks));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(notice) = notice.as_ref() {
+            // Readable the moment the process exits, while its zombie still holds the status.
+            if let Ok(Ok(mut ready)) = tokio::time::timeout(POLL, notice.readable()).await {
+                ready.retain_ready();
+                if stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                return Some(identity::exit_code(detail.pid, detail.start_ticks));
+            }
+            continue;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// A pidfd that becomes readable when `pid` exits.
+#[cfg(target_os = "linux")]
+fn exit_notice(pid: u32) -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: pidfd_open with a positive pid and no flags.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: the kernel returned a new descriptor owned from here on.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as libc::c_int) };
+    tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()
 }
 
 pub(super) struct AdoptedProcessDriver {
@@ -156,7 +328,7 @@ pub(super) struct AdoptedProcessDriver {
 }
 
 impl AdoptedProcessDriver {
-    fn detail(wake: &AgentWake) -> Result<AdoptedDetail, DaemonError> {
+    pub(super) fn detail(wake: &AgentWake) -> Result<AdoptedDetail, DaemonError> {
         serde_json::from_value(wake.detail.clone()).map_err(|_| {
             crate::durable_state::agent_lifecycle::error(
                 "adopted process wake detail is unreadable",
@@ -178,12 +350,22 @@ impl AdoptedProcessDriver {
         let sink = self.sink.clone();
         let id = wake.id.clone();
         handle.spawn(async move {
-            while !stop.load(Ordering::Acquire) && running(detail.pid, detail.start_ticks) {
-                tokio::time::sleep(POLL).await;
-            }
-            if stop.load(Ordering::Acquire) {
+            let Some(exit_code) = ended(&detail, &stop).await else {
                 return;
+            };
+            if detail.provider_wakes {
+                // The provider reports its own task's end: its turn settles this wake unseen.
+                let deadline = tokio::time::Instant::now() + PROVIDER_WAKE_GRACE;
+                while tokio::time::Instant::now() < deadline {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
             }
+            let note = exit_code.is_none().then_some(
+                "the kernel did not start this command and its parent collected its exit code first; read the output it wrote",
+            );
             let occurrence = WakeOccurrence {
                 occurrence_id: format!("{id}-ended"),
                 wake_id: id,
@@ -191,11 +373,18 @@ impl AdoptedProcessDriver {
                 payload: serde_json::json!({
                     "pid": detail.pid,
                     "command": detail.command,
-                    "exit_code": null,
-                    "note": "the kernel adopted this command when your turn ended and did not start it, so its exit code and output are not known; read the files it wrote",
+                    "exit_code": exit_code,
+                    "note": note,
                 }),
-                summary: Some(format!("`{}` ended", detail.command)),
-                end: Some(WakeEnd::Succeeded),
+                summary: Some(match exit_code {
+                    Some(code) => format!("`{}` exited with {code}", detail.command),
+                    None => format!("`{}` ended", detail.command),
+                }),
+                end: Some(if exit_code.is_none_or(|code| code == 0) {
+                    WakeEnd::Succeeded
+                } else {
+                    WakeEnd::Failed
+                }),
             };
             // The command is gone: this occurrence is the only copy of its end.
             while !stop.load(Ordering::Acquire) && sink.awaits_occurrence(&occurrence.wake_id) {
@@ -207,6 +396,25 @@ impl AdoptedProcessDriver {
         });
         true
     }
+
+    /// The person's cancel: stops looking, then asks the command and everything below it to
+    /// end, and ends what is left after a grace period. False when it had already ended.
+    pub(super) fn stop_command(&self, wake: &AgentWake) -> bool {
+        let _ = self.cancel(wake);
+        let Ok(detail) = Self::detail(wake) else {
+            return false;
+        };
+        if !identity::signal_tree(detail.pid, detail.start_ticks, libc::SIGTERM) {
+            return false;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(STOP_GRACE).await;
+                identity::signal_tree(detail.pid, detail.start_ticks, libc::SIGKILL);
+            });
+        }
+        true
+    }
 }
 
 impl WakeDriver for AdoptedProcessDriver {
@@ -216,7 +424,7 @@ impl WakeDriver for AdoptedProcessDriver {
 
     fn arm(&self, wake: &AgentWake) -> Result<(), DaemonError> {
         let detail = Self::detail(wake)?;
-        if !running(detail.pid, detail.start_ticks) {
+        if !identity::running(detail.pid, detail.start_ticks) {
             return Err(crate::durable_state::agent_lifecycle::error(
                 "the command ended before it was adopted",
             ));
@@ -242,7 +450,7 @@ impl WakeDriver for AdoptedProcessDriver {
     /// its work (a deploy or a migration), so it is not reported as work to start again.
     fn recover(&self, wake: &AgentWake) -> Recovery {
         match Self::detail(wake) {
-            Ok(detail) if running(detail.pid, detail.start_ticks) => {
+            Ok(detail) if identity::running(detail.pid, detail.start_ticks) => {
                 if self.watch(wake, detail) {
                     Recovery::Reattached
                 } else {
@@ -270,14 +478,60 @@ impl WakeDriver for AdoptedProcessDriver {
 impl KernelRuntimeState {
     /// Makes an agent's still-running background commands a wake source.
     pub(super) fn register_adopted_process_wake_driver(&mut self) {
-        let driver: Arc<dyn WakeDriver> = Arc::new(AdoptedProcessDriver {
+        let driver = Arc::new(AdoptedProcessDriver {
             sink: self.wake_sink(KIND),
             watching: Default::default(),
         });
+        let shared: Arc<dyn WakeDriver> = driver.clone();
         self.owned
             .agent_wakes
             .drivers
-            .register_weak(Arc::downgrade(&driver));
+            .register_weak(Arc::downgrade(&shared));
         self.adopted_process_wake_driver = Some(driver);
+    }
+}
+
+impl KernelRuntimeState {
+    /// `chariox.events.process` with `pid`: the agent hands over a command it started in its own
+    /// shell. The kernel checks it is the agent's (see `handed_over`), shows the agent as waiting
+    /// on `label`, and wakes it when the command ends. A command already tracked is that wake.
+    pub(super) fn adopt_handed_over_process(
+        &self,
+        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
+        run: &crate::provider::RuntimeProviderRun,
+        pid: u32,
+        label: String,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let store = &self.owned.durable_state_store;
+        let live = |wake: &&AgentWake| matches!(wake.state.as_str(), "starting" | "running");
+        let wakes = store.agent_wakes(Some(&task.room_id), Some(&task.agent_id))?;
+        if let Some(wake) = wakes.iter().filter(live).find(|wake| wake.pid == Some(pid)) {
+            return Ok(
+                serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":pid,"already_watching":true}),
+            );
+        }
+        let background = handed_over(
+            pid,
+            run.id(),
+            crate::provider::process_owner::current_marker().as_deref(),
+            run.provider(),
+            &self.owned.provider_pids_of_run(run.id()),
+        )
+        .map_err(crate::durable_state::agent_lifecycle::error)?;
+        let mut wake = super::tool_dispatch::agent_wakes::new_wake(
+            task,
+            KIND,
+            label,
+            crate::session::unix_epoch_ms(),
+        );
+        wake.state = "starting".into();
+        wake.pid = Some(pid);
+        wake.detail = serde_json::to_value(background.detail())
+            .map_err(|_| crate::durable_state::agent_lifecycle::error("adopted wake detail"))?;
+        self.arm_wake_source(task, &wake)?;
+        self.refresh_wake_projection(&task.room_id);
+        Ok(
+            serde_json::json!({"wake_id":wake.id,"registration_id":wake.registration_id,"pid":pid,"command":background.command}),
+        )
     }
 }

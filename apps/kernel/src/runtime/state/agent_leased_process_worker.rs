@@ -203,8 +203,8 @@ impl KernelRuntimeState {
                 .await
                 .map(Some);
         }
-        if !cfg!(target_os = "linux") {
-            return Err(ledger::error("leased watched processes require Linux ownership verification on the execution worker"));
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(ledger::error("leased watched processes need Linux or macOS ownership verification on the execution worker"));
         }
         if wake.kind != "process"
             || wake.command.is_empty()

@@ -1640,7 +1640,7 @@ mod tests {
             "Another agent started you",
             "chariox.events.inbox",
             "chariox.events.blocked",
-            "chariox.jobs.run",
+            "chariox.events.process",
         ] {
             assert!(worker.hidden_base.contains(expected), "missing {expected}");
         }
@@ -1689,11 +1689,11 @@ mod tests {
         );
     }
 
-    /// A short command in the shell costs one call; routing it through a job adds a
-    /// wake, an unread completion and often a correction turn.
+    /// Row 868: an agent waits for long work through the kernel without being told. The one
+    /// line every agent reads names the tool, the hand-over of a PID and the end of the turn.
     #[test]
-    fn jobs_run_is_offered_only_for_commands_that_take_minutes() {
-        let _dir = temp_prompt_root("jobs-run-guidance");
+    fn every_agent_reads_one_line_on_waiting_for_long_work() {
+        let _dir = temp_prompt_root("long-work-guidance");
         let root = _dir.to_path_buf();
         let registry = PromptTemplateRegistry::new(root.clone());
         registry.materialize_bundled_defaults().unwrap();
@@ -1709,19 +1709,20 @@ mod tests {
                 )
                 .unwrap()
                 .hidden_base;
-            for expected in [
-                "Run commands in your own shell",
-                "expect to take minutes",
-                "`chariox.jobs.run`",
-            ] {
+            assert_eq!(
+                base.matches("Long work").count(),
+                1,
+                "sub_agent={sub_agent}: one long-work line"
+            );
+            for expected in ["`chariox.events.process`", "PID", "end your turn", "poll"] {
                 assert!(
                     base.contains(expected),
                     "sub_agent={sub_agent}: missing {expected}"
                 );
             }
             assert!(
-                !base.contains("heavy commands"),
-                "sub_agent={sub_agent}: every heavy command still goes through a job"
+                !base.contains("chariox.jobs.run"),
+                "sub_agent={sub_agent}: one way to wait is named, not two"
             );
         }
     }

@@ -121,7 +121,9 @@ impl KernelRuntimeState {
             ProviderOwnTurnSignal::Ended => {
                 return self.end_provider_own_turn(session_id, agent_id, provider_run_id);
             }
-            ProviderOwnTurnSignal::Running | ProviderOwnTurnSignal::StartedAndEnded => {}
+            ProviderOwnTurnSignal::Running | ProviderOwnTurnSignal::StartedAndEnded => {
+                self.end_waits_at_turn_start(session_id, agent_id, None);
+            }
         }
         let mut ended_now = crate::app::ended_background_call_ids(&batch.chunks);
         // The hook can get here before the stream reports the completed call.

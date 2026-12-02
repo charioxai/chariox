@@ -205,6 +205,9 @@ mod macos {
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Process {
         pub(crate) group: u32,
+        pub(crate) parent: u32,
+        /// The raw wait status a zombie holds until its parent reaps it.
+        pub(crate) exit_status: Option<i32>,
         /// Microseconds since the epoch: with the PID it tells this process
         /// from a later one that got the same PID.
         pub(crate) start: u64,
@@ -239,13 +242,16 @@ mod macos {
                 io::Error::other("short process identity")
             });
         }
+        let exited = info.pbi_status == libc::SZOMB;
         Ok(Process {
             group: info.pbi_pgid,
+            parent: info.pbi_ppid,
+            exit_status: exited.then_some(info.pbi_xstatus as i32),
             start: info
                 .pbi_start_tvsec
                 .saturating_mul(1_000_000)
                 .saturating_add(info.pbi_start_tvusec),
-            exited: info.pbi_status == libc::SZOMB,
+            exited,
         })
     }
 

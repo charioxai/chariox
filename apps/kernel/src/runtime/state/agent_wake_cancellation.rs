@@ -87,7 +87,15 @@ impl KernelRuntimeState {
     ) -> Result<bool, DaemonError> {
         if wake.kind != "process" {
             self.cancel_wake_source(wake, task, prompt)?;
-            return Ok(false);
+            // Row 868: the task's own cancellation (Stop) ends a command it adopted too; an agent
+            // that cancels the wake from a turn only stops the kernel's watch.
+            let stopped = prompt.is_none()
+                && wake.kind == super::adopted_process_wake::KIND
+                && self
+                    .adopted_process_wake_driver
+                    .as_ref()
+                    .is_some_and(|driver| driver.stop_command(wake));
+            return Ok(stopped);
         }
         self.owned
             .durable_state_store
