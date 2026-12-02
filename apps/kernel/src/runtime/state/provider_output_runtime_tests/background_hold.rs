@@ -2251,7 +2251,7 @@ async fn a_request_read_in_the_older_held_tasks_notification_turn_settles_at_its
         .runtime_mcp_auth_token()
         .unwrap()
         .to_owned();
-    let turn = serde_json::json!({"task_id": team.task.task_id, "origin_prompt_id": team.child_prompt.id()});
+    let turn = serde_json::json!({"work_id": team.task.task_id, "origin_prompt_id": team.child_prompt.id()});
     let read = team
         .runtime
         .dispatch_authenticated_runtime_tool_call(&token, "chariox.events.inbox", turn.clone())
