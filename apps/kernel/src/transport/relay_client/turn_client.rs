@@ -120,6 +120,26 @@ impl TurnClient {
         self.key
     }
 
+    #[cfg(test)]
+    pub(crate) async fn confirm_permission(&mut self, peer_ip: IpAddr) -> bool {
+        self.ensure_permission(peer_ip).await;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut buf = [0_u8; 2048];
+        while !self.permitted_ips.contains_key(&peer_ip) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            match timeout(rem, self.socket.recv_from(&mut buf)).await {
+                Ok(Ok((n, src))) if src == self.server_addr => {
+                    let _ = self.handle_packet(&buf[..n]).await;
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -306,25 +326,30 @@ impl TurnClient {
 
     /// Releases the TURN allocation by sending `Refresh(lifetime=0)` and
     /// waiting up to `budget` for a correlated `RefreshSuccess` (or `437
-    /// Allocation Mismatch`), retrying on UDP loss and rotating nonce on `438
-    /// Stale Nonce`. Caller must stop any other reader task on `self.socket()`
-    /// before invoking this method.
+    /// Allocation Mismatch`), retransmitting the SAME transaction ID on UDP
+    /// timeout so delayed replies stay eligible within `budget`, and starting a
+    /// new transaction ID when rotating nonce on `438 Stale Nonce`. Caller must
+    /// stop any other reader task on `self.socket()` before invoking this method.
     pub(crate) async fn close_allocation(&mut self, budget: Duration) -> bool {
         let deadline = Instant::now() + budget;
         let mut buf = [0_u8; 2048];
+        let build_packet = |username: &str, realm: &str, nonce: &str, key: &[u8; 16]| {
+            let mut tx = [0_u8; 12];
+            rand::rngs::OsRng.fill_bytes(&mut tx);
+            let mut b = StunBuilder::new(MSG_REFRESH_REQUEST, tx);
+            b.add_u32(ATTR_LIFETIME, 0);
+            b.add_attr(ATTR_USERNAME, username.as_bytes());
+            b.add_attr(ATTR_REALM, realm.as_bytes());
+            b.add_attr(ATTR_NONCE, nonce.as_bytes());
+            (tx, b.finish_signed(key))
+        };
+        let (mut tx, mut pkt) = build_packet(&self.username, &self.realm, &self.nonce, &self.key);
+        let mut nonce_rotations = 0u8;
         for attempt in 0..4 {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return false;
             }
-            let mut tx = [0_u8; 12];
-            rand::rngs::OsRng.fill_bytes(&mut tx);
-            let mut b = StunBuilder::new(MSG_REFRESH_REQUEST, tx);
-            b.add_u32(ATTR_LIFETIME, 0);
-            b.add_attr(ATTR_USERNAME, self.username.as_bytes());
-            b.add_attr(ATTR_REALM, self.realm.as_bytes());
-            b.add_attr(ATTR_NONCE, self.nonce.as_bytes());
-            let pkt = b.finish_signed(&self.key);
             if self.socket.send_to(&pkt, self.server_addr).await.is_err() {
                 return false;
             }
@@ -350,14 +375,21 @@ impl TurnClient {
                             let attrs = parse_attrs(body, &rx_tx);
                             match attrs.error_code {
                                 Some(437) => return true,
-                                Some(438) => {
+                                Some(438) if nonce_rotations < 2 => {
                                     if let Some(fresh_nonce) = attrs.nonce {
+                                        nonce_rotations += 1;
                                         self.nonce = fresh_nonce.to_string();
                                         if let Some(fresh_realm) = attrs.realm {
                                             if fresh_realm != self.realm {
                                                 self.realm = fresh_realm.to_string();
                                             }
                                         }
+                                        (tx, pkt) = build_packet(
+                                            &self.username,
+                                            &self.realm,
+                                            &self.nonce,
+                                            &self.key,
+                                        );
                                         break;
                                     }
                                     return false;
@@ -744,6 +776,68 @@ mod tests {
         server_task.await.unwrap();
         assert!(released, "close_allocation must confirm RefreshSuccess after drop + 438");
         assert_eq!(tc.nonce, "fresh-close-nonce");
+    }
+
+    #[tokio::test]
+    async fn turn_client_close_allocation_handles_delayed_438_past_first_retransmit() {
+        let mock_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = mock_server.local_addr().unwrap();
+        let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = client_sock.local_addr().unwrap();
+        let key = long_term_key("u-dly", TURN_REALM, "c-dly");
+        let mut tc = TurnClient {
+            socket: client_sock,
+            local_addr,
+            server_addr,
+            relayed_addr: server_addr,
+            mapped_addr: None,
+            username: "u-dly".to_string(),
+            realm: TURN_REALM.to_string(),
+            nonce: "stale-delayed-nonce".to_string(),
+            key,
+            lifetime_secs: 600,
+            credential_expires_at_ms: None,
+            permitted_ips: HashMap::new(),
+            pending_perm_sent: HashMap::new(),
+            pending_ops: HashMap::new(),
+        };
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 1500];
+            // Receive attempt 1 (tx1), do NOT reply immediately (simulating a 170ms RTT
+            // that exceeds the 120ms first retry interval).
+            let (n1, from1) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (k1, tx1, _) = parse_stun_header(&buf[..n1]).unwrap();
+            assert_eq!(k1, MSG_REFRESH_REQUEST);
+
+            // Receive timeout retransmit attempt 2: MUST carry the exact same tx1!
+            let (n2, from2) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (k2, tx2, _) = parse_stun_header(&buf[..n2]).unwrap();
+            assert_eq!(k2, MSG_REFRESH_REQUEST);
+            assert_eq!(tx2, tx1, "timeout retransmit must keep the same transaction id");
+
+            // Now deliver the delayed 438 Stale Nonce replying to tx1 during attempt 2's wait!
+            let err_438 = build_438(MSG_REFRESH_ERROR, tx1, "fresh-delayed-nonce");
+            mock_server.send_to(&err_438, from1).await.unwrap();
+            let _ = from2;
+
+            // Client must accept the delayed 438, rotate nonce, start a NEW tx3, and resend Refresh(0)!
+            let (n3, from3) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (k3, tx3, body3) = parse_stun_header(&buf[..n3]).unwrap();
+            assert_eq!(k3, MSG_REFRESH_REQUEST);
+            assert_ne!(tx3, tx1, "fresh-nonce retry after 438 must use a new transaction id");
+            let a3 = parse_attrs(body3, &tx3);
+            assert_eq!(a3.lifetime, Some(0));
+            assert_eq!(a3.nonce, Some("fresh-delayed-nonce"));
+            let mut ok = StunBuilder::new(MSG_REFRESH_SUCCESS, tx3);
+            ok.add_u32(ATTR_LIFETIME, 0);
+            mock_server.send_to(&ok.finish_signed(&key), from3).await.unwrap();
+        });
+
+        let released = tc.close_allocation(Duration::from_millis(500)).await;
+        server_task.await.unwrap();
+        assert!(released, "delayed 438 reply arriving during retransmit must succeed within budget");
+        assert_eq!(tc.nonce, "fresh-delayed-nonce");
     }
 
     #[tokio::test]

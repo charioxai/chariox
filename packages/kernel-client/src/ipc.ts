@@ -498,32 +498,16 @@ export class LocalIpcClient {
     const currentlyDirect = this.terminalLocalDirect?.isLocal(socket) === true
     if (currentlyDirect && !allowDirectRotation) return
     if (!this.terminalLocalDirect?.hasStaged(lane)) return
-    if (currentlyDirect && allowDirectRotation) {
-      const expectedKey = this.getRelayDaemonPublicKey(lane)
-      const replacement = expectedKey ? this.terminalLocalDirect?.takeStaged(lane, expectedKey) : null
-      if (!replacement || !expectedKey) return
-      // Swap immediately so all new commands route to the live replacement while
-      // any outstanding requests on the expiring carrier drain on the old socket.
-      this.adoptReplacementRelaySocket(lane, socket, replacement, new RelayFrameReceiver(), expectedKey)
-      if (lane === "event" && this.activeKernelSubscription && !this.pendingRelaySubscribes.has(this.activeKernelSubscription)) {
-        this.scheduleReconnect(0)
-      }
-      return
-    }
-    if (lane === "control" && this.pendingRequests.hasPending("control")) {
-      const timer = setTimeout(() => {
-        if (this.terminalLocalDirect?.hasStaged("control")) {
-          this.retryCarrierUpgrade("control", allowDirectRotation)
-        }
-      }, 25)
-      timer.unref()
-      return
-    }
-    this.destroyWebSocket(lane, "upgrading to direct terminal carrier")
-    if (lane === "control") {
-      void this.ensureWebSocket("control").catch(() => {})
-    } else {
-      this.scheduleReconnect()
+    const expectedKey = this.getRelayDaemonPublicKey(lane)
+    const replacement = expectedKey ? this.terminalLocalDirect?.takeStaged(lane, expectedKey) : null
+    if (!replacement || !expectedKey) return
+    // Adopt the staged direct carrier through the unified swap path for both
+    // initial relay->direct promotion and direct->direct rotation: control
+    // drains in-flight requests on the old socket while new commands go to the
+    // replacement, and event preserves any pending public subscribe attempt.
+    this.adoptReplacementRelaySocket(lane, socket, replacement, new RelayFrameReceiver(), expectedKey)
+    if (lane === "event" && this.activeKernelSubscription && !this.pendingRelaySubscribes.has(this.activeKernelSubscription)) {
+      this.scheduleReconnect(0)
     }
   }
 

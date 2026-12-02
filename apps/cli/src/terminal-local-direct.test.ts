@@ -1108,3 +1108,109 @@ test("socket-owned response lookup and progress tracking prevent cross-carrier i
   releaseHold1!()
   assert.deepEqual(await hold1, { AppWorkerControlled: { ok: true } })
 })
+
+test("initial relay-to-direct event promotion keeps pending public subscribeToKernelEvents alive and resolves on direct", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-initial-event-promo-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let allowLocalGrant = false
+  let relaySubscribeCount = 0
+  let directSubscribeCount = 0
+  let directEventSocket: WebSocket | null = null
+  let directSubId: string | null = null
+  const reply = (socket: WebSocket, requestId: string, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: requestId, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: "c-promo" }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: "grant-promo", challenge: "c-promo" })) }))
+      } else if (frame.kind === "client_subscribe") {
+        directSubscribeCount++
+        directEventSocket = socket
+        directSubId = frame.subscription_id
+        reply(socket, frame.request_id, { ok: true })
+      }
+    })
+  })
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+    } else if (frame.kind === "client_subscribe") {
+      // Hold the ACK on the initial relay event socket while promotion stages direct!
+      relaySubscribeCount++
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        if (!allowLocalGrant) {
+          socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: null,
+            error: { code: "temporarily_unavailable", message: "wait for relay open", retryable: false } }))
+        } else {
+          reply(socket, frame.request_id, { LocalTerminalConnectIssued: {
+            endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: "grant-promo", kernel_id: "home-1",
+            endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+        }
+      } else if (body.local_terminal_renew) {
+        reply(socket, frame.request_id, { LocalTerminalLeaseRenewed: {
+          expires_at_ms: Date.now() + 30_000, next_sequence: body.local_terminal_renew.sequence + 1 } })
+      }
+    }
+  }))
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, reconnectJitterMs: 0 })
+  t.after(async () => {
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const received: unknown[] = []
+  client.onKernelEvent((ev) => received.push(ev))
+
+  // Open event subscription on RELAY first (grant refused so it stays on relay, ACK held).
+  const subPromise = client.subscribeToKernelEvents("sess-promo", "att-promo")
+  for (let i = 0; i < 40 && relaySubscribeCount === 0; i++) await sleep(15)
+  assert.equal(relaySubscribeCount, 1, "initial subscribe must be in-flight on the relay event socket")
+
+  // Now stage initial relay -> direct promotion while the relay subscribe ACK is pending!
+  allowLocalGrant = true
+  const tld = (client as unknown as {
+    terminalLocalDirect: { cooldownUntil: number; stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
+  }).terminalLocalDirect
+  tld.cooldownUntil = 0
+  tld.stageRemoteInBackground("event", daemon.publicKeyBase64, false)
+
+  // Public subscribeToKernelEvents promise MUST resolve (not reject!) once direct ACKs.
+  await subPromise
+  assert.equal(directSubscribeCount, 1, "initial promotion must rebind pending subscribe on direct socket")
+  assert.ok(directSubId)
+
+  directEventSocket!.send(JSON.stringify({
+    kind: "client_event",
+    subscription_id: directSubId,
+    event_id: 99,
+    encrypted_event: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ event: "runtime_notices", notices: [{ message: "after-initial-promo" }] })),
+  }))
+  for (let i = 0; i < 40 && !received.some((e) => (e as { event?: string }).event === "runtime_notices"); i++) await sleep(15)
+  assert.equal(received.some((e) => (e as { event?: string }).event === "runtime_notices"), true,
+    "events must arrive immediately on the promoted direct event socket")
+})

@@ -149,6 +149,8 @@ impl PendingRtcDial {
         let (incoming_tx, incoming_rx) = mpsc::channel::<String>(256);
         let (path_tx, path_rx) = mpsc::unbounded_channel::<RtcPathState>();
         let (open_tx, open_rx) = oneshot::channel::<Result<RtcPathState, String>>();
+        #[cfg(test)]
+        let turn_inbound_dtls_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let deadline = if self.connect_timeout.is_zero() {
             Duration::from_secs(5)
@@ -165,6 +167,8 @@ impl PendingRtcDial {
             path_tx,
             open_tx,
             deadline,
+            #[cfg(test)]
+            Arc::clone(&turn_inbound_dtls_count),
         ));
         match timeout(deadline + Duration::from_millis(250), open_rx).await {
             Ok(Ok(Ok(initial_path))) => Ok(RtcDialHandle {
@@ -173,6 +177,8 @@ impl PendingRtcDial {
                 initial_path,
                 path_rx,
                 driver_task,
+                #[cfg(test)]
+                turn_inbound_dtls_count,
             }),
             Ok(Ok(Err(reason))) => {
                 let _ = timeout(Duration::from_millis(300), driver_task).await;
@@ -200,6 +206,8 @@ pub(crate) struct RtcDialHandle {
     pub(crate) initial_path: RtcPathState,
     pub(crate) path_rx: mpsc::UnboundedReceiver<RtcPathState>,
     driver_task: tokio::task::JoinHandle<()>,
+    #[cfg(test)]
+    turn_inbound_dtls_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl RtcDialHandle {
@@ -421,6 +429,7 @@ async fn drive_dialer(
     path_tx: mpsc::UnboundedSender<RtcPathState>,
     open_tx: oneshot::Sender<Result<RtcPathState, String>>,
     connect_timeout: Duration,
+    #[cfg(test)] turn_inbound_dtls_count: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let mut open_tx = Some(open_tx);
     let mut path_tracker = IcePathTracker::new(
@@ -684,6 +693,11 @@ async fn drive_dialer(
                         Some((bytes, src, dst))
                     };
                     if let Some((payload, real_src, real_dst)) = packet {
+                        #[cfg(test)]
+                        if from_turn && payload.first().is_some_and(|&b| b >= 20) {
+                            turn_inbound_dtls_count
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                         if let Ok(contents) = payload.as_slice().try_into() {
                             let _ = rtc.handle_input(Input::Receive(
                                 rx_now,
@@ -1066,7 +1080,7 @@ mod tests {
             true,
         );
 
-        let pending = create_offer(RtcDialOptions {
+        let mut pending = create_offer(RtcDialOptions {
             ice_servers,
             connect_timeout: Duration::from_secs(5),
             ..RtcDialOptions::default()
@@ -1100,10 +1114,24 @@ mod tests {
         let answer = ans_rtc.sdp_api().accept_offer(offer).unwrap();
         let answer_sdp = answer.to_sdp_string();
 
-        // Also allocate peer on TURN so our late-packet injector is an admitted peer.
+        // Allocate peer on TURN and install + confirm BOTH directions of TURN
+        // permissions so the real relay genuinely forwards our late datagram!
         let mut peer_turn = TurnClient::allocate(&peer_ice, None, Duration::from_secs(2))
             .await
             .expect("peer TURN allocation");
+        assert!(
+            pending
+                .turn
+                .as_mut()
+                .unwrap()
+                .confirm_permission(peer_turn.relayed_addr().ip())
+                .await,
+            "dialer TURN permission for peer must be confirmed before connect"
+        );
+        assert!(
+            peer_turn.confirm_permission(relayed_addr.ip()).await,
+            "peer TURN permission for dialer relayed addr must be confirmed"
+        );
 
         let ans_sock_drive = Arc::clone(&ans_sock);
         let ans_task = tokio::spawn(async move {
@@ -1155,14 +1183,27 @@ mod tests {
         assert_eq!(handle.initial_path.turn_expires_at_ms, None);
 
         // Inject a late/spurious DTLS-like datagram (first byte 0x16 >= 20) from the
-        // peer's TURN socket straight into the dialer's unused TURN relayed address!
+        // peer's TURN socket straight into the dialer's unused TURN relayed address,
+        // and verify it ACTUALLY arrived in drive_dialer over TURN!
         peer_turn
             .send_to_peer(relayed_addr, &[0x16, 0xfe, 0xfd, 0x00, 0x00, 0x00])
             .await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(
-            handle.path_rx.try_recv().is_err(),
-            "late inbound datagram on unused TURN candidate must not flip reported path to TURN"
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while handle
+            .turn_inbound_dtls_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            assert!(
+                Instant::now() < wait_deadline,
+                "late DTLS datagram must actually be forwarded by the real TURN relay and received by drive_dialer"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            handle.path_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "live path stream must remain open and emit no bogus TURN switch after late inbound TURN traffic"
         );
 
         // Graceful shutdown must confirm TURN Refresh(0) and remove the relay allocation.
