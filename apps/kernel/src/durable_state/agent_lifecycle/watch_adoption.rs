@@ -74,7 +74,7 @@ fn why_unavailable(
     if let Some(wait) = &holder.wait {
         if !settled_waits::sources_settled(tx, holder, wait)? {
             return Ok(Some(format!(
-                "Your earlier task is still waiting. It owns registration {watch}; its wait continues."
+                "Your earlier task is still waiting on registration {watch}. Its wake is already armed: the source's end wakes you in a new turn, so do not yield on it again."
             )));
         }
     }
