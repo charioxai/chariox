@@ -873,7 +873,7 @@ async fn owner_cancellation_rejects_foreign_room_and_attachment() {
 }
 
 #[tokio::test]
-async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
+async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once_as_a_notice() {
     let f = fixture_with_options(None, true);
     let room = &f.request.session_id;
     let agent = f.request.target_agent_id.as_deref().unwrap();
@@ -1020,21 +1020,33 @@ async fn owner_timer_cancellation_after_unsubscribe_reaches_next_turn_once() {
             .await
             .unwrap()
             .payload;
+        // Row 868: the person's cancel of a wait whose turn ended starts no turn of its own; the
+        // agent's next turn reads it once, as the kernel's notice, not as a pending receipt.
         let receipts = inbox["events"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|event| event["source"]["id"] == wake_id && event["kind"] == "source_lost")
-            .collect::<Vec<_>>();
+            .count();
+        assert_eq!(receipts, 0, "no cancellation receipt waits to start a turn");
+        let told = f
+            .state
+            .owned
+            .operational_history_store
+            .load_session_history_entries(room, Some(agent))
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == crate::history::SessionHistoryEntryKind::Notice
+                    && entry
+                        .text
+                        .contains("The person cancelled your wait on `Unsubscribed review timer`")
+            })
+            .count();
         assert_eq!(
-            receipts.len(),
-            1,
-            "next turn must receive exactly one cancellation receipt"
+            told, 1,
+            "next turn must read exactly one cancellation notice"
         );
-        // The agent reads the work its wait belonged to as `work_id` (row 816).
-        assert_eq!(receipts[0]["payload"]["work_id"], original_prompt);
-        assert!(receipts[0]["payload"].get("task_id").is_none());
-        assert_eq!(receipts[0]["payload"]["public_answer"]["cancelled"], true);
         cancel_request(&f, request.clone()).await.unwrap();
     }
 }

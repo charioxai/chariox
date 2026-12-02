@@ -269,6 +269,30 @@ async fn path_4_a_command_below_the_providers_shell_is_adopted_and_its_servers_a
         below[0].provider_wakes,
         "Claude wakes the agent for its own background tasks"
     );
+    // Live finding (drill, 12-02): the kernel did not track the drill's provider process. The
+    // kernel's own child that carries the run's marker is the provider all the same.
+    let untracked = adopted::left_running(
+        &team.child_run,
+        crate::provider::process_owner::current_marker().as_deref(),
+        "claude",
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(
+        untracked
+            .iter()
+            .filter(|background| background.adoption == Adoption::BelowProvider)
+            .map(|background| background.pid)
+            .collect::<Vec<_>>(),
+        vec![below[0].pid],
+        "path 4: an untracked provider's command shell is adopted all the same: {untracked:?}"
+    );
+    assert!(
+        !untracked
+            .iter()
+            .any(|background| background.pid == provider_pid),
+        "the provider process itself is never adopted"
+    );
     let _ = provider.kill();
     let _ = provider.wait();
 }

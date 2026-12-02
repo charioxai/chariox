@@ -86,7 +86,12 @@ impl KernelRuntimeState {
             &request.attachment_id,
         )?;
         let store = &self.owned.durable_state_store;
-        if store.agent_wake(&request.wake_id)?.is_some() {
+        if let Some(before) = store.agent_wake(&request.wake_id)? {
+            // A repeated cancel finds the wait already ended: nothing to stop or tell again.
+            let was_live = !matches!(
+                before.state.as_str(),
+                "fired" | "exited" | "lost" | "cancelled"
+            );
             let Outcome::Wakes(wakes) = store.agent_lifecycle(Operation::CancelOwnerWake {
                 id: request.wake_id,
                 room: request.session_id.clone(),
@@ -95,7 +100,9 @@ impl KernelRuntimeState {
             else {
                 unreachable!()
             };
-            self.stop_cancelled_wait_source(&wakes[0]).await;
+            if was_live {
+                self.stop_cancelled_wait_source(&wakes[0]).await;
+            }
             return self.agent_cancellation_response(&request.session_id, &wakes[0].task_id);
         }
         let Outcome::Task(holder) = store.agent_lifecycle(Operation::EndOwnerFollow {

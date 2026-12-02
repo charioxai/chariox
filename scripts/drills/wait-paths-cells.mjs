@@ -94,8 +94,9 @@ try {
   const idle = (session, r) => { const p = session.prompt_states?.[r.agent]; return !p?.active_prompt && !(p?.queued_prompts?.length) }
   // The agent shows as waiting: its turn has ended and its liveness names the wait (and lists it among its waiting events).
   const waitingSeen = (r, kind) => until(async () => {
-    const session = await k.session(r.R)
-    const liveness = session.agent_activity?.[r.agent]?.liveness
+    const state = (await k.rpc({ GetSessionState: { session_id: r.R } })).SessionState
+    const session = state.session
+    const liveness = state.agent_activity?.[r.agent]?.liveness
     const events = liveness?.waiting_events ?? []
     const kinds = [liveness?.waiting_on?.kind, ...events.map(e => e.kind)]
     return idle(session, r) && liveness?.waiting_on && kinds.includes(kind) ? { waiting_on: liveness.waiting_on, waiting_events: events } : null
@@ -133,7 +134,7 @@ try {
     const woke = !!ended && await until(async () => done(await turnsOf(r)).slice(1).some(turn => code === null || whole(turn).includes(`exit=${code}`)), "the wake turn runs", 240000).then(() => true, () => false)
     await keep(id, r)
     const exitOk = code === null || ended?.exit_code === code
-    cell(id, !!(wake && waiting && exitOk && woke), { wake: brief(wake), waiting, ended: brief(ended), woke })
+    cell(id, !!(wake && waiting && exitOk && woke), { wake: brief(wake), waiting, ended: brief(ended), woke, exit_code_seen: ended?.exit_code ?? null })
   }
 
   // WC: the person cancels; the process is gone within 5 s, the agent is told and no turn starts.
@@ -156,10 +157,11 @@ try {
 
   const cells = {
     "W1-process": () => endWakes("W1-process", kernelStarted("W1", "sleep 40; exit 3"), isProcess, 3),
-    "W2-handover": () => endWakes("W2-handover", handOver("W2", "sleep 45; exit 4"), adopted("handed_over"), 4),
+    // The exit code of a command the kernel did not start is read only when the kernel sees its zombie first: recorded, not required.
+    "W2-handover": () => endWakes("W2-handover", handOver("W2", "sleep 45; exit 4"), adopted("handed_over"), null),
     "W2-refuse": async () => {
       const r = await room("w2-refuse")
-      await prompt(r, `Call the chariox events_process tool once with pid 1 and label "W2R", and no argv. Then reply with the exact error text the tool returned, word for word, and nothing else. ${NO_WAIT}`)
+      await prompt(r, `Call the chariox events_process tool once with this turn's task_id and origin_prompt_id, pid 1 and label "W2R", and no argv. Then reply with the exact error text the tool returned, word for word, and nothing else. ${NO_WAIT}`)
       await until(async () => done(await turnsOf(r)).length >= 1, "the turn completes", 240000)
       const turns = await turnsOf(r), wakes = await wakesOf(r)
       await keep("W2-refuse", r)
@@ -212,7 +214,7 @@ try {
       const r = await room("ws-silent")
       mkdirSync(join(r.work, "src"), { recursive: true })
       writeFileSync(join(r.work, "Cargo.toml"), '[package]\nname = "slowcheck"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n')
-      writeFileSync(join(r.work, "src", "lib.rs"), "pub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn slow_sum() {\n        std::thread::sleep(std::time::Duration::from_secs(60));\n        assert_eq!(super::add(2, 2), 4);\n    }\n}\n")
+      writeFileSync(join(r.work, "src", "lib.rs"), "pub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn slow_sum() {\n        std::thread::sleep(std::time::Duration::from_secs(300));\n        assert_eq!(super::add(2, 2), 4);\n    }\n}\n")
       const t0 = Date.now()
       await prompt(r, "Build this crate and run its tests.")
       // Waiting through the kernel: the turn has ended while a wake of the agent is live.
@@ -220,7 +222,7 @@ try {
         const session = await k.session(r.R)
         const wake = (session.agent_wakes ?? []).find(w => w.agent_id === r.agent && live(w))
         return idle(session, r) && done(await turnsOf(r)).length >= 1 && wake ? wake : null
-      }, "the agent waits through the kernel", 45000).catch(() => null)
+      }, "the agent waits through the kernel", 120000).catch(() => null)
       remember(pidOf(waited))
       const sentAt = Date.now()
       await prompt(r, "Quick question while the build runs: reply with the word HERE followed by six times seven, written together with no space, then keep waiting for the build.")
@@ -233,7 +235,7 @@ try {
       const woken = answered > 0 && await until(async () => {
         const turns = await turnsOf(r), wakes = await wakesOf(r)
         return done(turns).length > answered && turns.at(-1).lifecycle === "completed" && wakes.some(w => w.fire_count > 0 || w.state === "exited")
-      }, "the agent is woken at the build's end", 300000).then(() => true, () => false)
+      }, "the agent is woken at the build's end", 600000).then(() => true, () => false)
       await keep("WS-silent", r)
       cell("WS-silent", !!(waited && answered && woken), { waited_on: brief(waited), queued_at_message: !!queued, answer_s: answerS, woken, seconds: Math.round((Date.now() - t0) / 1000) })
     },

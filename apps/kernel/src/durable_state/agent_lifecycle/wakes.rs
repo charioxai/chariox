@@ -836,6 +836,11 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 save(tx, &t)?;
                 wake.exit_code = exit_code;
                 cancel_settle(tx, &mut wake, now)?;
+                // Row 868: a stop someone asked for ends the wait; its exit starts no turn unless a
+                // yield still waits on it (that task must learn its source is gone).
+                if t.state != ExecutionState::Waiting {
+                    handle_cancel_receipt(tx, &wake)?;
+                }
                 return Ok(Outcome::Wakes(vec![wake]));
             }
             wake.state = if exit_code.is_some() {
@@ -989,6 +994,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     save_wake(tx, &wake)?;
                 } else {
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
+                    // Row 868: the person ended the wait of a turn that already ended; the agent
+                    // reads it as a notice at its next turn, and the cancellation starts none. A
+                    // yield on it still gets the receipt: that task must learn its source is gone.
+                    if task.state != ExecutionState::Waiting {
+                        handle_cancel_receipt(tx, &wake)?;
+                    }
                     task = load(tx, &wake.task_id)?;
                 }
                 if let Some(obligation) = task.obligations.iter_mut().find(|o| o.id == id) {

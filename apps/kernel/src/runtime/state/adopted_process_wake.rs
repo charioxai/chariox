@@ -181,14 +181,22 @@ pub(super) fn left_running(
             continue;
         };
         match identity::chain_below(pid, &roots, &parents) {
-            // Below the kernel but not below the provider: the provider's wrapper or helper.
-            Some(chain)
-                if chain
-                    .last()
-                    .and_then(|top| parents.get(top))
-                    .is_none_or(|parent| !provider_pids.contains(parent)) => {}
             Some(chain) => {
-                let unit = tool_unit(provider, &chain, &stats)
+                // The kernel's own child that carries the run's marker is the provider (or its
+                // confinement wrapper): what is below it is the provider's, the child itself is not
+                // a command. A chain that ends at a tracked provider process is below it whole.
+                let Some(top) = chain.last() else {
+                    continue;
+                };
+                let below = if parents.get(top).is_some_and(|p| provider_pids.contains(p)) {
+                    &chain[..]
+                } else {
+                    &chain[..chain.len() - 1]
+                };
+                if below.is_empty() {
+                    continue;
+                }
+                let unit = tool_unit(provider, below, &stats)
                     .and_then(|unit| Some((unit, stats.get(&unit)?.start_ticks)));
                 if let Some((unit, start_ticks)) = unit {
                     if !skip.contains(&unit) && units.insert(unit) {
