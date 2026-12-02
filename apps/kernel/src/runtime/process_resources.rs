@@ -122,6 +122,9 @@ pub(crate) use waits::{
 mod admission_tests;
 #[cfg(target_os = "linux")]
 mod cgroup;
+mod record;
+use record::RunRecord;
+pub(crate) use record::{EndKind, EndPoll};
 /// Processes of one domain the memory controller killed, and the limit that
 /// bound it: the smallest `memory.max` from the domain up, else its peak use
 /// (0 when the host reports neither).
@@ -205,33 +208,24 @@ pub(crate) fn validate_executable(
 }
 
 /// A run's containment (`runtime::containment`): what its processes join
-/// between fork and exec, and how all of them end at once.
+/// between fork and exec, and its record (`record::RunRecord`), the one owner
+/// of how they end and when its leader may be reaped.
 #[derive(Clone)]
-pub(crate) struct Run {
-    #[cfg(target_os = "linux")]
-    cgroup: Arc<cgroup::Domain>,
-    #[cfg(target_os = "macos")]
-    group: Arc<crate::runtime::containment::RunGroup>,
-}
+pub(crate) struct Run(Arc<RunRecord>);
 
 impl Run {
     /// A run of its own for processes of `unit` that no memory watch follows
     /// (an account server); refused when the kernel has no cgroup of its own.
     pub(crate) fn new(unit: &str) -> std::io::Result<Self> {
         #[cfg(target_os = "linux")]
-        return Ok(Self {
-            cgroup: Arc::new(cgroup::Domain::create(
-                &pool::Pool::shared().budget()?,
-                unit,
-            )?),
-        });
+        return Ok(Self(Arc::new(RunRecord::new(cgroup::Domain::create(
+            &pool::Pool::shared().budget()?,
+            unit,
+        )?))));
         #[cfg(not(target_os = "linux"))]
         {
             let _ = unit;
-            Ok(Self {
-                #[cfg(target_os = "macos")]
-                group: Arc::default(),
-            })
+            Ok(Self(Arc::new(RunRecord::new())))
         }
     }
 
@@ -256,7 +250,7 @@ impl Run {
 
     #[cfg(target_os = "linux")]
     fn joining(&self) -> impl Fn() -> std::io::Result<()> + Send + Sync + 'static {
-        let procs = self.cgroup.join_fd();
+        let procs = self.0.domain.join_fd();
         move || {
             // "0" moves the writing process.
             // SAFETY: a descriptor the spawning caller keeps open, and a one-byte buffer.
@@ -286,13 +280,13 @@ impl Run {
     /// that takes no hook (a PTY).
     #[cfg(target_os = "linux")]
     pub(crate) fn procs_path(&self) -> std::path::PathBuf {
-        self.cgroup.path().join("cgroup.procs")
+        self.0.domain.path().join("cgroup.procs")
     }
 
     /// `leader` was spawned by a join: on macOS it leads the run's group.
     pub(crate) fn started(&self, leader: u32) {
         #[cfg(target_os = "macos")]
-        self.group.record(leader);
+        self.0.group.record(leader);
         #[cfg(not(target_os = "macos"))]
         let _ = leader;
     }
@@ -302,13 +296,11 @@ impl Run {
     #[cfg(target_os = "linux")]
     pub(crate) fn adopt(path: &std::path::Path) -> Option<Self> {
         let unit = path.parent()?.file_name()?.to_string_lossy().into_owned();
-        Some(Self {
-            cgroup: Arc::new(cgroup::Domain::adopt(
-                &pool::Pool::shared().budget().ok()?,
-                &unit,
-                path,
-            )?),
-        })
+        Some(Self(Arc::new(RunRecord::new(cgroup::Domain::adopt(
+            &pool::Pool::shared().budget().ok()?,
+            &unit,
+            path,
+        )?))))
     }
 
     /// Ends the run a record at `path` names, which this kernel life or an
@@ -318,12 +310,9 @@ impl Run {
     #[cfg(target_os = "linux")]
     pub(crate) fn end_recorded(path: &std::path::Path) -> bool {
         let taken = Self::adopt(path).or_else(|| {
-            Some(Self {
-                cgroup: Arc::new(cgroup::Domain::adopt_earlier_life(
-                    &pool::Pool::shared().budget().ok()?,
-                    path,
-                )?),
-            })
+            Some(Self(Arc::new(RunRecord::new(
+                cgroup::Domain::adopt_earlier_life(&pool::Pool::shared().budget().ok()?, path)?,
+            ))))
         });
         match taken {
             Some(run) => run.end(),
@@ -352,40 +341,64 @@ impl Run {
         cgroup::UNFREEZABLE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(self.cgroup.path().to_path_buf(), times);
+            .insert(self.0.domain.path().to_path_buf(), times);
     }
 
     /// Where the run is, for a record a later kernel life reads (`Run::adopt`).
     #[cfg(target_os = "linux")]
     pub(crate) fn path(&self) -> &std::path::Path {
-        self.cgroup.path()
+        self.0.domain.path()
     }
 
-    /// Ends `leader` and what still descends from it, and leaves the jobs it
-    /// detached on purpose in the run (a provider restart, not a Stop). On
-    /// macOS that is the leader's own process group.
-    pub(crate) fn end_tree_of(&self, leader: u32) -> bool {
-        #[cfg(target_os = "linux")]
-        return self.cgroup.end_tree_of(leader);
-        #[cfg(target_os = "macos")]
-        self.group.end_tree_of(leader);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = leader;
-            true
+    /// A kill of `pid` this run's end sends from here on stays withheld, as
+    /// for a member asleep where no signal is taken.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn withhold_kill_for_test(pid: u32, withheld: bool) {
+        let mut pids = cgroup::WITHHELD.lock().unwrap_or_else(|e| e.into_inner());
+        if withheld {
+            pids.insert(pid);
+        } else {
+            pids.remove(&pid);
         }
     }
 
-    /// Ends every process of the run; whether none runs any more. On macOS
-    /// only the run's group ends, and the answer comes from its leader's
-    /// owner.
+    /// Asks the record for an end (`RunRecord::request_end`); never blocks.
+    pub(crate) fn request_end(&self, kind: EndKind) {
+        self.0.request_end(kind);
+    }
+
+    /// One bounded step of the end asked for (`RunRecord::poll_end`).
+    pub(crate) fn poll_end(&self) -> EndPoll {
+        self.0.poll_end()
+    }
+
+    /// Whether the leader's owner may reap it (`RunRecord::may_reap`).
+    pub(crate) fn may_reap(&self) -> bool {
+        self.0.may_reap()
+    }
+
+    /// Ends `leader` and what still descends from it, and leaves the jobs it
+    /// detached on purpose in the run (a provider restart, not a Stop): one
+    /// step, which a caller's retry continues from the chosen members.
+    pub(crate) fn end_tree_of(&self, leader: u32) -> EndPoll {
+        self.request_end(EndKind::Selective { leader });
+        self.poll_end()
+    }
+
+    /// Ends every process of the run, for a caller with no tick of its own
+    /// to retry on: whether none runs any more within a second.
     pub(crate) fn end(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        return self.cgroup.end();
-        #[cfg(target_os = "macos")]
-        self.group.end();
-        #[cfg(not(target_os = "linux"))]
-        true
+        self.request_end(EndKind::Whole);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if self.poll_end() == EndPoll::Ended {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -436,7 +449,12 @@ impl OtherKernelRun {
 
     /// Whether a process of the run still runs.
     pub(crate) fn populated(&self) -> bool {
-        cgroup::populated(&self.path)
+        Self::populated_at(&self.path)
+    }
+
+    /// Whether a process of the run at `path` still runs.
+    pub(crate) fn populated_at(path: &std::path::Path) -> bool {
+        cgroup::populated(path)
     }
 }
 
@@ -462,12 +480,12 @@ pub(crate) struct PreparedDomain {
     /// The owner-set hard cap; without one only the shared ceiling applies.
     cap: Option<u64>,
     pool: Arc<pool::Pool>,
-    /// The run's cgroup; none only for a test's watchdog or a handed-over
-    /// process the previous program started outside one.
+    /// The run's record and cgroup; none only for a test's watchdog or a
+    /// handed-over process the previous program started outside one.
     #[cfg(target_os = "linux")]
-    cgroup: Option<Arc<cgroup::Domain>>,
+    record: Option<Arc<RunRecord>>,
     #[cfg(target_os = "macos")]
-    group: Arc<crate::runtime::containment::RunGroup>,
+    record: Arc<RunRecord>,
     /// For a process the previous program started (hot reload).
     #[cfg(target_os = "macos")]
     adopted: bool,
@@ -498,15 +516,18 @@ impl PreparedDomain {
 
     fn in_pool(unit: &str, cap: Option<u64>, pool: Arc<pool::Pool>) -> std::io::Result<Self> {
         #[cfg(target_os = "linux")]
-        let cgroup = Some(Arc::new(cgroup::Domain::create(&pool.budget()?, unit)?));
+        let record = Some(Arc::new(RunRecord::new(cgroup::Domain::create(
+            &pool.budget()?,
+            unit,
+        )?)));
         Ok(Self {
             unit: unit.to_string(),
             cap,
             pool,
             #[cfg(target_os = "linux")]
-            cgroup,
+            record,
             #[cfg(target_os = "macos")]
-            group: Arc::default(),
+            record: Arc::new(RunRecord::new()),
             #[cfg(target_os = "macos")]
             adopted: false,
             // Only Linux has cgroups to tell a workload's processes by.
@@ -526,9 +547,9 @@ impl PreparedDomain {
             cap,
             pool,
             #[cfg(target_os = "linux")]
-            cgroup: None,
+            record: None,
             #[cfg(target_os = "macos")]
-            group: Arc::default(),
+            record: Arc::new(RunRecord::new()),
             #[cfg(target_os = "macos")]
             adopted: false,
             #[cfg(unix)]
@@ -560,7 +581,7 @@ impl PreparedDomain {
                 unit: unit.to_string(),
                 cap: Self::configured_cap()?,
                 pool,
-                cgroup: cgroup.map(Arc::new),
+                record: cgroup.map(|domain| Arc::new(RunRecord::new(domain))),
                 marker: None,
                 submissions: Submissions::new(true),
             })
@@ -607,15 +628,20 @@ impl PreparedDomain {
     pub(crate) fn run(&self) -> std::io::Result<Run> {
         #[cfg(target_os = "linux")]
         return self
-            .cgroup
+            .record
             .clone()
-            .map(|cgroup| Run { cgroup })
+            .map(Run)
             .ok_or_else(|| std::io::Error::other(crate::runtime::containment::REFUSAL));
-        #[cfg(not(target_os = "linux"))]
-        Ok(Run {
-            #[cfg(target_os = "macos")]
-            group: self.group.clone(),
-        })
+        #[cfg(target_os = "macos")]
+        return Ok(Run(self.record.clone()));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Ok(Run(Arc::new(RunRecord::new())))
+    }
+
+    /// The run's cgroup, which the memory watch reads and holds.
+    #[cfg(target_os = "linux")]
+    fn cgroup(&self) -> Option<&Arc<cgroup::Domain>> {
+        self.record.as_ref().map(|record| &record.domain)
     }
 
     /// The workload's command. A run's cgroup is joined at spawn (`Run`);
@@ -649,7 +675,7 @@ impl PreparedDomain {
         // and the stop deadline reach that group again.
         #[cfg(target_os = "macos")]
         if self.adopted {
-            self.group.record(pid);
+            self.record.group.record(pid);
         }
         self.watch(sampling::ProcessTree::new(pid), None)
     }
@@ -675,9 +701,11 @@ impl PreparedDomain {
         listing: Option<projection::Listing>,
     ) -> std::io::Result<ProcessDomain> {
         let root = tree.root();
+        #[cfg(target_os = "linux")]
+        let own_cgroup = self.cgroup().cloned();
         let run = self.run().ok();
         #[cfg(target_os = "linux")]
-        if let Some(group) = &self.cgroup {
+        if let Some(group) = own_cgroup.as_ref() {
             tree.set_cgroup(group.clone());
         }
         #[cfg(unix)]
@@ -685,14 +713,13 @@ impl PreparedDomain {
             tree.set_marker(marker);
         }
         #[cfg(target_os = "linux")]
-        let in_cgroup = self
-            .cgroup
+        let in_cgroup = own_cgroup
             .as_ref()
             .is_some_and(|group| group.accounts_memory());
         #[cfg(not(target_os = "linux"))]
         let in_cgroup = false;
         #[cfg(target_os = "linux")]
-        let cgroup = self.cgroup.as_ref().map(|group| group.path().to_path_buf());
+        let cgroup = own_cgroup.as_ref().map(|group| group.path().to_path_buf());
         #[cfg(target_os = "linux")]
         let oom_baseline = cgroup.as_deref().map_or(0, cgroup::oom_kills);
         #[cfg(not(target_os = "linux"))]
@@ -762,7 +789,7 @@ impl PreparedDomain {
                 #[cfg(target_os = "linux")]
                 let ended = released
                     && samples.is_empty()
-                    && match &self.cgroup {
+                    && match own_cgroup.as_ref() {
                         Some(group) => group.pids().is_ok_and(|pids| pids.is_empty()),
                         None => tree.left_nothing_running(),
                     };
@@ -904,7 +931,7 @@ impl PreparedDomain {
                     observation.owned = Some(tree.owned());
                 }
                 #[cfg(target_os = "linux")]
-                let unit_charged = self.cgroup.as_ref().and_then(|group| group.unit_charged());
+                let unit_charged = own_cgroup.as_ref().and_then(|group| group.unit_charged());
                 #[cfg(not(target_os = "linux"))]
                 let unit_charged = None;
                 self.pool.enforce(&watched, unit_charged);
@@ -977,7 +1004,7 @@ impl PreparedDomain {
                                 notice,
                             });
                             #[cfg(target_os = "linux")]
-                            if let Some(group) = &self.cgroup {
+                            if let Some(group) = own_cgroup.as_ref() {
                                 group.terminate();
                             }
                         } else {
@@ -1004,7 +1031,7 @@ impl PreparedDomain {
                             },
                             || {
                                 #[cfg(target_os = "linux")]
-                                if let Some(group) = &self.cgroup {
+                                if let Some(group) = own_cgroup.as_ref() {
                                     group.terminate();
                                 }
                             },
@@ -1025,7 +1052,7 @@ impl PreparedDomain {
                         if let Some(pid) = frozen_root {
                             let gate = self.pool.hold_gate();
                             #[cfg(target_os = "linux")]
-                            let by_cgroup = self.cgroup.as_ref().is_some_and(|group| group.freeze(false));
+                            let by_cgroup = own_cgroup.as_ref().is_some_and(|group| group.freeze(false));
                             #[cfg(not(target_os = "linux"))]
                             let by_cgroup = false;
                             if !by_cgroup {
@@ -1076,7 +1103,7 @@ impl PreparedDomain {
                         }
                         let held = {
                             #[cfg(target_os = "linux")]
-                            let by_cgroup = self.cgroup.as_ref().is_some_and(|group| group.freeze(freeze));
+                            let by_cgroup = own_cgroup.as_ref().is_some_and(|group| group.freeze(freeze));
                             #[cfg(not(target_os = "linux"))]
                             let by_cgroup = false;
                             by_cgroup || {

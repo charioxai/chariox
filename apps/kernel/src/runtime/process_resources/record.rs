@@ -1,0 +1,175 @@
+//! The one owner of a run's processes. A run's processes are created in one
+//! place (`Run`), and every path that ends, waits on or reaps them asks this
+//! record: which processes are the run's, which of them an end chose, what
+//! kind of end was asked for, and whether the leader may be reaped yet. No
+//! path signals or reaps a run's processes on its own.
+//!
+//! Linux: the run is its cgroup. A whole end freezes it and writes
+//! `cgroup.kill`. A selective end (a provider restart) chooses, under a
+//! completed freeze, the leader and everything still descending from it, and
+//! records each by PID and start, so a retry waits for and signals exactly
+//! those, never a tree rebuilt from a leader PID that may be gone.
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+
+/// What an end of the run ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndKind {
+    /// A provider restart: `leader` and what still descends from it, in any
+    /// group. Jobs whose parent already left were handed off and stay.
+    Selective { leader: u32 },
+    /// A Stop: every process of the run.
+    Whole,
+}
+
+/// Whether what an end asked for is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndPoll {
+    Pending,
+    Ended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Phase {
+    /// No end asked for.
+    #[default]
+    Running,
+    /// A selective end asked for and nothing chosen yet: nothing signalled.
+    Selecting,
+    /// The members were chosen and signalled; waiting for them to go.
+    Signalled,
+    Ended,
+}
+
+#[derive(Default)]
+struct End {
+    kind: Option<EndKind>,
+    /// The members a selective end chose, by PID and start.
+    selection: BTreeSet<(u32, u64)>,
+    phase: Phase,
+}
+
+pub(crate) struct RunRecord {
+    #[cfg(target_os = "linux")]
+    pub(super) domain: std::sync::Arc<super::cgroup::Domain>,
+    #[cfg(target_os = "macos")]
+    pub(super) group: crate::runtime::containment::RunGroup,
+    end: Mutex<End>,
+}
+
+impl RunRecord {
+    #[cfg(target_os = "linux")]
+    pub(super) fn new(domain: super::cgroup::Domain) -> Self {
+        Self {
+            domain: std::sync::Arc::new(domain),
+            end: Mutex::default(),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn new() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            group: Default::default(),
+            end: Mutex::default(),
+        }
+    }
+
+    fn end(&self) -> std::sync::MutexGuard<'_, End> {
+        self.end.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks for an end; never blocks and signals nothing (`poll_end` does).
+    /// A whole end overrides a selective one; a selective end never narrows
+    /// a whole one.
+    pub(crate) fn request_end(&self, kind: EndKind) {
+        let mut end = self.end();
+        match (end.kind, kind) {
+            (Some(EndKind::Whole), _) => {}
+            (Some(current), asked) if current == asked => {}
+            _ => {
+                *end = End {
+                    kind: Some(kind),
+                    selection: BTreeSet::new(),
+                    phase: Phase::Selecting,
+                };
+            }
+        }
+    }
+
+    /// Takes the end one bounded step further: no sleep longer than 10 ms,
+    /// so a caller retries on its own tick.
+    pub(crate) fn poll_end(&self) -> EndPoll {
+        let mut end = self.end();
+        match (end.kind, end.phase) {
+            (_, Phase::Ended) => EndPoll::Ended,
+            (None, _) => EndPoll::Pending,
+            (Some(kind), _) => {
+                let ended = self.step(&mut end, kind);
+                if ended {
+                    end.phase = Phase::Ended;
+                    end.selection.clear();
+                    EndPoll::Ended
+                } else {
+                    EndPoll::Pending
+                }
+            }
+        }
+    }
+
+    /// Whether the leader's owner may reap it: once the end is over, or
+    /// nothing was asked. On Linux a selective end's members are recorded by
+    /// identity, so the leader may go once they are chosen.
+    pub(crate) fn may_reap(&self) -> bool {
+        let end = self.end();
+        let chosen = matches!(end.kind, Some(EndKind::Selective { .. }))
+            && end.phase == Phase::Signalled;
+        end.kind.is_none() || end.phase == Phase::Ended || (chosen && cfg!(target_os = "linux"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn step(&self, end: &mut End, kind: EndKind) -> bool {
+        let domain = &self.domain;
+        match kind {
+            EndKind::Whole => {
+                end.phase = Phase::Signalled;
+                domain.freeze(true);
+                domain.terminate();
+                !super::cgroup::populated(domain.path())
+            }
+            EndKind::Selective { leader } => {
+                if end.phase == Phase::Selecting {
+                    let Some(selection) = domain.select_tree_of(leader) else {
+                        // Unfrozen, a member read may exit and its PID go to
+                        // another process: nothing is chosen or signalled.
+                        return false;
+                    };
+                    end.selection = selection;
+                    end.phase = Phase::Signalled;
+                    return end.selection.is_empty();
+                }
+                end.selection = domain.still_present(&end.selection);
+                for (pid, _) in &end.selection {
+                    // Still a member with the start it was chosen with: the
+                    // same process, which a kill already reached unless it
+                    // sleeps where no signal is taken.
+                    domain.kill_member(*pid);
+                }
+                end.selection.is_empty()
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn step(&self, end: &mut End, kind: EndKind) -> bool {
+        end.phase = Phase::Signalled;
+        #[cfg(target_os = "macos")]
+        match kind {
+            EndKind::Whole => self.group.end(),
+            EndKind::Selective { leader } => self.group.end_tree_of(leader),
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = kind;
+        true
+    }
+}

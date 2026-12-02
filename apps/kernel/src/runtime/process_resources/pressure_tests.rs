@@ -331,7 +331,7 @@ pub(super) fn domain(pool: &Arc<pool::Pool>, unit: &str, cgroup: bool) -> Prepar
     if cgroup {
         let prepared = PreparedDomain::in_pool(unit, None, pool.clone()).unwrap();
         #[cfg(target_os = "linux")]
-        assert!(prepared.cgroup.is_some(), "cgroup delegation required");
+        assert!(prepared.cgroup().is_some(), "cgroup delegation required");
         prepared
     } else {
         PreparedDomain::watchdog(unit, None, pool.clone())

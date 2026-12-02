@@ -1,7 +1,7 @@
 use std::io::BufRead;
 use std::process::Stdio;
 
-use crate::runtime::process_resources::PreparedDomain;
+use crate::runtime::process_resources::{EndPoll, PreparedDomain, Run};
 use crate::shutdown::deadline_exit_test;
 
 /// Running, not a zombie its new parent has yet to reap.
@@ -95,12 +95,17 @@ fn a_tree_whose_run_does_not_freeze_is_not_signalled_and_not_left_frozen() {
         .stderr(Stdio::null());
     let mut leader = crate::process_spawn::spawn_command(command, &run).unwrap();
     run.never_frozen_for_test();
-    let ended = run.end_tree_of(leader.id());
+    let ended = run.end_tree_of(leader.id()) == EndPoll::Ended;
     let freeze = std::fs::read_to_string(run.path().join("cgroup.freeze")).unwrap();
     let alive = running(leader.id());
+    let may_reap = run.may_reap();
     run.end();
     let _ = leader.wait();
     assert!(!ended, "an unfrozen tree is not reported ended");
+    assert!(
+        !may_reap,
+        "a leader nothing was chosen for may not be reaped"
+    );
     assert!(
         alive,
         "nothing is signalled by PID while the run is not frozen"
@@ -175,4 +180,122 @@ fn kernels_started_in_one_cgroup_each_take_a_cgroup_of_their_own_inside_it() {
         );
     }
     assert_ne!(first, second, "two kernels share one cgroup");
+}
+
+/// A run's leader with a helper it still parents and a job it detached (its
+/// launching subshell already left), and their PIDs.
+fn leader_with_helper_and_job(run: &Run) -> (std::process::Child, u32, u32) {
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "sleep 303 & echo $!; (sleep 304 & echo $!); wait"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut leader = crate::process_spawn::spawn_command(command, run).unwrap();
+    let mut lines = std::io::BufReader::new(leader.stdout.take().unwrap()).lines();
+    let mut next = || {
+        lines
+            .next()
+            .unwrap()
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+    };
+    let (helper, job) = (next(), next());
+    (leader, helper, job)
+}
+
+fn until(within: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
+/// A provider restart chooses the leader's tree once, under the freeze. A
+/// helper still there after its kill (asleep where no signal is taken) keeps
+/// the end pending after the leader is reaped, and the retry waits for and
+/// signals exactly the chosen members, never a tree rebuilt from the leader's
+/// PID. The detached job stays.
+#[test]
+fn a_chosen_helper_that_outlives_its_kill_keeps_the_end_pending_after_the_leader_is_reaped() {
+    let run = Run::new("selection-retry").unwrap();
+    let (mut leader, helper, job) = leader_with_helper_and_job(&run);
+    Run::withhold_kill_for_test(helper, true);
+    let first = run.end_tree_of(leader.id());
+    let leader_gone = until(std::time::Duration::from_secs(2), || {
+        leader.try_wait().unwrap().is_some()
+    });
+    let may_reap = run.may_reap();
+    let retried = run.poll_end();
+    let helper_ran = running(helper);
+    Run::withhold_kill_for_test(helper, false);
+    let ended = until(std::time::Duration::from_secs(2), || {
+        run.poll_end() == EndPoll::Ended
+    });
+    let helper_gone = until(std::time::Duration::from_secs(2), || !running(helper));
+    let job_kept = running(job);
+    run.end();
+    let job_gone = until(std::time::Duration::from_secs(2), || !running(job));
+    assert_eq!(first, EndPoll::Pending, "a helper still runs");
+    assert!(leader_gone, "the leader was not ended");
+    assert!(
+        may_reap,
+        "the chosen members are recorded: the leader may be reaped"
+    );
+    assert_eq!(
+        retried,
+        EndPoll::Pending,
+        "the retry reported the end over while a chosen helper still ran"
+    );
+    assert!(
+        helper_ran,
+        "the withheld helper stands in for one still running"
+    );
+    assert!(ended, "the retry did not end the chosen helper");
+    assert!(helper_gone, "the chosen helper outlived the end");
+    assert!(
+        job_kept,
+        "a provider restart ended a job its parent detached"
+    );
+    assert!(job_gone, "the run's Stop left the job running");
+}
+
+/// Dropping a run's last hold kills what still runs there and never waits
+/// for it: a member that stays (asleep where no signal is taken) holds no
+/// caller. Its cgroup goes once it is empty, at a later run's start.
+#[test]
+fn dropping_a_run_never_waits_for_its_members() {
+    let run = Run::new("drop-no-wait").unwrap();
+    let path = run.path().to_path_buf();
+    let mut command = std::process::Command::new("/bin/sleep");
+    command
+        .arg("305")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut member = crate::process_spawn::spawn_command(command, &run).unwrap();
+    Run::withhold_kill_for_test(member.id(), true);
+    let started = std::time::Instant::now();
+    drop(run);
+    let took = started.elapsed();
+    Run::withhold_kill_for_test(member.id(), false);
+    let _ = member.kill();
+    let _ = member.wait();
+    let emptied = until(std::time::Duration::from_secs(2), || {
+        !crate::runtime::process_resources::OtherKernelRun::populated_at(&path)
+    });
+    drop(Run::new("drop-no-wait").unwrap());
+    let removed = !path.exists();
+    assert!(
+        took < std::time::Duration::from_millis(200),
+        "dropping a run waited {took:?} for a member that stayed"
+    );
+    assert!(emptied, "the member did not end");
+    assert!(removed, "the emptied cgroup was not removed later");
 }

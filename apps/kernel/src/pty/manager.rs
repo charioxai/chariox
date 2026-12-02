@@ -604,7 +604,9 @@ impl PtyProcess {
     /// jobs it detached stay in its run for the agent. Whether those are gone.
     fn end_leader_tree(&self, leader: i32) -> bool {
         match (self.resources.run(), u32::try_from(leader)) {
-            (Some(run), Ok(leader)) => run.end_tree_of(leader),
+            (Some(run), Ok(leader)) => {
+                run.end_tree_of(leader) == crate::runtime::process_resources::EndPoll::Ended
+            }
             _ => true,
         }
     }

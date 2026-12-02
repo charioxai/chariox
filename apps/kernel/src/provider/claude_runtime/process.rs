@@ -37,7 +37,7 @@ impl ClaudeOwnedChild {
             if whole_run {
                 run.end()
             } else {
-                run.end_tree_of(leader)
+                run.end_tree_of(leader) == crate::runtime::process_resources::EndPoll::Ended
             }
         });
         if !(ended || whole_run) {

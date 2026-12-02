@@ -209,7 +209,7 @@ mod tests {
         let prepared =
             PreparedDomain::in_pool("handover-domain-unit", None, super::super::tests::roomy())
                 .unwrap();
-        assert!(prepared.cgroup.is_some(), "cgroup delegation required");
+        assert!(prepared.cgroup().is_some(), "cgroup delegation required");
         let (program, args) = prepared.command(
             "/bin/sh".into(),
             vec![

@@ -3,7 +3,7 @@
 //! children join it before they exec, so whatever they start, in any session,
 //! is inside, and the run ends with one `cgroup.kill`. An owner's runs share
 //! the unit's memory accounting; a run's own directory carries no memory files.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ struct Unit {
 }
 impl Drop for Unit {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.path);
+        remove_later(&self.path);
     }
 }
 
@@ -130,6 +130,11 @@ impl Budget {
 /// freezes fail.
 #[cfg(test)]
 pub(super) static UNFREEZABLE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+/// Members whose kill a test withholds, as one asleep where no signal is
+/// taken (uninterruptible I/O) stays after its kill.
+#[cfg(test)]
+pub(super) static WITHHELD: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 /// One run's cgroup. Dropping it ends what still runs there.
 pub(super) struct Domain {
@@ -290,6 +295,15 @@ impl Domain {
     }
 
     pub fn terminate(&self) {
+        #[cfg(test)]
+        if self.pids().unwrap_or_default().iter().any(|pid| {
+            WITHHELD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(pid)
+        }) {
+            return;
+        }
         // SAFETY: a descriptor this run holds and a one-byte buffer.
         unsafe { libc::write(self.kill.as_raw_fd(), b"1".as_ptr().cast(), 1) };
     }
@@ -304,30 +318,27 @@ impl Domain {
         .is_ok()
     }
 
-    /// Ends `leader` and everything it started that still descends from it,
-    /// in any session or group, and leaves the rest of the run: jobs whose
-    /// parent already left, detached on purpose. The run is frozen while its
-    /// members are read, so none forks or exits and no PID read is reused
-    /// before its signal. Only the run's own members are read. Whether all of
-    /// them are gone.
-    pub fn end_tree_of(&self, leader: u32) -> bool {
+    /// Chooses `leader` and everything it started that still descends from
+    /// it, in any session or group, and kills them; the rest of the run
+    /// (jobs whose parent already left, detached on purpose) stays. The run
+    /// is frozen while its members are read, so none forks or exits and no
+    /// PID read is reused before its signal. None, with nothing signalled,
+    /// when the freeze does not complete.
+    pub fn select_tree_of(&self, leader: u32) -> Option<BTreeSet<(u32, u64)>> {
         let requested = self.freeze(true);
         if !(requested && self.wait_frozen()) {
-            // Unfrozen, a member read here may exit and its PID go to another
-            // process before the signal: nothing is signalled, and a later
-            // attempt tries again. The request never stays behind to hold the
-            // jobs the run keeps.
+            // The request never stays behind to hold the jobs the run keeps.
             if requested {
                 self.freeze(false);
             }
-            return false;
+            return None;
         }
         let members = self.pids().unwrap_or_default();
         let parents: BTreeMap<u32, u32> = members
             .iter()
             .filter_map(|pid| Some((*pid, parent_of(*pid)?)))
             .collect();
-        let mut tree = std::collections::BTreeSet::from([leader]);
+        let mut tree = BTreeSet::from([leader]);
         loop {
             let before = tree.len();
             for (pid, parent) in &parents {
@@ -339,21 +350,46 @@ impl Domain {
                 break;
             }
         }
-        tree.retain(|pid| *pid > 1 && members.contains(pid));
-        for pid in &tree {
-            // SAFETY: a member of the frozen run, which cannot exit before this signal.
-            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+        let selection: BTreeSet<(u32, u64)> = tree
+            .into_iter()
+            .filter(|pid| *pid > 1 && members.contains(pid))
+            .filter_map(|pid| Some((pid, start_of(pid)?)))
+            .collect();
+        for (pid, _) in &selection {
+            // A member of the frozen run, which cannot exit before this signal.
+            self.kill_member(*pid);
         }
         self.freeze(false);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        let alive = || {
-            let members = self.pids().unwrap_or_default();
-            tree.iter().any(|pid| members.contains(pid))
-        };
-        while alive() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        Some(selection)
+    }
+
+    /// The chosen members still in the run with the start they were chosen
+    /// with.
+    pub fn still_present(&self, selection: &BTreeSet<(u32, u64)>) -> BTreeSet<(u32, u64)> {
+        let members = self.pids().unwrap_or_default();
+        selection
+            .iter()
+            .filter(|(pid, start)| members.contains(pid) && start_of(*pid) == Some(*start))
+            .copied()
+            .collect()
+    }
+
+    /// SIGKILL for a member the caller just verified.
+    pub fn kill_member(&self, pid: u32) {
+        #[cfg(test)]
+        if WITHHELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
+        {
+            return;
         }
-        !alive()
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
+            // SAFETY: one process, never a group or every process (pid > 1).
+            if pid > 1 {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
     }
 
     fn wait_frozen(&self) -> bool {
@@ -367,7 +403,9 @@ impl Domain {
             *failing -= 1;
             return false;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        // Bounded: a freeze that takes longer is withdrawn and asked again
+        // on the caller's next tick.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
         loop {
             let frozen = std::fs::read_to_string(self.path.join("cgroup.events"))
                 .is_ok_and(|text| text.lines().any(|line| line == "frozen 1"));
@@ -377,32 +415,30 @@ impl Domain {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-
-    /// Ends every process of the run, whatever session or group it is in, and
-    /// whether nothing runs there any more. Frozen first, so nothing forks
-    /// while the kill goes out.
-    pub fn end(&self) -> bool {
-        self.freeze(true);
-        self.terminate();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while populated(&self.path) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        !populated(&self.path)
-    }
 }
 impl Drop for Domain {
+    /// Kills what still runs and never waits: a cgroup still emptying is
+    /// removed by a later run's start or drop.
     fn drop(&mut self) {
-        self.end();
-        remove_empty(&self.path);
-        if self.path.exists() {
-            crate::logging::warn_with_fields(
-                "process_resources.cleanup",
-                "could not remove empty process cgroup",
-                serde_json::json!({"path": self.path}),
-            );
-        }
+        self.freeze(true);
+        self.terminate();
+        remove_later(&self.path);
     }
+}
+
+/// Run and unit cgroups killed but not yet empty, removed once they are.
+static LEFT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Removes `path` now if it is empty, else keeps it for a later attempt;
+/// retries the cgroups left earlier, deepest first.
+fn remove_later(path: &Path) {
+    let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    left.push(path.to_path_buf());
+    left.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    left.retain(|path| {
+        remove_empty(path);
+        path.exists()
+    });
 }
 
 /// A cgroup that cannot be read (short of descriptors) may still hold processes.
@@ -415,9 +451,20 @@ pub(super) fn populated(path: &Path) -> bool {
 
 /// The parent of a run's member, from its own stat line.
 fn parent_of(pid: u32) -> Option<u32> {
+    stat_field(pid, 1)
+}
+
+/// When a process started (clock ticks since boot): with its PID, which
+/// process it is.
+fn start_of(pid: u32) -> Option<u64> {
+    stat_field(pid, 19)
+}
+
+/// Field `index` after the command name of a process's stat line.
+fn stat_field<T: std::str::FromStr>(pid: u32, index: usize) -> Option<T> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, rest) = stat.rsplit_once(") ")?;
-    rest.split_whitespace().nth(1)?.parse().ok()
+    rest.split_whitespace().nth(index)?.parse().ok()
 }
 
 fn parse_members(procs: &str) -> Vec<u32> {

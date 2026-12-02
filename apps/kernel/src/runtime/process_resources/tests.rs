@@ -97,8 +97,7 @@ fn watchdog_kills_only_its_owned_memory_tree_and_names_the_limit() {
 fn linux_memory_limit_kills_the_entire_cgroup_and_cleans_it_up() {
     let prepared = PreparedDomain::in_pool("test-unit", Some(32 * MIB), roomy()).unwrap();
     let path = prepared
-        .cgroup
-        .as_ref()
+        .cgroup()
         .expect("cgroup delegation required")
         .path()
         .to_owned();
@@ -171,7 +170,7 @@ fn outside_end_uses_issued_ids_and_keeps_an_unrelated_process_alive() {
 fn cgroup_observations_include_children_that_detach_between_samples() {
     use std::io::{BufRead, Write};
     let prepared = PreparedDomain::in_pool("test-unit", Some(64 * MIB), roomy()).unwrap();
-    assert!(prepared.cgroup.is_some(), "cgroup delegation required");
+    assert!(prepared.cgroup().is_some(), "cgroup delegation required");
     let script = "import os,time,sys\nsys.stdin.readline()\np=os.fork()\nif p==0:\n c=os.fork()\n if c==0:\n  os.setsid(); time.sleep(30); os._exit(0)\n print(c,flush=True); os._exit(0)\nos.waitpid(p,0); time.sleep(30)";
     let (program, args) = prepared.command("python3".into(), vec!["-c".into(), script.into()]);
     let mut child = prepared
@@ -399,8 +398,7 @@ fn watchdog_covers_children_created_after_shell_exec() {
 fn linux_controller_ends_a_runaway_before_the_oom_killer() {
     let prepared = PreparedDomain::in_pool("test-unit", Some(32 * MIB), roomy()).unwrap();
     let path = prepared
-        .cgroup
-        .as_ref()
+        .cgroup()
         .expect("cgroup delegation required")
         .path()
         .to_owned();
@@ -501,8 +499,7 @@ fn watchdog_counts_an_owners_workloads_together() {
 fn an_owner_without_a_cap_has_no_default_limit() {
     let prepared = PreparedDomain::in_pool("uncapped-test", None, roomy()).unwrap();
     let unit = prepared
-        .cgroup
-        .as_ref()
+        .cgroup()
         .expect("cgroup delegation required")
         .path()
         .parent()
