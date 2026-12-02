@@ -2347,7 +2347,7 @@ impl Rig {
             .clone()
     }
 
-    async fn switch_trigger_off(&self, trigger: &str) {
+    async fn switch_trigger(&self, trigger: &str, enabled: bool) {
         self.runtime
             .update_agent_trigger(
                 UpdateAgentTriggerRequest {
@@ -2355,7 +2355,7 @@ impl Rig {
                     trigger_id: trigger.into(),
                     busy_policy: None,
                     prompt: None,
-                    enabled: Some(false),
+                    enabled: Some(enabled),
                 },
                 "local",
             )
@@ -2416,7 +2416,7 @@ async fn an_agent_whose_notification_trigger_is_off_is_woken_once_by_the_start_o
     for (sweep_first, queued) in [(true, false), (false, false), (true, true), (false, true)] {
         let rig = rig().await;
         let run = a_followed_run_the_agent_started(&rig, queued).await;
-        rig.switch_trigger_off(&run.trigger).await;
+        rig.switch_trigger(&run.trigger, false).await;
         the_started_run_ends(&rig, &run);
         if sweep_first {
             rig.runtime.sweep_agent_lifecycle().await.unwrap();
@@ -2438,6 +2438,41 @@ async fn an_agent_whose_notification_trigger_is_off_is_woken_once_by_the_start_o
             "the start's receipt is the wake ({case})"
         );
         assert_ne!(rig.start_obligation_status(), "satisfied", "{case}");
+    }
+}
+
+// Row 599: once the start's receipt has woken the agent of a run whose trigger was off, that
+// wake is the one for the run's end: switching the trigger back on admits no notification of it.
+#[tokio::test]
+async fn a_trigger_switched_back_on_after_the_receipt_woke_the_agent_wakes_it_no_more() {
+    for (sweep_first, queued) in [(true, false), (false, false), (true, true), (false, true)] {
+        let rig = rig().await;
+        let run = a_followed_run_the_agent_started(&rig, queued).await;
+        rig.switch_trigger(&run.trigger, false).await;
+        the_started_run_ends(&rig, &run);
+        if sweep_first {
+            rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        }
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        let case = format!("sweep_first={sweep_first} queued={queued}");
+        assert_eq!(rig.start_receipts(&run.started).len(), 1, "{case}");
+
+        rig.switch_trigger(&run.trigger, true).await;
+        // The router tries an accepted occurrence again a second after its last try.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        rig.pass().await;
+
+        assert!(
+            rig.queued_prompts().is_empty(),
+            "the receipt was the wake: no notification prompt ({case})"
+        );
+        let receipts = rig.start_receipts(&run.started);
+        assert_eq!(receipts.len(), 1, "{case}: {receipts:?}");
+        assert_eq!(receipts[0].state, "pending", "{case}");
     }
 }
 

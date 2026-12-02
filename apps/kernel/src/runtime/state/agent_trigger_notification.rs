@@ -738,6 +738,42 @@ impl KernelRuntimeState {
         {
             return Ok(None);
         }
+        // Row 599: the run end's one wake is claimed before admission. A start's receipt that
+        // claimed it first has woken the agent, and the occurrence is delivered without a prompt.
+        if !self
+            .owned
+            .durable_state_store
+            .claim_run_end_wake_for_notification(receipt_id)?
+        {
+            return Ok(None);
+        }
+        let admitted = self
+            .admit_agent_notification(session_id, agent_id, trigger_id, receipt_id, payload, hold)
+            .await;
+        if matches!(admitted, Ok(Some(_))) {
+            return admitted;
+        }
+        let released = self
+            .owned
+            .durable_state_store
+            .release_run_end_wake_for_notification(receipt_id);
+        admitted.and_then(|prompt| released.map(|()| prompt))
+    }
+
+    /// Admits the prompt of one accepted receipt whose wake this notification holds.
+    async fn admit_agent_notification(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        trigger_id: &str,
+        receipt_id: &str,
+        payload: serde_json::Value,
+        hold: NotificationHold<'_>,
+    ) -> Result<Option<String>, DaemonError> {
+        let deadline = payload
+            .get("deadline_ms")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| store::error("notification deadline missing"))?;
         self.owned
             .ensure_agent_before_deadline(session_id, agent_id)?;
         let operation_id =

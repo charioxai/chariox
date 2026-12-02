@@ -12,6 +12,7 @@ pub(crate) mod outside_agent;
 mod outside_agent_tests;
 pub(crate) mod remote_install;
 mod run_attention;
+pub(crate) mod run_end_wake;
 pub(crate) mod run_finished;
 #[cfg(test)]
 mod run_finished_tests;
@@ -207,6 +208,7 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     )
     .map_err(sql)?;
     agent_lineage::initialize(db).map_err(sql)?;
+    run_end_wake::initialize(db).map_err(sql)?;
     subscription_settings::initialize(db).map_err(sql)?;
     watcher::initialize(db).map_err(sql)?;
     prune_occurrences(db).map_err(sql)?;
@@ -311,6 +313,22 @@ pub(crate) enum NotificationOperation {
         session: String,
         notification_prompt: String,
         active_prompt: String,
+    },
+    /// Row 599: the router claims the run end's one wake before admitting this receipt's prompt.
+    ClaimRunEndWake {
+        receipt_id: String,
+        now: u64,
+    },
+    /// The router admitted no prompt for this receipt: its claim of the wake is let go.
+    ReleaseRunEndWake {
+        receipt_id: String,
+    },
+    /// The sweep claims the run end's one wake before writing its start's receipt.
+    ClaimRunEndReceipt {
+        room: String,
+        agent: String,
+        run: String,
+        now: u64,
     },
     /// A local or remote attach made under an ephemeral external access grant.
     Granted {
@@ -425,6 +443,8 @@ pub(crate) enum NotificationOutcome {
     Parked(bool),
     LineageReserved,
     SteerBound,
+    /// Whether the claimant holds the run end's wake.
+    RunEndWake(bool),
     Protected(Option<WorkflowNotificationEnvelope>),
     Retired(Vec<(WorkflowNotificationSubscription, remote_install::Generation)>),
     Reconciles(Vec<remote_install::RemoteReconcile>),
@@ -888,6 +908,23 @@ fn apply(
             agent_lineage::reserve_in(tx, &receipt_id, &operation_id).map_err(sql)?;
             Ok(NotificationOutcome::LineageReserved)
         }
+        NotificationOperation::ClaimRunEndWake { receipt_id, now } => {
+            run_end_wake::claim_for_notification(tx, &receipt_id, now)
+                .map(NotificationOutcome::RunEndWake)
+                .map_err(sql)
+        }
+        NotificationOperation::ReleaseRunEndWake { receipt_id } => {
+            run_end_wake::release_for_notification(tx, &receipt_id).map_err(sql)?;
+            Ok(NotificationOutcome::Swept)
+        }
+        NotificationOperation::ClaimRunEndReceipt {
+            room,
+            agent,
+            run,
+            now,
+        } => run_end_wake::claim_for_receipt(tx, &room, &agent, &run, now)
+            .map(NotificationOutcome::RunEndWake)
+            .map_err(sql),
         NotificationOperation::BindAgentSteer {
             session,
             notification_prompt,
@@ -1052,6 +1089,7 @@ fn apply(
         }
         NotificationOperation::Sweep { now } => {
             prune_occurrences(tx).map_err(sql)?;
+            run_end_wake::prune(tx, now).map_err(sql)?;
             // Routing goes on if expiry fails; the unread rows are retried by the next sweep.
             if let Err(error) =
                 crate::durable_state::agent_lifecycle::outside::expire_notifications(tx, now)
@@ -1376,29 +1414,52 @@ impl DurableKernelStateStore {
         run: &str,
     ) -> Result<Vec<String>, DaemonError> {
         let db = self.lock_connection("workflow.notifications.run_end_in_transit")?;
-        let mut statement = db
-            .prepare(
-                "SELECT s.automation_id FROM app_outbox o JOIN app_automations s
-                   ON s.automation_id=o.automation_id AND s.source_kind='workflow_completion'
-                 WHERE o.source_kind='workflow_completion' AND o.occurrence_id=?3
-                   AND o.state IN ('retryable','accepted') AND o.expires_at_ms>?4
-                   AND o.queued_prompt_id IS NULL AND s.status='active'
-                   AND json_extract(s.notification_json,'$.target_kind')='agent'
-                   AND json_extract(s.notification_json,'$.session_id')=?1
-                   AND json_extract(s.notification_json,'$.endpoint_id')=?2
-                   AND NOT EXISTS(SELECT 1 FROM notification_subscription_settings x
-                     WHERE x.subscription_id=s.automation_id AND (x.paused<>0 OR x.parked_reason IS NOT NULL))",
-            )
-            .map_err(sql)?;
-        let subscriptions = statement
-            .query_map(
-                params![room, agent, run, crate::session::unix_epoch_ms() as i64],
-                |row| row.get(0),
-            )
-            .map_err(sql)?
-            .collect::<Result<_, _>>()
-            .map_err(sql);
-        subscriptions
+        run_end_wake::in_transit(&db, room, agent, run, crate::session::unix_epoch_ms())
+            .map_err(sql)
+    }
+
+    /// Row 599: true when the notification of `receipt_id` may wake its agent; false when the
+    /// start's receipt of the same run end already did, and the occurrence is now delivered.
+    pub(crate) fn claim_run_end_wake_for_notification(
+        &self,
+        receipt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        self.run_end_wake(NotificationOperation::ClaimRunEndWake {
+            receipt_id: receipt_id.into(),
+            now: crate::session::unix_epoch_ms(),
+        })
+    }
+
+    pub(crate) fn release_run_end_wake_for_notification(
+        &self,
+        receipt_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.notify(NotificationOperation::ReleaseRunEndWake {
+            receipt_id: receipt_id.into(),
+        })
+        .map(drop)
+    }
+
+    /// Row 599: true when the start's receipt of `run`'s end may be written for `agent` now.
+    pub(crate) fn claim_run_end_wake_for_receipt(
+        &self,
+        room: &str,
+        agent: &str,
+        run: &str,
+    ) -> Result<bool, DaemonError> {
+        self.run_end_wake(NotificationOperation::ClaimRunEndReceipt {
+            room: room.into(),
+            agent: agent.into(),
+            run: run.into(),
+            now: crate::session::unix_epoch_ms(),
+        })
+    }
+
+    fn run_end_wake(&self, operation: NotificationOperation) -> Result<bool, DaemonError> {
+        match self.notify(operation)? {
+            NotificationOutcome::RunEndWake(held) => Ok(held),
+            _ => Err(error("unexpected run end wake result")),
+        }
     }
 
     /// The prompt already admitted for a receipt that is still waiting for settlement.

@@ -2057,6 +2057,7 @@ impl KernelRuntimeState {
                 // Row 599: an agent that also follows this run is told its end once, by the
                 // run's notification. This receipt waits while a trigger that is on can still
                 // admit it, then arrives handled; with none, the receipt itself is the wake.
+                // Which of the two wakes the agent is one durable claim, taken by the first.
                 if let Some(run) = workflow_source.as_ref() {
                     let in_transit = self
                         .owned
@@ -2073,7 +2074,11 @@ impl KernelRuntimeState {
                                 trigger,
                             )
                             .is_some_and(|id| in_transit.iter().any(|s| s == id))
-                    }) {
+                    }) || !self
+                        .owned
+                        .durable_state_store
+                        .claim_run_end_wake_for_receipt(&task.room_id, &task.agent_id, run.id())?
+                    {
                         continue;
                     }
                 }

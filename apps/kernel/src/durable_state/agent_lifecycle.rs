@@ -1862,7 +1862,13 @@ fn run_end_told(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonErro
     else {
         return Ok(false);
     };
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM app_outbox o JOIN app_automations s ON s.automation_id=o.automation_id AND s.source_kind='workflow_completion' WHERE o.source_kind='workflow_completion' AND o.occurrence_id=?3 AND o.queued_session_id=?1 AND o.queued_prompt_id IS NOT NULL AND json_extract(s.notification_json,'$.target_kind')='agent' AND json_extract(s.notification_json,'$.session_id')=?1 AND json_extract(s.notification_json,'$.endpoint_id')=?2)", params![e.room_id, e.agent_id, run], |r| r.get(0)).map_err(sql)
+    crate::durable_state::workflow_notifications::run_end_wake::notification_admitted(
+        tx,
+        &e.room_id,
+        &e.agent_id,
+        run,
+    )
+    .map_err(sql)
 }
 /// The receipt `e` of a task's end, for a recipient that already has that task's `child_finished`.
 fn receipt_folded(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
