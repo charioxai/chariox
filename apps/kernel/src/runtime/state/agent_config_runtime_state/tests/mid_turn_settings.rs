@@ -1128,3 +1128,116 @@ async fn an_at_turn_end_change_shows_why_model_discovery_failed() {
         .unwrap();
     assert!(agent.pending_profile().is_none());
 }
+
+async fn clear_effort_at_turn_end(
+    turn: &FailingTurn,
+) -> Result<(crate::agent::AgentInstance, crate::local::SettingsApplies), crate::error::DaemonError>
+{
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        turn.runtime.update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            None,
+            Some(None),
+            context,
+        ),
+    )
+    .await
+    .expect("an at-turn-end change answers at once")
+}
+
+/// Row 814 review: clearing a running Codex agent's effort for the turn end gives it the variant
+/// its model's list prefers. With no list held yet the change is refused until there is one, not
+/// recorded without that variant: what the clear settles on never depends on the list being held.
+#[tokio::test]
+async fn clearing_effort_at_turn_end_resolves_the_same_with_a_cold_or_a_held_model_list() {
+    crate::test_support::isolated_env_test!();
+    // No Codex is installed: only the list the test holds is ever read.
+    std::env::set_var(
+        "CHARIOX_CODEX_BIN",
+        std::env::temp_dir().join("chariox-no-codex-814-effort"),
+    );
+    let turn = running(failing_turn_on("codex").await).await;
+    turn.runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &turn.agent_id,
+            "codex",
+            Some("primary-model".into()),
+            Some("low".into()),
+            None,
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    let key = default_account_catalog_key(&turn, "codex");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+    let discovering = projection.lock_load(&key).await;
+
+    let refusal = clear_effort_at_turn_end(&turn)
+        .await
+        .expect_err("with no model list held, the variant cannot be chosen yet");
+    assert!(
+        refusal.to_string().contains("run the command again"),
+        "{refusal}"
+    );
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert!(agent.pending_profile().is_none());
+
+    let account = turn
+        .runtime
+        .owned
+        .provider_account_profiles
+        .get(crate::session::DEFAULT_LOCAL_USER_ID, "codex", "default")
+        .expect("the default Codex account");
+    crate::test_support::seed_account_models(
+        &projection,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "codex",
+        &account.profile_id,
+        &["primary-model"],
+    );
+    let mut catalog = projection.cached_scoped(&key).expect("the list is held");
+    let model = catalog
+        .all
+        .iter_mut()
+        .flat_map(|provider| provider.models.values_mut())
+        .find(|model| model.id == "primary-model")
+        .expect("the agent's model is listed");
+    for variant in ["low", "medium", "high"] {
+        model.variants.insert(variant.into(), serde_json::json!({}));
+    }
+    projection.update_scoped(&key, catalog);
+
+    let (agent, applies) = clear_effort_at_turn_end(&turn)
+        .await
+        .expect("with the list held, the change is recorded");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(
+        agent.pending_profile().unwrap().effort.as_deref(),
+        Some("high")
+    );
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.effort(), Some("high"));
+    drop(discovering);
+}

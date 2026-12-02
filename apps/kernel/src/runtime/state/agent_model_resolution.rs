@@ -183,8 +183,15 @@ impl KernelRuntimeState {
             .await
         {
             Ok(catalog) => catalog,
-            // The agent keeps a model it already runs; only its variant waits for a readable catalog.
-            Err(error) if keeps_model && !model_requested => {
+            // The agent keeps a model it already runs; only its variant waits for a readable
+            // catalog. A change for the turn end whose variant the catalog picks (the effort is
+            // cleared or not named) reads only a held list, so it is refused until there is one:
+            // otherwise it would settle without the variant a held list gives it.
+            Err(error)
+                if keeps_model
+                    && !model_requested
+                    && (effort_named || wait == CatalogWait::Discover) =>
+            {
                 crate::logging::warn_with_fields(
                     "agent.model",
                     "the model list could not be read; the agent keeps what it has",
