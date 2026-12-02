@@ -2346,6 +2346,22 @@ impl Rig {
             .status
             .clone()
     }
+
+    async fn switch_trigger_off(&self, trigger: &str) {
+        self.runtime
+            .update_agent_trigger(
+                UpdateAgentTriggerRequest {
+                    session_id: self.session_id.clone(),
+                    trigger_id: trigger.into(),
+                    busy_policy: None,
+                    prompt: None,
+                    enabled: Some(false),
+                },
+                "local",
+            )
+            .await
+            .unwrap();
+    }
 }
 
 // Row 599: an agent that started a run and follows it is woken once by that run's end: its
@@ -2389,6 +2405,39 @@ async fn an_agent_that_started_a_run_it_follows_is_woken_once_by_its_end() {
             "satisfied",
             "sweep_first={sweep_first} queued={queued}"
         );
+    }
+}
+
+// Row 599: a switched-off notification trigger brings no notification, so the start's own end
+// wakes the agent, once, at the run's end, whether the sweep reaches the end before or after the
+// router accepted the occurrence into the agent's inbox.
+#[tokio::test]
+async fn an_agent_whose_notification_trigger_is_off_is_woken_once_by_the_start_of_the_run() {
+    for (sweep_first, queued) in [(true, false), (false, false), (true, true), (false, true)] {
+        let rig = rig().await;
+        let run = a_followed_run_the_agent_started(&rig, queued).await;
+        rig.switch_trigger_off(&run.trigger).await;
+        the_started_run_ends(&rig, &run);
+        if sweep_first {
+            rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        }
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+        rig.pass().await;
+        rig.runtime.sweep_agent_lifecycle().await.unwrap();
+
+        let case = format!("sweep_first={sweep_first} queued={queued}");
+        assert!(
+            rig.queued_prompts().is_empty(),
+            "no notification wake ({case})"
+        );
+        let receipts = rig.start_receipts(&run.started);
+        assert_eq!(receipts.len(), 1, "{case}: {receipts:?}");
+        assert_eq!(
+            receipts[0].state, "pending",
+            "the start's receipt is the wake ({case})"
+        );
+        assert_ne!(rig.start_obligation_status(), "satisfied", "{case}");
     }
 }
 

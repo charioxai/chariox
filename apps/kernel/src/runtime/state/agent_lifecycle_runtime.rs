@@ -2055,19 +2055,25 @@ impl KernelRuntimeState {
                     None
                 };
                 // Row 599: an agent that also follows this run is told its end once, by the
-                // run's notification. This receipt waits until its prompt is admitted, then
-                // arrives handled.
+                // run's notification. This receipt waits while a trigger that is on can still
+                // admit it, then arrives handled; with none, the receipt itself is the wake.
                 if let Some(run) = workflow_source.as_ref() {
-                    if !self
+                    let in_transit = self
                         .owned
                         .durable_state_store
                         .agent_run_end_notifications_in_transit(
                             &task.room_id,
                             &task.agent_id,
                             run.id(),
-                        )?
-                        .is_empty()
-                    {
+                        )?;
+                    if session.agent_triggers().iter().any(|trigger| {
+                        trigger.enabled()
+                            && trigger.agent_id() == task.agent_id
+                            && super::agent_trigger_notification::notification_subscription_id(
+                                trigger,
+                            )
+                            .is_some_and(|id| in_transit.iter().any(|s| s == id))
+                    }) {
                         continue;
                     }
                 }
