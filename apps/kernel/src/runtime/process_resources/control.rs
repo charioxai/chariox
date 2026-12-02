@@ -45,6 +45,9 @@ pub(super) enum WatchCommand {
     },
     /// Admission changed one of its commands: apply it now.
     Apply,
+    /// The owner took its result before its run's end was over: the watch
+    /// finishes it (`ProcessDomain::finish_end_later`).
+    FinishEnd(super::Leftover),
     /// Memory exhaustion holds (`freeze`) or lets go of the workload's own
     /// process: a job is its own domain, so its whole cgroup freezes. `message`
     /// is what its stream, its agent and its pane are told.

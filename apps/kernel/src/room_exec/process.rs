@@ -1,4 +1,3 @@
-use crate::runtime::bounded_process::AsyncChildOwner as _;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -27,6 +26,39 @@ impl Drop for Process {
     fn drop(&mut self) {
         // Whatever the command started, in any session, ends with its run.
         self.domain.end_processes();
+    }
+}
+
+impl Process {
+    /// The leader's exit status, read without reaping it: the run's record
+    /// decides when it is reaped (`settle`).
+    pub(super) async fn exit_status(&mut self) -> io::Result<std::process::ExitStatus> {
+        drop(self.child.stdin.take());
+        let pid = self
+            .child
+            .id()
+            .ok_or_else(|| io::Error::other("invalid owned child PID"))?;
+        loop {
+            if let Some(status) = observed_exit(pid)? {
+                return Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// After the command's result: the leader is reaped here once its run's
+    /// record allows. An end not over yet goes to the run's watch with the
+    /// unreaped leader, which keeps the session's witness until the end is
+    /// over (`ProcessDomain::finish_end_later`).
+    pub(super) fn settle(mut self) {
+        if self.domain.may_reap() {
+            let _ = self.child.try_wait();
+            return;
+        }
+        let Some(handover) = self.domain.finish_end_later() else {
+            return;
+        };
+        handover.give(Box::new(move || !matches!(self.child.try_wait(), Ok(None))));
     }
 }
 
@@ -335,7 +367,7 @@ pub(super) fn run(
     tokio::spawn(async move {
         let deadline = record.deadline().zip(record.intent.timeout_ms);
         let outcome = supervise(&mut process, &mut cancel, &mut permit, deadline).await;
-        // The run's processes are gone or killed and its leader is reaped:
+        // The run's processes are gone or killed and its leader has exited:
         // its output ends at EOF or after the grace (`output_end`).
         end_run.send_replace(true);
         writer.abort();
@@ -373,10 +405,11 @@ pub(super) fn run(
             Some(limit_bytes) => ExecOutcome::MemoryLimit { limit_bytes },
             None => name_the_kill(&record, outcome, process.domain.oom_kill()),
         };
-        // Only the reaped process and settled pipes publish the final outcome.
-        // Stop the resource watch outside the async executor: its Drop joins a thread.
+        // Only the exited process and settled pipes publish the final
+        // outcome. Settle the leader outside the async executor: a watch that
+        // stops joins its thread.
         let _ = tokio::task::spawn_blocking(move || {
-            drop(process);
+            process.settle();
             drop(permit);
         })
         .await;
@@ -468,7 +501,7 @@ async fn supervise(
         // fails; cancel its root rather than wait forever for a live command.
         let _ = process.child.start_kill();
     }
-    let status = process.child.supervised_wait().await;
+    let status = process.exit_status().await;
     if let Some(message) = failure.or_else(|| cleanup.err().map(|error| error.to_string())) {
         return ExecOutcome::Failed {
             message: format!("command cleanup failed: {message}"),
@@ -520,6 +553,14 @@ fn exited(child: &Child) -> io::Result<bool> {
 
 #[cfg(unix)]
 pub(super) fn exited_pid(pid: u32) -> io::Result<bool> {
+    observed_exit(pid).map(|status| status.is_some())
+}
+
+/// The owned child's exit status once it has exited, read without reaping
+/// it (WNOWAIT).
+#[cfg(unix)]
+pub(super) fn observed_exit(pid: u32) -> io::Result<Option<std::process::ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
     if pid <= 1 || pid > i32::MAX as u32 {
         return Err(io::Error::other("invalid owned child PID"));
     }
@@ -535,7 +576,20 @@ pub(super) fn exited_pid(pid: u32) -> io::Result<bool> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { info.assume_init().si_pid() } != 0)
+    // SAFETY: waitid filled it in, or left it zeroed (si_pid 0) when the
+    // child has not exited.
+    let info = unsafe { info.assume_init() };
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    let status = unsafe { info.si_status() };
+    // The wait status a reap would report.
+    let raw = match info.si_code {
+        libc::CLD_EXITED => (status & 0xff) << 8,
+        libc::CLD_DUMPED => status | 0x80,
+        _ => status,
+    };
+    Ok(Some(std::process::ExitStatus::from_raw(raw)))
 }
 
 #[cfg(not(unix))]

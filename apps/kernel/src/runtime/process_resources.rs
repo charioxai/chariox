@@ -124,9 +124,9 @@ mod admission_tests;
 mod cgroup;
 mod record;
 use record::RunRecord;
-pub(crate) use record::{EndKind, EndPoll};
 #[cfg(target_os = "macos")]
 pub(crate) use record::Signal;
+pub(crate) use record::{EndKind, EndPoll};
 /// Processes of one domain the memory controller killed, and the limit that
 /// bound it: the smallest `memory.max` from the domain up, else its peak use
 /// (0 when the host reports neither).
@@ -372,6 +372,16 @@ impl Run {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(self.0.domain.path().to_path_buf(), times);
+    }
+
+    /// The run's member reads at `path` fail `times` more times, as a
+    /// descriptor shortage would: for a run a test did not create itself.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn reads_fail_at_for_test(path: &std::path::Path, times: usize) {
+        cgroup::UNREADABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), times);
     }
 
     /// The next `times` pins of member `pid` fail, as a descriptor shortage
@@ -813,6 +823,7 @@ impl PreparedDomain {
         let (stop, stopped) = mpsc::channel();
         state.lock().unwrap_or_else(|e| e.into_inner()).control = Some(stop.clone());
         let mut released = handed_over;
+        let mut leftover: Option<Leftover> = None;
         // OOM kills of the owner's unit already told, so each is told once.
         #[cfg(target_os = "linux")]
         let mut oom_seen = oom_baseline;
@@ -1028,7 +1039,12 @@ impl PreparedDomain {
                         break;
                     }
                 };
-                if ended {
+                // An end its owner left unfinished goes one step further on
+                // each tick, and its leader is reaped once the record allows.
+                if leftover.as_mut().is_some_and(Leftover::settled) {
+                    leftover = None;
+                }
+                if ended && leftover.is_none() {
                     break;
                 }
                 match stopped.recv_timeout(INTERVAL) {
@@ -1038,6 +1054,10 @@ impl PreparedDomain {
                         let _ = resume.recv();
                     }
                     Ok(WatchCommand::Release) => released = true,
+                    Ok(WatchCommand::FinishEnd(left)) => {
+                        released = true;
+                        leftover = Some(left);
+                    }
                     Ok(WatchCommand::MemoryStop {
                         pid,
                         limit_bytes,
@@ -1589,6 +1609,39 @@ impl Observation {
     }
 }
 
+/// A run whose end its owner could not wait out, on its way to the run's
+/// watch (`ProcessDomain::finish_end_later`).
+pub(crate) struct EndHandover {
+    run: Run,
+    watch: mpsc::Sender<WatchCommand>,
+}
+
+impl EndHandover {
+    /// Gives the watch the run and the leader's owner: `reap` reaps the
+    /// leader once it has exited and answers whether it is reaped (or can no
+    /// longer be). A watch already gone drops it, as it drops what it owned.
+    pub(crate) fn give(self, reap: Box<dyn FnMut() -> bool + Send>) {
+        let _ = self.watch.send(WatchCommand::FinishEnd(Leftover {
+            run: self.run,
+            reap,
+        }));
+    }
+}
+
+/// An end the run's watch finishes, with its leader's owner.
+pub(super) struct Leftover {
+    run: Run,
+    reap: Box<dyn FnMut() -> bool + Send>,
+}
+
+impl Leftover {
+    /// One step of the end: whether it is over and the leader reaped, which
+    /// the record allows only then.
+    fn settled(&mut self) -> bool {
+        self.run.poll_end() == EndPoll::Ended && self.run.may_reap() && (self.reap)()
+    }
+}
+
 pub(crate) struct ProcessDomain {
     /// The workload's run; none only where the previous program (hot
     /// reload) started it outside this kernel's runs.
@@ -1613,6 +1666,32 @@ impl ProcessDomain {
 
     pub(crate) fn run(&self) -> Option<Run> {
         self.run.clone()
+    }
+
+    /// Whether the workload's leader may be reaped (`Run::may_reap`). A
+    /// workload without a run has only its own process.
+    pub(crate) fn may_reap(&self) -> bool {
+        self.run.as_ref().is_none_or(Run::may_reap)
+    }
+
+    /// The run's end was not over when the workload's owner took its result.
+    /// The watch keeps the run from here, with the unreaped leader its owner
+    /// gives it (`EndHandover::give`): on each of its ticks it takes the end
+    /// one step, reaps the leader once the record allows, and then ends with
+    /// the run's last process, as a released workload does. None without a
+    /// run: nothing is left to finish.
+    pub(crate) fn finish_end_later(&mut self) -> Option<EndHandover> {
+        let run = self.run.clone()?;
+        registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, state| !state.ptr_eq(&Arc::downgrade(&self.state)));
+        // The watch thread owns itself from here (`Drop`).
+        self.released = true;
+        Some(EndHandover {
+            run,
+            watch: self.stop.clone(),
+        })
     }
 
     /// The workload's own process ended and its owner swept what it still

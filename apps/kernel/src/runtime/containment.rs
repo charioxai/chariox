@@ -23,6 +23,8 @@ pub(crate) use linux::{end_everything, root, runs};
 pub use linux::{end_runs, establish};
 #[cfg(target_os = "macos")]
 pub use macos::end_runs;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use macos::CENSUS_FAILS;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     all_processes, end_everything, group_members, held_leader, process, still_present, Process,

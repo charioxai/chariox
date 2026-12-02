@@ -724,6 +724,220 @@ async fn offload_exec_close_stdin_after_fast_exit_still_drains_outcome() {
     service.close("room", &id).unwrap();
 }
 
+/// Whether `pid` exited and is still unreaped, and whether it is reaped.
+#[cfg(target_os = "linux")]
+fn unreaped_and_reaped(pid: u32) -> (bool, bool) {
+    let state = std::fs::read(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let end = stat.iter().rposition(|byte| *byte == b')')?;
+            stat.get(end + 2).copied()
+        });
+    (state == Some(b'Z'), state.is_none())
+}
+
+#[cfg(target_os = "macos")]
+fn unreaped_and_reaped(pid: u32) -> (bool, bool) {
+    match crate::runtime::containment::process(pid) {
+        Ok(found) => (found.exited, false),
+        Err(error) => (false, error.raw_os_error() == Some(libc::ESRCH)),
+    }
+}
+
+/// The parent of `pid`, while it runs.
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let end = stat.iter().rposition(|byte| *byte == b')')?;
+    std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
+fn parent_of(pid: u32) -> Option<u32> {
+    crate::runtime::containment::process(pid)
+        .ok()
+        .map(|found| found.parent)
+}
+
+/// The command's leader, the kernel's own child: `pid` or the ancestor of it
+/// this test process started (a job's wrapper may stand between them).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn leader_of(mut pid: u32) -> u32 {
+    while let Some(parent) = parent_of(pid).filter(|parent| *parent != std::process::id()) {
+        assert!(parent > 1, "{pid} is not a descendant of this test");
+        pid = parent;
+    }
+    pid
+}
+
+/// From here the run of `leader` cannot be read (Linux: its cgroup; macOS:
+/// the process table), as with a descriptor shortage; the returned call
+/// makes it readable again.
+#[cfg(target_os = "linux")]
+fn run_unreadable(leader: u32) -> impl FnOnce() {
+    let cgroup = std::fs::read_to_string(format!("/proc/{leader}/cgroup")).unwrap();
+    let relative = cgroup.lines().find_map(|line| line.strip_prefix("0::"));
+    let path = Path::new("/sys/fs/cgroup").join(relative.unwrap().trim_start_matches('/'));
+    crate::runtime::process_resources::Run::reads_fail_at_for_test(&path, usize::MAX);
+    move || crate::runtime::process_resources::Run::reads_fail_at_for_test(&path, 0)
+}
+
+#[cfg(target_os = "macos")]
+fn run_unreadable(leader: u32) -> impl FnOnce() {
+    let start = crate::runtime::containment::process(leader).unwrap().start;
+    let census = &crate::runtime::containment::CENSUS_FAILS;
+    census.lock().unwrap().insert(start, usize::MAX);
+    move || {
+        census.lock().unwrap().insert(start, 0);
+    }
+}
+
+/// The command `id` prints its shell's PID, waits for `go`, leaves a job (printing
+/// its PID; on macOS in a group of its own) and exits. Its run cannot be
+/// read from before `go` until after its result: the result still comes,
+/// but the leader is not reaped then. Once the run can be read again, the
+/// run's watch finishes the end and only then reaps the leader; the job is
+/// gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn leader_stays_unreaped_until_its_run_ends(service: &RoomExecService, id: &str, go: &Path) {
+    let mut cursor = 0;
+    let mut stdout = Vec::new();
+    let pid_on = |stdout: &[u8], line: usize| -> Option<u32> {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .nth(line)?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let mut outcome = None;
+    let mut run = None;
+    // Bounded: a result that never comes fails here, never hangs the run.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while outcome.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no result within a minute (printed its PID, run made unreadable: {}); stdout: {:?}",
+            run.is_some(),
+            String::from_utf8_lossy(&stdout)
+        );
+        let page = service
+            .read("room", id, cursor, Duration::from_secs(5))
+            .await
+            .unwrap();
+        for chunk in page.chunks {
+            if chunk.stream == ExecStream::Stdout {
+                stdout.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(chunk.data_base64)
+                        .unwrap(),
+                );
+            }
+        }
+        cursor = page.next_cursor;
+        outcome = page.outcome;
+        if let (None, Some(printed)) = (&run, pid_on(&stdout, 0)) {
+            let leader = leader_of(printed);
+            let readable = run_unreadable(leader);
+            std::fs::write(go, b"").unwrap();
+            run = Some((leader, readable));
+        }
+    }
+    let (leader, readable) = run.expect("the command printed its PID");
+    let job = pid_on(&stdout, 1);
+    let (unreaped, _) = unreaped_and_reaped(leader);
+    readable();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !unreaped_and_reaped(leader).1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, reaped) = unreaped_and_reaped(leader);
+    let job_ran = job.is_some_and(|job| crate::test_support::process_alive(job as i32));
+    if let Some(job) = job {
+        // SAFETY: the positive PID of the job this test started; never a group.
+        unsafe { libc::kill(job as i32, libc::SIGKILL) };
+    }
+    assert!(job.is_some(), "the command printed no job: {outcome:?}");
+    assert!(
+        unreaped,
+        "the leader was reaped while its run's end was still pending"
+    );
+    assert!(
+        reaped,
+        "the run's watch did not reap the leader once its end was over"
+    );
+    assert!(!job_ran, "a job the command left outlived its run's end");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn leaving_a_job(go: &Path) -> String {
+    // On macOS the job leads a group of its own: only the leader's session
+    // still names it once the leader's group is signalled.
+    let job = if cfg!(target_os = "macos") {
+        "/usr/bin/perl -e 'setpgrp(0, 0); sleep 307'"
+    } else {
+        "sleep 307"
+    };
+    format!(
+        "echo $$; while [ ! -e '{}' ]; do sleep 0.05; done; {job} & echo $!; exit 0",
+        go.display()
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_command_whose_run_cannot_be_read_past_its_wait_keeps_its_leader_unreaped_until_the_run_ends(
+) {
+    let directory = crate::test_support::TestWorktree::new("exec-end-outlasts-wait");
+    let go = directory.path().join("go");
+    let service = RoomExecService::default();
+    let id = open(&service, &leaving_a_job(&go));
+    leader_stays_unreaped_until_its_run_ends(&service, &id, &go).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn an_offloaded_job_whose_run_cannot_be_read_past_its_wait_keeps_its_leader_unreaped_until_the_run_ends(
+) {
+    let directory = crate::test_support::TestWorktree::new("job-end-outlasts-wait");
+    let go = directory.path().join("go");
+    let service = RoomExecService::default();
+    let id = service
+        .open_job_as(
+            "room",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            directory.path(),
+            &["/bin/bash".into(), "-c".into(), leaving_a_job(&go)],
+            &crate::local::JobNeeds::default(),
+            None,
+            Some("agent".into()),
+        )
+        .unwrap();
+    // The job's wrapper reads what to run from its stdin, then execs it.
+    let request = serde_json::json!({
+        "argv": ["/bin/bash", "-c", leaving_a_job(&go)],
+        "env": {},
+        "job_id": "job-end-outlasts-wait",
+    })
+    .to_string()
+        + "\n";
+    let offset = service
+        .write(
+            "room",
+            &id,
+            0,
+            &base64::engine::general_purpose::STANDARD.encode(request.as_bytes()),
+        )
+        .unwrap();
+    service.close_stdin("room", &id, offset).unwrap();
+    leader_stays_unreaped_until_its_run_ends(&service, &id, &go).await;
+}
+
 #[tokio::test]
 async fn a_closed_exec_leaves_no_detached_job_running() {
     let root = std::env::temp_dir().join(format!("exec-detached-{}", std::process::id()));

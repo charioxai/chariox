@@ -16,7 +16,6 @@ use super::process::{self, Process};
 use super::{
     buffer::PIPE_READ_BYTES, CancelReason, ExecOutcome, ExecStream, Record, RoomExecService,
 };
-use crate::runtime::bounded_process::AsyncChildOwner as _;
 use crate::runtime::owned_process_signals::ProcessWitness;
 use crate::runtime::process_resources::{
     LaunchPermit, OomKill, PreparedDomain, ProcessDomain, Run,
@@ -105,6 +104,7 @@ struct AdoptedChild {
     domain: Option<ProcessDomain>,
     unit: String,
     memory_stop: Option<u64>,
+    reaped: bool,
 }
 
 impl AdoptedChild {
@@ -115,12 +115,45 @@ impl AdoptedChild {
             (None, None) => true,
         }
     }
+
+    fn may_reap(&self) -> bool {
+        match (&self.domain, &self.run) {
+            (Some(domain), _) => domain.may_reap(),
+            (None, Some(run)) => run.may_reap(),
+            (None, None) => true,
+        }
+    }
+
+    /// Reaps the leader once it has exited; whether it is reaped (or can no
+    /// longer be).
+    fn reap(&mut self) -> bool {
+        self.reaped = self.reaped || !matches!(try_reap(self.pid), Ok(None));
+        self.reaped
+    }
+
+    /// As `Process::settle`. A leader that exited during a reload has no
+    /// watch to finish its run's end: it is reaped as before.
+    fn settle(mut self) {
+        if !self.may_reap() {
+            if let Some(handover) = self
+                .domain
+                .as_mut()
+                .and_then(ProcessDomain::finish_end_later)
+            {
+                handover.give(Box::new(move || self.reap()));
+                return;
+            }
+        }
+        self.reap();
+    }
 }
 
 impl Drop for AdoptedChild {
     fn drop(&mut self) {
         self.end_processes();
-        let _ = try_reap(self.pid);
+        if !self.reaped {
+            let _ = try_reap(self.pid);
+        }
     }
 }
 
@@ -174,6 +207,7 @@ impl JobChild {
             domain: None,
             unit: handover.domain,
             memory_stop: handover.memory_stop,
+            reaped: false,
         };
         if process::exited_pid(pid)? {
             // It exited during the reload but is still this program's
@@ -192,6 +226,15 @@ impl JobChild {
         Ok(Self::Adopted(process))
     }
 
+    /// After the job's result: the leader is reaped once its run's record
+    /// allows, or the run's watch finishes the end (`Process::settle`).
+    fn settle(self) {
+        match self {
+            Self::Started(process) => process.settle(),
+            Self::Adopted(process) => process.settle(),
+        }
+    }
+
     async fn end(&mut self, inspection: Option<io::Error>) -> ChildExit {
         // Whatever the job started, in any session, ends with its run.
         let ended = match self {
@@ -208,9 +251,9 @@ impl JobChild {
                 if cleanup.is_err() {
                     let _ = process.child.start_kill();
                 }
-                process.child.supervised_wait().await
+                process.exit_status().await
             }
-            Self::Adopted(process) => reap(process.pid).await,
+            Self::Adopted(process) => observed_exit(process.pid).await,
         };
         let outcome = if let Some(error) = inspection.or_else(|| cleanup.err()) {
             ExecOutcome::Failed {
@@ -241,10 +284,12 @@ fn try_reap(pid: u32) -> io::Result<Option<std::process::ExitStatus>> {
     }
 }
 
-async fn reap(pid: u32) -> io::Result<std::process::ExitStatus> {
+/// The adopted leader's exit status, read without reaping it
+/// (`JobChild::settle` reaps).
+async fn observed_exit(pid: u32) -> io::Result<std::process::ExitStatus> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(status) = try_reap(pid)? {
+            if let Some(status) = process::observed_exit(pid)? {
                 return Ok(status);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -570,7 +615,9 @@ impl Supervisor {
             let child = self.child.take();
             let permit = self.permit.take();
             let _ = tokio::task::spawn_blocking(move || {
-                drop(child);
+                if let Some(child) = child {
+                    child.settle();
+                }
                 drop(permit);
             })
             .await;

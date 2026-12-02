@@ -509,6 +509,10 @@ pub(super) fn removals_pending(path: &Path) -> usize {
 
 /// A cgroup that cannot be read (short of descriptors) may still hold processes.
 pub(super) fn populated(path: &Path) -> bool {
+    #[cfg(test)]
+    if read_fails_for_test(path) {
+        return true;
+    }
     match std::fs::read_to_string(path.join("cgroup.events")) {
         Ok(text) => text.lines().any(|line| line == "populated 1"),
         Err(error) => error.kind() != io::ErrorKind::NotFound,
