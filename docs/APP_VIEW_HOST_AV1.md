@@ -348,10 +348,12 @@ Historical round 3/4 results below retain their original, stricter gate labels;
 they are not relabeled as new runs or evidence of acceptance.
 
 From the paired OSS checkout, one command installs pinned Node dependencies,
-builds both references, tests the verifier and Cloud response, builds the real
-Cloud web entry/assets, runs Chromium checks and cleans its processes:
+builds both references from their standalone App checkouts, tests the verifier
+and Cloud response, builds the real Cloud web entry/assets, runs Chromium checks
+and cleans its processes:
 
 ```sh
+CHARIOX_APPS_ROOT=/path/to/standalone-apps \
 bash packages/app-view-host/test/run-av1.sh /root/work/agent-appview-cloud \
   /root/.codex/evidence/browser-resume-20260930/appview/r6-reproduction \
   /root/.chariox/dev/av1-reproduction
@@ -359,6 +361,9 @@ bash packages/app-view-host/test/run-av1.sh /root/work/agent-appview-cloud \
 
 Use new evidence/scratch directories on each run. Keep the scratch path short:
 Chrome needs a TMPDIR of at most 60 bytes for its Unix socket. Prerequisites are
+checkouts of `charioxai/chariox-app-excalidraw` and `charioxai/chariox-app-univer`
+in directories named `chariox-app-excalidraw` and `chariox-app-univer` under
+`CHARIOX_APPS_ROOT` (defaults to the OSS checkout's parent directory `..`),
 Corepack/pnpm/Node22, Chrome, strace, tcpdump and the lane's bounded-workload wrapper.
 
 Round 4 completed captures are in `appview/r4/final-15539/` and
