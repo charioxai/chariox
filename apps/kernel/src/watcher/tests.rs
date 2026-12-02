@@ -249,3 +249,38 @@ fn an_earlier_lifes_watcher_run_ends_by_its_recorded_path() {
     );
     assert!(!record.exists(), "the record of an ended run stayed");
 }
+
+/// A later kernel life ends what an earlier one left only by the run's
+/// record, so a script whose run cannot be recorded never starts.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_script_whose_run_cannot_be_recorded_never_starts() {
+    let dir = crate::test_support::TestTempDir::new("watcher-unrecorded");
+    std::fs::write(dir.join("watch.sh"), "touch ran\n").unwrap();
+    let (_stop, stop) = tokio::sync::watch::channel(false);
+    let end = run(
+        RunSpec {
+            dir: dir.to_path_buf(),
+            manifest: manifest(&["sh", "watch.sh"]),
+            input: Input {
+                cursor: None,
+                now_ms: 1_000,
+                dry_run: false,
+                since_ms: None,
+            },
+            run_record: Some(dir.join("missing").join("run")),
+            limit: Some(Duration::from_secs(30)),
+        },
+        stop,
+        |_| Ok(()),
+    )
+    .await;
+    assert!(
+        matches!(&end, RunEnd::Failed { reason, .. } if reason.contains("could not be recorded")),
+        "{end:?}"
+    );
+    assert!(
+        !dir.join("ran").exists(),
+        "the script must not have started"
+    );
+}

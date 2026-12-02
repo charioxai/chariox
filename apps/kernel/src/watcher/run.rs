@@ -98,21 +98,34 @@ pub(crate) async fn run(
     };
     #[cfg(unix)]
     script_run.join_async(&mut command);
+    // Recorded before the script exists: a later kernel life ends what an
+    // earlier one left only by this record.
+    #[cfg(target_os = "linux")]
+    if let Some(record) = &spec.run_record {
+        if let Err(e) = std::fs::write(record, script_run.path().as_os_str().as_encoded_bytes()) {
+            return failed(
+                format!(
+                    "{} could not start: its run could not be recorded: {e}",
+                    spec.manifest.command[0]
+                ),
+                String::new(),
+            );
+        }
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
+            if let Some(record) = &spec.run_record {
+                let _ = std::fs::remove_file(record);
+            }
             return failed(
                 format!("{} could not start: {e}", spec.manifest.command[0]),
                 String::new(),
-            )
+            );
         }
     };
     if let Some(pid) = child.id() {
         script_run.started(pid);
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(record) = &spec.run_record {
-        let _ = std::fs::write(record, script_run.path().as_os_str().as_encoded_bytes());
     }
     if let Some(mut stdin) = child.stdin.take() {
         // A cursor can be larger than a pipe holds; a script that never reads must not stall.

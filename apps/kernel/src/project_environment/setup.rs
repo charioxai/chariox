@@ -363,14 +363,8 @@ impl SetupRuns {
             .map_err(|error| format!("Setup could not start: {error}"))?;
         #[cfg(unix)]
         script_run.join_async(&mut command);
-        let mut child = command
-            .spawn()
-            .map_err(|_| "Setup could not start bash".to_string())?;
-        *lock(&live.pid) = child.id();
-        if let Some(pid) = child.id() {
-            script_run.started(pid);
-        }
-        // Its run's path names what it starts for a later kernel life.
+        // Its run's path names what it starts for a later kernel life, saved
+        // before the script exists: an unsaved run would outlive this life.
         let saved = {
             let mut run = lock(&live.run);
             #[cfg(target_os = "linux")]
@@ -382,9 +376,14 @@ impl SetupRuns {
             self.persist(&run).ok()
         };
         if saved.is_none() {
-            script_run.end();
-            let _ = child.supervised_wait().await;
             return Err("Setup could not save its process".to_string());
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| "Setup could not start bash".to_string())?;
+        *lock(&live.pid) = child.id();
+        if let Some(pid) = child.id() {
+            script_run.started(pid);
         }
         // A Stop that arrived before the process existed found no PID to end.
         if live.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
