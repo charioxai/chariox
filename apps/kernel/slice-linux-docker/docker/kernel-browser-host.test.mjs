@@ -4278,16 +4278,36 @@ test('history moveWatch dispatches history traversal and leaves stored document_
 test('queued dropSpareTarget rechecks activation at close boundary and createTab survives concurrent spare retirement', () => using(async ({ host, connection, handlers, sent }) => {
   await host.request({ op: 'open', url: 'https://example.com/one' });
   let workerEpoch = 1;
+  let guardRevision = 1;
   const activated = new Set();
-  let gateResolve = null;
+  const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+  let gate = null;
+  const armGate = () => {
+    const entered = deferred();
+    const release = deferred();
+    gate = { entered, release };
+    return gate;
+  };
+  let unmappedCounts = new Map();
   host.tabGroups = {
     get workerEpoch() { return workerEpoch; },
+    nativeStateGuard: () => {
+      const rev = guardRevision;
+      return () => guardRevision === rev;
+    },
     active: async () => null,
     cachedActive: () => null,
     wasActivated: async tid => {
-      if (gateResolve) {
-        const p = new Promise(r => { const prev = gateResolve; gateResolve = null; prev(r); });
-        await p;
+      if (gate) {
+        const g = gate;
+        gate = null;
+        g.entered.resolve();
+        await g.release.promise;
+      }
+      const rem = unmappedCounts.get(tid) ?? 0;
+      if (rem > 0) {
+        unmappedCounts.set(tid, rem - 1);
+        return 'unmapped';
       }
       return activated.has(tid);
     },
@@ -4295,25 +4315,29 @@ test('queued dropSpareTarget rechecks activation at close boundary and createTab
   // Case 1: activation occurs while closePageTarget is queued behind another close -> Target.closeTarget must NOT fire.
   await host.warmSpareTarget();
   const spare1 = host.spareTarget.targetId;
-  let releaseQueue;
-  host.browser.pageCloseQueue = new Promise(r => { releaseQueue = r; });
+  const queueGate = deferred();
+  host.browser.pageCloseQueue = queueGate.promise;
+  const check1 = armGate();
   host.dropSpareTarget();
-  await new Promise(r => setTimeout(r, 15));
+  await check1.entered.promise;
+  check1.release.resolve();
+  // Wait for pre-queue check to enqueue closePageTarget behind queueGate, then activate before queue drains.
+  await Promise.resolve();
+  await Promise.resolve();
   activated.add(spare1);
-  releaseQueue();
-  await new Promise(r => setTimeout(r, 25));
+  queueGate.resolve();
+  await host.browser.pageCloseQueue;
   assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare1), false, 'queued spare close must abort when activated before close dispatch');
 
   // Case 2: concurrent navigation clears this.spareTarget while createTab awaits wasSpareActivated -> open() still creates a fresh tab without throwing.
   await host.warmSpareTarget();
   const spare2 = host.spareTarget.targetId;
-  let resumeActivation;
-  gateResolve = r => { resumeActivation = r; };
+  const check2 = armGate();
   const openP = host.request({ op: 'open', url: 'https://example.com/two' });
-  await new Promise(r => setTimeout(r, 15));
+  await check2.entered.promise;
   for (const h of [...handlers]) h({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: spare2, type: 'page', url: 'https://user-typed.example/' } } });
   activated.add(spare2);
-  resumeActivation?.();
+  check2.release.resolve();
   const opened = await openP;
   assert.ok(opened.tab_id, 'open must succeed when spare retires during pending activation check');
   assert.notEqual(host.tabs.get(opened.tab_id).target_id, spare2);
@@ -4329,12 +4353,11 @@ test('queued dropSpareTarget rechecks activation at close boundary and createTab
   // Case 4: worker reconnect increments workerEpoch DURING an outstanding wasActivated() read returning false -> fails closed.
   await host.warmSpareTarget();
   const spare4 = host.spareTarget.targetId;
-  let resumeEpochCheck;
-  gateResolve = r => { resumeEpochCheck = r; };
+  const check4 = armGate();
   const open4P = host.request({ op: 'open', url: 'https://example.com/four' });
-  await new Promise(r => setTimeout(r, 15));
+  await check4.entered.promise;
   workerEpoch++;
-  resumeEpochCheck?.();
+  check4.release.resolve();
   const opened4 = await open4P;
   assert.notEqual(host.tabs.get(opened4.tab_id).target_id, spare4, 'worker epoch change mid-read must fail closed and retire spare');
   assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare4), false);
@@ -4342,22 +4365,77 @@ test('queued dropSpareTarget rechecks activation at close boundary and createTab
   // Case 5: navigation event arrives DURING final queued-close activation read (which returns false) -> Target.closeTarget aborts.
   await host.warmSpareTarget();
   const spare5 = host.spareTarget.targetId;
-  let resumeNavClose;
+  const finalCheckEntered = deferred();
+  const finalCheckRelease = deferred();
+  const closeDone = deferred();
   let checksSeen = 0;
   const origWasActivated = host.tabGroups.wasActivated;
+  const origClosePageTarget = host.browser.closePageTarget.bind(host.browser);
+  host.browser.closePageTarget = async (...args) => {
+    try { return await origClosePageTarget(...args); }
+    finally { closeDone.resolve(); }
+  };
   host.tabGroups.wasActivated = async tid => {
-    checksSeen++;
-    if (tid === spare5 && checksSeen >= 2) {
-      await new Promise(r => { resumeNavClose = r; });
+    if (tid === spare5 && ++checksSeen === 2) {
+      finalCheckEntered.resolve();
+      await finalCheckRelease.promise;
       return false;
     }
     return origWasActivated(tid);
   };
   host.dropSpareTarget();
-  await new Promise(r => setTimeout(r, 20));
+  await finalCheckEntered.promise;
   for (const h of [...handlers]) h({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: spare5, type: 'page', url: 'https://navigated-during-close.example/' } } });
-  resumeNavClose?.();
-  await new Promise(r => setTimeout(r, 25));
+  finalCheckRelease.resolve();
+  await closeDone.promise;
+  host.tabGroups.wasActivated = origWasActivated;
+  host.browser.closePageTarget = origClosePageTarget;
   assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare5), false, 'navigation during final close activation read must abort Target.closeTarget');
+
+  // Case 6: nativeStateGuard invalidates DURING a negative wasActivated() read -> aborts both open() claim and dropSpareTarget() close.
+  await host.warmSpareTarget();
+  const spare6a = host.spareTarget.targetId;
+  const guardClaim = armGate();
+  const open6P = host.request({ op: 'open', url: 'https://example.com/six' });
+  await guardClaim.entered.promise;
+  guardRevision++;
+  guardClaim.release.resolve();
+  const opened6 = await open6P;
+  assert.notEqual(host.tabs.get(opened6.tab_id).target_id, spare6a, 'nativeStateGuard invalidation mid-read must abort spare claim');
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare6a), false);
+
+  await host.warmSpareTarget();
+  const spare6b = host.spareTarget.targetId;
+  const guardClose = armGate();
+  const guardCloseDone = deferred();
+  const origCloseSpare = host.closeSpareIfUntouched.bind(host);
+  host.closeSpareIfUntouched = async entry => {
+    try { return await origCloseSpare(entry); }
+    finally { guardCloseDone.resolve(); }
+  };
+  host.dropSpareTarget();
+  await guardClose.entered.promise;
+  guardRevision++;
+  guardClose.release.resolve();
+  await guardCloseDone.promise;
+  host.closeSpareIfUntouched = origCloseSpare;
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare6b), false, 'nativeStateGuard invalidation mid-read must abort spare close');
+
+  // Case 7: warmSpareTarget retries transient 'unmapped' inventory before succeeding, while open() fails closed on 'unmapped'.
+  let warmUnmapped = 1;
+  const origForWarm = host.tabGroups.wasActivated;
+  host.tabGroups.wasActivated = async tid => {
+    if (warmUnmapped > 0) { warmUnmapped--; return 'unmapped'; }
+    return origForWarm(tid);
+  };
+  await host.warmSpareTarget();
+  host.tabGroups.wasActivated = origForWarm;
+  assert.ok(host.spareTarget?.targetId, 'warmSpareTarget must retry transient unmapped debugger inventory');
+  const spare7 = host.spareTarget.targetId;
+  unmappedCounts.set(spare7, 1);
+  const opened7 = await host.request({ op: 'open', url: 'https://example.com/seven' });
+  assert.notEqual(host.tabs.get(opened7.tab_id).target_id, spare7, 'open() must fail closed when spare target is unmapped');
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare7), false);
+
   await host.reconcile();
 }, { realCdp: true }));

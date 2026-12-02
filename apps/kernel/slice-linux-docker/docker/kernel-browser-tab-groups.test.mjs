@@ -449,3 +449,13 @@ test('openingInput skips extension evaluate for person input unless an agent rec
   await groups.openingInput('t1', false);
   assert.equal(evals.length, 2, 'subsequent person input after clearing agent opener skips extension evaluate');
 });
+
+test('wasActivated distinguishes unmapped fresh targets from mapped inactive and previously activated tabs', async () => {
+  const tabs = new Map([[1, { id: 1, windowId: 10 }], [2, { id: 2, windowId: 10 }]]);
+  const { listeners, worker } = await activation({ tabs, shown: [[10, 1]], windows: [{ id: 10, type: 'normal' }] });
+  assert.equal(await worker.charioxTabs.wasActivated('target-unmapped'), 'unmapped');
+  assert.equal(await worker.charioxTabs.wasActivated('target-2'), false);
+  listeners.activated({ tabId: 2, windowId: 10 });
+  listeners.activated({ tabId: 1, windowId: 10 });
+  assert.equal(await worker.charioxTabs.wasActivated('target-2'), true);
+});

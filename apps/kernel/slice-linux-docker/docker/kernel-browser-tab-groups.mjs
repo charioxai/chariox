@@ -142,7 +142,7 @@ globalThis.charioxTabs = {
   async active() { return (await activeViewport())?.target_id ?? null; },
   async wasActivated(target) {
     const id = (await targetTabs()).get(target);
-    if (id === undefined) return true;
+    if (id === undefined) return 'unmapped';
     if (activatedTabs.has(id)) return true;
     const isActive = (await activeViewport())?.target_id === target;
     return isActive || activatedTabs.has(id);

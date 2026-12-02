@@ -948,25 +948,41 @@ export class KernelBrowserHost {
     }
     return retired;
   }
-  // Fail closed whenever Chrome's tab-groups worker reloaded (before OR during the read) or activation history cannot be read,
-  // so a person's tab is never reused or closed on unknown ownership.
-  async wasSpareActivated(targetId, expectedWorkerEpoch = undefined) {
+  // Fail closed whenever Chrome's tab-groups worker reloaded (before OR during the read), a native activation
+  // invalidated nativeStateGuard while the read crossed CDP, or activation history cannot be read.
+  // When allowUnmappedRetry is true (during fresh Target.createTarget warmup), retry briefly within the same
+  // worker epoch before retiring if Chrome's debugger inventory has not mapped the new target yet.
+  async wasSpareActivated(targetId, expectedWorkerEpoch = undefined, { allowUnmappedRetry = false } = {}) {
     if (!targetId) return false;
     if (!this.tabGroups) return Boolean(this.chromium?.desktop || this.chromium?.policy === "managed");
     if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
     if (typeof this.tabGroups.wasActivated === "function") {
-      try {
-        const result = await this.tabGroups.wasActivated(targetId);
-        if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
-        return result !== false;
-      } catch {
-        return true;
+      for (let attempt = 0; attempt < (allowUnmappedRetry ? 4 : 1); attempt++) {
+        const guard = typeof this.tabGroups.nativeStateGuard === "function" ? this.tabGroups.nativeStateGuard() : null;
+        try {
+          const result = await this.tabGroups.wasActivated(targetId);
+          if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
+          if (guard && !guard()) return true;
+          if (result === "unmapped") {
+            if (allowUnmappedRetry && attempt < 3) {
+              await new Promise(resolve => setTimeout(resolve, 30));
+              continue;
+            }
+            return true;
+          }
+          return result !== false;
+        } catch {
+          return true;
+        }
       }
+      return true;
     }
     if (typeof this.tabGroups.active === "function") {
+      const guard = typeof this.tabGroups.nativeStateGuard === "function" ? this.tabGroups.nativeStateGuard() : null;
       try {
         const active = await this.tabGroups.active();
         if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
+        if (guard && !guard()) return true;
         return active === targetId;
       } catch {
         return true;
@@ -982,10 +998,10 @@ export class KernelBrowserHost {
       }
     }
   }
-  async verifySpareUntouched(warmEntry) {
+  async verifySpareUntouched(warmEntry, { allowUnmappedRetry = false } = {}) {
     this.retireSpareIfTouched();
     if (!warmEntry || warmEntry.touched || this.spareWarmTarget !== warmEntry || warmEntry.aborted) return false;
-    if (await this.wasSpareActivated(warmEntry.targetId, warmEntry.workerEpoch)) this.retireSpareIfTouched(warmEntry.targetId);
+    if (await this.wasSpareActivated(warmEntry.targetId, warmEntry.workerEpoch, { allowUnmappedRetry })) this.retireSpareIfTouched(warmEntry.targetId);
     return Boolean(!warmEntry.touched && this.spareWarmTarget === warmEntry && !warmEntry.aborted && warmEntry.browser === this.browser && warmEntry.browser.spareTargetId === warmEntry.targetId);
   }
   async closeSpareIfUntouched(entry) {
@@ -1091,7 +1107,7 @@ export class KernelBrowserHost {
           }
         });
       }
-      if (!await this.verifySpareUntouched(warmEntry)) return;
+      if (!await this.verifySpareUntouched(warmEntry, { allowUnmappedRetry: true })) return;
       const { initialLayout } = this.computeInitialLayout(browser, targetId);
       const layoutKey = initialLayout ? `${initialLayout.width}x${initialLayout.height}` : '';
       const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: true, initialLayout, runObserverImmediately: url === "about:blank" });
