@@ -610,7 +610,12 @@ impl RoomTerminalService {
             let mut gather = false;
             {
                 let mut state = owner.lock_open()?;
-                let TerminalState { pty, terminal, .. } = &mut *state;
+                let TerminalState {
+                    pty,
+                    terminal,
+                    end_answered,
+                    ..
+                } = &mut *state;
                 let page = terminal.log.read(after_offset, MAX_OUTPUT_PAGE_BYTES);
                 let finished = !terminal.is_running() || Instant::now() >= deadline;
                 let writing = gathering.is_none_or(|(since, seen)| {
@@ -634,14 +639,20 @@ impl RoomTerminalService {
                         next_offset: page.next_offset,
                         gap: page.gap,
                     };
-                    // The command is over and this page ended at its last byte: nothing is left
-                    // for a client to read, so the one-command terminal goes now.
-                    let read_to_the_end = !page.gap
+                    // The answer that first carries the command's end with its last byte does
+                    // not remove the one-command terminal: when that answer is lost, the
+                    // reader's retry from the same offset gets the same bytes and exit code. A
+                    // read that starts at the last byte after that is the reader asking past
+                    // the end it was told, so the terminal goes with this answer.
+                    let ends_here = !page.gap
                         && !terminal.is_running()
                         && terminal.is_one_command()
                         && page.next_offset >= terminal.log.end_offset();
+                    let read_past_the_end =
+                        ends_here && *end_answered && after_offset >= terminal.log.end_offset();
+                    *end_answered |= ends_here;
                     drop(state);
-                    if read_to_the_end {
+                    if read_past_the_end {
                         self.remove_ended(&owner);
                     }
                     return Ok(output);

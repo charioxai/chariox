@@ -6307,11 +6307,12 @@ member, a peer kernel and a hosted service are refused, and a Room's terminal li
 A kernel terminal lives until it is closed or the kernel stops; it survives web reloads, other clients and a hot
 reload (the same handover as a Room terminal). Closing it, or the kernel stopping, ends its whole process tree.
 A kernel terminal opened with a `command` (what `chariox exec` runs; every kernel terminal is opened as the user, so the
-command is what marks it) removes itself: once the command exited and a
-`read_output` reached its last byte it leaves the list and the store, and when no client read it, 60 s after it
+command is what marks it) removes itself: once the command exited, a
+`read_output` was answered with its last byte and its end, and a later `read_output` starts at that byte (its reader
+asks past the end it was told), it leaves the list and the store, and when no client read it, 60 s after it
 exited. A `close` that arrives after that answers that the kernel has no such terminal; `chariox exec` treats that as
 closed. That removal only drops the terminal's record: a process that left the command's session (`setsid nohup job &`) keeps running, as it does after the command ends, and stops with its Room, its agent or the kernel; an explicit `close` still ends it. See "Ended terminals" under Room terminals for every other one.
-A dropped link does not end the command: `chariox exec` keeps its terminal and tries the same `wait` or `read_output` again every 2 s (and says so once) until its own `--timeout` runs out, then stops with `exec_link_lost` without closing the terminal, naming it and the `terminal wait|read|close` verbs that find the command's fate; an unread finished command is still dropped 60 s after it exits. The read that reaches a finished command's last byte removes its terminal as it answers, so a drop that loses that one answer cannot be repeated: `chariox exec` then fails with `exec_output_lost`, never with the command's exit code as a success, naming that exit code and how many of the output's bytes were delivered.
+A dropped link does not end the command: `chariox exec` keeps its terminal and tries the same `wait` or `read_output` again every 2 s (and says so once) until its own `--timeout` runs out, then stops with `exec_link_lost` without closing the terminal, naming it and the `terminal wait|read|close` verbs that find the command's fate; an unread finished command is still dropped 60 s after it exits. The answer that first carries a finished command's last byte and its end keeps its terminal, so a drop that loses that answer is repeated from the same offset and gets the same bytes and exit code; a later read starting at the last byte answers with the end and no bytes and removes the terminal.
 `chariox terminal [--kernel K] open|list|send|read|wait|close` and `chariox exec [--kernel K] -- argv` (no `--session`,
 no `--workspace`) use it; the one-shot opens a terminal running the argv, waits for it, reads its output and closes it.
 
