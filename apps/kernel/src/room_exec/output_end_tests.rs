@@ -296,7 +296,9 @@ async fn a_reloaded_job_ends_although_a_member_of_its_group_holds_its_output() {
 
 /// The holder search runs off the job's completion path: when it cannot
 /// start (every blocking thread busy), the job still ends with its own
-/// outcome and the bytes it left, and the holder is unknown.
+/// outcome and the bytes it left, and the holder is unknown. The queued
+/// search is cancelled with the output's end: its copy of the pipe is closed,
+/// so the writer sees the read end close while the pool is still busy.
 #[test]
 fn a_reloaded_job_ends_with_its_outcome_while_the_holder_search_cannot_run() {
     use std::io::Write as _;
@@ -340,6 +342,15 @@ fn a_reloaded_job_ends_with_its_outcome_while_the_holder_search_cannot_run() {
             .await
             .ok()
     });
+    let read_end_closed = runtime.block_on(async {
+        for _ in 0..200 {
+            match write.write(b"x") {
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return true,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        false
+    });
     drop(write);
     release.send(()).unwrap();
     runtime.block_on(blocker).unwrap();
@@ -352,6 +363,10 @@ fn a_reloaded_job_ends_with_its_outcome_while_the_holder_search_cannot_run() {
             .contains("held open by a process this kernel cannot see (unknown)"),
         "{}",
         String::from_utf8_lossy(&stderr)
+    );
+    assert!(
+        read_end_closed,
+        "a queued holder search kept the ended output's pipe open"
     );
     service.close("room", "search-blocked").unwrap();
 }

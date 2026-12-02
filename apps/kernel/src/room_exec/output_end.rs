@@ -88,32 +88,64 @@ impl Ending {
 /// The search for a pipe's writers. It only names them, off the command's
 /// completion path: one that fails to start (no descriptor left), fails, or
 /// has not finished when the grace ends leaves the holders unknown, never the
-/// command's outcome.
-struct Search(Option<tokio::sync::oneshot::Receiver<io::Result<Vec<Writer>>>>);
+/// command's outcome. A search still queued (the blocking pool busy) when the
+/// output ends is cancelled and its copy of the pipe closed, so no copy keeps
+/// the pipe readable after its output ended.
+struct Search {
+    found: Option<tokio::sync::oneshot::Receiver<io::Result<Vec<Writer>>>>,
+    /// The search's copy of the pipe until the search starts and takes it.
+    #[cfg(unix)]
+    queued: std::sync::Arc<std::sync::Mutex<Option<std::os::fd::OwnedFd>>>,
+}
 
 impl Search {
     #[cfg(unix)]
     fn start(pipe: &impl Pipe, run_group: Option<u32>) -> Self {
         let Ok(owned) = pipe.as_fd().try_clone_to_owned() else {
-            return Self(None);
+            return Self {
+                found: None,
+                queued: Default::default(),
+            };
         };
+        let queued = std::sync::Arc::new(std::sync::Mutex::new(Some(owned)));
         let (found, receiver) = tokio::sync::oneshot::channel();
+        let pipe = queued.clone();
         tokio::task::spawn_blocking(move || {
-            let _ = found.send(super::pipe_holders::writers(&owned, run_group));
+            let pipe = pipe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(pipe) = pipe {
+                let _ = found.send(super::pipe_holders::writers(&pipe, run_group));
+            }
         });
-        Self(Some(receiver))
+        Self {
+            found: Some(receiver),
+            queued,
+        }
     }
 
     #[cfg(not(unix))]
     fn start(_pipe: &impl Pipe, _run_group: Option<u32>) -> Self {
-        Self(None)
+        Self { found: None }
     }
 
-    fn found(self) -> Option<Vec<Writer>> {
-        self.0
+    fn found(mut self) -> Option<Vec<Writer>> {
+        self.found
+            .take()
             .and_then(|mut receiver| receiver.try_recv().ok())
             .and_then(Result::ok)
             .filter(|writers| !writers.is_empty())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 }
 
