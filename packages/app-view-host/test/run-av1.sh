@@ -6,7 +6,7 @@ if [[ $# != 3 ]]; then
   echo 'usage: bash packages/app-view-host/test/run-av1.sh <paired Cloud checkout> <new evidence directory> <new scratch directory>' >&2
   exit 2
 fi
-oss_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+oss_root=$(realpath "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)")
 cloud_root=$(realpath "$1")
 evidence=$(realpath -m "$2")
 scratch=$(realpath -m "$3")
@@ -14,22 +14,6 @@ if (( ${#scratch} + 4 > 60 )); then
   echo 'Choose a shorter scratch path, such as ~/.chariox/dev/appview-av1: Chrome needs a short TMPDIR for its Unix socket' >&2
   exit 2
 fi
-for directory in "$evidence" "$scratch"; do
-  case "$directory/" in "$oss_root/"*|"$cloud_root/"*) echo 'Evidence and scratch must be outside both checkouts' >&2; exit 2;; esac
-  if [[ -e "$directory" ]]; then echo "Use a new directory: $directory" >&2; exit 2; fi
-done
-mkdir -p "$evidence" "$scratch/tmp"
-export CHARIOX_OSS_ROOT="$oss_root" CHARIOX_APP_VIEW_EVIDENCE="$evidence" CHARIOX_APP_VIEW_BUILDS="$scratch/builds"
-export TMPDIR="$scratch/tmp" NODE_OPTIONS=--max-old-space-size=3072 CI=1
-boundrun=${CHARIOX_BOUNDRUN:-/root/.chariox/dev/lanes-miguel-r28/agents/boundrun.sh}
-if [[ ! -x "$boundrun" ]]; then echo 'Set CHARIOX_BOUNDRUN to the bounded Node/Chrome workload wrapper' >&2; exit 2; fi
-step() {
-  local name=$1 code=0
-  shift
-  "$boundrun" "$@" >"$evidence/$name.log" 2>&1 || code=$?
-  printf '%s\t%s\n' "$name" "$code" >>"$evidence/steps.tsv"
-  if [[ $code != 0 ]]; then tail -n 25 "$evidence/$name.log"; return "$code"; fi
-}
 apps_root=$(realpath "${CHARIOX_APPS_ROOT:-$oss_root/..}")
 export CHARIOX_APPS_ROOT="$apps_root"
 excalidraw_dir="$apps_root/chariox-app-excalidraw"
@@ -59,6 +43,29 @@ oss_head=$(verify_repo_head oss "$oss_root")
 cloud_head=$(verify_repo_head cloud "$cloud_root")
 excalidraw_head=$(verify_repo_head excalidraw "$excalidraw_dir")
 univer_head=$(verify_repo_head univer "$univer_dir")
+excalidraw_dir=$(realpath "$excalidraw_dir")
+univer_dir=$(realpath "$univer_dir")
+for directory in "$evidence" "$scratch"; do
+  case "$directory/" in
+    "$oss_root/"*|"$cloud_root/"*|"$excalidraw_dir/"*|"$univer_dir/"*)
+      echo 'Evidence and scratch must be outside all four checkouts (OSS, Cloud, Excalidraw, Univer)' >&2
+      exit 2
+      ;;
+  esac
+  if [[ -e "$directory" ]]; then echo "Use a new directory: $directory" >&2; exit 2; fi
+done
+boundrun=${CHARIOX_BOUNDRUN:-/root/.chariox/dev/lanes-miguel-r28/agents/boundrun.sh}
+if [[ ! -x "$boundrun" ]]; then echo 'Set CHARIOX_BOUNDRUN to the bounded Node/Chrome workload wrapper' >&2; exit 2; fi
+mkdir -p "$evidence" "$scratch/tmp"
+export CHARIOX_OSS_ROOT="$oss_root" CHARIOX_APP_VIEW_EVIDENCE="$evidence" CHARIOX_APP_VIEW_BUILDS="$scratch/builds"
+export TMPDIR="$scratch/tmp" NODE_OPTIONS=--max-old-space-size=3072 CI=1
+step() {
+  local name=$1 code=0
+  shift
+  "$boundrun" "$@" >"$evidence/$name.log" 2>&1 || code=$?
+  printf '%s\t%s\n' "$name" "$code" >>"$evidence/steps.tsv"
+  if [[ $code != 0 ]]; then tail -n 25 "$evidence/$name.log"; return "$code"; fi
+}
 {
   printf 'oss\t%s\n' "$oss_head"
   git -C "$oss_root" status --porcelain

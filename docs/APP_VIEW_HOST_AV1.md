@@ -359,7 +359,10 @@ bash packages/app-view-host/test/run-av1.sh /root/work/agent-appview-cloud \
   /root/.chariox/dev/av1-reproduction
 ```
 
-Use new evidence/scratch directories on each run. Keep the scratch path short:
+Use new evidence/scratch directories on each run, placed outside all four
+checkouts (OSS, Cloud, `chariox-app-excalidraw`, and `chariox-app-univer`);
+`run-av1.sh` enforces this restriction before creating any output directories.
+Keep the scratch path short:
 Chrome needs a TMPDIR of at most 60 bytes for its Unix socket. Prerequisites are
 checkouts of `charioxai/chariox-app-excalidraw` and `charioxai/chariox-app-univer`
 in directories named `chariox-app-excalidraw` and `chariox-app-univer` under
