@@ -71,7 +71,13 @@ fn why_unavailable(
             "Registration {watch} has ended. Read its outcome in chariox.events.inbox."
         )));
     }
-    if let Some(wait) = &holder.wait {
+    // A blocked holder keeps its wait for the owner's Resume: no source end wakes it, so only an
+    // active wait may promise a new turn.
+    if let Some(wait) = holder
+        .wait
+        .as_ref()
+        .filter(|_| holder.state != ExecutionState::Blocked)
+    {
         if !settled_waits::sources_settled(tx, holder, wait)? {
             return Ok(Some(format!(
                 "Your earlier task is still waiting on registration {watch}. Its wake is already armed: the source's end wakes you in a new turn, so do not yield on it again."
