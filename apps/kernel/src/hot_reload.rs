@@ -858,12 +858,12 @@ pub(crate) fn adopting_pty(run_id: &str) -> Option<crate::pty::PtyHandover> {
     }
 }
 
-/// The hook files of the claimed run's handed-over Claude process: its hooks write and read
-/// these, whatever the next program planned for the run.
-pub(crate) fn adopting_claude_hook_files(run_id: &str) -> Vec<(&'static str, String)> {
-    match lock(&ADOPTING).get(run_id) {
-        Some(HandedOverProcess::Claude(claude)) => claude.hook_files(),
-        _ => Vec::new(),
+/// The directory of the claimed run's handed-over Claude process's hook files: its hooks write
+/// and read these, whatever the next program planned for the run.
+pub(crate) fn adopting_claude_hook_files_root(run_id: &str) -> Option<PathBuf> {
+    match lock(&ADOPTING).get(run_id)? {
+        HandedOverProcess::Claude(claude) => claude.hook_files_root(),
+        HandedOverProcess::Codex { .. } => None,
     }
 }
 
@@ -917,7 +917,6 @@ pub(crate) fn is_handed_over_run(run_id: &str) -> bool {
 pub(crate) fn end_unclaimed_providers() {
     let unclaimed = std::mem::take(&mut *lock(&RECEIVED_PROVIDERS));
     lock(&UNCLAIMED_RUNS).clear();
-    lock(&LEASED_RUNS).clear();
     for provider in unclaimed {
         release_retained_goal_approval(&provider.run_id);
         crate::logging::warn_with_fields(
@@ -1006,13 +1005,26 @@ impl PreparedForTests {
 /// descriptors it names stay open in this process.
 #[cfg(test)]
 pub(crate) fn pass_prepared_to_next_program_for_tests(prepared: PreparedForTests) {
+    pass_prepared_document_to_next_program_for_tests(prepared, |_| {});
+}
+
+/// As `pass_prepared_to_next_program_for_tests`, with the document as `edit` leaves it: a test
+/// writes it as the previous release does. What the stopping program kept in memory alone does
+/// not reach the next one, as across its `exec`.
+#[cfg(test)]
+pub(crate) fn pass_prepared_document_to_next_program_for_tests(
+    prepared: PreparedForTests,
+    edit: impl FnOnce(&mut serde_json::Value),
+) {
     let handover = std::mem::take(&mut lock(&PREPARED).as_mut().expect("a prepared swap").handover);
     drop(prepared);
-    let body = serde_json::to_vec(&Handover {
+    let mut document = serde_json::to_value(Handover {
         format: HANDOVER_FORMAT,
         ..handover
     })
     .expect("the handover is written");
+    edit(&mut document);
+    let body = serde_json::to_vec(&document).expect("the handover is written");
     let mut read = read_handover(&body).expect("the next program reads the handover");
     *lock(&UNCLAIMED_RUNS) = read
         .handover

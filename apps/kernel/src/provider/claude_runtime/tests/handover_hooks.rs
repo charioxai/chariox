@@ -8,6 +8,8 @@ use std::os::unix::fs::PermissionsExt;
 
 use super::*;
 use crate::provider::{LaunchProviderRequest, ProviderOwnTurnSignal, ProviderProcessService};
+use crate::test_support::TestWorktree;
+use serde_json::Value;
 
 const STUB_WRAPPER: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
@@ -107,18 +109,28 @@ fn envelope(text: &str) -> PromptEnvelope {
     )
 }
 
-#[test]
-fn a_handed_over_claude_turn_claude_starts_after_the_swap_gets_its_context_and_answers() {
-    crate::test_support::isolated_env_test!();
-    let stub_dir = crate::test_support::TestWorktree::new("claude-handover-hooks");
+/// The Claude stub as the agent's provider; the worktree holding it lives as long as the test.
+fn stub_claude() -> (TestWorktree, LaunchProviderRequest) {
+    let stub_dir = TestWorktree::new("claude-handover-hooks");
     let stub = stub_dir.path().join("claude");
     std::fs::write(&stub, STUB_WRAPPER).unwrap();
     std::fs::write(stub_dir.path().join("claude.mjs"), STUB).unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::env::set_var("CHARIOX_CLAUDE_BIN", &stub);
     let request = LaunchProviderRequest::new("room", "claude", "claude", "default", "sonnet");
+    (stub_dir, request)
+}
 
-    // The first program runs the prompt's turn.
+/// The first program runs the prompt's turn (`while_running` acts on it) and is replaced while
+/// it runs: the process goes over to the next program through the handover document as `edit`
+/// leaves it. Returns the first program's run, and its memory watch of the process, paused
+/// while the test lasts: `exec` ends every thread of the first program; in process the watch
+/// would still act on a process it no longer owns.
+fn hand_over_a_running_turn(
+    request: &LaunchProviderRequest,
+    while_running: impl FnOnce(&RuntimeProviderRun, &mut ClaudeRuntimeState),
+    edit: impl FnOnce(&mut Value),
+) -> (RuntimeProviderRun, std::sync::mpsc::Sender<()>) {
     let run = ProviderProcessService::new()
         .start_run_provider_only(request.clone())
         .expect("the first program launches Claude")
@@ -134,62 +146,57 @@ fn a_handed_over_claude_turn_claude_starts_after_the_swap_gets_its_context_and_a
     drain_until(&run, &mut binding.state, "the prompt's turn", |batch| {
         prints(batch, "STARTED")
     });
+    while_running(&run, &mut binding.state);
 
-    // Its program is replaced while the turn runs: the process goes over to the next one.
-    // `exec` ends every thread of the first program; in process, its memory watch of the
-    // process stops here instead, or it would still act on a process it no longer owns.
-    let _first_program_watch = crate::runtime::process_resources::pause_sampling_for_key(run.id());
+    let first_program_watch = crate::runtime::process_resources::pause_sampling_for_key(run.id());
     let prepared = crate::hot_reload::PreparedForTests::new();
     let handover = hand_over_claude_runtime(binding.state).expect("a running turn is handed over");
     crate::hot_reload::hand_over_claude(&run, handover);
-    crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
+    crate::hot_reload::pass_prepared_document_to_next_program_for_tests(prepared, edit);
+    (run, first_program_watch)
+}
 
-    // The next program plans the agent's run again; the run claims the handed-over process.
+/// The next program plans the agent's run again; the run claims the handed-over process.
+fn claim_in_the_next_program(
+    request: LaunchProviderRequest,
+    run: &RuntimeProviderRun,
+) -> RuntimeProviderRun {
     let next = ProviderProcessService::new()
         .start_run_provider_only(request)
         .expect("the next program claims the handed-over run")
         .run()
         .clone();
     assert_eq!(next.id(), run.id(), "the next run is the handed-over one");
-    for key in [
-        "CHARIOX_CLAUDE_NATIVE_EVENTS",
-        "CHARIOX_CLAUDE_NATIVE_CONTEXT",
-        "CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES",
-        "CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES",
-        "CHARIOX_CLAUDE_SETTINGS_FILE",
-        "CHARIOX_CLAUDE_USAGE_FILE",
-    ] {
-        assert_eq!(
-            next.pty_env().get(key),
-            run.pty_env().get(key),
-            "the next run names the handed-over process's {key}"
-        );
-    }
-    assert!(
-        next.pty_args()
-            .contains(&run.pty_env()["CHARIOX_CLAUDE_SETTINGS_FILE"]),
-        "a process the run starts again reads the same settings and hooks"
-    );
-    let mut binding = initialize_claude_runtime(&next).unwrap();
+    next
+}
+
+/// The adopted turn ends; then the background command ends and Claude's own turn asks for its
+/// context, which the kernel answers as it answers any notification turn, through the run's
+/// context file. Returns the own turn's batches and whether the kernel read the request.
+fn finish_the_turn_and_run_claudes_own_turn(
+    next: &RuntimeProviderRun,
+) -> (
+    Vec<ProviderPromptSignalBatch>,
+    Vec<ProviderPromptSignalBatch>,
+    bool,
+) {
+    let mut binding = initialize_claude_runtime(next).unwrap();
     submit_claude_prompt(
-        &next,
+        next,
         &mut binding.state,
         &envelope("sleep in the background"),
     )
     .unwrap();
     write_json_line(&mut binding.state.stdin, &json!({ "release": true })).unwrap();
-    drain_until(
-        &next,
+    let adopted_turn = drain_until(
+        next,
         &mut binding.state,
         "the end of the prompt's turn",
         |batch| batch.prompt_completed,
     );
-
-    // The background command ends: Claude's own turn asks for its context, which the kernel
-    // answers as it answers any notification turn, through the run's context file.
     let mut asked = false;
     let own_turn = drain_until(
-        &next,
+        next,
         &mut binding.state,
         "the end of Claude's own turn",
         |batch| {
@@ -209,7 +216,10 @@ fn a_handed_over_claude_turn_claude_starts_after_the_swap_gets_its_context_and_a
         },
     );
     binding.state.child.stop();
+    (adopted_turn, own_turn, asked)
+}
 
+fn assert_claudes_own_turn_answered(own_turn: &[ProviderPromptSignalBatch], asked: bool) {
     let output = own_turn
         .iter()
         .flat_map(|batch| &batch.chunks)
@@ -229,4 +239,76 @@ fn a_handed_over_claude_turn_claude_starts_after_the_swap_gets_its_context_and_a
             .all(|batch| batch.terminal_failure.is_none()),
         "Claude's own turn ends as a turn, not as a failure"
     );
+}
+
+#[test]
+fn a_handed_over_claude_turn_claude_starts_after_the_swap_gets_its_context_and_answers() {
+    crate::test_support::isolated_env_test!();
+    let (_stub, request) = stub_claude();
+    let (run, _first_program_watch) = hand_over_a_running_turn(&request, |_, _| {}, |_| {});
+    let next = claim_in_the_next_program(request, &run);
+    for key in [
+        "CHARIOX_CLAUDE_NATIVE_EVENTS",
+        "CHARIOX_CLAUDE_NATIVE_CONTEXT",
+        "CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES",
+        "CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES",
+        "CHARIOX_CLAUDE_SETTINGS_FILE",
+        "CHARIOX_CLAUDE_USAGE_FILE",
+    ] {
+        assert_eq!(
+            next.pty_env().get(key),
+            run.pty_env().get(key),
+            "the next run names the handed-over process's {key}"
+        );
+    }
+    assert!(
+        next.pty_args()
+            .contains(&run.pty_env()["CHARIOX_CLAUDE_SETTINGS_FILE"]),
+        "a process the run starts again reads the same settings and hooks"
+    );
+    let (_, own_turn, asked) = finish_the_turn_and_run_claudes_own_turn(&next);
+    assert_claudes_own_turn_answered(&own_turn, asked);
+}
+
+/// The document the previous release writes: a Claude process and its turn carry only the
+/// fields that release's own handover (the hot-reload fixture) has.
+fn as_the_previous_release_writes_it(document: &mut Value) {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hot_reload");
+    let fixture = std::fs::read_dir(&fixtures)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|file| file.path().extension().is_some_and(|ext| ext == "json"))
+        .expect("the previous release's handover");
+    let fixture: Value = serde_json::from_slice(&std::fs::read(fixture.path()).unwrap()).unwrap();
+    let written = fixture["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|provider| provider["process"].get("claude"))
+        .expect("the previous release hands over a Claude turn");
+    let keep_written = |value: &mut Value, written: &Value| {
+        let written = written.as_object().unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| written.contains_key(key));
+    };
+    for provider in document["providers"].as_array_mut().unwrap() {
+        if let Some(claude) = provider["process"].get_mut("claude") {
+            keep_written(claude, written);
+            keep_written(&mut claude["turn"], &written["turn"]);
+        }
+    }
+}
+
+#[test]
+fn a_claude_turn_the_previous_release_hands_over_gets_its_context_after_the_swap() {
+    crate::test_support::isolated_env_test!();
+    let (_stub, request) = stub_claude();
+    let (run, _first_program_watch) =
+        hand_over_a_running_turn(&request, |_, _| {}, as_the_previous_release_writes_it);
+    let next = claim_in_the_next_program(request, &run);
+    let (_, own_turn, asked) = finish_the_turn_and_run_claudes_own_turn(&next);
+    assert_claudes_own_turn_answered(&own_turn, asked);
 }

@@ -941,16 +941,32 @@ impl RuntimeProviderRun {
         }
     }
 
-    /// A handed-over process keeps the files its launch named (its hooks write and read them):
-    /// they replace the ones this run's launch planned, in its environment and its arguments.
+    /// A handed-over Claude process keeps the files its launch laid out in `root` (its hooks
+    /// write and read them, its settings name them): the run names those in place of the ones its
+    /// own launch laid out under the same names in another directory, in its environment and the
+    /// arguments that name the same files.
     #[cfg(unix)]
-    pub(crate) fn adopt_handed_over_files(&mut self, files: Vec<(&'static str, String)>) {
-        for (key, path) in files {
-            if let Some(planned) = self.pty_env.insert(key.to_string(), path.clone()) {
-                for argument in self.pty_args.iter_mut().filter(|arg| **arg == planned) {
-                    argument.clone_from(&path);
-                }
+    pub(crate) fn adopt_handed_over_hook_files(&mut self, root: &Path) {
+        let Some(planned) = self
+            .pty_env
+            .get(CLAUDE_HOOK_CONTEXT_FILE_ENV)
+            .and_then(|file| Path::new(file).parent())
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        for value in self.pty_env.values_mut() {
+            let Some(handed_over) = rebased(value, &planned, root) else {
+                continue;
+            };
+            for argument in self
+                .pty_args
+                .iter_mut()
+                .filter(|arg| arg.as_str() == value.as_str())
+            {
+                argument.clone_from(&handed_over);
             }
+            *value = handed_over;
         }
     }
 
@@ -1118,6 +1134,22 @@ impl RuntimeProviderRun {
             self.projected_for_home_agent_with_id(projected_id, session_id, agent_id);
         (worker_provider_run_id, projected_run)
     }
+}
+
+/// The Claude launch names the hook files it lays out in one directory; this one names the
+/// directory.
+#[cfg(unix)]
+const CLAUDE_HOOK_CONTEXT_FILE_ENV: &str = "CHARIOX_CLAUDE_NATIVE_CONTEXT";
+
+/// `value` as the same path under `to`, when it is `from` or a path in it.
+#[cfg(unix)]
+fn rebased(value: &str, from: &Path, to: &Path) -> Option<String> {
+    let inside = Path::new(value).strip_prefix(from).ok()?;
+    Some(if inside.as_os_str().is_empty() {
+        to.display().to_string()
+    } else {
+        to.join(inside).display().to_string()
+    })
 }
 
 fn provider_preparation_base_path(launch_result: &ProviderLaunchResult) -> Option<String> {
