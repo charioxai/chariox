@@ -312,11 +312,19 @@ impl KernelRuntimeState {
                 name,
                 (DISMISS_BLOCKED_TASK_CARD, STOP_BLOCKED_TASK),
                 reply_choice,
-                interrupted,
             );
         let interaction = interaction
             .with_related_agent_id(task.agent_id.clone())
             .with_room_dismissed(dismissed);
+        // An interrupted wait shows in the pane, at the Critical level, instead of as a card.
+        let (surface, interaction) = if interrupted {
+            (
+                super::InteractionSurface::PaneStatus,
+                interaction.with_level(crate::session::RuntimeInteractionLevel::Critical),
+            )
+        } else {
+            (surface, interaction)
+        };
 
         let rx = self
             .create_kernel_operation_interaction(

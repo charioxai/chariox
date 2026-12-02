@@ -22,14 +22,12 @@ impl InteractionRequest {
     }
 
     /// The card holds one wait of the agent, so Cancel names that wait and nothing more.
-    /// An interrupted wait shows in the pane, at the Critical level, instead of as a card.
     pub(in crate::runtime::state) fn question(
         id: &str,
         message: &str,
         agent_name: Option<&str>,
         (dismiss, cancel): (&str, &str),
         reply: RuntimeInteractionCustomChoice,
-        interrupted: bool,
     ) -> Self {
         let choices = vec![
             RuntimeInteractionChoice::new(dismiss, "Dismiss", dismiss, None).with_description(
@@ -52,13 +50,6 @@ impl InteractionRequest {
             RuntimeInteraction::for_kernel_operation(id, id, "Question", message, choices)
                 .without_timeout()
                 .with_question_reply(reply);
-        if interrupted {
-            Self(
-                InteractionSurface::PaneStatus,
-                interaction.with_level(crate::session::RuntimeInteractionLevel::Critical),
-            )
-        } else {
-            Self(InteractionSurface::named("Question"), interaction)
-        }
+        Self(InteractionSurface::named("Question"), interaction)
     }
 }
