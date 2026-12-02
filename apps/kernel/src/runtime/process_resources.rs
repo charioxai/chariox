@@ -364,6 +364,9 @@ pub(crate) struct PreparedDomain {
     cgroup: Option<Arc<cgroup::Domain>>,
     #[cfg(target_os = "macos")]
     group: Arc<crate::runtime::containment::RunGroup>,
+    /// For a process the previous program started (hot reload).
+    #[cfg(target_os = "macos")]
+    adopted: bool,
     /// Without a cgroup, what every process of the workload inherits, so a
     /// job that detached from its parent is still found.
     #[cfg(unix)]
@@ -400,6 +403,8 @@ impl PreparedDomain {
             cgroup,
             #[cfg(target_os = "macos")]
             group: Arc::default(),
+            #[cfg(target_os = "macos")]
+            adopted: false,
             // Only Linux has cgroups to tell a workload's processes by.
             #[cfg(target_os = "linux")]
             marker: None,
@@ -420,6 +425,8 @@ impl PreparedDomain {
             cgroup: None,
             #[cfg(target_os = "macos")]
             group: Arc::default(),
+            #[cfg(target_os = "macos")]
+            adopted: false,
             #[cfg(unix)]
             marker: Some(sampling::new_marker()),
             submissions: Submissions::new(true),
@@ -457,6 +464,12 @@ impl PreparedDomain {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = previous;
+            #[cfg(target_os = "macos")]
+            return Ok(Self {
+                adopted: true,
+                ..Self::new(unit)?
+            });
+            #[cfg(not(target_os = "macos"))]
             Self::new(unit)
         }
     }
@@ -527,6 +540,13 @@ impl PreparedDomain {
             ));
         }
         sampling::ensure_available(pid)?;
+        // A handed-over leader is still this program's unreaped child, so on
+        // macOS its PID still names its run's group: the run's end, a Stop
+        // and the stop deadline reach that group again.
+        #[cfg(target_os = "macos")]
+        if self.adopted {
+            self.group.record(pid);
+        }
         self.watch(sampling::ProcessTree::new(pid), None)
     }
 

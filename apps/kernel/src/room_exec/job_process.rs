@@ -18,7 +18,9 @@ use super::{
 };
 use crate::runtime::bounded_process::AsyncChildOwner as _;
 use crate::runtime::owned_process_signals::ProcessWitness;
-use crate::runtime::process_resources::{LaunchPermit, OomKill, PreparedDomain, ProcessDomain};
+use crate::runtime::process_resources::{
+    LaunchPermit, OomKill, PreparedDomain, ProcessDomain, Run,
+};
 
 pub(super) type TransferRequest = oneshot::Sender<DetachedProcess>;
 
@@ -82,6 +84,7 @@ impl StreamsHandover {
             if let Ok(run) = PreparedDomain::adopted(&child.domain, child.cgroup.as_deref())
                 .and_then(|domain| domain.run())
             {
+                run.started(pid);
                 run.end();
             }
             let _ = try_reap(pid);
@@ -96,16 +99,27 @@ enum JobChild {
 
 struct AdoptedChild {
     pid: u32,
+    /// The job's run, for a leader that exited during the reload: what it
+    /// left in its run still ends with it.
+    run: Option<Run>,
     domain: Option<ProcessDomain>,
     unit: String,
     memory_stop: Option<u64>,
 }
 
+impl AdoptedChild {
+    fn end_processes(&self) -> bool {
+        match (&self.domain, &self.run) {
+            (Some(domain), _) => domain.end_processes(),
+            (None, Some(run)) => run.end(),
+            (None, None) => true,
+        }
+    }
+}
+
 impl Drop for AdoptedChild {
     fn drop(&mut self) {
-        if let Some(domain) = &self.domain {
-            domain.end_processes();
-        }
+        self.end_processes();
         let _ = try_reap(self.pid);
     }
 }
@@ -153,15 +167,24 @@ impl JobChild {
 
     fn adopt(handover: ChildHandover, record: &Record) -> io::Result<Self> {
         let pid = handover.witness.pid();
+        let prepared = PreparedDomain::adopted(&handover.domain, handover.cgroup.as_deref())?;
         let mut process = AdoptedChild {
             pid,
+            run: None,
             domain: None,
             unit: handover.domain,
             memory_stop: handover.memory_stop,
         };
-        if !process::exited_pid(pid)? {
-            let domain =
-                PreparedDomain::adopted(&process.unit, handover.cgroup.as_deref())?.start(pid)?;
+        if process::exited_pid(pid)? {
+            // It exited during the reload but is still this program's
+            // unreaped child, so on macOS its PID still names the run's group:
+            // what it left there ends with the job.
+            process.run = prepared.run().ok();
+            if let Some(run) = &process.run {
+                run.started(pid);
+            }
+        } else {
+            let domain = prepared.start(pid)?;
             domain.bind_key(&process.unit);
             domain.list_as(&record.intent.session_id, record.intent.process_owner());
             process.domain = Some(domain);
@@ -171,7 +194,11 @@ impl JobChild {
 
     async fn end(&mut self, inspection: Option<io::Error>) -> ChildExit {
         // Whatever the job started, in any session, ends with its run.
-        let cleanup = if self.domain().is_none_or(ProcessDomain::end_processes) {
+        let ended = match self {
+            Self::Started(process) => process.domain.end_processes(),
+            Self::Adopted(process) => process.end_processes(),
+        };
+        let cleanup = if ended {
             Ok(())
         } else {
             Err(io::Error::other("the job's processes have not exited"))
