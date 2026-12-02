@@ -807,6 +807,14 @@ export class KernelBrowserHost {
     const byTarget = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab]));
     this.tabs.clear();
     const discovered = state.tabs.filter(tab => tab.target_id !== this.keepaliveTarget);
+    // Keep undelivered deferred Opens in known-tab order and reserve their existing capacity slots
+    // BEFORE newly discovered native/popup tabs are admitted, so failed inspection never evicts or reorders them.
+    const discoveredIds = new Set(discovered.map(tab => tab.target_id));
+    for (const [targetId, oldTab] of byTarget) {
+      if (!discoveredIds.has(targetId) && browser.deferredOpenOptionsByTarget?.has(targetId)) {
+        discovered.push(oldTab);
+      }
+    }
     // Preserve already-adopted identities before accepting native/popup tabs, in their existing order:
     // Chrome lists targets most recently active first, and a Tab strip must not reorder (MP-08/MP-10).
     const known = new Map([...byTarget.keys()].map((target, index) => [target, index]));
@@ -819,13 +827,6 @@ export class KernelBrowserHost {
       }
       const old = byTarget.get(tab.target_id);
       this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null });
-    }
-    // Keep undelivered deferred Opens in the tab registry until navigation dispatches or target retirement is confirmed,
-    // so an inventory read whose CDP inspection fails on the provisional target never drops its recovery intent from tabs.json.
-    for (const [targetId, oldTab] of byTarget) {
-      if (!this.tabs.has(oldTab.tab_id) && browser.deferredOpenOptionsByTarget?.has(targetId) && this.tabs.size < TAB_LIMIT) {
-        this.tabs.set(oldTab.tab_id, oldTab);
-      }
     }
     for (const [id, tab] of this.tabs) {
       tab.tab_id = id;

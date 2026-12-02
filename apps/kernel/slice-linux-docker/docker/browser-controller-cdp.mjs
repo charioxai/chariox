@@ -218,6 +218,9 @@ export class BrowserCdpClient {
       : null;
     const connection = await this.ensureConnection();
     try {
+      // Snapshot deferred Opens before Target.getTargets so a concurrent Open that registers a new target
+      // while Target.getTargets or retired-target frame cleanup is awaited is never swept as missing.
+      const deferredBeforeTargets = new Map(this.deferredOpenOptionsByTarget);
       const { targetInfos = [] } = await connection.send("Target.getTargets");
       const pages = targetInfos.filter(
         (target) => target?.type === "page" && typeof target.targetId === "string",
@@ -230,10 +233,14 @@ export class BrowserCdpClient {
         [...pages, ...writerTargets].map((target) => target.targetId),
       );
       for (const targetId of this.sessionsByTarget.keys()) {
-        if (!persistentTargetIds.has(targetId)) await this.forgetTarget(targetId, { deleteDeferredOpen: true });
+        if (!persistentTargetIds.has(targetId)) {
+          await this.forgetTarget(targetId, { deleteDeferredOpen: deferredBeforeTargets.has(targetId) });
+        }
       }
-      for (const targetId of this.deferredOpenOptionsByTarget.keys()) {
-        if (!persistentTargetIds.has(targetId)) this.deferredOpenOptionsByTarget.delete(targetId);
+      for (const [targetId, entry] of deferredBeforeTargets) {
+        if (!persistentTargetIds.has(targetId) && this.deferredOpenOptionsByTarget.get(targetId) === entry) {
+          this.deferredOpenOptionsByTarget.delete(targetId);
+        }
       }
       // A Tab can close while it is inspected (App Tabs are swept when the
       // browser connection is re-established): it drops out of this
