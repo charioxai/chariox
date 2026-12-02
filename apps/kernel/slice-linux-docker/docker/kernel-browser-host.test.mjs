@@ -4551,7 +4551,7 @@ test('MP-08/MP-10/MP-11: header and input history reads ignore stale tab metadat
   await new Promise(resolve => setTimeout(resolve, 20));
 }, { realCdp: true }));
 
-test('MP-08/MP-10/MP-11: deferred Open preserves tab and unsent URL across real CDP invalidation and reconnect, and retires on browser close', () => using(async ({ host, connection }) => {
+test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open recovers tab and unsent URL through production lifecycle and real Mirror2 entry point', () => using(async ({ host, chromium, connection }) => {
   const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
   const unhandled = [];
@@ -4559,120 +4559,77 @@ test('MP-08/MP-10/MP-11: deferred Open preserves tab and unsent URL across real 
   process.on('unhandledRejection', onUnhandled);
   const origHeaderUpdate = host.header.update.bind(host.header);
   const origSend = connection.send.bind(connection);
-  const origMirrorSub = host.mirror.subscribe.bind(host.mirror);
-  let origEnsureConnection = null;
+  const origStart = chromium.start;
+  let pipeOpen = true;
+  let blockAttachForTarget = null;
+  const navigatedUrls = [];
   try {
     host.header.update = () => {};
-    await host.request({ op: 'open', url: 'about:blank' });
-    origEnsureConnection = host.browser.ensureConnection.bind(host.browser);
-
-    // 1. Target survives a real invalidateConnection() + reconnect: tab ID and unsent URL must survive and recover on subscribe.
-    const navUrls = [];
-    const replacementListeners = new Set();
-    let targetId = 'target-survives-reconnect';
-    const replacementConn = {
-      isOpen: () => true,
-      onEvent: fn => { replacementListeners.add(fn); return () => replacementListeners.delete(fn); },
-      close: async () => {},
-      send: async (method, params, session) => {
-        if (method === 'Target.getTargets') {
-          return { targetInfos: [{ targetId, type: 'page', url: navUrls.at(-1) ?? 'about:blank', title: '' }] };
-        }
-        if (method === 'Target.getTargetInfo' && params?.targetId === targetId) {
-          return { targetInfo: { targetId, type: 'page', url: 'about:blank' } };
-        }
-        if (method === 'Target.attachToTarget' && params?.targetId === targetId) {
-          return { sessionId: 'session-after-reconnect' };
-        }
-        if (method === 'Page.navigate' && params?.url) {
-          navUrls.push(params.url);
-          return { frameId: 'frame-reconnected', loaderId: 'loader-reconnected' };
-        }
-        if (method === 'Page.getFrameTree') {
-          return { frameTree: { frame: { id: 'frame-reconnected', loaderId: 'loader-reconnected', url: navUrls.at(-1) ?? 'about:blank' } } };
-        }
-        if (method === 'Runtime.evaluate' || method === 'Page.enable' || method === 'DOM.enable' || method === 'CSS.enable'
-          || method === 'Network.enable' || method === 'Security.enable' || method === 'Emulation.setDeviceMetricsOverride'
-          || method === 'Page.setLifecycleEventsEnabled' || method === 'Target.setAutoAttach' || method === 'Runtime.enable'
-          || method === 'Runtime.addBinding' || method === 'Page.addScriptToEvaluateOnNewDocument' || method === 'Browser.getWindowForTarget'
-          || method === 'Browser.setWindowBounds') {
-          return { result: { value: true }, windowId: 1 };
-        }
-        return origSend(method, params, session);
-      },
+    chromium.connection = connection;
+    connection.isOpen = () => pipeOpen;
+    chromium.start = async (...args) => {
+      pipeOpen = true;
+      blockAttachForTarget = null;
+      return origStart.apply(chromium, args);
     };
-    host.spareTargetId = null;
-    host.spareTargetPromise = null;
+    await host.request({ op: 'open', url: 'about:blank' });
+
     connection.send = async (method, params, session) => {
-      if (method === 'Target.createTarget') return { targetId };
-      if (method === 'Target.attachToTarget' && params?.targetId === targetId) {
-        return await new Promise(() => {}); // aborted by real invalidateConnection()
+      if (method === 'Target.attachToTarget' && blockAttachForTarget && params?.targetId === blockAttachForTarget) {
+        return await new Promise(() => {}); // pending until production CDP pipe closes
+      }
+      if (method === 'Page.navigate' && params?.url) navigatedUrls.push(params.url);
+      if (method === 'Target.createTarget' && blockAttachForTarget === 'NEXT') {
+        const res = await origSend(method, params, session);
+        blockAttachForTarget = res.targetId;
+        return res;
       }
       return origSend(method, params, session);
     };
-    host.browser.ensureConnection = async () => {
-      if (host.browser.connection?.isOpen?.()) return host.browser.connection;
-      host.browser.connection = replacementConn;
-      return replacementConn;
-    };
+    host.spareTargetId = null;
+    host.spareTargetPromise = null;
+    blockAttachForTarget = 'NEXT';
     const opened = await host.request({
       op: 'open',
-      url: 'https://example.com/survives-cdp-reconnect',
+      url: 'https://example.com/pipe-closed-during-open',
       mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
     });
-    targetId = host.tabs.get(opened.tab_id).target_id;
-    assert.ok(host.tabs.has(opened.tab_id), 'provisional tab exists while deferred attach is pending');
-    // Real controller invalidation drops browser.connection and rejects pending targetSessionAttempts.
+    assert.ok(host.tabs.has(opened.tab_id), 'deferred Open returns provisional tab_id');
+    assert.deepEqual(navigatedUrls, [], 'Page.navigate has not been dispatched before pipe closes');
+
+    // Simulate production inherited CDP pipe closing while deferred Open attach is still pending.
+    pipeOpen = false;
     host.browser.invalidateConnection(connection);
-    await new Promise(resolve => setTimeout(resolve, 40));
-    assert.equal(unhandled.length, 0, 'real invalidation during deferred Open must not throw unhandledRejection');
-    assert.ok(host.tabs.has(opened.tab_id), 'returned tab ID stays alive when target survives CDP reconnect');
-    assert.equal(host.browser.deferredOpenOptionsByTarget.has(targetId), true, 'unsent navigation survives CDP invalidation');
-    assert.deepEqual(navUrls, [], 'navigation not dispatched yet before reconnect attach');
-    host.mirror.subscribe = async cmd => {
-      const liveTab = host.tabs.get(cmd.tab_id);
-      assert.ok(liveTab, 'mirror_subscribe resolves preserved tab ID after reconnect');
-      await host.browser.resolvePageTarget(liveTab.target_id);
-      return { subscription_id: 'sub-after-reconnect', generation: cmd.generation, tab_id: cmd.tab_id };
-    };
+    await new Promise(resolve => setTimeout(resolve, 35));
+    assert.equal(unhandled.length, 0, 'closed pipe during deferred Open must not throw unhandledRejection');
+    assert.ok(host.tabs.has(opened.tab_id), 'returned tab stays queued for production tabs.json recovery');
+
+    // A viewer binding against the old generation hits production browser recovery and receives explicit stale-epoch refusal.
+    await assert.rejects(
+      host.request({ op: 'mirror_subscribe', tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2 }),
+      { code: 'user_domain_stale_epoch' },
+    );
+    // Production recovery bumped the browser generation and restored the returned tab ID with its unsent URL navigated.
+    const state = await host.request({ op: 'state' });
+    assert.equal(state.generation, opened.generation + 1, 'production lifecycle retired old generation and started restored generation');
+    const restoredTab = state.tabs.find(t => t.tab_id === opened.tab_id);
+    assert.ok(restoredTab, 'restored generation preserves returned tab_id');
+    assert.ok(navigatedUrls.includes('https://example.com/pipe-closed-during-open'), 'production recovery navigated restored tab to unsent destination URL');
+
+    // Rebinding through the real Mirror2 entry point (no stubbing) succeeds cleanly on the restored generation.
     const sub = await host.request({
       op: 'mirror_subscribe',
       tab_id: opened.tab_id,
-      generation: host.generation,
+      generation: state.generation,
       device_scale_factor: 1,
       wire: 2,
     });
-    assert.equal(sub.subscription_id, 'sub-after-reconnect');
-    assert.deepEqual(navUrls, ['https://example.com/survives-cdp-reconnect'], 'subsequent mirror_subscribe recovers on replacement connection and dispatches unsent URL');
-
-    // 2. When browser.close() shuts down the controller while deferred Open is pending, retire provisional tab without reconnecting.
-    let reconnectCallsAfterClose = 0;
-    host.spareTargetId = null;
-    host.spareTargetPromise = null;
-    host.browser.connection = connection;
-    connection.send = async (method, params, session) => {
-      if (method === 'Target.createTarget') return { targetId: 'target-during-close' };
-      if (method === 'Target.attachToTarget' && params?.targetId === 'target-during-close') {
-        return await new Promise(() => {});
-      }
-      return origSend(method, params, session);
-    };
-    host.browser.ensureConnection = async () => { reconnectCallsAfterClose++; return connection; };
-    const closingOpen = await host.request({
-      op: 'open',
-      url: 'https://example.com/closed-during-open',
-      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
-    });
-    reconnectCallsAfterClose = 0;
-    await host.browser.close();
-    await new Promise(resolve => setTimeout(resolve, 30));
-    assert.equal(unhandled.length, 0);
-    assert.equal(reconnectCallsAfterClose, 0, 'closed browser must not attempt reconnect during deferred Open teardown');
-    assert.equal(host.tabs.has(closingOpen.tab_id), false, 'provisional tab retired on browser close');
+    assert.equal(typeof sub.subscription_id, 'string');
+    assert.equal(sub.generation, state.generation);
+    await host.request({ op: 'mirror_close', subscription_id: sub.subscription_id, generation: state.generation });
   } finally {
     process.off('unhandledRejection', onUnhandled);
-    host.mirror.subscribe = origMirrorSub;
-    if (origEnsureConnection && host.browser) host.browser.ensureConnection = origEnsureConnection;
+    chromium.start = origStart;
     host.header.update = origHeaderUpdate;
     connection.send = origSend;
     if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
