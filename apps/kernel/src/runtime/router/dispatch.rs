@@ -270,7 +270,7 @@ impl CommandRouter {
         // MP-08 / MP-10 / MP-11 A04: approvals belong to the user, including
         // when the requesting agent is elevated. The one exception is an agent driving
         // another room through reach: like an external agent it answers the person's cards
-        // for them, except the ones the person keeps and machine rentals.
+        // for them, except the ones the person keeps and machine acquisitions.
         if command.caller.connection_class == Some(crate::local::KernelConnectionClass::KernelAgent)
             && matches!(&request, LocalDaemonRequest::RespondToInteraction(answer)
                 if command.reach_caller_id().is_none()

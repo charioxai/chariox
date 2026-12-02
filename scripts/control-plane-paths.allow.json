@@ -27,8 +27,7 @@
   {
     "path": "/control-plane",
     "callers": [
-      "apps/kernel/src/runtime/control_plane.rs",
-      "apps/kernel/src/runtime/state/job_compute.rs"
+      "apps/kernel/src/runtime/control_plane.rs"
     ],
     "why": "forwards ControlPlane requests to the owner's connected service",
     "seam": "LocalDaemonRequest::ControlPlane"

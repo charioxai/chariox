@@ -105,16 +105,17 @@ impl KernelRuntimeState {
         else {
             return Ok(Watch::Idle);
         };
-        let response = crate::runtime::cloud_api_client::post_cloud_json::<ControlPlaneResponse>(
+        // The shared reader drops the per-row request ids the strict machine rows do not carry.
+        let response = crate::runtime::control_plane::post_cloud_control_plane(
             profile.api_url.clone(),
-            "/control-plane",
-            serde_json::json!({
-                "accountId": profile.account_id,
-                "kernelCredential": credential,
-                "request": ControlPlaneRequest::List {},
-            }),
+            crate::runtime::control_plane::cloud_request_body(
+                &profile.account_id,
+                credential,
+                &ControlPlaneRequest::List {},
+            ),
         )
-        .await?;
+        .await?
+        .response;
         let ControlPlaneResponse::Machines { machines, .. } = response else {
             return Err(DaemonError::LocalTransport {
                 operation: "cloud_machine_notices",

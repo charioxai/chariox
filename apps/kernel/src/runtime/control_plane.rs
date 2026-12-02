@@ -8,7 +8,7 @@ use crate::runtime::command::KernelCommand;
 use crate::runtime::state::KernelRuntimeState;
 
 /// What Cloud's control-plane route receives; the owner's kernel enrollment is the credential.
-fn cloud_request_body(
+pub(crate) fn cloud_request_body(
     account_id: &str,
     credential: &str,
     request: impl serde::Serialize,
@@ -392,7 +392,7 @@ pub(crate) async fn execute(
         // Row 582: bind portability preflight and any Vault unlock interaction to a NEW acquisition
         // BEFORE paying for the machine, so non-portable logins or a closed Vault refuse up front
         // and carry the exact acquiring Room + launch_id into the automatic login transfer.
-        // Only skip new-rental preflight when Cloud has already accepted `request_id` (proven by a
+        // Only skip new-acquisition preflight when Cloud has already accepted `request_id` (proven by a
         // prior accepted record or read-only `List` lookup); never skip preflight on concurrent
         // without-asking attempts or requests that failed before reaching Cloud.
         if let ControlPlaneRequest::Acquire {
@@ -445,7 +445,7 @@ pub(crate) async fn execute(
                     },
                 )
                 .await?;
-                // Recheck grant / Reach authorization immediately before posting the billable
+                // Recheck grant / Reach authorization immediately before posting the paid
                 // Cloud request in case authority was revoked while the Vault unlock card waited.
                 check_still_allowed(request)?;
                 claimed_first_posting = state.record_agent_acquire_posting(

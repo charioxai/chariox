@@ -360,33 +360,26 @@ pub struct ControlPlaneMachineRow {
     pub hard_stop_at: Option<String>,
 }
 
-/// The machine events the kernel words for the owner's Inbox. Other reason codes the service
-/// sends raise no card.
+/// The machine events the kernel words for the owner's Inbox, read from the service's opaque
+/// reason code: a failed copy and a hard stop have their own words, any other code on a failed
+/// machine is a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachineEventReason {
     /// A managed copy of the owner's context to the machine failed.
     CopyFailed,
     /// The service stopped the machine at the owner's spend or machine limit.
     HardStop,
-    /// The rental, or the machine's first start, failed.
-    RentalFailed,
+    /// The machine failed for a reason the service names.
+    Failed,
 }
 
 impl MachineEventReason {
-    pub fn from_code(code: &str) -> Option<Self> {
-        match code {
+    pub fn of(row: &ControlPlaneMachineRow) -> Option<Self> {
+        match row.reason.as_deref()? {
             "copy_failed" => Some(Self::CopyFailed),
             "hard_stop" => Some(Self::HardStop),
-            "rental_failed" => Some(Self::RentalFailed),
+            _ if row.state == "failed" => Some(Self::Failed),
             _ => None,
-        }
-    }
-
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::CopyFailed => "copy_failed",
-            Self::HardStop => "hard_stop",
-            Self::RentalFailed => "rental_failed",
         }
     }
 }

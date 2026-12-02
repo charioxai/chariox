@@ -321,7 +321,7 @@ impl KernelRuntimeState {
     }
 
     /// Whether an owner's agent driving a Room through reach must leave `answer` to the person:
-    /// a card the person keeps, or a machine rental the owner was asked about. A rental is a
+    /// a card the person keeps, or a machine acquisition the owner was asked about. That is a
     /// payment the owner decides each time; this path has none of the requester checks of
     /// `agent answer --room` (`refuse_self_approval`).
     pub(crate) fn reach_answer_person_only(&self, answer: &RespondToInteractionRequest) -> bool {

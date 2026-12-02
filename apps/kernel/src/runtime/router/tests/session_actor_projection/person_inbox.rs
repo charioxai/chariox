@@ -387,8 +387,7 @@ async fn the_kernels_own_notice_reaches_its_owner_and_no_guest() {
 #[tokio::test]
 async fn a_machine_event_from_the_connected_service_is_one_card_that_stays_one_after_a_read() {
     use crate::local::{
-        ControlPlaneMachineRow, InboxCardChange, MachineEventReason, PersonInboxCardBody,
-        SetInboxCardStateRequest,
+        ControlPlaneMachineRow, InboxCardChange, PersonInboxCardBody, SetInboxCardStateRequest,
     };
     let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
@@ -401,7 +400,7 @@ async fn a_machine_event_from_the_connected_service_is_one_card_that_stays_one_a
         kernel_id: None,
         machine_id: None,
         available_actions: vec![],
-        reason: Some(MachineEventReason::CopyFailed.code().to_owned()),
+        reason: Some("copy_failed".to_owned()),
         class_id: None,
         region: None,
         created_at: None,

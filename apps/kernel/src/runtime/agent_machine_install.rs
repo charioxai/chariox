@@ -562,16 +562,18 @@ async fn fetch_ticket(
     credential: &str,
     allocation_ref: &str,
 ) -> Result<ManagedContextTransferTicket, DaemonError> {
-    let response = crate::runtime::cloud_api_client::post_cloud_json::<ControlPlaneResponse>(
+    let response = crate::runtime::control_plane::post_cloud_control_plane(
         api_url.to_string(),
-        "/control-plane",
-        serde_json::json!({
-            "accountId": account_id,
-            "kernelCredential": credential,
-            "request": ControlPlaneRequest::ContextTransfer { allocation_ref: allocation_ref.to_string() },
-        }),
+        crate::runtime::control_plane::cloud_request_body(
+            account_id,
+            credential,
+            &ControlPlaneRequest::ContextTransfer {
+                allocation_ref: allocation_ref.to_string(),
+            },
+        ),
     )
-    .await?;
+    .await?
+    .response;
     match response {
         ControlPlaneResponse::ContextTransfer { ticket } => Ok(*ticket),
         _ => Err(DaemonError::LocalTransport {

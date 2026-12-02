@@ -346,8 +346,8 @@ async function accountBound(deps: ShellConfigCommandDeps): Promise<string> {
 export function formatAgentsOffloadSummary(agents: { offload_without_asking?: boolean; offload_classes?: string[]; offload_max_machines?: number; offload_daily_cap_micros?: number } | undefined): string {
   const withinBudget = agents?.offload_without_asking === true
   const classes = agents?.offload_classes?.length ? agents.offload_classes.join(", ") : "the smallest offered"
-  const cap = agents?.offload_daily_cap_micros === undefined ? "no daily approval threshold" : `new rentals require approval once daily spend reaches ${agents.offload_daily_cap_micros / 1_000_000} in the account's currency`
-  return `Offload and rent without asking: ${withinBudget ? "Within budget" : "Ask every time"} (allowed sizes: ${classes}; at most ${agents?.offload_max_machines ?? 4} at the same time; ${cap})`
+  const cap = agents?.offload_daily_cap_micros === undefined ? "no daily approval threshold" : `new machines require approval once daily spend reaches ${agents.offload_daily_cap_micros / 1_000_000} in the account's currency`
+  return `Offload and acquire machines without asking: ${withinBudget ? "Within budget" : "Ask every time"} (allowed sizes: ${classes}; at most ${agents?.offload_max_machines ?? 4} at the same time; ${cap})`
 }
 
 const offloadChange = parseAgentsOffloadChange

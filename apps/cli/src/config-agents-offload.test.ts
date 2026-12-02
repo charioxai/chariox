@@ -40,7 +40,7 @@ test("row 406: /config agents-offload manages the full no-ask offload budget and
   }
 
   await runSlash("/config agents-offload")
-  assert.match(notices.at(-1) ?? "", /Offload and rent without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
+  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
 
   await runSlash("/config agents-offload budget")
   await runSlash('/config agents-offload classes "small, medium"')
@@ -52,7 +52,7 @@ test("row 406: /config agents-offload manages the full no-ask offload budget and
     ["agents.offload_max_machines", "2"],
     ["agents.offload_daily_cap_micros", "5500000"],
   ])
-  assert.match(notices.at(-1) ?? "", /Offload and rent without asking: Within budget \(allowed sizes: small, medium; at most 2 at the same time; new rentals require approval once daily spend reaches 5.5 in the account's currency\)/)
+  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Within budget \(allowed sizes: small, medium; at most 2 at the same time; new rentals require approval once daily spend reaches 5.5 in the account's currency\)/)
 
   await runSlash("/config agents-offload classes smallest")
   await runSlash("/config agents-offload max default")
@@ -63,7 +63,7 @@ test("row 406: /config agents-offload manages the full no-ask offload budget and
     "agents.offload_max_machines",
     "agents.offload_daily_cap_micros",
   ])
-  assert.match(notices.at(-1) ?? "", /Offload and rent without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
+  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Ask every time \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
 
   await runSlash("/config agents-offload bogus")
   assert.match(errors.at(-1) ?? "", /usage: \/config agents-offload \[budget\|ask\|on\|off/)

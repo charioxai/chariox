@@ -18,7 +18,7 @@ test("offload setting defaults Off, writes the kernel and reads back its confirm
   } }
   const read = await executeConfigCommand(parseShellCommand("config agents-offload"), { client })
   assert.equal(read.ok, true)
-  assert.match(read.message ?? "", /Offload and rent without asking: Ask every time/)
+  assert.match(read.message ?? "", /Offload and acquire machines without asking: Ask every time/)
   const on = await executeConfigCommand(parseShellCommand("config agents-offload budget"), { client })
   assert.equal(on.ok, true)
   assert.match(on.message ?? "", /: Within budget/)
@@ -56,7 +56,7 @@ test("offload limits change one key each, unset back to the defaults, and the su
     { path: "agents.offload_max_machines", value: "2" },
     { path: "agents.offload_daily_cap_micros", value: "5250000" },
   ])
-  assert.match(capped.message ?? "", /allowed sizes: small, medium; at most 2 at the same time; new rentals require approval once daily spend reaches 5.25 in the account's currency/)
+  assert.match(capped.message ?? "", /allowed sizes: small, medium; at most 2 at the same time; new machines require approval once daily spend reaches 5.25 in the account's currency/)
   await run("config agents-offload classes smallest")
   await run("config agents-offload max default")
   const reset = await run("config agents-offload cap none")

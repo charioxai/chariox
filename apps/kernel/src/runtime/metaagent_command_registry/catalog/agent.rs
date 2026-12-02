@@ -171,9 +171,9 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         ],
         tags: &["agent", "move", "return", "kernel", "machine", "remote", "offload", "orchestration"],
         intents: &[
-            "move an existing agent to another kernel or rented machine",
+            "move an existing agent to another kernel or acquired machine",
             "move an existing agent with its history and workspace",
-            "relocate a worker agent to a rented machine",
+            "relocate a worker agent to an acquired machine",
             "return a remote agent back to the local machine",
         ],
         scope: "session",
@@ -181,7 +181,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "agents below the caller in the current room",
         routed: true,
-        description: "Move an existing sub-agent in your Room—keeping its conversation history, provider checkpoint, and Project workspace—to another owned or rented kernel (`--kernel <machine-ref>` or `--machine <machine-ref>`), or return it home (`--local`). Pass `--local --abort-pending` to cancel a pending move. If the sub-agent is mid-turn, the kernel queues the move until its turn finishes. Refuses moving yourself, an agent above you, a peer, or another owner's agent.",
+        description: "Move an existing sub-agent in your Room—keeping its conversation history, provider checkpoint, and Project workspace—to another owned or acquired kernel (`--kernel <machine-ref>` or `--machine <machine-ref>`), or return it home (`--local`). Pass `--local --abort-pending` to cancel a pending move. If the sub-agent is mid-turn, the kernel queues the move until its turn finishes. Refuses moving yourself, an agent above you, a peer, or another owner's agent.",
     },
     MetaCommandDoc {
         name: "agent focus",

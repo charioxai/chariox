@@ -53,7 +53,7 @@ impl KernelRuntimeState {
 
     /// Records durably that `Acquire { request_id }` is about to be posted to Cloud so a lost
     /// response followed by a restart or portability change still replays the accepted request
-    /// without re-running new-rental portability preflight.
+    /// without re-running new-acquisition portability preflight.
     ///
     /// Atomically preserves the first active (`posting` or `accepted`) dispatch's Room and
     /// `launch_id` so a racing retry from another Room can never overwrite an unresolved
