@@ -346,6 +346,23 @@ impl DurableKernelStateStore {
         Ok(())
     }
 
+    /// Takes the publication of a finished task: true for the first path that asks, the one that
+    /// tells the task's parent; false for every later one.
+    pub(crate) fn claim_agent_task_publication(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        match self.agent_lifecycle(Operation::ClaimTaskPublication {
+            room: task.room_id.clone(),
+            task: task.task_id.clone(),
+        })? {
+            Outcome::PublicationClaimed { claimed } => Ok(claimed),
+            other => Err(error(format!(
+                "unexpected publication claim outcome {other:?}"
+            ))),
+        }
+    }
+
     /// The child finished durably, but neither the blocking wait nor the inbox delivered it.
     /// The brief ties the result to the exact delegate task even if its delivery receipt was lost.
     pub(crate) fn agent_undelivered_delegate_ends(

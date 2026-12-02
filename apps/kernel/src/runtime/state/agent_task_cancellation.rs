@@ -548,8 +548,13 @@ impl KernelRuntimeState {
                         success: false,
                     })?;
                 // A task cancelled from outside (a deadline, the owner, an archive) ends like any other:
-                // the parent hears of it.
-                if is_root {
+                // the parent hears of it, once, whichever path publishes the task first.
+                if is_root
+                    && self
+                        .owned
+                        .durable_state_store
+                        .claim_agent_task_publication(&task)?
+                {
                     if let Err(error) = self
                         .announce_child_finished(&task, recovered.as_ref(), root_answer.as_ref())
                         .await

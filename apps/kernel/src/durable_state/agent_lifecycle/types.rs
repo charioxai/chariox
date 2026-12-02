@@ -709,6 +709,11 @@ pub(crate) enum Operation {
         parent: String,
         task: String,
     },
+    /// A path publishing a finished task takes the right to tell its parent; only the first does.
+    ClaimTaskPublication {
+        room: String,
+        task: String,
+    },
     SourceOutcome {
         public_answer: Option<serde_json::Value>,
         room: String,
@@ -899,6 +904,10 @@ pub(crate) enum Outcome {
     /// Whether the link was new, or an earlier attempt of the same spawn had written it.
     CreatedPeerRecorded {
         inserted: bool,
+    },
+    /// Whether this path took the publication of a finished task, or another path had.
+    PublicationClaimed {
+        claimed: bool,
     },
     Saved,
 }

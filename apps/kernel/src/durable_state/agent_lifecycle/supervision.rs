@@ -154,6 +154,17 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             .map_err(sql)?;
             Ok(Outcome::Saved)
         }
+        Operation::ClaimTaskPublication { room, task } => {
+            let claimed = tx
+                .execute(
+                    "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success)
+                     VALUES(?1,?2,'published',1) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                    params![room, format!("task-published:{task}")],
+                )
+                .map_err(sql)?
+                == 1;
+            Ok(Outcome::PublicationClaimed { claimed })
+        }
         Operation::SourceOutcome {
             mut public_answer,
             room,

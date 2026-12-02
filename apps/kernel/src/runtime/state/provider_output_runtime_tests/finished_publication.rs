@@ -301,3 +301,94 @@ async fn publications_a_turn_end_made_hold_no_place_from_a_task_still_due() {
         "the task still due publishes once the places free up"
     );
 }
+
+/// Row 816 review: in the gap after a blocking worker's prompt clears, the publisher and the
+/// turn's own settlement both reach its finished task. Whichever publishes first tells the
+/// parent: the `chariox.agents.run` call takes the end once, and the parent's inbox gets no
+/// `child_finished` for a result the call already returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocking_worker_result_the_publisher_and_its_turn_end_both_reach_is_delivered_once() {
+    let worktree = crate::test_support::TestWorktree::new("publish-worker-once");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (room, parent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room.id(), parent.id());
+    let worker = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(room.id(), "dev-stub")
+                .with_alias("worker".to_owned())
+                .with_parent_agent_id(parent.id())
+                .with_spawn_key("spawn-publish-worker-once".to_owned()),
+        )
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room.id(), worker.id());
+    let prompt = app
+        .sessions()
+        .get_session(room.id())
+        .unwrap()
+        .active_prompt_for_agent(worker.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let run = app
+        .providers()
+        .get_run_for_agent(room.id(), worker.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let parent_run = app
+        .providers()
+        .get_run_for_agent(room.id(), parent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    // The parent waits in its blocking call for the worker's end.
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room.id(), parent.id(), Some(&parent_run))
+        .unwrap();
+    let call = runtime.wait_for_worker(worker.id());
+    let task = end_turn_unpublished(&runtime, room.id(), worker.id(), &prompt, &run);
+
+    // The publisher reaches the task first, then the turn's own settlement runs.
+    let session = runtime.owned.session_store.get_session(room.id()).unwrap();
+    assert!(runtime
+        .publish_finished_task(&task, &session)
+        .await
+        .unwrap());
+    let source = crate::session::PromptQueueItem::new(
+        prompt,
+        "kernel-supervisor",
+        worker.id(),
+        "",
+        crate::session::PromptStatus::Completed,
+    );
+    runtime
+        .finish_agent_task_settlement(Some((task.clone(), false)), &source)
+        .await
+        .unwrap();
+    runtime.task_work_settled().await;
+
+    let end = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("the call takes the worker's end")
+        .unwrap();
+    assert_eq!(end.task.task_id, task.task_id);
+    let inbox: Vec<_> = runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(room.id(), parent.id(), 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "child_finished")
+        .collect();
+    assert!(
+        inbox.is_empty(),
+        "the call returned the result; the parent's inbox gets no second end: {inbox:?}"
+    );
+}

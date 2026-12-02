@@ -65,6 +65,7 @@ impl KernelRuntimeState {
                 state
                     .publish_agent_task_completion(&task, None, answer)
                     .await
+                    .map(drop)
             });
         }
     }
@@ -90,8 +91,8 @@ impl KernelRuntimeState {
     }
 
     /// Publishes a finished task that has not published yet, with the answer from its own
-    /// history, once it is ready. False while it is not: the end of the agent's turn or of the
-    /// task's last wait publishes it.
+    /// history, once it is ready. False while it is not (the end of the agent's turn or of the
+    /// task's last wait publishes it), or when another path published it first.
     pub(super) async fn publish_finished_task(
         &self,
         task: &AgentTaskExecution,
@@ -101,9 +102,7 @@ impl KernelRuntimeState {
             return Ok(false);
         }
         let answer = self.finished_task_answer(task)?;
-        self.publish_agent_task_completion(task, None, answer)
-            .await?;
-        Ok(true)
+        self.publish_agent_task_completion(task, None, answer).await
     }
 
     /// The answer a finished task publishes, the same whoever publishes it first. A wait that
@@ -136,12 +135,16 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Records a finished task's terminal outcome and tells its parent. Every path that reaches
+    /// the task (its turn's end, a later turn's end, the publisher) records the outcome, which
+    /// is idempotent; only the one that claims its publication tells the parent, so the parent
+    /// or its blocking call hears of the task once. False when another path claimed it.
     pub(super) async fn publish_agent_task_completion(
         &self,
         task: &AgentTaskExecution,
         failure: Option<&crate::provider::TurnOutcome>,
         public_answer: Option<serde_json::Value>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<bool, DaemonError> {
         let recovered = if failure.is_none() {
             self.owned.recover_background_answer_outcome(task)?
         } else {
@@ -200,6 +203,13 @@ impl KernelRuntimeState {
                     success,
                 })?;
         }
+        if !self
+            .owned
+            .durable_state_store
+            .claim_agent_task_publication(task)?
+        {
+            return Ok(false);
+        }
         // The parent hears of every ended task, whatever else the child still has open.
         if let Err(error) = self
             .announce_child_finished(task, failure, public_answer.as_ref())
@@ -209,7 +219,7 @@ impl KernelRuntimeState {
                 "child_finished retained for the inbox sweep");
         }
         self.spawn_peer_agent_outcome_delivery();
-        Ok(())
+        Ok(true)
     }
 }
 
