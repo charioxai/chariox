@@ -95,4 +95,4 @@ pub(crate) mod test_support;
 pub(crate) mod test_temp_dir;
 
 #[cfg(all(feature = "native-display", target_os = "linux"))]
-pub mod display_native;
+pub use chariox_kernel_display::display_native;
