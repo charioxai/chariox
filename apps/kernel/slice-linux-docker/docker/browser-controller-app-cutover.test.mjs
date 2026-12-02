@@ -993,12 +993,25 @@ test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & S
   const brokenItem = brokenStart.liveTabs[0];
   assert.ok(brokenItem.captureError);
   await assert.rejects(
-    tabsUncaptured.resolveCutoverItem({ itemId: brokenItem.id, kind: "discarded", _authenticatedOwner: "owner-1", confirmedBy: "owner-1", confirmedItemId: brokenItem.id }),
+    tabsUncaptured.resolveCutoverItem({ itemId: brokenItem.id, kind: "discarded", operationId: brokenStart.operationId, _authenticatedOwner: "owner-1", confirmedBy: "owner-1", confirmedItemId: brokenItem.id }),
     /acknowledgeCaptureFailure/i,
+  );
+  await assert.rejects(
+    tabsUncaptured.resolveCutoverItem({
+      itemId: brokenItem.id,
+      kind: "discarded",
+      _authenticatedOwner: "owner-1",
+      confirmedBy: "owner-1",
+      confirmedItemId: brokenItem.id,
+      acknowledgeCaptureFailure: true,
+      confirmedReason: "missing operationId must fail",
+    }),
+    /operationId/i,
   );
   await tabsUncaptured.resolveCutoverItem({
     itemId: brokenItem.id,
     kind: "discarded",
+    operationId: brokenStart.operationId,
     _authenticatedOwner: "owner-1",
     confirmedBy: "owner-1",
     confirmedItemId: brokenItem.id,
@@ -1326,7 +1339,9 @@ test("shipped Univer save path binds receipts to exact committed bytes and disti
   });
   assert.equal(tabs.verifyCutover({ operationId: "op-univer-proof" }).ready, false, "outgoingOld must still block cutover");
 
-  // 4. Only committing OLD snapshot's actual bytes via shipped Univer save path mints a receipt that resolves outgoingOld!
+  // 4. Committing OLD snapshot's actual bytes via shipped Univer save path mints a receipt for
+  //    outgoingOld AND supersedes liveNew's earlier rev-3 save in Univer's single backend slot;
+  //    exporting liveNew then resolves both cleanly.
   const saveOldResp = await runShippedUniverSave(workbookOld, 2, 4, "old");
   assert.ok(saveOldResp.cutoverSaveReceipt);
   assert.ok(saveOldResp.cutoverSaveReceipt.matchedItems.some((m) => m.itemId === outgoingOld.id));
@@ -1337,6 +1352,17 @@ test("shipped Univer save path binds receipts to exact committed bytes and disti
     savedRevision: "4",
     revision: "2",
     sha256: outgoingOld.sha256,
+  });
+  const afterSupersede = tabs.verifyCutover({ operationId: "op-univer-proof" });
+  assert.equal(afterSupersede.ready, false, "saving OLD at rev 4 superseded NEW at rev 3 in Univer's single slot");
+  assert.ok(afterSupersede.blockers.some((b) => b.itemId === liveNew.id));
+  const liveNewExportPath = join(dir, "live-new-export.json");
+  await writeFile(liveNewExportPath, await readFile(liveNew.copyPath));
+  await tabs.resolveCutoverItem({
+    itemId: liveNew.id,
+    kind: "exported",
+    sha256: liveNew.sha256,
+    exportPath: liveNewExportPath,
   });
   const finalVerify = tabs.verifyCutover({ operationId: "op-univer-proof" });
   assert.equal(finalVerify.ready, true);
@@ -2244,4 +2270,125 @@ test("pre-index cold Chrome profile preserves legacy draft while skipping prefer
     ws.close();
     await exited;
   }
+});
+
+test("delayed uncaptured discard after replacement Begin is rejected, superseding save between Begin and Verify invalidates Saved, and partial draft index preserves separate pre-index drafts", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-r12-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recoveryDir = join(dir, "recovery");
+
+  // 1. Finding 1: Delayed uncaptured discard confirmation for op-A sent AFTER op-A was replaced
+  //    by op-B on the exact same `tab:<targetId>` MUST be rejected and leave op-B held!
+  const { browser: bUn, connection: cUn, pageState: psUn } = fakeCutoverBrowser();
+  const tabsUn = new AppTabs(bUn, { cutover: { recoveryDir } });
+  await tabsUn.open({ origin_label: "uncap-op", installation_id: "uncap-op", assets: [asset("index.html", "<p>u</p>")] });
+  const unSession = [...tabsUn.apps.keys()][0];
+  await cUn.emit({ method: "Page.frameNavigated", sessionId: unSession, params: { frame: { loaderId: "doc-un-1" } } });
+  psUn.set(unSession, { fenced: false, draft: { ok: false, hookInstalled: true, code: "before_update_failed", message: "capture failed" } });
+
+  const beginA = await tabsUn.beginCutover({ operationId: "op-uncap-A" });
+  assert.equal(beginA.status, "holding");
+  const itemA = beginA.liveTabs[0];
+  await tabsUn.abortCutover({ operationId: "op-uncap-A" });
+
+  // Replacement op-B starts for the exact same tab:<targetId> after further edits.
+  const beginB = await tabsUn.beginCutover({ operationId: "op-uncap-B" });
+  assert.equal(beginB.status, "holding");
+  assert.equal(beginB.liveTabs[0].id, itemA.id);
+
+  // Delayed discard confirmation bound to op-A MUST fail and MUST NOT clear op-B!
+  await assert.rejects(
+    tabsUn.resolveCutoverItem({
+      itemId: itemA.id,
+      kind: "discarded",
+      operationId: "op-uncap-A",
+      _authenticatedOwner: "owner-1",
+      confirmedBy: "owner-1",
+      confirmedItemId: itemA.id,
+      acknowledgeCaptureFailure: true,
+      confirmedReason: "stale op-A approval",
+    }),
+    /operation mismatch|not the active capture/i,
+  );
+  assert.equal(tabsUn.verifyCutover({ operationId: "op-uncap-B" }).ready, false, "op-B must remain held after stale op-A confirmation");
+
+  // Confirming with op-B's operationId succeeds cleanly!
+  await tabsUn.resolveCutoverItem({
+    itemId: itemA.id,
+    kind: "discarded",
+    operationId: "op-uncap-B",
+    _authenticatedOwner: "owner-1",
+    confirmedBy: "owner-1",
+    confirmedItemId: itemA.id,
+    acknowledgeCaptureFailure: true,
+    confirmedReason: "fresh op-B approval",
+  });
+  assert.equal(tabsUn.verifyCutover({ operationId: "op-uncap-B" }).ready, true);
+
+  // 2. Finding 2: Superseding save B arriving between Begin (reconciled against Save A) and Verify/CommitStop
+  //    MUST immediately invalidate the Saved resolution for A!
+  const { browser: bSup, connection: cSup, pageState: psSup } = fakeCutoverBrowser();
+  const tabsSup = new AppTabs(bSup, { cutover: { recoveryDir } });
+  const supOpen = await tabsSup.open({ origin_label: "univer-sup", installation_id: "univer-sup", assets: [asset("index.html", "<p>u</p>")] });
+  const supSession = [...tabsSup.apps.keys()][0];
+  await cSup.emit({ method: "Page.frameNavigated", sessionId: supSession, params: { frame: { loaderId: "doc-sup-1" } } });
+  const wb1 = { id: "workbook", name: "Workbook", sheetOrder: ["s1"], sheets: { s1: { id: "s1", name: "S1", cellData: { 0: { 0: { v: "SAVED_A" } } } } } };
+  const wb2 = { id: "workbook", name: "Workbook", sheetOrder: ["s1"], sheets: { s1: { id: "s1", name: "S1", cellData: { 0: { 0: { v: "SUPERSEDE_B" } } } } } };
+  psSup.set(supSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "univer-sup", payload: { localStorage: { "chariox.univer.draft": JSON.stringify({ base: 0, workbook: wb1 }) }, formDrafts: {} } },
+  });
+  const saveSup = async (tag, wb, prevV, nextV) => {
+    const text = JSON.stringify({ format: "chariox-univer-workbook", version: 1, workbook: wb });
+    await cSup.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: supSession,
+      params: { name: "__charioxAppCall", payload: JSON.stringify({ id: `supw-${tag}`, method: "write_file", params: { name: `save-${tag}.univer.json`, text, offset: 0, final: true, offer: false } }) },
+    });
+    await tabsSup.takeCalls();
+    await tabsSup.respond({ target_id: supOpen.target_id, call_id: `supw-${tag}`, result: { written: text.length } });
+    await cSup.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: supSession,
+      params: { name: "__charioxAppCall", payload: JSON.stringify({ id: `sups-${tag}`, method: "save_workbook", params: { name: `save-${tag}.univer.json`, version: prevV } }) },
+    });
+    await tabsSup.takeCalls();
+    return tabsSup.respond({ target_id: supOpen.target_id, call_id: `sups-${tag}`, result: { version: nextV } });
+  };
+  await saveSup("a", wb1, 0, 1);
+  const supBegin = await tabsSup.beginCutover({ operationId: "op-sup" });
+  assert.equal(supBegin.status, "ready", "Begin reconciles draft A against current Save A");
+  assert.equal(tabsSup.verifyCutover({ operationId: "op-sup" }).ready, true);
+
+  // While cutover is held (before CommitStop!), a superseding Save B commits to Univer's slot!
+  await saveSup("b", wb2, 1, 2);
+  const verifyAfterSup = tabsSup.verifyCutover({ operationId: "op-sup" });
+  assert.equal(verifyAfterSup.ready, false, "Verify/CommitStop MUST revalidate Saved resolutions and block after superseding Save B");
+  assert.ok(verifyAfterSup.blockers.some((b) => b.kind === "dirty_tab"));
+
+  // 3. Finding 3: Cold profile with BOTH a partial `chariox.cutover.draft-keys.v1` index for doc2Draft
+  //    AND a separate pre-index `editorDraft` on the SAME origin (plus `theme` and an explicitly
+  //    classified `chariox.cutover.preference-keys.v1` entry) MUST preserve BOTH drafts!
+  const partialProfile = join(dir, "partial-index-profile");
+  const partialLs = join(partialProfile, "Default", "Local Storage", "leveldb");
+  await mkdir(partialLs, { recursive: true });
+  const originPrefix = Buffer.from("_https://app.partial-legacy.invalid\0");
+  const makeLsRec = (k, v) => ({
+    key: Buffer.concat([originPrefix, Buffer.from([1]), Buffer.from(k, "latin1")]),
+    value: Buffer.concat([Buffer.from([1]), Buffer.from(v, "latin1")]),
+  });
+  await writeFile(join(partialLs, "000001.log"), buildLevelDbLog([
+    makeLsRec("chariox.cutover.draft-keys.v1", JSON.stringify(["doc2Draft"])),
+    makeLsRec("chariox.cutover.preference-keys.v1", JSON.stringify(["customUiCache"])),
+    makeLsRec("doc2Draft", JSON.stringify({ base: 1, body: "indexed-doc-2" })),
+    makeLsRec("editorDraft", JSON.stringify({ base: 1, body: "pre-index-doc-1" })),
+    makeLsRec("theme", "dark"),
+    makeLsRec("customUiCache", "opaque-pref-token"),
+  ], 1));
+  const partialDrafts = await readProfileDraftsFromDisk(partialProfile);
+  assert.deepEqual(
+    partialDrafts.map((d) => d.storageKey).sort(),
+    ["doc2Draft", "editorDraft"],
+    "partial draft index MUST NOT drop a separate pre-index draft on the same origin",
+  );
 });

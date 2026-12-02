@@ -1326,6 +1326,7 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
   await tabs8.resolveCutoverItem({
     itemId: begun8.blockers[0].itemId,
     kind: "discarded",
+    operationId: heldOp,
     _authenticatedOwner: "owner-8",
     confirmedBy: "owner-8",
     confirmedItemId: begun8.blockers[0].itemId,
@@ -1340,6 +1341,96 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
   assert.ok(events8.some(c => c[0] === "--owner-managed-cutover-verify" && c[1] === heldOp))
   assert.ok(events8.some(c => c[0] === "--owner-managed-cutover-commit-stop" && c[1] === heldOp && c[2] === `handoff-${heldOp}`))
   assert.equal(await readlink(join(h8.root, "current")), `releases/${next8.digest.slice(7)}`)
+
+  // Step 8d (Finding 4): Resumed `--cutover-operation` MUST release the fence on BOTH:
+  //   (i) pre-stop journal write failure after Verify succeeds (holding handoffToken), AND
+  //   (ii) lost Verify reply during continuation (recovering handoffToken via Verify -> Abort).
+  const h8d = await harness(t); await installLocal(h8d.options)
+  const nextDir8d = join(h8d.dir, "cand-8d"); await mkdir(nextDir8d)
+  const next8d = await setupFixture(nextDir8d, { version: "0.6.8", keys: h8d.f.keys }); await h8d.serve(next8d)
+  // (i) Pre-stop journal write failure after Verify succeeds on resumed operation:
+  //     Place a directory at upgrade.json (wait: recoverUpgrade runs first, so cause writeFile EEXIST
+  //     by creating upgrade.json inside a custom serviceManager/verify hook? Even simpler: make
+  //     verify return ready=true while a pre-stop commitStop refusal triggers beforeStop failure, OR
+  //     make upgrade.json read-only via chmod 0o500 on h8d.root after staging!).
+  let fenced8d = true
+  let token8d = null
+  const calls8d = []
+  const resumeOpJournalFail = "owner-resume-journal-fail"
+  await assert.rejects(
+    runSetup({
+      ...h8d.options,
+      controlPlaneUrl: h8d.options.apiUrl,
+      version: next8d.version,
+      kernelCommand: async args => {
+        calls8d.push([...args])
+        const op = args[1]
+        if (args[0] === "--owner-managed-ready") return { connected: true, appTabCutoverBarrier: true, kernelId: "k8d", machineId: "m8d", userId: "u8d", publicKeyThumbprint: "p8d" }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          token8d = `handoff-${op}`
+          // Cause the immediately-following upgrade.json writeFile(..., { flag: "wx" }) to fail with EEXIST!
+          await writeFile(join(h8d.root, "upgrade.json"), "{}")
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op, handoffToken: token8d, leaseRemainingMs: 250_000 } }
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          assert.equal(args[2], token8d, "resumed failure after Verify must pass its handoffToken to Abort")
+          fenced8d = false
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }, ["--upgrade", "--cutover-operation", resumeOpJournalFail]),
+    /EEXIST/,
+  )
+  await rm(join(h8d.root, "upgrade.json"), { force: true })
+  assert.equal(fenced8d, false, "resumed upgrade MUST release the fence when pre-stop journal write fails after Verify")
+  assert.ok(calls8d.some(c => c[0] === "--owner-managed-cutover-abort" && c[1] === resumeOpJournalFail && c[2] === `handoff-${resumeOpJournalFail}`))
+
+  // (ii) Lost Verify reply during resumed `--cutover-operation`: Setup recovers handoffToken & releases fence!
+  let fenced8e = true
+  let token8e = null
+  let verify8e = 0
+  const calls8e = []
+  const resumeOpLostVerify = "owner-resume-lost-verify"
+  await assert.rejects(
+    runSetup({
+      ...h8d.options,
+      controlPlaneUrl: h8d.options.apiUrl,
+      version: next8d.version,
+      kernelCommand: async args => {
+        calls8e.push([...args])
+        const op = args[1]
+        if (args[0] === "--owner-managed-ready") return { connected: true, appTabCutoverBarrier: true, kernelId: "k8d", machineId: "m8d", userId: "u8d", publicKeyThumbprint: "p8d" }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          verify8e += 1
+          token8e = token8e ?? `handoff-${op}`
+          if (verify8e === 1) throw new Error("lost Verify reply during continuation")
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op, handoffToken: token8e, leaseRemainingMs: 250_000 } }
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          if (token8e && args[2] !== token8e) {
+            return { ready: false, blockers: [{ kind: "cutover_stop_handoff_protected", message: "handoffToken required" }], state: { admissionClosed: true, operationId: op } }
+          }
+          fenced8e = false
+          token8e = null
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }, ["--upgrade", "--cutover-operation", resumeOpLostVerify]),
+    /lost Verify reply during continuation/,
+  )
+  assert.equal(fenced8e, false, "lost Verify reply during continuation MUST recover handoffToken and release the fence")
+  assert.deepEqual(
+    calls8e.map(c => c[0]),
+    [
+      "--owner-managed-ready",
+      "--owner-managed-cutover-verify",
+      "--owner-managed-cutover-abort",
+      "--owner-managed-cutover-verify",
+      "--owner-managed-cutover-abort",
+    ],
+  )
 
   // 9. Finding 5: Lost successful Verify reply through real Setup entry point:
   //    Verify #1 installs handoffToken server-side before the reply is dropped. Setup's Abort

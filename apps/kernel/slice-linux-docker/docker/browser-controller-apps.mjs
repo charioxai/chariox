@@ -268,6 +268,7 @@ const BRIDGE_SOURCE = `(() => {
       }
     }
     const DRAFT_INDEX_KEY = "chariox.cutover.draft-keys.v1";
+    const PREF_INDEX_KEY = "chariox.cutover.preference-keys.v1";
     const draftKeyRe = /^chariox\\.(?:[a-z0-9-]+\\.)*(?:form-)?draft(?:[.:].*)?$/i;
     const prefKeyRe = /^(?:(?:chariox\\.ui\\.|ui\\.|app\\.ui\\.)?[a-z0-9_.-]*(?:theme|color[-_]?scheme|dark[-_]?mode|locale|lang|language|sidebar(?:[-_]?width|[-_]?collapsed|[-_]?open)?|panel(?:[-_]?width|[-_]?collapsed|[-_]?open)?|layout|zoom|font[-_]?size|density|collapsed|expanded|sort[-_]?order|view[-_]?mode|prefs?|preferences?|settings?))$/i;
     const draftHintRe = /(?:draft|unsaved|editor|document|workbook|backup|recovery)/i;
@@ -361,11 +362,28 @@ const BRIDGE_SOURCE = `(() => {
           if (k !== DRAFT_INDEX_KEY && v && v !== "{}" && v !== "null") indexedDraftKeys.add(k);
         }
       }
+      const authoritativePrefKeys = new Set();
+      const existingPrefRaw = afterLs.get(PREF_INDEX_KEY);
+      if (typeof existingPrefRaw === "string" && existingPrefRaw.length > 0) {
+        let parsedPrefs;
+        try {
+          parsedPrefs = JSON.parse(existingPrefRaw);
+        } catch (error) {
+          return { ok: false, hookInstalled: true, code: "corrupt_preference_key_index", message: String(error?.message ?? error) };
+        }
+        if (!Array.isArray(parsedPrefs) || parsedPrefs.some((entry) => typeof entry !== "string" || !entry)) {
+          return { ok: false, hookInstalled: true, code: "corrupt_preference_key_index", message: "Invalid cutover preference key index" };
+        }
+        for (const k of parsedPrefs) {
+          if (k !== DRAFT_INDEX_KEY && k !== PREF_INDEX_KEY) authoritativePrefKeys.add(k);
+        }
+      }
       // Any LocalStorage key written or modified during beforeUpdate (e.g. a legacy handler
-      // writing an arbitrary key like "editorDraft") is recorded in the origin's draft index
-      // so both live capture and cold disk inventory preserve it while skipping preferences.
+      // writing an arbitrary key like "editorDraft") is recorded in the origin's partial draft index
+      // so both live capture and cold disk inventory preserve it. Unclassified keys remain preserved
+      // unless explicitly listed in chariox.cutover.preference-keys.v1 or matching a scalar UI preference.
       for (const [k, v] of afterLs.entries()) {
-        if (k === DRAFT_INDEX_KEY || !v || v === "{}" || v === "null") continue;
+        if (k === DRAFT_INDEX_KEY || k === PREF_INDEX_KEY || !v || v === "{}" || v === "null") continue;
         if (touchedDuringBeforeUpdate.has(k) || !beforeLs.has(k) || beforeLs.get(k) !== v) {
           if (!draftKeyRe.test(k)) indexedDraftKeys.add(k);
         }
@@ -380,8 +398,10 @@ const BRIDGE_SOURCE = `(() => {
         }
       }
       for (const [k, v] of afterLs.entries()) {
-        if (k === DRAFT_INDEX_KEY || !v || v === "{}" || v === "null") continue;
-        if (draftKeyRe.test(k) || indexedDraftKeys.has(k) || (!existingIndexRaw && !isOrdinaryPref(k, v))) {
+        if (k === DRAFT_INDEX_KEY || k === PREF_INDEX_KEY || !v || v === "{}" || v === "null") continue;
+        if (draftKeyRe.test(k) || indexedDraftKeys.has(k)) {
+          localDrafts[k] = v;
+        } else if (!authoritativePrefKeys.has(k) && !isOrdinaryPref(k, v)) {
           localDrafts[k] = v;
         }
       }

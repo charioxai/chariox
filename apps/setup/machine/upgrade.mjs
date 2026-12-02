@@ -65,6 +65,7 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
   const operationId = continuing ? resumeOperationId : `cutover-op-${randomBytes(8).toString("hex")}`
   let handoffToken = null
   let fenced = false
+  let verifyDispatched = false
   let stopDispatched = false
   let shutdownCommitted = false
   try {
@@ -80,6 +81,7 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
     }
     const verifyOnce = async () => {
       const startedAt = now()
+      verifyDispatched = true
       const verification = await barrier.verify({ operationId })
       const verifiedOpId = verification?.state?.operationId ?? null
       const token = typeof verification?.state?.handoffToken === "string" && verification.state.handoffToken
@@ -90,8 +92,14 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
         || verification?.state?.admissionClosed !== true
         || (verifiedOpId && verifiedOpId !== operationId)) {
         const summary = (verification?.blockers ?? []).map(b => b.message ?? b.kind).filter(Boolean).join("; ")
-        fail(`App Tab cutover barrier held ${phase} before stopping the host${summary ? `: ${summary}` : ""}`)
+        throw Object.assign(
+          new Error(`App Tab cutover barrier held ${phase} before stopping the host${summary ? `: ${summary}` : ""}`),
+          { cutoverStillHolding: true },
+        )
       }
+      // Once Verify succeeds (including on a resumed --cutover-operation), Setup owns the
+      // verified stop-handoff token and MUST release the fence if a pre-stop step fails.
+      fenced = true
       const rawRemaining = verification?.state?.leaseRemainingMs
       const remainingMs = typeof rawRemaining === "number" && Number.isFinite(rawRemaining)
         ? Math.max(0, rawRemaining)
@@ -140,7 +148,11 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
     return { operationId, handoffToken }
   } catch (error) {
     if (onFailure) await onFailure({ stopDispatched }).catch(() => {})
-    if (fenced && !shutdownCommitted) {
+    // On a resumed --cutover-operation: if Verify returned a structured hold (remaining blockers),
+    // leave the owner's operation intact. Otherwise (Verify succeeded and journal/commitStop failed,
+    // OR Verify's response was lost in transit), run scoped Abort + lost-handoff recovery.
+    const shouldReleaseFence = !shutdownCommitted && (fenced || (verifyDispatched && !error?.cutoverStillHolding))
+    if (shouldReleaseFence) {
       const aborted = await barrier.abort({ operationId, handoffToken }).catch(() => null)
       if (!handoffToken && aborted?.blockers?.some(b => b.kind === "cutover_stop_handoff_protected")) {
         // Verify succeeded server-side and minted a handoffToken before its reply was lost:

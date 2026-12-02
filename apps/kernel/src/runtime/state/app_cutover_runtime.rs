@@ -419,6 +419,54 @@ impl KernelRuntimeState {
                     });
                 }
                 resolve_target_scope = Some(target_scope);
+                let caller_op_id = requested_op_id.clone().or_else(|| {
+                    map.get("operationId")
+                        .or_else(|| map.get("operation_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+                let is_uncaptured_discard = map.get("acknowledgeCaptureFailure")
+                    == Some(&Value::Bool(true))
+                    || (map.get("kind").and_then(Value::as_str) == Some("discarded")
+                        && map
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none());
+                let active_op_id = self.active_app_tab_cutover_operation_id();
+                if is_uncaptured_discard {
+                    let Some(bound_op) = caller_op_id.as_deref() else {
+                        return Err(DaemonError::MachineRequest {
+                            code: "invalid_request".into(),
+                            message: "Uncaptured Tab discard confirmation requires 'operationId' matching the active cutover operation".into(),
+                        });
+                    };
+                    if active_op_id.as_deref() != Some(bound_op) {
+                        return Err(DaemonError::MachineRequest {
+                            code: "app_cutover_operation_changed".into(),
+                            message: format!(
+                                "Uncaptured Tab discard operationId {bound_op} does not match active cutover operation {active_op_id:?}"
+                            ),
+                        });
+                    }
+                } else if let (Some(bound_op), Some(active_op)) =
+                    (caller_op_id.as_deref(), active_op_id.as_deref())
+                {
+                    if bound_op != active_op {
+                        return Err(DaemonError::MachineRequest {
+                            code: "app_cutover_operation_changed".into(),
+                            message: format!(
+                                "Cutover resolution operationId {bound_op} does not match active cutover operation {active_op}"
+                            ),
+                        });
+                    }
+                }
+                if let Some(bound_op) = caller_op_id.clone() {
+                    map.insert("operationId".into(), Value::String(bound_op));
+                }
                 // Never trust caller-supplied internal owner fields; stamp the kernel-authenticated owner.
                 map.remove("_authenticatedOwner");
                 map.remove("_authenticated_owner");
@@ -430,7 +478,7 @@ impl KernelRuntimeState {
                     BrowserAppViewRequest::CutoverResolve {
                         resolution: Value::Object(map),
                     },
-                    self.active_app_tab_cutover_operation_id(),
+                    caller_op_id.or(active_op_id),
                 )
             }
         };
@@ -652,6 +700,15 @@ impl KernelRuntimeState {
                     "kind": "cutover_lease_lost",
                     "message": "Cutover barrier lost its active lease or fence before verification completed",
                 }));
+                // Clear any lost stop-handoff token on unsuccessful Verify of the same uncommitted
+                // operation (for example, when a controller restarts and reports admissionClosed=false),
+                // so Setup's cleanup Abort can release the kernel and remaining fenced hosts.
+                if action == AppTabCutoverBarrierAction::Verify && still_same_operation {
+                    if let Some(mut lease) = active_lease.filter(|l| !l.committed_for_shutdown) {
+                        lease.verified_handoff_token = None;
+                        self.set_app_tab_cutover_lease(Some(lease));
+                    }
+                }
             } else if blockers.is_empty() {
                 if let Some(mut lease) = active_lease {
                     let token = lease.verified_handoff_token.clone().unwrap_or_else(|| {
@@ -675,7 +732,7 @@ impl KernelRuntimeState {
                         });
                     }
                 }
-            } else if action == AppTabCutoverBarrierAction::Verify {
+            } else if action == AppTabCutoverBarrierAction::Verify && still_same_operation {
                 // Readiness was lost after a prior Verify (e.g. a host blocker appeared):
                 // clear verified_handoff_token so the operation owner can cleanly Abort.
                 if let Some(mut lease) = active_lease.filter(|l| !l.committed_for_shutdown) {
@@ -1035,6 +1092,7 @@ mod tests {
                     "scope": "profile:missing",
                     "itemId": "profile-draft:missing:id:0000",
                     "kind": "discarded",
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
                     "_authenticatedOwner": "spoofed-attacker"
                 })),
             });
@@ -1436,7 +1494,9 @@ mod tests {
             daemon_id: String,
             machine_id: String,
             resolved: Arc<AtomicBool>,
+            admission_closed: Arc<AtomicBool>,
             resolve_calls: Arc<AtomicUsize>,
+            abort_calls: Arc<AtomicUsize>,
             stop: oneshot::Sender<()>,
             task: tokio::task::JoinHandle<()>,
         }
@@ -1453,10 +1513,14 @@ mod tests {
             let private_key = worker_config.relay_private_key.clone();
             let public_key = worker_config.relay_public_key.clone();
             let resolved = Arc::new(AtomicBool::new(false));
+            let admission_closed = Arc::new(AtomicBool::new(true));
             let resolve_calls = Arc::new(AtomicUsize::new(0));
+            let abort_calls = Arc::new(AtomicUsize::new(0));
             let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
             let resolved_c = resolved.clone();
+            let admission_c = admission_closed.clone();
             let calls_c = resolve_calls.clone();
+            let aborts_c = abort_calls.clone();
             let did = daemon_id.to_string();
             let mid = machine_id.to_string();
             let task = tokio::spawn(async move {
@@ -1534,7 +1598,14 @@ mod tests {
                                     let val = match request {
                                         BrowserAppViewRequest::CutoverBegin { .. }
                                         | BrowserAppViewRequest::CutoverVerify { .. } => {
-                                            if resolved_c.load(Ordering::SeqCst) {
+                                            let fenced = admission_c.load(Ordering::SeqCst);
+                                            if !fenced {
+                                                json!({
+                                                    "ready": false,
+                                                    "admissionClosed": false,
+                                                    "blockers": [{ "kind": "cutover_not_started", "message": "controller restarted" }],
+                                                })
+                                            } else if resolved_c.load(Ordering::SeqCst) {
                                                 json!({
                                                     "ready": true,
                                                     "admissionClosed": true,
@@ -1562,6 +1633,8 @@ mod tests {
                                             json!({ "itemId": item_id, "kind": "discarded", "sha256": sha })
                                         }
                                         BrowserAppViewRequest::CutoverAbort { .. } => {
+                                            aborts_c.fetch_add(1, Ordering::SeqCst);
+                                            admission_c.store(false, Ordering::SeqCst);
                                             json!({ "aborted": true, "admissionClosed": false })
                                         }
                                         other => panic!("unexpected app view request: {other:?}"),
@@ -1612,7 +1685,9 @@ mod tests {
                 daemon_id: daemon_id.to_string(),
                 machine_id: machine_id.to_string(),
                 resolved,
+                admission_closed,
                 resolve_calls,
+                abort_calls,
                 stop: stop_tx,
                 task,
             }
@@ -1876,6 +1951,126 @@ mod tests {
             }
             other => panic!("unexpected final verify response: {other:?}"),
         }
+
+        // 4. Finding 1: Uncaptured discard without operationId or with a stale operationId MUST be
+        //    refused at the kernel boundary without dispatching to any Room controller!
+        let (cmd, req) = dispatch_host(
+            "scope-resolve-uncap-missing-op",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Resolve,
+                operation_id: None,
+                handoff_token: None,
+                resolution: Some(json!({
+                    "scope": scope_a,
+                    "itemId": "tab:t-uncap",
+                    "kind": "discarded",
+                    "acknowledgeCaptureFailure": true,
+                    "confirmedItemId": "tab:t-uncap",
+                    "confirmedReason": "missing op",
+                })),
+            }),
+        );
+        let err = router.dispatch(cmd, req).await.unwrap_err();
+        assert!(
+            err.to_string().contains("operationId"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(worker_a.resolve_calls.load(Ordering::SeqCst), 1);
+
+        let (cmd, req) = dispatch_host(
+            "scope-resolve-uncap-stale-op",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Resolve,
+                operation_id: None,
+                handoff_token: None,
+                resolution: Some(json!({
+                    "scope": scope_a,
+                    "operationId": "op-stale-expired",
+                    "itemId": "tab:t-uncap",
+                    "kind": "discarded",
+                    "acknowledgeCaptureFailure": true,
+                    "confirmedItemId": "tab:t-uncap",
+                    "confirmedReason": "stale op",
+                })),
+            }),
+        );
+        let err = router.dispatch(cmd, req).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not match active cutover operation"),
+            "unexpected stale op error: {err}"
+        );
+        assert_eq!(worker_a.resolve_calls.load(Ordering::SeqCst), 1);
+
+        // 5. Finding 5: Lost successful Verify reply followed by a Room controller restart
+        //    (worker_a reports admissionClosed=false):
+        //    - First tokenless Abort is refused (cutover_stop_handoff_protected).
+        //    - Recovery Verify sees worker_a unfenced -> returns cutover_lease_lost AND clears
+        //      verified_handoff_token on the kernel lease!
+        //    - Second tokenless Abort succeeds cleanly, releasing the kernel and worker_b!
+        worker_a.admission_closed.store(false, Ordering::SeqCst);
+        let (cmd, req) = dispatch_host(
+            "scope-abort-lost-verify-1",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Abort,
+                operation_id: Some("op-room-scope".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready, blockers, ..
+            } => {
+                assert!(!ready);
+                assert_eq!(blockers[0]["kind"], json!("cutover_stop_handoff_protected"));
+            }
+            other => panic!("unexpected first abort response: {other:?}"),
+        }
+
+        let (cmd, req) = dispatch_host(
+            "scope-verify-after-restart",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Verify,
+                operation_id: Some("op-room-scope".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready, blockers, ..
+            } => {
+                assert!(!ready);
+                assert!(blockers
+                    .iter()
+                    .any(|b| b["kind"] == json!("cutover_lease_lost")));
+            }
+            other => panic!("unexpected recovery verify response: {other:?}"),
+        }
+
+        let (cmd, req) = dispatch_host(
+            "scope-abort-lost-verify-2",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Abort,
+                operation_id: Some("op-room-scope".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
+                assert!(ready);
+                assert_eq!(state["admissionClosed"], json!(false));
+            }
+            other => panic!("unexpected second abort response: {other:?}"),
+        }
+        assert!(!router.runtime_state_for_tests().is_app_tab_cutover_active());
+        assert_eq!(
+            worker_b.abort_calls.load(Ordering::SeqCst),
+            1,
+            "second tokenless Abort must reach and unfence remaining Room worker B"
+        );
 
         let _ = worker_a.stop.send(());
         let _ = worker_b.stop.send(());

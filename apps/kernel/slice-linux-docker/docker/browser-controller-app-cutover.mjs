@@ -458,6 +458,7 @@ function isBaseRevisionCompatibleWithSaved(baseRevision, savedRevision) {
 }
 
 const CUTOVER_DRAFT_INDEX_KEY = "chariox.cutover.draft-keys.v1";
+const CUTOVER_PREFERENCE_INDEX_KEY = "chariox.cutover.preference-keys.v1";
 const REGISTERED_DRAFT_STORAGE_KEY_RE = /^chariox\.(?:[a-z0-9-]+\.)*(?:form-)?draft(?:[.:].*)?$/i;
 const ORDINARY_PREFERENCE_KEY_RE = /^(?:(?:chariox\.ui\.|ui\.|app\.ui\.)?[a-z0-9_.-]*(?:theme|color[-_]?scheme|dark[-_]?mode|locale|lang|language|sidebar(?:[-_]?width|[-_]?collapsed|[-_]?open)?|panel(?:[-_]?width|[-_]?collapsed|[-_]?open)?|layout|zoom|font[-_]?size|density|collapsed|expanded|sort[-_]?order|view[-_]?mode|prefs?|preferences?|settings?))$/i;
 const DRAFT_HINT_KEY_RE = /(?:draft|unsaved|editor|document|workbook|backup|recovery)/i;
@@ -734,19 +735,35 @@ export async function readProfileDraftsFromDisk(profileDir) {
           throw new Error(`corrupt predecessor draft key index for ${bucket.origin}: expected string array`);
         }
         for (const k of parsedIndex) {
-          if (k !== CUTOVER_DRAFT_INDEX_KEY) indexedDraftKeys.add(k);
+          if (k !== CUTOVER_DRAFT_INDEX_KEY && k !== CUTOVER_PREFERENCE_INDEX_KEY) indexedDraftKeys.add(k);
         }
       }
-      // When the origin has a cutover draft index, inventory registered draft keys plus indexed keys.
-      // When the origin predates the draft index (unclassified predecessor storage from the previous
-      // bridge), conservatively inventory every non-empty key except unambiguous scalar UI preferences
-      // so legacy beforeUpdate keys (e.g. "editorDraft") are never dropped.
+      const authoritativePreferenceKeys = new Set();
+      if (Object.hasOwn(bucket.entries, CUTOVER_PREFERENCE_INDEX_KEY)) {
+        let parsedPrefs;
+        try {
+          parsedPrefs = JSON.parse(bucket.entries[CUTOVER_PREFERENCE_INDEX_KEY]);
+        } catch (error) {
+          throw new Error(`corrupt predecessor preference key index for ${bucket.origin}: ${error?.message ?? error}`);
+        }
+        if (!Array.isArray(parsedPrefs) || parsedPrefs.some((entry) => typeof entry !== "string" || !entry)) {
+          throw new Error(`corrupt predecessor preference key index for ${bucket.origin}: expected string array`);
+        }
+        for (const k of parsedPrefs) {
+          if (k !== CUTOVER_DRAFT_INDEX_KEY && k !== CUTOVER_PREFERENCE_INDEX_KEY) authoritativePreferenceKeys.add(k);
+        }
+      }
+      // `chariox.cutover.draft-keys.v1` is a partial positive index of keys touched during
+      // beforeUpdate, NEVER an authoritative exclusion list: keep every unclassified key
+      // unless explicitly listed in `chariox.cutover.preference-keys.v1` or matching an
+      // unambiguous scalar UI preference.
       const keys = Object.keys(bucket.entries)
         .filter((k) => {
-          if (k === CUTOVER_DRAFT_INDEX_KEY) return false;
+          if (k === CUTOVER_DRAFT_INDEX_KEY || k === CUTOVER_PREFERENCE_INDEX_KEY) return false;
           if (isRegisteredDraftStorageKey(k) || indexedDraftKeys.has(k)) return true;
-          if (!hasIndex && !isOrdinaryPreferenceEntry(k, bucket.entries[k])) return true;
-          return false;
+          if (authoritativePreferenceKeys.has(k)) return false;
+          if (isOrdinaryPreferenceEntry(k, bucket.entries[k])) return false;
+          return true;
         })
         .sort();
       for (const storageKey of keys) {
@@ -1450,10 +1467,11 @@ export class AppCutoverBarrier {
     leaseTtlMs = null,
     lease_ttl_ms = null,
   } = {}) {
+    const cutoverId = `cutover-${randomUUID()}`;
     const opId = typeof (operationId ?? operation_id) === "string" && (operationId ?? operation_id).trim()
       ? (operationId ?? operation_id).trim()
-      : null;
-    if (opId && this.abortedOperations.has(opId)) {
+      : cutoverId;
+    if (this.abortedOperations.has(opId)) {
       throw new BrowserControllerError(
         "app_cutover_aborted",
         `Late cutover Begin rejected: operation ${opId} was already aborted`,
@@ -1461,7 +1479,6 @@ export class AppCutoverBarrier {
     }
     const rawTtl = Number(leaseTtlMs ?? lease_ttl_ms ?? this.leaseTtlMs);
     const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.min(rawTtl, DEFAULT_LEASE_TTL_MS) : this.leaseTtlMs;
-    const cutoverId = `cutover-${randomUUID()}`;
     const state = {
       id: cutoverId,
       operationId: opId,
@@ -1701,6 +1718,8 @@ export class AppCutoverBarrier {
   async resolveItem({
     itemId,
     kind,
+    operationId = null,
+    operation_id = null,
     revision = null,
     sha256 = null,
     saveReceiptId = null,
@@ -1716,7 +1735,26 @@ export class AppCutoverBarrier {
     profileDraftReader = this.profileDraftReader,
     readExportFile = readFile,
   }, tabs = null) {
+    const requestedOperationId = typeof (operationId ?? operation_id) === "string" && (operationId ?? operation_id).trim()
+      ? (operationId ?? operation_id).trim()
+      : null;
+    // Snapshot the active cutover BEFORE any async I/O so an operation expiry or
+    // replacement during loadPersistedResolutions() can never silently bind to the new capture.
+    const expectedCutoverId = this.active?.id ?? null;
+    const expectedOperationId = this.active?.operationId ?? null;
+    if (requestedOperationId && expectedOperationId && requestedOperationId !== expectedOperationId) {
+      throw new BrowserControllerError(
+        "app_cutover_operation_changed",
+        `Cutover operation mismatch: confirmation bound to ${requestedOperationId}, active operation is ${expectedOperationId}`,
+      );
+    }
     await this.loadPersistedResolutions(recoveryDir);
+    if (expectedCutoverId !== null && this.active?.id !== expectedCutoverId) {
+      throw new BrowserControllerError(
+        "app_cutover_operation_changed",
+        "Cutover operation changed or expired while loading persisted resolutions",
+      );
+    }
     let item = this.findTrackedItem(itemId);
     // Allow owner resolution even after Abort (when this.active is null) by locating
     // outgoing copies, predecessor profile drafts, or live tabs directly.
@@ -1781,8 +1819,19 @@ export class AppCutoverBarrier {
     if (!item) {
       throw new BrowserControllerError("app_cutover_unknown_item", `Unknown cutover item: ${itemId}`);
     }
-    const expectedCutoverId = this.active?.id ?? null;
     const expectedSha256 = item.sha256 ?? null;
+    if ((item.captureError || !item.sha256) && !requestedOperationId) {
+      throw new BrowserControllerError(
+        "app_cutover_resolution_mismatch",
+        "Uncaptured Tab discard confirmation must explicitly bind to operationId",
+      );
+    }
+    if (requestedOperationId && (!expectedCutoverId || this.active?.operationId !== requestedOperationId)) {
+      throw new BrowserControllerError(
+        "app_cutover_operation_changed",
+        `Cutover operation ${requestedOperationId} is not the active capture`,
+      );
+    }
     if (!["saved", "exported", "discarded"].includes(kind)) {
       throw new BrowserControllerError("invalid_request", "Cutover resolution kind must be saved, exported, or discarded");
     }
@@ -1901,8 +1950,9 @@ export class AppCutoverBarrier {
     };
     if (expectedCutoverId !== null) {
       // Bind across async export reads: apply to this.active ONLY if the exact same
-      // cutover operation and captured digest are still active!
-      const stillSameOperation = this.active?.id === expectedCutoverId;
+      // cutover operation, operationId, and captured digest are still active!
+      const stillSameOperation = this.active?.id === expectedCutoverId
+        && (!requestedOperationId || this.active?.operationId === requestedOperationId);
       const currentItem = stillSameOperation ? this.findTrackedItem(itemId) : null;
       const stillSameContent = Boolean(currentItem) && (currentItem.sha256 ?? null) === expectedSha256;
       if (stillSameOperation && stillSameContent) {
@@ -1988,7 +2038,18 @@ export class AppCutoverBarrier {
       if (item.captureError || !item.sha256) {
         return res.kind === "discarded" && res.cutoverId === this.active.id;
       }
-      return res.sha256 === item.sha256;
+      if (res.sha256 !== item.sha256) return false;
+      if (res.kind === "saved") {
+        // Revalidate every Saved resolution against the CURRENT durable save receipt at
+        // every Verify / CommitStop check so a superseding save while held immediately blocks.
+        const current = this.findCurrentSaveReceipt(item);
+        return Boolean(
+          current
+          && current.receiptId === res.saveReceiptId
+          && this.isSaveReceiptCurrentForItem(current, item),
+        );
+      }
+      return true;
     };
     const liveAppsByTarget = new Map(
       [...(tabs?.apps ?? new Map()).values()].map((app) => [app.targetId, app]),

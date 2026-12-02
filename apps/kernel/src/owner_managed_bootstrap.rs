@@ -447,9 +447,16 @@ pub async fn run_cutover_resolve_from_stdin() -> Result<(), DaemonError> {
             message: "cutover resolution payload must be a JSON object".into(),
         });
     }
+    let operation_id = resolution
+        .get("operationId")
+        .or_else(|| resolution.get("operation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     run_cutover_barrier_with_options(
         crate::local::AppTabCutoverBarrierAction::Resolve,
-        None,
+        operation_id,
         None,
         Some(resolution),
     )
