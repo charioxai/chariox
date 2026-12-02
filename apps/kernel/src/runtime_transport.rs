@@ -824,15 +824,27 @@ where
     let claim_state = router.runtime_state();
     let contended_claim_task =
         tokio::spawn(async move { claim_state.run_contended_claim_retries().await });
-    let install_start_router = Arc::clone(&router);
-    let install_status_router = Arc::clone(&router);
+    // The runtime state keeps the driver, and the router owns that state: a strong router here
+    // would keep both, and the durable store's ownership, alive after the server stops.
+    let install_start_router = Arc::downgrade(&router);
+    let install_status_router = Arc::downgrade(&router);
+    let router_stopped = || DaemonError::LocalTransport {
+        operation: "agent_machine_install",
+        message: "the kernel stopped; the install resumes when it starts again".into(),
+    };
     router.runtime_state().set_agent_install_driver(
         crate::runtime::agent_machine_install::AgentInstallDriver {
             start: Arc::new(move |ticket, context| {
-                install_start_router.start_agent_machine_install(ticket, context)
+                install_start_router
+                    .upgrade()
+                    .ok_or_else(router_stopped)?
+                    .start_agent_machine_install(ticket, context)
             }),
             status: Arc::new(move |context_id| {
-                install_status_router.agent_machine_install_status(context_id)
+                install_status_router
+                    .upgrade()
+                    .ok_or_else(router_stopped)?
+                    .agent_machine_install_status(context_id)
             }),
         },
     );
