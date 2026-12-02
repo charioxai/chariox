@@ -1734,9 +1734,11 @@ while :; do sleep 1; done
         "granted"
     );
 
-    crate::app::ProviderProcessTracker::new(&mut *f.app.lock().await)
-        .remove_run(f.run.id())
-        .unwrap();
+    // Removal makes one attempt and keeps a provider tree that has not stopped yet for a retry.
+    crate::test_support::retry_while_retiring(&mut *f.app.lock().await, |app| {
+        crate::app::ProviderProcessTracker::new(app).remove_run(f.run.id())
+    })
+    .unwrap();
     let ended = from_background(root, "covered", status).await;
     assert_ne!(state(&ended), "granted", "{ended}");
     let refused = from_background(root, "covered", list).await;
