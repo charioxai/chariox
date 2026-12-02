@@ -125,6 +125,8 @@ mod cgroup;
 mod record;
 use record::RunRecord;
 pub(crate) use record::{EndKind, EndPoll};
+#[cfg(target_os = "macos")]
+pub(crate) use record::Signal;
 /// Processes of one domain the memory controller killed, and the limit that
 /// bound it: the smallest `memory.max` from the domain up, else its peak use
 /// (0 when the host reports neither).
@@ -370,6 +372,22 @@ impl Run {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(self.0.domain.path().to_path_buf(), times);
+    }
+
+    /// The next `times` pins of member `pid` fail, as a descriptor shortage
+    /// would.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pins_fail_for_test(pid: u32, times: usize) {
+        cgroup::UNPINNABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid, times);
+    }
+
+    /// Runs `hook` on this thread between a member's check and its signal.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn after_member_check_for_test(hook: Option<Box<dyn FnMut(u32)>>) {
+        cgroup::AFTER_MEMBER_CHECK.with(|current| *current.borrow_mut() = hook);
     }
 
     /// How often the cgroup at `path` waits for a later removal.

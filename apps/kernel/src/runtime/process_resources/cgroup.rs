@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use super::record::Signal;
 use super::OomKill;
 
 /// `runs`: accounting and ownership for every workload of a pool.
@@ -141,6 +142,34 @@ pub(super) static UNREADABLE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTree
 #[cfg(test)]
 pub(super) static WITHHELD: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
+/// Members whose pin a test fails, as a descriptor shortage would, each with
+/// how many more pins fail.
+#[cfg(test)]
+pub(super) static UNPINNABLE: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+
+/// What a test runs between a member's check and its signal.
+#[cfg(test)]
+pub(super) type MemberHook = Box<dyn FnMut(u32)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs on this thread between a member's check and its signal.
+    pub(super) static AFTER_MEMBER_CHECK: std::cell::RefCell<Option<MemberHook>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Whether a test fails this read of the run at `path` (`UNREADABLE`).
+#[cfg(test)]
+fn read_fails_for_test(path: &Path) -> bool {
+    UNREADABLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(path)
+        .filter(|failing| **failing > 0)
+        .map(|failing| *failing -= 1)
+        .is_some()
+}
+
 /// One run's cgroup. Dropping it ends what still runs there.
 pub(super) struct Domain {
     path: PathBuf,
@@ -257,13 +286,7 @@ impl Domain {
     /// is gone, which the host removes only once empty, holds none.
     pub fn pids(&self) -> io::Result<Vec<u32>> {
         #[cfg(test)]
-        if let Some(failing) = UNREADABLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&self.path)
-            .filter(|failing| **failing > 0)
-        {
-            *failing -= 1;
+        if read_fails_for_test(&self.path) {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
         let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
@@ -358,13 +381,12 @@ impl Domain {
             }
             return None;
         }
-        let selection = self.read_tree_of(leader);
-        if let Ok(selection) = &selection {
-            for (pid, _) in selection {
-                // A member of the frozen run, which cannot exit before this signal.
-                self.kill_member(*pid);
-            }
-        }
+        let selection = self.read_tree_of(leader).map(|selection| {
+            selection
+                .into_iter()
+                .filter(|(pid, start)| signal_member(*pid, *start, libc::SIGKILL) != Signal::Gone)
+                .collect()
+        });
         self.freeze(false);
         // A read that failed may have missed a member: nothing is chosen or
         // signalled, and the next tick chooses again.
@@ -405,49 +427,21 @@ impl Domain {
         Ok(selection)
     }
 
-    /// The chosen members not yet confirmed gone, each signalled again when
-    /// a read just now verified it: the process chosen, by its start. A
-    /// member leaves only once a read confirms it is gone, left the run or
-    /// another process has its PID; one that could not be read stays,
-    /// unsignalled. A failed read of the run's members leaves membership
-    /// unknown, never every member gone.
+    /// The chosen members not yet confirmed gone, each signalled again
+    /// (`signal_member`). A member leaves only once a read confirms it is
+    /// gone, left the run or another process has its PID; one that could not
+    /// be pinned or read stays. A failed read of the run's members leaves
+    /// membership unknown, never every member gone.
     pub fn still_present(&self, selection: &BTreeSet<(u32, u64)>) -> BTreeSet<(u32, u64)> {
         let members = self.pids().ok();
-        let mut present = BTreeSet::new();
-        for (pid, start) in selection {
-            match start_of(*pid) {
-                Ok(Some(found))
-                    if found == *start
-                        && members.as_ref().is_none_or(|members| members.contains(pid)) =>
-                {
-                    self.kill_member(*pid);
-                    present.insert((*pid, *start));
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    present.insert((*pid, *start));
-                }
-            }
-        }
-        present
-    }
-
-    /// SIGKILL for a member the caller just verified.
-    fn kill_member(&self, pid: u32) {
-        #[cfg(test)]
-        if WITHHELD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&pid)
-        {
-            return;
-        }
-        if let Ok(pid) = libc::pid_t::try_from(pid) {
-            // SAFETY: one process, never a group or every process (pid > 1).
-            if pid > 1 {
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
-        }
+        selection
+            .iter()
+            .filter(|(pid, start)| {
+                members.as_ref().is_none_or(|members| members.contains(pid))
+                    && signal_member(*pid, *start, libc::SIGKILL) != Signal::Gone
+            })
+            .copied()
+            .collect()
     }
 
     fn wait_frozen(&self) -> bool {
@@ -518,6 +512,77 @@ pub(super) fn populated(path: &Path) -> bool {
     match std::fs::read_to_string(path.join("cgroup.events")) {
         Ok(text) => text.lines().any(|line| line == "populated 1"),
         Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// The one way a run's chosen member is signalled: `signal` reaches `pid`
+/// only while it is the process that started at `start`. The process is
+/// pinned first (pidfd), its start read after, and the signal goes through
+/// the pin, so a PID that names another process by the time of the signal
+/// is never signalled. Gone once a read confirms it exited or its PID names
+/// another process; Unknown when it could not be pinned, read or signalled.
+pub(super) fn signal_member(pid: u32, start: u64, signal: libc::c_int) -> Signal {
+    use std::os::fd::FromRawFd;
+    let Some(target) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 1) else {
+        // Never a member: no process of a run has it.
+        return Signal::Gone;
+    };
+    #[cfg(test)]
+    if let Some(failing) = UNPINNABLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&pid)
+        .filter(|failing| **failing > 0)
+    {
+        *failing -= 1;
+        return Signal::Unknown;
+    }
+    // SAFETY: pidfd_open takes a PID and flags and returns a new descriptor.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, target, 0) };
+    if raw < 0 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Signal::Gone,
+            _ => Signal::Unknown,
+        };
+    }
+    // SAFETY: a descriptor pidfd_open just returned, owned here alone.
+    let pin = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+    match start_of(pid) {
+        Ok(Some(found)) if found == start => {}
+        Ok(_) => return Signal::Gone,
+        Err(_) => return Signal::Unknown,
+    }
+    #[cfg(test)]
+    {
+        AFTER_MEMBER_CHECK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(pid);
+            }
+        });
+        if WITHHELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
+        {
+            return Signal::Signalled;
+        }
+    }
+    // SAFETY: the pinned process, a null siginfo and no flags.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pin.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if sent == 0 {
+        return Signal::Signalled;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => Signal::Gone,
+        _ => Signal::Unknown,
     }
 }
 

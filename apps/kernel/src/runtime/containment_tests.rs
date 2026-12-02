@@ -357,6 +357,157 @@ fn a_retry_whose_member_list_cannot_be_read_still_signals_the_chosen_helper_it_v
     );
 }
 
+/// A process at exactly `pid` (clone3 with `set_tid`, as root), running
+/// `sleep`: the process that gets a chosen member's PID after the member's
+/// check.
+fn spawn_at(pid: u32) -> std::io::Result<u32> {
+    /// The kernel's `struct clone_args` up to `cgroup` (version 2).
+    #[repr(C)]
+    #[derive(Default)]
+    struct CloneArgs {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+        set_tid: u64,
+        set_tid_size: u64,
+        cgroup: u64,
+    }
+    let program = std::ffi::CString::new("/bin/sleep").unwrap();
+    let seconds = std::ffi::CString::new("306").unwrap();
+    let argv = [program.as_ptr(), seconds.as_ptr(), std::ptr::null()];
+    let tid = [pid as libc::pid_t];
+    let args = CloneArgs {
+        exit_signal: libc::SIGCHLD as u64,
+        set_tid: tid.as_ptr() as u64,
+        set_tid_size: 1,
+        ..CloneArgs::default()
+    };
+    // SAFETY: a fork-like clone (no shared memory or stack); the child only
+    // execs or exits, with arguments prepared before it.
+    let made = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            std::ptr::addr_of!(args),
+            std::mem::size_of::<CloneArgs>(),
+        )
+    };
+    if made == 0 {
+        unsafe {
+            libc::execv(program.as_ptr(), argv.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    if made < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(made as u32)
+}
+
+/// A retry signals a chosen member through the process it pinned before the
+/// member's check: when the member exits and another process gets its PID
+/// between the check and the signal, that process is never signalled, and
+/// the member counts as gone.
+#[test]
+// The member is reaped by hand inside the hook, before its PID is reused.
+#[allow(clippy::zombie_processes)]
+fn a_retry_never_signals_a_process_that_got_a_chosen_members_pid_after_its_check() {
+    let run = Run::new("member-pid-reused").unwrap();
+    let mut command = std::process::Command::new("/bin/sleep");
+    command
+        .arg("305")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let leader = crate::process_spawn::spawn_command(command, &run).unwrap();
+    let pid = leader.id();
+    Run::withhold_kill_for_test(pid, true);
+    let first = run.end_tree_of(pid);
+    let other = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let made = other.clone();
+    Run::after_member_check_for_test(Some(Box::new(move |checked| {
+        if checked != pid || made.borrow().is_some() {
+            return;
+        }
+        // The member exits and is reaped by the test, its parent, and
+        // another process gets its PID.
+        // SAFETY: the test's own unreaped child.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0);
+        }
+        Run::withhold_kill_for_test(pid, false);
+        *made.borrow_mut() = Some(spawn_at(pid));
+    })));
+    let retried = run.poll_end();
+    Run::after_member_check_for_test(None);
+    let spared = running(pid);
+    let other = other.borrow_mut().take();
+    if let Some(Ok(other)) = other {
+        // SAFETY: the test's own child, at the PID clone3 gave it.
+        unsafe {
+            libc::kill(other as libc::pid_t, libc::SIGKILL);
+            libc::waitpid(other as libc::pid_t, std::ptr::null_mut(), 0);
+        }
+    }
+    assert_eq!(first, EndPoll::Pending, "the withheld member stayed chosen");
+    match other {
+        Some(Ok(other)) => assert_eq!(other, pid, "clone3 gave another PID"),
+        failed => panic!("no process got the member's PID: {failed:?}"),
+    }
+    assert!(
+        spared,
+        "the retry signalled the process that got its chosen member's PID"
+    );
+    assert_eq!(
+        retried,
+        EndPoll::Ended,
+        "a chosen member whose PID names another process kept the end pending"
+    );
+}
+
+/// A retry whose chosen member cannot be pinned (short of descriptors)
+/// keeps it chosen, unsignalled, and the end pending; the next retry ends it.
+#[test]
+fn a_retry_whose_chosen_member_cannot_be_pinned_keeps_the_end_pending() {
+    let run = Run::new("member-unpinned").unwrap();
+    let (mut leader, helper, job) = leader_with_helper_and_job(&run);
+    Run::withhold_kill_for_test(helper, true);
+    let first = run.end_tree_of(leader.id());
+    let leader_gone = until(std::time::Duration::from_secs(2), || {
+        leader.try_wait().unwrap().is_some()
+    });
+    Run::withhold_kill_for_test(helper, false);
+    Run::pins_fail_for_test(helper, 1);
+    let retried = run.poll_end();
+    let helper_ran = running(helper);
+    let ended = until(std::time::Duration::from_secs(2), || {
+        run.poll_end() == EndPoll::Ended
+    });
+    let job_kept = running(job);
+    run.end();
+    assert_eq!(first, EndPoll::Pending, "a helper still runs");
+    assert!(leader_gone, "the leader was not ended");
+    assert_eq!(
+        retried,
+        EndPoll::Pending,
+        "a retry that could not pin a chosen member reported the end over"
+    );
+    assert!(
+        helper_ran,
+        "a member that could not be pinned was signalled"
+    );
+    assert!(ended, "the next retry did not end the chosen helper");
+    assert!(
+        job_kept,
+        "a provider restart ended a job its parent detached"
+    );
+}
+
 /// A process's name is bytes it chose, not always UTF-8. A provider restart
 /// still chooses a leader and helper with such names and keeps a detached
 /// job with one; the run's Stop ends the job.

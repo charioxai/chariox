@@ -203,6 +203,8 @@ mod macos {
     use std::io;
     use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+    use crate::runtime::process_resources::Signal;
+
     /// What macOS reports of one process, a zombie included.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Process {
@@ -448,9 +450,7 @@ mod macos {
                     // A table that could not be read may have missed a member:
                     // what was stopped continues, nothing is chosen, and the
                     // next tick chooses again.
-                    for (pid, start) in &stopped {
-                        signal_verified(*pid, *start, libc::SIGCONT);
-                    }
+                    cont(&stopped);
                     return None;
                 };
                 let found = descendants([(leader.pid, leader.start)], &table);
@@ -462,17 +462,26 @@ mod macos {
                     break;
                 }
                 for (pid, start) in chosen {
-                    if signal_verified(pid, start, libc::SIGSTOP) {
-                        stopped.insert((pid, start));
+                    match signal_member(pid, start, libc::SIGSTOP, Reach::Process) {
+                        Signal::Signalled => {
+                            stopped.insert((pid, start));
+                        }
+                        Signal::Gone => {}
+                        // It may still run and fork past the choice: as for
+                        // a table that could not be read.
+                        Signal::Unknown => {
+                            cont(&stopped);
+                            return None;
+                        }
                     }
                 }
             }
             // Only the chosen identities end, never a group a chosen member
             // leads: a job whose parent left may share that group, and it was
             // handed off.
-            for (pid, start) in &stopped {
-                signal_verified(*pid, *start, libc::SIGKILL);
-            }
+            stopped.retain(|(pid, start)| {
+                signal_member(*pid, *start, libc::SIGKILL, Reach::Process) != Signal::Gone
+            });
             Some(stopped)
         }
 
@@ -515,23 +524,23 @@ mod macos {
         }
     }
 
-    /// The chosen members still running with the start they were chosen
-    /// with, each signalled again. A member leaves only once a read confirms
-    /// it exited or another process has its PID; one that could not be read
-    /// stays, unsignalled.
+    /// The chosen members not yet confirmed gone, each signalled again
+    /// (`signal_member`); one that could not be read stays.
     pub(crate) fn still_present(chosen: &BTreeSet<(u32, u64)>) -> BTreeSet<(u32, u64)> {
         chosen
             .iter()
-            .filter(|(pid, start)| match process(*pid) {
-                Ok(found) if found.start != *start || found.exited => false,
-                Ok(_) => {
-                    signal_verified(*pid, *start, libc::SIGKILL);
-                    true
-                }
-                Err(error) => !gone(&error),
+            .filter(|(pid, start)| {
+                signal_member(*pid, *start, libc::SIGKILL, Reach::Process) != Signal::Gone
             })
             .copied()
             .collect()
+    }
+
+    /// Continues what a selection that chose nothing stopped.
+    fn cont(stopped: &BTreeSet<(u32, u64)>) {
+        for (pid, start) in stopped {
+            let _ = signal_member(*pid, *start, libc::SIGCONT, Reach::Process);
+        }
     }
 
     /// Whether a failed read of a process says it is gone (reaped).
@@ -561,20 +570,49 @@ mod macos {
             .remove(&group);
     }
 
-    /// Sends `signal` to `pid` only while it is still the process that
-    /// started at `start` and has not exited; whether it was. A PID reused
-    /// between this check and the signal (a full PID wrap inside it) is the
+    /// What a member's signal reaches: the process, or the group it leads.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Reach {
+        Process,
+        Group,
+    }
+
+    /// The one way a run's member is signalled: `signal` reaches `pid` (or,
+    /// with `Reach::Group`, the group it leads) only while it is still the
+    /// process that started at `start` and has not exited, as read right
+    /// before the signal. Gone once a read confirms it was reaped, exited or
+    /// its PID names another process; Unknown when it could not be read or
+    /// signalled. macOS has no process handle to signal through: a PID reused
+    /// between the read and the signal (a full PID wrap inside it) is the
     /// stated residual risk.
-    fn signal_verified(pid: u32, start: u64, signal: libc::c_int) -> bool {
-        let Ok(target) = libc::pid_t::try_from(pid) else {
-            return false;
+    fn signal_member(pid: u32, start: u64, signal: libc::c_int, reach: Reach) -> Signal {
+        let Some(target) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 1) else {
+            // Never a member: no process of a run has it.
+            return Signal::Gone;
         };
-        if target <= 1 || !process(pid).is_ok_and(|found| found.start == start && !found.exited) {
-            return false;
+        #[cfg(test)]
+        if fails_once(&MEMBER_READS_FAIL, pid.into()) {
+            return Signal::Unknown;
         }
-        // SAFETY: one process, verified just now (pid > 1).
-        unsafe { libc::kill(target, signal) };
-        true
+        match process(pid) {
+            Ok(found) if found.start != start || found.exited => return Signal::Gone,
+            Ok(found) if reach == Reach::Group && found.group != pid => return Signal::Gone,
+            Ok(_) => {}
+            Err(error) if gone(&error) => return Signal::Gone,
+            Err(_) => return Signal::Unknown,
+        }
+        let target = match reach {
+            Reach::Process => target,
+            Reach::Group => -target,
+        };
+        // SAFETY: one process or the group it leads, read just now (pid > 1).
+        if unsafe { libc::kill(target, signal) } == 0 {
+            return Signal::Signalled;
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Signal::Gone,
+            _ => Signal::Unknown,
+        }
     }
 
     /// Every process started since `start` that has not exited; an error
@@ -604,6 +642,11 @@ mod macos {
         /// fails, as with a descriptor shortage.
         pub(crate) static RECORD_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
+
+    /// Member PIDs whose next reads before a signal fail, as with a
+    /// descriptor shortage.
+    #[cfg(test)]
+    pub(crate) static MEMBER_READS_FAIL: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
 
     /// Leader PIDs whose next reads fail, as with a descriptor shortage.
     #[cfg(test)]
@@ -688,8 +731,8 @@ mod macos {
                 let members = session_members(leader, table);
                 for (pid, found) in &members {
                     if found.group == *pid && *pid != leader.pid {
-                        // SAFETY: a session member read just now leads this group.
-                        unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGKILL) };
+                        // Its members are noted below and signalled one by one.
+                        let _ = signal_member(*pid, found.start, libc::SIGKILL, Reach::Group);
                     }
                 }
                 state
@@ -699,24 +742,27 @@ mod macos {
         }
         let Ok(table) = table else {
             // It may have missed a member: the end is not over. The noted
-            // members are still signalled, each by its verified identity, and
-            // stay for the next step.
-            for (pid, start) in &state.members {
-                signal_verified(*pid, *start, libc::SIGKILL);
-            }
+            // members are still signalled, and those not confirmed gone stay
+            // for the next step.
+            state.members.retain(|pid, start| {
+                signal_member(*pid, *start, libc::SIGKILL, Reach::Process) != Signal::Gone
+            });
             return false;
         };
         let left = descendants(
             state.members.iter().map(|(pid, start)| (*pid, *start)),
             &table,
         );
-        let mut running = false;
-        for (pid, start) in &left {
-            running |= signal_verified(*pid, *start, libc::SIGKILL);
-        }
-        state.members = left.into_iter().collect();
+        // A member the table found that a read right before its signal could
+        // not confirm gone still runs: the end is not over.
+        state.members = left
+            .into_iter()
+            .filter(|(pid, start)| {
+                signal_member(*pid, *start, libc::SIGKILL, Reach::Process) != Signal::Gone
+            })
+            .collect();
         // A leader that could not be read may still hold members unnoted.
-        !running && held.is_ok()
+        state.members.is_empty() && held.is_ok()
     }
 
     /// A stop that finished in time: what a run started and nothing stopped
@@ -756,7 +802,9 @@ mod tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
-    use super::macos::{process, RunGroup, CENSUS_FAILS, LEADER_READS_FAIL, RECORD_READ_FAILS};
+    use super::macos::{
+        process, RunGroup, CENSUS_FAILS, LEADER_READS_FAIL, MEMBER_READS_FAIL, RECORD_READ_FAILS,
+    };
     use crate::runtime::process_resources::{EndKind, EndPoll, Run};
     use std::io::BufRead;
     use std::process::Stdio;
@@ -1182,6 +1230,45 @@ mod macos_tests {
             ended,
             "a Stop whose process table could not be read left a noted job running"
         );
+    }
+
+    /// A Stop after the leader's reap whose process table is read, but whose
+    /// read of the one job it found fails right before the signal, is not
+    /// over: the job may still run. A later step ends it.
+    #[test]
+    fn a_stop_whose_member_read_fails_after_a_readable_census_stays_pending_until_the_job_ends() {
+        let run = Run::new("macos-member-read-fails").unwrap();
+        let (mut leader, job) = spawn_printing(
+            &run,
+            "(/usr/bin/perl -e 'setpgrp(0, 0); $|=1; print \"$$\\n\"; sleep 301' &); wait; sleep 301",
+        );
+        handed_off(job);
+        restart(&run, leader.id());
+        assert!(
+            run.may_reap(),
+            "the restart is over: the leader may be reaped"
+        );
+        leader.wait().unwrap();
+        MEMBER_READS_FAIL.lock().unwrap().insert(job.into(), 1);
+        run.request_end(EndKind::Whole);
+        let unread = run.poll_end();
+        let kept = running(job);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut later = run.poll_end();
+        while later == EndPoll::Pending && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            later = run.poll_end();
+        }
+        let ended = gone_within(job, std::time::Duration::from_secs(2));
+        end_own(job);
+        assert_eq!(
+            unread,
+            EndPoll::Pending,
+            "a Stop whose member read failed reported the end over while the job ran"
+        );
+        assert!(kept, "a member that could not be read was signalled");
+        assert_eq!(later, EndPoll::Ended, "a later step did not end the job");
+        assert!(ended, "a later step left the job running");
     }
 
     /// A leader whose first read fails at its start is read again on the

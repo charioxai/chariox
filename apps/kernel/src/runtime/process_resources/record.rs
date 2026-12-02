@@ -22,6 +22,20 @@ pub(crate) enum EndKind {
     Whole,
 }
 
+/// What signalling one chosen member found: the one answer every end path
+/// acts on (Linux `cgroup::signal_member`, macOS `containment`). Only Gone
+/// removes a member; Unknown keeps it chosen and the end pending.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Signal {
+    /// It is still the process chosen, and the signal went to it.
+    Signalled,
+    /// A read confirmed it exited, or its PID names another process.
+    Gone,
+    /// It could not be pinned, read or signalled: it may still run.
+    Unknown,
+}
+
 /// Whether what an end asked for is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EndPoll {
