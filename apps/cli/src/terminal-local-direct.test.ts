@@ -1942,3 +1942,119 @@ test("pending browser observation crossing carrier rotation gets a fresh request
   assert.notEqual(directObsRequestId, relayObsRequestId, "browser observation crossing carrier rotation MUST receive a fresh request ID")
   assert.equal(result.KernelBrowser?.receipt_id, directObsRequestId)
 })
+
+test("pending browser observation promoted during responsive-timeout retry backoff gets a fresh request ID on replacement", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-browser-obs-backoff-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let allowLocalGrant = false
+  let relayObsRequestId: string | null = null
+  let directObsRequestId: string | null = null
+  let responsiveRetryDiagnosticSeen = false
+  const reply = (socket: WebSocket, requestId: string, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: requestId, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: "c-obs-backoff" }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: "grant-obs-backoff", challenge: "c-obs-backoff" })) }))
+      } else if (frame.kind === "client_request") {
+        const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+        const body = parsed.request ?? parsed
+        if (body.KernelBrowser?.command?.op === "snapshot") {
+          directObsRequestId = frame.request_id
+          reply(socket, frame.request_id, { KernelBrowser: { ok: true, receipt_id: frame.request_id } })
+        }
+      }
+    })
+  })
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        if (!allowLocalGrant) {
+          socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: null,
+            error: { code: "temporarily_unavailable", message: "wait for relay open", retryable: false } }))
+        } else {
+          reply(socket, frame.request_id, { LocalTerminalConnectIssued: {
+            endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: "grant-obs-backoff", kernel_id: "home-1",
+            endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+        }
+      } else if (body.ListSessions !== undefined) {
+        reply(socket, frame.request_id, { Sessions: ["warmed-on-relay"] })
+      } else if (body.KernelBrowser?.command?.op === "snapshot") {
+        // Stall on responsive relay socket (server keeps answering WebSocket pings!)
+        relayObsRequestId = frame.request_id
+      } else if (body.local_terminal_renew) {
+        reply(socket, frame.request_id, { LocalTerminalLeaseRenewed: {
+          expires_at_ms: Date.now() + 30_000, next_sequence: body.local_terminal_renew.sequence + 1 } })
+      }
+    }
+  }))
+
+  let client!: LocalIpcClient
+  client = new LocalIpcClient(relayUrl, {
+    relayAuthToken: "tok",
+    targetDaemonId: "home-1",
+    relayIdentity: terminal,
+    kernelPingIntervalMs: 250,
+    controlResponseStallMs: 120,
+    controlRequestRetryDeadlineMs: 3_000,
+    reconnectJitterMs: 0,
+    onTransportDiagnostic: (diag) => {
+      if (diag.cause === "request_replay" && diag.operation === "retry responsive socket" && !responsiveRetryDiagnosticSeen) {
+        responsiveRetryDiagnosticSeen = true
+        // Promote control to direct DURING the 250ms retry backoff wait!
+        allowLocalGrant = true
+        const tld = (client as unknown as {
+          terminalLocalDirect: { cooldownUntil: number; stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
+        }).terminalLocalDirect
+        tld.cooldownUntil = 0
+        tld.stageRemoteInBackground("control", daemon.publicKeyBase64, false)
+      }
+    },
+  })
+  t.after(async () => {
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  // Warm the relay control socket and wait past the 250ms ping interval so pong records responsiveness.
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["warmed-on-relay"] })
+  await sleep(350)
+
+  // Send browser observation -> stalls on responsive relay -> enters 250ms backoff with old ID ->
+  // promotes to direct during backoff -> next attempt on direct MUST allocate a fresh request ID!
+  const result = await client.send({ KernelBrowser: { session_id: "s-1", command: { op: "snapshot" } } }) as {
+    KernelBrowser?: { ok?: boolean; receipt_id?: string }
+  }
+  assert.equal(responsiveRetryDiagnosticSeen, true, "observation must take the responsive-timeout retry backoff path first")
+  assert.equal(client.isLocalDirectTransport(), true, "control must promote to direct during the retry backoff wait")
+  assert.ok(relayObsRequestId, "initial browser observation must hit relay")
+  assert.ok(directObsRequestId, "retried browser observation must hit direct replacement")
+  assert.notEqual(directObsRequestId, relayObsRequestId,
+    "browser observation promoted during responsive-timeout retry backoff MUST receive a fresh request ID")
+  assert.equal(result.KernelBrowser?.ok, true)
+  assert.equal(result.KernelBrowser?.receipt_id, directObsRequestId)
+})

@@ -1124,6 +1124,7 @@ export class LocalIpcClient {
     const replayAfterWrite = !runsAgainOnReplay(request)
     let retryDelayMs = KERNEL_RECONNECT_BASE_DELAY_MS
     let rotatedRetries = 0
+    let lastAttemptSocket: WebSocket | null = null
     const relayBinding: { socket: WebSocket | null; request: ReturnType<typeof normalizeRelayRequest> | null } = { socket: null, request: null }
 
     for (;;) {
@@ -1146,6 +1147,12 @@ export class LocalIpcClient {
       }
 
       lifetime.throwIfAborted()
+      // A browser observation that retries on a different socket (including after
+      // promotion during responsive-timeout backoff) must carry a fresh receipt ID.
+      if (lastAttemptSocket !== null && lastAttemptSocket !== socket && isBrowserObservation(request)) {
+        requestId = randomUUID()
+      }
+      lastAttemptSocket = socket
       const pending = this.pendingRequests.register<TResponse>(
         requestId,
         lane,
