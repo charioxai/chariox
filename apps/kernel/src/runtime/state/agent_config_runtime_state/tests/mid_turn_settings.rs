@@ -1131,6 +1131,7 @@ async fn an_at_turn_end_change_shows_why_model_discovery_failed() {
 
 async fn clear_effort_at_turn_end(
     turn: &FailingTurn,
+    effort: Option<String>,
 ) -> Result<(crate::agent::AgentInstance, crate::local::SettingsApplies), crate::error::DaemonError>
 {
     let mut context = super::super::SettingsContext::person();
@@ -1144,7 +1145,7 @@ async fn clear_effort_at_turn_end(
             None,
             None,
             None,
-            Some(None),
+            Some(effort),
             context,
         ),
     )
@@ -1158,6 +1159,19 @@ async fn clear_effort_at_turn_end(
 #[tokio::test]
 async fn clearing_effort_at_turn_end_resolves_the_same_with_a_cold_or_a_held_model_list() {
     crate::test_support::isolated_env_test!();
+    clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(None).await;
+}
+
+/// A blank effort is a clear, so it waits for a held list like `--clear-effort`.
+#[tokio::test]
+async fn a_blank_effort_at_turn_end_resolves_like_clearing_it() {
+    crate::test_support::isolated_env_test!();
+    clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(Some("  ".into())).await;
+}
+
+async fn clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(
+    effort: Option<String>,
+) {
     // No Codex is installed: only the list the test holds is ever read.
     std::env::set_var(
         "CHARIOX_CODEX_BIN",
@@ -1180,7 +1194,7 @@ async fn clearing_effort_at_turn_end_resolves_the_same_with_a_cold_or_a_held_mod
     let projection = turn.runtime.owned.provider_catalog_projection.clone();
     let discovering = projection.lock_load(&key).await;
 
-    let refusal = clear_effort_at_turn_end(&turn)
+    let refusal = clear_effort_at_turn_end(&turn, effort.clone())
         .await
         .expect_err("with no model list held, the variant cannot be chosen yet");
     assert!(
@@ -1220,7 +1234,7 @@ async fn clearing_effort_at_turn_end_resolves_the_same_with_a_cold_or_a_held_mod
     }
     projection.update_scoped(&key, catalog);
 
-    let (agent, applies) = clear_effort_at_turn_end(&turn)
+    let (agent, applies) = clear_effort_at_turn_end(&turn, effort)
         .await
         .expect("with the list held, the change is recorded");
     assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);

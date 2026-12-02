@@ -44,6 +44,22 @@ pub(super) struct AgentProfileSelections {
     pub(super) continue_limit: Option<crate::agent::UsageLimitStop>,
 }
 
+impl AgentProfileSelections {
+    /// The selections as the profile reads them: a blank provider or model names none, and a
+    /// blank effort clears it. Applied once where a request enters, so validation and the
+    /// model resolution see the same values.
+    pub(super) fn trimmed(self) -> Self {
+        let named =
+            |value: String| Some(value.trim().to_string()).filter(|value| !value.is_empty());
+        Self {
+            provider: self.provider.and_then(named),
+            model: self.model.and_then(named),
+            effort: self.effort.map(|effort| effort.and_then(named)),
+            ..self
+        }
+    }
+}
+
 pub(super) struct ValidatedAgentProfile {
     pub(super) agent: crate::agent::AgentInstance,
     pub(super) provider: String,
@@ -106,17 +122,6 @@ impl KernelRuntimeOwnedState {
             effort,
             ..
         } = selections;
-        let provider = provider
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let model = model
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let effort = effort.map(|value| {
-            value
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        });
         let agent = self.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {
             return Err(DaemonError::AgentNotInSession {

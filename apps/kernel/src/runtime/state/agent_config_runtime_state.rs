@@ -1313,6 +1313,7 @@ impl KernelRuntimeState {
         selections: super::agent_profile_owned_state::AgentProfileSelections,
         context: SettingsContext,
     ) -> Result<(crate::agent::AgentInstance, SettingsApplies), DaemonError> {
+        let selections = selections.trimmed();
         let original =
             self.owned
                 .ensure_agent_owner(agent_id, caller_user_id, "update agent profile")?;
