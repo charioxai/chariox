@@ -1686,6 +1686,7 @@ mod tests {
     use super::*;
     mod auth_admission;
     mod catalog_admission;
+    mod codex_account_adoption;
     mod profile_admission;
     mod skill_names;
 
