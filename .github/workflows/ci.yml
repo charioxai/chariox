@@ -300,8 +300,9 @@ jobs:
 
       - name: Test workspace packages and kernel integration
         if: matrix.suite == 'workspace' && matrix.part == 'tests'
+        # The kernels these tests start contain provider processes in a cgroup of their own.
         run: >-
-          python3 scripts/ci/run-rust-tests.py workspace
+          scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py workspace
           --workspace-command cargo test --workspace --exclude chariox-kernel --locked --no-fail-fast
         env:
           RUST_MIN_STACK: 16777216
