@@ -549,6 +549,7 @@ export function parseChromiumIdbRecordKey(buf) {
   for (let i = 0; i < idxBytes; i++) idxId = (idxId << 8n) | BigInt(buf[1 + dbBytes + osBytes + i]);
   // ObjectStoreDataIndexId === 1, BlobEntryIndexId === 3; dbId === 0 or osId === 0 are metadata.
   if (dbId === 0n || osId === 0n || (idxId !== 1n && idxId !== 3n)) return null;
+  const encodedKeyHex = buf.subarray(prefixLen).toString("hex");
   const keyType = buf[prefixLen];
   if (keyType === 0x01) {
     let pos = prefixLen + 1;
@@ -562,15 +563,17 @@ export function parseChromiumIdbRecordKey(buf) {
           out[i] = (buf[pos + i * 2] << 8) | buf[pos + i * 2 + 1];
         }
         const stringKey = String.fromCharCode(...out);
-        return { dbId, osId, idxId, stringKey, keyLabel: stringKey };
+        return { dbId, osId, idxId, encodedKeyHex, stringKey, keyLabel: `str:${JSON.stringify(stringKey)}` };
       }
     }
   }
   if (keyType === 0x03 && prefixLen + 9 === buf.length) {
     // Chromium encodes IDBKeyNumber (0x03) as 8-byte IEEE-754 little-endian double.
-    return { dbId, osId, idxId, stringKey: null, keyLabel: `num:${buf.readDoubleLE(prefixLen + 1)}` };
+    const numVal = buf.readDoubleLE(prefixLen + 1);
+    const numStr = Object.is(numVal, -0) ? "-0" : String(numVal);
+    return { dbId, osId, idxId, encodedKeyHex, stringKey: null, keyLabel: `num:${numStr}` };
   }
-  return { dbId, osId, idxId, stringKey: null, keyLabel: `hex:${buf.subarray(prefixLen).toString("hex")}` };
+  return { dbId, osId, idxId, encodedKeyHex, stringKey: null, keyLabel: `hex:${encodedKeyHex}` };
 }
 
 export function parseChromiumIdbObjectStoreDataKey(buf) {
@@ -696,8 +699,8 @@ export function decodeBlinkSerializedValue(buf) {
     skipPadding();
     if (pos >= v8End) throw new Error("corrupt predecessor IndexedDB value: unexpected EOF");
     const tag = buf[pos++];
-    if (tag === 0x30) return undefined; // '0' Undefined
-    if (tag === 0x5f) return null; // '_' Null
+    if (tag === 0x30) return null; // '0' Null (V8 SerializationTag::kNull)
+    if (tag === 0x5f) return undefined; // '_' Undefined (V8 SerializationTag::kUndefined)
     if (tag === 0x54) return true; // 'T' True
     if (tag === 0x46) return false; // 'F' False
     if (tag === 0x49) { // 'I' Int32 (zigzag varint)
@@ -761,9 +764,54 @@ export function decodeBlinkSerializedValue(buf) {
       pos = declared.next;
       return obj;
     }
+    if (tag === 0x3b) { // ';' BeginJSMap
+      const entries = [];
+      skipPadding();
+      while (pos < v8End && buf[pos] !== 0x3a) {
+        const mk = readValue();
+        const mv = readValue();
+        entries.push([mk, mv]);
+        skipPadding();
+      }
+      if (pos >= v8End || buf[pos] !== 0x3a) {
+        throw new Error("corrupt predecessor IndexedDB value: unterminated JSMap");
+      }
+      pos += 1; // ':' EndJSMap
+      const declared = readVarint(buf, pos);
+      if (!declared || declared.next > v8End || declared.value !== entries.length * 2) {
+        throw new Error("corrupt predecessor IndexedDB value: JSMap entry count mismatch");
+      }
+      pos = declared.next;
+      return { __type: "Map", entries };
+    }
     throw new Error(`corrupt predecessor IndexedDB value: unsupported V8 tag 0x${tag.toString(16)}`);
   };
   return readValue();
+}
+
+function encodeColdIdbValue(val) {
+  if (val === undefined) return { __type: "Undefined" };
+  if (val === null || typeof val === "boolean" || typeof val === "string") return val;
+  if (typeof val === "number") {
+    if (Number.isNaN(val)) return { __type: "Number", value: "NaN" };
+    if (!Number.isFinite(val)) return { __type: "Number", value: val > 0 ? "Infinity" : "-Infinity" };
+    if (Object.is(val, -0)) return { __type: "Number", value: "-0" };
+    return val;
+  }
+  if (Array.isArray(val)) return val.map(encodeColdIdbValue);
+  if (typeof val === "object") {
+    const out = {};
+    for (const k of Object.keys(val)) {
+      Object.defineProperty(out, k, {
+        value: encodeColdIdbValue(val[k]),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+  return val;
 }
 
 export async function readProfileDraftsFromDisk(profileDir) {
@@ -886,7 +934,9 @@ export async function readProfileDraftsFromDisk(profileDir) {
         const parsedKey = parseChromiumIdbRecordKey(key);
         if (!parsedKey) continue;
         if (parsedKey.idxId === 3n) {
-          const recordKey = `${parsedKey.dbId}:${parsedKey.osId}:${parsedKey.keyLabel}`;
+          // Join BlobEntry metadata strictly by the raw encoded IndexedDB key bytes (including
+          // Chromium's type byte) so numeric `1` and string `"num:1"` can never collide.
+          const recordKey = `${parsedKey.dbId}:${parsedKey.osId}:${parsedKey.encodedKeyHex}`;
           blobEntriesByRecord.set(recordKey, decodeChromiumIdbBlobEntryValue(value));
           continue;
         }
@@ -921,7 +971,9 @@ export async function readProfileDraftsFromDisk(profileDir) {
           dbId: String(parsedKey.dbId),
           storeId: String(parsedKey.osId),
           key: parsedKey.keyLabel,
-          value: decodedCustom,
+          encodedKeyHex: parsedKey.encodedKeyHex,
+          value: encodeColdIdbValue(decodedCustom),
+          rawBase64: value.toString("base64"),
         });
       }
       if (decodedRecords.length > 0) {
@@ -964,7 +1016,7 @@ export async function readProfileDraftsFromDisk(profileDir) {
         };
         await collectBlobs(blobRoot);
         for (const rec of customIdbRecords) {
-          const recordKey = `${rec.dbId}:${rec.storeId}:${rec.key}`;
+          const recordKey = `${rec.dbId}:${rec.storeId}:${rec.encodedKeyHex}`;
           const linkedEntries = blobEntriesByRecord.get(recordKey);
           if (!linkedEntries || linkedEntries.length === 0) continue;
           rec.externalObjects = linkedEntries.map((meta) => {

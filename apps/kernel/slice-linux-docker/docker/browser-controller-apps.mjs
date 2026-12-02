@@ -549,21 +549,31 @@ const BRIDGE_SOURCE = `(() => {
               seen.delete(val);
             }
           };
+          const defineOwn = (obj, k, v) => {
+            Object.defineProperty(obj, k, {
+              value: v,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          };
           const dbs = await globalThis.indexedDB.databases();
           for (const info of dbs ?? []) {
-            const dbName = typeof info?.name === "string" ? info.name : "";
-            if (!dbName || dbName === "chariox-form-drafts") continue;
+            if (typeof info?.name !== "string") continue;
+            const dbName = info.name;
+            if (dbName === "chariox-form-drafts") continue;
             // Collect raw (key, value) pairs synchronously inside the readonly transaction
-            // BEFORE awaiting async Blob reads so IndexedDB never auto-commits mid-cursor.
+            // using a Map (never plain object assignment) so database/store names including
+            // "__proto__" and "" are preserved without prototype mutation.
             const rawStores = await new Promise((resolve, reject) => {
               const req = globalThis.indexedDB.open(dbName);
               req.onerror = () => reject(new Error("IndexedDB database unreadable: " + dbName));
               req.onsuccess = () => {
                 const db = req.result;
                 const storeNames = Array.from(db.objectStoreNames ?? []).sort();
-                if (storeNames.length === 0) { db.close?.(); resolve({}); return; }
+                if (storeNames.length === 0) { db.close?.(); resolve(new Map()); return; }
                 const tx = db.transaction(storeNames, "readonly");
-                const storesOut = {};
+                const storesOut = new Map();
                 let remaining = storeNames.length;
                 let failed = false;
                 tx.onerror = () => { if (!failed) { failed = true; db.close?.(); reject(new Error("IndexedDB transaction failed: " + dbName)); } };
@@ -576,7 +586,7 @@ const BRIDGE_SOURCE = `(() => {
                     if (failed) return;
                     const cursor = cursorReq.result;
                     if (!cursor) {
-                      if (pairs.length > 0) storesOut[storeName] = pairs;
+                      if (pairs.length > 0) storesOut.set(storeName, pairs);
                       remaining -= 1;
                       if (remaining === 0) { db.close?.(); resolve(storesOut); }
                       return;
@@ -588,21 +598,16 @@ const BRIDGE_SOURCE = `(() => {
               };
             });
             const dbDump = {};
-            for (const [storeName, pairs] of Object.entries(rawStores)) {
+            for (const [storeName, pairs] of rawStores.entries()) {
               const records = {};
               for (const [rawKey, rawVal] of pairs) {
                 if (isTopLevelEmpty(rawVal)) continue;
                 const encoded = await encodeIdbValue(rawVal);
-                Object.defineProperty(records, encodeIdbKey(rawKey), {
-                  value: encoded,
-                  enumerable: true,
-                  writable: true,
-                  configurable: true,
-                });
+                defineOwn(records, encodeIdbKey(rawKey), encoded);
               }
-              if (Object.keys(records).length > 0) dbDump[storeName] = records;
+              if (Object.keys(records).length > 0) defineOwn(dbDump, storeName, records);
             }
-            if (Object.keys(dbDump).length > 0) appIdbDrafts[dbName] = dbDump;
+            if (Object.keys(dbDump).length > 0) defineOwn(appIdbDrafts, dbName, dbDump);
           }
         } catch (error) {
           return { ok: false, hookInstalled: true, code: "app_idb_unreadable", message: String(error?.message ?? error) };

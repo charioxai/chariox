@@ -1088,9 +1088,60 @@ fn parse_numeric_revision(rev: Option<&str>) -> Option<u64> {
     rev?.trim().parse::<u64>().ok()
 }
 
+fn extract_document_key_from_json(parsed: &Value, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    let obj = parsed.as_object()?;
+    if obj.get("workbook").is_some_and(Value::is_object) {
+        return Some("slot:workbook".into());
+    }
+    if let Some(explicit) =
+        non_empty_str(parsed, "documentKey").or_else(|| non_empty_str(parsed, "document_key"))
+    {
+        if explicit.starts_with("slot:") || explicit.starts_with("document:") {
+            return Some(explicit.to_string());
+        }
+        return Some(format!("document:{explicit}"));
+    }
+    if let Some(doc_id) = obj
+        .get("document")
+        .and_then(|d| non_empty_str(d, "id"))
+        .or_else(|| non_empty_str(parsed, "documentId"))
+        .or_else(|| non_empty_str(parsed, "document_id"))
+        .or_else(|| non_empty_str(parsed, "docId"))
+        .or_else(|| non_empty_str(parsed, "doc_id"))
+        .or_else(|| non_empty_str(parsed, "sceneId"))
+        .or_else(|| non_empty_str(parsed, "scene_id"))
+        .or_else(|| non_empty_str(parsed, "noteId"))
+        .or_else(|| non_empty_str(parsed, "note_id"))
+        .or_else(|| non_empty_str(parsed, "entityId"))
+        .or_else(|| non_empty_str(parsed, "entity_id"))
+        .or_else(|| non_empty_str(parsed, "fileId"))
+        .or_else(|| non_empty_str(parsed, "file_id"))
+        .or_else(|| non_empty_str(parsed, "id"))
+    {
+        return Some(format!("document:{doc_id}"));
+    }
+    for key in ["payload", "document", "content", "snapshot", "scene"] {
+        let nested_found = match obj.get(key) {
+            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|nested| extract_document_key_from_json(&nested, depth + 1)),
+            Some(nested) if nested.is_object() => extract_document_key_from_json(nested, depth + 1),
+            _ => None,
+        };
+        if let Some(found) = nested_found {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Shared document-key contract matching `browser-controller-app-cutover.mjs`:
+/// Univer workbooks bind to `"slot:workbook"` and per-document Apps bind to `"document:<id>"`.
 fn extract_document_key_from_call(method: &str, params: &Value, value: &Value) -> Option<String> {
     if method == "save_workbook"
-        || params.get("workbook").is_some()
         || params
             .get("name")
             .and_then(Value::as_str)
@@ -1098,32 +1149,7 @@ fn extract_document_key_from_call(method: &str, params: &Value, value: &Value) -
     {
         return Some("slot:workbook".into());
     }
-    const DOC_KEYS: &[&str] = &[
-        "documentKey",
-        "document_key",
-        "documentId",
-        "document_id",
-        "docId",
-        "doc_id",
-        "sceneId",
-        "scene_id",
-        "noteId",
-        "note_id",
-        "entityId",
-        "entity_id",
-        "fileId",
-        "file_id",
-        "id",
-        "name",
-    ];
-    for source in [value, params] {
-        for key in DOC_KEYS {
-            if let Some(doc_key) = non_empty_str(source, key) {
-                return Some(doc_key.to_string());
-            }
-        }
-    }
-    None
+    extract_document_key_from_json(value, 0).or_else(|| extract_document_key_from_json(params, 0))
 }
 
 fn receipt_matches_resolved_content(receipt: &Value, resolved: &Value) -> bool {
@@ -3051,6 +3077,8 @@ mod tests {
 
         let sha_doc_a3 = "5555555555555555555555555555555555555555555555555555555555555555";
         let md_origin = "https://app.multi-doc.invalid";
+        // Controller-produced receipts and Saved resolutions use the shared `"document:<id>"`
+        // contract (`browser-controller-app-cutover.mjs:413,448`).
         let md_r_a3 = json!({
             "saveReceiptId": "ctrl-save:roomA:docA:3",
             "savedRevision": "3",
@@ -3058,7 +3086,7 @@ mod tests {
             "semanticDigests": [sha_doc_a3],
             "installation": "inst-multi-doc",
             "origin": md_origin,
-            "documentKey": "doc-A",
+            "documentKey": "document:doc-A",
             "recordedAtMs": 1_700_000_030_000u64,
         });
         worker_a.save_receipts.lock().unwrap().push(md_r_a3.clone());
@@ -3066,7 +3094,7 @@ mod tests {
             "itemId": "tab:md-a",
             "installation": "inst-multi-doc",
             "origin": md_origin,
-            "documentKey": "doc-A",
+            "documentKey": "document:doc-A",
             "sha256": sha_doc_a3,
             "semanticDigests": [sha_doc_a3],
             "saveReceiptId": "ctrl-save:roomA:docA:3",
