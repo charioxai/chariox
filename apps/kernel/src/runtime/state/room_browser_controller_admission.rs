@@ -22,9 +22,9 @@ impl KernelRuntimeState {
                 request: crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Calls
                     | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Respond { .. }
                     | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Agent { .. }
-                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverBegin
-                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverVerify
-                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverAbort
+                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverBegin { .. }
+                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverVerify { .. }
+                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverAbort { .. }
                     | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverResolve { .. }
             }
         ) {

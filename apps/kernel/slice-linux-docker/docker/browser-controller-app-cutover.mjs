@@ -12,6 +12,8 @@ import { dirname, isAbsolute, join } from "node:path";
 import { BrowserControllerError } from "./browser-controller-cdp.mjs";
 
 const DEFAULT_CAPTURE_TIMEOUT_MS = 5_000;
+const DEFAULT_LEASE_TTL_MS = 300_000;
+const MAX_ABORTED_OPERATIONS = 256;
 const MAX_DRAFT_BYTES = 2 * 1024 * 1024;
 const LEVELDB_MAGIC_LO = 0x8b80fb57;
 const LEVELDB_MAGIC_HI = 0xdb477524;
@@ -340,11 +342,12 @@ function parseAppOriginLabel(origin) {
  */
 /**
  * Decodes a real Chromium IndexedDB LevelDB ObjectStoreDataKey string key.
- * Chromium encodes ObjectStoreDataKey as:
+ * Chromium (`indexed_db_leveldb_coding.cc`) encodes ObjectStoreDataKey as:
  *   keyPrefix(databaseId, objectStoreId, indexId=1) + encodedIDBKey
- * where an IDBKey string is: type=0x02 + varint(utf16CodeUnitCount) + UTF-16BE bytes.
+ * where a string IDBKey is: type=0x01 (`kIndexedDBKeyStringTypeByte`) +
+ * varint(utf16CodeUnitCount) + UTF-16BE bytes.
  * Returns the decoded string if this key is an ObjectStoreDataKey with a string IDBKey,
- * or null for metadata / non-string keys.
+ * or null for metadata / ExistsEntryKey (indexId=2) / non-string keys.
  */
 export function decodeChromiumIdbStringKey(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 5) return null;
@@ -359,8 +362,8 @@ export function decodeChromiumIdbStringKey(buf) {
     for (let i = 0; i < idxBytes; i++) {
       idxId = (idxId << 8n) | BigInt(buf[1 + dbBytes + osBytes + i]);
     }
-    // ObjectStoreDataIndexId === 1 in Chromium indexed_db_leveldb_coding.h.
-    if (idxId === 1n && buf[prefixLen] === 0x02) {
+    // ObjectStoreDataIndexId === 1 and kIndexedDBKeyStringTypeByte === 0x01 in Chromium.
+    if (idxId === 1n && buf[prefixLen] === 0x01) {
       let pos = prefixLen + 1;
       const lenInfo = readVarint(buf, pos);
       if (lenInfo) {
@@ -380,8 +383,13 @@ export function decodeChromiumIdbStringKey(buf) {
 }
 
 /**
- * Decodes a Chromium IndexedDB ObjectStoreDataValue containing:
- *   varint(version) + optional Blink envelope (0xFF <blinkVersion>) + V8 ValueSerializer (0xFF <v8Version> ...)
+ * Decodes a real Chromium IndexedDB ObjectStoreDataValue containing:
+ *   varint(idbVersion)
+ *   + optional Blink SerializedScriptValue envelope:
+ *       0xFF <blinkVersion>
+ *       [0xFE <uint64BE trailerOffset> <uint32BE trailerSize>]
+ *   + V8 ValueSerializer header: 0xFF <v8Version> (with optional 0x00 kPadding bytes)
+ *   + V8 serialized JS value (skipping 0x00 kPadding alignment bytes before tags)
  * Supports plain JS objects/strings/primitives produced by `browser-app-drafts.mjs`
  * (including cleared empty `{}` tombstones encoded as `'o'` `'{'` 0x00).
  * Throws on truncated or corrupt wire bytes so cutover fails closed.
@@ -392,17 +400,48 @@ export function decodeBlinkSerializedValue(buf) {
   }
   const ver = readVarint(buf, 0);
   if (!ver) throw new Error("corrupt predecessor IndexedDB value: invalid version varint");
-  let pos = ver.next;
-  let headerCount = 0;
-  while (pos + 1 < buf.length && buf[pos] === 0xff && headerCount < 2) {
+  const envelopeStart = ver.next;
+  let pos = envelopeStart;
+  let v8End = buf.length;
+  let sawHeader = false;
+
+  if (pos + 1 < buf.length && buf[pos] === 0xff) {
+    // First 0xFF <ver> may be either the Blink envelope header (followed by 0xFE trailer
+    // offset header and/or V8 0xFF <v8Ver>) or a direct V8 ValueSerializer header.
     pos += 2;
-    headerCount += 1;
+    sawHeader = true;
+    if (pos < buf.length && buf[pos] === 0xfe) {
+      // Blink kTrailerOffsetTag: 1B tag + 8B uint64BE trailer_offset + 4B uint32BE trailer_size.
+      if (pos + 13 > buf.length) {
+        throw new Error("corrupt predecessor IndexedDB value: truncated Blink trailer offset header");
+      }
+      const trailerOffset = buf.readBigUInt64BE(pos + 1);
+      const trailerSize = buf.readUInt32BE(pos + 9);
+      pos += 13;
+      if (trailerSize > 0) {
+        const trailerStart = envelopeStart + Number(trailerOffset);
+        if (!Number.isSafeInteger(trailerStart) || trailerStart < pos || trailerStart + trailerSize > buf.length) {
+          throw new Error("corrupt predecessor IndexedDB value: invalid Blink trailer bounds");
+        }
+        v8End = trailerStart;
+      } else if (trailerOffset !== 0n) {
+        throw new Error("corrupt predecessor IndexedDB value: non-zero Blink trailer offset with zero size");
+      }
+    }
+    while (pos < v8End && buf[pos] === 0x00) pos += 1; // V8 kPadding before V8 version header
+    if (pos + 1 < v8End && buf[pos] === 0xff) {
+      pos += 2; // V8 ValueSerializer version header
+    }
   }
-  if (headerCount === 0 || pos >= buf.length) {
+  if (!sawHeader || pos >= v8End) {
     throw new Error("corrupt predecessor IndexedDB value: missing Blink/V8 serialization header");
   }
+  const skipPadding = () => {
+    while (pos < v8End && buf[pos] === 0x00) pos += 1;
+  };
   const readValue = () => {
-    if (pos >= buf.length) throw new Error("corrupt predecessor IndexedDB value: unexpected EOF");
+    skipPadding();
+    if (pos >= v8End) throw new Error("corrupt predecessor IndexedDB value: unexpected EOF");
     const tag = buf[pos++];
     if (tag === 0x30) return undefined; // '0' Undefined
     if (tag === 0x5f) return null; // '_' Null
@@ -410,12 +449,12 @@ export function decodeBlinkSerializedValue(buf) {
     if (tag === 0x46) return false; // 'F' False
     if (tag === 0x49) { // 'I' Int32 (zigzag varint)
       const v = readVarint(buf, pos);
-      if (!v) throw new Error("corrupt predecessor IndexedDB value: invalid Int32");
+      if (!v || v.next > v8End) throw new Error("corrupt predecessor IndexedDB value: invalid Int32");
       pos = v.next;
       return (v.value >>> 1) ^ -(v.value & 1);
     }
     if (tag === 0x4e) { // 'N' Double (8-byte LE)
-      if (pos + 8 > buf.length) throw new Error("corrupt predecessor IndexedDB value: truncated Double");
+      if (pos + 8 > v8End) throw new Error("corrupt predecessor IndexedDB value: truncated Double");
       const num = buf.readDoubleLE(pos);
       pos += 8;
       return num;
@@ -424,18 +463,18 @@ export function decodeBlinkSerializedValue(buf) {
       const len = readVarint(buf, pos);
       if (!len) throw new Error("corrupt predecessor IndexedDB value: invalid OneByteString length");
       pos = len.next;
-      if (pos + len.value > buf.length) {
+      if (pos + len.value > v8End) {
         throw new Error("corrupt predecessor IndexedDB value: truncated OneByteString");
       }
       const str = buf.subarray(pos, pos + len.value).toString("latin1");
       pos += len.value;
       return str;
     }
-    if (tag === 0x63) { // 'c' TwoByteString (UTF-16LE)
+    if (tag === 0x63) { // 'c' TwoByteString (UTF-16LE, often preceded by 0x00 alignment padding)
       const len = readVarint(buf, pos);
       if (!len) throw new Error("corrupt predecessor IndexedDB value: invalid TwoByteString length");
       pos = len.next;
-      if (pos + len.value > buf.length || len.value % 2 !== 0) {
+      if (pos + len.value > v8End || len.value % 2 !== 0) {
         throw new Error("corrupt predecessor IndexedDB value: truncated TwoByteString");
       }
       const str = buf.subarray(pos, pos + len.value).toString("utf16le");
@@ -445,18 +484,20 @@ export function decodeBlinkSerializedValue(buf) {
     if (tag === 0x6f) { // 'o' BeginJSObject
       const obj = {};
       let count = 0;
-      while (pos < buf.length && buf[pos] !== 0x7b) {
+      skipPadding();
+      while (pos < v8End && buf[pos] !== 0x7b) {
         const key = readValue();
         const val = readValue();
         obj[String(key)] = val;
         count += 1;
+        skipPadding();
       }
-      if (pos >= buf.length || buf[pos] !== 0x7b) {
+      if (pos >= v8End || buf[pos] !== 0x7b) {
         throw new Error("corrupt predecessor IndexedDB value: unterminated JSObject");
       }
       pos += 1; // '{' EndJSObject
       const declared = readVarint(buf, pos);
-      if (!declared || declared.value !== count) {
+      if (!declared || declared.next > v8End || declared.value !== count) {
         throw new Error("corrupt predecessor IndexedDB value: JSObject property count mismatch");
       }
       pos = declared.next;
@@ -597,18 +638,72 @@ export async function readProfileDraftsFromDisk(profileDir) {
 }
 
 export class AppCutoverBarrier {
-  constructor({ recoveryDir = process.env.CHARIOX_APP_CUTOVER_RECOVERY_DIR ?? null, profileDir = null, profileDraftReader = null, captureTimeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS } = {}) {
+  constructor({ recoveryDir = process.env.CHARIOX_APP_CUTOVER_RECOVERY_DIR ?? null, profileDir = null, profileDraftReader = null, captureTimeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS, leaseTtlMs = DEFAULT_LEASE_TTL_MS } = {}) {
     this.recoveryDir = recoveryDir;
     this.profileDir = profileDir;
     this.profileDraftReader = profileDraftReader;
     this.captureTimeoutMs = captureTimeoutMs;
+    this.leaseTtlMs = leaseTtlMs;
     this.admissionClosed = false;
     this.inflightOpens = new Set();
     this.outgoingFences = new Map(); // targetId -> { documentId, reason }
     this.outgoingCopies = new Map(); // id -> RecoveryItem (persists across navigations until resolved)
     this.verifiedSaveReceipts = new Map(); // receiptId -> { targetId, receiptId, revision, sha256 }
     this.persistedResolutions = new Map(); // `${itemId}:${sha256}` -> Resolution
+    this.abortedOperations = new Set();
+    this.leaseTimer = null;
+    this.boundTabs = null;
     this.active = null;
+  }
+
+  recordAbortedOperation(operationId) {
+    if (typeof operationId !== "string" || !operationId.trim()) return;
+    const id = operationId.trim();
+    this.abortedOperations.add(id);
+    while (this.abortedOperations.size > MAX_ABORTED_OPERATIONS) {
+      const oldest = this.abortedOperations.values().next().value;
+      this.abortedOperations.delete(oldest);
+    }
+  }
+
+  clearLeaseTimer() {
+    if (this.leaseTimer) {
+      clearTimeout(this.leaseTimer);
+      this.leaseTimer = null;
+    }
+  }
+
+  armLeaseTimer(tabs, state) {
+    this.clearLeaseTimer();
+    this.boundTabs = tabs ?? this.boundTabs;
+    const remaining = Math.max(1, state.leaseExpiresAt - Date.now());
+    this.leaseTimer = setTimeout(() => {
+      void this.expireLease(this.boundTabs, state.id);
+    }, remaining);
+    this.leaseTimer.unref?.();
+  }
+
+  async expireLease(tabs, cutoverId) {
+    if (!this.active || this.active.id !== cutoverId) return;
+    if (Date.now() < this.active.leaseExpiresAt) {
+      this.armLeaseTimer(tabs, this.active);
+      return;
+    }
+    this.clearLeaseTimer();
+    this.admissionClosed = false;
+    this.active = null;
+    for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
+      if (!this.outgoingFences.has(app.targetId)) {
+        await this.setPageFence(tabs, sessionId, false, "lease_expired").catch(() => {});
+      }
+    }
+  }
+
+  enforceLeaseExpiry(tabs = this.boundTabs) {
+    if (!this.active) return;
+    if (Date.now() >= this.active.leaseExpiresAt) {
+      void this.expireLease(tabs, this.active.id);
+    }
   }
 
   /**
@@ -666,6 +761,7 @@ export class AppCutoverBarrier {
 
   /** Tracks every in-flight AppTabs.open() from entry (before target creation/registration). */
   trackOpen(fn) {
+    this.enforceLeaseExpiry();
     if (this.admissionClosed) {
       return Promise.reject(new BrowserControllerError(
         "app_cutover_active",
@@ -684,6 +780,7 @@ export class AppCutoverBarrier {
   }
 
   isTargetPinned(targetId) {
+    this.enforceLeaseExpiry();
     if (!targetId) return false;
     return this.admissionClosed
       || this.outgoingFences.has(targetId)
@@ -691,10 +788,12 @@ export class AppCutoverBarrier {
   }
 
   isDocumentFenced(targetId) {
+    this.enforceLeaseExpiry();
     return this.admissionClosed || this.outgoingFences.has(targetId);
   }
 
   assertMutationAllowed(targetId, { kind = "mutation", method = "" } = {}) {
+    this.enforceLeaseExpiry();
     if (this.outgoingFences.has(targetId)) {
       throw new BrowserControllerError(
         "app_document_fenced",
@@ -710,6 +809,7 @@ export class AppCutoverBarrier {
   }
 
   isCallBlocked(targetId, method) {
+    this.enforceLeaseExpiry();
     if (this.outgoingFences.has(targetId)) return true;
     if (!this.admissionClosed) return false;
     return !ALLOWED_CUTOVER_CALL_METHODS.has(method);
@@ -897,14 +997,46 @@ export class AppCutoverBarrier {
    * 4. Directly inventories persisted predecessor-profile Chromium stores
    *    (LocalStorage & IndexedDB) before any legacy view initializes.
    */
-  async begin(tabs, { recoveryDir = this.recoveryDir, profileDir = this.profileDir, profileDraftReader = this.profileDraftReader, timeoutMs = this.captureTimeoutMs } = {}) {
+  async begin(tabs, {
+    recoveryDir = this.recoveryDir,
+    profileDir = this.profileDir,
+    profileDraftReader = this.profileDraftReader,
+    timeoutMs = this.captureTimeoutMs,
+    operationId = null,
+    operation_id = null,
+    leaseTtlMs = null,
+    lease_ttl_ms = null,
+  } = {}) {
+    const opId = typeof (operationId ?? operation_id) === "string" && (operationId ?? operation_id).trim()
+      ? (operationId ?? operation_id).trim()
+      : null;
+    if (opId && this.abortedOperations.has(opId)) {
+      throw new BrowserControllerError(
+        "app_cutover_aborted",
+        `Late cutover Begin rejected: operation ${opId} was already aborted`,
+      );
+    }
+    const rawTtl = Number(leaseTtlMs ?? lease_ttl_ms ?? this.leaseTtlMs);
+    const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.min(rawTtl, DEFAULT_LEASE_TTL_MS) : this.leaseTtlMs;
+
+    this.boundTabs = tabs ?? this.boundTabs;
     this.admissionClosed = true;
     await Promise.allSettled([...this.inflightOpens]);
+
+    if (opId && this.abortedOperations.has(opId)) {
+      this.admissionClosed = false;
+      throw new BrowserControllerError(
+        "app_cutover_aborted",
+        `Cutover Begin aborted while settling in-flight opens (${opId})`,
+      );
+    }
 
     const cutoverId = `cutover-${randomUUID()}`;
     await this.loadPersistedResolutions(recoveryDir);
     const state = {
       id: cutoverId,
+      operationId: opId,
+      leaseExpiresAt: Date.now() + ttlMs,
       recoveryDir,
       pinnedTargets: new Set(),
       trackedTabs: new Map(), // targetId -> TabRecord
@@ -915,6 +1047,7 @@ export class AppCutoverBarrier {
       resolutions: new Map(), // itemId -> Resolution
     };
     this.active = state;
+    this.armLeaseTimer(tabs, state);
 
     for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
       state.pinnedTargets.add(app.targetId);
@@ -1000,9 +1133,30 @@ export class AppCutoverBarrier {
     for (const copy of state.outgoingCopies.values()) hydrateResolved(copy);
     for (const draft of state.profileDrafts.values()) hydrateResolved(draft);
 
-    const verification = this.verify(tabs);
+    // If Abort arrived while capturing live Tabs or reading profile stores,
+    // unwind immediately instead of leaving pages or admission fenced.
+    if ((opId && this.abortedOperations.has(opId)) || this.active?.id !== cutoverId) {
+      for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
+        if (!this.outgoingFences.has(app.targetId)) {
+          await this.setPageFence(tabs, sessionId, false, "abort").catch(() => {});
+        }
+      }
+      if (this.active?.id === cutoverId) {
+        this.clearLeaseTimer();
+        this.admissionClosed = false;
+        this.active = null;
+      }
+      throw new BrowserControllerError(
+        "app_cutover_aborted",
+        `Cutover Begin was aborted before completion (${opId ?? cutoverId})`,
+      );
+    }
+
+    const verification = this.verify(tabs, { operationId: opId, leaseTtlMs: ttlMs });
     return {
       cutoverId,
+      operationId: opId,
+      leaseExpiresAt: state.leaseExpiresAt,
       status: verification.ready ? "ready" : "holding",
       admissionClosed: this.admissionClosed,
       pinnedTargets: [...state.pinnedTargets],
@@ -1223,16 +1377,36 @@ export class AppCutoverBarrier {
 
   /**
    * Verifies whether the attested host is clear to stop and activate L18.
-   * Keeps the admission and edit fences continuously held.
+   * Renews the active lease while keeping admission and edit fences held.
    */
-  verify(tabs) {
+  verify(tabs, { operationId = null, operation_id = null, leaseTtlMs = null, lease_ttl_ms = null } = {}) {
+    this.enforceLeaseExpiry(tabs);
     if (!this.active) {
       return {
         ready: false,
         admissionClosed: this.admissionClosed,
-        blockers: [{ kind: "cutover_not_started", message: "Cutover barrier has not been started" }],
+        blockers: [{ kind: "cutover_not_started", message: "Cutover barrier has not been started or its lease expired" }],
       };
     }
+    const opId = typeof (operationId ?? operation_id) === "string" && (operationId ?? operation_id).trim()
+      ? (operationId ?? operation_id).trim()
+      : null;
+    if (opId && this.active.operationId && opId !== this.active.operationId) {
+      return {
+        ready: false,
+        cutoverId: this.active.id,
+        operationId: this.active.operationId,
+        admissionClosed: this.admissionClosed,
+        blockers: [{
+          kind: "cutover_operation_mismatch",
+          message: `Cutover operation mismatch (expected ${this.active.operationId}, got ${opId})`,
+        }],
+      };
+    }
+    const rawTtl = Number(leaseTtlMs ?? lease_ttl_ms ?? this.leaseTtlMs);
+    const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.min(rawTtl, DEFAULT_LEASE_TTL_MS) : this.leaseTtlMs;
+    this.active.leaseExpiresAt = Date.now() + ttlMs;
+    this.armLeaseTimer(tabs, this.active);
     const blockers = [];
     if (this.active.unreadableProfileError) {
       blockers.push({
@@ -1308,19 +1482,23 @@ export class AppCutoverBarrier {
   }
 
   /**
-   * Aborts an active cutover barrier and reopens admission & page edit fences.
+   * Aborts an active cutover barrier, records the operationId so any late Begin
+   * for the same operation is rejected, and reopens admission & page edit fences.
    */
-  async abort(tabs) {
+  async abort(tabs, { operationId = null, operation_id = null } = {}) {
     const previous = this.active;
+    const opId = typeof (operationId ?? operation_id) === "string" && (operationId ?? operation_id).trim()
+      ? (operationId ?? operation_id).trim()
+      : previous?.operationId ?? null;
+    if (opId) this.recordAbortedOperation(opId);
+    this.clearLeaseTimer();
     this.admissionClosed = false;
     this.active = null;
-    if (previous) {
-      for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
-        if (!this.outgoingFences.has(app.targetId)) {
-          await this.setPageFence(tabs, sessionId, false, "abort").catch(() => {});
-        }
+    for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
+      if (!this.outgoingFences.has(app.targetId)) {
+        await this.setPageFence(tabs, sessionId, false, "abort").catch(() => {});
       }
     }
-    return { aborted: true, admissionClosed: this.admissionClosed };
+    return { aborted: true, operationId: opId, admissionClosed: this.admissionClosed };
   }
 }

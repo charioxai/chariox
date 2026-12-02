@@ -1777,10 +1777,10 @@ export class KernelBrowserHost {
           return { id: request.id, ok: true, result: await this.coldCutover.resolveItem(request.params ?? {}, emptyTabs) };
         }
         if (request.method === "browser.app.cutover.verify") {
-          return { id: request.id, ok: true, result: this.coldCutover.verify(emptyTabs) };
+          return { id: request.id, ok: true, result: this.coldCutover.verify(emptyTabs, request.params ?? {}) };
         }
         if (request.method === "browser.app.cutover.abort") {
-          return { id: request.id, ok: true, result: await this.coldCutover.abort(emptyTabs) };
+          return { id: request.id, ok: true, result: await this.coldCutover.abort(emptyTabs, request.params ?? {}) };
         }
       }
       if (request.method.startsWith("browser.app.")) {

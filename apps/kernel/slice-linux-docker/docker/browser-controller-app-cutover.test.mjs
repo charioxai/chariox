@@ -14,6 +14,7 @@ import {
 } from "./browser-controller-app-cutover.mjs";
 import { resolveColdProfileDir } from "./linux-browser-user.mjs";
 import { KernelBrowserHost } from "./kernel-browser-host.mjs";
+import { handleBrowserControllerRequest } from "./browser-controller.mjs";
 
 const asset = (path, body, content_type = "text/html") => ({
   path,
@@ -106,7 +107,7 @@ function buildLevelDbTable(entries) {
   return Buffer.concat([dataSection, idxSection, footer]);
 }
 
-/** Encodes a real Chromium IndexedDB ObjectStoreDataKey string key (KeyPrefix + 0x02 + varint + UTF-16BE). */
+/** Encodes a real Chromium IndexedDB ObjectStoreDataKey string key (KeyPrefix + 0x01 + varint + UTF-16BE). */
 function encodeChromiumIdbStringKey(str, dbId = 1, osId = 1) {
   const utf16be = Buffer.alloc(str.length * 2);
   for (let i = 0; i < str.length; i++) {
@@ -115,15 +116,18 @@ function encodeChromiumIdbStringKey(str, dbId = 1, osId = 1) {
     utf16be[i * 2 + 1] = code & 0xff;
   }
   return Buffer.concat([
-    Buffer.from([0x00, dbId, osId, 1, 0x02]),
+    Buffer.from([0x00, dbId, osId, 1, 0x01]),
     encodeVarint(str.length),
     utf16be,
   ]);
 }
 
-/** Encodes a plain JS string-valued object using Blink + V8 ValueSerializer wire format. */
-function encodeBlinkSerializedObject(obj, version = 1) {
-  const parts = [encodeVarint(version), Buffer.from([0xff, 20, 0xff, 15, 0x6f])];
+/** Encodes a plain JS string-valued object using current Chromium Blink (0xFF 0x15 + 0xFE trailer) + V8 ValueSerializer wire format. */
+function encodeBlinkSerializedObject(obj, version = 2) {
+  const parts = [
+    encodeVarint(version),
+    Buffer.from([0xff, 0x15, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0x10, 0x6f]),
+  ];
   const entries = Object.entries(obj);
   const encodeStr = (s) => {
     let ascii = true;
@@ -135,7 +139,8 @@ function encodeBlinkSerializedObject(obj, version = 1) {
       return Buffer.concat([Buffer.from([0x22]), encodeVarint(b.length), b]);
     }
     const b = Buffer.from(s, "utf16le");
-    return Buffer.concat([Buffer.from([0x63]), encodeVarint(b.length), b]);
+    // Include V8 0x00 kPadding alignment byte before TwoByteString ('c'), matching real Chromium output.
+    return Buffer.concat([Buffer.from([0x00, 0x63]), encodeVarint(b.length), b]);
   };
   for (const [k, v] of entries) {
     parts.push(encodeStr(k), encodeStr(String(v)));
@@ -143,6 +148,15 @@ function encodeBlinkSerializedObject(obj, version = 1) {
   parts.push(Buffer.from([0x7b]), encodeVarint(entries.length));
   return Buffer.concat(parts);
 }
+
+// Real LevelDB WAL (`000003.log`) captured verbatim from Google Chrome 158.0.8127.89
+// writing both a dirty draft (`chariox.form-draft.v1:/` -> `buy milk` + `café 日本語`)
+// and a cleared `{}` tombstone (`chariox.form-draft.v1:/cleared` -> `{}`) into
+// `Default/IndexedDB/https_app.todo.invalid_0.indexeddb.leveldb`.
+const REAL_CHROME_158_IDB_LOG = Buffer.from(
+  "f2882016170001010000000000000001000000010600000000320002080169683e5222000102000000000000000200000001050000000000010501050000000002051500000010126c0a0c8c0001040000000000000004000000010500000000010101016100000000c91a00680074007400700073005f006100700070002e0074006f0064006f002e0069006e00760061006c00690064005f0030004000311300630068006100720069006f0078002d0066006f0072006d002d006400720061006600740073010101050001000004010001050001000005010231fdcac3570001080000000000000003000000010500010000040101010700000000320100190a1712150a1363686172696f782d666f726d2d647261667473011000000000320200007fffffffffffffff0c0a0a0a050001000004120100d5a62a8ccf01010b00000000000000150000000105000100000301010107000100003201000c00640072006100660074007301070001000032010103000000010700010000320102010001070001000032010301000107000100003201040101010700010000320105011e01070001000032010601000107000100003201070101011200010000c806006400720061006600740073010101070000000032010000011000000000320200007ffffffffffffffe0912070a050001000003011000000000320200007ffffffffffffffd0b12090a0700010000320100011000000000320200007ffffffffffffffc0b12090a0700010000320101011000000000320200007ffffffffffffffb0b12090a0700010000320102011000000000320200007ffffffffffffffa0b12090a0700010000320103011000000000320200007ffffffffffffff90b12090a0700010000320104011000000000320200007ffffffffffffff80b12090a0700010000320105011000000000320200007ffffffffffffff70b12090a0700010000320106011000000000320200007ffffffffffffff60b12090a0700010000320107011000000000320200007ffffffffffffff51612140a1200010000c806006400720061006600740073aecb8709db000120000000000000000c000000001000000000320200007ffffffffffffff5001000000000320200007ffffffffffffff6001000000000320200007ffffffffffffff7001000000000320200007ffffffffffffff8001000000000320200007ffffffffffffff9001000000000320200007ffffffffffffffa001000000000320200007ffffffffffffffb001000000000320200007ffffffffffffffc001000000000320200007ffffffffffffffd001000000000320200007ffffffffffffffe001000000000320200007fffffffffffffff000700000000320100d03a2a1d5e01012c00000000000000050000000107000100003201040102013400010101011700630068006100720069006f0078002e0066006f0072006d002d00640072006100660074002e00760031003a002f6902ff15fe000000000000000000000000ff106f22185b22666f726d222c22494e505554222c227469746c65225d2208627579206d696c6b221b5b22666f726d222c225445585441524541222c226e6f746573225d006310630061006600e9002000e5652c679e8a7b02010700000000320101310a1712150a1363686172696f782d666f726d2d6472616674730a16080112120a1000000000000000010000000000000001011000000000320201007fffffffffffffff0e0a0c0a0700010000320104120101011000000000320201007ffffffffffffffe3812360a3400010101011700630068006100720069006f0078002e0066006f0072006d002d00640072006100660074002e00760031003a002f431e54cc8f0001310000000000000002000000013400010102011700630068006100720069006f0078002e0066006f0072006d002d00640072006100660074002e00760031003a002f0102011000000000320201007ffffffffffffffd3812360a3400010102011700630068006100720069006f0078002e0066006f0072006d002d00640072006100660074002e00760031003a002f20e057eeeb00013300000000000000040000000107000100003201040103014200010101011e00630068006100720069006f0078002e0066006f0072006d002d00640072006100660074002e00760031003a002f0063006c006500610072006500641503ff15fe000000000000000000000000ff106f7b00011000000000320201007ffffffffffffffc0e0a0c0a0700010000320104120102011000000000320201007ffffffffffffffb4612440a4200010101011e00630068006100720069006f0078002e0066006f0072006d002d00640072006100660074002e00760031003a002f0063006c0065006100720065006469b758f0b50001370000000000000003000000014200010102011e00630068006100720069006f0078002e0066006f0072006d002d00640072006100660074002e00760031003a002f0063006c00650061007200650064010301070000000032010100011000000000320201007ffffffffffffffa4612440a4200010102011e00630068006100720069006f0078002e0066006f0072006d002d00640072006100660074002e00760031003a002f0063006c00650061007200650064430908e18100013a0000000000000007000000001000000000320201007ffffffffffffffa001000000000320201007ffffffffffffffb001000000000320201007ffffffffffffffc001000000000320201007ffffffffffffffd001000000000320201007ffffffffffffffe001000000000320201007fffffffffffffff000700000000320101",
+  "hex",
+);
 
 /** Minimal synchronous-like IndexedDB double for testing browser-app-drafts.mjs inside vm. */
 function makeFakeIndexedDb({ failCommit = false, failOpen = false, initial = null } = {}) {
@@ -570,6 +584,51 @@ test("BRIDGE_SOURCE __charioxCutoverProtectOutgoing blocks pointer/control edits
   assert.equal(idbFailed.ok, false);
   assert.equal(idbFailed.hookInstalled, true);
   assert.equal(idbFailed.code, "form_draft_commit_failed");
+
+  // Scenario D: Form capture overflow (e.g. >16,384 chars or >65,536 aggregate) MUST fail closed
+  // with form_draft_overflow and MUST preserve the prior stored draft (never write `{}` tombstone!).
+  const priorKey = "chariox.form-draft.v1:/";
+  const priorStored = { '["sheet-form","INPUT","title"]': "prior-good-draft" };
+  const overflowIdb = makeFakeIndexedDb({ initial: { [priorKey]: priorStored } });
+  const bigFieldAttrs1 = new Map();
+  const bigField1 = {
+    tagName: "TEXTAREA",
+    id: "big1",
+    name: "big1",
+    form: mockForm,
+    disabled: false,
+    readOnly: false,
+    defaultValue: "",
+    value: "A".repeat(16_385),
+    closest: () => null,
+    getAttribute: (k) => bigFieldAttrs1.get(k) ?? null,
+    setAttribute: (k, v) => bigFieldAttrs1.set(k, v),
+    removeAttribute: (k) => bigFieldAttrs1.delete(k),
+    hasAttribute: (k) => bigFieldAttrs1.has(k),
+  };
+  const overflowDoc = makeMockDoc([bigField1]);
+  const overflowCtx = vm.createContext({
+    document: overflowDoc,
+    location: { pathname: "/" },
+    indexedDB: overflowIdb.indexedDB,
+    MutationObserver: class { observe() {} },
+    setTimeout,
+    clearTimeout,
+    localStorage: { length: 0, key: () => null, getItem: () => null },
+    addEventListener() {},
+    crypto: globalThis.crypto,
+    __charioxAppCall() {},
+  });
+  vm.runInContext(bridgeSource, overflowCtx);
+  const overflowed = await overflowCtx.__charioxCutoverProtectOutgoing("cutover", 1000);
+  assert.equal(overflowed.ok, false);
+  assert.equal(overflowed.hookInstalled, true);
+  assert.equal(overflowed.code, "form_draft_overflow");
+  assert.deepEqual(
+    overflowIdb.store.get(priorKey),
+    priorStored,
+    "overflow MUST preserve prior stored draft rather than overwriting it with an empty tombstone",
+  );
 });
 
 test("changed-assets open() and reload() refuse navigation when recoveryDir is missing, and release fence + restore state on Page.navigate errorText or reload commit timeout", async (t) => {
@@ -662,6 +721,31 @@ test("changed-assets open() and reload() refuse navigation when recoveryDir is m
   );
   assert.equal(tabsTimeout.apps.get(timeoutSession).entry, "index.html", "entry restored when reload fails to commit");
   assert.equal(timeoutFixture.pageState.get(timeoutSession).fenced, false, "edit fence released when reload commit times out");
+
+  // 5. Target.detachedFromTarget arriving AFTER Page.reload is acknowledged MUST immediately reject
+  //    the pending navigation commit waiter (never hang until timeout!).
+  let detachOnReload = false;
+  const detachFixture = fakeCutoverBrowser({
+    suppressAutoNavigated: true,
+    async onSend({ method, sessionId, connection }) {
+      if (method === "Page.reload" && detachOnReload) {
+        setTimeout(() => {
+          void connection.emit({ method: "Target.detachedFromTarget", params: { sessionId } });
+        }, 5);
+        return {};
+      }
+      return undefined;
+    },
+  });
+  const tabsDetach = new AppTabs(detachFixture.browser, { cutover: { recoveryDir }, navigationCommitTimeoutMs: 5_000 });
+  const openedDetach = await tabsDetach.open({ origin_label: "univer", installation_id: "univer", assets: [asset("index.html", "<p>v1</p>")] });
+  detachOnReload = true;
+  const startedAt = Date.now();
+  await assert.rejects(
+    tabsDetach.reload({ target_id: openedDetach.target_id, entry: "v2.html", assets: [asset("v2.html", "<p>v2</p>")] }),
+    /closed before navigation committed/i,
+  );
+  assert.ok(Date.now() - startedAt < 1_000, "detach after CDP acknowledgement must reject immediately instead of hanging");
 });
 
 test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & Snappy .ldb) and IndexedDB form drafts without opening any App view, and holds on corrupt stores", async (t) => {
@@ -690,22 +774,22 @@ test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & S
     { key: deletedKey, type: 0 }, // delete overrides sequence 2
   ], 4));
 
-  // Build real Chromium IndexedDB LevelDB (`Default/IndexedDB/https_app.todo.invalid_0.indexeddb.leveldb`)
-  // using Chromium ObjectStoreDataKey (KeyPrefix + 0x02 + varint + UTF-16BE) and Blink/V8 structured-clone values:
-  // - real dirty form draft `chariox.form-draft.v1:/` -> `{ '["form","INPUT","title"]': "buy milk" }`
-  // - real cleared empty tombstone `{}` (`'o'` `'{'` `0x00`) that MUST be ignored as clean.
+  // Replay REAL Chromium 158 IndexedDB LevelDB (`000003.log` captured directly from Google Chrome 158.0.8127.89)
+  // containing Blink 0xFF 0x15 + 0xFE trailer-offset header + V8 0xFF 0x10 + 0x00 alignment padding before TwoByteString,
+  // with BOTH a dirty form draft (`chariox.form-draft.v1:/`) AND a real cleared `{}` tombstone (`chariox.form-draft.v1:/cleared`).
   const draftKey = encodeChromiumIdbStringKey("chariox.form-draft.v1:/");
   assert.equal(decodeChromiumIdbStringKey(draftKey), "chariox.form-draft.v1:/");
-  const dirtyVal = encodeBlinkSerializedObject({ '["form","INPUT","title"]': "buy milk" });
-  assert.deepEqual(decodeBlinkSerializedValue(dirtyVal), { '["form","INPUT","title"]': "buy milk" });
+  const dirtyVal = encodeBlinkSerializedObject({ '["form","INPUT","title"]': "buy milk", '["form","TEXTAREA","notes"]': "café 日本語" });
+  assert.deepEqual(decodeBlinkSerializedValue(dirtyVal), {
+    '["form","INPUT","title"]': "buy milk",
+    '["form","TEXTAREA","notes"]': "café 日本語",
+  });
   const emptyTombstoneVal = encodeBlinkSerializedObject({});
   assert.deepEqual(decodeBlinkSerializedValue(emptyTombstoneVal), {});
 
   const idbTodoDir = join(profileDir, "Default", "IndexedDB", "https_app.todo.invalid_0.indexeddb.leveldb");
   await mkdir(idbTodoDir, { recursive: true });
-  await writeFile(join(idbTodoDir, "000003.log"), buildLevelDbLog([
-    { key: draftKey, value: dirtyVal },
-  ], 1));
+  await writeFile(join(idbTodoDir, "000003.log"), REAL_CHROME_158_IDB_LOG);
 
   const idbEmptyDir = join(profileDir, "Default", "IndexedDB", "https_app.clean.invalid_0.indexeddb.leveldb");
   await mkdir(idbEmptyDir, { recursive: true });
@@ -714,7 +798,7 @@ test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & S
   ], 1));
 
   const found = await readProfileDraftsFromDisk(profileDir);
-  assert.equal(found.length, 2, "must detect both Univer LocalStorage and Todo IndexedDB drafts while ignoring websites, deleted keys, and empty tombstones");
+  assert.equal(found.length, 2, "must detect both Univer LocalStorage and real Chrome 158 Todo IndexedDB drafts while ignoring websites, deleted keys, and empty tombstones");
   const univerDraft = found.find((d) => d.origin === "https://app.univer.invalid");
   const todoDraft = found.find((d) => d.origin === "https://app.todo.invalid");
   assert.ok(univerDraft);
@@ -722,7 +806,11 @@ test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & S
   assert.match(univerDraft.payloadBytes.toString("utf8"), /closed-tab-edit/);
   assert.doesNotMatch(univerDraft.payloadBytes.toString("utf8"), /deleted\.key/);
   assert.ok(todoDraft);
-  assert.match(todoDraft.payloadBytes.toString("utf8"), /buy milk/);
+  const todoPayload = JSON.parse(todoDraft.payloadBytes.toString("utf8"));
+  assert.equal(todoPayload.records.length, 1, "cleared Chrome 158 tombstone record must be skipped while keeping the dirty draft");
+  assert.equal(todoPayload.records[0].key, "chariox.form-draft.v1:/");
+  assert.equal(todoPayload.records[0].fields['["form","INPUT","title"]'], "buy milk");
+  assert.equal(todoPayload.records[0].fields['["form","TEXTAREA","notes"]'], "café 日本語");
 
   // Corrupt Blink/V8 IndexedDB value MUST fail closed (never silently skipped!).
   const corruptIdbProfile = join(dir, "corrupt-idb-profile");
@@ -854,4 +942,93 @@ test("cold KernelBrowserHost resolves root-managed Linux profile dir without lau
   const verifiedReply = await host.handle({ id: "5", method: "browser.app.cutover.verify", params: {} });
   assert.equal(verifiedReply.ok, true);
   assert.equal(verifiedReply.result.ready, true);
+});
+
+test("abandoned cutover Begin expires controller admission and page fences automatically and rejects late Begin after Abort", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-lease-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recoveryDir = join(dir, "recovery");
+  const { browser, pageState } = fakeCutoverBrowser();
+  const tabs = new AppTabs(browser, { cutover: { recoveryDir } });
+
+  await tabs.open({ origin_label: "univer", installation_id: "univer", assets: [asset("index.html", "<p>live</p>")] });
+  const liveSession = [...tabs.apps.keys()][0];
+  pageState.set(liveSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "sheet-live", baseRevision: "1", payload: { cells: { A1: "edit" } } },
+  });
+
+  // 1. Abandoned Begin with short leaseTtlMs fences live page and closes admission, then expires automatically.
+  const started = await tabs.beginCutover({ operationId: "op-abandoned", leaseTtlMs: 35 });
+  assert.equal(started.status, "holding");
+  assert.equal(started.operationId, "op-abandoned");
+  assert.equal(pageState.get(liveSession).fenced, true, "live page must be fenced during active lease");
+  await assert.rejects(
+    tabs.open({ origin_label: "other", installation_id: "other", assets: [asset("index.html", "x")] }),
+    /admission is closed/i,
+  );
+
+  // Wait past leaseTtlMs without calling Abort or Verify (simulating Setup disappearing).
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(pageState.get(liveSession).fenced, false, "page edit fence must release automatically on lease expiry");
+  assert.equal(tabs.verifyCutover({ operationId: "op-abandoned" }).ready, false);
+  assert.equal(tabs.verifyCutover({ operationId: "op-abandoned" }).blockers[0].kind, "cutover_not_started");
+  // New App Tab admission is open again.
+  const reopened = await tabs.open({ origin_label: "other", installation_id: "other", assets: [asset("index.html", "x")] });
+  assert.ok(reopened.target_id);
+
+  // 2. Abort records operationId so a late/reordered Begin for the same operation is rejected without fencing.
+  await tabs.abortCutover({ operationId: "op-late-race" });
+  await assert.rejects(
+    tabs.beginCutover({ operationId: "op-late-race", leaseTtlMs: 5_000 }),
+    /already aborted/i,
+  );
+  assert.equal(pageState.get(liveSession).fenced, false, "rejected late Begin must leave page unfenced");
+  assert.equal(tabs.cutover.admissionClosed, false, "rejected late Begin must leave admission open");
+
+  // 3. Room worker RPC path (handleBrowserControllerRequest): abandoned Begin with snake_case
+  //    operation_id/lease_ttl_ms expires its lease and rejects late Begin after Abort.
+  const roomFixture = fakeCutoverBrowser();
+  roomFixture.browser.appTabs = new AppTabs(roomFixture.browser, { cutover: { recoveryDir } });
+  await roomFixture.browser.appTabs.open({
+    origin_label: "room-app",
+    installation_id: "room-app",
+    assets: [asset("index.html", "<p>room</p>")],
+  });
+  const roomSession = [...roomFixture.browser.appTabs.apps.keys()][0];
+  roomFixture.pageState.set(roomSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "room-doc", baseRevision: "2", payload: { text: "unsaved" } },
+  });
+
+  const roomBegin = await handleBrowserControllerRequest(
+    { id: 1, method: "browser.app.cutover.begin", params: { operation_id: "room-op-1", lease_ttl_ms: 35 } },
+    { browser: roomFixture.browser },
+  );
+  assert.equal(roomBegin.ok, true);
+  assert.equal(roomBegin.result.status, "holding");
+  assert.equal(roomFixture.pageState.get(roomSession).fenced, true);
+
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(roomFixture.pageState.get(roomSession).fenced, false, "Room worker page fence must release on lease expiry");
+  const roomVerifyExpired = await handleBrowserControllerRequest(
+    { id: 2, method: "browser.app.cutover.verify", params: { operation_id: "room-op-1", lease_ttl_ms: 35 } },
+    { browser: roomFixture.browser },
+  );
+  assert.equal(roomVerifyExpired.ok, true);
+  assert.equal(roomVerifyExpired.result.ready, false);
+  assert.equal(roomVerifyExpired.result.blockers[0].kind, "cutover_not_started");
+
+  const roomAbort = await handleBrowserControllerRequest(
+    { id: 3, method: "browser.app.cutover.abort", params: { operation_id: "room-op-late" } },
+    { browser: roomFixture.browser },
+  );
+  assert.equal(roomAbort.ok, true);
+  const roomLateBegin = await handleBrowserControllerRequest(
+    { id: 4, method: "browser.app.cutover.begin", params: { operation_id: "room-op-late", lease_ttl_ms: 5_000 } },
+    { browser: roomFixture.browser },
+  );
+  assert.equal(roomLateBegin.ok, false);
+  assert.equal(roomLateBegin.error.code, "app_cutover_aborted");
+  assert.equal(roomFixture.pageState.get(roomSession).fenced, false);
 });

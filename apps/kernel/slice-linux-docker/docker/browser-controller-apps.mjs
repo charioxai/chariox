@@ -191,7 +191,7 @@ const BRIDGE_SOURCE = `(() => {
         return {
           ok: false,
           hookInstalled: true,
-          code: "form_draft_commit_failed",
+          code: error?.code || "form_draft_commit_failed",
           message: String(error?.message ?? error ?? "Strict form draft commit failed"),
         };
       }
@@ -489,15 +489,13 @@ export class AppTabs {
   cancelNavigationCommitWaiter(sessionId, error = null) {
     const existing = this.pendingNavigationCommits.get(sessionId);
     if (!existing) return;
+    if (error) {
+      existing.reject(error);
+      return;
+    }
     clearTimeout(existing.timer);
     this.pendingNavigationCommits.delete(sessionId);
-    if (!existing.settled) {
-      existing.settled = true;
-      if (error) {
-        existing.promise.catch(() => {});
-        existing.reject(error);
-      }
-    }
+    existing.settled = true;
   }
 
   async beginCutover(params = {}) {
@@ -508,12 +506,12 @@ export class AppTabs {
     return this.cutover.resolveItem(params, this);
   }
 
-  verifyCutover() {
-    return this.cutover.verify(this);
+  verifyCutover(params = {}) {
+    return this.cutover.verify(this, params);
   }
 
-  async abortCutover() {
-    return this.cutover.abort(this);
+  async abortCutover(params = {}) {
+    return this.cutover.abort(this, params);
   }
 
   noteActivity(targetId) {

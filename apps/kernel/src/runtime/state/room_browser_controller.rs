@@ -359,9 +359,15 @@ impl KernelRuntimeState {
             } => Some("App view agent actions"),
             Command::AppView {
                 request:
-                    crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverBegin
-                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverVerify
-                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverAbort
+                    crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverBegin {
+                        ..
+                    }
+                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverVerify {
+                        ..
+                    }
+                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverAbort {
+                        ..
+                    }
                     | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverResolve {
                         ..
                     },

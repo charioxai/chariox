@@ -75,9 +75,18 @@ pub(crate) enum BrowserAppViewRequest {
         deadline_ms: u64,
     },
     /// L17 predecessor App Tab cutover barrier control.
-    CutoverBegin,
-    CutoverVerify,
-    CutoverAbort,
+    CutoverBegin {
+        operation_id: String,
+        lease_ttl_ms: u64,
+    },
+    CutoverVerify {
+        operation_id: String,
+        lease_ttl_ms: u64,
+    },
+    CutoverAbort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
+    },
     CutoverResolve {
         resolution: Value,
     },
@@ -143,9 +152,9 @@ impl BrowserAppViewRequest {
             Self::Layout { .. } => "browser.app.layout",
             Self::Respond { .. } => "browser.app.respond",
             Self::Agent { .. } => "browser.app.agent",
-            Self::CutoverBegin => "browser.app.cutover.begin",
-            Self::CutoverVerify => "browser.app.cutover.verify",
-            Self::CutoverAbort => "browser.app.cutover.abort",
+            Self::CutoverBegin { .. } => "browser.app.cutover.begin",
+            Self::CutoverVerify { .. } => "browser.app.cutover.verify",
+            Self::CutoverAbort { .. } => "browser.app.cutover.abort",
             Self::CutoverResolve { .. } => "browser.app.cutover.resolve",
         }
     }

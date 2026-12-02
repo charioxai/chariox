@@ -22,22 +22,26 @@ impl KernelRuntimeState {
     }
 
     pub(crate) fn is_app_tab_cutover_active(&self) -> bool {
+        self.active_app_tab_cutover_operation_id().is_some()
+    }
+
+    fn active_app_tab_cutover_operation_id(&self) -> Option<String> {
         let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
-            return false;
+            return None;
         };
-        match *guard {
-            Some(expires_at) if Instant::now() < expires_at => true,
+        match guard.as_ref() {
+            Some((op_id, expires_at)) if Instant::now() < *expires_at => Some(op_id.clone()),
             Some(_) => {
                 *guard = None;
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 
-    fn set_app_tab_cutover_lease(&self, expires_at: Option<Instant>) {
+    fn set_app_tab_cutover_lease(&self, lease: Option<(String, Instant)>) {
         if let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() {
-            *guard = expires_at;
+            *guard = lease;
         }
     }
 
@@ -47,13 +51,24 @@ impl KernelRuntimeState {
         resolution: Option<Value>,
         authenticated_owner: String,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let request = match action {
+        let lease_ttl_ms = APP_TAB_CUTOVER_LEASE_TTL.as_millis() as u64;
+        let (request, operation_id) = match action {
             AppTabCutoverBarrierAction::Begin => {
-                self.set_app_tab_cutover_lease(Some(Instant::now() + APP_TAB_CUTOVER_LEASE_TTL));
-                BrowserAppViewRequest::CutoverBegin
+                let op_id = format!("cutover-op-{:016x}", rand::random::<u64>());
+                self.set_app_tab_cutover_lease(Some((
+                    op_id.clone(),
+                    Instant::now() + APP_TAB_CUTOVER_LEASE_TTL,
+                )));
+                (
+                    BrowserAppViewRequest::CutoverBegin {
+                        operation_id: op_id.clone(),
+                        lease_ttl_ms,
+                    },
+                    Some(op_id),
+                )
             }
             AppTabCutoverBarrierAction::Verify => {
-                if !self.is_app_tab_cutover_active() {
+                let Some(op_id) = self.active_app_tab_cutover_operation_id() else {
                     return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
                         ready: false,
                         blockers: vec![json!({
@@ -66,11 +81,33 @@ impl KernelRuntimeState {
                             "hosts": [],
                         }),
                     });
-                }
-                self.set_app_tab_cutover_lease(Some(Instant::now() + APP_TAB_CUTOVER_LEASE_TTL));
-                BrowserAppViewRequest::CutoverVerify
+                };
+                self.set_app_tab_cutover_lease(Some((
+                    op_id.clone(),
+                    Instant::now() + APP_TAB_CUTOVER_LEASE_TTL,
+                )));
+                (
+                    BrowserAppViewRequest::CutoverVerify {
+                        operation_id: op_id.clone(),
+                        lease_ttl_ms,
+                    },
+                    Some(op_id),
+                )
             }
-            AppTabCutoverBarrierAction::Abort => BrowserAppViewRequest::CutoverAbort,
+            AppTabCutoverBarrierAction::Abort => {
+                let op_id = self
+                    .owned
+                    .app_tab_cutover_lease
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|(id, _)| id.clone()));
+                (
+                    BrowserAppViewRequest::CutoverAbort {
+                        operation_id: op_id.clone(),
+                    },
+                    op_id,
+                )
+            }
             AppTabCutoverBarrierAction::Resolve => {
                 let mut map = match resolution {
                     Some(Value::Object(map)) => map,
@@ -90,9 +127,12 @@ impl KernelRuntimeState {
                     "_authenticatedOwner".into(),
                     Value::String(authenticated_owner),
                 );
-                BrowserAppViewRequest::CutoverResolve {
-                    resolution: Value::Object(map),
-                }
+                (
+                    BrowserAppViewRequest::CutoverResolve {
+                        resolution: Value::Object(map),
+                    },
+                    self.active_app_tab_cutover_operation_id(),
+                )
             }
         };
 
@@ -265,6 +305,7 @@ impl KernelRuntimeState {
             blockers,
             state: json!({
                 "action": action_label,
+                "operationId": operation_id,
                 "admissionClosed": self.is_app_tab_cutover_active(),
                 "hosts": hosts,
             }),
@@ -405,11 +446,31 @@ mod tests {
         // Expiring the Begin lease automatically reopens admission and makes Verify fail closed.
         router
             .runtime_state_for_tests()
-            .set_app_tab_cutover_lease(Some(Instant::now() - Duration::from_secs(1)));
+            .set_app_tab_cutover_lease(Some((
+                "cutover-op-expired".into(),
+                Instant::now() - Duration::from_secs(1),
+            )));
         assert!(
             !router.runtime_state_for_tests().is_app_tab_cutover_active(),
             "expired cutover lease must automatically reopen admission"
         );
+        // Verify Room worker wire serialization carries operation_id and lease_ttl_ms for Begin/Verify/Abort.
+        let begin_wire = RoomBrowserControllerCommand::AppView {
+            request: BrowserAppViewRequest::CutoverBegin {
+                operation_id: "cutover-op-room-1".into(),
+                lease_ttl_ms: 300_000,
+            },
+        };
+        let encoded = serde_json::to_vec(&begin_wire).unwrap();
+        let decoded: RoomBrowserControllerCommand = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, begin_wire);
+        if let RoomBrowserControllerCommand::AppView { request } = decoded {
+            assert_eq!(request.method(), "browser.app.cutover.begin");
+            assert_eq!(request.params()["operation_id"], json!("cutover-op-room-1"));
+            assert_eq!(request.params()["lease_ttl_ms"], json!(300_000));
+        } else {
+            panic!("expected AppView command");
+        }
         let mut host_verify_expired =
             KernelCommand::from_local_request("cutover-host-verify-exp", None, None, &verify_req);
         host_verify_expired.caller = host_verify_expired

@@ -28,13 +28,25 @@ export function installAppDrafts() {
         && field.value === defaultValue(field)) field.value = value;
     }
   };
-  const snapshot = () => {
+  const snapshotDetailed = () => {
     const next = {};
     for (const field of fields()) {
       // Emptied fields are kept: an empty value differs from a nonempty default.
-      if (typeof field.value === 'string' && field.value !== defaultValue(field) && field.value.length <= 16384) next[identity(field)] = field.value;
+      if (typeof field.value === 'string' && field.value !== defaultValue(field)) {
+        if (field.value.length > 16384) {
+          return { overflow: true, reason: 'field_limit_exceeded', fields: null };
+        }
+        next[identity(field)] = field.value;
+      }
     }
-    return JSON.stringify(next).length <= 65536 ? next : {};
+    if (JSON.stringify(next).length > 65536) {
+      return { overflow: true, reason: 'aggregate_limit_exceeded', fields: null };
+    }
+    return { overflow: false, reason: null, fields: next };
+  };
+  const snapshot = () => {
+    const result = snapshotDetailed();
+    return result.overflow ? {} : result.fields;
   };
   // A failed open is not cached: the next edit reopens, so unavailable storage never freezes the App.
   let database;
@@ -104,17 +116,28 @@ export function installAppDrafts() {
     else await pending;
     restore(); return true;
   } });
-  // Strict cutover capture: commits the live in-memory form snapshot durably and
+  // Strict cutover capture: serializes with the existing form-write queue, refuses
+  // overflow instead of writing an empty tombstone over prior stored drafts, and
   // propagates any IndexedDB failure so navigation/reload holds closed instead of dropping edits.
   Object.defineProperty(globalThis, '__charioxAppDraftCaptureStrict', { value: async () => {
     await ready;
-    if (!loaded) await read();
-    const current = snapshot();
-    await commit(current);
-    saved = current;
-    latest = null;
-    setUnsaved(false);
-    return { key, fields: current, dirty: Object.keys(current).length > 0 };
+    const run = pending.catch(() => {}).then(async () => {
+      if (!loaded) await read();
+      const result = snapshotDetailed();
+      if (result.overflow) {
+        throw Object.assign(
+          new Error(`Form draft exceeds cutover capture limits (${result.reason}); prior stored draft preserved`),
+          { code: 'form_draft_overflow' },
+        );
+      }
+      await commit(result.fields);
+      saved = result.fields;
+      latest = null;
+      setUnsaved(false);
+      return { key, fields: result.fields, dirty: Object.keys(result.fields).length > 0 };
+    });
+    pending = run.catch(() => {});
+    return await run;
   } });
   for (const event of ['input', 'change']) document.addEventListener(event, e => { if (eligible(e.target)) { edited.add(e.target); save(); } }, true);
   // reset fires before the browser applies default values, including App-driven resets.
