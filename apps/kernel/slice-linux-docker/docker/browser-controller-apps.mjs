@@ -884,7 +884,7 @@ export class AppTabs {
       app.stagedFileWrites?.clear();
       app.agentRunning = null;
       app.invocation = null;
-      this.cutover.onFrameNavigated(app.targetId);
+      this.cutover.onFrameNavigated(app.targetId, app.document);
     } else if (message.method === "Fetch.requestPaused") {
       await this.fulfill(connection, message.sessionId, app, message.params);
     } else if (message.method === "Runtime.bindingCalled" && message.params?.name === BINDING) {
@@ -1179,6 +1179,8 @@ export class AppTabs {
         && typeof explicit.sha256 === "string") {
         this.cutover.recordSaveReceipt({
           targetId: app.targetId,
+          origin: app.origin,
+          installation: app.installation,
           receiptId: explicit.saveReceiptId,
           revision: explicit.savedRevision,
           sha256: explicit.sha256,
@@ -1209,6 +1211,8 @@ export class AppTabs {
           }
           cutoverSaveReceipt = this.cutover.recordCommittedSave({
             targetId: app.targetId,
+            origin: app.origin,
+            installation: app.installation,
             callId: params.call_id,
             method: pendingSave.method,
             params: pendingSave.params,

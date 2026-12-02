@@ -1502,3 +1502,174 @@ test("expired lease cleanup with delayed unfence on Tab 1 cannot unfreeze a repl
   assert.equal(pageState.get(sess1).fenced, true, "Tab 1 must remain fenced under replacement op-2");
   assert.equal(pageState.get(sess2).fenced, true, "Tab 2 must NEVER be unfenced by expired op-1 cleanup");
 });
+
+test("same-target reload invalidates clean cutover capture, delayed export resolution cannot clear a replacement capture, and ordinary Univer Save reconciles live + disk drafts on retry", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-r8-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recoveryDir = join(dir, "recovery");
+
+  // 1. Same-target reload of a clean fenced tab followed by a fresh edit MUST block verify with tab_navigated!
+  const { browser: bNav, connection: cNav, pageState: psNav } = fakeCutoverBrowser();
+  const tabsNav = new AppTabs(bNav, { cutover: { recoveryDir } });
+  const navOpen = await tabsNav.open({ origin_label: "clean-app", installation_id: "clean-app", assets: [asset("index.html", "<p>v1</p>")] });
+  const navSession = [...tabsNav.apps.keys()][0];
+  await cNav.emit({ method: "Page.frameNavigated", sessionId: navSession, params: { frame: { loaderId: "doc-1" } } });
+  psNav.set(navSession, { fenced: false, draft: { dirty: false } });
+
+  const cleanBegin = await tabsNav.beginCutover({ operationId: "op-clean" });
+  assert.equal(cleanBegin.status, "ready");
+  assert.equal(tabsNav.verifyCutover({ operationId: "op-clean" }).ready, true);
+
+  // Page/browser reloads the same target to a new document ("doc-2") with an unfenced bridge and a fresh edit!
+  await cNav.emit({ method: "Page.frameNavigated", sessionId: navSession, params: { frame: { loaderId: "doc-2" } } });
+  psNav.set(navSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "clean-app", baseRevision: "1", payload: { text: "fresh-edit-after-reload" } },
+  });
+  const afterReloadVerify = tabsNav.verifyCutover({ operationId: "op-clean" });
+  assert.equal(afterReloadVerify.ready, false, "verify must refuse stale clean inventory after same-target reload");
+  assert.ok(afterReloadVerify.blockers.some((b) => b.kind === "tab_navigated" && b.targetId === navOpen.target_id));
+
+  // Restarting Begin after Abort captures the fresh edit on doc-2 and holds cutover!
+  await tabsNav.abortCutover({ operationId: "op-clean" });
+  const freshBegin = await tabsNav.beginCutover({ operationId: "op-recapture" });
+  assert.equal(freshBegin.status, "holding");
+  assert.ok(freshBegin.blockers.some((b) => b.kind === "dirty_tab"));
+
+  // 2. Delayed export read crossing lease expiry and a new capture of the SAME target cannot approve the new capture!
+  const { browser: bExp, connection: cExp, pageState: psExp } = fakeCutoverBrowser();
+  const tabsExp = new AppTabs(bExp, { cutover: { recoveryDir } });
+  const expOpen = await tabsExp.open({ origin_label: "exp-race", installation_id: "exp-race", assets: [asset("index.html", "<p>e</p>")] });
+  const expSession = [...tabsExp.apps.keys()][0];
+  await cExp.emit({ method: "Page.frameNavigated", sessionId: expSession, params: { frame: { loaderId: "doc-exp-1" } } });
+  psExp.set(expSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "doc-1", baseRevision: "1", payload: { text: "OLD_DRAFT_V1" } },
+  });
+  const expBegin1 = await tabsExp.beginCutover({ operationId: "op-exp-1", leaseTtlMs: 25 });
+  const oldItem = expBegin1.liveTabs[0];
+
+  let releaseExportRead;
+  const exportReadStarted = new Promise((resolve) => {
+    tabsExp.pendingExportResolve = tabsExp.resolveCutoverItem({
+      itemId: oldItem.id,
+      kind: "exported",
+      exportPath: oldItem.copyPath,
+      sha256: oldItem.sha256,
+      readExportFile: async (path) => {
+        resolve();
+        await new Promise((r) => { releaseExportRead = r; });
+        return readFile(path);
+      },
+    });
+  });
+  await exportReadStarted;
+  // Wait for op-exp-1 lease to expire, owner edits to NEW_DRAFT_V2, and op-exp-2 captures the new bytes under same tab:<targetId>!
+  await new Promise((r) => setTimeout(r, 45));
+  psExp.set(expSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "doc-1", baseRevision: "1", payload: { text: "NEW_DRAFT_V2" } },
+  });
+  const expBegin2 = await tabsExp.beginCutover({ operationId: "op-exp-2", leaseTtlMs: 5_000 });
+  const newItem = expBegin2.liveTabs[0];
+  assert.equal(newItem.id, oldItem.id);
+  assert.notEqual(newItem.sha256, oldItem.sha256);
+
+  // Now let the delayed export read for OLD_DRAFT_V1 finish: it MUST NOT resolve NEW_DRAFT_V2 in op-exp-2!
+  releaseExportRead();
+  await tabsExp.pendingExportResolve;
+  const verifyOp2 = tabsExp.verifyCutover({ operationId: "op-exp-2" });
+  assert.equal(verifyOp2.ready, false, "delayed export approval from expired op-1 must NEVER clear new capture in op-2");
+  assert.ok(verifyOp2.blockers.some((b) => b.kind === "dirty_tab" && b.sha256 === newItem.sha256));
+
+  // 3. Normal Univer Save flow: Begin -> held Setup -> Abort -> ordinary Univer write_file + save_workbook
+  //    (leaving LocalStorage key in place on both live page and Chromium profile disk) -> retry Begin succeeds!
+  const profileDir = join(dir, "univer-profile");
+  const lsDir = join(profileDir, "Default", "Local Storage", "leveldb");
+  await mkdir(lsDir, { recursive: true });
+  const wb1 = {
+    id: "workbook",
+    name: "Workbook",
+    sheetOrder: ["sheet1"],
+    sheets: { sheet1: { id: "sheet1", name: "Sheet1", cellData: { 0: { 0: { v: "SAVED_BY_OWNER" } } } } },
+  };
+  const draftJson = JSON.stringify({ base: 2, workbook: wb1 });
+  const lsKey = Buffer.concat([Buffer.from("_https://app.univer-flow.invalid\0"), Buffer.from([1]), Buffer.from("chariox.univer.draft.v1")]);
+  const lsVal = Buffer.concat([Buffer.from([1]), Buffer.from(draftJson)]);
+  await writeFile(join(lsDir, "000001.log"), buildLevelDbLog([{ key: lsKey, value: lsVal }], 1));
+
+  const { browser: bU, connection: cU, pageState: psU } = fakeCutoverBrowser();
+  const tabsU = new AppTabs(bU, { cutover: { profileDir, recoveryDir } });
+  const uOpen = await tabsU.open({ origin_label: "univer-flow", installation_id: "univer-flow", assets: [asset("index.html", "<p>u</p>")] });
+  const uSession = [...tabsU.apps.keys()][0];
+  await cU.emit({ method: "Page.frameNavigated", sessionId: uSession, params: { frame: { loaderId: "doc-u1" } } });
+  psU.set(uSession, {
+    fenced: false,
+    draft: {
+      dirty: true,
+      entityId: "univer-flow",
+      payload: { localStorage: { "chariox.univer.draft.v1": draftJson }, formDrafts: {} },
+    },
+  });
+
+  // Held Begin reports BOTH liveTab and profileDraft.
+  const uBegin1 = await tabsU.beginCutover({ operationId: "op-u1" });
+  assert.equal(uBegin1.status, "holding");
+  assert.ok(uBegin1.blockers.some((b) => b.kind === "dirty_tab"));
+  assert.ok(uBegin1.blockers.some((b) => b.kind === "profile_draft"));
+
+  // Setup aborts so owner can run ordinary Univer Save through the shipped bridge.
+  await tabsU.abortCutover({ operationId: "op-u1" });
+  const wbFile = JSON.stringify({ format: "chariox-univer-workbook", version: 1, workbook: wb1 });
+  await cU.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: uSession,
+    params: {
+      name: "__charioxAppCall",
+      payload: JSON.stringify({
+        id: "u-write-1",
+        method: "write_file",
+        params: { name: "workbook.univer.json", text: wbFile, offset: 0, final: true, offer: false },
+      }),
+    },
+  });
+  await tabsU.takeCalls();
+  await tabsU.respond({ target_id: uOpen.target_id, call_id: "u-write-1", result: { written: wbFile.length } });
+  await cU.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: uSession,
+    params: {
+      name: "__charioxAppCall",
+      payload: JSON.stringify({
+        id: "u-save-1",
+        method: "save_workbook",
+        params: { name: "workbook.univer.json", version: 2 },
+      }),
+    },
+  });
+  await tabsU.takeCalls();
+  const uSaveResp = await tabsU.respond({ target_id: uOpen.target_id, call_id: "u-save-1", result: { version: 3 } });
+  assert.ok(uSaveResp.cutoverSaveReceipt);
+
+  // Even though Univer left localStorage['chariox.univer.draft.v1'] intact on both live page and disk,
+  // retrying Begin + Verify reconciles BOTH liveTab and profileDraft against the verified save receipt!
+  const uBegin2 = await tabsU.beginCutover({ operationId: "op-u2" });
+  assert.equal(uBegin2.status, "ready", "ordinary Univer Save must reconcile residual live + disk drafts on retry Begin");
+  assert.equal(uBegin2.blockers.length, 0);
+  assert.equal(tabsU.verifyCutover({ operationId: "op-u2" }).ready, true);
+
+  // Making a NEW edit W2 after saving W1 must hold cutover again (W1's receipt cannot clear W2)!
+  await tabsU.abortCutover({ operationId: "op-u2" });
+  const wb2 = { ...wb1, sheets: { sheet1: { id: "sheet1", name: "Sheet1", cellData: { 0: { 0: { v: "UNSAVED_FOLLOWUP" } } } } } };
+  psU.set(uSession, {
+    fenced: false,
+    draft: {
+      dirty: true,
+      entityId: "univer-flow",
+      payload: { localStorage: { "chariox.univer.draft.v1": JSON.stringify({ base: 3, workbook: wb2 }) }, formDrafts: {} },
+    },
+  });
+  const uBegin3 = await tabsU.beginCutover({ operationId: "op-u3" });
+  assert.equal(uBegin3.status, "holding", "new edit after Save must hold cutover again");
+  assert.ok(uBegin3.blockers.some((b) => b.kind === "dirty_tab"));
+});

@@ -356,3 +356,69 @@ test('three queued edits to one field behind an outstanding transaction never re
   assert.deepEqual(observedDiskValues, ['v0', 'v3'], 'already-committed earlier deltas must never re-commit over the newest value');
   assert.equal(store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","title"]'], 'v3');
 });
+
+test('oversized edit followed by conditional unmount keeps overflow visible for Reload and Begin strict capture until reconciled', async () => {
+  const store = storage();
+  const form = { id: 'todo', getAttribute: () => null };
+  const makeField = (id) => ({
+    form,
+    tagName: 'INPUT',
+    type: 'text',
+    id,
+    name: id,
+    value: '',
+    defaultValue: '',
+    disabled: false,
+    readOnly: false,
+    closest: () => null,
+    getAttribute: () => null,
+  });
+  const conditional = makeField('notes');
+  const title = makeField('title');
+  let mounted = [title, conditional];
+  const listeners = new Map();
+  const notices = [];
+  const body = { append(n) { notices.push(n); } };
+  const context = {
+    location: { pathname: '/' },
+    document: {
+      readyState: 'complete',
+      body,
+      querySelectorAll: () => mounted,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      createElement() { return { setAttribute() {}, style: {}, remove() {} }; },
+    },
+    MutationObserver: class { observe() {} },
+    indexedDB: store.indexedDB,
+    queueMicrotask,
+  };
+  vm.runInNewContext(`(${installAppDrafts.toString()})()`, context);
+  await turn();
+
+  // 1. User makes an oversized edit (> 16,384 chars) in a conditional field.
+  conditional.value = 'x'.repeat(17000);
+  listeners.get('input')({ target: conditional });
+  await turn();
+  assert.ok(notices.length > 0, 'oversized edit should surface unsaved status');
+
+  // 2. Conditional field unmounts before Reload / Begin!
+  mounted = [title];
+  // Strict capture (used by both Reload and Begin) MUST still refuse with form_draft_overflow!
+  await assert.rejects(
+    context.__charioxAppDraftCaptureStrict(),
+    (err) => err?.code === 'form_draft_overflow' && /field_limit_exceeded/.test(err.message),
+  );
+
+  // 3. Remounting the field and shortening it back within limits reconciles the overflow cleanly.
+  mounted = [title, conditional];
+  conditional.value = 'short reconciled note';
+  listeners.get('input')({ target: conditional });
+  const capturePromise = context.__charioxAppDraftCaptureStrict();
+  for (let i = 0; i < 6; i++) {
+    await turn();
+    while (store.commits.length) store.commits.shift()();
+  }
+  const captured = await capturePromise;
+  assert.equal(captured.dirty, true);
+  assert.equal(captured.fields['["todo","INPUT","notes"]'], 'short reconciled note');
+});

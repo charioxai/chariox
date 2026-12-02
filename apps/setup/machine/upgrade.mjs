@@ -113,20 +113,22 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
       if (!handoffToken) {
         fail(`App Tab cutover barrier held ${phase}: Verify did not return a shutdown handoffToken`)
       }
-      // Consume the verified operation inside the kernel while its fences are held and
-      // initiate clean exit-0 shutdown before invoking serviceManager (so delays inside
-      // launchctl print / systemd stop can never land after lease expiry + fresh edit).
+      // Mark stopDispatched BEFORE awaiting commitStop: the kernel commits shutdown
+      // and schedules exit BEFORE sending the reply, so a lost reply or CLI timeout
+      // may leave the predecessor stopped. Clear stopDispatched ONLY on a definitive
+      // refusal reply from a still-running kernel.
+      stopDispatched = true
       const committed = await barrier.commitStop({ operationId, handoffToken })
       const committedOpId = committed?.state?.operationId ?? null
       if (!committed?.ready
         || committed?.state?.committed !== true
         || committed?.state?.admissionClosed !== true
         || (committedOpId && committedOpId !== operationId)) {
+        stopDispatched = false
         const summary = (committed?.blockers ?? []).map(b => b.message ?? b.kind).filter(Boolean).join("; ")
         fail(`App Tab cutover barrier refused shutdown commit (${phase})${summary ? `: ${summary}` : ""}`)
       }
       shutdownCommitted = true
-      stopDispatched = true
     } else {
       stopDispatched = true
     }

@@ -1144,4 +1144,57 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
   assert.equal(parsedBounded.ready, true)
   assert.equal(parsedBounded.state.saveReceiptCount, 128)
   assert.ok(boundedOutput.length < 4096, `Setup summary must stay well below 8,192 bytes (got ${boundedOutput.length})`)
+
+  // 7. Lost CommitStop reply / CLI timeout after kernel accepted CommitStop and exited cleanly:
+  //    Setup MUST retain upgrade.json on disk so a normal retry recovers and restarts the predecessor!
+  const h7 = await harness(t, { platform: "darwin-arm64" })
+  const plist7 = join(h7.home, "Library/LaunchAgents/com.chariox.kernel.local.plist")
+  let loaded7 = false
+  const macMgr7 = launchdManager(h7.home, "local", async (_program, args) => {
+    if (args[0] === "print" && args[1].includes("com.chariox.kernel.local")) {
+      if (!loaded7) throw new Error("not loaded")
+      return `path = ${plist7}\n`
+    }
+    if (args[0] === "print") return "domain ok\n"
+    if (args[0] === "print-disabled") return '"com.chariox.kernel.local" => false\n'
+    if (args[0] === "bootout") { loaded7 = false; return "" }
+    if (args[0] === "bootstrap") { loaded7 = true; return "" }
+    return ""
+  })
+  await installLocal({ ...h7.options, serviceManager: macMgr7 })
+  loaded7 = true
+  const nextDir7 = join(h7.dir, "cand-7"); await mkdir(nextDir7)
+  const next7 = await setupFixture(nextDir7, { version: "0.6.5", keys: h7.f.keys, platform: "darwin-arm64" }); await h7.serve(next7)
+  await assert.rejects(
+    installLocal({
+      ...h7.options,
+      version: next7.version,
+      action: "upgrade",
+      serviceManager: macMgr7,
+      kernelCommand: async args => {
+        const op = args[1]
+        if (args[0] === "--owner-managed-ready") return { connected: true, appTabCutoverBarrier: true, kernelId: "k7", machineId: "m7", userId: "u7", publicKeyThumbprint: "p7" }
+        if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op } }
+        if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op, handoffToken: `handoff-${op}` } }
+        if (args[0] === "--owner-managed-cutover-commit-stop") {
+          // Kernel accepts CommitStop and exits cleanly (loaded7 = false), while CLI sees a transport failure!
+          loaded7 = false
+          throw new Error("lost CommitStop reply: socket closed on kernel exit")
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          throw new Error("kernel already exited")
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }),
+    /lost CommitStop reply/,
+  )
+  assert.equal(loaded7, false, "predecessor exited cleanly after accepting CommitStop")
+  assert.ok(await readFile(join(h7.root, "upgrade.json"), "utf8"), "upgrade.json MUST be retained when CommitStop reply is lost")
+
+  // Subsequent normal Setup repair sees upgrade.json and restores the predecessor cleanly!
+  const recovered7 = await installLocal({ ...h7.options, action: "repair", serviceManager: macMgr7 })
+  assert.equal(recovered7.releaseDigest, h7.f.digest)
+  assert.equal(loaded7, true, "retry recovery must restart the predecessor from retained upgrade.json")
+  await assert.rejects(lstat(join(h7.root, "upgrade.json")), { code: "ENOENT" })
 })

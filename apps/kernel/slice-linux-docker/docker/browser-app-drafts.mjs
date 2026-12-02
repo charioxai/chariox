@@ -17,6 +17,9 @@ export function installAppDrafts() {
   const fields = () => allEligibleFields().slice(0, MAX_FIELDS);
   let saved = {}, loaded = false;
   const restored = new WeakSet(), edited = new WeakSet();
+  // Retain field-level overflow failures across conditional unmounts until the
+  // affected field is remounted and reconciled back within limits.
+  const overflowedFields = new Map();
   const defaultValue = field => field.tagName === 'SELECT'
     ? ([...field.options].filter(option => option.defaultSelected).at(-1)
       ?? [...field.options].find(option => !option.disabled && !option.parentElement?.disabled))?.value ?? ''
@@ -41,12 +44,18 @@ export function installAppDrafts() {
       // Emptied fields are kept: an empty value differs from a nonempty default.
       if (typeof field.value === 'string' && field.value !== defaultValue(field)) {
         if (field.value.length > 16384) {
-          return { overflow: true, reason: 'field_limit_exceeded', set: null, clear: null };
+          overflowedFields.set(id, 'field_limit_exceeded');
+          continue;
         }
+        overflowedFields.delete(id);
         set[id] = field.value;
       } else if (restored.has(field) || edited.has(field)) {
+        overflowedFields.delete(id);
         clear.push(id);
       }
+    }
+    if (overflowedFields.size > 0) {
+      return { overflow: true, reason: [...overflowedFields.values()][0], set: null, clear: null };
     }
     return { overflow: false, reason: null, set, clear };
   };

@@ -369,6 +369,16 @@ function extractSemanticDigestsFromDraftPayload(payload) {
     }
     return [...digests];
   }
+  // Disk LocalStorage profile drafts store a plain { [storageKey]: rawString } map.
+  // When there is exactly one non-empty string value, unwrap it identically to live localStorage.
+  const entries = Object.entries(payload);
+  if (entries.length === 1 && typeof entries[0][1] === "string" && entries[0][1].length > 0) {
+    const [, raw] = entries[0];
+    digests.add(sha256Hex(Buffer.from(raw, "utf8")));
+    try {
+      extractSemanticDigestsFromJsonValue(JSON.parse(raw), digests);
+    } catch {}
+  }
   extractSemanticDigestsFromJsonValue(payload, digests);
   return [...digests];
 }
@@ -798,13 +808,15 @@ export class AppCutoverBarrier {
    * Records a verified backend save receipt emitted by the controller/kernel when an App
    * save call actually completes. Callers cannot forge save receipts with arbitrary strings.
    */
-  recordSaveReceipt({ targetId = null, receiptId, revision, sha256, semanticDigests = [], matchedItems = [], method = null }) {
+  recordSaveReceipt({ targetId = null, origin = null, installation = null, receiptId, revision, sha256, semanticDigests = [], matchedItems = [], method = null }) {
     if (typeof receiptId !== "string" || !receiptId.trim()) return;
     if (revision === null || revision === undefined || !String(revision).trim()) return;
     if (typeof sha256 !== "string" || !sha256.trim()) return;
     const normalizedDigests = [...new Set([sha256, ...(Array.isArray(semanticDigests) ? semanticDigests : [])])];
     this.verifiedSaveReceipts.set(receiptId, {
       targetId,
+      origin: origin || null,
+      installation: installation || null,
       receiptId,
       revision: String(revision).trim(),
       sha256,
@@ -824,7 +836,7 @@ export class AppCutoverBarrier {
    * save receipt. Never trusts request-supplied sha256 digests and never guesses a draft item by
    * baseRevision alone.
    */
-  recordCommittedSave({ targetId, callId, method, params = {}, committedBytes = null, savedRevision }) {
+  recordCommittedSave({ targetId, origin = null, installation = null, callId, method, params = {}, committedBytes = null, savedRevision }) {
     if (!targetId || !savedRevision) return null;
     let bytes = Buffer.isBuffer(committedBytes) ? committedBytes : null;
     if (!bytes) {
@@ -862,6 +874,8 @@ export class AppCutoverBarrier {
     const receiptId = `ctrl-save:${targetId}:${callId}:${savedRevision}`;
     this.recordSaveReceipt({
       targetId,
+      origin,
+      installation,
       receiptId,
       revision: savedRevision,
       sha256: rawSha,
@@ -875,8 +889,30 @@ export class AppCutoverBarrier {
       sha256: rawSha,
       matchedItems,
       targetId,
+      origin,
+      installation,
       method,
     };
+  }
+
+  findMatchingSaveReceipt(item) {
+    if (!item || item.captureError || !item.sha256) return null;
+    for (const receipt of [...this.verifiedSaveReceipts.values()].reverse()) {
+      if (receipt.targetId && item.targetId && receipt.targetId !== item.targetId) continue;
+      if (!item.targetId) {
+        // Disk profile drafts carry origin/installation rather than targetId: scope strictly
+        // to the same App origin or installation so App A's save can never clear App B's draft.
+        const originMatches = Boolean(receipt.origin && item.origin && receipt.origin === item.origin);
+        const installMatches = Boolean(receipt.installation && item.installation && receipt.installation === item.installation);
+        if (!originMatches && !installMatches) continue;
+      }
+      const exact = receipt.sha256 === item.sha256;
+      const semantic = Array.isArray(item.semanticDigests)
+        && Array.isArray(receipt.semanticDigests)
+        && item.semanticDigests.some((d) => receipt.semanticDigests.includes(d));
+      if (exact || semantic) return receipt;
+    }
+    return null;
   }
 
   listVerifiedSaveReceipts() {
@@ -1197,8 +1233,17 @@ export class AppCutoverBarrier {
     }
   }
 
-  onFrameNavigated(targetId) {
+  onFrameNavigated(targetId, documentId = null) {
     this.outgoingFences.delete(targetId);
+    if (this.active) {
+      const tracked = this.active.trackedTabs.get(targetId);
+      if (tracked && (tracked.documentId !== documentId || documentId !== null)) {
+        this.active.navigatedTargets.set(targetId, {
+          previousDocumentId: tracked.documentId ?? null,
+          currentDocumentId: documentId,
+        });
+      }
+    }
   }
 
   onTargetDetached(app) {
@@ -1253,6 +1298,7 @@ export class AppCutoverBarrier {
       outgoingCopies: new Map(this.outgoingCopies),
       profileDrafts: new Map(), // id -> RecoveryItem
       missingTargets: new Set(),
+      navigatedTargets: new Map(), // targetId -> { previousDocumentId, currentDocumentId }
       unreadableProfileError: null,
       resolutions: new Map(), // itemId -> Resolution
     };
@@ -1319,6 +1365,7 @@ export class AppCutoverBarrier {
             ...copy,
             id: itemId,
             sessionId,
+            documentId: app.document ?? null,
             background: Boolean(app.background),
             captureError: null,
           });
@@ -1328,6 +1375,7 @@ export class AppCutoverBarrier {
             kind: "live-tab",
             targetId: app.targetId,
             sessionId,
+            documentId: app.document ?? null,
             origin: app.origin,
             installation: app.installation,
             background: Boolean(app.background),
@@ -1344,6 +1392,7 @@ export class AppCutoverBarrier {
           kind: "live-tab",
           targetId: app.targetId,
           sessionId,
+          documentId: app.document ?? null,
           origin: app.origin,
           installation: app.installation,
           background: Boolean(app.background),
@@ -1377,14 +1426,32 @@ export class AppCutoverBarrier {
     }
 
     // Hydrate previously persisted verified resolutions ONLY when the exact captured
-    // content digest (64-hex sha256) matches and capture succeeded. Uncaptured failures
-    // NEVER reuse prior discard approvals across operations.
+    // content digest (64-hex sha256) matches and capture succeeded, OR reconcile residual
+    // live/disk drafts whose exact bytes were confirmed by a controller-verified Save
+    // (for example, Univer's shipped save_workbook leaves its LocalStorage draft key in place).
     const hydrateResolved = (item) => {
       if (!item || item.captureError || typeof item.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(item.sha256)) {
         return;
       }
       const saved = this.persistedResolutions.get(this.resolutionKey(item.id, item.sha256));
-      if (saved) state.resolutions.set(item.id, saved);
+      if (saved && saved.sha256 === item.sha256) {
+        state.resolutions.set(item.id, { ...saved, cutoverId });
+        return;
+      }
+      const receipt = this.findMatchingSaveReceipt(item);
+      if (receipt) {
+        const autoResolution = {
+          itemId: item.id,
+          kind: "saved",
+          revision: item.baseRevision ?? null,
+          savedRevision: receipt.revision,
+          saveReceiptId: receipt.receiptId,
+          sha256: item.sha256,
+          cutoverId,
+        };
+        state.resolutions.set(item.id, autoResolution);
+        this.persistedResolutions.set(this.resolutionKey(item.id, item.sha256), autoResolution);
+      }
     };
     for (const tab of state.trackedTabs.values()) hydrateResolved(tab);
     for (const copy of state.outgoingCopies.values()) hydrateResolved(copy);
@@ -1450,6 +1517,7 @@ export class AppCutoverBarrier {
     recoveryDir = this.recoveryDir,
     profileDir = this.profileDir,
     profileDraftReader = this.profileDraftReader,
+    readExportFile = readFile,
   }, tabs = null) {
     await this.loadPersistedResolutions(recoveryDir);
     let item = this.findTrackedItem(itemId);
@@ -1467,7 +1535,16 @@ export class AppCutoverBarrier {
           if (!normalized?.dirty) continue;
           const id = `profile-draft:${normalized.installation || "app"}:${normalized.entityId}:${normalized.sha256.slice(0, 16)}`;
           if (id === itemId) {
-            item = { id, kind: "profile-draft", baseRevision: normalized.baseRevision, sha256: normalized.sha256, captureError: null };
+            item = {
+              id,
+              kind: "profile-draft",
+              origin: normalized.origin,
+              installation: normalized.installation,
+              baseRevision: normalized.baseRevision,
+              sha256: normalized.sha256,
+              semanticDigests: normalized.semanticDigests ?? [],
+              captureError: null,
+            };
             break;
           }
         }
@@ -1479,7 +1556,17 @@ export class AppCutoverBarrier {
           try {
             const draft = await this.captureLiveDraft(tabs, sessionId, app, { reason: "resolve" });
             if (draft?.dirty) {
-              item = { id: itemId, kind: "live-tab", targetId, baseRevision: draft.baseRevision, sha256: draft.sha256, captureError: null };
+              item = {
+                id: itemId,
+                kind: "live-tab",
+                targetId,
+                origin: draft.origin || app.origin,
+                installation: draft.installation || app.installation,
+                baseRevision: draft.baseRevision,
+                sha256: draft.sha256,
+                semanticDigests: draft.semanticDigests ?? [],
+                captureError: null,
+              };
             }
           } catch (error) {
             item = { id: itemId, kind: "live-tab", targetId, baseRevision: null, sha256: null, captureError: String(error?.message ?? error) };
@@ -1495,6 +1582,8 @@ export class AppCutoverBarrier {
     if (!item) {
       throw new BrowserControllerError("app_cutover_unknown_item", `Unknown cutover item: ${itemId}`);
     }
+    const expectedCutoverId = this.active?.id ?? null;
+    const expectedSha256 = item.sha256 ?? null;
     if (!["saved", "exported", "discarded"].includes(kind)) {
       throw new BrowserControllerError("invalid_request", "Cutover resolution kind must be saved, exported, or discarded");
     }
@@ -1545,7 +1634,7 @@ export class AppCutoverBarrier {
       }
       let exportedBytes;
       try {
-        exportedBytes = await readFile(exportPath);
+        exportedBytes = await readExportFile(exportPath);
       } catch (error) {
         throw new BrowserControllerError(
           "app_cutover_export_unverified",
@@ -1614,10 +1703,23 @@ export class AppCutoverBarrier {
       exportPath,
       confirmedBy: kind === "discarded" ? String(_authenticatedOwner).trim() : confirmedBy,
       confirmedItemId,
+      cutoverId: expectedCutoverId,
     };
-    if (this.active) {
-      this.active.resolutions.set(itemId, resolution);
-      if (item.targetId) this.active.missingTargets.delete(item.targetId);
+    if (expectedCutoverId !== null) {
+      // Bind across async export reads: apply to this.active ONLY if the exact same
+      // cutover operation and captured digest are still active!
+      const stillSameOperation = this.active?.id === expectedCutoverId;
+      const currentItem = stillSameOperation ? this.findTrackedItem(itemId) : null;
+      const stillSameContent = Boolean(currentItem) && (currentItem.sha256 ?? null) === expectedSha256;
+      if (stillSameOperation && stillSameContent) {
+        this.active.resolutions.set(itemId, resolution);
+        if (item.targetId) this.active.missingTargets.delete(item.targetId);
+      } else if (item.captureError || !expectedSha256) {
+        throw new BrowserControllerError(
+          "app_cutover_operation_changed",
+          "Cutover operation changed or expired before uncaptured resolution completed",
+        );
+      }
     } else if (item.captureError || !item.sha256) {
       throw new BrowserControllerError(
         "app_cutover_not_started",
@@ -1630,7 +1732,9 @@ export class AppCutoverBarrier {
       this.persistedResolutions.set(this.resolutionKey(item.id, item.sha256), resolution);
       await this.savePersistedResolutions(recoveryDir);
     }
-    if (this.outgoingCopies.has(itemId)) this.outgoingCopies.delete(itemId);
+    if (this.outgoingCopies.has(itemId) && this.outgoingCopies.get(itemId)?.sha256 === item.sha256) {
+      this.outgoingCopies.delete(itemId);
+    }
     return resolution;
   }
 
@@ -1681,15 +1785,42 @@ export class AppCutoverBarrier {
         message: this.active.unreadableProfileError,
       });
     }
-    const currentTargets = new Set([...(tabs?.apps ?? new Map()).values()].map((app) => app.targetId));
+    const isItemResolved = (item) => {
+      const res = this.active.resolutions.get(item.id);
+      if (!res) return false;
+      if (res.cutoverId && res.cutoverId !== this.active.id) return false;
+      if (item.captureError || !item.sha256) {
+        return res.kind === "discarded" && res.cutoverId === this.active.id;
+      }
+      return res.sha256 === item.sha256;
+    };
+    const liveAppsByTarget = new Map(
+      [...(tabs?.apps ?? new Map()).values()].map((app) => [app.targetId, app]),
+    );
     for (const [targetId, tab] of this.active.trackedTabs.entries()) {
-      const resolved = this.active.resolutions.has(tab.id);
-      if (this.active.missingTargets.has(targetId) || (!currentTargets.has(targetId) && tab.dirty && !resolved)) {
+      const resolved = isItemResolved(tab);
+      const liveApp = liveAppsByTarget.get(targetId) ?? null;
+      if (this.active.missingTargets.has(targetId) || (!liveApp && tab.dirty && !resolved)) {
         blockers.push({
           kind: "missing_tab",
           itemId: tab.id,
           targetId,
           message: `Tracked App Tab ${targetId} disappeared during cutover before verified resolution`,
+        });
+        continue;
+      }
+      // A same-target reload or top-level navigation replaces the fenced document with a fresh
+      // unfenced bridge: block readiness so a fresh Begin can fence and capture the new document.
+      const navigated = this.active.navigatedTargets.has(targetId)
+        || (liveApp != null && (tab.documentId ?? null) !== (liveApp.document ?? null));
+      if (navigated) {
+        blockers.push({
+          kind: "tab_navigated",
+          itemId: tab.id,
+          targetId,
+          previousDocumentId: tab.documentId ?? null,
+          currentDocumentId: liveApp?.document ?? null,
+          message: `Tracked App Tab ${targetId} reloaded or navigated after cutover capture; restart cutover to fence and capture the replacement document`,
         });
         continue;
       }
@@ -1713,8 +1844,18 @@ export class AppCutoverBarrier {
         });
       }
     }
+    for (const [targetId, liveApp] of liveAppsByTarget.entries()) {
+      if (!this.active.trackedTabs.has(targetId)) {
+        blockers.push({
+          kind: "untracked_tab",
+          targetId,
+          origin: liveApp.origin,
+          message: `Untracked App Tab ${targetId} appeared after cutover capture`,
+        });
+      }
+    }
     for (const copy of this.active.outgoingCopies.values()) {
-      if (!this.active.resolutions.has(copy.id)) {
+      if (!isItemResolved(copy)) {
         blockers.push({
           kind: "outgoing_draft",
           itemId: copy.id,
@@ -1727,7 +1868,7 @@ export class AppCutoverBarrier {
       }
     }
     for (const draft of this.active.profileDrafts.values()) {
-      if (!this.active.resolutions.has(draft.id)) {
+      if (!isItemResolved(draft)) {
         blockers.push({
           kind: "profile_draft",
           itemId: draft.id,
