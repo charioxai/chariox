@@ -11,8 +11,9 @@
 //! itself, with no census, no new descriptor, no lock and no wait.
 //!
 //! macOS has no cgroups: each run is its own session and process group, and
-//! the stop and the deadline kill each run's group. A descendant that calls
-//! `setsid` or `setpgid` itself leaves its group and escapes them.
+//! the stop and the deadline kill each run's group and the other groups of its
+//! session (a terminal's jobs). A descendant that calls `setsid` itself leaves
+//! the session and escapes them.
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{end_everything, root, runs};
 #[cfg(target_os = "linux")]
@@ -394,9 +395,34 @@ mod macos {
             return;
         };
         if target > 1 && still_the_run(group, start) {
+            let jobs = session_jobs(target, start);
             // SAFETY: a negative PID other than -1 names exactly one process group.
             unsafe { libc::kill(-target, libc::SIGKILL) };
+            for job in jobs {
+                // SAFETY: as above; each is a group > 1 of the run's session.
+                unsafe { libc::kill(-job, libc::SIGKILL) };
+            }
         }
+    }
+
+    /// The other groups of the session `leader` leads, which it started at
+    /// `start`: a terminal's shell puts each job in a group of its own, still
+    /// in the run's session. Only processes started after the leader count.
+    fn session_jobs(leader: libc::pid_t, start: u64) -> std::collections::BTreeSet<libc::pid_t> {
+        all_processes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|pid| {
+                let pid = libc::pid_t::try_from(pid).ok()?;
+                // SAFETY: getsid only reads the process's session.
+                if unsafe { libc::getsid(pid) } != leader {
+                    return None;
+                }
+                let found = process(u32::try_from(pid).ok()?).ok()?;
+                let group = libc::pid_t::try_from(found.group).ok()?;
+                (found.start >= start && group > 1 && group != leader).then_some(group)
+            })
+            .collect()
     }
 
     /// A stop that finished in time: what a run started and nothing stopped
@@ -405,7 +431,7 @@ mod macos {
         end_everything();
     }
 
-    /// The stop deadline: kills the group of every running run.
+    /// The stop deadline: kills the groups of every running run.
     pub(crate) fn end_everything() {
         let groups = GROUPS
             .lock()
@@ -497,6 +523,45 @@ mod macos_tests {
         assert!(
             escaped_runs,
             "a setsid child leaves the group: the stop does not reach it"
+        );
+    }
+
+    /// A terminal's shell puts a job in a group of its own, still in the run's
+    /// session: stopping the run ends it too.
+    #[test]
+    fn a_job_in_a_group_of_its_own_ends_with_its_run() {
+        let run = Run::new("macos-job-group").unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "/usr/bin/perl -e 'setpgrp(0, 0); $|=1; print \"$$\\n\"; sleep 301' & wait",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut leader = crate::process_spawn::spawn_command(command, &run).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(leader.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let job: u32 = line.trim().parse().unwrap();
+        assert_eq!(
+            process(job).unwrap().group,
+            job,
+            "the job leads a group of its own"
+        );
+        run.end();
+        leader.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while running(job) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let survived = running(job);
+        end_own(job);
+        assert!(
+            !survived,
+            "a job in a group of its own outlived its run's stop"
         );
     }
 
