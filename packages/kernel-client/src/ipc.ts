@@ -816,28 +816,53 @@ export class LocalIpcClient {
     if (this.requestTimeline.length < 64) this.requestTimeline.push([kind, Math.round(process.uptime() * 1000)])
   }
 
+  private canRecheckCapabilityOnReplacement(admittedSocket: WebSocket | undefined, rotations: number): boolean {
+    const activeSocket = this.getWebSocket("control")
+    return admittedSocket !== undefined
+      && activeSocket !== null
+      && activeSocket !== admittedSocket
+      && activeSocket.readyState === WebSocket.OPEN
+      && this.rotatedControlSockets.has(admittedSocket)
+      && !this.relayAuthorizationFailure
+      && rotations < 4
+  }
+
   async send<TResponse>(request: unknown): Promise<TResponse> {
     request = captureKernelCatalogRead(request)
     for (let rotations = 0; ; rotations++) {
       let admittedSocket: WebSocket | undefined
-      await requireKernelControlCapability(async query => {
-        admittedSocket = await this.ensureWebSocket("control")
-        return this.sendWebSocket(query, "control", admittedSocket, { kernel: this.requestRoute.kernel })
-      }, request)
+      let capabilityQueryTransportError: unknown = null
+      try {
+        await requireKernelControlCapability(async query => {
+          admittedSocket = await this.ensureWebSocket("control")
+          try {
+            return await this.sendWebSocket(query, "control", admittedSocket, { kernel: this.requestRoute.kernel })
+          } catch (error) {
+            capabilityQueryTransportError = error
+            throw error
+          }
+        }, request)
+      } catch (error) {
+        // If the retiring rotated carrier closed/expired while the read-only
+        // capability probe was draining (before the command itself was ever
+        // written), recheck capability on the live replacement.
+        if (
+          error === capabilityQueryTransportError
+          && error instanceof LocalIpcError
+          && (error.retryable || error.operation === "admit kernel control")
+          && this.canRecheckCapabilityOnReplacement(admittedSocket, rotations)
+        ) {
+          continue
+        }
+        throw error
+      }
       if (!admittedSocket) {
         return this.catalogReads.run(request, this.socketPath, () => this.sendUnchecked<TResponse>(request))
       }
       // If a voluntary carrier promotion/rotation swapped the control socket
       // while the read-only capability query was in flight, recheck capability
       // on the live replacement before writing the command once.
-      const activeSocket = this.getWebSocket("control")
-      if (
-        activeSocket !== null
-        && activeSocket !== admittedSocket
-        && activeSocket.readyState === WebSocket.OPEN
-        && this.rotatedControlSockets.has(admittedSocket)
-        && rotations < 4
-      ) {
+      if (this.canRecheckCapabilityOnReplacement(admittedSocket, rotations)) {
         continue
       }
       return this.sendWebSocket<TResponse>(request, "control", admittedSocket)
@@ -1098,6 +1123,7 @@ export class LocalIpcClient {
     let duplicateAnswerSettled = false
     const replayAfterWrite = !runsAgainOnReplay(request)
     let retryDelayMs = KERNEL_RECONNECT_BASE_DELAY_MS
+    let rotatedRetries = 0
     const relayBinding: { socket: WebSocket | null; request: ReturnType<typeof normalizeRelayRequest> | null } = { socket: null, request: null }
 
     for (;;) {
@@ -1179,6 +1205,17 @@ export class LocalIpcClient {
         if (resultWindowClosed && lane === "control" && !duplicateAnswerSettled) {
           duplicateAnswerSettled = true
           retryUntilMs = Math.max(retryUntilMs, Date.now() + this.duplicateAnswerRetryMs)
+        }
+        if (
+          !admittedSocket
+          && lane === "control"
+          && replayAfterWrite
+          && error instanceof LocalIpcError
+          && error.retryable
+          && this.canRecheckCapabilityOnReplacement(socket, rotatedRetries)
+        ) {
+          rotatedRetries++
+          continue
         }
         if (admittedSocket || !this.shouldReplayWebSocketRequest(error, lane, retryUntilMs)) {
           throw error
@@ -1719,11 +1756,42 @@ export class LocalIpcClient {
     // A lane opening concurrently must finish its handshake, then receive the
     // same grant as the retained lane. Future reconnects use the new token.
     await Promise.all((["control", "event"] as const).map(async lane => {
-      const connecting = this.getWebSocketConnectPromise(lane)
-      if (connecting) await connecting
-      const socket = this.getWebSocket(lane)
-      // A direct carrier is authorized by its relay-renewed lease, not this grant.
-      if (socket?.readyState === WebSocket.OPEN && !this.terminalLocalDirect?.isLocal(socket)) await reauthenticateRelaySocket(socket, token, this.relayTarget!, this.relayDaemonPublicKeyForSocket(lane, socket), this.requestLifetime.capture())
+      for (let attempts = 0; attempts < 4; attempts++) {
+        const connecting = this.getWebSocketConnectPromise(lane)
+        if (connecting) await connecting
+        const socket = this.getWebSocket(lane)
+        // A direct carrier is authorized by its relay-renewed lease, not this grant.
+        if (socket?.readyState !== WebSocket.OPEN || this.terminalLocalDirect?.isLocal(socket)) {
+          return
+        }
+        try {
+          await reauthenticateRelaySocket(
+            socket,
+            token,
+            this.relayTarget!,
+            this.relayDaemonPublicKeyForSocket(lane, socket),
+            this.requestLifetime.capture(),
+          )
+          return
+        } catch (error) {
+          const isSupersededClose = error instanceof LocalIpcError && (
+            error.code === "connection_closed"
+            || (error.operation === "relay transport" && /relay token (?:is |has been )?expired/i.test(error.message))
+          )
+          if (
+            attempts < 3
+            && this.getWebSocket(lane) !== socket
+            && !this.relayAuthorizationFailure
+            && isSupersededClose
+          ) {
+            // The lane promoted to direct or rotated while awaiting the old
+            // relay's ACK; re-evaluate the live carrier (explicit revocations
+            // still propagate below).
+            continue
+          }
+          throw error
+        }
+      }
     }))
   }
 
