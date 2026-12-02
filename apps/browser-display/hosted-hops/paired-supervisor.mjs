@@ -3,6 +3,7 @@
 // enforces identical Chrome + network shaping + PhysicalPixels observer,
 // checks disk fsync p99 & host CPU P95, and outputs the Gap Table.
 import { spawn, execFileSync } from 'node:child_process';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { openSync, closeSync, fsyncSync, writeSync, unlinkSync } from 'node:fs';
 import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import net from 'node:net';
@@ -133,6 +134,27 @@ console.log(`Quiet-host fsync probe: p50=${fsyncStats.p50.toFixed(2)}ms p95=${fs
 const cert = generateLocalhostCert();
 const fixture = await startFixtureServer();
 
+function signScopedKernelToken({ issuer, secret, daemonId, realmId, accountId, userId }) {
+  const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = b64u({ alg: 'HS256', typ: 'JWT' });
+  const payload = b64u({
+    iss: issuer,
+    sub: daemonId,
+    realm_id: realmId,
+    subject_kind: 'kernel',
+    allowed_actions: ['daemon.register', 'daemon.heartbeat', 'packet.route', 'peer.request', 'peer.event'],
+    allowed_targets: [daemonId],
+    iat: nowSec,
+    exp: nowSec + 3600,
+    jti: randomUUID(),
+    account_id: accountId,
+    user_id: userId,
+  });
+  const sig = createHmac('sha256', secret).update(`${header}.${payload}`).digest('base64url');
+  return `${header}.${payload}.${sig}`;
+}
+
 async function runCharioxArm(runIndex, runDir) {
   const armDir = path.join(runDir, 'chariox');
   const stateDir = path.join(armDir, 'state');
@@ -146,6 +168,10 @@ async function runCharioxArm(runIndex, runDir) {
   const codexPort = await freePort();
   const opencodePort = await freePort();
   const webPort = await freePort();
+  const expectedCarrier = shaped ? 'relay' : (suite.forceCarrier ?? 'direct');
+  const useScopedDirect = expectedCarrier === 'direct';
+  const scopedIssuer = 'chariox-cloud-dev';
+  const scopedSecret = 'dev-only-relay-token-secret';
   const relayToken = 'local-browser-terminal-relay-token';
   const tlsRelay = await startTlsProxy({ targetPort: relayPort, key: cert.key, cert: cert.cert });
   const relayPublicWss = `wss://127.0.0.1:${tlsRelay.port}`;
@@ -160,7 +186,12 @@ async function runCharioxArm(runIndex, runDir) {
   };
 
   try {
-    const relayChild = spawnLogged(suite.relayBin, [], {
+    const relayChild = spawnLogged(suite.relayBin, [], useScopedDirect ? {
+      CHARIOX_RELAY_HOST: '127.0.0.1',
+      CHARIOX_RELAY_PORT: String(relayPort),
+      CHARIOX_RELAY_SCOPED_ISSUER: scopedIssuer,
+      CHARIOX_RELAY_SCOPED_HMAC_SECRET: scopedSecret,
+    } : {
       CHARIOX_RELAY_HOST: '127.0.0.1',
       CHARIOX_RELAY_PORT: String(relayPort),
       CHARIOX_RELAY_TOKEN: relayToken,
@@ -171,6 +202,36 @@ async function runCharioxArm(runIndex, runDir) {
 
     const kernelHome = path.join(stateDir, 'chariox-home');
     await mkdir(kernelHome, { recursive: true, mode: 0o700 });
+    const directDaemonId = useScopedDirect ? `kernel-direct-${randomBytes(6).toString('hex')}` : null;
+    if (useScopedDirect) {
+      const kernelStateDir = path.join(kernelHome, 'state');
+      await mkdir(kernelStateDir, { recursive: true, mode: 0o700 });
+      const kernelJwt = signScopedKernelToken({
+        issuer: scopedIssuer,
+        secret: scopedSecret,
+        daemonId: directDaemonId,
+        realmId: 'default',
+        accountId: 'local-dev-account',
+        userId: 'local',
+      });
+      await writeFile(path.join(kernelStateDir, 'cloud-relay.json'), JSON.stringify({
+        kernel_id: directDaemonId,
+        profile: {
+          api_url: `http://127.0.0.1:${webPort}`,
+          email: 'local@chariox.test',
+          account_id: 'local-dev-account',
+          user_id: 'local',
+          account_slug: 'local-dev',
+          realm_id: 'default',
+          relay_url: `ws://127.0.0.1:${relayPort}`,
+          issuer_id: scopedIssuer,
+          kernel_id: directDaemonId,
+          kernel_enrolled: true,
+        },
+        relay_url: `ws://127.0.0.1:${relayPort}`,
+        relay_token: kernelJwt,
+      }, null, 2), { mode: 0o600 });
+    }
     const kernelChild = spawnLogged(suite.kernelBin, [], {
       ...(suite.preserveHome ? {} : { HOME: path.join(stateDir, 'home') }),
       CHARIOX_HOME: kernelHome,
@@ -180,8 +241,12 @@ async function runCharioxArm(runIndex, runDir) {
       CHARIOX_MCP_PORT: String(mcpPort),
       CHARIOX_CODEX_PORT: String(codexPort),
       CHARIOX_OPENCODE_PORT: String(opencodePort),
-      CHARIOX_RELAY_URL: `ws://127.0.0.1:${relayPort}`,
-      CHARIOX_RELAY_TOKEN: relayToken,
+      ...(useScopedDirect ? {
+        CHARIOX_DAEMON_ID: directDaemonId,
+      } : {
+        CHARIOX_RELAY_URL: `ws://127.0.0.1:${relayPort}`,
+        CHARIOX_RELAY_TOKEN: relayToken,
+      }),
       CHARIOX_DAEMON_ALIAS: `bench-r${runIndex}`,
       CHARIOX_KERNEL_BROWSER_EXECUTABLE: suite.chromePath ?? '/usr/bin/google-chrome',
       CHARIOX_KERNEL_BROWSER_HEADLESS: '0',
@@ -245,6 +310,12 @@ async function runCharioxArm(runIndex, runDir) {
       CHARIOX_LOCAL_RELAY_URL: relayPublicWss,
       CHARIOX_LOCAL_RELAY_TOKEN: relayToken,
       CHARIOX_LOCAL_REALM_ID: 'default',
+      ...(useScopedDirect ? {
+        CHARIOX_RELAY_SCOPED_ISSUER: scopedIssuer,
+        CHARIOX_RELAY_SCOPED_HMAC_SECRET: scopedSecret,
+        CHARIOX_LOCAL_ACCOUNT_ID: 'local-dev-account',
+        CHARIOX_LOCAL_USER_ID: 'local',
+      } : {}),
       CHARIOX_WEB_DIST_ROOT: suite.cloudWebDist,
     }, 'cloud-web');
 
@@ -258,7 +329,6 @@ async function runCharioxArm(runIndex, runDir) {
         if (out.includes('dark')) hostColorScheme = 'dark';
       } catch {}
     }
-    const expectedCarrier = shaped ? 'relay' : (suite.forceCarrier ?? 'direct');
     await writeFile(probeCfgPath, JSON.stringify({
       webOrigin: `http://127.0.0.1:${webPort}`,
       relayOrigin: relayPublicWss,
