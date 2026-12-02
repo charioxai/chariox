@@ -582,6 +582,10 @@ mod macos {
     /// processes. One gone meanwhile, or another user's (never a run's, and
     /// beyond this program's signals), is left out.
     fn table_since(start: u64) -> io::Result<Vec<(u32, Process)>> {
+        #[cfg(test)]
+        if fails_once(&CENSUS_FAILS, start) {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
         let mut table = Vec::new();
         for pid in all_processes()?.into_iter().filter(|pid| *pid > 1) {
             match process(pid) {
@@ -604,6 +608,9 @@ mod macos {
     /// Leader PIDs whose next reads fail, as with a descriptor shortage.
     #[cfg(test)]
     pub(crate) static LEADER_READS_FAIL: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+    /// Leader starts whose next process table reads fail.
+    #[cfg(test)]
+    pub(crate) static CENSUS_FAILS: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
 
     #[cfg(test)]
     fn fails_once(failing: &Mutex<BTreeMap<u64, usize>>, key: u64) -> bool {
@@ -691,8 +698,12 @@ mod macos {
             }
         }
         let Ok(table) = table else {
-            // It may have missed a member: the end is not over, and the
-            // noted members stay for the next step.
+            // It may have missed a member: the end is not over. The noted
+            // members are still signalled, each by its verified identity, and
+            // stay for the next step.
+            for (pid, start) in &state.members {
+                signal_verified(*pid, *start, libc::SIGKILL);
+            }
             return false;
         };
         let left = descendants(
@@ -745,8 +756,8 @@ mod tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
-    use super::macos::{process, RunGroup, LEADER_READS_FAIL, RECORD_READ_FAILS};
-    use crate::runtime::process_resources::{EndPoll, Run};
+    use super::macos::{process, RunGroup, CENSUS_FAILS, LEADER_READS_FAIL, RECORD_READ_FAILS};
+    use crate::runtime::process_resources::{EndKind, EndPoll, Run};
     use std::io::BufRead;
     use std::process::Stdio;
 
@@ -1132,6 +1143,45 @@ mod macos_tests {
         assert!(untouched, "a restart whose leader read failed signalled");
         assert!(chosen, "the next read did not end the restart");
         assert!(helper_gone, "the helper the restart chose outlived it");
+    }
+
+    /// A Stop (as the stop deadline: one step) whose process table cannot be
+    /// read after the leader's reap still ends the jobs noted at that reap,
+    /// each by its verified identity, and stays pending.
+    #[test]
+    fn a_stop_whose_process_table_cannot_be_read_still_ends_the_jobs_noted_at_the_leaders_reap() {
+        let run = Run::new("macos-census-fails").unwrap();
+        let (mut leader, job) = spawn_printing(
+            &run,
+            "(/usr/bin/perl -e 'setpgrp(0, 0); $|=1; print \"$$\\n\"; sleep 301' &); wait; sleep 301",
+        );
+        handed_off(job);
+        let start = process(leader.id()).unwrap().start;
+        restart(&run, leader.id());
+        assert!(
+            run.may_reap(),
+            "the restart is over: the leader may be reaped"
+        );
+        leader.wait().unwrap();
+        let kept = running(job);
+        CENSUS_FAILS.lock().unwrap().insert(start, 1);
+        run.request_end(EndKind::Whole);
+        let unread = run.poll_end();
+        let ended = gone_within(job, std::time::Duration::from_secs(2));
+        end_own(job);
+        assert!(
+            kept,
+            "a provider restart ended a job its launcher handed off"
+        );
+        assert_eq!(
+            unread,
+            EndPoll::Pending,
+            "a Stop whose process table could not be read reported the end over"
+        );
+        assert!(
+            ended,
+            "a Stop whose process table could not be read left a noted job running"
+        );
     }
 
     /// A leader whose first read fails at its start is read again on the
