@@ -30,14 +30,6 @@ step() {
   printf '%s\t%s\n' "$name" "$code" >>"$evidence/steps.tsv"
   if [[ $code != 0 ]]; then tail -n 25 "$evidence/$name.log"; return "$code"; fi
 }
-{
-  git -C "$oss_root" rev-parse HEAD
-  git -C "$oss_root" status --porcelain
-  git -C "$cloud_root" rev-parse HEAD
-  git -C "$cloud_root" status --porcelain
-  df -h /
-  free -h
-} >"$evidence/source-and-resources.txt"
 apps_root=$(realpath "${CHARIOX_APPS_ROOT:-$oss_root/..}")
 export CHARIOX_APPS_ROOT="$apps_root"
 excalidraw_dir="$apps_root/chariox-app-excalidraw"
@@ -45,6 +37,18 @@ univer_dir="$apps_root/chariox-app-univer"
 for dir in "$excalidraw_dir" "$univer_dir"; do
   if [[ ! -d "$dir" ]]; then echo "Missing standalone App checkout: $dir (set CHARIOX_APPS_ROOT)" >&2; exit 2; fi
 done
+{
+  printf 'oss\t%s\n' "$(git -C "$oss_root" rev-parse HEAD)"
+  git -C "$oss_root" status --porcelain
+  printf 'cloud\t%s\n' "$(git -C "$cloud_root" rev-parse HEAD)"
+  git -C "$cloud_root" status --porcelain
+  printf 'excalidraw\t%s\n' "$(git -C "$excalidraw_dir" rev-parse HEAD)"
+  git -C "$excalidraw_dir" status --porcelain
+  printf 'univer\t%s\n' "$(git -C "$univer_dir" rev-parse HEAD)"
+  git -C "$univer_dir" status --porcelain
+  df -h /
+  free -h
+} >"$evidence/source-and-resources.txt"
 cd "$oss_root"
 step install-excalidraw corepack pnpm --dir "$excalidraw_dir" install --ignore-workspace --frozen-lockfile --ignore-scripts
 step install-univer corepack pnpm --dir "$univer_dir" install --ignore-workspace --frozen-lockfile --ignore-scripts --config.auto-install-peers=false

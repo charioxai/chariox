@@ -365,6 +365,11 @@ checkouts of `charioxai/chariox-app-excalidraw` and `charioxai/chariox-app-unive
 in directories named `chariox-app-excalidraw` and `chariox-app-univer` under
 `CHARIOX_APPS_ROOT` (defaults to the OSS checkout's parent directory `..`),
 Corepack/pnpm/Node22, Chrome, strace, tcpdump and the lane's bounded-workload wrapper.
+`run-av1.sh` records the git `HEAD` and `status --porcelain` of OSS, Cloud,
+Excalidraw, and Univer in `source-and-resources.txt` before building; post-extraction
+reference reproductions pair with `charioxai/chariox-app-excalidraw` at `f5286cc05c`
+and `charioxai/chariox-app-univer` at `771e9893fe` (historical Round 4 captures below
+at OSS `f68df518db` predated extraction when both Apps lived under `examples/apps/`).
 
 Round 4 completed captures are in `appview/r4/final-15539/` and
 `appview/r4/final-15579/` beneath the evidence root above. Tested source is OSS
