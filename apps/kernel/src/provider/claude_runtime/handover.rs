@@ -270,6 +270,10 @@ struct ClaudeTurn {
     compactions: u64,
     #[serde(default)]
     compaction_started_at_ms: Option<u64>,
+    // How far the program read the hook events file the process goes on writing: the next one
+    // reads on from there and reports no event twice. A predecessor program hands none over.
+    #[serde(default)]
+    hook_events_offset: u64,
     start: ClaudeStartState,
 }
 
@@ -295,6 +299,7 @@ impl ClaudeTurn {
             main_stream_has_context: state.main_stream_has_context,
             compactions: state.compactions,
             compaction_started_at_ms: state.compaction_started_at_ms,
+            hook_events_offset: state.hook_events_offset,
             start: state
                 .turn_watchdog
                 .start_state(std::time::Instant::now(), crate::session::unix_epoch_ms()),
@@ -489,6 +494,7 @@ impl Adopted {
         state.main_stream_has_context = turn.main_stream_has_context;
         state.compactions = turn.compactions;
         state.compaction_started_at_ms = turn.compaction_started_at_ms;
+        state.hook_events_offset = turn.hook_events_offset;
         AdoptedTurn {
             turn_id: turn.active_turn_id,
             prompt_message: turn.active_prompt_message,

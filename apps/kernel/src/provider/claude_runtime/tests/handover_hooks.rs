@@ -358,3 +358,35 @@ fn a_claimed_claude_run_under_managed_isolation_mounts_the_hook_files_it_names()
     let binding = initialize_claude_runtime(&next).unwrap();
     binding.state.child.stop();
 }
+
+#[test]
+fn the_next_program_reads_on_from_the_hook_events_the_first_one_read() {
+    crate::test_support::isolated_env_test!();
+    let (_stub, request) = stub_claude();
+    let (run, _first_program_watch) = hand_over_a_running_turn(
+        &request,
+        |run, state| {
+            // The prompt hook reported the context the first program sent; it read the report.
+            std::fs::write(
+                &run.pty_env()["CHARIOX_CLAUDE_NATIVE_EVENTS"],
+                "{\"hook_event_name\":\"CharioxContextDelivered\"}\n",
+            )
+            .unwrap();
+            let read = drain_claude_events(run, state).unwrap();
+            assert!(
+                read.hook_context_delivered,
+                "the first program reads the receipt"
+            );
+        },
+        |_| {},
+    );
+    let next = claim_in_the_next_program(request, &run);
+    let (adopted_turn, own_turn, asked) = finish_the_turn_and_run_claudes_own_turn(&next);
+    assert!(
+        adopted_turn
+            .iter()
+            .all(|batch| !batch.hook_context_delivered),
+        "the next program reports again a receipt the first one read"
+    );
+    assert_claudes_own_turn_answered(&own_turn, asked);
+}
