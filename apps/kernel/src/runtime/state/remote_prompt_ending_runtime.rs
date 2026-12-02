@@ -10,7 +10,7 @@ use crate::durable_state::remote_prompt_settlements::{
 
 impl KernelRuntimeOwnedState {
     /// The turn's terminal history event, its git turn and its completion message, unless the
-    /// history already holds its settlement event.
+    /// history already holds its settlement event. The agent's Error came with the commit.
     pub(super) fn record_remote_prompt_ending_history(
         &self,
         settlement: &RemotePromptSettlement,
@@ -43,10 +43,6 @@ impl KernelRuntimeOwnedState {
         } else {
             crate::git_observer::CompletedTurnSettlementStatus::Completed
         };
-        if settlement.failed() {
-            self.agent_store
-                .mark_unexpected_provider_exit_error(agent_id, true)?;
-        }
         // The terminal event is the durable sign that this step ran, so it is its last write.
         self.operational_history_store.append_prompt_settlement(
             archive_enabled,
@@ -313,9 +309,10 @@ impl KernelRuntimeState {
         };
         for settlement in pending {
             if let Err(error) = self.finish_remote_prompt_settlement(&settlement).await {
+                self.retry_remote_prompt_settlement(&settlement.session_id, settlement.prompt.id());
                 crate::logging::warn_with_fields(
                     "durable_state.recovery",
-                    "could not finish a leased turn's committed ending; it stays recorded",
+                    "could not finish a leased turn's committed ending; it stays recorded and is retried",
                     serde_json::json!({
                         "session_id": settlement.session_id,
                         "agent_id": settlement.agent_id,
@@ -327,8 +324,63 @@ impl KernelRuntimeState {
         }
     }
 
-    /// History, task and workflow node of the ended turn, then the record goes.
+    /// Finishes the committed ending of `prompt_id` until it is written: a write that failed
+    /// leaves the record, and this retries it with the receipt retry's backoff. It ends when
+    /// the record is gone, whoever finished it.
+    pub(super) fn retry_remote_prompt_settlement(&self, session_id: &str, prompt_id: &str) {
+        let state = self.clone();
+        let (session_id, prompt_id) = (session_id.to_string(), prompt_id.to_string());
+        tokio::spawn(async move {
+            let mut attempt = 0_u32;
+            loop {
+                attempt = attempt.saturating_add(1);
+                tokio::time::sleep(
+                    super::remote_prompt_claim_runtime::remote_prompt_recovery_delay(attempt),
+                )
+                .await;
+                match state
+                    .resume_remote_prompt_settlement(&session_id, &prompt_id)
+                    .await
+                {
+                    Ok(()) => return,
+                    Err(error) if attempt == 1 || attempt.is_multiple_of(12) => {
+                        crate::logging::warn_with_fields(
+                            "daemon.remote_prompt_dispatch",
+                            "a leased turn's committed ending could not finish yet; retrying",
+                            serde_json::json!({
+                                "session_id": session_id,
+                                "prompt_id": prompt_id,
+                                "attempt": attempt,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+    }
+
+    /// History, task and workflow node of the ended turn, then the record goes. One finisher
+    /// at a time per record, so two never both write a step the other has not marked yet.
     pub(super) async fn finish_remote_prompt_settlement(
+        &self,
+        settlement: &RemotePromptSettlement,
+    ) -> Result<(), DaemonError> {
+        let Some(_finisher) = SettlementFinisher::claim(
+            &self.owned.remote_prompt_settlement_finishers,
+            &settlement.session_id,
+            settlement.prompt.id(),
+        ) else {
+            return Err(DaemonError::LocalTransport {
+                operation: "finish leased turn ending",
+                message: "another finisher is writing this ending".into(),
+            });
+        };
+        self.finish_remote_prompt_settlement_once(settlement).await
+    }
+
+    async fn finish_remote_prompt_settlement_once(
         &self,
         settlement: &RemotePromptSettlement,
     ) -> Result<(), DaemonError> {
@@ -393,6 +445,39 @@ impl KernelRuntimeState {
         owned
             .durable_state_store
             .finish_remote_prompt_settlement(settlement)
+    }
+}
+
+/// The one finisher of a record, released when it returns or is dropped.
+struct SettlementFinisher {
+    finishers: Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl SettlementFinisher {
+    fn claim(
+        finishers: &Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
+        session_id: &str,
+        prompt_id: &str,
+    ) -> Option<Self> {
+        let key = (session_id.to_string(), prompt_id.to_string());
+        finishers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone())
+            .then(|| Self {
+                finishers: Arc::clone(finishers),
+                key,
+            })
+    }
+}
+
+impl Drop for SettlementFinisher {
+    fn drop(&mut self) {
+        self.finishers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 

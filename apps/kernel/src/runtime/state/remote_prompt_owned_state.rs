@@ -667,6 +667,11 @@ impl KernelRuntimeOwnedState {
                         return Err(error);
                     }
                     agents.set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
+                    // A failed turn puts its agent in Error here, once: finishing its record
+                    // later never puts Error over a turn that started since.
+                    if record.failed() {
+                        agents.set_agent_state(agent_id, crate::agent::AgentState::Error)?;
+                    }
                     settlement = Some(record);
                     Ok(())
                 },

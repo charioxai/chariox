@@ -88,6 +88,88 @@ async fn a_rejection_whose_task_block_failed_is_finished_by_the_receipt_retry() 
     );
 }
 
+// The worker refuses the submission itself and the refusal's task block fails once: the home
+// finishes the committed refusal by itself, without a receipt retry or a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_refusal_whose_task_block_failed_is_finished_without_a_restart() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let fixture = make_receipt_reconciliation_fixture(&relay_url, "direct-refusal").await;
+    let session_id = fixture.session_id.clone();
+    let agent_id = fixture.agent_id.clone();
+    let prompt_id = fixture.dispatch.prompt_id.clone();
+    begin_working_task(&fixture.runtime, &session_id, &agent_id, &prompt_id);
+    let fault = rusqlite::Connection::open(fixture.runtime.owned.durable_state_store.path())
+        .expect("durable store should open");
+    fault
+        .execute_batch(
+            "CREATE TRIGGER fail_direct_refusal_block BEFORE INSERT ON agent_interrupted_blocks
+             BEGIN SELECT RAISE(FAIL, 'injected task block failure'); END;",
+        )
+        .expect("fault trigger should install");
+    fixture
+        .runtime
+        .spawn_remote_prompt_dispatch(fixture.dispatch.clone());
+    let submission = receive_fake_worker_peer_request(
+        &listener,
+        &fixture.worker_id,
+        &fixture.worker_machine_id,
+        &fixture.worker_public_key,
+        &fixture.worker_private_key,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            submission.request,
+            crate::transport::relay_peer::RelayPeerRequest::SubmitLeasedPrompt { .. }
+        ),
+        "the home submits the turn"
+    );
+    send_fake_worker_peer_error(
+        submission,
+        &fixture.worker_id,
+        "action_not_allowed",
+        "the worker refuses this turn",
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !crate::runtime::state::remote_prompt_dispatch_execution_runtime::remote_prompt_dispatch_test_stages(&format!("{session_id}/{prompt_id}"))
+        .contains("rejected_ending_unfinished")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the refusal's own run never failed its task block"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        fixture
+            .runtime
+            .owned
+            .durable_state_store
+            .pending_remote_prompt_settlement(&session_id, &prompt_id)
+            .expect("settlement records should load")
+            .is_some(),
+        "the refusal whose task block failed keeps its record"
+    );
+    fault
+        .execute_batch("DROP TRIGGER fail_direct_refusal_block;")
+        .expect("fault trigger should drop");
+    // Nothing else starts a retry here: no receipt reconciliation, no restart.
+    wait_for_the_record_to_finish(&fixture.runtime, &session_id, &prompt_id).await;
+    assert_rejection_finished_with_reason(
+        &fixture.runtime,
+        &session_id,
+        &agent_id,
+        &prompt_id,
+        RefusedTurnEnd::TaskBlocked,
+        "could not start the provider",
+    );
+}
+
 // The refusal's own run fails to write its workflow node's failure: the node stays as it was
 // with the record, and the receipt retry fails it once with the refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -366,6 +448,17 @@ fn assert_rejection_finished(
     prompt_id: &str,
     end: RefusedTurnEnd<'_>,
 ) {
+    assert_rejection_finished_with_reason(runtime, session_id, agent_id, prompt_id, end, REASON);
+}
+
+fn assert_rejection_finished_with_reason(
+    runtime: &KernelRuntimeState,
+    session_id: &str,
+    agent_id: &str,
+    prompt_id: &str,
+    end: RefusedTurnEnd<'_>,
+    reason: &str,
+) {
     let owned = &runtime.owned;
     let events = owned
         .operational_history_store
@@ -385,7 +478,7 @@ fn assert_rejection_finished(
         ["reason"]
         .as_str()
         .expect("the failed turn carries the refusal's reason");
-    assert!(recorded_reason.contains(REASON), "{recorded_reason}");
+    assert!(recorded_reason.contains(reason), "{recorded_reason}");
     let merge_key = format!("remote-dispatch-error:{prompt_id}");
     let errors = events
         .iter()
@@ -414,7 +507,7 @@ fn assert_rejection_finished(
                     tasks[0]
                 );
                 assert_eq!(tasks[0].revision, 2, "blocked once: {:?}", tasks[0]);
-                assert!(tasks[0].reason.contains(REASON), "{:?}", tasks[0]);
+                assert!(tasks[0].reason.contains(reason), "{:?}", tasks[0]);
             } else {
                 assert_eq!(
                     tasks[0].state,

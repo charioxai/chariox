@@ -546,6 +546,8 @@ struct KernelRuntimeOwnedState {
     remote_prompt_recoveries: remote_prompt_claim_runtime::RemotePromptRecoveryClaimStore,
     remote_steer_receipt_reconciliations:
         Arc<std::sync::Mutex<BTreeSet<(String, String, String)>>>,
+    /// The committed leased endings (session, prompt) one finisher is writing right now.
+    remote_prompt_settlement_finishers: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
     agent_trigger_gateways: agent_trigger_gateway::AgentTriggerGatewayStore,
     workflow_publication_runtimes:
         crate::runtime::state::workflow_publication_runtime_lifecycle::WorkflowPublicationRuntimeProcessStore,
@@ -1516,6 +1518,7 @@ impl KernelRuntimeState {
                 remote_steer_receipt_reconciliations: Arc::new(std::sync::Mutex::new(
                     BTreeSet::new(),
                 )),
+                remote_prompt_settlement_finishers: Arc::default(),
                 slice_private_relay_connectors,
                 agent_trigger_gateways: Default::default(),
                 workflow_publication_runtimes:

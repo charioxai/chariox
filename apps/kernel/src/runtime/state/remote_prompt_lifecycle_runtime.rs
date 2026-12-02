@@ -1042,10 +1042,13 @@ impl KernelRuntimeState {
             Some((prompt_id, remote_execution)),
         )?;
         // The successor goes to its worker even if the ending cannot finish yet: its record
-        // keeps it for the receipt's retry or the next restart.
+        // keeps it, and it is retried until written.
         let finished = self
             .resume_remote_prompt_settlement(session_id, completion.completed.id())
             .await;
+        if finished.is_err() {
+            self.retry_remote_prompt_settlement(session_id, completion.completed.id());
+        }
         if let Some(started_next) = completion.started_next.as_ref() {
             let agent = self.owned.agent_store.get_agent(target_agent_id)?;
             let remote_prompt = started_next.prompt().to_string();

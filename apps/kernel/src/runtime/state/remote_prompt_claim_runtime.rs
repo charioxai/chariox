@@ -1428,7 +1428,7 @@ impl KernelRuntimeState {
     }
 }
 
-fn remote_prompt_recovery_delay(attempt: u32) -> std::time::Duration {
+pub(super) fn remote_prompt_recovery_delay(attempt: u32) -> std::time::Duration {
     let multiplier = 1_u64 << attempt.saturating_sub(1).min(3);
     std::time::Duration::from_millis(500_u64.saturating_mul(multiplier))
 }
