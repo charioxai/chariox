@@ -279,7 +279,8 @@ function decodeChromiumString(buf) {
   if (!buf || buf.length === 0) return "";
   const encoding = buf[0];
   const body = buf.subarray(1);
-  if (encoding === 1) return body.toString("utf8");
+  // Chromium DOMStorage tags: 0 = UTF-16LE, 1 = 8-bit Latin-1 (ISO-8859-1, NOT UTF-8).
+  if (encoding === 1) return body.toString("latin1");
   if (encoding === 0) return body.toString("utf16le");
   return buf.toString("utf8");
 }
@@ -457,6 +458,7 @@ function isBaseRevisionCompatibleWithSaved(baseRevision, savedRevision) {
   return true;
 }
 
+const CUTOVER_DRAFT_INDEX_KEY = "chariox.cutover.draft-keys.v1";
 const REGISTERED_DRAFT_STORAGE_KEY_RE = /^chariox\.(?:[a-z0-9-]+\.)*(?:form-)?draft(?:[.:].*)?$/i;
 
 export function isRegisteredDraftStorageKey(key) {
@@ -700,9 +702,7 @@ export async function readProfileDraftsFromDisk(profileDir) {
       if (!label) continue;
       const storageKey = decodeChromiumString(key.subarray(sep + 1));
       const storageVal = decodeChromiumString(value);
-      // Only inventory registered Chariox App draft keys so ordinary preferences
-      // (such as theme or UI layout strings) never hold cutover or break workbook matching.
-      if (!storageKey || !isRegisteredDraftStorageKey(storageKey) || !storageVal || storageVal === "{}" || storageVal === "null") continue;
+      if (!storageKey || !storageVal || storageVal === "{}" || storageVal === "null") continue;
       let bucket = byOrigin.get(origin);
       if (!bucket) {
         bucket = { origin, label, entries: {} };
@@ -711,7 +711,26 @@ export async function readProfileDraftsFromDisk(profileDir) {
       bucket.entries[storageKey] = storageVal;
     }
     for (const bucket of [...byOrigin.values()].sort((a, b) => a.origin.localeCompare(b.origin))) {
-      const keys = Object.keys(bucket.entries).sort();
+      const indexedDraftKeys = new Set();
+      if (Object.hasOwn(bucket.entries, CUTOVER_DRAFT_INDEX_KEY)) {
+        let parsedIndex;
+        try {
+          parsedIndex = JSON.parse(bucket.entries[CUTOVER_DRAFT_INDEX_KEY]);
+        } catch (error) {
+          throw new Error(`corrupt predecessor draft key index for ${bucket.origin}: ${error?.message ?? error}`);
+        }
+        if (!Array.isArray(parsedIndex) || parsedIndex.some((entry) => typeof entry !== "string" || !entry)) {
+          throw new Error(`corrupt predecessor draft key index for ${bucket.origin}: expected string array`);
+        }
+        for (const k of parsedIndex) {
+          if (k !== CUTOVER_DRAFT_INDEX_KEY) indexedDraftKeys.add(k);
+        }
+      }
+      // Inventory registered Chariox draft keys plus any legacy beforeUpdate keys recorded
+      // in chariox.cutover.draft-keys.v1, keeping ordinary preferences (e.g. theme) out.
+      const keys = Object.keys(bucket.entries)
+        .filter((k) => k !== CUTOVER_DRAFT_INDEX_KEY && (isRegisteredDraftStorageKey(k) || indexedDraftKeys.has(k)))
+        .sort();
       for (const storageKey of keys) {
         const normalized = normalizeDraftRecord({
           dirty: true,
@@ -1089,16 +1108,13 @@ export class AppCutoverBarrier {
       if (sha256Hex(payloadBytes) !== envelope.sha256.toLowerCase()) {
         throw new Error(`outgoing recovery file digest mismatch: ${copyPath}`);
       }
-      if (this.persistedResolutions.has(this.resolutionKey(envelope.id, envelope.sha256))) {
-        continue;
-      }
       let parsedPayload = null;
       try {
         parsedPayload = JSON.parse(payloadBytes.toString("utf8"));
       } catch {
         parsedPayload = payloadBytes.toString("utf8");
       }
-      recovered.push({
+      const candidate = {
         id: envelope.id,
         kind: envelope.kind,
         reason: envelope.reason ?? "recovered-outgoing",
@@ -1114,7 +1130,20 @@ export class AppCutoverBarrier {
         bytes: payloadBytes.byteLength,
         copyPath,
         dirty: true,
-      });
+      };
+      const saved = this.persistedResolutions.get(this.resolutionKey(candidate.id, candidate.sha256));
+      if (saved && saved.sha256 === candidate.sha256) {
+        if (saved.kind === "exported" || saved.kind === "discarded") {
+          continue;
+        }
+        if (saved.kind === "saved") {
+          const current = this.findCurrentSaveReceipt(candidate);
+          if (current && current.receiptId === saved.saveReceiptId && this.isSaveReceiptCurrentForItem(current, candidate)) {
+            continue;
+          }
+        }
+      }
+      recovered.push(candidate);
     }
     return recovered;
   }
@@ -1577,11 +1606,10 @@ export class AppCutoverBarrier {
       const saved = this.persistedResolutions.get(this.resolutionKey(item.id, item.sha256));
       if (saved && saved.sha256 === item.sha256) {
         if (saved.kind === "saved") {
+          // Never trust a persisted Saved resolution without live proof that it is still
+          // the current durable backend revision/content (e.g. after a controller restart).
           const current = this.findCurrentSaveReceipt(item);
-          const stillCurrent = current
-            ? current.receiptId === saved.saveReceiptId && this.isSaveReceiptCurrentForItem(current, item)
-            : isBaseRevisionCompatibleWithSaved(item.baseRevision, saved.savedRevision);
-          if (stillCurrent) {
+          if (current && current.receiptId === saved.saveReceiptId && this.isSaveReceiptCurrentForItem(current, item)) {
             state.resolutions.set(item.id, { ...saved, cutoverId });
             return;
           }
@@ -1602,7 +1630,6 @@ export class AppCutoverBarrier {
           cutoverId,
         };
         state.resolutions.set(item.id, autoResolution);
-        this.persistedResolutions.set(this.resolutionKey(item.id, item.sha256), autoResolution);
       }
     };
     for (const tab of state.trackedTabs.values()) hydrateResolved(tab);
@@ -1875,9 +1902,11 @@ export class AppCutoverBarrier {
         "Uncaptured Tab discard approval must bind to an active held cutover operation",
       );
     }
-    // Persist cross-attempt resolution ONLY when bound to a real captured content SHA-256.
-    // Uncaptured discards stay scoped strictly to the exact held cutover operation.
-    if (!item.captureError && typeof item.sha256 === "string" && /^[0-9a-f]{64}$/i.test(item.sha256)) {
+    // Persist cross-attempt resolution ONLY for immutable resolutions (exported / discarded)
+    // bound to a real captured content SHA-256. Saved resolutions require live verification
+    // against the current backend save receipt so a later superseding save or controller
+    // restart can never pass a stale draft as Saved.
+    if (kind !== "saved" && !item.captureError && typeof item.sha256 === "string" && /^[0-9a-f]{64}$/i.test(item.sha256)) {
       this.persistedResolutions.set(this.resolutionKey(item.id, item.sha256), resolution);
       await this.savePersistedResolutions(recoveryDir);
     }

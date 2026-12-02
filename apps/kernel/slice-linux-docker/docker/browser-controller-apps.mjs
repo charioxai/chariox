@@ -244,26 +244,64 @@ const BRIDGE_SOURCE = `(() => {
         };
       }
     }
-    const viewAgent = globalThis.__charioxViewAgent;
-    if (typeof viewAgent?.prepareCutover === "function") {
-      const prep = await viewAgent.prepareCutover(timeoutMs);
-      if (!prep || prep.ok !== true) {
-        return {
-          ok: false,
-          hookInstalled: true,
-          code: prep?.code || "before_update_failed",
-          message: prep?.message || "beforeUpdate handler failed during cutover capture",
-        };
+    const DRAFT_INDEX_KEY = "chariox.cutover.draft-keys.v1";
+    const draftKeyRe = /^chariox\\.(?:[a-z0-9-]+\\.)*(?:form-)?draft(?:[.:].*)?$/i;
+    const snapshotLocalStorage = () => {
+      const snap = new Map();
+      const ls = globalThis.localStorage;
+      if (!ls) return snap;
+      for (let i = 0; i < (ls.length ?? 0); i++) {
+        const k = ls.key(i);
+        if (k) snap.set(k, ls.getItem(k));
       }
-    } else if (typeof viewAgent?.prepareUpdate === "function") {
-      const prep = await viewAgent.prepareUpdate();
-      if (!prep || prep.ok !== true || prep.value?.saved !== true) {
-        return {
-          ok: false,
-          hookInstalled: true,
-          code: prep?.code || "before_update_timeout",
-          message: prep?.message || "beforeUpdate handler did not settle during cutover capture",
+      return snap;
+    };
+    let beforeLs;
+    try {
+      beforeLs = snapshotLocalStorage();
+    } catch (error) {
+      return { ok: false, hookInstalled: true, code: "local_storage_unreadable", message: String(error?.message ?? error) };
+    }
+    const touchedDuringBeforeUpdate = new Set();
+    const ls = globalThis.localStorage;
+    const origSetItem = typeof ls?.setItem === "function" ? ls.setItem : null;
+    let wrappedSetItem = false;
+    if (ls && origSetItem) {
+      try {
+        ls.setItem = function (k, v) {
+          const keyStr = String(k);
+          if (keyStr && keyStr !== DRAFT_INDEX_KEY) touchedDuringBeforeUpdate.add(keyStr);
+          return origSetItem.call(this, k, v);
         };
+        wrappedSetItem = true;
+      } catch {}
+    }
+    const viewAgent = globalThis.__charioxViewAgent;
+    try {
+      if (typeof viewAgent?.prepareCutover === "function") {
+        const prep = await viewAgent.prepareCutover(timeoutMs);
+        if (!prep || prep.ok !== true) {
+          return {
+            ok: false,
+            hookInstalled: true,
+            code: prep?.code || "before_update_failed",
+            message: prep?.message || "beforeUpdate handler failed during cutover capture",
+          };
+        }
+      } else if (typeof viewAgent?.prepareUpdate === "function") {
+        const prep = await viewAgent.prepareUpdate();
+        if (!prep || prep.ok !== true || prep.value?.saved !== true) {
+          return {
+            ok: false,
+            hookInstalled: true,
+            code: prep?.code || "before_update_timeout",
+            message: prep?.message || "beforeUpdate handler did not settle during cutover capture",
+          };
+        }
+      }
+    } finally {
+      if (wrappedSetItem) {
+        try { ls.setItem = origSetItem; } catch {}
       }
     }
     if (typeof viewAgent?.exportCutoverDraft === "function") {
@@ -272,14 +310,47 @@ const BRIDGE_SOURCE = `(() => {
     }
     const localDrafts = {};
     try {
-      // Only inventory registered Chariox App draft keys so ordinary preferences
-      // (e.g. theme or sidebar state) never hold cutover or pollute workbook reconciliation.
-      const draftKeyRe = /^chariox\.(?:[a-z0-9-]+\.)*(?:form-)?draft(?:[.:].*)?$/i;
-      for (let i = 0; i < (globalThis.localStorage?.length ?? 0); i++) {
-        const k = globalThis.localStorage.key(i);
-        if (!k || !draftKeyRe.test(k)) continue;
-        const v = globalThis.localStorage.getItem(k);
-        if (v && v !== "{}" && v !== "null") localDrafts[k] = v;
+      const afterLs = snapshotLocalStorage();
+      const indexedDraftKeys = new Set();
+      const existingIndexRaw = afterLs.get(DRAFT_INDEX_KEY);
+      if (typeof existingIndexRaw === "string" && existingIndexRaw.length > 0) {
+        let parsedIndex;
+        try {
+          parsedIndex = JSON.parse(existingIndexRaw);
+        } catch (error) {
+          return { ok: false, hookInstalled: true, code: "corrupt_draft_key_index", message: String(error?.message ?? error) };
+        }
+        if (!Array.isArray(parsedIndex) || parsedIndex.some((entry) => typeof entry !== "string" || !entry)) {
+          return { ok: false, hookInstalled: true, code: "corrupt_draft_key_index", message: "Invalid cutover draft key index" };
+        }
+        for (const k of parsedIndex) {
+          const v = afterLs.get(k);
+          if (k !== DRAFT_INDEX_KEY && v && v !== "{}" && v !== "null") indexedDraftKeys.add(k);
+        }
+      }
+      // Any LocalStorage key written or modified during beforeUpdate (e.g. a legacy handler
+      // writing an arbitrary key like "editorDraft") is recorded in the origin's draft index
+      // so both live capture and cold disk inventory preserve it while skipping preferences.
+      for (const [k, v] of afterLs.entries()) {
+        if (k === DRAFT_INDEX_KEY || !v || v === "{}" || v === "null") continue;
+        if (touchedDuringBeforeUpdate.has(k) || !beforeLs.has(k) || beforeLs.get(k) !== v) {
+          if (!draftKeyRe.test(k)) indexedDraftKeys.add(k);
+        }
+      }
+      if (ls && origSetItem) {
+        const sortedIndex = [...indexedDraftKeys].sort();
+        const serializedIndex = sortedIndex.length > 0 ? JSON.stringify(sortedIndex) : null;
+        if (serializedIndex !== null && serializedIndex !== existingIndexRaw) {
+          origSetItem.call(ls, DRAFT_INDEX_KEY, serializedIndex);
+        } else if (serializedIndex === null && existingIndexRaw && typeof ls.removeItem === "function") {
+          ls.removeItem(DRAFT_INDEX_KEY);
+        }
+      }
+      for (const [k, v] of afterLs.entries()) {
+        if (k === DRAFT_INDEX_KEY || !v || v === "{}" || v === "null") continue;
+        if (draftKeyRe.test(k) || indexedDraftKeys.has(k)) {
+          localDrafts[k] = v;
+        }
       }
     } catch (error) {
       return { ok: false, hookInstalled: true, code: "local_storage_unreadable", message: String(error?.message ?? error) };

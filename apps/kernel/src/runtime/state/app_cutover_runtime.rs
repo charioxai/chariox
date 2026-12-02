@@ -150,6 +150,7 @@ impl KernelRuntimeState {
         // Anchor lease renewal BEFORE fan-out so controller fan-out latency is subtracted
         // from rather than added to the remaining live-fence window.
         let op_started = Instant::now();
+        let mut resolve_target_scope: Option<String> = None;
         let (request, operation_id) = match action {
             AppTabCutoverBarrierAction::Begin => {
                 if let Some(active) = self.active_app_tab_cutover_lease() {
@@ -394,6 +395,30 @@ impl KernelRuntimeState {
                         });
                     }
                 };
+                // Route every resolution strictly to the single host scope the owner approved
+                // so identical profile draft IDs across two Rooms or profiles never cross-resolve.
+                let target_scope = map
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| DaemonError::MachineRequest {
+                        code: "invalid_request".into(),
+                        message: "App Tab cutover resolve requires the target host 'scope' from the reported blocker (e.g. 'room:<session_id>', 'user:<user>', or 'profile:<key>')".into(),
+                    })?;
+                if !target_scope.starts_with("room:")
+                    && !target_scope.starts_with("user:")
+                    && !target_scope.starts_with("profile:")
+                {
+                    return Err(DaemonError::MachineRequest {
+                        code: "invalid_request".into(),
+                        message: format!(
+                            "Unsupported App Tab cutover resolve host scope: {target_scope}"
+                        ),
+                    });
+                }
+                resolve_target_scope = Some(target_scope);
                 // Never trust caller-supplied internal owner fields; stamp the kernel-authenticated owner.
                 map.remove("_authenticatedOwner");
                 map.remove("_authenticated_owner");
@@ -415,129 +440,154 @@ impl KernelRuntimeState {
         let mut resolve_matched = 0usize;
 
         // 1. User-domain kernel browser hosts (both live and cold on-disk profiles).
-        let browser_host = self.owned.kernel_browser_host.clone();
-        let method = request.method();
-        let params = request.params();
-        match tokio::task::spawn_blocking(move || browser_host.cutover_barrier(method, params))
+        let dispatch_kernel_host = match resolve_target_scope.as_deref() {
+            None => true,
+            Some(scope) => scope.starts_with("user:") || scope.starts_with("profile:"),
+        };
+        if dispatch_kernel_host {
+            let browser_host = self.owned.kernel_browser_host.clone();
+            let method = request.method();
+            let params = request.params();
+            let scope_filter = resolve_target_scope.clone();
+            match tokio::task::spawn_blocking(move || {
+                browser_host.cutover_barrier(method, params, scope_filter.as_deref())
+            })
             .await
-        {
-            Ok(Ok(results)) => {
-                for (scope, result) in results {
-                    if action == AppTabCutoverBarrierAction::Resolve {
-                        if result.get("matched") != Some(&Value::Bool(false)) {
-                            resolve_matched += 1;
-                            hosts.push(json!({ "scope": scope, "result": result }));
+            {
+                Ok(Ok(results)) => {
+                    for (scope, result) in results {
+                        if action == AppTabCutoverBarrierAction::Resolve {
+                            if result.get("matched") != Some(&Value::Bool(false)) {
+                                resolve_matched += 1;
+                                hosts.push(json!({ "scope": scope, "result": result }));
+                            }
+                        } else {
+                            collect_host_cutover_outcome(scope, result, &mut blockers, &mut hosts);
                         }
-                    } else {
-                        collect_host_cutover_outcome(scope, result, &mut blockers, &mut hosts);
                     }
                 }
-            }
-            Ok(Err(error)) => {
-                if action == AppTabCutoverBarrierAction::Resolve {
-                    return Err(DaemonError::MachineRequest {
-                        code: "app_cutover_resolve_failed".into(),
-                        message: format!("kernel browser host cutover resolution failed: {error}"),
-                    });
+                Ok(Err(error)) => {
+                    if action == AppTabCutoverBarrierAction::Resolve {
+                        return Err(DaemonError::MachineRequest {
+                            code: "app_cutover_resolve_failed".into(),
+                            message: format!(
+                                "kernel browser host cutover resolution failed: {error}"
+                            ),
+                        });
+                    }
+                    blockers.push(json!({
+                        "kind": "host_unreachable",
+                        "scope": "kernel_browser_host",
+                        "message": format!("kernel browser host cutover barrier failed: {error}"),
+                    }));
                 }
-                blockers.push(json!({
-                    "kind": "host_unreachable",
-                    "scope": "kernel_browser_host",
-                    "message": format!("kernel browser host cutover barrier failed: {error}"),
-                }));
-            }
-            Err(error) => {
-                if action == AppTabCutoverBarrierAction::Resolve {
-                    return Err(DaemonError::MachineRequest {
-                        code: "app_cutover_resolve_failed".into(),
-                        message: format!(
-                            "kernel browser host cutover resolution task failed: {error}"
-                        ),
-                    });
+                Err(error) => {
+                    if action == AppTabCutoverBarrierAction::Resolve {
+                        return Err(DaemonError::MachineRequest {
+                            code: "app_cutover_resolve_failed".into(),
+                            message: format!(
+                                "kernel browser host cutover resolution task failed: {error}"
+                            ),
+                        });
+                    }
+                    blockers.push(json!({
+                        "kind": "host_unreachable",
+                        "scope": "kernel_browser_host",
+                        "message": format!("kernel browser host cutover task failed: {error}"),
+                    }));
                 }
-                blockers.push(json!({
-                    "kind": "host_unreachable",
-                    "scope": "kernel_browser_host",
-                    "message": format!("kernel browser host cutover task failed: {error}"),
-                }));
             }
         }
 
         // 2. Active Room browser controllers: BOTH running environment slices AND any
         // locally leased Room browser controller that has no environment-slice record.
-        let mut room_sessions: BTreeSet<String> = self
-            .owned
-            .session_store
-            .list_all_sessions()
-            .into_iter()
-            .filter_map(|session| {
-                let slice = self.owned.slice_store.environment_slice(session.id())?;
-                (slice.status == crate::slice::SliceStatus::Running)
-                    .then(|| session.id().to_string())
-            })
-            .collect();
-        if self
-            .owned
-            .config_projection
-            .snapshot()
-            .room_environment_worker_binding
-            .is_none()
-        {
-            if let Some(local_session_id) = self
+        let dispatch_rooms = match resolve_target_scope.as_deref() {
+            None => true,
+            Some(scope) => scope.starts_with("room:"),
+        };
+        if dispatch_rooms {
+            let mut room_sessions: BTreeSet<String> = self
                 .owned
-                .browser_controller_processes
-                .local_leased_session_id()
+                .session_store
+                .list_all_sessions()
+                .into_iter()
+                .filter_map(|session| {
+                    let slice = self.owned.slice_store.environment_slice(session.id())?;
+                    (slice.status == crate::slice::SliceStatus::Running)
+                        .then(|| session.id().to_string())
+                })
+                .collect();
+            if self
+                .owned
+                .config_projection
+                .snapshot()
+                .room_environment_worker_binding
+                .is_none()
             {
-                room_sessions.insert(local_session_id);
+                if let Some(local_session_id) = self
+                    .owned
+                    .browser_controller_processes
+                    .local_leased_session_id()
+                {
+                    room_sessions.insert(local_session_id);
+                }
             }
-        }
 
-        for session_id in room_sessions {
-            let scope = format!("room:{session_id}");
-            match Box::pin(self.room_browser_controller_command(
-                &session_id,
-                RoomBrowserControllerCommand::AppView {
-                    request: request.clone(),
-                },
-            ))
-            .await
-            {
-                Ok(RoomBrowserControllerResult::AppView {
-                    result: Some(value),
-                }) => {
-                    if action == AppTabCutoverBarrierAction::Resolve {
-                        resolve_matched += 1;
-                        hosts.push(json!({ "scope": scope, "result": value }));
-                    } else {
-                        collect_host_cutover_outcome(scope, value, &mut blockers, &mut hosts);
+            let target_room_session = resolve_target_scope
+                .as_deref()
+                .and_then(|scope| scope.strip_prefix("room:"));
+            for session_id in room_sessions {
+                if let Some(wanted_session) = target_room_session {
+                    if session_id != wanted_session {
+                        continue;
                     }
                 }
-                Ok(_) => {
-                    if action != AppTabCutoverBarrierAction::Resolve {
-                        blockers.push(json!({
-                            "kind": "host_unreachable",
-                            "scope": scope,
-                            "message": "Room browser controller returned no cutover barrier state",
-                        }));
-                    }
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    if action == AppTabCutoverBarrierAction::Resolve {
-                        if !message.contains("app_cutover_unknown_item")
-                            && !message.contains("Unknown cutover item")
-                        {
-                            return Err(DaemonError::MachineRequest {
-                                code: "app_cutover_resolve_failed".into(),
-                                message: format!("Room browser controller cutover resolution failed ({scope}): {message}"),
-                            });
+                let scope = format!("room:{session_id}");
+                match Box::pin(self.room_browser_controller_command(
+                    &session_id,
+                    RoomBrowserControllerCommand::AppView {
+                        request: request.clone(),
+                    },
+                ))
+                .await
+                {
+                    Ok(RoomBrowserControllerResult::AppView {
+                        result: Some(value),
+                    }) => {
+                        if action == AppTabCutoverBarrierAction::Resolve {
+                            resolve_matched += 1;
+                            hosts.push(json!({ "scope": scope, "result": value }));
+                        } else {
+                            collect_host_cutover_outcome(scope, value, &mut blockers, &mut hosts);
                         }
-                    } else {
-                        blockers.push(json!({
-                            "kind": "host_unreachable",
-                            "scope": scope,
-                            "message": format!("Room browser controller cutover barrier failed: {message}"),
-                        }));
+                    }
+                    Ok(_) => {
+                        if action != AppTabCutoverBarrierAction::Resolve {
+                            blockers.push(json!({
+                                "kind": "host_unreachable",
+                                "scope": scope,
+                                "message": "Room browser controller returned no cutover barrier state",
+                            }));
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        if action == AppTabCutoverBarrierAction::Resolve {
+                            if !message.contains("app_cutover_unknown_item")
+                                && !message.contains("Unknown cutover item")
+                            {
+                                return Err(DaemonError::MachineRequest {
+                                    code: "app_cutover_resolve_failed".into(),
+                                    message: format!("Room browser controller cutover resolution failed ({scope}): {message}"),
+                                });
+                            }
+                        } else {
+                            blockers.push(json!({
+                                "kind": "host_unreachable",
+                                "scope": scope,
+                                "message": format!("Room browser controller cutover barrier failed: {message}"),
+                            }));
+                        }
                     }
                 }
             }
@@ -940,12 +990,42 @@ mod tests {
             .await
             .is_err());
 
+        // Resolve without target host scope MUST fail closed with invalid_request.
+        let unscoped_resolve_req =
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Resolve,
+                operation_id: None,
+                handoff_token: None,
+                resolution: Some(json!({
+                    "itemId": "profile-draft:missing:id:0000",
+                    "kind": "discarded",
+                })),
+            });
+        let mut host_unscoped_resolve = KernelCommand::from_local_request(
+            "cutover-host-resolve-unscoped",
+            None,
+            None,
+            &unscoped_resolve_req,
+        );
+        host_unscoped_resolve.caller = host_unscoped_resolve
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+        let unscoped_err = router
+            .dispatch(host_unscoped_resolve, unscoped_resolve_req)
+            .await
+            .unwrap_err();
+        assert!(
+            unscoped_err.to_string().contains("scope"),
+            "unexpected unscoped resolve error: {unscoped_err}"
+        );
+
         let unknown_resolve_req =
             LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
                 action: AppTabCutoverBarrierAction::Resolve,
                 operation_id: None,
                 handoff_token: None,
                 resolution: Some(json!({
+                    "scope": "profile:missing",
                     "itemId": "profile-draft:missing:id:0000",
                     "kind": "discarded",
                     "_authenticatedOwner": "spoofed-attacker"
@@ -1297,5 +1377,504 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn cutover_resolve_routes_only_to_approved_room_scope_with_identical_draft_ids() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use chariox_relay::protocol::{DaemonRegistration, RelayEnvelope};
+        use chariox_relay::{RelayConfig, RelayServer};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::sync::oneshot;
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+        use crate::session::CreateSessionRequest;
+        use crate::slice::{
+            CreateSliceInput, SliceBackendKind, SliceDisplayBackend, SliceDisplayMode,
+            SliceRelayEndpoint, SliceStatus,
+        };
+        use crate::transport::relay_crypto;
+        use crate::transport::relay_peer::{
+            RelayPeerRequest, RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION,
+        };
+        use crate::transport::room_browser_controller::{
+            RoomBrowserControllerCommand, RoomBrowserControllerResult,
+        };
+
+        let workspace = crate::test_support::TestWorktree::new("cutover-room-scope");
+        let server = Arc::new(RelayServer::new(RelayConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            shared_token: Some("cutover-scope-token".into()),
+        }));
+        let listener = server.bind_listener().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry = server.registry();
+        let (stop_relay, stopped_relay) = oneshot::channel();
+        let relay_task = tokio::spawn(async move {
+            server
+                .run_listener_until(listener, async {
+                    let _ = stopped_relay.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let shared_item_id =
+            "profile-draft:univer:localstorage:univer:chariox.univer.draft:1111222233334444";
+        let shared_sha = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff";
+
+        struct FakeRoomWorker {
+            daemon_id: String,
+            machine_id: String,
+            resolved: Arc<AtomicBool>,
+            resolve_calls: Arc<AtomicUsize>,
+            stop: oneshot::Sender<()>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        async fn spawn_room_worker(
+            addr: std::net::SocketAddr,
+            daemon_id: &str,
+            machine_id: &str,
+            item_id: &'static str,
+            sha: &'static str,
+            registry: Arc<tokio::sync::RwLock<chariox_relay::server::RelayRegistry>>,
+        ) -> FakeRoomWorker {
+            let worker_config = DaemonConfig::for_tests();
+            let private_key = worker_config.relay_private_key.clone();
+            let public_key = worker_config.relay_public_key.clone();
+            let resolved = Arc::new(AtomicBool::new(false));
+            let resolve_calls = Arc::new(AtomicUsize::new(0));
+            let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+            let resolved_c = resolved.clone();
+            let calls_c = resolve_calls.clone();
+            let did = daemon_id.to_string();
+            let mid = machine_id.to_string();
+            let task = tokio::spawn(async move {
+                let relay_url = format!("ws://{addr}");
+                let (mut socket, handshake) = connect_async(&relay_url).await.unwrap();
+                let registration = DaemonRegistration {
+                    auth_token: "cutover-scope-token".into(),
+                    daemon_id: did.clone(),
+                    machine_id: mid.clone(),
+                    machine_alias: None,
+                    os_name: Some("linux".into()),
+                    kernel_started_at_ms: crate::session::unix_epoch_ms(),
+                    daemon_alias: None,
+                    kernel_alias: None,
+                    public_key,
+                    capabilities: vec!["kernel_websocket".into(), "relay_peer_transport".into()],
+                    available_providers: vec!["managed-dev-stub".into()],
+                    provider_accounts: Vec::new(),
+                    accepting_remote_leases: true,
+                    leased_agent_count: 0,
+                    local_session_count: 0,
+                    local_protocol: Some(
+                        chariox_relay::protocol::MINIMUM_KERNEL_REGISTRATION_PROTOCOL,
+                    ),
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(
+                            &crate::transport::relay_socket_connect::daemon_register(
+                                &relay_url,
+                                &handshake,
+                                registration,
+                                &private_key,
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            let _ = socket.close(None).await;
+                            break;
+                        }
+                        msg = socket.next() => {
+                            let Some(Ok(Message::Text(text))) = msg else { continue; };
+                            let Ok(RelayEnvelope::DaemonIncomingPeerRequest {
+                                relay_request_id,
+                                encrypted_request,
+                                ..
+                            }) = serde_json::from_str::<RelayEnvelope>(&text) else {
+                                continue;
+                            };
+                            let decrypted = relay_crypto::decrypt_payload_for_private_key(
+                                &private_key,
+                                &encrypted_request,
+                            )
+                            .unwrap();
+                            let peer_req: RelayPeerRequest =
+                                serde_json::from_slice(&decrypted.plaintext).unwrap();
+                            let peer_resp = match peer_req {
+                                RelayPeerRequest::Ping { value } => RelayPeerResponse::Pong {
+                                    value,
+                                    daemon_id: did.clone(),
+                                    relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
+                                },
+                                RelayPeerRequest::RoomBrowserController {
+                                    session_id,
+                                    slice_id,
+                                    command: RoomBrowserControllerCommand::AppView { request },
+                                } => {
+                                    let val = match request {
+                                        BrowserAppViewRequest::CutoverBegin { .. }
+                                        | BrowserAppViewRequest::CutoverVerify { .. } => {
+                                            if resolved_c.load(Ordering::SeqCst) {
+                                                json!({
+                                                    "ready": true,
+                                                    "admissionClosed": true,
+                                                    "leaseRemainingMs": 290_000,
+                                                    "blockers": [],
+                                                })
+                                            } else {
+                                                json!({
+                                                    "ready": false,
+                                                    "admissionClosed": true,
+                                                    "leaseRemainingMs": 290_000,
+                                                    "blockers": [{
+                                                        "kind": "profile_draft",
+                                                        "itemId": item_id,
+                                                        "baseRevision": "9",
+                                                        "sha256": sha,
+                                                        "message": "identical profile draft",
+                                                    }],
+                                                })
+                                            }
+                                        }
+                                        BrowserAppViewRequest::CutoverResolve { .. } => {
+                                            calls_c.fetch_add(1, Ordering::SeqCst);
+                                            resolved_c.store(true, Ordering::SeqCst);
+                                            json!({ "itemId": item_id, "kind": "discarded", "sha256": sha })
+                                        }
+                                        BrowserAppViewRequest::CutoverAbort { .. } => {
+                                            json!({ "aborted": true, "admissionClosed": false })
+                                        }
+                                        other => panic!("unexpected app view request: {other:?}"),
+                                    };
+                                    RelayPeerResponse::RoomBrowserController {
+                                        session_id,
+                                        slice_id,
+                                        result: RoomBrowserControllerResult::AppView { result: Some(val) },
+                                    }
+                                }
+                                other => panic!("unexpected peer request: {other:?}"),
+                            };
+                            let encrypted_response = Some(
+                                relay_crypto::encrypt_payload_for_peer(
+                                    &private_key,
+                                    &decrypted.sender_public_key,
+                                    &serde_json::to_vec(&peer_resp).unwrap(),
+                                )
+                                .unwrap(),
+                            );
+                            socket
+                                .send(Message::Text(
+                                    serde_json::to_string(&RelayEnvelope::DaemonIncomingPeerResponse {
+                                        relay_request_id,
+                                        encrypted_response,
+                                        error: None,
+                                    })
+                                    .unwrap()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+            });
+            for _ in 0..80 {
+                if registry.read().await.daemon(daemon_id).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                registry.read().await.daemon(daemon_id).is_some(),
+                "worker {daemon_id} failed to register with test relay"
+            );
+            FakeRoomWorker {
+                daemon_id: daemon_id.to_string(),
+                machine_id: machine_id.to_string(),
+                resolved,
+                resolve_calls,
+                stop: stop_tx,
+                task,
+            }
+        }
+
+        let worker_a = spawn_room_worker(
+            addr,
+            "cutover-room-worker-a",
+            "cutover-room-machine-a",
+            shared_item_id,
+            shared_sha,
+            registry.clone(),
+        )
+        .await;
+        let worker_b = spawn_room_worker(
+            addr,
+            "cutover-room-worker-b",
+            "cutover-room-machine-b",
+            shared_item_id,
+            shared_sha,
+            registry.clone(),
+        )
+        .await;
+
+        let mut home_config = DaemonConfig::for_tests();
+        home_config.daemon_id = "cutover-room-scope-home".into();
+        home_config.relay_url = Some(format!("ws://{addr}"));
+        home_config.relay_token = Some("cutover-scope-token".into());
+        home_config.relay_request_timeout_ms = 3_000;
+        let mut app = DaemonApp::bootstrap(home_config.clone()).unwrap();
+        let room_a = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.path().display().to_string(),
+                workspace.path().display().to_string(),
+            ))
+            .unwrap()
+            .0;
+        let room_b = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.path().display().to_string(),
+                workspace.path().display().to_string(),
+            ))
+            .unwrap()
+            .0;
+        let create_slice = |app: &mut DaemonApp, name: &str, worker_id: &str, machine_id: &str| {
+            let slice = app
+                .slices()
+                .create(
+                    &home_config.daemon_id,
+                    &home_config.host_machine_id,
+                    CreateSliceInput {
+                        source_slice_ref: None,
+                        name: name.into(),
+                        backend: SliceBackendKind::LocalDocker,
+                        os: "linux".into(),
+                        display_mode: SliceDisplayMode::Headed,
+                        display_backend: SliceDisplayBackend::default(),
+                        workspace_id: None,
+                        worktree_id: None,
+                        workspace_mount: None,
+                        development: None,
+                        worker_kernel_ref: Some(worker_id.into()),
+                        display_url: None,
+                        provider_auth: Vec::new(),
+                        from_saved_state: None,
+                        now_ms: crate::session::unix_epoch_ms(),
+                    },
+                )
+                .unwrap();
+            app.slices()
+                .set_relay_endpoint(
+                    &slice.id,
+                    Some(SliceRelayEndpoint {
+                        url: format!("ws://{addr}"),
+                        private: false,
+                    }),
+                    crate::session::unix_epoch_ms(),
+                )
+                .unwrap();
+            app.slices()
+                .set_worker_presence(
+                    &slice.id,
+                    Some(worker_id.into()),
+                    Some(machine_id.into()),
+                    Vec::new(),
+                    crate::session::unix_epoch_ms(),
+                )
+                .unwrap();
+            slice
+        };
+        let slice_a = create_slice(
+            &mut app,
+            "room-a-slice",
+            &worker_a.daemon_id,
+            &worker_a.machine_id,
+        );
+        let slice_b = create_slice(
+            &mut app,
+            "room-b-slice",
+            &worker_b.daemon_id,
+            &worker_b.machine_id,
+        );
+        let slices = app.slices().clone();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
+        let state = router.runtime_state_for_tests();
+        state
+            .bind_room_environment_slice(
+                crate::local::BindRoomEnvironmentSliceRequest {
+                    session_id: room_a.id().into(),
+                    slice_ref: slice_a.id.clone(),
+                },
+                room_a.owner_user_id(),
+            )
+            .unwrap();
+        state
+            .bind_room_environment_slice(
+                crate::local::BindRoomEnvironmentSliceRequest {
+                    session_id: room_b.id().into(),
+                    slice_ref: slice_b.id.clone(),
+                },
+                room_b.owner_user_id(),
+            )
+            .unwrap();
+        slices
+            .set_status(
+                &slice_a.id,
+                SliceStatus::Running,
+                crate::session::unix_epoch_ms(),
+            )
+            .unwrap();
+        slices
+            .set_status(
+                &slice_b.id,
+                SliceStatus::Running,
+                crate::session::unix_epoch_ms(),
+            )
+            .unwrap();
+
+        let dispatch_host = |id: &str, req: LocalDaemonRequest| {
+            let mut cmd = KernelCommand::from_local_request(id, None, None, &req);
+            cmd.caller = cmd
+                .caller
+                .with_connection_class(KernelConnectionClass::Host);
+            (cmd, req)
+        };
+
+        // 1. Begin reports TWO blockers with identical itemId/sha256 on distinct room scopes.
+        let (cmd, req) = dispatch_host(
+            "scope-begin",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Begin,
+                operation_id: Some("op-room-scope".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        let scope_a = format!("room:{}", room_a.id());
+        let scope_b = format!("room:{}", room_b.id());
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready, blockers, ..
+            } => {
+                assert!(!ready);
+                assert_eq!(blockers.len(), 2);
+                assert!(blockers
+                    .iter()
+                    .any(|b| b["scope"] == json!(scope_a) && b["itemId"] == json!(shared_item_id)));
+                assert!(blockers
+                    .iter()
+                    .any(|b| b["scope"] == json!(scope_b) && b["itemId"] == json!(shared_item_id)));
+            }
+            other => panic!("unexpected begin response: {other:?}"),
+        }
+
+        // 2. Resolve scoped ONLY to room_a dispatches ONLY to worker_a; worker_b stays untouched and holds Verify!
+        let (cmd, req) = dispatch_host(
+            "scope-resolve-a",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Resolve,
+                operation_id: None,
+                handoff_token: None,
+                resolution: Some(json!({
+                    "scope": scope_a,
+                    "itemId": shared_item_id,
+                    "kind": "discarded",
+                    "confirmedItemId": shared_item_id,
+                    "revision": "9",
+                    "sha256": shared_sha,
+                })),
+            }),
+        );
+        router.dispatch(cmd, req).await.unwrap();
+        assert_eq!(worker_a.resolve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            worker_b.resolve_calls.load(Ordering::SeqCst),
+            0,
+            "resolving room A MUST NOT broadcast to room B even with identical draft IDs"
+        );
+        assert!(worker_a.resolved.load(Ordering::SeqCst));
+        assert!(!worker_b.resolved.load(Ordering::SeqCst));
+
+        let (cmd, req) = dispatch_host(
+            "scope-verify-after-a",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Verify,
+                operation_id: Some("op-room-scope".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready, blockers, ..
+            } => {
+                assert!(
+                    !ready,
+                    "room B must still block Verify until explicitly resolved"
+                );
+                assert_eq!(blockers.len(), 1);
+                assert_eq!(blockers[0]["scope"], json!(scope_b));
+            }
+            other => panic!("unexpected verify response: {other:?}"),
+        }
+
+        // 3. Resolve scoped to room_b clears room_b without touching room_a again, and Verify succeeds!
+        let (cmd, req) = dispatch_host(
+            "scope-resolve-b",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Resolve,
+                operation_id: None,
+                handoff_token: None,
+                resolution: Some(json!({
+                    "scope": scope_b,
+                    "itemId": shared_item_id,
+                    "kind": "discarded",
+                    "confirmedItemId": shared_item_id,
+                    "revision": "9",
+                    "sha256": shared_sha,
+                })),
+            }),
+        );
+        router.dispatch(cmd, req).await.unwrap();
+        assert_eq!(worker_a.resolve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(worker_b.resolve_calls.load(Ordering::SeqCst), 1);
+
+        let (cmd, req) = dispatch_host(
+            "scope-verify-final",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Verify,
+                operation_id: Some("op-room-scope".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready, blockers, ..
+            } => {
+                assert!(ready);
+                assert!(blockers.is_empty());
+            }
+            other => panic!("unexpected final verify response: {other:?}"),
+        }
+
+        let _ = worker_a.stop.send(());
+        let _ = worker_b.stop.send(());
+        let _ = worker_a.task.await;
+        let _ = worker_b.task.await;
+        let _ = stop_relay.send(());
+        let _ = relay_task.await;
     }
 }

@@ -1858,3 +1858,187 @@ test("cutover binds capture to pre-capture loaderId during pending recovery writ
   assert.equal(prefBegin.status, "ready", "preferences alongside a saved workbook draft must not break reconciliation");
   assert.equal(prefBegin.blockers.length, 0);
 });
+
+// Real LevelDB WAL (`000003.log`, 445 bytes) captured verbatim from Google Chrome 158.0.8127.89
+// on `https://app.univer.invalid` via Fetch interception, storing:
+// - ordinary preference `theme = "dark"`
+// - registered draft `chariox.univer.draft` with Latin-1 `café` (`0x63 0x61 0x66 0xe9` under tag 1)
+// - legacy beforeUpdate draft `editorDraft` with Latin-1 `legacy-café` indexed by `chariox.cutover.draft-keys.v1`
+const REAL_CHROME_158_LS_LATIN1_LOG = Buffer.from(
+  "9a1bdc35170001010000000000000001000000010756455253494f4e01316f631c3e980101020000000000000006000000013a5f68747470733a2f2f6170702e756e697665722e696e76616c6964000163686172696f782e6375746f7665722e64726166742d6b6579732e763110015b22656469746f724472616674225d01315f68747470733a2f2f6170702e756e697665722e696e76616c6964000163686172696f782e756e697665722e647261667436017b2262617365223a312c22776f726b626f6f6b223a7b226964223a22776f726b626f6f6b222c226e616d65223a22636166e9227d7d01285f68747470733a2f2f6170702e756e697665722e696e76616c69640001656469746f72447261667421017b2262617365223a322c227469746c65223a226c65676163792d636166e9227d01225f68747470733a2f2f6170702e756e697665722e696e76616c696400017468656d6505016461726b01254d4554414143434553533a68747470733a2f2f6170702e756e697665722e696e76616c69640908abdee998dd87f017011f4d4554413a68747470733a2f2f6170702e756e697665722e696e76616c69640c08abdee998dd87f01710b101",
+  "hex",
+);
+
+test("legacy beforeUpdate keys survive live + cold inventory alongside preferences, Chrome 158 Latin-1 café decodes losslessly, and Saved resolutions do not survive superseding save + controller restart", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-r10-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recoveryDir = join(dir, "recovery");
+
+  // 1. Live legacy beforeUpdate handler writing an ordinary key (`editorDraft`) alongside a
+  //    preference (`theme`): live capture preserves `editorDraft`, indexes it in
+  //    `chariox.cutover.draft-keys.v1`, and excludes `theme`.
+  const { browser: bLeg, connection: cLeg } = fakeCutoverBrowser();
+  const tabsLeg = new AppTabs(bLeg, { cutover: { recoveryDir } });
+  await tabsLeg.open({ origin_label: "legacy-app", installation_id: "legacy-app", assets: [asset("index.html", "<p>leg</p>")] });
+  const bridgeSrc = cLeg.sent.find((m) => m.method === "Page.addScriptToEvaluateOnNewDocument").params.source;
+  const storage = new Map([["theme", "dark"]]);
+  const legCtx = vm.createContext({
+    document: {
+      readyState: "complete",
+      documentElement: { setAttribute() {}, removeAttribute() {} },
+      addEventListener() {},
+      querySelectorAll: () => [],
+      body: { append() {} },
+    },
+    location: { pathname: "/" },
+    localStorage: {
+      get length() { return storage.size; },
+      key: (i) => [...storage.keys()][i] ?? null,
+      getItem: (k) => storage.get(k) ?? null,
+      setItem: (k, v) => { storage.set(String(k), String(v)); },
+      removeItem: (k) => { storage.delete(String(k)); },
+    },
+    indexedDB: makeFakeIndexedDb().indexedDB,
+    MutationObserver: class { observe() {} },
+    queueMicrotask,
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    crypto: globalThis.crypto,
+    __charioxAppCall() {},
+  });
+  vm.runInContext(bridgeSrc, legCtx);
+  legCtx.chariox.view.beforeUpdate(() => {
+    legCtx.localStorage.setItem("editorDraft", JSON.stringify({ base: 2, title: "legacy-café" }));
+  });
+  const liveLegacy = await legCtx.__charioxCutoverProtectOutgoing("cutover", 1000, "op-leg");
+  assert.equal(liveLegacy.ok, true);
+  assert.equal(liveLegacy.dirty, true);
+  assert.ok(liveLegacy.payload.localStorage.editorDraft, "legacy beforeUpdate key MUST be captured");
+  assert.equal(liveLegacy.payload.localStorage.theme, undefined, "ordinary preference MUST stay out of live drafts");
+  assert.deepEqual(JSON.parse(storage.get("chariox.cutover.draft-keys.v1")), ["editorDraft"]);
+
+  // 2. Real Chrome 158 Latin-1 LocalStorage fixture (`REAL_CHROME_158_LS_LATIN1_LOG`):
+  //    - decodes tag-1 Latin-1 `café` cleanly (ZERO U+FFFD replacement characters)
+  //    - preserves BOTH `chariox.univer.draft` and indexed legacy `editorDraft`, skipping `theme`
+  //    - reconciles the Latin-1 on-disk Univer draft against a UTF-8 `save_workbook` receipt for `café`!
+  const chromeProfile = join(dir, "chrome-latin1-profile");
+  const chromeLs = join(chromeProfile, "Default", "Local Storage", "leveldb");
+  await mkdir(chromeLs, { recursive: true });
+  await writeFile(join(chromeLs, "000003.log"), REAL_CHROME_158_LS_LATIN1_LOG);
+  const diskDrafts = await readProfileDraftsFromDisk(chromeProfile);
+  assert.equal(diskDrafts.length, 2, "must inventory chariox.univer.draft + indexed editorDraft and skip theme");
+  const univerLatin1 = diskDrafts.find((d) => d.storageKey === "chariox.univer.draft");
+  const legacyLatin1 = diskDrafts.find((d) => d.storageKey === "editorDraft");
+  assert.ok(univerLatin1 && legacyLatin1);
+  const univerParsed = JSON.parse(JSON.parse(univerLatin1.payloadBytes.toString("utf8"))["chariox.univer.draft"]);
+  const legacyParsed = JSON.parse(JSON.parse(legacyLatin1.payloadBytes.toString("utf8")).editorDraft);
+  assert.equal(univerParsed.workbook.name, "café");
+  assert.doesNotMatch(univerLatin1.payloadBytes.toString("utf8"), /\uFFFD/);
+  assert.equal(legacyParsed.title, "legacy-café");
+  assert.doesNotMatch(legacyLatin1.payloadBytes.toString("utf8"), /\uFFFD/);
+
+  // Verify the Latin-1 on-disk Univer draft matches a UTF-8 `save_workbook` receipt for `café`!
+  const { browser: bLat, connection: cLat } = fakeCutoverBrowser();
+  const tabsLat = new AppTabs(bLat, { cutover: { profileDir: chromeProfile, recoveryDir } });
+  const latOpen = await tabsLat.open({ origin_label: "univer", installation_id: "univer", assets: [asset("index.html", "<p>u</p>")] });
+  const latSession = [...tabsLat.apps.keys()][0];
+  await cLat.emit({ method: "Page.frameNavigated", sessionId: latSession, params: { frame: { loaderId: "doc-lat-1" } } });
+  const cafeFile = JSON.stringify({ format: "chariox-univer-workbook", version: 1, workbook: { id: "workbook", name: "café" } });
+  await cLat.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: latSession,
+    params: { name: "__charioxAppCall", payload: JSON.stringify({ id: "cw-1", method: "write_file", params: { name: "wb.univer.json", text: cafeFile, offset: 0, final: true, offer: false } }) },
+  });
+  await tabsLat.takeCalls();
+  await tabsLat.respond({ target_id: latOpen.target_id, call_id: "cw-1", result: { written: Buffer.byteLength(cafeFile) } });
+  await cLat.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: latSession,
+    params: { name: "__charioxAppCall", payload: JSON.stringify({ id: "cs-1", method: "save_workbook", params: { name: "wb.univer.json", version: 1 } }) },
+  });
+  await tabsLat.takeCalls();
+  await tabsLat.respond({ target_id: latOpen.target_id, call_id: "cs-1", result: { version: 2 } });
+  const latBegin = await tabsLat.beginCutover({ operationId: "op-latin1" });
+  // Only legacy `editorDraft` should remain as a blocker; `chariox.univer.draft` (`café`) reconciled!
+  assert.equal(latBegin.blockers.length, 1);
+  assert.match(latBegin.blockers[0].itemId, /editorDraft/);
+
+  // 3. Persisted A Saved resolution -> superseding Save B (leaving LocalStorage + outgoing copy at A)
+  //    -> controller restart: BOTH cold profile draft AND outgoing recovery copy MUST HOLD!
+  const restartDir = join(dir, "restart-recovery");
+  const restartProfile = join(dir, "restart-profile");
+  const restartLs = join(restartProfile, "Default", "Local Storage", "leveldb");
+  await mkdir(restartLs, { recursive: true });
+  const wbA = { id: "workbook", name: "Workbook", sheetOrder: ["sheet1"], sheets: { sheet1: { id: "sheet1", name: "Sheet1", cellData: { 0: { 0: { v: "RESTART_A" } } } } } };
+  const wbB = { id: "workbook", name: "Workbook", sheetOrder: ["sheet1"], sheets: { sheet1: { id: "sheet1", name: "Sheet1", cellData: { 0: { 0: { v: "RESTART_B" } } } } } };
+  const draftAJson = JSON.stringify({ base: 1, workbook: wbA });
+  await writeFile(join(restartLs, "000001.log"), buildLevelDbLog([
+    {
+      key: Buffer.concat([Buffer.from("_https://app.univer-restart.invalid\0"), Buffer.from([1]), Buffer.from("chariox.univer.draft")]),
+      value: Buffer.concat([Buffer.from([1]), Buffer.from(draftAJson)]),
+    },
+  ], 1));
+
+  // Controller instance 1: create an outgoing recovery copy for A, save A (rev 2), reconcile A,
+  // simulate a persisted Saved entry on disk for BOTH profile draft A and outgoing copy A,
+  // then save superseding B (rev 3) while leaving LocalStorage untouched at A!
+  const { browser: bR1, connection: cR1, pageState: psR1 } = fakeCutoverBrowser();
+  const tabsR1 = new AppTabs(bR1, { cutover: { profileDir: restartProfile, recoveryDir: restartDir } });
+  const r1Open = await tabsR1.open({ origin_label: "univer-restart", installation_id: "univer-restart", assets: [asset("index.html", "<p>v1</p>")] });
+  const r1Session = [...tabsR1.apps.keys()][0];
+  await cR1.emit({ method: "Page.frameNavigated", sessionId: r1Session, params: { frame: { loaderId: "doc-r1" } } });
+  psR1.set(r1Session, {
+    fenced: false,
+    draft: { dirty: true, entityId: "univer-restart", payload: { localStorage: { "chariox.univer.draft": draftAJson }, formDrafts: {} } },
+  });
+  await tabsR1.reload({ target_id: r1Open.target_id, assets: [asset("index.html", "<p>v2</p>")] });
+  const outgoingA = [...tabsR1.cutover.outgoingCopies.values()][0];
+  assert.ok(outgoingA, "reload must write outgoing recovery copy for A");
+  psR1.set(r1Session, { fenced: false, draft: { dirty: false } });
+
+  const commitSaveR1 = async (tag, wb, prevV, nextV) => {
+    const text = JSON.stringify({ format: "chariox-univer-workbook", version: 1, workbook: wb });
+    await cR1.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: r1Session,
+      params: { name: "__charioxAppCall", payload: JSON.stringify({ id: `rw-${tag}`, method: "write_file", params: { name: "wb.univer.json", text, offset: 0, final: true, offer: false } }) },
+    });
+    await tabsR1.takeCalls();
+    await tabsR1.respond({ target_id: r1Open.target_id, call_id: `rw-${tag}`, result: { written: text.length } });
+    await cR1.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: r1Session,
+      params: { name: "__charioxAppCall", payload: JSON.stringify({ id: `rs-${tag}`, method: "save_workbook", params: { name: "wb.univer.json", version: prevV } }) },
+    });
+    await tabsR1.takeCalls();
+    return (await tabsR1.respond({ target_id: r1Open.target_id, call_id: `rs-${tag}`, result: { version: nextV } })).cutoverSaveReceipt;
+  };
+  const rcptA = await commitSaveR1("a", wbA, 1, 2);
+  const r1Begin = await tabsR1.beginCutover({ operationId: "op-r1" });
+  assert.equal(r1Begin.status, "ready", "live session with current receipt A reconciles cleanly");
+  const profA = r1Begin.profileDrafts[0];
+  await tabsR1.abortCutover({ operationId: "op-r1" });
+  // Explicitly write a legacy persisted `Saved` entry into verified-resolutions.json for BOTH
+  // profile draft A and outgoing copy A to prove neither bypasses verification after restart!
+  await writeFile(
+    join(restartDir, "verified-resolutions.json"),
+    JSON.stringify({
+      schema: "chariox.app-cutover-resolutions.v1",
+      resolutions: {
+        [`${profA.id}:${profA.sha256}`]: { itemId: profA.id, kind: "saved", savedRevision: "2", saveReceiptId: rcptA.saveReceiptId, sha256: profA.sha256 },
+        [`${outgoingA.id}:${outgoingA.sha256}`]: { itemId: outgoingA.id, kind: "saved", savedRevision: "2", saveReceiptId: rcptA.saveReceiptId, sha256: outgoingA.sha256 },
+      },
+    }),
+  );
+  // Now Save B (rev 3) supersedes A while LocalStorage + outgoing copy remain untouched at A!
+  await commitSaveR1("b", wbB, 2, 3);
+
+  // Controller instance 2 (fresh restart pointing at same profileDir & recoveryDir):
+  const { browser: bR2 } = fakeCutoverBrowser();
+  const tabsR2 = new AppTabs(bR2, { cutover: { profileDir: restartProfile, recoveryDir: restartDir } });
+  const r2Begin = await tabsR2.beginCutover({ operationId: "op-r2-after-restart" });
+  assert.equal(r2Begin.status, "holding", "restarted controller MUST NOT accept stale persisted Saved resolution after superseding Save B");
+  assert.ok(r2Begin.blockers.some((b) => b.kind === "profile_draft" && b.itemId === profA.id), "cold profile draft A must hold after restart");
+  assert.ok(r2Begin.blockers.some((b) => b.kind === "outgoing_draft" && b.itemId === outgoingA.id), "outgoing recovery copy A must hold after restart");
+});

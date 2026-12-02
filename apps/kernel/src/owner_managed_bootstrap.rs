@@ -802,7 +802,7 @@ mod tests {
             crate::local::AppTabCutoverBarrierAction::Resolve,
             None,
             None,
-            Some(json!({ "itemId": "tab:t1", "kind": "exported", "exportPath": "/tmp/a.json", "sha256": "abc" })),
+            Some(json!({ "scope": "user:local", "itemId": "tab:t1", "kind": "exported", "exportPath": "/tmp/a.json", "sha256": "abc" })),
         )
         .await
         .unwrap();

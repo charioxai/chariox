@@ -266,6 +266,7 @@ impl KernelBrowserHost {
         &self,
         method: &str,
         params: Value,
+        target_scope: Option<&str>,
     ) -> Result<Vec<(String, Value)>, String> {
         let is_abort = method == "browser.app.cutover.abort";
         let is_resolve = method == "browser.app.cutover.resolve";
@@ -282,7 +283,12 @@ impl KernelBrowserHost {
                 state
                     .browsers
                     .iter()
-                    .map(|(user, backend)| (format!("user:{user}"), backend.clone()))
+                    .filter_map(|(user, backend)| {
+                        let scope = format!("user:{user}");
+                        target_scope
+                            .is_none_or(|wanted| wanted == scope)
+                            .then_some((scope, backend.clone()))
+                    })
                     .collect();
             let live_keys: BTreeSet<String> = state
                 .browsers
@@ -294,8 +300,12 @@ impl KernelBrowserHost {
                 if live_keys.contains(&profile_key) {
                     continue;
                 }
+                let profile_scope = format!("profile:{profile_key}");
+                if target_scope.is_some_and(|wanted| wanted != profile_scope) {
+                    continue;
+                }
                 if let Some(existing) = state.cold_cutover_backends.get(&profile_key) {
-                    targets.push((format!("profile:{profile_key}"), existing.clone()));
+                    targets.push((profile_scope, existing.clone()));
                     continue;
                 }
                 if is_abort {
