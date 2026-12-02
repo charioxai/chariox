@@ -20,9 +20,9 @@ use crate::transport::relay_crypto;
 
 mod key_seed;
 pub use key_seed::{
-    create_or_reopen_vault_from_key_seed_marked, create_vault_from_key_seed,
-    export_vault_key_seed, finish_seed_vault_ownership, rollback_seed_owned_vault,
-    seed_vault_rollback_deletable, vault_owned_by_seed, SeedVaultImportOutcome, VaultKeySeed,
+    create_or_reopen_vault_from_key_seed_marked, create_vault_from_key_seed, export_vault_key_seed,
+    finish_seed_vault_ownership, rollback_seed_owned_vault, seed_vault_rollback_deletable,
+    vault_owned_by_seed, SeedVaultImportOutcome, VaultKeySeed,
 };
 
 const VAULT_FILE_VERSION: u32 = 1;
@@ -372,14 +372,27 @@ pub fn unlock_chariox_encrypted_vault(
     } else {
         let kdf = VaultKdfProfile::default().new_kdf_config();
         let key = derive_key(passphrase, &kdf)?;
-        write_vault_file(&path, key.as_ref(), &VaultPlaintext::default(), kdf, None, None)?;
+        write_vault_file(
+            &path,
+            key.as_ref(),
+            &VaultPlaintext::default(),
+            kdf,
+            None,
+            None,
+        )?;
         key
     };
     let mut unlocked = unlocked_vaults()
         .lock()
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
-    let effective_expires_at_ms =
-        install_unlocked_vault(&mut unlocked, path.clone(), key, expires_at_ms, lease, now_ms);
+    let effective_expires_at_ms = install_unlocked_vault(
+        &mut unlocked,
+        path.clone(),
+        key,
+        expires_at_ms,
+        lease,
+        now_ms,
+    );
     Ok(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
@@ -411,8 +424,14 @@ pub fn unlock_existing_chariox_encrypted_vault(
     let mut unlocked = unlocked_vaults()
         .lock()
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
-    let effective_expires_at_ms =
-        install_unlocked_vault(&mut unlocked, path.clone(), key, expires_at_ms, lease, now_ms);
+    let effective_expires_at_ms = install_unlocked_vault(
+        &mut unlocked,
+        path.clone(),
+        key,
+        expires_at_ms,
+        lease,
+        now_ms,
+    );
     Ok(Some(CharioxVaultUnlockStatus {
         awaiting_passphrase: false,
         path,
@@ -508,7 +527,14 @@ pub(crate) fn create_chariox_encrypted_vault_for_test(
     }
     .new_kdf_config();
     let key = derive_key(passphrase, &kdf)?;
-    write_vault_file(path, key.as_ref(), &VaultPlaintext::default(), kdf, None, None)
+    write_vault_file(
+        path,
+        key.as_ref(),
+        &VaultPlaintext::default(),
+        kdf,
+        None,
+        None,
+    )
 }
 
 // MP-11: deterministic expiry while a management interaction is pending.
@@ -572,9 +598,7 @@ pub(crate) fn lock_chariox_encrypted_vault_if_generation(
         let removed_claim = vault.active_claims.remove(&expected_generation).is_some();
         if removed_claim {
             vault.held_by = vault.active_claims.values().next().cloned();
-            if vault.relock_when_claims_empty
-                && !vault.single_use
-                && vault.active_claims.is_empty()
+            if vault.relock_when_claims_empty && !vault.single_use && vault.active_claims.is_empty()
             {
                 unlocked.remove(&path);
                 return Ok(true);
@@ -1418,8 +1442,10 @@ pub(crate) fn with_seed_import_vault_writes<T>(
             SEED_IMPORT_VAULT_WRITE_OWNER.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
-    let prev = SEED_IMPORT_VAULT_WRITE_OWNER
-        .with(|slot| slot.borrow_mut().replace((marker_path, owner_id.to_owned())));
+    let prev = SEED_IMPORT_VAULT_WRITE_OWNER.with(|slot| {
+        slot.borrow_mut()
+            .replace((marker_path, owner_id.to_owned()))
+    });
     let _reset = Reset(prev);
     f()
 }

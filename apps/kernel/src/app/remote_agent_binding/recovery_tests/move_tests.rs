@@ -2915,7 +2915,8 @@ async fn mk03_abort_partial_upload_releases_source_while_target_is_offline() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn row804m_return_reconciles_expired_and_restarted_worker_lease_preserving_files_without_resurrecting_execution_lease() {
+async fn row804m_return_reconciles_expired_and_restarted_worker_lease_preserving_files_without_resurrecting_execution_lease(
+) {
     let (mut fixture, session, _) = crash_fixture().await;
     move_request(&fixture, &session, true).await;
     let worker_workspace = {
@@ -2926,7 +2927,11 @@ async fn row804m_return_reconciles_expired_and_restarted_worker_lease_preserving
         let lease = worker.leased_agents.get(&remote.leased_agent_id).unwrap();
         let backing = worker.agents().get_agent(&lease.backing_agent_id).unwrap();
         let backing_session = worker.sessions().get_session(backing.session_id()).unwrap();
-        PathBuf::from(backing.worktree_id().unwrap_or(backing_session.worktree_id()))
+        PathBuf::from(
+            backing
+                .worktree_id()
+                .unwrap_or(backing_session.worktree_id()),
+        )
     };
     std::fs::write(
         worker_workspace.join("remote-work.txt"),
@@ -3006,7 +3011,11 @@ async fn row804m_reconcile_enforces_caller_ownership_retirement_and_retained_wor
             .get_agent(&leased_agent.backing_agent_id)
             .unwrap();
         let backing_session = worker.sessions().get_session(backing.session_id()).unwrap();
-        let path = PathBuf::from(backing.worktree_id().unwrap_or(backing_session.worktree_id()));
+        let path = PathBuf::from(
+            backing
+                .worktree_id()
+                .unwrap_or(backing_session.worktree_id()),
+        );
         let thumb = crate::runtime::terminal_pairings::public_key_thumbprint;
         let identity = crate::agent_move::AgentMoveIdentity {
             operation_id: "row804m-check".into(),
@@ -3109,7 +3118,8 @@ async fn row804m_reconcile_enforces_caller_ownership_retirement_and_retained_wor
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn row804m_return_without_move_backing_gives_safe_recovery_step_preserving_workspace_and_binding() {
+async fn row804m_return_without_move_backing_gives_safe_recovery_step_preserving_workspace_and_binding(
+) {
     let (fixture, session, _) = crash_fixture().await;
     let retained_dir = fixture.workspace_root.join("worker-direct-retained");
     std::fs::create_dir_all(&retained_dir).unwrap();
@@ -3174,17 +3184,15 @@ async fn row804m_return_without_move_backing_gives_safe_recovery_step_preserving
     let home = fixture.home.lock().await;
     let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
     assert_eq!(
-        agent
-            .remote_execution()
-            .map(|b| b.leased_agent_id.as_str()),
+        agent.remote_execution().map(|b| b.leased_agent_id.as_str()),
         Some(leased_agent_id.as_str()),
         "home agent binding must remain intact after safe refusal"
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn row804m_prepared_unactivated_move_expiry_does_not_resurrect_on_restart_or_reconcile_return()
-{
+async fn row804m_prepared_unactivated_move_expiry_does_not_resurrect_on_restart_or_reconcile_return(
+) {
     let (mut fixture, session, _) = crash_fixture().await;
     // Interrupt on home right after `HomeMovePhase::Committed` — after `AttachTarget` persisted
     // the worker's durable Move backing (`ready = true`, `backing = Some(...)`) and BEFORE
@@ -3202,13 +3210,7 @@ async fn row804m_prepared_unactivated_move_expiry_does_not_resurrect_on_restart_
                 && !targets[0].retired,
             "prepared unactivated target must hold a ready backing on disk before activation"
         );
-        let leased_id = targets[0]
-            .backing
-            .as_ref()
-            .unwrap()
-            .leased_agent
-            .id
-            .clone();
+        let leased_id = targets[0].backing.as_ref().unwrap().leased_agent.id.clone();
         let prev_role = worker.config.kernel_runtime_role;
         worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
         let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
@@ -3311,7 +3313,8 @@ async fn row804m_prepared_unactivated_move_expiry_does_not_resurrect_on_restart_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_execution_admission() {
+async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_execution_admission()
+{
     use sha2::{Digest, Sha256};
 
     let (mut fixture, session, _) = crash_fixture().await;
@@ -3320,8 +3323,8 @@ async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_ex
     let session_uuid = "00000000-0000-0000-0000-000000000804";
     let checkpoint_contents = b"retained codex native session bytes\n".to_vec();
     let artifact_sha256 = format!("{:x}", Sha256::digest(&checkpoint_contents));
-    let checkpoint: crate::provider::ProviderNativeCheckpoint = serde_json::from_value(
-        serde_json::json!({
+    let checkpoint: crate::provider::ProviderNativeCheckpoint =
+        serde_json::from_value(serde_json::json!({
             "format": "codex-jsonl-v1",
             "relative_path": format!(
                 "sessions/2026/12/01/rollout-2026-12-01T00-00-00-{session_uuid}.jsonl"
@@ -3337,9 +3340,8 @@ async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_ex
                 "artifact_sha256": artifact_sha256,
             },
             "contents": checkpoint_contents,
-        }),
-    )
-    .expect("construct native checkpoint");
+        }))
+        .expect("construct native checkpoint");
 
     let (identity, context, backing_session_id, backing_agent_id, expected_caller) = {
         let operation = move_journal(&fixture, &session).await;
@@ -3369,10 +3371,7 @@ async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_ex
             sha256: native_sha,
         });
         target.capture.checkpoint_binding = Some(checkpoint.binding().clone());
-        let caller = target
-            .backing
-            .as_ref()
-            .and_then(|b| b.agent_caller.clone());
+        let caller = target.backing.as_ref().and_then(|b| b.agent_caller.clone());
         worker.agent_moves.replace_target_for_test(target).unwrap();
 
         let lease = worker.leased_agents.get(&remote.leased_agent_id).unwrap();
@@ -3381,7 +3380,11 @@ async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_ex
         let mut backing_agent = worker.agents().get_agent(&backing_agent_id).unwrap();
         backing_agent.set_provider_resume_state(
             crate::provider::ProviderResumeState::from_codex_thread_id(session_uuid)
-                .requiring_native_session("codex", session_uuid, Some(checkpoint.binding().clone())),
+                .requiring_native_session(
+                    "codex",
+                    session_uuid,
+                    Some(checkpoint.binding().clone()),
+                ),
         );
         worker.agents().restore_agent(backing_agent);
         worker
@@ -3452,8 +3455,10 @@ async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_ex
 
     // Peer ProbeSource reconciles the expired backing and exposes the retained Codex checkpoint
     // compatibility instead of failing with "source provider run is unavailable after restart".
-    let worker_router =
-        crate::runtime::router::CommandRouter::with_interactive_capacity(fixture.workers[0].clone(), 8);
+    let worker_router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+        fixture.workers[0].clone(),
+        8,
+    );
     let probe = worker_router
         .runtime_state()
         .agent_move_peer_request(
@@ -3464,7 +3469,9 @@ async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_ex
             expected_caller.clone(),
         )
         .await
-        .expect("ProbeSource must succeed using retained native checkpoint after expiry and restart");
+        .expect(
+            "ProbeSource must succeed using retained native checkpoint after expiry and restart",
+        );
     match probe {
         crate::agent_move::peer::AgentMovePeerResponse::SourceCompatible { native, .. } => {
             assert_eq!(
@@ -3789,7 +3796,11 @@ async fn row804m_expiry_during_public_activate_target_rolls_back_on_same_attempt
             .reconcile_expired_execution_leases(u64::MAX)
             .unwrap();
         worker.config.kernel_runtime_role = prev_role;
-        assert_eq!(expired.len(), 1, "unactivated lease must expire mid-activation");
+        assert_eq!(
+            expired.len(),
+            1,
+            "unactivated lease must expire mid-activation"
+        );
     }
     worker_moves.resume_activation_for_test();
 

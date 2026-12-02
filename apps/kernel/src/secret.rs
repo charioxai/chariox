@@ -34,25 +34,23 @@ pub(crate) use vault::lock_chariox_encrypted_vault_if_generation;
 pub(crate) use vault::release_chariox_vault_single_use_claim;
 pub(crate) use vault::remove_installed_transferred_vault;
 pub(crate) use vault::take_chariox_vault_single_use_unlock;
-pub(crate) use vault::with_seed_import_vault_writes;
-pub(crate) use vault::VaultGuardClaim;
 use vault::vault_store_for_config;
 pub(crate) use vault::vault_store_for_config as web_bot_auth_vault_store;
+pub(crate) use vault::with_seed_import_vault_writes;
+pub(crate) use vault::VaultGuardClaim;
 #[cfg(unix)]
 pub(crate) use vault::{adopt_vault_unlocks, hand_over_vault_unlocks};
 pub use vault::{
     change_chariox_encrypted_vault_passphrase, chariox_encrypted_vault_status,
     chariox_vault_single_use_unlocked, clear_all_chariox_encrypted_vault_unlocks,
     create_or_reopen_vault_from_key_seed_marked, create_vault_from_key_seed,
-    export_transferred_vault_snapshot, export_vault_key_seed, finish_seed_vault_ownership,
-    rollback_seed_owned_vault, seed_vault_rollback_deletable, vault_owned_by_seed,
-    SeedVaultImportOutcome,
-    extend_chariox_encrypted_vault, install_transferred_vault_snapshot,
-    is_chariox_vault_locked_error, lock_chariox_encrypted_vault, process_memory_vault_status,
-    restore_transferred_vault_unlock,
-    sync_chariox_encrypted_vault, unlock_chariox_encrypted_vault,
-    unlock_existing_chariox_encrypted_vault, validate_installed_transferred_vault,
-    validate_transferred_vault_snapshot_for_export, CharioxVaultUnlockStatus, CredentialVaultStore,
+    export_transferred_vault_snapshot, export_vault_key_seed, extend_chariox_encrypted_vault,
+    finish_seed_vault_ownership, install_transferred_vault_snapshot, is_chariox_vault_locked_error,
+    lock_chariox_encrypted_vault, process_memory_vault_status, restore_transferred_vault_unlock,
+    rollback_seed_owned_vault, seed_vault_rollback_deletable, sync_chariox_encrypted_vault,
+    unlock_chariox_encrypted_vault, unlock_existing_chariox_encrypted_vault,
+    validate_installed_transferred_vault, validate_transferred_vault_snapshot_for_export,
+    vault_owned_by_seed, CharioxVaultUnlockStatus, CredentialVaultStore, SeedVaultImportOutcome,
     TransferredVaultSnapshot, TransferredVaultSourceBinding, VaultKeySeed, VaultPasskeyVerifier,
     VaultUnlockLease,
 };

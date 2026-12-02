@@ -1264,7 +1264,8 @@ fn a_failed_import_rolls_back_a_seed_created_vault_so_retry_succeeds() {
 }
 
 #[test]
-fn seed_vault_import_keeps_manifest_digest_stable_and_recovers_after_lost_cloud_completion_and_target_restart() {
+fn seed_vault_import_keeps_manifest_digest_stable_and_recovers_after_lost_cloud_completion_and_target_restart(
+) {
     crate::test_support::isolated_env_test!();
     let transfer = Transfer::with_unopened_target("vault-seed-replay-restart");
     let profile_id = transfer
@@ -1287,8 +1288,7 @@ fn seed_vault_import_keeps_manifest_digest_stable_and_recovers_after_lost_cloud_
     let receipt_1 = transfer.apply(&exported).expect("first seed apply");
     let receipt_1_json = serde_json::to_string(&receipt_1).expect("serialize receipt 1");
     let digest_1 =
-        crate::managed_context::cloud_completion::context_manifest_digest(&receipt_1_json)
-            .unwrap();
+        crate::managed_context::cloud_completion::context_manifest_digest(&receipt_1_json).unwrap();
     assert!(target_vault.exists());
 
     // 2. Simulate lost Cloud completion response + target restart (Vault is now closed on disk).
@@ -1307,8 +1307,7 @@ fn seed_vault_import_keeps_manifest_digest_stable_and_recovers_after_lost_cloud_
         .expect("resumed apply after restart must succeed without unlock stall");
     let receipt_2_json = serde_json::to_string(&receipt_2).expect("serialize receipt 2");
     let digest_2 =
-        crate::managed_context::cloud_completion::context_manifest_digest(&receipt_2_json)
-            .unwrap();
+        crate::managed_context::cloud_completion::context_manifest_digest(&receipt_2_json).unwrap();
     assert_eq!(receipt_1_json, receipt_2_json);
     assert_eq!(digest_1, digest_2);
     assert_eq!(
@@ -1382,7 +1381,8 @@ fn independent_vault_write_without_rekey_preserves_vault_during_managed_context_
 
     // 2. Before Cloud completion, the owner saves an unrelated credential directly into the open
     // seed-created Vault WITHOUT rekeying.
-    let target_store = crate::secret::CharioxEncryptedCredentialVaultStore::new(target_vault.clone());
+    let target_store =
+        crate::secret::CharioxEncryptedCredentialVaultStore::new(target_vault.clone());
     target_store
         .set_secret("owner_svc", "independent_token", "keep-owner-secret")
         .expect("owner saves unrelated credential in open Vault");

@@ -339,11 +339,8 @@ pub(super) async fn handle_daemon_peer_request(
                         DaemonError::ExecutionLeaseNotFound { .. }
                     ) | (
                         RelayPeerRequest::AgentMove {
-                            request: crate::agent_move::peer::AgentMovePeerRequest::ProbeSource {
-                                ..
-                            } | crate::agent_move::peer::AgentMovePeerRequest::PrepareSource {
-                                ..
-                            },
+                            request: crate::agent_move::peer::AgentMovePeerRequest::ProbeSource { .. }
+                                | crate::agent_move::peer::AgentMovePeerRequest::PrepareSource { .. },
                         },
                         DaemonError::LeasedAgentNotFound { .. }
                     )

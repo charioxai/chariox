@@ -24,8 +24,8 @@ use super::supervisor::run_kernel_once;
 use super::{
     offload_worker_vault_default_enabled, validate_envelope_receipt_compatibility,
     validate_runtime_identity_observation_binding, ConfirmedManagedKernelRegistration,
-    ManagedKernelPurpose, MANAGED_KERNEL_PURPOSE_ENV,
-    ManagedKernelContextPlan, ManagedProviderTopology, MANAGED_PROVIDER_TOPOLOGY_ENV,
+    ManagedKernelContextPlan, ManagedKernelPurpose, ManagedProviderTopology,
+    MANAGED_KERNEL_PURPOSE_ENV, MANAGED_PROVIDER_TOPOLOGY_ENV,
 };
 use crate::config::{DaemonConfig, ManagedRuntimeIdentity, PersistedCloudRelayProfile};
 use crate::error::DaemonError;
@@ -2501,8 +2501,8 @@ fn offload_job_purpose_persists_into_receipt_and_rejects_mismatches_or_invalid_v
 }
 
 #[test]
-fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_machine_stays_encrypted()
-{
+fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_machine_stays_encrypted(
+) {
     crate::test_support::isolated_env_test!();
     let _env = crate::env_lock::lock();
     let fixture = Fixture::new("offload-vault-default");
@@ -2544,7 +2544,10 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
         .unwrap();
     };
     write_receipt(&user_receipt_path, None);
-    write_receipt(&offload_receipt_path, Some(ManagedKernelPurpose::OffloadJob));
+    write_receipt(
+        &offload_receipt_path,
+        Some(ManagedKernelPurpose::OffloadJob),
+    );
 
     assert!(!offload_worker_vault_default_enabled());
     let user_vault = crate::config::UserCredentialVaultConfig::default();
@@ -2613,8 +2616,9 @@ fn offload_worker_defaults_to_empty_unlocked_process_memory_vault_while_user_mac
         crate::config::CredentialVaultBackend::ProcessMemory,
         "offload_job workers must default to volatile ProcessMemory Vault"
     );
-    let secrets = crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &offload_vault)
-        .expect("offload_job must allow ProcessMemory Vault without CHARIOX_SLICE_MACHINE_ID");
+    let secrets =
+        crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &offload_vault)
+            .expect("offload_job must allow ProcessMemory Vault without CHARIOX_SLICE_MACHINE_ID");
     assert!(
         secrets.list_handles().is_empty(),
         "offload worker Vault starts empty"

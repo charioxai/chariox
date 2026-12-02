@@ -97,7 +97,9 @@ pub(crate) fn seed_vault_deletable_on_rollback(config: &DaemonConfig, context_id
     crate::secret::seed_vault_rollback_deletable(&vault_path, &marker, context_id)
 }
 
-pub(crate) fn seed_vault_marker_path_for_config(config: &DaemonConfig) -> Option<std::path::PathBuf> {
+pub(crate) fn seed_vault_marker_path_for_config(
+    config: &DaemonConfig,
+) -> Option<std::path::PathBuf> {
     let vault = &config.user_config.credential_vault;
     if vault.backend != CredentialVaultBackend::CharioxEncrypted {
         return None;
@@ -251,12 +253,15 @@ mod tests {
     }
 
     #[test]
-    fn failed_seed_import_never_deletes_owner_created_vault_and_competing_import_cannot_roll_back_other_import() {
+    fn failed_seed_import_never_deletes_owner_created_vault_and_competing_import_cannot_roll_back_other_import(
+    ) {
         use crate::secret::CredentialVaultStore;
         let (source_config, source_root) = kernel("seed-src");
         let (target_config, target_root) = kernel("seed-dst");
-        let source_vault = std::path::PathBuf::from(&source_config.user_config.credential_vault.path);
-        let target_vault = std::path::PathBuf::from(&target_config.user_config.credential_vault.path);
+        let source_vault =
+            std::path::PathBuf::from(&source_config.user_config.credential_vault.path);
+        let target_vault =
+            std::path::PathBuf::from(&target_config.user_config.credential_vault.path);
 
         crate::secret::create_chariox_encrypted_vault_for_test(&source_vault, PASSPHRASE)
             .expect("source vault");
@@ -321,7 +326,10 @@ mod tests {
         .expect("owner Vault still opens with owner passphrase");
         let store = crate::secret::CharioxEncryptedCredentialVaultStore::new(target_vault.clone());
         assert_eq!(
-            store.find_secret("owner-svc", "owner-key").unwrap().as_deref(),
+            store
+                .find_secret("owner-svc", "owner-key")
+                .unwrap()
+                .as_deref(),
             Some("owner-value")
         );
         crate::secret::lock_chariox_encrypted_vault(&target_vault).unwrap();
@@ -337,7 +345,10 @@ mod tests {
         assert!(target_vault.exists(), "ctx-1's Vault remains intact");
         rollback_seed_created_target_vault_for_context(&target_config, "ctx-1")
             .expect("ctx-1 rollback deletes its own seed-created Vault");
-        assert!(!target_vault.exists(), "ctx-1 rollback removed its seed-created Vault");
+        assert!(
+            !target_vault.exists(),
+            "ctx-1 rollback removed its seed-created Vault"
+        );
 
         crate::secret::lock_chariox_encrypted_vault(&source_vault).ok();
         let _ = std::fs::remove_dir_all(source_root);

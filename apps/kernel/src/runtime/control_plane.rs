@@ -58,14 +58,13 @@ fn decode_cloud_control_plane_response(
             _ => {}
         }
     }
-    let response: ControlPlaneResponse = serde_json::from_value(raw).map_err(|error| {
-        DaemonError::RelayTransport {
+    let response: ControlPlaneResponse =
+        serde_json::from_value(raw).map_err(|error| DaemonError::RelayTransport {
             operation: "connected control plane",
             code: "control_plane_invalid_response".into(),
             retryable: false,
             message: format!("The connected service returned an unreadable response: {error}"),
-        }
-    })?;
+        })?;
     Ok(CloudControlPlaneReply {
         response,
         machine_request_id,
@@ -407,10 +406,8 @@ pub(crate) async fn execute(
             // Every preflight gets its own unique launch_id so two Rooms entering preflight
             // concurrently before either posts can never overwrite each other's Vault carry-hold
             // command; `record_agent_acquire_posting` persists the winning Room's launch_id.
-            let attempt_launch_id = format!(
-                "agent-acquire:{request_id}:{:016x}",
-                rand::random::<u64>()
-            );
+            let attempt_launch_id =
+                format!("agent-acquire:{request_id}:{:016x}", rand::random::<u64>());
             let cloud_already_accepted = match prior_acquire.as_ref() {
                 Some(attempt)
                     if attempt.state == "accepted" && attempt.allocation_ref.is_some() =>
@@ -501,8 +498,7 @@ pub(crate) async fn execute(
         None => send.await,
     };
     if let (ControlPlaneRequest::Acquire { request_id, .. }, Err(error)) = (request, &sent_reply) {
-        if claimed_first_posting
-            && crate::runtime::cloud_api_client::cloud_error_is_refusal(error)
+        if claimed_first_posting && crate::runtime::cloud_api_client::cloud_error_is_refusal(error)
         {
             state.record_agent_acquire_refused(request_id);
         }
@@ -525,8 +521,8 @@ pub(crate) async fn execute(
         request,
         ControlPlaneRequest::Limits {} | ControlPlaneRequest::SetLimits { .. }
     );
-    let reply = sent_reply.map_err(
-        |error| match crate::runtime::cloud_api_client::cloud_error_code(&error) {
+    let reply = sent_reply.map_err(|error| {
+        match crate::runtime::cloud_api_client::cloud_error_code(&error) {
             // The service's own words about the limits (who may change them, a stale version) stand.
             _ if limits_request => error,
             Some(
@@ -536,8 +532,8 @@ pub(crate) async fn execute(
                 "Check this kernel's owner enrollment and refresh machine capabilities",
             ),
             _ => error,
-        },
-    )?;
+        }
+    })?;
     let machine_request_id = reply.machine_request_id;
     let machine_row_request_ids = reply.machine_row_request_ids;
     let mut result = reply.response;
@@ -607,7 +603,11 @@ pub(crate) async fn execute(
             },
             ControlPlaneRequest::Get { .. },
         ) if purpose.as_deref() != Some("offload_job") => {
-            state.recover_agent_install_context(allocation_ref, machine_request_id.as_deref(), None);
+            state.recover_agent_install_context(
+                allocation_ref,
+                machine_request_id.as_deref(),
+                None,
+            );
             if machine_state == "awaiting_context"
                 || (machine_state == "ready"
                     && state.pending_agent_install_ticket(allocation_ref).is_some())

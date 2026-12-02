@@ -208,11 +208,7 @@ impl KernelRuntimeState {
             Ok(agent) => agent,
             Err(error) => {
                 drop(wait);
-                if !self
-                    .owned
-                    .agent_moves
-                    .dispatch_fenced(session_id, agent_id)
-                {
+                if !self.owned.agent_moves.dispatch_fenced(session_id, agent_id) {
                     let _ = self
                         .as_kernel()
                         .spawn_agent_move_queue_promotion(session_id, agent_id);
@@ -268,11 +264,7 @@ impl KernelRuntimeState {
         }
         // Any exit path from the deferred task has dropped its `MoveWait`; resume queued work if
         // the agent is no longer fenced.
-        if !self
-            .owned
-            .agent_moves
-            .dispatch_fenced(session_id, agent_id)
-        {
+        if !self.owned.agent_moves.dispatch_fenced(session_id, agent_id) {
             let _ = self.spawn_agent_move_queue_promotion(session_id, agent_id);
         }
     }

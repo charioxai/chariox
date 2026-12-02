@@ -204,7 +204,11 @@ impl KernelRuntimeState {
     ) {
         for row in machines {
             if let Some(req_id) = request_ids.get(&row.allocation_ref) {
-                self.recover_agent_install_context(&row.allocation_ref, Some(req_id.as_str()), None);
+                self.recover_agent_install_context(
+                    &row.allocation_ref,
+                    Some(req_id.as_str()),
+                    None,
+                );
             }
             let needs_ready_recovery = row.state == READY_STATE
                 && self
@@ -283,21 +287,35 @@ impl KernelRuntimeState {
                 watch_interval,
                 transfer_poll_interval,
                 |allocation| {
-                    let (live_api_url, live_account_id, live_credential) = state
-                        .current_cloud_enrollment()
-                        .unwrap_or_else(|| (api_url.clone(), account_id.clone(), credential.clone()));
+                    let (live_api_url, live_account_id, live_credential) =
+                        state.current_cloud_enrollment().unwrap_or_else(|| {
+                            (api_url.clone(), account_id.clone(), credential.clone())
+                        });
                     let allocation = allocation.to_string();
                     async move {
-                        fetch_machine_state(&live_api_url, &live_account_id, &live_credential, &allocation).await
+                        fetch_machine_state(
+                            &live_api_url,
+                            &live_account_id,
+                            &live_credential,
+                            &allocation,
+                        )
+                        .await
                     }
                 },
                 |allocation| {
-                    let (live_api_url, live_account_id, live_credential) = state
-                        .current_cloud_enrollment()
-                        .unwrap_or_else(|| (api_url.clone(), account_id.clone(), credential.clone()));
+                    let (live_api_url, live_account_id, live_credential) =
+                        state.current_cloud_enrollment().unwrap_or_else(|| {
+                            (api_url.clone(), account_id.clone(), credential.clone())
+                        });
                     let allocation = allocation.to_string();
                     async move {
-                        fetch_ticket(&live_api_url, &live_account_id, &live_credential, &allocation).await
+                        fetch_ticket(
+                            &live_api_url,
+                            &live_account_id,
+                            &live_credential,
+                            &allocation,
+                        )
+                        .await
                     }
                 },
             )
@@ -371,7 +389,10 @@ async fn watch_acquired_machine_install<FState, StateFut, FTicket, TicketFut>(
 /// discovered without a persisted acquiring Room or launch binding (e.g. after a lost acquire
 /// response), synthesize an explicit per-allocation launch id so `vault_for_login_export` never
 /// falls back to the most recent unrelated launch's Vault carry hold.
-fn explicit_install_context(state: &KernelRuntimeState, allocation_ref: &str) -> AgentInstallContext {
+fn explicit_install_context(
+    state: &KernelRuntimeState,
+    allocation_ref: &str,
+) -> AgentInstallContext {
     let recorded = state
         .agent_install_binding(allocation_ref)
         .map(|binding| binding.context)
@@ -752,8 +773,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watcher_retries_transient_ticket_error_when_initial_state_is_awaiting_context_without_second_client_request()
-    {
+    async fn watcher_retries_transient_ticket_error_when_initial_state_is_awaiting_context_without_second_client_request(
+    ) {
         let state = test_runtime_state();
         state.record_agent_install_context(
             "env-1",
@@ -1047,7 +1068,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watcher_picks_up_rotated_enrollment_credential_before_boot_without_separate_inventory_request() {
+    async fn watcher_picks_up_rotated_enrollment_credential_before_boot_without_separate_inventory_request(
+    ) {
         let mut config = crate::config::DaemonConfig::for_tests();
         config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
             api_url: "http://127.0.0.1:1".into(),
@@ -1111,15 +1133,16 @@ mod tests {
             Duration::from_millis(5),
             Duration::from_millis(5),
             move |_allocation| {
-                let (_, _, cred) = runtime_for_state
-                    .current_cloud_enrollment()
-                    .unwrap_or_else(|| {
-                        (
-                            "http://127.0.0.1:1".into(),
-                            "acct-1".into(),
-                            "initial-grant-cred".into(),
-                        )
-                    });
+                let (_, _, cred) =
+                    runtime_for_state
+                        .current_cloud_enrollment()
+                        .unwrap_or_else(|| {
+                            (
+                                "http://127.0.0.1:1".into(),
+                                "acct-1".into(),
+                                "initial-grant-cred".into(),
+                            )
+                        });
                 let state_creds_ref = Arc::clone(&state_creds_ref);
                 let poll_ref = Arc::clone(&poll_ref);
                 let projection_for_rotate = projection_for_rotate.clone();
@@ -1182,7 +1205,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watcher_resumes_retained_transfer_when_cloud_is_already_ready_after_lost_target_reply() {
+    async fn watcher_resumes_retained_transfer_when_cloud_is_already_ready_after_lost_target_reply()
+    {
         let app = crate::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
             .expect("bootstrap test app");
         let runtime = runtime_state_from_app(app);
@@ -1280,13 +1304,16 @@ mod tests {
             "watcher must resume the known outbound operation in READY so source-side completion and machine approval land"
         );
         assert!(
-            runtime.pending_agent_install_ticket("env-ready-recover").is_none(),
+            runtime
+                .pending_agent_install_ticket("env-ready-recover")
+                .is_none(),
             "retained ticket is cleared after source-side completion"
         );
     }
 
     #[tokio::test]
-    async fn persisted_install_context_survives_restart_and_unrecorded_install_never_takes_unrelated_hold() {
+    async fn persisted_install_context_survives_restart_and_unrecorded_install_never_takes_unrelated_hold(
+    ) {
         let root = std::env::temp_dir().join(format!(
             "chariox-agent-install-binding-{}-{}",
             std::process::id(),
@@ -1342,13 +1369,12 @@ mod tests {
             crate::secret::VaultUnlockLease::SingleUse,
         )
         .unwrap();
-        let unrelated_guard =
-            crate::runtime::state::VaultUnlockGuard::for_existing_unlock(
-                vault_path.clone(),
-                "unrelated-agent",
-            )
-            .unwrap()
-            .expect("guard");
+        let unrelated_guard = crate::runtime::state::VaultUnlockGuard::for_existing_unlock(
+            vault_path.clone(),
+            "unrelated-agent",
+        )
+        .unwrap()
+        .expect("guard");
         let unrelated_cmd = crate::runtime::command::KernelCommand::from_local_request(
             "unrelated",
             None,
@@ -1427,7 +1453,9 @@ mod tests {
                         Some("req-interleave"),
                         None,
                     );
-                    runtime_discovery.agent_install_contexts().forget("env-interleave");
+                    runtime_discovery
+                        .agent_install_contexts()
+                        .forget("env-interleave");
                     runtime_discovery.recover_agent_install_context(
                         "env-interleave",
                         Some("req-interleave"),
@@ -1516,14 +1544,16 @@ mod tests {
             "watcher must complete source-side recovery in READY even when discovery raced ticket publication"
         );
         assert!(
-            runtime.pending_agent_install_ticket("env-interleave").is_none(),
+            runtime
+                .pending_agent_install_ticket("env-interleave")
+                .is_none(),
             "retained ticket is cleared after source-side completion"
         );
     }
 
     #[tokio::test]
-    async fn production_watcher_uses_rotated_enrollment_credential_over_http_without_extra_inventory_read()
-    {
+    async fn production_watcher_uses_rotated_enrollment_credential_over_http_without_extra_inventory_read(
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

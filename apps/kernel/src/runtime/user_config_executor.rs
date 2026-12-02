@@ -397,11 +397,13 @@ pub(crate) async fn execute_lock_credential_vault_request(
     _request: LockCredentialVaultRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let user_config = config_projection.snapshot().user_config;
-    if user_config.credential_vault.backend != crate::config::CredentialVaultBackend::CharioxEncrypted
+    if user_config.credential_vault.backend
+        != crate::config::CredentialVaultBackend::CharioxEncrypted
     {
         return Err(DaemonError::VaultUnlock {
             code: "vault_lock_unsupported",
-            message: "This worker uses an empty, in-memory Vault that cannot be locked.".to_string(),
+            message: "This worker uses an empty, in-memory Vault that cannot be locked."
+                .to_string(),
             retryable: false,
         });
     }

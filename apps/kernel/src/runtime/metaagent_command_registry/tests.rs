@@ -515,7 +515,8 @@ fn row275_agent_move_is_discoverable_routed_and_admitted() {
         assert!(
             matches
                 .iter()
-                .any(|item| item.get("name").and_then(serde_json::Value::as_str) == Some("agent move")),
+                .any(|item| item.get("name").and_then(serde_json::Value::as_str)
+                    == Some("agent move")),
             "query `{query}` should discover `agent move`: {matches:?}"
         );
     }
@@ -523,7 +524,10 @@ fn row275_agent_move_is_discoverable_routed_and_admitted() {
         command: "agent move".to_string(),
     })
     .expect("agent move docs should exist");
-    assert_eq!(docs.get("routed").and_then(serde_json::Value::as_bool), Some(true));
+    assert_eq!(
+        docs.get("routed").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
 
     for cmd in [
         "agent move worker-1 --kernel boat-1",

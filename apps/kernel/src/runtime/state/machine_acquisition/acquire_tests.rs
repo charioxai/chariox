@@ -279,7 +279,10 @@ async fn an_unknown_allocation_is_refused_in_plain_words() {
 
 /// Configures an encrypted locked Vault holding one authenticated managed Claude login on `state`
 /// so `Acquire` triggers the real Room Vault unlock card during preflight.
-fn configure_locked_vault_login(state: &KernelRuntimeState, root: &std::path::Path) -> (std::path::PathBuf, String) {
+fn configure_locked_vault_login(
+    state: &KernelRuntimeState,
+    root: &std::path::Path,
+) -> (std::path::PathBuf, String) {
     const VAULT_PASS: &str = "acquire-vault-test-pass";
     let vault_path = root.join("acquire-test.vault");
     let mut config = state.owned.config_projection.snapshot();
@@ -292,7 +295,11 @@ fn configure_locked_vault_login(state: &KernelRuntimeState, root: &std::path::Pa
 
     let registry = state.provider_account_profile_registry();
     let profile = registry
-        .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "claude", "Vaulted Claude")
+        .create_managed(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "claude",
+            "Vaulted Claude",
+        )
         .expect("create managed profile");
     crate::secret::unlock_chariox_encrypted_vault(
         &vault_path,
@@ -586,7 +593,10 @@ async fn acquire_from_room_drives_vault_unlock_card_and_exports_with_room_carry_
         .await
         .expect("resolve Room unlock card");
 
-    let acquired = task.await.unwrap().expect("acquire succeeds after Room unlock");
+    let acquired = task
+        .await
+        .unwrap()
+        .expect("acquire succeeds after Room unlock");
     let alloc = allocation_ref(&acquired);
     assert_eq!(alloc, "allocation-1");
 
@@ -600,7 +610,10 @@ async fn acquire_from_room_drives_vault_unlock_card_and_exports_with_room_carry_
             .as_str()
             .expect("captured acquire request_id")
     );
-    assert_eq!(binding.context.session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(
+        binding.context.session_id.as_deref(),
+        Some(session_id.as_str())
+    );
     assert!(
         binding
             .context
@@ -622,8 +635,8 @@ async fn acquire_from_room_drives_vault_unlock_card_and_exports_with_room_carry_
 }
 
 #[tokio::test]
-async fn concurrent_without_asking_acquire_with_same_request_id_never_bypasses_locked_vault_preflight()
-{
+async fn concurrent_without_asking_acquire_with_same_request_id_never_bypasses_locked_vault_preflight(
+) {
     let service = service(vec![option("small", "south", true)], &[]).await;
     let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
     let mut config = state.owned.config_projection.snapshot();
@@ -709,9 +722,9 @@ async fn prior_posting_lost_before_cloud_receives_it_still_runs_locked_vault_pre
     );
 
     let request = rent("req-never-reached-cloud", Some("small"), Some("south"));
-    acquisition(&state, request, Some(&grant))
-        .await
-        .expect_err("a posting attempt absent from Cloud inventory must still pass Vault preflight");
+    acquisition(&state, request, Some(&grant)).await.expect_err(
+        "a posting attempt absent from Cloud inventory must still pass Vault preflight",
+    );
     assert!(
         service.acquires.lock().unwrap().is_empty(),
         "must not post a create-capable Cloud acquire when Cloud has no accepted allocation and Vault is locked"
@@ -720,7 +733,8 @@ async fn prior_posting_lost_before_cloud_receives_it_still_runs_locked_vault_pre
 }
 
 #[tokio::test]
-async fn inventory_discovery_after_lost_response_and_restart_recovers_original_room_and_launch_id() {
+async fn inventory_discovery_after_lost_response_and_restart_recovers_original_room_and_launch_id()
+{
     let service = service(vec![option("small", "south", true)], &[]).await;
     service
         .answers
@@ -808,9 +822,9 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
             .contains(&derived_request_id),
         "internal Cloud request_id must be stripped before LocalDaemonResponse"
     );
-    let list_binding = state
-        .agent_install_binding("allocation-1")
-        .expect("List discovery must recover the acquiring Room and launch_id from durable acquire history");
+    let list_binding = state.agent_install_binding("allocation-1").expect(
+        "List discovery must recover the acquiring Room and launch_id from durable acquire history",
+    );
     assert_eq!(
         list_binding.context.session_id.as_deref(),
         Some(session_id.as_str())
@@ -835,9 +849,9 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
     .expect("read-only status discovery succeeds with locked Vault");
     assert_eq!(allocation_ref(&status), "allocation-1");
 
-    let binding = state
-        .agent_install_binding("allocation-1")
-        .expect("Get discovery must recover the acquiring Room and launch_id from durable acquire history");
+    let binding = state.agent_install_binding("allocation-1").expect(
+        "Get discovery must recover the acquiring Room and launch_id from durable acquire history",
+    );
     assert_eq!(
         binding.context.session_id.as_deref(),
         Some(session_id.as_str())
@@ -1046,8 +1060,8 @@ async fn racing_retry_from_other_room_with_empty_inventory_preserves_first_posti
 }
 
 #[tokio::test]
-async fn concurrent_preflights_from_two_rooms_use_distinct_launch_ids_so_export_asks_posting_owner_room()
-{
+async fn concurrent_preflights_from_two_rooms_use_distinct_launch_ids_so_export_asks_posting_owner_room(
+) {
     let service = service(vec![option("small", "south", true)], &[]).await;
     let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
     let (vault_path, vault_pass) = configure_locked_vault_login(&state, workspace.path());
@@ -1176,7 +1190,10 @@ async fn concurrent_preflights_from_two_rooms_use_distinct_launch_ids_so_export_
         )
         .await
         .expect("resolve Room 1 export unlock card");
-    let guard = export_task.await.unwrap().expect("export acquires Vault unlock from Room 1");
+    let guard = export_task
+        .await
+        .unwrap()
+        .expect("export acquires Vault unlock from Room 1");
     assert!(guard.still_unlocked());
 
     // Expiring Room 2's superseded preflight carry-hold while Room 1's newer export unlock is in
@@ -1243,8 +1260,10 @@ fn single_use_guard_captures_generation_atomically_across_unlock_replacement() {
 
     // 3. Guard constructed from the atomically claimed generation 1 sees it was superseded and
     // dropping it MUST NOT close generation 2.
-    let stale_guard =
-        crate::runtime::state::VaultUnlockGuard::unlocked_for_operation(vault_path.clone(), claimed_gen_1);
+    let stale_guard = crate::runtime::state::VaultUnlockGuard::unlocked_for_operation(
+        vault_path.clone(),
+        claimed_gen_1,
+    );
     assert!(
         !stale_guard.still_unlocked(),
         "guard bound to generation 1 must not treat generation 2 as its own unlock"
@@ -1396,10 +1415,12 @@ async fn timed_carry_hold_routes_to_room_wait_when_replacement_single_use_is_hel
         crate::secret::VaultUnlockLease::SingleUse,
     )
     .expect("reopen with single-use");
-    let other_agent_guard =
-        crate::runtime::state::VaultUnlockGuard::for_existing_unlock(vault_path.clone(), "other-agent")
-            .expect("other agent claims replacement single-use unlock")
-            .expect("other agent guard");
+    let other_agent_guard = crate::runtime::state::VaultUnlockGuard::for_existing_unlock(
+        vault_path.clone(),
+        "other-agent",
+    )
+    .expect("other agent claims replacement single-use unlock")
+    .expect("other agent guard");
     assert!(other_agent_guard.locks_on_drop());
 
     // 3. Export runs: stale timed carry-hold fails generation validation, atomic claim sees
@@ -1708,15 +1729,13 @@ async fn preflight_single_use_carry_hold_is_honored_after_second_export_finishes
         .unwrap()
         .expect("launch B receives its own single-use guard");
     assert!(guard_b.locks_on_drop());
-    assert!(
-        crate::provider::resolve_provider_account_credentials(
-            &config,
-            crate::session::DEFAULT_LOCAL_USER_ID,
-            "claude",
-            &profile_id,
-        )
-        .is_ok()
-    );
+    assert!(crate::provider::resolve_provider_account_credentials(
+        &config,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "claude",
+        &profile_id,
+    )
+    .is_ok());
     drop(guard_b);
 
     // 3. Vault stays open for Launch A's live preflight carry hold; when Launch A reaches export

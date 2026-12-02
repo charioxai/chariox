@@ -2234,7 +2234,8 @@ mod tests {
     // embeds a sealed vault_seed automatically, and an unopened target creates its own Vault and
     // imports the login without any prior SealCredentialVaultKey/CreateCredentialVault RPCs.
     #[test]
-    fn fresh_outbound_export_seals_vault_seed_and_unopened_target_creates_vault_and_installs_vault_login() {
+    fn fresh_outbound_export_seals_vault_seed_and_unopened_target_creates_vault_and_installs_vault_login(
+    ) {
         crate::test_support::isolated_env_test!();
         let _lock = crate::env_lock::lock();
         let _claude = crate::test_support::TestClaudeExecutable::new();
@@ -2353,7 +2354,9 @@ mod tests {
                 event_connection_target: None,
             },
         )
-        .expect("unopened target creates its own Vault from the outbound seed and imports the login");
+        .expect(
+            "unopened target creates its own Vault from the outbound seed and imports the login",
+        );
 
         assert!(
             target_vault_path.exists(),

@@ -344,8 +344,14 @@ fn row275_agent_move_parses_remote_and_local_requests_and_rejects_self_or_invali
             if req.agent_ref == "child" && req.abort_pending
     ));
 
-    assert!(parse(&["move", "parent", "--kernel", "boat-1"]).is_err(), "self-move refused");
-    assert!(parse(&["move", "child"]).is_err(), "missing destination refused");
+    assert!(
+        parse(&["move", "parent", "--kernel", "boat-1"]).is_err(),
+        "self-move refused"
+    );
+    assert!(
+        parse(&["move", "child"]).is_err(),
+        "missing destination refused"
+    );
     assert!(
         parse(&["move", "child", "--kernel", "boat-1", "--local"]).is_err(),
         "conflicting destination flags refused"

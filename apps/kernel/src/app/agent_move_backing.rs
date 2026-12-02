@@ -312,7 +312,11 @@ impl DaemonApp {
         let backing_session_id = session.id().to_string();
         self.prompt_state_owner.restore_session_state(&session);
         self.agents.restore_agent(agent);
-        if self.attachments.get_attachment(backing.attachment.id()).is_err() {
+        if self
+            .attachments
+            .get_attachment(backing.attachment.id())
+            .is_err()
+        {
             let attachment = crate::attachment::RuntimeAttachment::new(
                 backing.attachment.id(),
                 session.id(),

@@ -261,7 +261,9 @@ pub(super) async fn service(
                     let allocation_ref = request["allocation_ref"].as_str().unwrap();
                     let req_id = accepted
                         .iter()
-                        .find_map(|(req_id, (_, _, id))| (id == allocation_ref).then(|| req_id.clone()))
+                        .find_map(|(req_id, (_, _, id))| {
+                            (id == allocation_ref).then(|| req_id.clone())
+                        })
                         .expect("known allocation_ref");
                     if request["action"] == "release" {
                         assert_eq!(request["expected_revision"], 1);

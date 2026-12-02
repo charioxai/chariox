@@ -66,95 +66,102 @@ impl KernelRuntimeState {
         class_id: Option<&str>,
         region: Option<&str>,
     ) -> bool {
-        self.owned.agent_install_contexts.with_acquire_attempts_lock(|| {
-            if self
-                .prior_agent_acquire_attempt_unlocked(request_id)
-                .is_some()
-            {
-                return false;
-            }
-            let payload = PriorAgentAcquireAttempt {
-                state: "posting".to_string(),
-                request_id: request_id.to_string(),
-                session_id: session_id.map(str::to_string),
-                launch_id: launch_id.to_string(),
-                class_id: class_id.map(str::to_string),
-                region: region.map(str::to_string),
-                allocation_ref: None,
-            };
-            if let Ok(json) = serde_json::to_value(&payload) {
-                let _ = self.owned.durable_state_store.append_event(
-                    ACQUIRE_ATTEMPT_EVENT_KIND,
-                    Some(acquire_attempt_subject(request_id)),
-                    json,
-                );
-            }
-            true
-        })
+        self.owned
+            .agent_install_contexts
+            .with_acquire_attempts_lock(|| {
+                if self
+                    .prior_agent_acquire_attempt_unlocked(request_id)
+                    .is_some()
+                {
+                    return false;
+                }
+                let payload = PriorAgentAcquireAttempt {
+                    state: "posting".to_string(),
+                    request_id: request_id.to_string(),
+                    session_id: session_id.map(str::to_string),
+                    launch_id: launch_id.to_string(),
+                    class_id: class_id.map(str::to_string),
+                    region: region.map(str::to_string),
+                    allocation_ref: None,
+                };
+                if let Ok(json) = serde_json::to_value(&payload) {
+                    let _ = self.owned.durable_state_store.append_event(
+                        ACQUIRE_ATTEMPT_EVENT_KIND,
+                        Some(acquire_attempt_subject(request_id)),
+                        json,
+                    );
+                }
+                true
+            })
     }
 
     /// Marks a previously posted `Acquire { request_id }` as accepted with its `allocation_ref`.
     pub(crate) fn record_agent_acquire_accepted(&self, request_id: &str, allocation_ref: &str) {
-        self.owned.agent_install_contexts.with_acquire_attempts_lock(|| {
-            let existing = self.prior_agent_acquire_attempt_unlocked(request_id);
-            if existing.as_ref().is_some_and(|item| {
-                item.state == "accepted" && item.allocation_ref.as_deref() == Some(allocation_ref)
-            }) {
-                return;
-            }
-            let payload = PriorAgentAcquireAttempt {
-                state: "accepted".to_string(),
-                request_id: request_id.to_string(),
-                session_id: existing.as_ref().and_then(|item| item.session_id.clone()),
-                launch_id: existing
-                    .as_ref()
-                    .map(|item| item.launch_id.clone())
-                    .unwrap_or_else(|| format!("agent-acquire:{request_id}")),
-                class_id: existing.as_ref().and_then(|item| item.class_id.clone()),
-                region: existing.as_ref().and_then(|item| item.region.clone()),
-                allocation_ref: Some(allocation_ref.to_string()),
-            };
-            if let Ok(json) = serde_json::to_value(&payload) {
-                let _ = self.owned.durable_state_store.append_event(
-                    ACQUIRE_ATTEMPT_EVENT_KIND,
-                    Some(acquire_attempt_subject(request_id)),
-                    json,
-                );
-            }
-        });
+        self.owned
+            .agent_install_contexts
+            .with_acquire_attempts_lock(|| {
+                let existing = self.prior_agent_acquire_attempt_unlocked(request_id);
+                if existing.as_ref().is_some_and(|item| {
+                    item.state == "accepted"
+                        && item.allocation_ref.as_deref() == Some(allocation_ref)
+                }) {
+                    return;
+                }
+                let payload = PriorAgentAcquireAttempt {
+                    state: "accepted".to_string(),
+                    request_id: request_id.to_string(),
+                    session_id: existing.as_ref().and_then(|item| item.session_id.clone()),
+                    launch_id: existing
+                        .as_ref()
+                        .map(|item| item.launch_id.clone())
+                        .unwrap_or_else(|| format!("agent-acquire:{request_id}")),
+                    class_id: existing.as_ref().and_then(|item| item.class_id.clone()),
+                    region: existing.as_ref().and_then(|item| item.region.clone()),
+                    allocation_ref: Some(allocation_ref.to_string()),
+                };
+                if let Ok(json) = serde_json::to_value(&payload) {
+                    let _ = self.owned.durable_state_store.append_event(
+                        ACQUIRE_ATTEMPT_EVENT_KIND,
+                        Some(acquire_attempt_subject(request_id)),
+                        json,
+                    );
+                }
+            });
     }
 
     /// Marks an unaccepted `Acquire { request_id }` as refused when Cloud confirms refusal.
     /// Never overwrites an already-accepted acquire attempt.
     pub(crate) fn record_agent_acquire_refused(&self, request_id: &str) {
-        self.owned.agent_install_contexts.with_acquire_attempts_lock(|| {
-            let existing = self.prior_agent_acquire_attempt_unlocked(request_id);
-            if existing
-                .as_ref()
-                .is_some_and(|item| item.state == "accepted")
-            {
-                return;
-            }
-            let payload = PriorAgentAcquireAttempt {
-                state: "refused".to_string(),
-                request_id: request_id.to_string(),
-                session_id: existing.as_ref().and_then(|item| item.session_id.clone()),
-                launch_id: existing
+        self.owned
+            .agent_install_contexts
+            .with_acquire_attempts_lock(|| {
+                let existing = self.prior_agent_acquire_attempt_unlocked(request_id);
+                if existing
                     .as_ref()
-                    .map(|item| item.launch_id.clone())
-                    .unwrap_or_else(|| format!("agent-acquire:{request_id}")),
-                class_id: existing.as_ref().and_then(|item| item.class_id.clone()),
-                region: existing.as_ref().and_then(|item| item.region.clone()),
-                allocation_ref: None,
-            };
-            if let Ok(json) = serde_json::to_value(&payload) {
-                let _ = self.owned.durable_state_store.append_event(
-                    ACQUIRE_ATTEMPT_EVENT_KIND,
-                    Some(acquire_attempt_subject(request_id)),
-                    json,
-                );
-            }
-        });
+                    .is_some_and(|item| item.state == "accepted")
+                {
+                    return;
+                }
+                let payload = PriorAgentAcquireAttempt {
+                    state: "refused".to_string(),
+                    request_id: request_id.to_string(),
+                    session_id: existing.as_ref().and_then(|item| item.session_id.clone()),
+                    launch_id: existing
+                        .as_ref()
+                        .map(|item| item.launch_id.clone())
+                        .unwrap_or_else(|| format!("agent-acquire:{request_id}")),
+                    class_id: existing.as_ref().and_then(|item| item.class_id.clone()),
+                    region: existing.as_ref().and_then(|item| item.region.clone()),
+                    allocation_ref: None,
+                };
+                if let Ok(json) = serde_json::to_value(&payload) {
+                    let _ = self.owned.durable_state_store.append_event(
+                        ACQUIRE_ATTEMPT_EVENT_KIND,
+                        Some(acquire_attempt_subject(request_id)),
+                        json,
+                    );
+                }
+            });
     }
 
     fn prior_agent_acquire_attempt_unlocked(
@@ -171,7 +178,8 @@ impl KernelRuntimeState {
             )
             .ok()?;
         let latest = events.last()?;
-        let parsed: PriorAgentAcquireAttempt = serde_json::from_value(latest.payload.clone()).ok()?;
+        let parsed: PriorAgentAcquireAttempt =
+            serde_json::from_value(latest.payload.clone()).ok()?;
         if parsed.state == "posting" || parsed.state == "accepted" {
             Some(parsed)
         } else {
@@ -207,7 +215,8 @@ impl KernelRuntimeState {
             )
             .ok()?;
         let latest = events.last()?;
-        let parsed: PersistedInstallBinding = serde_json::from_value(latest.payload.clone()).ok()?;
+        let parsed: PersistedInstallBinding =
+            serde_json::from_value(latest.payload.clone()).ok()?;
         if parsed.state != "active" {
             return None;
         }
@@ -266,7 +275,11 @@ impl KernelRuntimeState {
                 let existing_context = existing.as_ref().map(|binding| &binding.context);
                 let session_id = existing_context
                     .and_then(|ctx| ctx.session_id.clone())
-                    .or_else(|| prior_acquire.as_ref().and_then(|item| item.session_id.clone()))
+                    .or_else(|| {
+                        prior_acquire
+                            .as_ref()
+                            .and_then(|item| item.session_id.clone())
+                    })
                     .or_else(|| fallback_session_id.map(str::to_string));
                 let launch_id = existing_context
                     .and_then(|ctx| ctx.launch_id.clone())
@@ -333,7 +346,9 @@ impl KernelRuntimeState {
     ) -> Option<AgentInstallBinding> {
         self.owned
             .agent_install_contexts
-            .with_bindings_lock(|bindings| self.load_install_binding_locked(bindings, allocation_ref))
+            .with_bindings_lock(|bindings| {
+                self.load_install_binding_locked(bindings, allocation_ref)
+            })
     }
 
     pub(crate) fn pending_agent_install_ticket(

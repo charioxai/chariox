@@ -432,7 +432,11 @@ pub fn create_or_reopen_vault_from_key_seed_marked(
         return Ok(SeedVaultImportOutcome::PreExisting);
     }
 
-    let publication_id = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+    let publication_id = format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    );
     let marker = SeedVaultOwnershipMarker {
         owner_id: owner_id.to_string(),
         publication_id: publication_id.clone(),
@@ -833,8 +837,11 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, SeedVaultImportOutcome::CreatedByThisImport);
         with_seed_import_vault_writes(marker.clone(), "ctx-post-rename", || {
-            CharioxEncryptedCredentialVaultStore::new(target.clone())
-                .set_secret("svc", "imported_login", "secret-val")
+            CharioxEncryptedCredentialVaultStore::new(target.clone()).set_secret(
+                "svc",
+                "imported_login",
+                "secret-val",
+            )
         })
         .unwrap();
         lock_chariox_encrypted_vault(&target).unwrap();
@@ -901,7 +908,10 @@ mod tests {
             |_| Ok(()),
         )
         .expect("owner rekey succeeds");
-        assert!(rotated.is_some(), "passphrase rotation matched current passphrase");
+        assert!(
+            rotated.is_some(),
+            "passphrase rotation matched current passphrase"
+        );
         let store = CharioxEncryptedCredentialVaultStore::new(target.clone());
         store
             .set_secret("owner_svc", "independent_token", "keep-owner-secret")
@@ -915,7 +925,10 @@ mod tests {
             "owner-rekeyed Vault must no longer be owned by the pending seed import"
         );
         let deleted = rollback_seed_owned_vault(&target, &marker, "ctx-rekey").unwrap();
-        assert!(!deleted, "terminal rollback must preserve owner-rekeyed Vault");
+        assert!(
+            !deleted,
+            "terminal rollback must preserve owner-rekeyed Vault"
+        );
         assert_eq!(fs::read(&target).unwrap(), rekeyed_bytes);
         assert!(!marker.exists(), "stale seed marker is cleaned up");
 
@@ -927,9 +940,7 @@ mod tests {
         )
         .expect("unlock with new passphrase");
         assert_eq!(
-            store
-                .get_secret("owner_svc", "independent_token")
-                .unwrap(),
+            store.get_secret("owner_svc", "independent_token").unwrap(),
             "keep-owner-secret"
         );
         lock_chariox_encrypted_vault(&target).ok();
@@ -964,7 +975,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, SeedVaultImportOutcome::CreatedByThisImport);
-        assert!(seed_vault_rollback_deletable(&target, &marker, "ctx-marker-err"));
+        assert!(seed_vault_rollback_deletable(
+            &target,
+            &marker,
+            "ctx-marker-err"
+        ));
 
         // Corrupt/hide the marker file to simulate a transient marker read error during an
         // independent Vault write (or separate import write), then restore the original marker

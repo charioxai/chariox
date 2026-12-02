@@ -1284,9 +1284,8 @@ fn import_provider_accounts(
                     }) {
                     Ok(()) => {}
                     Err(error) => {
-                        let imported = ManagedContextImportedProviderAccounts::Selected {
-                            accounts,
-                        };
+                        let imported =
+                            ManagedContextImportedProviderAccounts::Selected { accounts };
                         if let Err(rollback_error) = rollback_imported_provider_accounts(
                             Some(target),
                             &imported,
@@ -1326,19 +1325,18 @@ fn import_provider_accounts(
                     None => install(),
                 }
                 .and_then(|receipt| {
-                        accounts.push(receipt.clone());
-                        target.registry.record_transfer_origin(
-                            &target.owner_user_id,
-                            &receipt,
-                            &binding.source_kernel_id,
-                            &login.profile.profile_id,
-                        )
-                    }) {
+                    accounts.push(receipt.clone());
+                    target.registry.record_transfer_origin(
+                        &target.owner_user_id,
+                        &receipt,
+                        &binding.source_kernel_id,
+                        &login.profile.profile_id,
+                    )
+                }) {
                     Ok(()) => {}
                     Err(error) => {
-                        let imported = ManagedContextImportedProviderAccounts::Selected {
-                            accounts,
-                        };
+                        let imported =
+                            ManagedContextImportedProviderAccounts::Selected { accounts };
                         if let Err(rollback_error) = rollback_imported_provider_accounts(
                             Some(target),
                             &imported,

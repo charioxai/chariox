@@ -34,13 +34,10 @@ impl KernelRuntimeState {
             }
         }
         self.probe_agent_move_source(session_id, agent_id).await?;
-        let session = self
-            .owned
-            .agent_moves
-            .execution_session_for_return_source(
-                &self.owned.session_store.get_session(session_id)?,
-                agent_id,
-            )?;
+        let session = self.owned.agent_moves.execution_session_for_return_source(
+            &self.owned.session_store.get_session(session_id)?,
+            agent_id,
+        )?;
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         let _claim = self
             .owned

@@ -153,7 +153,8 @@ impl VaultUnlockGuard {
             }
             crate::secret::chariox_encrypted_vault_status(path).is_ok_and(|status| status.unlocked)
                 && self.observed_generation.is_some_and(|expected| {
-                    crate::secret::current_chariox_encrypted_vault_generation(path) == Some(expected)
+                    crate::secret::current_chariox_encrypted_vault_generation(path)
+                        == Some(expected)
                 })
         })
     }
@@ -577,13 +578,8 @@ impl KernelRuntimeState {
         let agent_id = self
             .vault_prompt_agent(session_id, command.agent_id.as_deref(), operation)
             .await?;
-        self.ensure_vault_unlocked_for_agent_holder(
-            session_id,
-            &agent_id,
-            &claim_holder,
-            operation,
-        )
-        .await
+        self.ensure_vault_unlocked_for_agent_holder(session_id, &agent_id, &claim_holder, operation)
+            .await
     }
 
     /// The Vault's path while the owner's client holds it open on a single-use
@@ -934,9 +930,8 @@ impl KernelRuntimeState {
         let user_config = self.owned.config_projection.snapshot().user_config;
         let vault_config = user_config.credential_vault;
         if vault_config.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
-            let status = crate::secret::process_memory_vault_status(expand_vault_path(
-                &vault_config.path,
-            ));
+            let status =
+                crate::secret::process_memory_vault_status(expand_vault_path(&vault_config.path));
             return Ok(VaultManaged::done(status, "not_required".to_string()));
         }
         let vault_path = expand_vault_path(&vault_config.path);

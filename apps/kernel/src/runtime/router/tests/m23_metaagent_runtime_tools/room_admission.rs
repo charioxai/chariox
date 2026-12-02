@@ -2320,9 +2320,7 @@ fn row275_deferred_agent_move_settles_after_controller_turn_ends() {
             ))
             .unwrap();
         let child = crate::app::KernelSessionService::new(&mut app)
-            .spawn_agent(
-                CreateAgentRequest::new(session.id(), "dev-stub").with_alias("busy-child"),
-            )
+            .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_alias("busy-child"))
             .unwrap();
         app.agents()
             .set_parent_agent(
@@ -2345,10 +2343,7 @@ fn row275_deferred_agent_move_settles_after_controller_turn_ends() {
             "dev-stub",
             "room-model",
         );
-        let auth = controller_run
-            .runtime_mcp_auth_token()
-            .unwrap()
-            .to_owned();
+        let auth = controller_run.runtime_mcp_auth_token().unwrap().to_owned();
         // Make `busy-child` actively busy on a prompt turn.
         let active_prompt = crate::session::PromptQueueItem::new(
             "row275-active-turn",
@@ -2450,9 +2445,7 @@ fn row275_revoked_deferred_move_admission_releases_fence_and_promotes_queued_pro
             ))
             .unwrap();
         let child = crate::app::KernelSessionService::new(&mut app)
-            .spawn_agent(
-                CreateAgentRequest::new(session.id(), "dev-stub").with_alias("busy-child"),
-            )
+            .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_alias("busy-child"))
             .unwrap();
         app.agents()
             .set_parent_agent(
@@ -2483,10 +2476,7 @@ fn row275_revoked_deferred_move_admission_releases_fence_and_promotes_queued_pro
             "dev-stub",
             "room-model",
         );
-        let auth = controller_run
-            .runtime_mcp_auth_token()
-            .unwrap()
-            .to_owned();
+        let auth = controller_run.runtime_mcp_auth_token().unwrap().to_owned();
 
         // `launch_test_provider` already admitted one active turn on `busy-child`; queue
         // `row275-turn-2` directly behind it so completing the active turn leaves only turn 2 queued.
@@ -2639,10 +2629,7 @@ fn row275_deferred_move_persistence_failure_leaves_agent_unmarked_and_releases_f
             "dev-stub",
             "room-model",
         );
-        let auth = controller_run
-            .runtime_mcp_auth_token()
-            .unwrap()
-            .to_owned();
+        let auth = controller_run.runtime_mcp_auth_token().unwrap().to_owned();
 
         let app = Arc::new(Mutex::new(app));
         let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
@@ -2736,10 +2723,7 @@ fn row275_failed_move_status_clear_recovers_after_persistence_restores_without_o
             "dev-stub",
             "room-model",
         );
-        let auth = controller_run
-            .runtime_mcp_auth_token()
-            .unwrap()
-            .to_owned();
+        let auth = controller_run.runtime_mcp_auth_token().unwrap().to_owned();
 
         let app = Arc::new(Mutex::new(app));
         let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
@@ -2917,10 +2901,7 @@ fn row275_fallback_abort_preserves_concurrent_replacement_wait_and_status() {
             "dev-stub",
             "room-model",
         );
-        let auth = controller_run
-            .runtime_mcp_auth_token()
-            .unwrap()
-            .to_owned();
+        let auth = controller_run.runtime_mcp_auth_token().unwrap().to_owned();
 
         let app = Arc::new(Mutex::new(app));
         let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
@@ -3061,10 +3042,7 @@ fn row275_deferred_handoff_cancelled_and_replaced_before_moving_preserves_replac
             "dev-stub",
             "room-model",
         );
-        let auth = controller_run
-            .runtime_mcp_auth_token()
-            .unwrap()
-            .to_owned();
+        let auth = controller_run.runtime_mcp_auth_token().unwrap().to_owned();
 
         let app = Arc::new(Mutex::new(app));
         let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
@@ -3209,10 +3187,7 @@ fn row275_immediate_move_while_deferred_wait_is_active_preserves_wait_and_promot
             "dev-stub",
             "room-model",
         );
-        let auth = controller_run
-            .runtime_mcp_auth_token()
-            .unwrap()
-            .to_owned();
+        let auth = controller_run.runtime_mcp_auth_token().unwrap().to_owned();
         let prompt = crate::session::PromptQueueItem::new(
             "row275-queued-behind-wait",
             controller_attach.id(),
@@ -3357,10 +3332,7 @@ fn row275_fallback_abort_cannot_clear_live_immediate_move_that_still_proceeds() 
         // Make child idle so Move takes the immediate path.
         app.prompt_owner_complete_active_prompt_only(session.id(), child.id())
             .expect("make child idle");
-        let auth = controller_run
-            .runtime_mcp_auth_token()
-            .unwrap()
-            .to_owned();
+        let auth = controller_run.runtime_mcp_auth_token().unwrap().to_owned();
 
         let app = Arc::new(Mutex::new(app));
         let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
@@ -3461,10 +3433,7 @@ fn row275_shared_claim_serializes_immediate_and_deferred_move_admission_in_both_
         );
         app.prompt_owner_complete_active_prompt_only(session.id(), child.id())
             .expect("make child idle");
-        let auth = controller_run
-            .runtime_mcp_auth_token()
-            .unwrap()
-            .to_owned();
+        let auth = controller_run.runtime_mcp_auth_token().unwrap().to_owned();
 
         let app = Arc::new(Mutex::new(app));
         let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
@@ -3567,7 +3536,9 @@ fn row275_shared_claim_serializes_immediate_and_deferred_move_admission_in_both_
                 ),
             )
             .await
-            .expect("competing immediate Move must be rejected immediately without hanging on app lock");
+            .expect(
+                "competing immediate Move must be rejected immediately without hanging on app lock",
+            );
             assert!(
                 !immediate_while_deferred.as_ref().is_ok_and(|r| r.ok),
                 "immediate Move must be rejected when deferred admission won the shared claim: {immediate_while_deferred:?}"

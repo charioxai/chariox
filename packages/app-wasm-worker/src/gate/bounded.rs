@@ -4,8 +4,8 @@
 use chariox_app_runtime::workflow_gate::{Failure, OUTPUT_BYTES};
 use std::cell::Cell;
 use wasmtime::component::{
-    ComponentType, Lift,
     __internal::{CanonicalAbiInfo, InstanceType, InterfaceType, LiftContext},
+    ComponentType, Lift,
 };
 thread_local! { static REMAINING: Cell<usize> = const { Cell::new(0) }; }
 pub(super) fn begin() {
