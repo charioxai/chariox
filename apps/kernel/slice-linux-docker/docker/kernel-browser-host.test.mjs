@@ -4684,6 +4684,7 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab acro
     assert.ok(publishedSessionId, 'concurrent Open published its CDP session while setup was still running');
     const pendingAttempt = host.browser.targetSessionAttempts.get(concurrentTargetId);
     assert.ok(pendingAttempt && !pendingAttempt.invalidated, 'concurrent Open session setup is still active before reconcile finishes');
+    const setupPromise = pendingAttempt.promise;
     host.browser.deferredOpenOptionsByTarget.set('concurrent-unattached-open', { navigateUrl: 'https://example.com/concurrent-unattached' });
     releaseFrameCleanup();
     await reconcileDuringCleanup;
@@ -4707,10 +4708,29 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab acro
     host.browser.deferredOpenOptionsByTarget.delete('concurrent-unattached-open');
     releaseSetupPause();
     holdSetupSessionTarget = null;
-    await new Promise(resolve => setTimeout(resolve, 25));
+    const completedSessionId = await setupPromise;
+    assert.equal(completedSessionId, publishedSessionId, 'concurrent Open setup finishes on the original preserved session');
     assert.ok(
       navigatedUrls.includes('https://example.com/concurrent-during-reconcile'),
       'concurrent Open finishes Page.navigate cleanly on its preserved session after reconcile completes',
+    );
+    for (const handler of [...handlers]) {
+      handler({
+        sessionId: publishedSessionId,
+        method: 'Page.frameNavigated',
+        params: {
+          frame: {
+            id: 'frame-concurrent-reconcile',
+            loaderId: 'loader-concurrent-preserved',
+            url: 'https://example.com/concurrent-during-reconcile',
+          },
+        },
+      });
+    }
+    assert.equal(
+      host.browser.documentIdsByTarget.get(concurrentTargetId),
+      'loader-concurrent-preserved',
+      'commit on the preserved CDP session updates target document identity before Mirror2 subscribes',
     );
     const concurrentSub = await host.handle({
       id: 'concurrent-sub',

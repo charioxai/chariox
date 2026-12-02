@@ -14,12 +14,11 @@ import { OwnedDisplay } from './viewer-display.mjs';
 import {
   buildBenchmarkKernelEnv,
   buildChildEnv,
-  buildDirectKernelConfigToml,
   CELL_SPECS,
   compareCell,
-  directKernelStateDir,
   generateLocalhostCert,
   percentile,
+  prepareBenchmarkKernelHome,
   renderGapTable,
   resolveTrialPlan,
   startFixtureServer,
@@ -206,13 +205,9 @@ async function runCharioxArm(runIndex, runDir) {
     await waitHttp(`http://127.0.0.1:${relayPort}/health`, 15000).catch(() => {});
     await new Promise(r => setTimeout(r, 500));
 
-    const kernelHome = path.join(stateDir, 'chariox-home');
-    await mkdir(kernelHome, { recursive: true, mode: 0o700 });
     const directDaemonId = useScopedDirect ? `kernel-direct-${randomBytes(6).toString('hex')}` : null;
+    const { kernelHome, kernelStateDir } = await prepareBenchmarkKernelHome(stateDir, { useScopedDirect, directDaemonId });
     if (useScopedDirect) {
-      const kernelStateDir = directKernelStateDir(kernelHome, directDaemonId);
-      await mkdir(kernelStateDir, { recursive: true, mode: 0o700 });
-      await writeFile(path.join(kernelHome, 'config.toml'), buildDirectKernelConfigToml(kernelStateDir), { mode: 0o600 });
       const kernelJwt = signScopedKernelToken({
         issuer: scopedIssuer,
         secret: scopedSecret,

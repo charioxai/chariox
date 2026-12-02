@@ -9,6 +9,7 @@ import tls from 'node:tls';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -1185,6 +1186,20 @@ export function buildDirectKernelConfigToml(kernelStateDir) {
   // private_runtime_state_root() to <kernelHome>/state/. Point state.path into the per-kernel
   // state directory so chariox-kernel loads <kernelStateDir>/cloud-relay.json cleanly.
   return `[state]\npath = ${JSON.stringify(path.join(kernelStateDir, 'state.db'))}\n`;
+}
+
+/** Prepare a clean per-arm kernel home so direct state config never leaks into subsequent relay runs. */
+export async function prepareBenchmarkKernelHome(stateDir, { useScopedDirect = false, directDaemonId = null } = {}) {
+  const kernelHome = path.join(stateDir, 'chariox-home');
+  await rm(kernelHome, { recursive: true, force: true });
+  await mkdir(kernelHome, { recursive: true, mode: 0o700 });
+  if (!useScopedDirect) {
+    return { kernelHome, kernelStateDir: null };
+  }
+  const kernelStateDir = directKernelStateDir(kernelHome, directDaemonId);
+  await mkdir(kernelStateDir, { recursive: true, mode: 0o700 });
+  await writeFile(path.join(kernelHome, 'config.toml'), buildDirectKernelConfigToml(kernelStateDir), { mode: 0o600 });
+  return { kernelHome, kernelStateDir };
 }
 
 /** Build the child environment for the benchmark kernel, clearing inherited relay overrides on direct runs. */

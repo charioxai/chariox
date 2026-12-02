@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBenchmarkKernelEnv, buildCellCarrierRecord, buildChildEnv, buildDirectKernelConfigToml, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, directKernelStateDir, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, queryLocalKernelRelayState, resolveTrialPlan, selectPostLayoutResizeSample, validateResizeTransition, waitForDirectKernelRelayRegistration } from './probe-cells.mjs';
+import { buildBenchmarkKernelEnv, buildCellCarrierRecord, buildChildEnv, buildDirectKernelConfigToml, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, directKernelStateDir, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, prepareBenchmarkKernelHome, queryLocalKernelRelayState, resolveTrialPlan, selectPostLayoutResizeSample, validateResizeTransition, waitForDirectKernelRelayRegistration } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -1054,5 +1054,37 @@ test('waitForDirectKernelRelayRegistration checks live kernel IPC state independ
   } finally {
     server.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('prepareBenchmarkKernelHome resets direct state config before a subsequent relay run in the same evidence dir', async () => {
+  const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'cx-kernel-home-reuse-'));
+  try {
+    const direct = await prepareBenchmarkKernelHome(stateDir, {
+      useScopedDirect: true,
+      directDaemonId: 'kernel-direct-first',
+    });
+    assert.equal(direct.kernelHome, path.join(stateDir, 'chariox-home'));
+    assert.equal(direct.kernelStateDir, path.join(stateDir, 'chariox-home', 'kernels', 'kernel-direct-first'));
+    const configPath = path.join(direct.kernelHome, 'config.toml');
+    assert.equal(
+      readFileSync(configPath, 'utf8'),
+      buildDirectKernelConfigToml(direct.kernelStateDir),
+      'direct run writes state.path pointing at its per-kernel state directory',
+    );
+    const cloudRelayPath = path.join(direct.kernelStateDir, 'cloud-relay.json');
+    writeFileSync(cloudRelayPath, JSON.stringify({ kernel_id: 'kernel-direct-first' }));
+    assert.equal(existsSync(cloudRelayPath), true);
+
+    const relay = await prepareBenchmarkKernelHome(stateDir, { useScopedDirect: false });
+    assert.equal(relay.kernelHome, direct.kernelHome);
+    assert.equal(relay.kernelStateDir, null);
+    assert.equal(existsSync(configPath), false, 'subsequent relay run in same evidence dir must not inherit direct config.toml');
+    assert.equal(existsSync(cloudRelayPath), false, 'subsequent relay run must not inherit prior direct kernel cloud-relay.json');
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
   }
 });
