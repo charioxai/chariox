@@ -546,7 +546,7 @@ impl KernelRuntimeOwnedState {
             .archive
             .mode
             == crate::config::HistoryArchiveMode::External;
-        self.operational_history_store.append_prompt_settlement(
+        let appended = self.operational_history_store.append_prompt_settlement(
             archive_enabled,
             session_id,
             agent_id,
@@ -555,7 +555,9 @@ impl KernelRuntimeOwnedState {
             settled_at_ms,
             status.as_str(),
             failure.as_ref(),
-        )?;
+        );
+        // The turn's own settlement is what a worker's projection sends home; it does not wait
+        // for the history row, so a cancellation whose row failed still reaches its home.
         self.completed_git_turn_snapshots
             .record_prompt_settlement_with_termination(
                 session_id,
@@ -568,7 +570,7 @@ impl KernelRuntimeOwnedState {
                 None,
                 failure,
             );
-        Ok(())
+        appended
     }
 
     #[cfg(test)]
