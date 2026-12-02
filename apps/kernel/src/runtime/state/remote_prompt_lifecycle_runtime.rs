@@ -1041,51 +1041,16 @@ impl KernelRuntimeState {
             target_agent_id,
             remote_provider_run_id,
             next_queued_prompt,
-            provider_termination.clone(),
-            provider_failure.clone(),
+            provider_termination,
+            provider_failure,
+            provider_diagnostic.as_deref(),
             Some((prompt_id, remote_execution)),
         )?;
-        // A10: home alone commits the leased task outcome.
-        let task_failure = provider_failure.clone().or_else(|| {
-            provider_termination.as_ref().map(|termination| {
-                crate::provider::TurnOutcome::new(
-                    crate::provider::TurnOutcomeKind::ProviderCrashed,
-                    true,
-                    &termination.reason,
-                )
-            })
-        });
-        self.settle_leased_agent_task(
-            session_id,
-            target_agent_id,
-            &completion.completed,
-            &remote_execution.leased_agent_id,
-            remote_provider_run_id,
-            task_failure.as_ref(),
-        )
-        .await;
-        if completion.completed.workflow_run_id().is_some() {
-            if let Some(diagnostic) = provider_termination
-                .as_ref()
-                .map(|termination| termination.reason.as_str())
-                .or(provider_diagnostic.as_deref())
-            {
-                let dispatches = owned.workflow_fail_provider_prompt(
-                    session_id,
-                    &completion.completed,
-                    Some(remote_provider_run_id),
-                    diagnostic,
-                )?;
-                self.spawn_workflow_prompt_dispatches(dispatches);
-            } else {
-                let dispatches = owned.workflow_complete_prompt(
-                    session_id,
-                    &completion.completed,
-                    Some(remote_provider_run_id),
-                )?;
-                self.spawn_workflow_prompt_dispatches(dispatches);
-            }
-        }
+        // The successor goes to its worker even if the ending cannot finish yet: its record
+        // keeps it for the receipt's retry or the next restart.
+        let finished = self
+            .resume_remote_prompt_settlement(session_id, completion.completed.id())
+            .await;
         if let Some(started_next) = completion.started_next.as_ref() {
             let agent = self.owned.agent_store.get_agent(target_agent_id)?;
             let remote_prompt = started_next.prompt().to_string();
@@ -1181,6 +1146,7 @@ impl KernelRuntimeState {
                 started_next.attachments(),
             );
         }
+        finished?;
         Ok(completion)
     }
 }

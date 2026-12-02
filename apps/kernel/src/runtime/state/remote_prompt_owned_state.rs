@@ -435,6 +435,7 @@ impl KernelRuntimeOwnedState {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -450,118 +451,33 @@ impl KernelRuntimeOwnedState {
         next_queued_prompt: Option<&crate::session::PromptQueueItem>,
         provider_termination: Option<crate::provider::ProviderRunTermination>,
         failure: Option<crate::provider::TurnOutcome>,
+        diagnostic: Option<&str>,
         receipt: Option<(&str, &crate::agent::RemoteAgentBinding)>,
     ) -> Result<crate::session::PromptCompletion, DaemonError> {
-        // The ending is durable before anything else happens to the turn: if the write fails
-        // the exact prompt stays active, so its settlement can be retried and runs once.
-        let activity_mutation = self.begin_managed_activity_mutation();
-        let mut sessions = self.session_store.write();
-        let session = sessions.get_session(session_id)?;
-        let completed = self
-            .prompt_state_owner
-            .complete_active_prompt_with_commit(
-                &session,
-                agent_id,
-                receipt.map(|(prompt, _)| prompt),
-                |previous, queued| {
-                    // Lock order: activity -> session -> prompt owner -> agent.
-                    let mut agents = self.agent_store.write();
-                    let agent = agents.get_agent(agent_id)?;
-                    if agent.session_id() != session_id {
-                        return Err(DaemonError::AgentNotInSession {
-                            session_id: session_id.to_string(),
-                            agent_id: agent_id.to_string(),
-                        });
-                    }
-                    if receipt.is_some_and(|(_, expected)| {
-                        agent.remote_execution() != Some(expected)
-                            || expected
-                                .active_worker_provider_run_id
-                                .as_deref()
-                                .is_some_and(|run| run != remote_provider_run_id)
-                    }) {
-                        return Err(DaemonError::LocalTransport {
-                            operation: "settle remote prompt receipt",
-                            message: "remote binding changed before completion settled".into(),
-                        });
-                    }
-                    let mirrored = sessions.mirror_agent_prompt_state(
-                        session_id,
-                        agent_id,
-                        None,
-                        queued.clone(),
-                    )?;
-                    if let Err(error) = self.persist_prompt_session_state(&mirrored, agent_id) {
-                        sessions.mirror_agent_prompt_state(
-                            session_id,
-                            agent_id,
-                            Some(previous.clone()),
-                            queued.clone(),
-                        )?;
-                        return Err(error);
-                    }
-                    agents.set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
-                    Ok(())
-                },
-            )?
-            .ok_or_else(|| DaemonError::NoActivePrompt {
-                session_id: session_id.to_string(),
-            })?;
-        let _ = sessions.note_session_activity(session_id, crate::session::unix_epoch_ms())?;
-        // Recording activity samples session state: never under the session write lock.
-        drop(sessions);
-        activity_mutation.record();
-        let settled_at_ms = crate::session::unix_epoch_ms();
-        let archive_enabled = self
-            .config_projection
-            .snapshot()
-            .user_config
-            .history
-            .archive
-            .mode
-            == crate::config::HistoryArchiveMode::External;
-        let settlement_status = if provider_termination.is_some() || failure.is_some() {
-            crate::git_observer::CompletedTurnSettlementStatus::Failed
-        } else {
-            crate::git_observer::CompletedTurnSettlementStatus::Completed
-        };
-        self.operational_history_store.record_prompt_settlement(
-            archive_enabled,
+        let settlement = self.commit_remote_prompt_ending(
             session_id,
             agent_id,
-            completed.id(),
-            Some(remote_provider_run_id),
-            settled_at_ms,
-            settlement_status.as_str(),
-            failure.as_ref(),
-        );
-        self.completed_git_turn_snapshots
-            .record_prompt_settlement_with_termination(
-                session_id,
-                agent_id,
-                remote_provider_run_id,
-                &completed,
-                settled_at_ms,
-                Some(completed.created_at_ms()),
-                settlement_status,
-                provider_termination.clone(),
-                failure,
-            );
-        if settlement_status == crate::git_observer::CompletedTurnSettlementStatus::Failed {
-            let _ = self
-                .agent_store
-                .mark_unexpected_provider_exit_error(agent_id, true);
-        }
-        let recipient_attachment_ids = self
-            .attachment_store
-            .list_session_attachment_ids(session_id);
-        self.record_assistant_message_completion(
-            session_id,
             remote_provider_run_id,
-            recipient_attachment_ids,
-            &format!("prompt-complete:{}", completed.id()),
-            settled_at_ms,
-        );
+            provider_termination,
+            failure,
+            diagnostic,
+            receipt,
+        )?;
+        let completed = settlement.prompt.clone();
+        let session = self.session_store.get_session(session_id)?;
+        // The queue goes on even if this fails: finishing the record writes it again.
+        if let Err(error) = self.record_remote_prompt_ending_history(&settlement) {
+            crate::logging::warn_with_fields(
+                "daemon.remote_prompt_dispatch",
+                "a leased turn's ending is committed but its history is not written yet",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": completed.id(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
         let started_next = if let Some(expected_next) = next_queued_prompt {
             match self.begin_managed_activity_admission() {
                 Err(_) => None,
@@ -623,6 +539,111 @@ impl KernelRuntimeOwnedState {
             completed,
             started_next,
         })
+    }
+
+    /// Removes the exact active prompt of a leased turn that ended, and records its settlement,
+    /// in one durable write. If it fails the prompt stays active for a retry; once written,
+    /// whatever of the settlement did not happen yet resumes from the record (right after it, on
+    /// a retry of the receipt, or after a restart).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the receipt binding and native failure separate from process termination evidence"
+    )]
+    pub(super) fn commit_remote_prompt_ending(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        remote_provider_run_id: &str,
+        provider_termination: Option<crate::provider::ProviderRunTermination>,
+        failure: Option<crate::provider::TurnOutcome>,
+        diagnostic: Option<&str>,
+        receipt: Option<(&str, &crate::agent::RemoteAgentBinding)>,
+    ) -> Result<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement, DaemonError>
+    {
+        let activity_mutation = self.begin_managed_activity_mutation();
+        let mut sessions = self.session_store.write();
+        let session = sessions.get_session(session_id)?;
+        let mut settlement = None;
+        let completed = self
+            .prompt_state_owner
+            .complete_active_prompt_with_commit(
+                &session,
+                agent_id,
+                receipt.map(|(prompt, _)| prompt),
+                |previous, queued| {
+                    // Lock order: activity -> session -> prompt owner -> agent.
+                    let mut agents = self.agent_store.write();
+                    let agent = agents.get_agent(agent_id)?;
+                    if agent.session_id() != session_id {
+                        return Err(DaemonError::AgentNotInSession {
+                            session_id: session_id.to_string(),
+                            agent_id: agent_id.to_string(),
+                        });
+                    }
+                    if receipt.is_some_and(|(_, expected)| {
+                        agent.remote_execution() != Some(expected)
+                            || expected
+                                .active_worker_provider_run_id
+                                .as_deref()
+                                .is_some_and(|run| run != remote_provider_run_id)
+                    }) {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "settle remote prompt receipt",
+                            message: "remote binding changed before completion settled".into(),
+                        });
+                    }
+                    let mut ended = previous.clone();
+                    ended.set_status(crate::session::PromptStatus::Completed);
+                    let record = crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::new(
+                        session_id,
+                        agent_id,
+                        ended,
+                        agent
+                            .remote_execution()
+                            .map(|binding| binding.leased_agent_id.clone()),
+                        remote_provider_run_id,
+                        crate::session::unix_epoch_ms(),
+                        provider_termination.clone(),
+                        failure.clone(),
+                        diagnostic.map(str::to_string),
+                    );
+                    let mirrored = sessions.mirror_agent_prompt_state(
+                        session_id,
+                        agent_id,
+                        None,
+                        queued.clone(),
+                    )?;
+                    if let Err(error) =
+                        crate::durable_prompt_state::append_durable_prompt_state_event_with_remote_settlement(
+                            &self.durable_state_store,
+                            &mirrored,
+                            record.clone(),
+                        )
+                    {
+                        sessions.mirror_agent_prompt_state(
+                            session_id,
+                            agent_id,
+                            Some(previous.clone()),
+                            queued.clone(),
+                        )?;
+                        return Err(error);
+                    }
+                    agents.set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
+                    settlement = Some(record);
+                    Ok(())
+                },
+            )?;
+        if completed.is_none() {
+            return Err(DaemonError::NoActivePrompt {
+                session_id: session_id.to_string(),
+            });
+        }
+        let settlement = settlement.expect("the ending committed its settlement record");
+        let _ = sessions.note_session_activity(session_id, crate::session::unix_epoch_ms())?;
+        // Recording activity samples session state: never under the session write lock.
+        drop(sessions);
+        activity_mutation.record();
+        Ok(settlement)
     }
 
     pub(super) fn begin_remote_prompt_cancellation(
@@ -2095,6 +2116,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some((first.id(), &binding)),
             )
             .unwrap();
@@ -2110,6 +2132,7 @@ mod tests {
                 &session,
                 &agent,
                 "worker-run-1",
+                None,
                 None,
                 None,
                 None,
@@ -2139,6 +2162,7 @@ mod tests {
                 &session,
                 &agent,
                 "worker-run-1",
+                None,
                 None,
                 None,
                 None,
@@ -2188,6 +2212,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Some((first.id(), &binding)),
                 )
             }
@@ -2199,6 +2224,7 @@ mod tests {
                 &session,
                 &agent,
                 "worker-run-1",
+                None,
                 None,
                 None,
                 None,

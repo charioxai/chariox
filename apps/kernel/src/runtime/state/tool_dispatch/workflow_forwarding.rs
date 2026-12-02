@@ -16,6 +16,7 @@ impl KernelRuntimeState {
             .to_string();
         let is_final_submission = canonical_tool_name
             == crate::transport::runtime_tools::VALIDATE_AND_SUBMIT_WORKFLOW_RUN_OUTPUT_TOOL;
+        let context_session_id = context.home_session_id.clone();
         let operation = || {
             self.authorize_current_forwarded_binding()?;
             let owned = &self.owned;
@@ -55,6 +56,7 @@ impl KernelRuntimeState {
             // through release and settlement, including publication workflows.
             let response = release_response(result)?;
             self.spawn_workflow_prompt_dispatches(dispatches);
+            let mut ended = None;
             if complete_prompt {
                 if let Some((prompt_id, binding)) = receipt {
                     let completion = owned.complete_remote_prompt_owner_for_receipt(
@@ -64,6 +66,7 @@ impl KernelRuntimeState {
                             .active_worker_provider_run_id
                             .as_deref()
                             .unwrap_or("remote-provider-run-completed"),
+                        None,
                         None,
                         None,
                         None,
@@ -77,15 +80,34 @@ impl KernelRuntimeState {
                         )?;
                         self.spawn_workflow_prompt_dispatches(dispatches);
                     }
+                    ended = Some(completion.completed);
                 }
             }
-            Ok(response)
+            Ok((response, ended))
         };
-        if is_final_submission {
+        let (response, ended) = if is_final_submission {
             self.with_app_side_effect(|_| operation()).await
         } else {
             operation()
+        }?;
+        // The turn's task and the record of its ending follow outside the mutation lane.
+        if let Some(ended) = ended {
+            if let Err(error) = self
+                .resume_remote_prompt_settlement(&context_session_id, ended.id())
+                .await
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "a forwarded workflow turn ended but its settlement is not finished yet; it resumes at the next restart",
+                    serde_json::json!({
+                        "session_id": context_session_id,
+                        "prompt_id": ended.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
         }
+        Ok(response)
     }
 }
 

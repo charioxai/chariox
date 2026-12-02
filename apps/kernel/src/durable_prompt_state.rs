@@ -20,6 +20,10 @@ pub(crate) struct DurablePromptStateEventPayload {
     pub(crate) last_prompt_sent_at_ms: Option<u64>,
     #[serde(default)]
     pub(crate) last_activity_at_ms: u64,
+    /// A leased turn's ending this state commits, together with its prompt's removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_settlement:
+        Option<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement>,
 }
 
 impl DurablePromptStateEventPayload {
@@ -52,6 +56,7 @@ impl DurablePromptStateEventPayload {
                 .iter()
                 .find(|agent| agent.id() == agent_id)
                 .and_then(|agent| agent.last_prompt_sent_at_ms()),
+            remote_settlement: None,
         }
     }
 
@@ -78,11 +83,34 @@ pub(crate) fn append_durable_prompt_state_event(
     session: &RuntimeSession,
     agent_id: &str,
 ) -> Result<(), DaemonError> {
-    let payload = serde_json::to_value(DurablePromptStateEventPayload::capture(session, agent_id))
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "durable_state.encode_prompt_state_event",
-            message: error.to_string(),
-        })?;
+    append_prompt_state_payload(
+        store,
+        session,
+        DurablePromptStateEventPayload::capture(session, agent_id),
+    )
+}
+
+/// The prompt state of `agent_id` without its ended leased prompt, and that prompt's settlement,
+/// in one commit.
+pub(crate) fn append_durable_prompt_state_event_with_remote_settlement(
+    store: &DurableKernelStateStore,
+    session: &RuntimeSession,
+    settlement: crate::durable_state::remote_prompt_settlements::RemotePromptSettlement,
+) -> Result<(), DaemonError> {
+    let mut payload = DurablePromptStateEventPayload::capture(session, &settlement.agent_id);
+    payload.remote_settlement = Some(settlement);
+    append_prompt_state_payload(store, session, payload)
+}
+
+fn append_prompt_state_payload(
+    store: &DurableKernelStateStore,
+    session: &RuntimeSession,
+    payload: DurablePromptStateEventPayload,
+) -> Result<(), DaemonError> {
+    let payload = serde_json::to_value(payload).map_err(|error| DaemonError::LocalTransport {
+        operation: "durable_state.encode_prompt_state_event",
+        message: error.to_string(),
+    })?;
     store.append_event(
         DURABLE_PROMPT_STATE_EVENT_KIND,
         Some(session.id().to_string()),

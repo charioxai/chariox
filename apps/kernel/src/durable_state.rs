@@ -64,6 +64,7 @@ mod created_resources;
 mod decision_holders;
 mod owner_view;
 mod person_inbox;
+pub(crate) mod remote_prompt_settlements;
 pub(crate) use decision_holders::StoredDecisionHolder;
 pub(crate) use person_inbox::{
     PersonInboxState, StoredNotice, WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
@@ -637,6 +638,12 @@ impl DurableKernelStateStore {
         steered_prompts::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.steered_prompts",
             message: error.to_string(),
+        })?;
+        remote_prompt_settlements::initialize(&connection).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "durable_state.remote_prompt_settlements",
+                message: error.to_string(),
+            }
         })?;
         trigger_firings::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.trigger_firings",
@@ -2172,9 +2179,20 @@ fn commit_durable_write_batch(
                             &prompt_state,
                         )?;
                         trigger_resends::record_prompt_state_in(&transaction, &prompt_state)?;
+                        remote_prompt_settlements::record_prompt_state_in(
+                            &transaction,
+                            &prompt_state,
+                        )?;
                         app_event_maintenance::agent::record_prompt_state_in(
                             &transaction,
                             &prompt_state,
+                        )?;
+                    }
+                    if kind == remote_prompt_settlements::FINISHED_EVENT_KIND {
+                        remote_prompt_settlements::finish_in(
+                            &transaction,
+                            subject_id.as_deref(),
+                            payload_json,
                         )?;
                     }
                     if kind == steered_prompts::EVENT_KIND {

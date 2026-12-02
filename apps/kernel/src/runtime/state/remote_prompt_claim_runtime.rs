@@ -1069,19 +1069,25 @@ impl KernelRuntimeState {
             crate::session::unix_epoch_ms(),
         );
         termination.failure = Some(outcome);
-        self.settle_remote_prompt_receipt(
-            &dispatch.session_id,
-            &dispatch.agent_id,
-            super::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
-                prompt_id: &dispatch.prompt_id,
-                binding,
-                provider_run_id: &format!("remote-dispatch:{}", dispatch.prompt_id),
-                termination: Some(termination),
-                diagnostic: None,
-            },
-            None,
-        )
-        .await?;
+        let settled = self
+            .settle_remote_prompt_receipt(
+                &dispatch.session_id,
+                &dispatch.agent_id,
+                super::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
+                    prompt_id: &dispatch.prompt_id,
+                    binding,
+                    provider_run_id: &format!("remote-dispatch:{}", dispatch.prompt_id),
+                    termination: Some(termination),
+                    diagnostic: None,
+                },
+                None,
+            )
+            .await;
+        // Only a committed ending lets the successor run; whatever of its settlement did not
+        // finish stays recorded for the retry.
+        if self.remote_prompt_receipt_prompt_is_current(dispatch)? {
+            return settled.map(drop);
+        }
         if let Some(submission) = self
             .owned
             .advance_next_queued_remote_prompt_dispatch(&dispatch.session_id, &dispatch.agent_id)?
@@ -1099,7 +1105,7 @@ impl KernelRuntimeState {
             self.start_promoted_remote_prompt(submission).await?;
         }
         self.schedule_agent_lifecycle_sweep();
-        Ok(())
+        settled.map(drop)
     }
 
     fn log_remote_prompt_recovery_retry(
@@ -1362,7 +1368,24 @@ impl KernelRuntimeState {
                         ),
                     }
                 }
-                Err(DaemonError::NoActivePrompt { .. }) => return,
+                // The exact prompt is no longer active: its committed ending may still need
+                // finishing.
+                Err(DaemonError::NoActivePrompt { .. }) => match self
+                    .resume_remote_prompt_settlement(&dispatch.session_id, &dispatch.prompt_id)
+                    .await
+                {
+                    Ok(()) => return,
+                    Err(error) => crate::logging::warn_with_fields(
+                        "daemon.remote_prompt_dispatch",
+                        "a committed ending could not finish yet; retrying",
+                        serde_json::json!({
+                            "session_id": dispatch.session_id,
+                            "agent_id": dispatch.agent_id,
+                            "prompt_id": dispatch.prompt_id,
+                            "error": error.to_string(),
+                        }),
+                    ),
+                },
                 Err(error)
                     if remote_prompt_receipt_is_rejected(&error)
                         || super::provider_turn_admission::provider_memory_wait_reason(&error)
