@@ -220,6 +220,7 @@ impl KernelRuntimeOwnedState {
                                         prompt_id: finished.prompt_id,
                                         result: Ok(acknowledgement),
                                         settlement_retry_attempt,
+                                        failure_reported: false,
                                     },
                                 );
                         }
@@ -279,6 +280,7 @@ impl KernelRuntimeOwnedState {
             return follow_ups;
         };
         let settlement_retry_attempt = finished.settlement_retry_attempt;
+        let failure_reported = finished.failure_reported;
         let Ok(session) = self.session_store.get_session(&finished.session_id) else {
             return follow_ups;
         };
@@ -345,6 +347,7 @@ impl KernelRuntimeOwnedState {
                                     prompt_id: finished.prompt_id,
                                     result: Err(error),
                                     settlement_retry_attempt,
+                                    failure_reported: false,
                                 },
                             );
                     }
@@ -384,16 +387,21 @@ impl KernelRuntimeOwnedState {
         {
             self.provider_run_projection.update(run);
         }
-        let failure = self.record_dispatch_failure_output(
-            &finished.session_id,
-            &finished.provider_run_id,
-            &finished.agent_id,
-            provider_run
-                .as_ref()
-                .map(|run| run.adapter_key())
-                .unwrap_or_default(),
-            &error,
-        );
+        let adapter_key = provider_run
+            .as_ref()
+            .map(|run| run.adapter_key())
+            .unwrap_or_default();
+        let failure = if failure_reported {
+            self.dispatch_failure_outcome(&finished.session_id, adapter_key, &error)
+        } else {
+            self.record_dispatch_failure_output(
+                &finished.session_id,
+                &finished.provider_run_id,
+                &finished.agent_id,
+                adapter_key,
+                &error,
+            )
+        };
         match self.settle_failed_local_prompt_without_advance(
             &finished.session_id,
             &finished.agent_id,
@@ -432,17 +440,23 @@ impl KernelRuntimeOwnedState {
                         "error": settlement_error.to_string(),
                     }),
                 );
-                // A turn whose end cannot be written yet keeps its activity for the next path.
-                if matches!(
-                    self.end_failed_delivery_turn_only(
-                        &finished.session_id,
-                        &finished.agent_id,
-                        failure.clone(),
-                        &diagnostic,
-                    ),
-                    Ok(_) | Err(DaemonError::NoActivePrompt { .. })
-                ) {
-                    let _ = self.clear_prompt_activity(&finished.provider_run_id);
+                // The turn keeps its prompt, claim and activity, and the kernel's durable mark
+                // for restart recovery; this same settlement runs again once its writes land,
+                // and its success arm promotes the queue.
+                if crate::durable_state::is_retryable_durable_write_error(&settlement_error) {
+                    self.provider_store
+                        .schedule_finished_structured_prompt_submit_retry(
+                            crate::provider::FinishedProviderPromptSubmitJob {
+                                session_id: finished.session_id,
+                                provider_run_id: finished.provider_run_id,
+                                agent_id: finished.agent_id,
+                                prompt_id: finished.prompt_id,
+                                result: Err(error),
+                                settlement_retry_attempt,
+                                failure_reported: true,
+                            },
+                        );
+                    return follow_ups;
                 }
                 let _ = self.session_snapshot(&finished.session_id);
             }

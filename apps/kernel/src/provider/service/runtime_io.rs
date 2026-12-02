@@ -469,6 +469,7 @@ impl ProviderProcessService {
                 prompt_id,
                 result,
                 settlement_retry_attempt: 0,
+                failure_reported: false,
             },
         );
     }

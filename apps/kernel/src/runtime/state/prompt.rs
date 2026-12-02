@@ -165,13 +165,17 @@ impl KernelRuntimeOwnedState {
                 None,
             )?;
         }
-        self.block_failed_prompt_task(
+        // The step and the turn settle even when the task's block cannot be written: the task
+        // is not part of either, and holding them would leave the turn with nothing to end it.
+        if let Err(error) = self.block_failed_prompt_task(
             session_id,
             agent_id,
             prompt_id,
             Some(provider_run_id),
             message,
-        )?;
+        ) {
+            tracing::warn!(%error, "the task of a failed delivery was not blocked");
+        }
         let workflow_prompt_settled = if active_prompt.workflow_run_id().is_none()
             || owner_cancelled_first
         {

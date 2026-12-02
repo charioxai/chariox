@@ -40,6 +40,9 @@ pub(crate) struct FinishedProviderPromptSubmitJob {
     pub(crate) prompt_id: String,
     pub(crate) result: Result<ProviderPromptSubmitAcknowledgement, DaemonError>,
     pub(crate) settlement_retry_attempt: u32,
+    /// The failed delivery's output is already in the Room: a retry of its settlement only
+    /// writes the settlement.
+    pub(crate) failure_reported: bool,
 }
 
 pub(crate) struct FinishedProviderPromptAbortJob {

@@ -1290,8 +1290,8 @@ mod tests {
     }
 
     // Review P2 on #1849 (r9): a refused resume the owner never stopped is marked Cancelling by the
-    // kernel. When the write that blocks its task fails, the fallback ends the turn with the
-    // refusal, and the step is never recorded as stopped by its owner.
+    // kernel. When the write that blocks its task fails, the step and the turn still settle with
+    // the refusal, and the step is never recorded as stopped by its owner.
     #[tokio::test]
     async fn a_refused_resume_whose_task_write_fails_is_not_an_owner_stop() {
         let fixture = running_workflow_fixture("refusal-task-write-fails").await;
@@ -1528,6 +1528,208 @@ mod tests {
                 .as_deref(),
             Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
             "the turn ends with the refusal, not as a cancellation"
+        );
+    }
+
+    /// Pumps the reaper, as the runtime does on each provider completion, until the agent's turn
+    /// is gone; returns the follow-ups its passes handed to the dispatcher.
+    async fn retry_settlement_until_turn_ends(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+    ) -> WorkflowPromptDispatches {
+        let owned = &fixture.runtime.owned;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut follow_ups = WorkflowPromptDispatches::default();
+            loop {
+                follow_ups.extend(owned.reap_structured_prompt_jobs());
+                let session = owned
+                    .session_store
+                    .get_session(&fixture.session_id)
+                    .unwrap();
+                if owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, agent_id)
+                    .is_none()
+                {
+                    break follow_ups;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the settlement's retry ends the turn without a Stop or restart")
+    }
+
+    /// A running workflow step dispatched onto Codex's gone thread `stale-thread` (with one prompt
+    /// accepted behind it when `queue_next`). Codex refuses the resume while every append of the
+    /// step's failure fails, so the first settlement cannot be written. Returns the step's prompt
+    /// id, the queued prompt's id and the trigger's connection.
+    async fn refused_resume_whose_step_failure_cannot_be_written(
+        fixture: &WorkflowFailureFixture,
+        queue_next: bool,
+    ) -> (String, Option<String>, rusqlite::Connection) {
+        let owned = &fixture.runtime.owned;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let run_id = format!("provider-run-{}", fixture.prompt.id());
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            &run_id,
+            fixture.session_id.clone(),
+            Some(agent_id.clone()),
+            "codex".to_string(),
+        );
+        run.set_resume_state(crate::provider::ProviderResumeState::from_codex_thread_id(
+            "stale-thread",
+        ));
+        {
+            let mut app = fixture.runtime.app.lock().await;
+            app.providers_mut().insert_run_for_test(run);
+            app.prompt_owner_submit_prepared_prompt(
+                &fixture.session_id,
+                fixture.prompt.clone(),
+                false,
+            )
+            .expect("the step is admitted");
+            if queue_next {
+                let next = PromptQueueItem::new(
+                    format!("next-{}", fixture.prompt.id()),
+                    &fixture.attachment_id,
+                    &agent_id,
+                    "the next accepted prompt",
+                    PromptStatus::Queued,
+                );
+                app.prompt_owner_submit_prepared_prompt(&fixture.session_id, next, false)
+                    .expect("the next prompt is accepted");
+            }
+        }
+        // The Room names the prompt it accepted.
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let next_id = owned
+            .prompt_state_owner
+            .peek_next_queued_prompt(&session, &agent_id)
+            .map(|prompt| prompt.id().to_string());
+        assert_eq!(
+            next_id.is_some(),
+            queue_next,
+            "the next prompt waits in the queue"
+        );
+        let prompt_id = admitted_step(fixture).id().to_string();
+        owned
+            .mark_active_prompt_delivery(
+                &fixture.session_id,
+                &agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                Some(run_id.clone()),
+                Some("stale-thread".to_string()),
+            )
+            .expect("the dispatch is durable");
+        let connection =
+            install_workflow_append_failure(fixture, "workflow_provider_prompt_failed");
+        owned
+            .provider_store
+            .push_finished_structured_prompt_submit_for_test(
+                fixture.session_id.clone(),
+                run_id.clone(),
+                agent_id.clone(),
+                prompt_id.clone(),
+                Err(crate::error::DaemonError::ProviderRefusal {
+                    message: "no rollout found for thread id stale-thread".to_string(),
+                }),
+            );
+        let first = owned.reap_structured_prompt_jobs();
+        let held = admitted_step(fixture);
+        assert_eq!(
+            held.id(),
+            prompt_id,
+            "the turn stays while its step cannot fail"
+        );
+        assert_eq!(held.status(), PromptStatus::Cancelling);
+        assert!(
+            held.durable_delivery_failure_pending(),
+            "the kernel's mark is durable"
+        );
+        assert_eq!(
+            workflow_step_status(fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Running)
+        );
+        assert!(owned.prompt_workspace_claims.contains(&fixture.claim_id));
+        assert_eq!(
+            owned.provider_store.get_run(&run_id).unwrap().state(),
+            crate::provider::ProviderRunState::Ended,
+            "the refusing run is retired in the first pass"
+        );
+        assert!(
+            first.project_queue_promotions.is_empty(),
+            "nothing is promoted behind an unsettled turn"
+        );
+        (prompt_id, next_id, connection)
+    }
+
+    // Review P1 on #1849 (r8x): the step's failure append stays unavailable through the whole
+    // first settlement of a refused resume. The turn keeps its prompt and claim, and once the
+    // append works the settlement's own retry fails the step with the refusal and ends the turn
+    // failed, with no Stop or restart.
+    #[tokio::test]
+    async fn a_refused_resume_whose_step_failure_append_fails_is_settled_by_its_retry() {
+        let fixture = running_workflow_fixture("refusal-append-retry").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, _, connection) =
+            refused_resume_whose_step_failure_cannot_be_written(&fixture, false).await;
+
+        connection
+            .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
+            .expect("failure trigger should clear");
+        retry_settlement_until_turn_ends(&fixture, &agent_id).await;
+        assert_refused_workflow_step_failed(
+            &fixture,
+            &agent_id,
+            "no rollout found for thread id stale-thread",
+        );
+        assert_eq!(
+            recorded_settlement_status(&fixture, &agent_id, &prompt_id)
+                .await
+                .as_deref(),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+            "the retried settlement ends the turn with the refusal"
+        );
+    }
+
+    // Review P2 on #1849 (r8x): the retried settlement of a refused resume hands the prompt
+    // accepted behind the turn to the queue, as a first-pass settlement does.
+    #[tokio::test]
+    async fn a_retried_refusal_settlement_promotes_the_accepted_queue() {
+        let fixture = running_workflow_fixture("refusal-retry-queue").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (_, next_id, connection) =
+            refused_resume_whose_step_failure_cannot_be_written(&fixture, true).await;
+
+        connection
+            .execute_batch("DROP TRIGGER fail_workflow_prompt_failure_append;")
+            .expect("failure trigger should clear");
+        let follow_ups = retry_settlement_until_turn_ends(&fixture, &agent_id).await;
+        assert_eq!(
+            follow_ups.project_queue_promotions,
+            vec![(fixture.session_id.clone(), agent_id.clone())],
+            "the settled turn's queue is promoted once"
+        );
+        let session = fixture
+            .runtime
+            .owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert_eq!(
+            fixture
+                .runtime
+                .owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, &agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            next_id,
+            "the accepted prompt waits for that promotion"
         );
     }
 

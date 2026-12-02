@@ -157,6 +157,7 @@ impl ProviderRunWorkerDeps {
                     prompt_id,
                     result,
                     settlement_retry_attempt: 0,
+                    failure_reported: false,
                 };
                 push_finished_submit(&self.finished_submits, finished);
                 self.completion_signal.record_completion(&provider_run_id);
