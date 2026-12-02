@@ -82,7 +82,7 @@ fn revert(tx: &Transaction<'_>, event: &mut InboxEvent) -> Result<(), DaemonErro
     )
     .map_err(sql)?;
     // The fields a refused steer clears; `attempted_at_ms` stays so the row is not steered again.
-    event.state = "pending".into();
+    event.state = super::wakes::requeued_state(tx, event)?.into();
     event.prompt_id = None;
     event.target_prompt_id = None;
     event.provider_run_id = None;

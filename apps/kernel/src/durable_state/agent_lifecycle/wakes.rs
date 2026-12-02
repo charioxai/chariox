@@ -464,6 +464,21 @@ fn handle_cancel_receipt(tx: &Transaction<'_>, wake: &AgentWake) -> Result<(), D
     Ok(())
 }
 
+/// The state of a fire handed back to the queue by a refusal: a cancelled timer's fire is
+/// retired, so none starts a turn after the cancel (`retire_queued_fires` covers those queued).
+pub(super) fn requeued_state(
+    tx: &Transaction<'_>,
+    e: &InboxEvent,
+) -> Result<&'static str, DaemonError> {
+    if e.kind != "timer_fired" {
+        return Ok("pending");
+    }
+    let cancelled: bool = tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE id=?1 AND room_id=?2 AND agent_id=?3 AND json_extract(payload,'$.state')='cancelled')", params![e.source_id, e.room_id, e.agent_id], |r| r.get(0))
+        .map_err(sql)?;
+    Ok(if cancelled { "expired" } else { "pending" })
+}
+
 /// A cancelled timer takes its fires still queued for the agent with it: none of them starts a
 /// turn after the cancel. Returns the wake as their retirement left it.
 fn retire_queued_fires(tx: &Transaction<'_>, wake: AgentWake) -> Result<AgentWake, DaemonError> {

@@ -227,3 +227,100 @@ async fn the_person_cancelling_an_idle_schedule_starts_no_turn() {
 async fn the_person_cancelling_a_schedule_with_a_queued_fire_starts_no_turn() {
     owner_cancel_starts_no_turn("recurring-cancel-queued", true).await;
 }
+
+/// Review of #1889 (round 3): the person cancels the schedule after a fire was admitted for a
+/// turn and before that turn started. A refusal that would hand the fire back to the queue (a
+/// busy refusal, or a steer the ended turn never read) retires it instead: no turn starts.
+async fn admitted_fire_then_cancel_starts_no_turn(label: &str, steer: bool) {
+    let team = team_with(label, None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_end_turn(&team, now, &[]).await;
+    store
+        .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
+        .unwrap();
+    let fire = store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.source_id == wake.id && e.state == "pending")
+        .expect("the fire is queued");
+    let prompt = format!("agent-event-{}-{}", team.child, fire.sequence);
+    store
+        .agent_lifecycle(Operation::Attempt {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            sequence: fire.sequence,
+            prompt,
+            target: steer.then(|| team.child_prompt.id().to_string()),
+            run: None,
+            now: now + 60_001,
+            work: None,
+            through: fire.sequence,
+        })
+        .unwrap();
+    let owner = store
+        .agent_tasks(Some(&team.room), Some(&team.child))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task_id == team.task.task_id)
+        .unwrap()
+        .owner_user_id;
+    store
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake.id.clone(),
+            room: team.room.clone(),
+            owner,
+        })
+        .unwrap();
+    // A busy refusal is a rejected receipt; a steer accepted after its turn settled is never read.
+    let Outcome::Event(refused) = store
+        .agent_lifecycle(Operation::Receipt {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            sequence: fire.sequence,
+            state: if steer { "accepted" } else { "rejected" }.into(),
+            now: now + 60_002,
+        })
+        .unwrap()
+    else {
+        panic!("receipt");
+    };
+    assert_eq!(refused.state, "expired", "{refused:?}");
+    Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let deliverable: Vec<_> = store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.source_id == wake.id && e.state == "pending")
+        .collect();
+    assert!(
+        deliverable.is_empty(),
+        "nothing of the cancelled schedule waits to wake the agent: {deliverable:?}"
+    );
+    let started: Vec<_> = store
+        .agent_tasks(Some(&team.room), Some(&team.child))
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.task_id != team.task.task_id)
+        .map(|t| (t.task_id, t.state))
+        .collect();
+    assert!(
+        started.is_empty(),
+        "a cancelled schedule starts no turn: {started:?}; events {:?}",
+        inbox_summary(&team)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_refusal_after_the_person_cancels_retires_the_admitted_fire() {
+    admitted_fire_then_cancel_starts_no_turn("recurring-cancel-refused", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_steer_after_the_person_cancels_retires_the_fire() {
+    admitted_fire_then_cancel_starts_no_turn("recurring-cancel-unread-steer", true).await;
+}
