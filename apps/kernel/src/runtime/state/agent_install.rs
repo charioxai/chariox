@@ -2,8 +2,7 @@
 use super::*;
 use crate::managed_context::outbound_service::ManagedContextTransferTicket;
 use crate::runtime::agent_machine_install::{
-    AgentInstallBinding, AgentInstallContext, AgentInstallContexts, AgentInstallDriver,
-    InstallAttempts, InstallWatchers,
+    AgentInstallBinding, AgentInstallContext, AgentInstallDriver, InstallAttempts, InstallWatchers,
 };
 
 const ACQUIRE_ATTEMPT_EVENT_KIND: &str = "compute.agent_acquire_attempt";
@@ -47,7 +46,9 @@ impl KernelRuntimeState {
     }
 
     #[cfg(test)]
-    pub(crate) fn agent_install_contexts(&self) -> &AgentInstallContexts {
+    pub(crate) fn agent_install_contexts(
+        &self,
+    ) -> &crate::runtime::agent_machine_install::AgentInstallContexts {
         &self.owned.agent_install_contexts
     }
 

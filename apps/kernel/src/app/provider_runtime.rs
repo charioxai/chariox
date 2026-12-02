@@ -60,6 +60,7 @@ impl DaemonApp {
         self.start_workflow_provider_launch_for_node(request, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_workflow_provider_launch_for_node(
         &mut self,
         request: LaunchProviderRequest,
@@ -513,6 +514,7 @@ impl DaemonApp {
         self.providers.get_run(started.run.id())
     }
 
+    #[cfg(test)]
     pub(crate) fn launch_provider_detached(
         &mut self,
         request: LaunchProviderRequest,
@@ -520,6 +522,7 @@ impl DaemonApp {
         self.launch_provider_detached_with_options(request, false)
     }
 
+    #[cfg(test)]
     fn launch_provider_detached_with_options(
         &mut self,
         request: LaunchProviderRequest,

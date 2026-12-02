@@ -807,6 +807,7 @@ impl KernelRuntimeState {
         self.report_wake_end(wake, now, &reason, headline, next)
     }
 
+    #[cfg(test)]
     pub(super) fn report_lost_wake(
         &self,
         wake: &AgentWake,
