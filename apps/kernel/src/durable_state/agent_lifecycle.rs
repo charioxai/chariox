@@ -181,26 +181,44 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     )
     .map_err(sql)?;
     // Row 816: the urgent `child_decision` notice a parent holds for a blocked work's card stored
-    // before the rename names the card and its key by the old id. The card loads under the new id
-    // (`PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX`), so the notice moves with it once: recovery then
-    // finds this notice under its key instead of adding a second, and the parent's answer reaches
-    // the one card.
-    db.execute(
-        "UPDATE OR IGNORE agent_inbox SET
-             occurrence_id=?3||?2||substr(occurrence_id,length(?3||?1)+1),
-             payload=json_set(payload,
-                 '$.occurrence_id',?3||?2||substr(occurrence_id,length(?3||?1)+1),
-                 '$.payload.interaction_id',?2||substr(json_extract(payload,'$.payload.interaction_id'),length(?1)+1))
-         WHERE json_valid(payload) AND json_extract(payload,'$.kind')='child_decision'
-             AND substr(json_extract(payload,'$.payload.interaction_id'),1,length(?1))=?1
-             AND substr(occurrence_id,1,length(?3||?1))=?3||?1",
-        params![
-            crate::session::PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX,
-            crate::session::BLOCKED_TASK_DECISION_PREFIX,
-            "child-decision-",
-        ],
-    )
-    .map_err(sql)?;
+    // before the rename names the card, its key and its Cancel choice the old way. The card loads
+    // under the new id and recovery reopens it with the new wording, so the notice is rewritten
+    // once as this kernel writes it: recovery then finds this notice under its key instead of
+    // adding a second, and the parent's answer reaches the one card.
+    let stored: Vec<(i64, String, String)> = db
+        .prepare(
+            "SELECT sequence,occurrence_id,payload FROM agent_inbox
+             WHERE json_valid(payload) AND json_extract(payload,'$.kind')='child_decision'",
+        )
+        .map_err(sql)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    for (sequence, occurrence, payload) in stored {
+        let mut event: serde_json::Value = decode(&payload)?;
+        let old = event["payload"]["interaction_id"]
+            .as_str()
+            .unwrap_or_default();
+        let Some(holder) = occurrence
+            .strip_prefix("child-decision-")
+            .and_then(|key| key.strip_prefix(old))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some(id) = crate::session::rename_stored_blocked_task_notice(&mut event["payload"])
+        else {
+            continue;
+        };
+        let occurrence = format!("child-decision-{id}{holder}");
+        event["occurrence_id"] = occurrence.clone().into();
+        db.execute(
+            "UPDATE OR IGNORE agent_inbox SET occurrence_id=?1,payload=?2 WHERE sequence=?3",
+            params![occurrence, encode(&event)?, sequence],
+        )
+        .map_err(sql)?;
+    }
     index_task_lookups(db)?;
     outside::initialize(db)?;
     created_peers::initialize(db)?;

@@ -27,7 +27,7 @@ pub(crate) fn is_blocked_task_decision(interaction_id: &str) -> bool {
 /// this kernel's id, its operation subject with it, so recovery reopens that card and the
 /// stale-card sweep can withdraw it, instead of a second card opening beside it. Its holder's
 /// stored notice moves with it when the store opens (`agent_lifecycle::initialize`).
-pub(crate) const PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
+const PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
 
 fn rename_stored_blocked_task_decision(record: &mut serde_json::Map<String, serde_json::Value>) {
     for key in ["id", "kernel_operation_id"] {
@@ -37,6 +37,43 @@ fn rename_stored_blocked_task_decision(record: &mut serde_json::Map<String, serd
             }
         }
     }
+}
+
+/// The Cancel choice of a blocked work's Question, naming the agent whose wait it ends.
+pub(crate) fn question_cancel_label(agent_name: Option<&str>) -> String {
+    agent_name.map_or_else(
+        || "Cancel wait".to_owned(),
+        |name| format!("Cancel {name}'s wait"),
+    )
+}
+
+/// The holder's stored `child_decision` notice of such a card, as this kernel writes it: the card's
+/// id and the Cancel label the reopened card carries. Recovery announces the reopened card under
+/// the same key and the inbox refuses a different payload there, so the old label would stop it.
+/// `None` for any other notice.
+pub(crate) fn rename_stored_blocked_task_notice(payload: &mut serde_json::Value) -> Option<String> {
+    let rest = payload["interaction_id"]
+        .as_str()?
+        .strip_prefix(PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX)?;
+    let id = format!("{BLOCKED_TASK_DECISION_PREFIX}{rest}");
+    payload["interaction_id"] = id.clone().into();
+    for choice in payload["choices"].as_array_mut().into_iter().flatten() {
+        let Some(label) = choice["label"].as_str() else {
+            continue;
+        };
+        let name = match label {
+            "Stop task" => None,
+            label => match label
+                .strip_prefix("Stop ")
+                .and_then(|label| label.strip_suffix("'s task"))
+            {
+                Some(name) => Some(name),
+                None => continue,
+            },
+        };
+        choice["label"] = question_cancel_label(name).into();
+    }
+    Some(id)
 }
 
 /// Every card payment decision's id starts with this.

@@ -35,10 +35,7 @@ impl InteractionRequest {
             ),
             RuntimeInteractionChoice::new(
                 cancel,
-                agent_name.map_or_else(
-                    || "Cancel wait".to_owned(),
-                    |name| format!("Cancel {name}'s wait"),
-                ),
+                crate::session::question_cancel_label(agent_name),
                 cancel,
                 Some(RuntimeInteractionChoiceStyle::Danger),
             )

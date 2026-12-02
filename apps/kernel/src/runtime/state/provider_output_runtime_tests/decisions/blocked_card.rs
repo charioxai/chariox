@@ -480,8 +480,9 @@ async fn a_blocked_question_stored_before_the_work_rename_stays_one_card_after_a
 }
 
 /// Review 1868: a parent holds a blocked work's Question, and the kernel before the work rename
-/// stored the card and the parent's urgent notice under `task-blocked-…`. After the upgrade the
-/// parent has one notice, naming the card's new id, and its answer settles that one card.
+/// stored the card and the parent's urgent notice under `task-blocked-…`, with its "Stop <name>'s
+/// task" choice. After the upgrade the parent has one notice, naming the card's new id and its
+/// Cancel wording, and its answer settles that one card.
 #[tokio::test]
 async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_after_a_restart() {
     let t = tree(
@@ -513,19 +514,52 @@ async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_aft
     assert_eq!(t.holder(&id), DecisionHolder::Agent(t.p.clone()));
     let notices = t.decision_events(&t.p);
     assert_eq!(notices.len(), 1, "the parent holds it and is told");
-    // What the previous kernel stored: the Room's card and the parent's notice under the old id.
+    let cancel = |notice: &serde_json::Value| {
+        notice["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|choice| choice["id"] == "stop")
+            .unwrap()["label"]
+            .clone()
+    };
+    let wording = cancel(&notices[0].payload);
+    // What the previous kernel stored: the Room's card and the parent's notice under the old id,
+    // both with the old wording of the stop choice.
     let old = |value: &str| value.replacen("work-blocked-", "task-blocked-", 1);
+    let old_labels = |choices: &mut serde_json::Value| {
+        let mut relabeled = 0;
+        for choice in choices.as_array_mut().into_iter().flatten() {
+            let label = match choice["label"].as_str().unwrap() {
+                "Cancel wait" => "Stop task".to_owned(),
+                label => match label
+                    .strip_prefix("Cancel ")
+                    .and_then(|label| label.strip_suffix("'s wait"))
+                {
+                    Some(name) => format!("Stop {name}'s task"),
+                    None => continue,
+                },
+            };
+            choice["label"] = label.into();
+            relabeled += 1;
+        }
+        relabeled
+    };
     let mut stored = serde_json::to_value(t.session()).unwrap();
+    let mut relabeled = 0;
     for card in stored["active_interactions"].as_array_mut().unwrap() {
         for key in ["id", "kernel_operation_id"] {
             if let Some(id) = card[key].as_str() {
                 card[key] = old(id).into();
             }
         }
+        relabeled += old_labels(&mut card["choices"]);
     }
+    assert_eq!(relabeled, 1, "the stored card has the old stop choice");
     let mut notice = serde_json::to_value(&notices[0]).unwrap();
     notice["occurrence_id"] = old(&notices[0].occurrence_id).into();
     notice["payload"]["interaction_id"] = old(&id).into();
+    assert_eq!(old_labels(&mut notice["payload"]["choices"]), 1);
     let db = rusqlite::Connection::open(store.path()).unwrap();
     db.execute(
         "UPDATE agent_inbox SET occurrence_id=?1,payload=?2 WHERE sequence=?3",
@@ -557,6 +591,11 @@ async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_aft
     );
     assert_eq!(notices[0].payload["interaction_id"], id.as_str());
     assert!(notices[0].occurrence_id.contains(&id));
+    assert_eq!(
+        cancel(&notices[0].payload),
+        wording,
+        "the notice names the wait as the reopened card does"
+    );
     assert_eq!(
         t.runtime
             .answer_child_decision(&t.room, &t.p, &id, "Use main")
