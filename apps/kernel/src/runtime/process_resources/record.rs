@@ -119,18 +119,21 @@ impl RunRecord {
 
     /// Whether the leader's owner may reap it: once the end is over, or
     /// nothing was asked. On Linux a selective end's members are recorded by
-    /// identity, so the leader may go once they are chosen. On macOS a leader
-    /// that exited with nothing asked takes its own group with it first
-    /// (`RunGroup::leader_exited`): its reap frees the group's ID.
+    /// identity, so the leader may go once they are chosen. On macOS the
+    /// leader's reap frees its group's and session's IDs, so what still runs
+    /// there is noted first (`RunGroup::before_reap`).
     pub(crate) fn may_reap(&self) -> bool {
         let end = self.end();
-        #[cfg(target_os = "macos")]
-        if end.kind.is_none() {
-            self.group.leader_exited();
-        }
         let chosen =
             matches!(end.kind, Some(EndKind::Selective { .. })) && end.phase == Phase::Signalled;
-        end.kind.is_none() || end.phase == Phase::Ended || (chosen && cfg!(target_os = "linux"))
+        let allowed = end.kind.is_none()
+            || end.phase == Phase::Ended
+            || (chosen && cfg!(target_os = "linux"));
+        #[cfg(target_os = "macos")]
+        if allowed {
+            self.group.before_reap(end.kind.is_none());
+        }
+        allowed
     }
 
     #[cfg(target_os = "linux")]

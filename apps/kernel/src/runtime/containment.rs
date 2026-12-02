@@ -433,23 +433,24 @@ mod macos {
             stopped
         }
 
-        /// The leader exited on its own and is still held: its session's
-        /// members are noted for a later end, and its own group ends with it
-        /// before the reap frees the group's ID.
-        pub(crate) fn leader_exited(&self) {
+        /// The leader may be reaped. While it is still held, the members of
+        /// its session that still run are noted (jobs a restart handed off,
+        /// or that a leader exiting on its own leaves), so a later whole end
+        /// still finds them once the reap frees the leader's IDs. A leader
+        /// that exited with nothing asked takes its own group with it first.
+        pub(crate) fn before_reap(&self, nothing_asked: bool) {
             let mut state = self.state();
-            let exited = |leader: &Leader| {
-                leader.held() && process(leader.pid).is_ok_and(|found| found.exited)
-            };
-            let Some(leader) = state.leader.filter(exited) else {
+            let Some(leader) = state.leader.filter(Leader::held) else {
                 return;
             };
             let members = session_members(leader);
             state
                 .members
                 .extend(members.iter().map(|(pid, found)| (*pid, found.start)));
-            // SAFETY: the held leader's PID names exactly its group.
-            unsafe { libc::kill(-(leader.pid as libc::pid_t), libc::SIGKILL) };
+            if nothing_asked && process(leader.pid).is_ok_and(|found| found.exited) {
+                // SAFETY: the held leader's PID names exactly its group.
+                unsafe { libc::kill(-(leader.pid as libc::pid_t), libc::SIGKILL) };
+            }
         }
     }
 
@@ -774,9 +775,22 @@ mod macos_tests {
         (leader, line.trim().parse().unwrap())
     }
 
+    /// Waits until `job`'s launcher left it to launchd: handed off.
+    fn handed_off(job: u32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !process(job).is_ok_and(|found| found.parent == 1) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the job's launcher did not leave"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// One rule on both systems: a job whose parent already left was handed
     /// off. A job in a group of its own whose launcher exited (a double fork)
-    /// outlives a provider restart, and the run's Stop ends it.
+    /// outlives a provider restart; the leader's reap frees its session's ID,
+    /// and the run's Stop still ends the job.
     #[test]
     fn a_job_whose_launcher_left_outlives_a_provider_restart_and_ends_with_the_stop() {
         let run = Run::new("macos-handed-job").unwrap();
@@ -784,6 +798,7 @@ mod macos_tests {
             &run,
             "(/usr/bin/perl -e 'setpgrp(0, 0); $|=1; print \"$$\\n\"; sleep 301' &); wait; sleep 301",
         );
+        handed_off(job);
         restart(&run, leader.id());
         assert!(
             run.may_reap(),

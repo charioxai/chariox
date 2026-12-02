@@ -60,6 +60,45 @@ impl ClaudeOwnedChild {
     }
 }
 
+impl ClaudeOwnedChild {
+    /// Claude's exit, reaped only once its run's record allows
+    /// (`Run::may_reap`): until then the unreaped process is the witness for
+    /// its group and session (macOS), whose members are noted first.
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        if let Some(run) = &self.run {
+            if exited_unreaped(self.child.id())? && !run.may_reap() {
+                return Ok(None);
+            }
+        }
+        self.child.try_wait()
+    }
+}
+
+/// Whether this program's child `pid` exited and is not reaped yet, observed
+/// without reaping it. One already reaped (an adopted child's cached status)
+/// reads as not.
+fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: siginfo_t is plain data the kernel fills.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    // SAFETY: one child by its PID, observed with WNOWAIT so it stays unreaped.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == 0 {
+        return Ok(info.si_signo != 0);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ECHILD) => Ok(false),
+        _ => Err(error),
+    }
+}
+
 struct ClaudeProcessOwnership {
     current: Arc<Mutex<ClaudeOwnedChild>>,
     abort_child: Option<Arc<Mutex<ClaudeOwnedChild>>>,
@@ -169,7 +208,7 @@ impl ClaudeRuntimeProcess {
         let mut child = child
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        child.child.try_wait()
+        child.try_wait()
     }
 
     pub(crate) fn capture_prompt_abort(&self) -> std::io::Result<()> {
