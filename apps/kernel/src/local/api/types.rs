@@ -710,4 +710,6 @@ pub use workspace::*;
 /// `GatewayCommandStatus` (`not_run`, `running`, `ran` with the original result, `interrupted`, `expired`).
 /// Local 1016 (additive, row 652): the owner view's `Publish` may carry `browser` (the viewer's delivered frames/s, path and input-to-paint
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1022;
+/// Local 1023 (relay peer 460, Landing 17): one number for the union's members; the "1017" notes above
+/// (Antigravity, service tiers, row 582 managed logins, typed machine `reason`) describe its changes.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;
