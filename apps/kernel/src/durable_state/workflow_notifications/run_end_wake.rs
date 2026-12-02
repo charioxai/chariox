@@ -116,7 +116,8 @@ fn claim(
 
 /// Before the router admits the notification of `receipt_id`: true when it may wake the agent.
 /// When the start's receipt already woke it, the occurrence is delivered without a prompt, and
-/// its row in the agent's inbox, put there by an earlier try, ends handled: the receipt told it.
+/// its row in the agent's inbox, written by the router before this claim, ends handled with its
+/// payload: the receipt told the agent, the row keeps what the notification carried.
 pub(super) fn claim_for_notification(
     tx: &Transaction<'_>,
     receipt_id: &str,
