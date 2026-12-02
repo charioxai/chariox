@@ -1199,8 +1199,9 @@ async fn mk03_abort_refuses_after_target_activation() {
     {
         let worker = fixture.workers[0].lock().await;
         let mut target = worker.agent_moves.target(&operation).unwrap();
+        // Undo the simulated activation; a real save refuses to deactivate a target.
         target.active = false;
-        worker.agent_moves.save_target(target).unwrap();
+        worker.agent_moves.replace_target_for_test(target).unwrap();
     }
     move_request(&fixture, &session, true).await;
 }
