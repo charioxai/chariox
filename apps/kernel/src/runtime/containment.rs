@@ -333,18 +333,21 @@ mod macos {
             Self(Mutex::new(Some((leader, start))))
         }
 
-        /// Kills every process still in the run's group.
+        /// Kills every process still in the run's group and the other groups
+        /// of its session.
         pub(crate) fn end(&self) {
             if let Some((group, start)) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
                 kill(group, start);
             }
         }
 
-        /// Kills the run's group when `leader` leads it.
+        /// Kills the run's group when `leader` leads it, and only that group:
+        /// a provider restart is not the run's end, and a job a terminal handed
+        /// to the agent keeps its group of its own in the session.
         pub(crate) fn end_tree_of(&self, leader: u32) {
             if let Some((group, start)) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
                 if group == leader {
-                    kill(group, start);
+                    kill_group(group, start);
                 }
             }
         }
@@ -390,6 +393,8 @@ mod macos {
         }
     }
 
+    /// The run's end (Stop, the deadline): its group and the other groups of
+    /// its session.
     fn kill(group: u32, start: u64) {
         let Ok(target) = libc::pid_t::try_from(group) else {
             return;
@@ -402,6 +407,17 @@ mod macos {
                 // SAFETY: as above; each is a group > 1 of the run's session.
                 unsafe { libc::kill(-job, libc::SIGKILL) };
             }
+        }
+    }
+
+    /// The run's own group only.
+    fn kill_group(group: u32, start: u64) {
+        let Ok(target) = libc::pid_t::try_from(group) else {
+            return;
+        };
+        if target > 1 && still_the_run(group, start) {
+            // SAFETY: a negative PID other than -1 names exactly one process group.
+            unsafe { libc::kill(-target, libc::SIGKILL) };
         }
     }
 
@@ -563,6 +579,42 @@ mod macos_tests {
             !survived,
             "a job in a group of its own outlived its run's stop"
         );
+    }
+
+    /// A provider restart ends only its leader's group: a job in a group of
+    /// its own in the session (one a terminal handed to the agent) runs on,
+    /// and the run's Stop ends it.
+    #[test]
+    fn a_job_in_a_group_of_its_own_outlives_a_provider_restart_and_ends_with_the_stop() {
+        let run = Run::new("macos-handed-job").unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "/usr/bin/perl -e 'setpgrp(0, 0); $|=1; print \"$$\\n\"; sleep 301' & wait",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut leader = crate::process_spawn::spawn_command(command, &run).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(leader.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let job: u32 = line.trim().parse().unwrap();
+        run.end_tree_of(leader.id());
+        leader.wait().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let kept = running(job);
+        run.end();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while running(job) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let survived = running(job);
+        end_own(job);
+        assert!(kept, "a provider restart ended a job in a group of its own");
+        assert!(!survived, "the run's stop left the job running");
     }
 
     /// A recorded group is signalled only while its leader is the process
