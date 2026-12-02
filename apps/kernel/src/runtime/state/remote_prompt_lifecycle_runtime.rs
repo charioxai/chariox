@@ -661,7 +661,8 @@ impl KernelRuntimeState {
     /// A10: a leased turn's completion settles its home task through the same
     /// settlement as a local turn, so delegators and reply waiters wake. A
     /// `failure` (the worker's provider run ended abnormally) never promotes
-    /// the partial output to Done: the task ends like a failed local turn.
+    /// the partial output to Done: the task ends like a failed local turn. A write that fails
+    /// is returned, so a caller keeping the turn's ending retries it; the ledger ends a task once.
     pub(super) async fn settle_leased_agent_task(
         &self,
         session_id: &str,
@@ -670,7 +671,7 @@ impl KernelRuntimeState {
         leased_agent_id: &str,
         worker_provider_run_id: &str,
         failure: Option<&crate::provider::TurnOutcome>,
-    ) {
+    ) -> Result<(), DaemonError> {
         let run = crate::provider::projected_leased_provider_run_id(
             leased_agent_id,
             worker_provider_run_id,
@@ -741,13 +742,7 @@ impl KernelRuntimeState {
         {
             self.spawn_remote_prompt_projection_drain(session_id.to_string(), agent_id.to_string());
         }
-        if let Err(error) = settled {
-            crate::logging::warn_with_fields(
-                "daemon.agent_lifecycle",
-                "MP-08/MP-09/MP-10/MP-11 A10: leased task settlement retained for sweep",
-                serde_json::json!({"error": crate::secret_redaction::redact_secrets(&error.to_string())}),
-            );
-        }
+        settled
     }
 
     fn verify_remote_prompt_cancellation_run(

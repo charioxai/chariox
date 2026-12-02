@@ -1619,15 +1619,23 @@ impl KernelRuntimeState {
         for completion in outcome.completions {
             self.inject_metaagent_turn_completion_event(&session_id, &agent_id, &completion)?;
             if let Some(leased_agent_id) = leased_agent_id.as_deref() {
-                self.settle_leased_agent_task(
-                    &session_id,
-                    &agent_id,
-                    &completion.completed,
-                    leased_agent_id,
-                    &worker_provider_run_id,
-                    outcome.failure.as_ref(),
-                )
-                .await;
+                if let Err(error) = self
+                    .settle_leased_agent_task(
+                        &session_id,
+                        &agent_id,
+                        &completion.completed,
+                        leased_agent_id,
+                        &worker_provider_run_id,
+                        outcome.failure.as_ref(),
+                    )
+                    .await
+                {
+                    crate::logging::warn_with_fields(
+                        "daemon.agent_lifecycle",
+                        "MP-08/MP-09/MP-10/MP-11 A10: leased task settlement retained for sweep",
+                        serde_json::json!({"error": crate::secret_redaction::redact_secrets(&error.to_string())}),
+                    );
+                }
             }
         }
         if let Some((provider, account_profile, state)) = provider_auth_observation {
