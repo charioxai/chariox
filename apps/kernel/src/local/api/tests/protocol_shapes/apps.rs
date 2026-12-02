@@ -1169,18 +1169,26 @@ fn app_tab_cutover_barrier_request_and_response_have_exact_protocol_shapes() {
     );
     let begin = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
         action: AppTabCutoverBarrierAction::Begin,
+        operation_id: Some("cutover-op-1".into()),
+        handoff_token: None,
         resolution: None,
     });
     let verify = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
         action: AppTabCutoverBarrierAction::Verify,
+        operation_id: Some("cutover-op-1".into()),
+        handoff_token: None,
         resolution: None,
     });
     let abort = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
         action: AppTabCutoverBarrierAction::Abort,
+        operation_id: Some("cutover-op-1".into()),
+        handoff_token: Some("cutover-handoff-1".into()),
         resolution: None,
     });
     let resolve = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
         action: AppTabCutoverBarrierAction::Resolve,
+        operation_id: None,
+        handoff_token: None,
         resolution: Some(serde_json::json!({
             "itemId": "tab:t1",
             "kind": "exported",
@@ -1190,15 +1198,15 @@ fn app_tab_cutover_barrier_request_and_response_have_exact_protocol_shapes() {
     });
     assert_eq!(
         serde_json::to_value(&begin).unwrap(),
-        serde_json::json!({ "AppTabCutoverBarrier": { "action": "begin" } })
+        serde_json::json!({ "AppTabCutoverBarrier": { "action": "begin", "operation_id": "cutover-op-1" } })
     );
     assert_eq!(
         serde_json::to_value(&verify).unwrap(),
-        serde_json::json!({ "AppTabCutoverBarrier": { "action": "verify" } })
+        serde_json::json!({ "AppTabCutoverBarrier": { "action": "verify", "operation_id": "cutover-op-1" } })
     );
     assert_eq!(
         serde_json::to_value(&abort).unwrap(),
-        serde_json::json!({ "AppTabCutoverBarrier": { "action": "abort" } })
+        serde_json::json!({ "AppTabCutoverBarrier": { "action": "abort", "operation_id": "cutover-op-1", "handoff_token": "cutover-handoff-1" } })
     );
     assert_eq!(
         serde_json::to_value(&resolve).unwrap(),

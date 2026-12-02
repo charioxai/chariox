@@ -847,6 +847,8 @@ export class AppTabs {
       }
       app.document = frame.loaderId ?? null;
       app.pending.clear();
+      app.pendingSaveCalls?.clear();
+      app.stagedFileWrites?.clear();
       app.agentRunning = null;
       app.invocation = null;
       this.cutover.onFrameNavigated(app.targetId);
@@ -916,7 +918,7 @@ export class AppTabs {
     // Calls the kernel may answer for this document; a new one clears them.
     app.lastActivity = this.now();
     app.pending.add(call.id);
-    if (ALLOWED_SAVE_METHODS.has(call.method)) {
+    if (call.method === "write_file" || ALLOWED_SAVE_METHODS.has(call.method)) {
       app.pendingSaveCalls ??= new Map();
       app.pendingSaveCalls.set(call.id, { method: call.method, params: call.params ?? {}, documentId });
     }
@@ -1090,6 +1092,39 @@ export class AppTabs {
     app.lastActivity = this.now();
     const ok = params.error == null;
     let cutoverSaveReceipt = null;
+    if (pendingSave?.method === "write_file") {
+      const name = typeof pendingSave.params?.name === "string" ? pendingSave.params.name : "";
+      const stageKey = `${pendingSave.documentId ?? ""}::${name}`;
+      app.stagedFileWrites ??= new Map();
+      if (!ok || !name) {
+        if (name) app.stagedFileWrites.delete(stageKey);
+      } else {
+        const text = pendingSave.params?.text;
+        const offset = pendingSave.params?.offset;
+        const isFinal = Boolean(pendingSave.params?.final);
+        if (typeof text === "string" && Number.isSafeInteger(offset) && offset >= 0) {
+          const chunk = Buffer.from(text, "utf8");
+          let entry = offset === 0 ? null : app.stagedFileWrites.get(stageKey);
+          if (offset === 0) {
+            entry = { chunks: [chunk], totalBytes: chunk.byteLength, final: false, completedBytes: null };
+            app.stagedFileWrites.set(stageKey, entry);
+          } else if (entry && !entry.final && entry.totalBytes === offset && entry.totalBytes + chunk.byteLength <= 2 * 1024 * 1024) {
+            entry.chunks.push(chunk);
+            entry.totalBytes += chunk.byteLength;
+          } else {
+            app.stagedFileWrites.delete(stageKey);
+            entry = null;
+          }
+          if (entry && isFinal) {
+            entry.final = true;
+            entry.completedBytes = Buffer.concat(entry.chunks);
+            entry.chunks = null;
+          }
+        } else {
+          app.stagedFileWrites.delete(stageKey);
+        }
+      }
+    }
     if (ok && params.result && typeof params.result === "object") {
       const explicit = params.result._cutover_save_receipt ?? params.result;
       if (typeof explicit.saveReceiptId === "string"
@@ -1100,25 +1135,37 @@ export class AppTabs {
           receiptId: explicit.saveReceiptId,
           revision: explicit.savedRevision,
           sha256: explicit.sha256,
+          method: pendingSave?.method ?? null,
         });
         cutoverSaveReceipt = {
           saveReceiptId: explicit.saveReceiptId,
           savedRevision: String(explicit.savedRevision),
           sha256: explicit.sha256,
           targetId: app.targetId,
+          method: pendingSave?.method ?? null,
         };
-      } else if (pendingSave) {
+      } else if (pendingSave && ALLOWED_SAVE_METHODS.has(pendingSave.method)) {
         const committedRev = params.result.savedRevision
           ?? params.result.saved_revision
           ?? params.result.version
           ?? params.result.revision
           ?? null;
         if (committedRev !== null && committedRev !== undefined && String(committedRev).trim()) {
+          let committedBytes = null;
+          if (typeof pendingSave.params?.name === "string" && pendingSave.params.name) {
+            const stageKey = `${pendingSave.documentId ?? ""}::${pendingSave.params.name}`;
+            const staged = app.stagedFileWrites?.get(stageKey);
+            if (staged?.final && Buffer.isBuffer(staged.completedBytes)) {
+              committedBytes = staged.completedBytes;
+              app.stagedFileWrites.delete(stageKey);
+            }
+          }
           cutoverSaveReceipt = this.cutover.recordCommittedSave({
             targetId: app.targetId,
             callId: params.call_id,
             method: pendingSave.method,
             params: pendingSave.params,
+            committedBytes,
             savedRevision: String(committedRev).trim(),
           });
         }

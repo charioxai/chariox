@@ -12,7 +12,9 @@ export function installAppDrafts() {
     && !/off/i.test(field.form.getAttribute?.('autocomplete') ?? '')
     && !/password|passwd|passcode|token|secret|credential|authorization|(?:api|access|private|signing|auth)[_ -]?key|\botp\b|\bcvv\b|\bcvc\b/i.test(field.id + ' ' + field.name);
   const identity = field => JSON.stringify([field.form.id || field.form.name || '', field.tagName, field.id || field.name]);
-  const fields = () => [...document.querySelectorAll('input,textarea,select')].filter(eligible).slice(0, 128);
+  const MAX_FIELDS = 128;
+  const allEligibleFields = () => [...document.querySelectorAll('input,textarea,select')].filter(eligible);
+  const fields = () => allEligibleFields().slice(0, MAX_FIELDS);
   let saved = {}, loaded = false;
   const restored = new WeakSet(), edited = new WeakSet();
   const defaultValue = field => field.tagName === 'SELECT'
@@ -29,14 +31,23 @@ export function installAppDrafts() {
     }
   };
   const snapshotDetailed = () => {
-    const next = {};
-    for (const field of fields()) {
+    const mounted = allEligibleFields();
+    if (mounted.length > MAX_FIELDS) {
+      return { overflow: true, reason: 'field_count_limit_exceeded', fields: null };
+    }
+    // Preserve unreconciled stored fields whose DOM nodes are currently unmounted
+    // (for example, a loading or conditional UI state) instead of wiping them to {}.
+    const next = { ...saved };
+    for (const field of mounted) {
+      const id = identity(field);
       // Emptied fields are kept: an empty value differs from a nonempty default.
       if (typeof field.value === 'string' && field.value !== defaultValue(field)) {
         if (field.value.length > 16384) {
           return { overflow: true, reason: 'field_limit_exceeded', fields: null };
         }
-        next[identity(field)] = field.value;
+        next[id] = field.value;
+      } else if (restored.has(field) || edited.has(field)) {
+        delete next[id];
       }
     }
     if (JSON.stringify(next).length > 65536) {
@@ -129,6 +140,7 @@ export function installAppDrafts() {
     await ready;
     const run = pending.catch(() => {}).then(async () => {
       if (!loaded) await read();
+      else restore();
       const result = snapshotDetailed();
       if (result.overflow) {
         throw Object.assign(
@@ -147,7 +159,12 @@ export function installAppDrafts() {
   } });
   for (const event of ['input', 'change']) document.addEventListener(event, e => { if (eligible(e.target)) { edited.add(e.target); save(); } }, true);
   // reset fires before the browser applies default values, including App-driven resets.
-  document.addEventListener('reset', () => queueMicrotask(save), true);
+  document.addEventListener('reset', e => {
+    if (e?.target?.elements) {
+      for (const f of e.target.elements) if (eligible(f)) edited.add(f);
+    }
+    queueMicrotask(save);
+  }, true);
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', restore, {once:true});
   else restore();
   new MutationObserver(restore).observe(document, {childList:true, subtree:true});

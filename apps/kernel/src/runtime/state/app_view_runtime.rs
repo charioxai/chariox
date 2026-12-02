@@ -669,8 +669,9 @@ impl KernelRuntimeState {
             Err(error) => (None, Some(error)),
         };
         // An undelivered answer leaves the binding alone: the next poll's
-        // `open_targets` drops Tabs that really closed.
-        let _ = self
+        // `open_targets` drops Tabs that really closed. Retain any controller-verified
+        // cutover save receipt so the owner cutover flow can surface and apply it.
+        if let Ok(response) = self
             .app_view_command::<Value>(
                 &session_id,
                 BrowserAppViewRequest::Respond {
@@ -680,7 +681,14 @@ impl KernelRuntimeState {
                     error,
                 },
             )
-            .await;
+            .await
+        {
+            if let Some(receipt) = response.get("cutoverSaveReceipt") {
+                if receipt.is_object() {
+                    self.record_app_cutover_save_receipt(&session_id, receipt.clone());
+                }
+            }
+        }
     }
 
     /// An update that committed while a view is open reloads the view onto

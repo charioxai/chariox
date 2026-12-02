@@ -399,23 +399,43 @@ test("cutover barrier pins foreground and background Tabs past idleMs, closes ad
     /controller-verified backend save receipt/i,
   );
 
-  // Exercise the REAL production App save path (Univer-style `save_workbook` returning `{ version: "43" }`):
-  // 1. A save for a WRONG base version ("99" != "42") must NOT mint a receipt for fgItem.sha256.
+  // Exercise the REAL production App save path (Univer-style `write_file` + `save_workbook` returning `{ version: "43" }`):
+  // 1. A save without attested committed bytes (even with matching base version or forged params.sha256) must NOT mint a receipt!
   await connection.emit({
     method: "Runtime.bindingCalled",
     sessionId: fgSession,
     params: {
       name: "__charioxAppCall",
-      payload: JSON.stringify({ id: "call-wrong-ver", method: "save_workbook", params: { name: "sheet-fg.univer.json", version: "99" } }),
+      payload: JSON.stringify({
+        id: "call-unattested",
+        method: "save_workbook",
+        params: { name: "sheet-fg.univer.json", version: "42", sha256: fgItem.sha256 },
+      }),
     },
   });
-  const wrongDrained = await tabs.takeCalls();
-  assert.equal(wrongDrained.calls.length, 1);
-  const wrongResp = await tabs.respond({ target_id: fg.target_id, call_id: "call-wrong-ver", result: { version: "100" } });
-  assert.equal(wrongResp.cutoverSaveReceipt, undefined, "mismatched base version save must not mint a receipt for the captured draft");
+  const unattestedDrained = await tabs.takeCalls();
+  assert.equal(unattestedDrained.calls.length, 1);
+  const unattestedResp = await tabs.respond({ target_id: fg.target_id, call_id: "call-unattested", result: { version: "43" } });
+  assert.equal(unattestedResp.cutoverSaveReceipt, undefined, "save without attested committed bytes must never mint a receipt or trust params.sha256");
 
-  // 2. Real committed `save_workbook` matching base version "42" and returning `{ version: "43" }`
-  //    mints a controller-verified save receipt bound to fgItem.sha256, clearing the blocker!
+  // 2. Real committed `write_file` (exact captured payload) + `save_workbook` returning `{ version: "43" }`
+  //    mints a controller-verified save receipt bound to the attested bytes, clearing the blocker!
+  const fgSavedBytes = JSON.stringify({ cells: { A1: "fg-edit" } });
+  await connection.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: fgSession,
+    params: {
+      name: "__charioxAppCall",
+      payload: JSON.stringify({
+        id: "call-fg-write",
+        method: "write_file",
+        params: { name: "sheet-fg.univer.json", text: fgSavedBytes, offset: 0, final: true, offer: false },
+      }),
+    },
+  });
+  await tabs.takeCalls();
+  await tabs.respond({ target_id: fg.target_id, call_id: "call-fg-write", result: { written: fgSavedBytes.length } });
+
   await connection.emit({
     method: "Runtime.bindingCalled",
     sessionId: fgSession,
@@ -432,9 +452,13 @@ test("cutover barrier pins foreground and background Tabs past idleMs, closes ad
     call_id: "call-real-save",
     result: { version: "43" },
   });
-  assert.ok(saveResp.cutoverSaveReceipt, "real Univer-style save_workbook response { version } must mint a controller-verified save receipt");
+  assert.ok(saveResp.cutoverSaveReceipt, "real Univer-style write_file + save_workbook response { version } must mint a controller-verified save receipt");
   assert.equal(saveResp.cutoverSaveReceipt.savedRevision, "43");
   assert.equal(saveResp.cutoverSaveReceipt.sha256, fgItem.sha256);
+  assert.ok(
+    tabs.verifyCutover().saveReceipts.some((r) => r.saveReceiptId === saveResp.cutoverSaveReceipt.saveReceiptId),
+    "verifyCutover must surface controller-verified saveReceipts to the owner flow",
+  );
 
   await tabs.resolveCutoverItem({
     itemId: fgItem.id,
@@ -1142,4 +1166,175 @@ test("abandoned cutover Begin expires controller admission and page fences autom
   assert.equal(roomLateBegin.ok, false);
   assert.equal(roomLateBegin.error.code, "app_cutover_aborted");
   assert.equal(roomFixture.pageState.get(roomSession).fenced, false);
+});
+
+test("shipped Univer save path binds receipts to exact committed bytes and distinguishes two snapshots sharing a base revision", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-univer-save-proof-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recoveryDir = join(dir, "recovery");
+  const { browser, connection, pageState } = fakeCutoverBrowser();
+  const tabs = new AppTabs(browser, { cutover: { recoveryDir } });
+
+  const opened = await tabs.open({
+    origin_label: "univer-proof",
+    installation_id: "univer",
+    assets: [asset("index.html", "<p>univer v1</p>")],
+  });
+  const sessionId = [...tabs.apps.keys()][0];
+  await connection.emit({ method: "Page.frameNavigated", sessionId, params: { frame: { loaderId: "doc-1" } } });
+
+  // Shipped Univer LocalStorage draft shape: { localStorage: { "chariox.univer.draft.v1": "{\"base\":2,\"workbook\":...}" }, formDrafts: {} }
+  const workbookOld = {
+    id: "workbook",
+    name: "Workbook",
+    sheetOrder: ["sheet1"],
+    sheets: { sheet1: { id: "sheet1", name: "Sheet1", cellData: { 0: { 0: { v: "OLD_SNAPSHOT_CELL" } } } } },
+  };
+  const workbookNew = {
+    id: "workbook",
+    name: "Workbook",
+    sheetOrder: ["sheet1"],
+    sheets: { sheet1: { id: "sheet1", name: "Sheet1", cellData: { 0: { 0: { v: "NEW_SNAPSHOT_CELL" } } } } },
+  };
+
+  // 1. Outgoing reload captures OLD snapshot at base: 2.
+  pageState.set(sessionId, {
+    fenced: false,
+    draft: {
+      dirty: true,
+      entityId: "univer-tab",
+      payload: {
+        localStorage: {
+          "chariox.univer.draft.v1": JSON.stringify({ base: 2, workbook: workbookOld }),
+        },
+        formDrafts: {},
+      },
+    },
+  });
+  await tabs.reload({ target_id: opened.target_id, assets: [asset("index.html", "<p>univer v2</p>")] });
+  assert.equal(tabs.cutover.outgoingCopies.size, 1);
+  const outgoingOld = [...tabs.cutover.outgoingCopies.values()][0];
+  assert.equal(outgoingOld.baseRevision, "2", "extractRevisionFromPayload must read Univer's base inside localStorage JSON string");
+
+  // 2. Reloaded page has a DIFFERENT workbook snapshot (NEW) ALSO at base: 2.
+  pageState.set(sessionId, {
+    fenced: false,
+    draft: {
+      dirty: true,
+      entityId: "univer-tab",
+      payload: {
+        localStorage: {
+          "chariox.univer.draft.v1": JSON.stringify({ base: 2, workbook: workbookNew }),
+        },
+        formDrafts: {},
+      },
+    },
+  });
+
+  // Helper: execute the exact shipped Univer chunked write_file + save_workbook sequence.
+  async function runShippedUniverSave(workbook, baseVersion, newVersion, prefix) {
+    const fileText = JSON.stringify({ format: "chariox-univer-workbook", version: 1, workbook });
+    const mid = Math.floor(fileText.length / 2);
+    const part1 = fileText.slice(0, mid);
+    const part2 = fileText.slice(mid);
+    const part1Bytes = Buffer.byteLength(part1, "utf8");
+    await connection.emit({
+      method: "Runtime.bindingCalled",
+      sessionId,
+      params: {
+        name: "__charioxAppCall",
+        payload: JSON.stringify({
+          id: `${prefix}-w1`,
+          method: "write_file",
+          params: { name: "workbook.univer.json", text: part1, offset: 0, final: false, offer: false },
+        }),
+      },
+    });
+    await tabs.takeCalls();
+    await tabs.respond({ target_id: opened.target_id, call_id: `${prefix}-w1`, result: { written: part1Bytes } });
+
+    await connection.emit({
+      method: "Runtime.bindingCalled",
+      sessionId,
+      params: {
+        name: "__charioxAppCall",
+        payload: JSON.stringify({
+          id: `${prefix}-w2`,
+          method: "write_file",
+          params: { name: "workbook.univer.json", text: part2, offset: part1Bytes, final: true, offer: false },
+        }),
+      },
+    });
+    await tabs.takeCalls();
+    await tabs.respond({ target_id: opened.target_id, call_id: `${prefix}-w2`, result: { written: Buffer.byteLength(fileText, "utf8") } });
+
+    await connection.emit({
+      method: "Runtime.bindingCalled",
+      sessionId,
+      params: {
+        name: "__charioxAppCall",
+        payload: JSON.stringify({
+          id: `${prefix}-save`,
+          method: "save_workbook",
+          params: { name: "workbook.univer.json", version: baseVersion },
+        }),
+      },
+    });
+    await tabs.takeCalls();
+    return tabs.respond({ target_id: opened.target_id, call_id: `${prefix}-save`, result: { version: newVersion } });
+  }
+
+  // Begin cutover: both liveTab (NEW, base 2) and outgoingOld (OLD, base 2) block.
+  const begun = await tabs.beginCutover({ operationId: "op-univer-proof" });
+  assert.equal(begun.status, "holding");
+  const liveNew = begun.liveTabs[0];
+  assert.equal(liveNew.baseRevision, "2");
+  assert.notEqual(liveNew.sha256, outgoingOld.sha256);
+
+  // 3. Save NEW snapshot at base 2 -> version 3: receipt MUST match liveNew ONLY, NEVER outgoingOld!
+  const saveNewResp = await runShippedUniverSave(workbookNew, 2, 3, "new");
+  assert.ok(saveNewResp.cutoverSaveReceipt);
+  assert.equal(saveNewResp.cutoverSaveReceipt.savedRevision, "3");
+  assert.ok(saveNewResp.cutoverSaveReceipt.matchedItems.some((m) => m.itemId === liveNew.id));
+  assert.ok(!saveNewResp.cutoverSaveReceipt.matchedItems.some((m) => m.itemId === outgoingOld.id));
+
+  // Attempting to resolve outgoingOld using NEW's save receipt MUST FAIL even though both share base: 2!
+  await assert.rejects(
+    tabs.resolveCutoverItem({
+      itemId: outgoingOld.id,
+      kind: "saved",
+      saveReceiptId: saveNewResp.cutoverSaveReceipt.saveReceiptId,
+      savedRevision: "3",
+      revision: "2",
+      sha256: outgoingOld.sha256,
+    }),
+    /controller-verified backend save receipt/i,
+  );
+
+  // Resolving liveNew with NEW's save receipt SUCCEEDS!
+  await tabs.resolveCutoverItem({
+    itemId: liveNew.id,
+    kind: "saved",
+    saveReceiptId: saveNewResp.cutoverSaveReceipt.saveReceiptId,
+    savedRevision: "3",
+    revision: "2",
+    sha256: liveNew.sha256,
+  });
+  assert.equal(tabs.verifyCutover({ operationId: "op-univer-proof" }).ready, false, "outgoingOld must still block cutover");
+
+  // 4. Only committing OLD snapshot's actual bytes via shipped Univer save path mints a receipt that resolves outgoingOld!
+  const saveOldResp = await runShippedUniverSave(workbookOld, 2, 4, "old");
+  assert.ok(saveOldResp.cutoverSaveReceipt);
+  assert.ok(saveOldResp.cutoverSaveReceipt.matchedItems.some((m) => m.itemId === outgoingOld.id));
+  await tabs.resolveCutoverItem({
+    itemId: outgoingOld.id,
+    kind: "saved",
+    saveReceiptId: saveOldResp.cutoverSaveReceipt.saveReceiptId,
+    savedRevision: "4",
+    revision: "2",
+    sha256: outgoingOld.sha256,
+  });
+  const finalVerify = tabs.verifyCutover({ operationId: "op-univer-proof" });
+  assert.equal(finalVerify.ready, true);
+  assert.ok(finalVerify.saveReceipts.some((r) => r.saveReceiptId === saveOldResp.cutoverSaveReceipt.saveReceiptId));
 });

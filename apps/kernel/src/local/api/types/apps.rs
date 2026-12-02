@@ -324,6 +324,10 @@ pub enum AppTabCutoverBarrierAction {
 pub struct AppTabCutoverBarrierRequest {
     pub action: AppTabCutoverBarrierAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<serde_json::Value>,
 }
 

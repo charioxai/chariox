@@ -97,9 +97,9 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         }
         mode @ (kernel_arguments::Command::OwnerManagedEnroll
         | kernel_arguments::Command::OwnerManagedReady
-        | kernel_arguments::Command::OwnerManagedCutoverBegin
-        | kernel_arguments::Command::OwnerManagedCutoverVerify
-        | kernel_arguments::Command::OwnerManagedCutoverAbort
+        | kernel_arguments::Command::OwnerManagedCutoverBegin(_)
+        | kernel_arguments::Command::OwnerManagedCutoverVerify(_)
+        | kernel_arguments::Command::OwnerManagedCutoverAbort { .. }
         | kernel_arguments::Command::OwnerManagedCutoverResolve
         | kernel_arguments::Command::OwnerManagedSelfEnroll
         | kernel_arguments::Command::OwnerManagedDeviceEnroll) => {
@@ -124,21 +124,30 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
                     kernel_arguments::Command::OwnerManagedReady => {
                         chariox_kernel::owner_managed_bootstrap::wait_ready().await
                     }
-                    kernel_arguments::Command::OwnerManagedCutoverBegin => {
+                    kernel_arguments::Command::OwnerManagedCutoverBegin(operation_id) => {
                         chariox_kernel::owner_managed_bootstrap::run_cutover_barrier(
                             chariox_kernel::local::AppTabCutoverBarrierAction::Begin,
+                            operation_id,
+                            None,
                         )
                         .await
                     }
-                    kernel_arguments::Command::OwnerManagedCutoverVerify => {
+                    kernel_arguments::Command::OwnerManagedCutoverVerify(operation_id) => {
                         chariox_kernel::owner_managed_bootstrap::run_cutover_barrier(
                             chariox_kernel::local::AppTabCutoverBarrierAction::Verify,
+                            operation_id,
+                            None,
                         )
                         .await
                     }
-                    kernel_arguments::Command::OwnerManagedCutoverAbort => {
+                    kernel_arguments::Command::OwnerManagedCutoverAbort {
+                        operation_id,
+                        handoff_token,
+                    } => {
                         chariox_kernel::owner_managed_bootstrap::run_cutover_barrier(
                             chariox_kernel::local::AppTabCutoverBarrierAction::Abort,
+                            operation_id,
+                            handoff_token,
                         )
                         .await
                     }

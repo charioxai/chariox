@@ -69,9 +69,10 @@ test("MP-07 explicit upgrade is atomic, verifies original pins and rolls back fa
   const before = await readFile(join(h.root, "install.json")), state = join(h.home, ".chariox/dev/machines/local/sentinel"); await writeFile(state, "private state stays")
   let readyCalls = 0
   const cleanCutover = args => {
-    if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-1" } }
-    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-1" } }
-    if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-1" } }
+    const op = args[1] ?? "op-1"
+    if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op } }
+    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op, handoffToken: `tok-${op}` } }
+    if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
     return null
   }
   const upgrade = { ...h.options, version: next.version, action: "upgrade", kernelCommand: async args => { const cut = cleanCutover(args); if (cut) return cut; if (++readyCalls === 1) return { connected: true, appTabCutoverBarrier: true }; throw new Error("relay unavailable") } }
@@ -107,9 +108,9 @@ for (const cached of [false, true]) {
       }
       const upgrade = installLocal({ ...h.options, version: next.version, action: "upgrade",
         kernelCommand: async args => {
-          if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-delay" } }
-          if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-delay" } }
-          if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-delay" } }
+          if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: args[1] ?? "op-delay" } }
+          if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: args[1] ?? "op-delay", handoffToken: "tok-delay" } }
+          if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: args[1] ?? "op-delay" } }
           await held(++readiness === 1)
           if (rollback && readiness === 2) throw new Error("synthetic readiness failure")
           return { connected: true, appTabCutoverBarrier: true, kernelId: "kernel", machineId: "machine", userId: "owner", publicKeyThumbprint: "pin" }
@@ -186,9 +187,9 @@ test("MP-07 interrupted activation rolls back its signed journal before repair a
   // Retain a verified target from a failed upgrade, then reproduce the post-activation/pre-marker seam.
   let attempts = 0
   await assert.rejects(installLocal({ ...h.options, version: next.version, action: "upgrade", kernelCommand: async args => {
-    if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-int" } }
-    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-int" } }
-    if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-int" } }
+    if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: args[1] ?? "op-int" } }
+    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: args[1] ?? "op-int", handoffToken: "tok-int" } }
+    if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: args[1] ?? "op-int" } }
     if (++attempts === 1) return { connected: true, appTabCutoverBarrier: true }
     throw new Error("interrupted readiness")
   } }))
@@ -504,8 +505,8 @@ test("L17 attested upgrade runs cutover barrier before stopping host, aborts cle
       return h.options.serviceManager(args)
     },
     cutoverBarrier: {
-      begin: async () => { events.push("begin"); return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-2" } } },
-      verify: async () => { events.push("verify"); return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-2" } } },
+      begin: async ({ operationId } = {}) => { events.push("begin"); return { ready: true, blockers: [], state: { admissionClosed: true, operationId: operationId ?? "op-2" } } },
+      verify: async ({ operationId } = {}) => { events.push("verify"); return { ready: true, blockers: [], state: { admissionClosed: true, operationId: operationId ?? "op-2", handoffToken: "tok-2" } } },
       abort: async () => { events.push("abort") },
     },
   })
@@ -615,7 +616,8 @@ test("L17 runSetup --upgrade --offline-upgrade works on macOS launchdManager and
     if (args[0] === "disable" && args.includes("--now")) activeState = "inactive"
     return `LoadState=loaded\nFragmentPath=${unitPath}\nDropInPaths=\nActiveState=${activeState}\nUnitFileState=disabled\n`
   }
-  // First offline upgrade fails readiness -> rolls back keeping predecessor stopped (activeState stays inactive).
+  // First offline upgrade fails readiness -> rolls back (fencing the running clean candidate first)
+  // keeping predecessor stopped (activeState stays inactive).
   await assert.rejects(
     installLocal({
       ...hLin.options,
@@ -623,7 +625,13 @@ test("L17 runSetup --upgrade --offline-upgrade works on macOS launchdManager and
       action: "upgrade",
       offlineUpgrade: true,
       serviceManager: linServiceManager,
-      kernelCommand: async () => { throw new Error("post-activation fail") },
+      kernelCommand: async args => {
+        const op = args[1] ?? "op-off"
+        if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op } }
+        if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op, handoffToken: `tok-${op}` } }
+        if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+        throw new Error("post-activation fail")
+      },
     }),
     /post-activation fail/,
   )
@@ -812,4 +820,165 @@ test("L17 upgrade aborts cutover barrier on lost Begin reply and on pre-stop jou
     "--owner-managed-cutover-verify",
     "--owner-managed-cutover-abort",
   ])
+})
+
+test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchronous rollback and carries operationId + handoffToken", async t => {
+  // 1. Interruption after candidate start (current -> candidate, upgrade.json still present, service active)
+  //    with a dirty candidate Tab: next Setup repair/upgrade MUST acquire a fresh fence on the running
+  //    candidate, HOLD without stopping it, keep current -> candidate and upgrade.json intact, and only
+  //    roll back once the candidate Tab is clean.
+  const h = await harness(t); await installLocal(h.options)
+  const previous = JSON.parse(await readFile(join(h.root, "install.json")))
+  const nextDir = join(h.dir, "cand"); await mkdir(nextDir)
+  const next = await setupFixture(nextDir, { version: "0.6.0", keys: h.f.keys }); await h.serve(next)
+  await cp(next.bundle, join(h.root, "releases", next.digest.slice(7)), { recursive: true })
+  await rm(join(h.root, "current"))
+  await symlink(`releases/${next.digest.slice(7)}`, join(h.root, "current"))
+  await writeFile(join(h.root, "upgrade.json"), JSON.stringify({ previous, target: next.digest }), { mode: 0o600 })
+
+  let serviceActive = true
+  const candidateStops = []
+  const seenCalls = []
+  let candidateDirty = true
+  const candidateServiceManager = async args => {
+    if (args[0] === "show" && args.includes("--property=ActiveState")) {
+      return `LoadState=loaded\nActiveState=${serviceActive ? "active" : "inactive"}\n`
+    }
+    if (args[0] === "disable") {
+      candidateStops.push(args)
+      serviceActive = false
+    }
+    if (args[0] === "enable") {
+      serviceActive = true
+    }
+    return h.options.serviceManager(args)
+  }
+  const candidateKernelCommand = async args => {
+    seenCalls.push([...args])
+    const op = args[1]
+    if (args[0] === "--owner-managed-cutover-begin") {
+      assert.match(op, /^cutover-op-[a-f0-9]{16}$/, "Setup must pass a generated operationId to Begin")
+      return { ready: !candidateDirty, blockers: candidateDirty ? [{ kind: "dirty_tab", message: "dirty candidate sheet" }] : [], state: { admissionClosed: true, operationId: op } }
+    }
+    if (args[0] === "--owner-managed-cutover-verify") {
+      return {
+        ready: !candidateDirty,
+        blockers: candidateDirty ? [{ kind: "dirty_tab", message: "dirty candidate sheet" }] : [],
+        state: { admissionClosed: true, operationId: op, ...(candidateDirty ? {} : { handoffToken: `handoff-${op}` }) },
+      }
+    }
+    if (args[0] === "--owner-managed-cutover-abort") {
+      return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+    }
+    return { connected: true, appTabCutoverBarrier: true }
+  }
+
+  await assert.rejects(
+    installLocal({ ...h.options, action: "repair", serviceManager: candidateServiceManager, kernelCommand: candidateKernelCommand }),
+    /dirty candidate sheet/,
+  )
+  assert.equal(candidateStops.length, 0, "interrupted candidate recovery MUST NOT stop a running candidate with a dirty Tab")
+  assert.equal(serviceActive, true)
+  assert.equal(await readlink(join(h.root, "current")), `releases/${next.digest.slice(7)}`)
+  assert.ok(await readFile(join(h.root, "upgrade.json"), "utf8"), "upgrade.json must remain when rollback holds")
+  // Verify same operationId was carried across Begin, Verify, and Abort.
+  const [beginCall, verifyCall, abortCall] = seenCalls
+  assert.equal(beginCall[0], "--owner-managed-cutover-begin")
+  assert.equal(verifyCall[0], "--owner-managed-cutover-verify")
+  assert.equal(abortCall[0], "--owner-managed-cutover-abort")
+  assert.equal(verifyCall[1], beginCall[1])
+  assert.equal(abortCall[1], beginCall[1])
+
+  // Once the dirty candidate Tab is saved/resolved, repair fences the candidate cleanly and rolls back.
+  candidateDirty = false
+  seenCalls.length = 0
+  const repaired = await installLocal({ ...h.options, action: "repair", serviceManager: candidateServiceManager, kernelCommand: candidateKernelCommand })
+  assert.equal(repaired.releaseDigest, previous.releaseDigest)
+  assert.equal(candidateStops.length, 1)
+  assert.equal(await readlink(join(h.root, "current")), `releases/${previous.releaseDigest.slice(7)}`)
+
+  // 2. Synchronous rollback after candidate starts (enable --now -> active) when candidate fails identity
+  //    check AND holds a dirty candidate Tab: rollback MUST fence the candidate and HOLD without stopping it.
+  const h2 = await harness(t); await installLocal(h2.options)
+  const nextDir2 = join(h2.dir, "cand-2"); await mkdir(nextDir2)
+  const next2 = await setupFixture(nextDir2, { version: "0.6.1", keys: h2.f.keys }); await h2.serve(next2)
+  let active2 = true
+  let candidateUp = false
+  const stops2 = []
+  let readyStep = 0
+  await assert.rejects(
+    installLocal({
+      ...h2.options,
+      version: next2.version,
+      action: "upgrade",
+      serviceManager: async args => {
+        if (args[0] === "show" && args.includes("--property=ActiveState")) {
+          return `LoadState=loaded\nActiveState=${active2 ? "active" : "inactive"}\n`
+        }
+        if (args[0] === "disable") {
+          stops2.push({ candidateUp, args })
+          active2 = false
+        }
+        if (args[0] === "enable") {
+          active2 = true
+          candidateUp = true
+        }
+        return h2.options.serviceManager(args)
+      },
+      kernelCommand: async args => {
+        const op = args[1]
+        if (args[0] === "--owner-managed-ready") {
+          if (++readyStep === 1) return { connected: true, appTabCutoverBarrier: true, kernelId: "k", machineId: "m", userId: "u", publicKeyThumbprint: "p" }
+          // Candidate booted and started serving Apps, but fails pin check to trigger synchronous rollback.
+          return { connected: true, appTabCutoverBarrier: true, kernelId: "different-k", machineId: "m", userId: "u", publicKeyThumbprint: "p" }
+        }
+        if (args[0] === "--owner-managed-cutover-begin") {
+          return { ready: !candidateUp, blockers: candidateUp ? [{ kind: "dirty_tab", message: "dirty tab on started candidate" }] : [], state: { admissionClosed: true, operationId: op } }
+        }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          return { ready: !candidateUp, blockers: candidateUp ? [{ kind: "dirty_tab", message: "dirty tab on started candidate" }] : [], state: { admissionClosed: true, operationId: op, ...(candidateUp ? {} : { handoffToken: `handoff-${op}` }) } }
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }),
+    /dirty tab on started candidate/,
+  )
+  assert.equal(stops2.filter(s => s.candidateUp).length, 0, "synchronous rollback must NOT stop a running candidate with a dirty Tab")
+  assert.equal(active2, true)
+  assert.equal(await readlink(join(h2.root, "current")), `releases/${next2.digest.slice(7)}`)
+
+  // 3. Post-Verify service stop failure carries BOTH operationId and handoffToken to Abort.
+  const h3 = await harness(t); await installLocal(h3.options)
+  const nextDir3 = join(h3.dir, "cand-3"); await mkdir(nextDir3)
+  const next3 = await setupFixture(nextDir3, { version: "0.6.2", keys: h3.f.keys }); await h3.serve(next3)
+  const calls3 = []
+  await assert.rejects(
+    installLocal({
+      ...h3.options,
+      version: next3.version,
+      action: "upgrade",
+      serviceManager: async args => {
+        if (args[0] === "disable") throw new Error("systemctl stop failed")
+        return h3.options.serviceManager(args)
+      },
+      kernelCommand: async args => {
+        calls3.push([...args])
+        const op = args[1]
+        if (args[0] === "--owner-managed-ready") return { connected: true, appTabCutoverBarrier: true, kernelId: "k", machineId: "m", userId: "u", publicKeyThumbprint: "p" }
+        if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op } }
+        if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op, handoffToken: `handoff-${op}` } }
+        if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }),
+    /systemctl stop failed/,
+  )
+  const abortCall3 = calls3.find(c => c[0] === "--owner-managed-cutover-abort")
+  const beginCall3 = calls3.find(c => c[0] === "--owner-managed-cutover-begin")
+  assert.ok(abortCall3, "Abort must run when stop fails after Verify")
+  assert.equal(abortCall3[1], beginCall3[1], "Abort must carry Begin's operationId")
+  assert.equal(abortCall3[2], `handoff-${beginCall3[1]}`, "Post-Verify Abort must carry Verify's handoffToken")
 })

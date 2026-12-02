@@ -196,3 +196,59 @@ test('a draft whose read keeps failing is not written over the retained one', as
   assert.equal(current.notices.length, 0);
   assert.equal(store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","title"]'], 'retained draft');
 });
+
+test('strict cutover capture preserves stored fields when a form is temporarily unmounted and holds when fields exceed the 128-field limit', async () => {
+  // 1. Temporarily unmounted form (loading / conditional UI): stored draft must be preserved, never wiped to {}.
+  const store = storage();
+  store.values.set('chariox.form-draft.v1:/', { '["todo","INPUT","title"]': 'unsaved prior draft' });
+  let mountedFields = [];
+  const listeners = new Map();
+  const body = { append() {} };
+  const context = {
+    location: { pathname: '/' },
+    document: {
+      readyState: 'complete',
+      body,
+      querySelectorAll: () => mountedFields,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      createElement() { return { setAttribute() {}, style: {}, remove() {} }; },
+    },
+    MutationObserver: class { observe() {} },
+    indexedDB: store.indexedDB,
+    queueMicrotask,
+  };
+  vm.runInNewContext(`(${installAppDrafts.toString()})()`, context);
+  const capturePromise = context.__charioxAppDraftCaptureStrict();
+  await turn();
+  // Drain strict commit transaction.
+  if (store.commits.length) store.commits.shift()();
+  const captured = await capturePromise;
+  assert.equal(captured.dirty, true, 'strict capture must report dirty when stored fields exist for an unmounted form');
+  assert.equal(captured.fields['["todo","INPUT","title"]'], 'unsaved prior draft');
+  assert.equal(store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","title"]'], 'unsaved prior draft');
+
+  // 2. Edit beyond the 128-field limit (129 eligible fields): incomplete traversal MUST refuse with form_draft_overflow.
+  const form = { id: 'big-form', getAttribute: () => null };
+  mountedFields = Array.from({ length: 129 }, (_, idx) => ({
+    form,
+    tagName: 'INPUT',
+    type: 'text',
+    id: `f${idx}`,
+    name: `f${idx}`,
+    value: idx === 128 ? 'edit-on-field-129' : '',
+    defaultValue: '',
+    disabled: false,
+    readOnly: false,
+    closest: () => null,
+    getAttribute: () => null,
+  }));
+  await assert.rejects(
+    context.__charioxAppDraftCaptureStrict(),
+    (err) => err?.code === 'form_draft_overflow' && /field_count_limit_exceeded/.test(err.message),
+  );
+  assert.equal(
+    store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","title"]'],
+    'unsaved prior draft',
+    'prior stored draft must remain intact after field-count overflow refusal',
+  );
+});

@@ -12,12 +12,29 @@ pub enum Command {
     PrepareProtectedSliceIdentity(u16),
     OwnerManagedEnroll,
     OwnerManagedReady,
-    OwnerManagedCutoverBegin,
-    OwnerManagedCutoverVerify,
-    OwnerManagedCutoverAbort,
+    OwnerManagedCutoverBegin(Option<String>),
+    OwnerManagedCutoverVerify(Option<String>),
+    OwnerManagedCutoverAbort {
+        operation_id: Option<String>,
+        handoff_token: Option<String>,
+    },
     OwnerManagedCutoverResolve,
     OwnerManagedSelfEnroll,
     OwnerManagedDeviceEnroll,
+}
+
+fn parse_cutover_token(arg: &OsString, flag: &str, name: &str) -> Result<String, String> {
+    let value = arg
+        .to_str()
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .ok_or_else(|| format!("{flag} requires a valid {name}"))?;
+    Ok(value.to_string())
 }
 
 pub const USAGE: &str = "usage: chariox-kernel [--help | --version | --print-local-daemon-protocol-version | --check-state [--home DIR] | --prepare-protected-slice-identity PORT]
@@ -52,9 +69,38 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         ("--check-state", _) => Err("--check-state accepts only an optional --home DIR".into()),
         ("--owner-managed-enroll-stdin", 1) => Ok(Command::OwnerManagedEnroll),
         ("--owner-managed-ready", 1) => Ok(Command::OwnerManagedReady),
-        ("--owner-managed-cutover-begin", 1) => Ok(Command::OwnerManagedCutoverBegin),
-        ("--owner-managed-cutover-verify", 1) => Ok(Command::OwnerManagedCutoverVerify),
-        ("--owner-managed-cutover-abort", 1) => Ok(Command::OwnerManagedCutoverAbort),
+        ("--owner-managed-cutover-begin", 1) => Ok(Command::OwnerManagedCutoverBegin(None)),
+        ("--owner-managed-cutover-begin", 2) => Ok(Command::OwnerManagedCutoverBegin(Some(
+            parse_cutover_token(&args[1], "--owner-managed-cutover-begin", "operation ID")?,
+        ))),
+        ("--owner-managed-cutover-verify", 1) => Ok(Command::OwnerManagedCutoverVerify(None)),
+        ("--owner-managed-cutover-verify", 2) => Ok(Command::OwnerManagedCutoverVerify(Some(
+            parse_cutover_token(&args[1], "--owner-managed-cutover-verify", "operation ID")?,
+        ))),
+        ("--owner-managed-cutover-abort", 1) => Ok(Command::OwnerManagedCutoverAbort {
+            operation_id: None,
+            handoff_token: None,
+        }),
+        ("--owner-managed-cutover-abort", 2) => Ok(Command::OwnerManagedCutoverAbort {
+            operation_id: Some(parse_cutover_token(
+                &args[1],
+                "--owner-managed-cutover-abort",
+                "operation ID",
+            )?),
+            handoff_token: None,
+        }),
+        ("--owner-managed-cutover-abort", 3) => Ok(Command::OwnerManagedCutoverAbort {
+            operation_id: Some(parse_cutover_token(
+                &args[1],
+                "--owner-managed-cutover-abort",
+                "operation ID",
+            )?),
+            handoff_token: Some(parse_cutover_token(
+                &args[2],
+                "--owner-managed-cutover-abort",
+                "handoff token",
+            )?),
+        }),
         ("--owner-managed-cutover-resolve-stdin", 1) => Ok(Command::OwnerManagedCutoverResolve),
         ("--owner-managed-self-enroll-stdin", 1) => Ok(Command::OwnerManagedSelfEnroll),
         ("--owner-managed-device-enroll-stdin", 1) => Ok(Command::OwnerManagedDeviceEnroll),
@@ -97,15 +143,43 @@ mod tests {
         ));
         assert!(matches!(
             parse(vec!["--owner-managed-cutover-begin".into()]),
-            Ok(Command::OwnerManagedCutoverBegin)
+            Ok(Command::OwnerManagedCutoverBegin(None))
+        ));
+        assert!(matches!(
+            parse(vec![
+                "--owner-managed-cutover-begin".into(),
+                "cutover-op-1234".into()
+            ]),
+            Ok(Command::OwnerManagedCutoverBegin(Some(ref op))) if op == "cutover-op-1234"
         ));
         assert!(matches!(
             parse(vec!["--owner-managed-cutover-verify".into()]),
-            Ok(Command::OwnerManagedCutoverVerify)
+            Ok(Command::OwnerManagedCutoverVerify(None))
+        ));
+        assert!(matches!(
+            parse(vec![
+                "--owner-managed-cutover-verify".into(),
+                "cutover-op-1234".into()
+            ]),
+            Ok(Command::OwnerManagedCutoverVerify(Some(ref op))) if op == "cutover-op-1234"
         ));
         assert!(matches!(
             parse(vec!["--owner-managed-cutover-abort".into()]),
-            Ok(Command::OwnerManagedCutoverAbort)
+            Ok(Command::OwnerManagedCutoverAbort {
+                operation_id: None,
+                handoff_token: None
+            })
+        ));
+        assert!(matches!(
+            parse(vec![
+                "--owner-managed-cutover-abort".into(),
+                "cutover-op-1234".into(),
+                "cutover-handoff-abcd".into()
+            ]),
+            Ok(Command::OwnerManagedCutoverAbort {
+                operation_id: Some(ref op),
+                handoff_token: Some(ref tok)
+            }) if op == "cutover-op-1234" && tok == "cutover-handoff-abcd"
         ));
         assert!(matches!(
             parse(vec!["--owner-managed-cutover-resolve-stdin".into()]),
@@ -134,14 +208,35 @@ mod tests {
         for flag in [
             "--owner-managed-enroll-stdin",
             "--owner-managed-ready",
-            "--owner-managed-cutover-begin",
-            "--owner-managed-cutover-verify",
-            "--owner-managed-cutover-abort",
             "--owner-managed-cutover-resolve-stdin",
             "--owner-managed-self-enroll-stdin",
             "--owner-managed-device-enroll-stdin",
         ] {
             assert!(parse(vec![flag.into(), "unexpected".into()]).is_err());
         }
+        assert!(parse(vec![
+            "--owner-managed-cutover-begin".into(),
+            "op-1".into(),
+            "extra".into()
+        ])
+        .is_err());
+        assert!(parse(vec![
+            "--owner-managed-cutover-verify".into(),
+            "op-1".into(),
+            "extra".into()
+        ])
+        .is_err());
+        assert!(parse(vec![
+            "--owner-managed-cutover-abort".into(),
+            "op-1".into(),
+            "tok-1".into(),
+            "extra".into()
+        ])
+        .is_err());
+        assert!(parse(vec![
+            "--owner-managed-cutover-begin".into(),
+            "bad space".into()
+        ])
+        .is_err());
     }
 }

@@ -415,6 +415,8 @@ impl CommandRouter {
                 self.runtime_state
                     .execute_app_tab_cutover_barrier(
                         request.action,
+                        request.operation_id,
+                        request.handoff_token,
                         request.resolution,
                         authenticated_owner,
                     )

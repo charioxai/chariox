@@ -20,6 +20,7 @@ const LEVELDB_MAGIC_HI = 0xdb477524;
 const ALLOWED_CUTOVER_AGENT_CALLS = new Set(["state", "registrations", "changes", "clear_confirmation"]);
 const ALLOWED_CUTOVER_CALL_METHODS = new Set([
   "view_state", "view_changes", "view_actions", "view_account",
+  "write_file",
   "save_draft", "export_document", "export_scene", "export_workbook",
   "save", "save_document", "save_scene", "save_workbook",
 ]);
@@ -283,21 +284,101 @@ function decodeChromiumString(buf) {
   return buf.toString("utf8");
 }
 
-function extractRevisionFromPayload(value) {
-  if (value && typeof value === "object") {
-    const rev = value.baseRevision ?? value.base_revision ?? value.revision ?? null;
-    if (rev !== null && rev !== undefined) return String(rev);
-    for (const v of Object.values(value)) {
-      if (typeof v === "string" && v.startsWith("{")) {
-        try {
-          const parsed = JSON.parse(v);
-          const nested = parsed?.baseRevision ?? parsed?.base_revision ?? parsed?.revision ?? null;
-          if (nested !== null && nested !== undefined) return String(nested);
-        } catch {}
-      }
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  const pairs = [];
+  for (const key of keys) {
+    if (value[key] === undefined) continue;
+    pairs.push(`${JSON.stringify(key)}:${canonicalJson(value[key])}`);
+  }
+  return `{${pairs.join(",")}}`;
+}
+
+function sha256CanonicalJson(value) {
+  return sha256Hex(Buffer.from(canonicalJson(value), "utf8"));
+}
+
+function extractRevisionFromPayload(value, depth = 0) {
+  if (depth > 4 || value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        return extractRevisionFromPayload(JSON.parse(trimmed), depth + 1);
+      } catch {}
+    }
+    return null;
+  }
+  if (typeof value === "object" && !Array.isArray(value)) {
+    const rev = value.baseRevision ?? value.base_revision ?? value.revision ?? value.base ?? null;
+    if (rev !== null && rev !== undefined && (typeof rev === "string" || typeof rev === "number")) {
+      return String(rev);
+    }
+    for (const nested of Object.values(value)) {
+      const found = extractRevisionFromPayload(nested, depth + 1);
+      if (found !== null) return found;
     }
   }
   return null;
+}
+
+function extractSemanticDigestsFromJsonValue(parsed, out) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  out.add(sha256CanonicalJson(parsed));
+  if (parsed.workbook && typeof parsed.workbook === "object" && !Array.isArray(parsed.workbook)) {
+    out.add(sha256CanonicalJson(parsed.workbook));
+  }
+  for (const key of ["scene", "document", "content"]) {
+    const inner = parsed[key];
+    if (inner !== undefined && inner !== null) {
+      if (typeof inner === "string") out.add(sha256Hex(Buffer.from(inner, "utf8")));
+      else if (typeof inner === "object") out.add(sha256CanonicalJson(inner));
+    }
+  }
+}
+
+function extractSemanticDigestsFromDraftPayload(payload) {
+  const digests = new Set();
+  if (typeof payload === "string") {
+    digests.add(sha256Hex(Buffer.from(payload, "utf8")));
+    try {
+      extractSemanticDigestsFromJsonValue(JSON.parse(payload), digests);
+    } catch {}
+    return [...digests];
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return [];
+  // Live-Tab capture wraps { localStorage, formDrafts, ... }. Only derive a single-document
+  // semantic digest when there are no separate dirty formDrafts and exactly one non-empty
+  // localStorage draft entry, so saving a workbook cannot attest unrelated form edits.
+  if (Object.hasOwn(payload, "localStorage") || Object.hasOwn(payload, "formDrafts")) {
+    const formDrafts = payload.formDrafts && typeof payload.formDrafts === "object" ? payload.formDrafts : {};
+    const hasFormDrafts = Object.values(formDrafts).some(
+      (entry) => entry && typeof entry === "object" && Object.keys(entry).length > 0,
+    );
+    if (hasFormDrafts) return [];
+    const ls = payload.localStorage && typeof payload.localStorage === "object" ? payload.localStorage : {};
+    const lsEntries = Object.entries(ls).filter(([, v]) => typeof v === "string" && v.length > 0);
+    if (lsEntries.length === 1) {
+      const [, raw] = lsEntries[0];
+      digests.add(sha256Hex(Buffer.from(raw, "utf8")));
+      try {
+        extractSemanticDigestsFromJsonValue(JSON.parse(raw), digests);
+      } catch {}
+    }
+    return [...digests];
+  }
+  extractSemanticDigestsFromJsonValue(payload, digests);
+  return [...digests];
+}
+
+function extractSemanticDigestsFromCommittedBytes(bytes) {
+  const digests = new Set([sha256Hex(bytes)]);
+  try {
+    extractSemanticDigestsFromJsonValue(JSON.parse(bytes.toString("utf8")), digests);
+  } catch {}
+  return [...digests];
 }
 
 function normalizeDraftRecord(raw, fallback) {
@@ -320,6 +401,7 @@ function normalizeDraftRecord(raw, fallback) {
     baseRevision: revision === null || revision === undefined ? null : String(revision),
     payloadBytes: encoded,
     sha256: sha256Hex(encoded),
+    semanticDigests: extractSemanticDigestsFromDraftPayload(payload),
     storageKey: raw.storageKey ?? raw.key ?? null,
   };
 }
@@ -710,73 +792,96 @@ export class AppCutoverBarrier {
    * Records a verified backend save receipt emitted by the controller/kernel when an App
    * save call actually completes. Callers cannot forge save receipts with arbitrary strings.
    */
-  recordSaveReceipt({ targetId = null, receiptId, revision, sha256 }) {
+  recordSaveReceipt({ targetId = null, receiptId, revision, sha256, semanticDigests = [], matchedItems = [], method = null }) {
     if (typeof receiptId !== "string" || !receiptId.trim()) return;
     if (revision === null || revision === undefined || !String(revision).trim()) return;
     if (typeof sha256 !== "string" || !sha256.trim()) return;
+    const normalizedDigests = [...new Set([sha256, ...(Array.isArray(semanticDigests) ? semanticDigests : [])])];
     this.verifiedSaveReceipts.set(receiptId, {
       targetId,
       receiptId,
       revision: String(revision).trim(),
       sha256,
+      semanticDigests: normalizedDigests,
+      matchedItems: Array.isArray(matchedItems) ? matchedItems : [],
+      method,
     });
+    if (this.verifiedSaveReceipts.size > 256) {
+      const oldest = this.verifiedSaveReceipts.keys().next().value;
+      if (oldest) this.verifiedSaveReceipts.delete(oldest);
+    }
   }
 
   /**
-   * Binds a real committed App save call (e.g. Univer `save_workbook` returning `{ version }`)
-   * to the exact captured draft payload for `targetId` and mints a controller-verified save receipt.
+   * Binds a real committed App save call (e.g. Univer `write_file` + `save_workbook` returning
+   * `{ version }`) to the exact bytes attested by that save call and mints a controller-verified
+   * save receipt. Never trusts request-supplied sha256 digests and never guesses a draft item by
+   * baseRevision alone.
    */
-  recordCommittedSave({ targetId, callId, method, params = {}, savedRevision }) {
+  recordCommittedSave({ targetId, callId, method, params = {}, committedBytes = null, savedRevision }) {
     if (!targetId || !savedRevision) return null;
-    let payloadSha = null;
-    if (typeof params?.sha256 === "string" && /^[0-9a-f]{64}$/i.test(params.sha256)) {
-      payloadSha = params.sha256.toLowerCase();
-    } else {
+    let bytes = Buffer.isBuffer(committedBytes) ? committedBytes : null;
+    if (!bytes) {
       const explicitPayload = params?.payload ?? params?.snapshot ?? params?.workbook
         ?? params?.document ?? params?.scene ?? params?.content ?? null;
       if (explicitPayload !== null && explicitPayload !== undefined) {
-        const bytes = typeof explicitPayload === "string"
+        bytes = typeof explicitPayload === "string"
           ? Buffer.from(explicitPayload, "utf8")
           : Buffer.from(JSON.stringify(explicitPayload), "utf8");
-        payloadSha = sha256Hex(bytes);
       }
     }
-    if (!payloadSha) {
-      // Match tracked captured item for this target whose baseRevision agrees with the
-      // committed save's optimistic-concurrency version (e.g. Univer `save_workbook({ name, version })`).
-      const reqVersion = params?.version ?? params?.baseRevision ?? params?.base_revision ?? null;
-      const reqRevStr = reqVersion === null || reqVersion === undefined ? null : String(reqVersion);
-      const candidates = [];
-      const trackedTab = this.active?.trackedTabs.get(targetId);
-      if (trackedTab?.dirty && !trackedTab.captureError && trackedTab.sha256) {
-        candidates.push(trackedTab);
-      }
-      for (const copy of this.outgoingCopies.values()) {
-        if (copy.targetId === targetId && copy.sha256) candidates.push(copy);
-      }
-      const matched = candidates.find((item) => {
-        if (item.baseRevision !== null && item.baseRevision !== undefined) {
-          return reqRevStr !== null && String(item.baseRevision) === reqRevStr;
-        }
-        return reqRevStr === null;
-      });
-      if (matched) payloadSha = matched.sha256;
+    if (!bytes || bytes.byteLength === 0) return null;
+    const rawSha = sha256Hex(bytes);
+    const semanticDigests = extractSemanticDigestsFromCommittedBytes(bytes);
+    const candidates = [];
+    const trackedTab = this.active?.trackedTabs.get(targetId);
+    if (trackedTab?.dirty && !trackedTab.captureError && trackedTab.sha256) {
+      candidates.push(trackedTab);
     }
-    if (!payloadSha) return null;
+    for (const copy of this.outgoingCopies.values()) {
+      if (copy.targetId === targetId && copy.sha256) candidates.push(copy);
+    }
+    for (const draft of (this.active?.profileDrafts?.values() ?? [])) {
+      if ((!draft.targetId || draft.targetId === targetId) && draft.sha256) candidates.push(draft);
+    }
+    const matchedItems = [];
+    for (const item of candidates) {
+      const exact = item.sha256 === rawSha;
+      const semantic = Array.isArray(item.semanticDigests)
+        && item.semanticDigests.some((d) => semanticDigests.includes(d));
+      if (exact || semantic) {
+        matchedItems.push({ itemId: item.id, sha256: item.sha256 });
+      }
+    }
     const receiptId = `ctrl-save:${targetId}:${callId}:${savedRevision}`;
     this.recordSaveReceipt({
       targetId,
       receiptId,
       revision: savedRevision,
-      sha256: payloadSha,
+      sha256: rawSha,
+      semanticDigests,
+      matchedItems,
+      method,
     });
     return {
       saveReceiptId: receiptId,
       savedRevision: String(savedRevision),
-      sha256: payloadSha,
+      sha256: rawSha,
+      matchedItems,
       targetId,
       method,
     };
+  }
+
+  listVerifiedSaveReceipts() {
+    return [...this.verifiedSaveReceipts.values()].map((r) => ({
+      saveReceiptId: r.receiptId,
+      savedRevision: r.revision,
+      sha256: r.sha256,
+      targetId: r.targetId,
+      method: r.method,
+      matchedItems: r.matchedItems ?? [],
+    }));
   }
 
   resolutionStorePath(recoveryDir = this.recoveryDir) {
@@ -985,6 +1090,7 @@ export class AppCutoverBarrier {
       baseRevision: draft.baseRevision,
       storageKey: draft.storageKey,
       sha256: draft.sha256,
+      semanticDigests: Array.isArray(draft.semanticDigests) ? draft.semanticDigests : [],
       bytes: draft.payloadBytes.byteLength,
       copyPath,
       dirty: true,
@@ -1395,9 +1501,13 @@ export class AppCutoverBarrier {
         );
       }
       const recorded = this.verifiedSaveReceipts.get(saveReceiptId.trim());
+      const exactDigestMatch = recorded?.sha256 === item.sha256;
+      const semanticDigestMatch = Array.isArray(item.semanticDigests)
+        && Array.isArray(recorded?.semanticDigests)
+        && item.semanticDigests.some((d) => recorded.semanticDigests.includes(d));
       if (!recorded
         || recorded.revision !== committedRevision
-        || recorded.sha256 !== item.sha256
+        || (!exactDigestMatch && !semanticDigestMatch)
         || (recorded.targetId && item.targetId && recorded.targetId !== item.targetId)) {
         throw new BrowserControllerError(
           "app_cutover_save_unverified",
@@ -1547,6 +1657,7 @@ export class AppCutoverBarrier {
       cutoverId: this.active.id,
       admissionClosed: this.admissionClosed,
       blockers,
+      saveReceipts: this.listVerifiedSaveReceipts(),
     };
   }
 

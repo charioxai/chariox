@@ -15,6 +15,18 @@ use crate::transport::room_browser_controller::{
 /// Bounded Begin lease TTL so an abrupt Setup crash or lost reply cannot wedge
 /// App Tab admission on a live host indefinitely.
 const APP_TAB_CUTOVER_LEASE_TTL: Duration = Duration::from_secs(300);
+const MAX_SAVED_CUTOVER_RECEIPTS: usize = 128;
+
+#[derive(Debug, Clone)]
+pub(crate) struct AppTabCutoverLease {
+    pub operation_id: String,
+    pub expires_at: Instant,
+    /// Minted when Verify succeeds (`ready: true`); prevents any concurrent or
+    /// queued Abort (without this token) or racing Begin from releasing the
+    /// verified fence between Verify returning and the service manager stopping
+    /// the kernel.
+    pub verified_handoff_token: Option<String>,
+}
 
 impl KernelRuntimeState {
     pub(crate) fn local_owner_user_id(&self) -> String {
@@ -22,15 +34,71 @@ impl KernelRuntimeState {
     }
 
     pub(crate) fn is_app_tab_cutover_active(&self) -> bool {
-        self.active_app_tab_cutover_operation_id().is_some()
+        self.active_app_tab_cutover_lease().is_some()
     }
 
-    fn active_app_tab_cutover_operation_id(&self) -> Option<String> {
+    pub(crate) fn record_app_cutover_save_receipt(&self, session_id: &str, mut receipt: Value) {
+        if let Some(obj) = receipt.as_object_mut() {
+            obj.entry("scope")
+                .or_insert_with(|| Value::String(format!("room:{session_id}")));
+        }
+        let receipt_id = receipt
+            .get("saveReceiptId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let Ok(mut guard) = self.owned.app_cutover_save_receipts.lock() else {
+            return;
+        };
+        if let Some(id) = receipt_id {
+            guard.retain(|entry| entry.get("saveReceiptId").and_then(Value::as_str) != Some(&id));
+        }
+        guard.push(receipt);
+        if guard.len() > MAX_SAVED_CUTOVER_RECEIPTS {
+            let drain = guard.len() - MAX_SAVED_CUTOVER_RECEIPTS;
+            guard.drain(0..drain);
+        }
+    }
+
+    fn collect_app_cutover_save_receipts(&self, hosts: &[Value]) -> Vec<Value> {
+        let mut seen = BTreeSet::new();
+        let mut receipts = Vec::new();
+        let mut push_receipt = |entry: Value| {
+            let key = entry
+                .get("saveReceiptId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if let Some(id) = key {
+                if !seen.insert(id) {
+                    return;
+                }
+            }
+            receipts.push(entry);
+        };
+        for host in hosts {
+            if let Some(items) = host
+                .get("result")
+                .and_then(|r| r.get("saveReceipts"))
+                .and_then(Value::as_array)
+            {
+                for item in items {
+                    push_receipt(item.clone());
+                }
+            }
+        }
+        if let Ok(guard) = self.owned.app_cutover_save_receipts.lock() {
+            for item in guard.iter() {
+                push_receipt(item.clone());
+            }
+        }
+        receipts
+    }
+
+    fn active_app_tab_cutover_lease(&self) -> Option<AppTabCutoverLease> {
         let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
             return None;
         };
         match guard.as_ref() {
-            Some((op_id, expires_at)) if Instant::now() < *expires_at => Some(op_id.clone()),
+            Some(lease) if Instant::now() < lease.expires_at => Some(lease.clone()),
             Some(_) => {
                 *guard = None;
                 None
@@ -39,7 +107,12 @@ impl KernelRuntimeState {
         }
     }
 
-    fn set_app_tab_cutover_lease(&self, lease: Option<(String, Instant)>) {
+    fn active_app_tab_cutover_operation_id(&self) -> Option<String> {
+        self.active_app_tab_cutover_lease()
+            .map(|lease| lease.operation_id)
+    }
+
+    fn set_app_tab_cutover_lease(&self, lease: Option<AppTabCutoverLease>) {
         if let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() {
             *guard = lease;
         }
@@ -48,6 +121,8 @@ impl KernelRuntimeState {
     pub(crate) async fn execute_app_tab_cutover_barrier(
         &self,
         action: AppTabCutoverBarrierAction,
+        requested_operation_id: Option<String>,
+        requested_handoff_token: Option<String>,
         resolution: Option<Value>,
         authenticated_owner: String,
     ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -58,14 +133,43 @@ impl KernelRuntimeState {
         } else {
             None
         };
+        let requested_op_id = requested_operation_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let requested_token = requested_handoff_token
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         let lease_ttl_ms = APP_TAB_CUTOVER_LEASE_TTL.as_millis() as u64;
         let (request, operation_id) = match action {
             AppTabCutoverBarrierAction::Begin => {
-                let op_id = format!("cutover-op-{:016x}", rand::random::<u64>());
-                self.set_app_tab_cutover_lease(Some((
-                    op_id.clone(),
-                    Instant::now() + APP_TAB_CUTOVER_LEASE_TTL,
-                )));
+                if let Some(active) = self.active_app_tab_cutover_lease() {
+                    if active.verified_handoff_token.is_some() {
+                        return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
+                            ready: false,
+                            blockers: vec![json!({
+                                "kind": "cutover_stop_handoff_active",
+                                "message": format!(
+                                    "Cannot start a replacement cutover while verified operation {} is handing off to service stop",
+                                    active.operation_id
+                                ),
+                            })],
+                            state: json!({
+                                "action": "begin",
+                                "operationId": active.operation_id,
+                                "admissionClosed": true,
+                                "hosts": [],
+                                "saveReceipts": self.collect_app_cutover_save_receipts(&[]),
+                            }),
+                        });
+                    }
+                }
+                let op_id = requested_op_id
+                    .unwrap_or_else(|| format!("cutover-op-{:016x}", rand::random::<u64>()));
+                self.set_app_tab_cutover_lease(Some(AppTabCutoverLease {
+                    operation_id: op_id.clone(),
+                    expires_at: Instant::now() + APP_TAB_CUTOVER_LEASE_TTL,
+                    verified_handoff_token: None,
+                }));
                 (
                     BrowserAppViewRequest::CutoverBegin {
                         operation_id: op_id.clone(),
@@ -75,7 +179,7 @@ impl KernelRuntimeState {
                 )
             }
             AppTabCutoverBarrierAction::Verify => {
-                let Some(op_id) = self.active_app_tab_cutover_operation_id() else {
+                let Some(active) = self.active_app_tab_cutover_lease() else {
                     return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
                         ready: false,
                         blockers: vec![json!({
@@ -86,34 +190,102 @@ impl KernelRuntimeState {
                             "action": "verify",
                             "admissionClosed": false,
                             "hosts": [],
+                            "saveReceipts": self.collect_app_cutover_save_receipts(&[]),
                         }),
                     });
                 };
-                self.set_app_tab_cutover_lease(Some((
-                    op_id.clone(),
-                    Instant::now() + APP_TAB_CUTOVER_LEASE_TTL,
-                )));
+                if let Some(req_op) = requested_op_id.as_deref() {
+                    if req_op != active.operation_id {
+                        return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
+                            ready: false,
+                            blockers: vec![json!({
+                                "kind": "cutover_operation_mismatch",
+                                "message": format!(
+                                    "Cutover Verify operation mismatch (expected {}, got {req_op})",
+                                    active.operation_id
+                                ),
+                            })],
+                            state: json!({
+                                "action": "verify",
+                                "operationId": active.operation_id,
+                                "requestedOperationId": req_op,
+                                "admissionClosed": true,
+                                "hosts": [],
+                                "saveReceipts": self.collect_app_cutover_save_receipts(&[]),
+                            }),
+                        });
+                    }
+                }
+                self.set_app_tab_cutover_lease(Some(AppTabCutoverLease {
+                    operation_id: active.operation_id.clone(),
+                    expires_at: Instant::now() + APP_TAB_CUTOVER_LEASE_TTL,
+                    verified_handoff_token: active.verified_handoff_token.clone(),
+                }));
                 (
                     BrowserAppViewRequest::CutoverVerify {
-                        operation_id: op_id.clone(),
+                        operation_id: active.operation_id.clone(),
                         lease_ttl_ms,
                     },
-                    Some(op_id),
+                    Some(active.operation_id),
                 )
             }
             AppTabCutoverBarrierAction::Abort => {
-                let op_id = self
-                    .owned
-                    .app_tab_cutover_lease
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.as_ref().map(|(id, _)| id.clone()));
-                (
-                    BrowserAppViewRequest::CutoverAbort {
-                        operation_id: op_id.clone(),
-                    },
-                    op_id,
-                )
+                if let Some(active) = self.active_app_tab_cutover_lease() {
+                    if requested_op_id.as_deref() != Some(active.operation_id.as_str()) {
+                        return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
+                            ready: false,
+                            blockers: vec![json!({
+                                "kind": "cutover_operation_mismatch",
+                                "message": format!(
+                                    "Refused cutover Abort: active operation {} does not match requested operation {:?}",
+                                    active.operation_id, requested_op_id
+                                ),
+                            })],
+                            state: json!({
+                                "action": "abort",
+                                "ignored": true,
+                                "operationId": active.operation_id,
+                                "requestedOperationId": requested_op_id,
+                                "admissionClosed": true,
+                                "hosts": [],
+                            }),
+                        });
+                    }
+                    if let Some(expected_token) = active.verified_handoff_token.as_deref() {
+                        if requested_token.as_deref() != Some(expected_token) {
+                            return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
+                                ready: false,
+                                blockers: vec![json!({
+                                    "kind": "cutover_stop_handoff_protected",
+                                    "message": format!(
+                                        "Refused cutover Abort: verified operation {} is owned through service stop handoff and requires its handoffToken",
+                                        active.operation_id
+                                    ),
+                                })],
+                                state: json!({
+                                    "action": "abort",
+                                    "ignored": true,
+                                    "operationId": active.operation_id,
+                                    "admissionClosed": true,
+                                    "hosts": [],
+                                }),
+                            });
+                        }
+                    }
+                    (
+                        BrowserAppViewRequest::CutoverAbort {
+                            operation_id: Some(active.operation_id.clone()),
+                        },
+                        Some(active.operation_id),
+                    )
+                } else {
+                    (
+                        BrowserAppViewRequest::CutoverAbort {
+                            operation_id: requested_op_id.clone(),
+                        },
+                        requested_op_id,
+                    )
+                }
             }
             AppTabCutoverBarrierAction::Resolve => {
                 let mut map = match resolution {
@@ -300,9 +472,11 @@ impl KernelRuntimeState {
         }
 
         let admission_closed = self.is_app_tab_cutover_active();
+        let mut handoff_token: Option<String> = None;
         if action == AppTabCutoverBarrierAction::Verify {
+            let active_lease = self.active_app_tab_cutover_lease();
             let still_same_operation = operation_id.as_deref().is_some_and(|op| {
-                self.active_app_tab_cutover_operation_id().as_deref() == Some(op)
+                active_lease.as_ref().map(|l| l.operation_id.as_str()) == Some(op)
             });
             let any_host_unfenced = hosts
                 .iter()
@@ -312,6 +486,16 @@ impl KernelRuntimeState {
                     "kind": "cutover_lease_lost",
                     "message": "Cutover barrier lost its active lease or fence before verification completed",
                 }));
+            } else if blockers.is_empty() {
+                if let Some(mut lease) = active_lease {
+                    let token = lease.verified_handoff_token.clone().unwrap_or_else(|| {
+                        format!("cutover-handoff-{:016x}", rand::random::<u64>())
+                    });
+                    lease.verified_handoff_token = Some(token.clone());
+                    lease.expires_at = Instant::now() + APP_TAB_CUTOVER_LEASE_TTL;
+                    self.set_app_tab_cutover_lease(Some(lease));
+                    handoff_token = Some(token);
+                }
             }
         }
 
@@ -325,16 +509,26 @@ impl KernelRuntimeState {
             AppTabCutoverBarrierAction::Verify => blockers.is_empty() && admission_closed,
             _ => blockers.is_empty(),
         };
+        let save_receipts = self.collect_app_cutover_save_receipts(&hosts);
+        let mut state_obj = serde_json::Map::new();
+        state_obj.insert("action".into(), json!(action_label));
+        state_obj.insert("operationId".into(), json!(operation_id));
+        if let Some(token) = handoff_token {
+            state_obj.insert("handoffToken".into(), json!(token));
+        }
+        state_obj.insert("admissionClosed".into(), json!(admission_closed));
+        state_obj.insert("hosts".into(), json!(hosts));
+        if matches!(
+            action,
+            AppTabCutoverBarrierAction::Begin | AppTabCutoverBarrierAction::Verify
+        ) {
+            state_obj.insert("saveReceipts".into(), json!(save_receipts));
+        }
 
         Ok(LocalDaemonResponse::AppTabCutoverBarrier {
             ready,
             blockers,
-            state: json!({
-                "action": action_label,
-                "operationId": operation_id,
-                "admissionClosed": admission_closed,
-                "hosts": hosts,
-            }),
+            state: Value::Object(state_obj),
         })
     }
 }
@@ -392,6 +586,8 @@ mod tests {
         // Non-owner terminal must be refused.
         let verify_req = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
             action: AppTabCutoverBarrierAction::Verify,
+            operation_id: Some("cutover-op-main".into()),
+            handoff_token: None,
             resolution: None,
         });
         let mut stranger_cmd =
@@ -431,9 +627,25 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
 
-        // Begin -> admission fenced -> Verify ready (no hosts/tabs) -> Abort releases fence.
+        // Room Respond save receipts recorded on the kernel surface directly in Verify state.
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_save_receipt(
+                "room-sess-1",
+                json!({
+                    "saveReceiptId": "ctrl-save:t-univer:call-1:3",
+                    "savedRevision": "3",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "targetId": "t-univer",
+                    "method": "save_workbook"
+                }),
+            );
+
+        // Begin -> admission fenced -> Verify ready (mints handoffToken & surfaces saveReceipts).
         let begin_req = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
             action: AppTabCutoverBarrierAction::Begin,
+            operation_id: Some("cutover-op-main".into()),
+            handoff_token: None,
             resolution: None,
         });
         let mut host_begin =
@@ -446,6 +658,7 @@ mod tests {
             LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
                 assert!(ready);
                 assert_eq!(state["admissionClosed"], json!(true));
+                assert_eq!(state["operationId"], json!("cutover-op-main"));
             }
             other => panic!("unexpected response: {other:?}"),
         }
@@ -459,23 +672,70 @@ mod tests {
             .dispatch(host_verify_2, verify_req.clone())
             .await
             .unwrap();
-        match verified {
+        let handoff_token = match verified {
             LocalDaemonResponse::AppTabCutoverBarrier {
-                ready, blockers, ..
+                ready,
+                blockers,
+                state,
             } => {
                 assert!(ready);
                 assert!(blockers.is_empty());
+                assert_eq!(state["operationId"], json!("cutover-op-main"));
+                let receipts = state["saveReceipts"].as_array().unwrap();
+                assert!(receipts
+                    .iter()
+                    .any(|r| r["saveReceiptId"] == json!("ctrl-save:t-univer:call-1:3")));
+                state["handoffToken"].as_str().unwrap().to_string()
+            }
+            other => panic!("unexpected response: {other:?}"),
+        };
+        assert!(handoff_token.starts_with("cutover-handoff-"));
+
+        // Deterministic stop-handoff guard: once Verify returns ready: true, an Abort without
+        // the minted handoffToken MUST be refused and MUST NOT release the active fence.
+        let unauthed_post_verify_abort =
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Abort,
+                operation_id: Some("cutover-op-main".into()),
+                handoff_token: None,
+                resolution: None,
+            });
+        let mut cmd_unauthed_abort = KernelCommand::from_local_request(
+            "cutover-post-verify-abort-unauthed",
+            None,
+            None,
+            &unauthed_post_verify_abort,
+        );
+        cmd_unauthed_abort.caller = cmd_unauthed_abort
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+        match router
+            .dispatch(cmd_unauthed_abort, unauthed_post_verify_abort)
+            .await
+            .unwrap()
+        {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready,
+                blockers,
+                state,
+            } => {
+                assert!(!ready);
+                assert_eq!(blockers[0]["kind"], json!("cutover_stop_handoff_protected"));
+                assert_eq!(state["ignored"], json!(true));
+                assert_eq!(state["admissionClosed"], json!(true));
             }
             other => panic!("unexpected response: {other:?}"),
         }
+        assert!(router.runtime_state_for_tests().is_app_tab_cutover_active());
 
         // Expiring the Begin lease automatically reopens admission and makes Verify fail closed.
         router
             .runtime_state_for_tests()
-            .set_app_tab_cutover_lease(Some((
-                "cutover-op-expired".into(),
-                Instant::now() - Duration::from_secs(1),
-            )));
+            .set_app_tab_cutover_lease(Some(AppTabCutoverLease {
+                operation_id: "cutover-op-expired".into(),
+                expires_at: Instant::now() - Duration::from_secs(1),
+                verified_handoff_token: None,
+            }));
         assert!(
             !router.runtime_state_for_tests().is_app_tab_cutover_active(),
             "expired cutover lease must automatically reopen admission"
@@ -520,6 +780,8 @@ mod tests {
         let bad_resolve_req =
             LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
                 action: AppTabCutoverBarrierAction::Resolve,
+                operation_id: None,
+                handoff_token: None,
                 resolution: None,
             });
         let mut host_bad_resolve = KernelCommand::from_local_request(
@@ -539,6 +801,8 @@ mod tests {
         let unknown_resolve_req =
             LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
                 action: AppTabCutoverBarrierAction::Resolve,
+                operation_id: None,
+                handoff_token: None,
                 resolution: Some(json!({
                     "itemId": "profile-draft:missing:id:0000",
                     "kind": "discarded",
@@ -565,6 +829,8 @@ mod tests {
 
         let abort_req = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
             action: AppTabCutoverBarrierAction::Abort,
+            operation_id: Some("cutover-op-expired".into()),
+            handoff_token: None,
             resolution: None,
         });
         let mut host_abort =
@@ -581,66 +847,189 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
 
-        // Overlapping / delayed Verify with an intervening Abort: Verify MUST NEVER report
-        // ready: true when admissionClosed is false!
-        let begin_req_2 = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
-            action: AppTabCutoverBarrierAction::Begin,
-            resolution: None,
-        });
-        let mut host_begin_2 =
-            KernelCommand::from_local_request("cutover-host-begin-2", None, None, &begin_req_2);
-        host_begin_2.caller = host_begin_2
-            .caller
-            .with_connection_class(KernelConnectionClass::Host);
-        router.dispatch(host_begin_2, begin_req_2).await.unwrap();
-
-        let abort_req_2 = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
-            action: AppTabCutoverBarrierAction::Abort,
-            resolution: None,
-        });
-        let mut host_abort_2 =
-            KernelCommand::from_local_request("cutover-host-abort-2", None, None, &abort_req_2);
-        host_abort_2.caller = host_abort_2
-            .caller
-            .with_connection_class(KernelConnectionClass::Host);
-        let verify_req_2 = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
-            action: AppTabCutoverBarrierAction::Verify,
-            resolution: None,
-        });
-        let mut host_verify_race = KernelCommand::from_local_request(
-            "cutover-host-verify-race",
+        // Stale Abort arriving after a new Begin (or Abort without operation_id) must NOT release
+        // the replacement operation's fence.
+        let begin_replacement =
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Begin,
+                operation_id: Some("cutover-op-new".into()),
+                handoff_token: None,
+                resolution: None,
+            });
+        let mut host_begin_new = KernelCommand::from_local_request(
+            "cutover-host-begin-new",
             None,
             None,
-            &verify_req_2,
+            &begin_replacement,
         );
-        host_verify_race.caller = host_verify_race
+        host_begin_new.caller = host_begin_new
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+        router
+            .dispatch(host_begin_new, begin_replacement)
+            .await
+            .unwrap();
+
+        for (req_id, stale_op) in [
+            ("cutover-stale-abort", Some("cutover-op-old".to_string())),
+            ("cutover-missing-op-abort", None),
+        ] {
+            let stale_abort =
+                LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                    action: AppTabCutoverBarrierAction::Abort,
+                    operation_id: stale_op,
+                    handoff_token: None,
+                    resolution: None,
+                });
+            let mut cmd = KernelCommand::from_local_request(req_id, None, None, &stale_abort);
+            cmd.caller = cmd
+                .caller
+                .with_connection_class(KernelConnectionClass::Host);
+            match router.dispatch(cmd, stale_abort).await.unwrap() {
+                LocalDaemonResponse::AppTabCutoverBarrier {
+                    ready,
+                    blockers,
+                    state,
+                } => {
+                    assert!(!ready);
+                    assert_eq!(blockers[0]["kind"], json!("cutover_operation_mismatch"));
+                    assert_eq!(state["ignored"], json!(true));
+                    assert_eq!(state["admissionClosed"], json!(true));
+                    assert_eq!(state["operationId"], json!("cutover-op-new"));
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+            assert!(router.runtime_state_for_tests().is_app_tab_cutover_active());
+        }
+
+        // Abort queued behind Verify cannot release the verified fence between Verify returning
+        // and service stop; only an Abort carrying the minted handoffToken can release it.
+        let verify_new = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+            action: AppTabCutoverBarrierAction::Verify,
+            operation_id: Some("cutover-op-new".into()),
+            handoff_token: None,
+            resolution: None,
+        });
+        let mut host_verify_new =
+            KernelCommand::from_local_request("cutover-host-verify-new", None, None, &verify_new);
+        host_verify_new.caller = host_verify_new
             .caller
             .with_connection_class(KernelConnectionClass::Host);
 
-        // Hold the op lock briefly while both Abort and Verify queue behind it, simulating
-        // a delayed Verify arriving with an intervening Abort.
+        let queued_abort_no_token =
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Abort,
+                operation_id: Some("cutover-op-new".into()),
+                handoff_token: None,
+                resolution: None,
+            });
+        let mut host_queued_abort = KernelCommand::from_local_request(
+            "cutover-host-abort-queued",
+            None,
+            None,
+            &queued_abort_no_token,
+        );
+        host_queued_abort.caller = host_queued_abort
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+
         let lock = router
             .runtime_state_for_tests()
             .owned
             .app_tab_cutover_op_lock
             .clone();
         let held = lock.lock().await;
-        let abort_fut = router.dispatch(host_abort_2, abort_req_2);
-        let verify_fut = router.dispatch(host_verify_race, verify_req_2);
+        let verify_task = tokio::spawn({
+            let router = router.clone();
+            async move { router.dispatch(host_verify_new, verify_new).await }
+        });
+        tokio::task::yield_now().await;
+        let abort_task = tokio::spawn({
+            let router = router.clone();
+            async move {
+                router
+                    .dispatch(host_queued_abort, queued_abort_no_token)
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
         drop(held);
-        let (abort_res, verify_res) = tokio::join!(abort_fut, verify_fut);
-        abort_res.unwrap();
-        match verify_res.unwrap() {
+        let verified_res = verify_task.await.unwrap().unwrap();
+        let queued_abort_res = abort_task.await.unwrap().unwrap();
+        let verified_token = match verified_res {
             LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
-                // Whether Verify ran before or after Abort, it can NEVER report ready=true with admissionClosed=false.
-                if state["admissionClosed"] == json!(false) {
-                    assert!(
-                        !ready,
-                        "Verify must never report ready=true when admissionClosed=false"
-                    );
+                if ready {
+                    assert_eq!(state["admissionClosed"], json!(true));
+                    state["handoffToken"].as_str().map(ToOwned::to_owned)
+                } else {
+                    None
                 }
             }
             other => panic!("unexpected response: {other:?}"),
+        };
+        if let Some(tok) = verified_token {
+            // Verify ran first and sealed stop-handoff: queued Abort without handoffToken MUST be refused.
+            match queued_abort_res {
+                LocalDaemonResponse::AppTabCutoverBarrier {
+                    ready,
+                    blockers,
+                    state,
+                } => {
+                    assert!(!ready);
+                    assert_eq!(blockers[0]["kind"], json!("cutover_stop_handoff_protected"));
+                    assert_eq!(state["admissionClosed"], json!(true));
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+            assert!(router.runtime_state_for_tests().is_app_tab_cutover_active());
+
+            // Racing Begin during verified stop-handoff is also refused.
+            let racing_begin =
+                LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                    action: AppTabCutoverBarrierAction::Begin,
+                    operation_id: Some("cutover-op-racer".into()),
+                    handoff_token: None,
+                    resolution: None,
+                });
+            let mut cmd_racer =
+                KernelCommand::from_local_request("cutover-racer", None, None, &racing_begin);
+            cmd_racer.caller = cmd_racer
+                .caller
+                .with_connection_class(KernelConnectionClass::Host);
+            match router.dispatch(cmd_racer, racing_begin).await.unwrap() {
+                LocalDaemonResponse::AppTabCutoverBarrier {
+                    ready,
+                    blockers,
+                    state,
+                } => {
+                    assert!(!ready);
+                    assert_eq!(blockers[0]["kind"], json!("cutover_stop_handoff_active"));
+                    assert_eq!(state["admissionClosed"], json!(true));
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+
+            // Authorized Abort carrying matching operation_id + handoffToken cleanly releases the fence.
+            let auth_abort =
+                LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                    action: AppTabCutoverBarrierAction::Abort,
+                    operation_id: Some("cutover-op-new".into()),
+                    handoff_token: Some(tok),
+                    resolution: None,
+                });
+            let mut cmd_auth =
+                KernelCommand::from_local_request("cutover-auth-abort", None, None, &auth_abort);
+            cmd_auth.caller = cmd_auth
+                .caller
+                .with_connection_class(KernelConnectionClass::Host);
+            match router.dispatch(cmd_auth, auth_abort).await.unwrap() {
+                LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
+                    assert!(ready);
+                    assert_eq!(state["admissionClosed"], json!(false));
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+            assert!(!router.runtime_state_for_tests().is_app_tab_cutover_active());
         }
     }
 }

@@ -415,8 +415,10 @@ async fn ready_once_on_stream(
 
 pub async fn run_cutover_barrier(
     action: crate::local::AppTabCutoverBarrierAction,
+    operation_id: Option<String>,
+    handoff_token: Option<String>,
 ) -> Result<(), DaemonError> {
-    run_cutover_barrier_with_resolution(action, None).await
+    run_cutover_barrier_with_options(action, operation_id, handoff_token, None).await
 }
 
 pub async fn run_cutover_resolve_from_stdin() -> Result<(), DaemonError> {
@@ -445,15 +447,19 @@ pub async fn run_cutover_resolve_from_stdin() -> Result<(), DaemonError> {
             message: "cutover resolution payload must be a JSON object".into(),
         });
     }
-    run_cutover_barrier_with_resolution(
+    run_cutover_barrier_with_options(
         crate::local::AppTabCutoverBarrierAction::Resolve,
+        None,
+        None,
         Some(resolution),
     )
     .await
 }
 
-async fn run_cutover_barrier_with_resolution(
+async fn run_cutover_barrier_with_options(
     action: crate::local::AppTabCutoverBarrierAction,
+    operation_id: Option<String>,
+    handoff_token: Option<String>,
     resolution: Option<Value>,
 ) -> Result<(), DaemonError> {
     require_explicit_root()?;
@@ -461,7 +467,7 @@ async fn run_cutover_barrier_with_resolution(
     let _ = public_identity(&config)?;
     let payload = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        cutover_barrier_once(&config, action, resolution),
+        cutover_barrier_once(&config, action, operation_id, handoff_token, resolution),
     )
     .await
     .map_err(|_| DaemonError::LocalTransport {
@@ -475,10 +481,12 @@ async fn run_cutover_barrier_with_resolution(
 async fn cutover_barrier_once(
     config: &DaemonConfig,
     action: crate::local::AppTabCutoverBarrierAction,
+    operation_id: Option<String>,
+    handoff_token: Option<String>,
     resolution: Option<Value>,
 ) -> Result<Value, DaemonError> {
     let ws = connect_local_ws(config).await?;
-    cutover_barrier_on_stream(ws, action, resolution).await
+    cutover_barrier_on_stream(ws, action, operation_id, handoff_token, resolution).await
 }
 
 async fn cutover_barrier_on_stream(
@@ -486,11 +494,18 @@ async fn cutover_barrier_on_stream(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     action: crate::local::AppTabCutoverBarrierAction,
+    operation_id: Option<String>,
+    handoff_token: Option<String>,
     resolution: Option<Value>,
 ) -> Result<Value, DaemonError> {
     let request_id = format!("byom-cutover-{:016x}", rand::random::<u64>());
     let request = crate::local::LocalDaemonRequest::AppTabCutoverBarrier(
-        crate::local::AppTabCutoverBarrierRequest { action, resolution },
+        crate::local::AppTabCutoverBarrierRequest {
+            action,
+            operation_id,
+            handoff_token,
+            resolution,
+        },
     );
     ws.send(Message::Text(
         json!({"type":"request","request_id":request_id,"request":request})
@@ -704,10 +719,15 @@ mod tests {
         let ws = connect_local_ws_with_token(&config, "test-token")
             .await
             .unwrap();
-        let verify =
-            cutover_barrier_on_stream(ws, crate::local::AppTabCutoverBarrierAction::Verify, None)
-                .await
-                .unwrap();
+        let verify = cutover_barrier_on_stream(
+            ws,
+            crate::local::AppTabCutoverBarrierAction::Verify,
+            Some("cutover-op-test".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(verify["ready"], json!(false));
         assert_eq!(verify["blockers"][0]["kind"], json!("dirty_tab"));
         let ws = connect_local_ws_with_token(&config, "test-token")
@@ -716,6 +736,8 @@ mod tests {
         let resolved = cutover_barrier_on_stream(
             ws,
             crate::local::AppTabCutoverBarrierAction::Resolve,
+            None,
+            None,
             Some(json!({ "itemId": "tab:t1", "kind": "exported", "exportPath": "/tmp/a.json", "sha256": "abc" })),
         )
         .await
