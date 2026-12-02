@@ -1396,9 +1396,11 @@ async fn an_owners_agent_covers_end_with_its_run() {
     };
     assert!(covers().contains_key(&run_id));
 
-    crate::app::ProviderProcessTracker::new(&mut *f.app.lock().await)
-        .remove_run(&run_id)
-        .unwrap();
+    // Removal makes one attempt and keeps a provider tree that has not stopped yet for a retry.
+    crate::test_support::retry_while_retiring(&mut *f.app.lock().await, |app| {
+        crate::app::ProviderProcessTracker::new(app).remove_run(&run_id)
+    })
+    .unwrap();
     assert!(
         !covers().contains_key(&run_id),
         "the ended run's covers stay behind"
