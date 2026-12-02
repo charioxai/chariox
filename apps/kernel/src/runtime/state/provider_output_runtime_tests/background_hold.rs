@@ -2141,7 +2141,7 @@ async fn a_request_read_in_a_turn_held_for_a_background_call_settles_when_that_t
             serde_json::json!({
                 "kind": "no_answer",
                 "agent_id": team.child,
-                "reason": "No answer to this request. It arrived during another task.",
+                "reason": "No answer to this request. It arrived while the agent was busy.",
             })
         };
         assert_eq!(
@@ -2283,7 +2283,7 @@ async fn a_request_read_in_the_older_held_tasks_notification_turn_settles_at_its
         vec![serde_json::json!({
             "kind": "no_answer",
             "agent_id": team.child,
-            "reason": "No answer to this request. It arrived during another task.",
+            "reason": "No answer to this request. It arrived while the agent was busy.",
         })]
     );
 }
