@@ -784,22 +784,22 @@ test('C10b displayWindow isolates measured stage traffic to the exact pixel inte
   assert.equal(failedWin.displayRoute, 'missing', 'failed displayWindow read must not fall back to cumulative counters');
   assert.equal(failedWin.directDisplayFrames, 0);
 
-  // Inbound wire events arriving after pf.at must not be joined to an earlier presented frame even if sequence/eventId match.
-  const lateEventWin = buildCellCarrierRecord(start, end, {
-    mirrorUsed: false,
-    displayUsed: true,
-    displaySubIds: ['sub-stage'],
-    requireDisplayWindow: true,
-    displayWindow: {
+  // Inbound wire event arriving AFTER presentation timestamp (ev.at > pf.at) must not be joined via displayWindow()
+  // even when subscription_id and numeric event_id match.
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-late-ev', session_id: 'sub-late', subscription_scope: 'kernel_browser_display' })), true);
+  clock = 2030;
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-late-ev', event_id: 99 })), false);
+  const lateJoin = obs.displayWindow(1000, 5000, [
+    {
+      subId: 'sub-late',
       startMs: 1000,
-      endMs: 1200,
-      displayEvents: [{ at: 1150, subId: 'sub-stage', eventId: 'ev-1', sequence: 9, transport: 'direct' }],
-      presentedFrames: [{ at: 1100, subId: 'sub-stage', eventId: 'ev-1', sequence: 9 }],
-      displaySubs: [],
+      endMs: 5000,
+      activatedByPresentation: false,
+      presentedFrames: [{ subId: 'sub-late', eventId: 99, sequence: null, at: 2020 }],
     },
-  });
-  assert.equal(lateEventWin.directDisplayFrames, 0, 'events arriving after presentation timestamp must be ignored');
-  assert.equal(lateEventWin.displayRoute, 'missing');
+  ]);
+  assert.equal(lateJoin.directDisplayFrames, 0, 'displayWindow must not join an inbound event whose arrival time is after pf.at');
+  assert.equal(lateJoin.relayDisplayFrames, 0);
 });
 
 test('pixel-probe.py target_matches suppresses held intermediate crop and sub-threshold flicker while emitting distinct final paint', async () => {

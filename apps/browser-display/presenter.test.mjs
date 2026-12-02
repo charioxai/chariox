@@ -386,7 +386,7 @@ test('MP-08/MP-10 paced VideoSink commits skipDraw frames synchronously in rAF w
  }finally{sink.close();}
 });
 
-test('MP-08/MP-10 timed ACK coalescing never delays 33ms streams and flushes 16.7ms tail within 12ms',async()=>{
+test('MP-08/MP-10 timed ACK push display acknowledges every frame immediately at 33ms and 16.7ms cadences without added delay',async()=>{
  const f=pushFixture();
  f.transport.kernelProtocolVersion=536;
  const origRequest=f.transport.request;
@@ -400,28 +400,82 @@ test('MP-08/MP-10 timed ACK coalescing never delays 33ms streams and flushes 16.
  const stream=await attachBrowserDisplay({width:1,height:1},f.transport,{tab_id:'t',generation:1},{idleMs:200,heartbeatMs:5000});
  stream.presenter.present=async frame=>{stream.presenter.sequence=frame.sequence;return true};
  try{
-  // Enable timedAcks via first frame.
   f.emit({sequence:1,kind:'video',key:true});
   await stream.next();
-  await new Promise(r=>setTimeout(r,30));
-  // 33ms cadence must emit an immediate ACK for every frame (no coalescing delay).
-  for(let seq=2;seq<=6;seq++){
-   await new Promise(r=>setTimeout(r,32));
-   const before=f.ops.filter(c=>c.op==='display_ack').length;
-   f.emit({sequence:seq,kind:'video',key:false});
-   await stream.next();
-   assert.equal(f.ops.filter(c=>c.op==='display_ack').length,before+1,`33ms frame ${seq} must ACK immediately`);
+  for(const gapMs of [32,16]){
+   for(let i=0;i<5;i++){
+    const seq=stream.presenter.sequence+1;
+    await new Promise(r=>setTimeout(r,gapMs));
+    const before=f.ops.filter(c=>c.op==='display_ack').length;
+    f.emit({sequence:seq,kind:'video',key:false});
+    await stream.next();
+    assert.equal(f.ops.filter(c=>c.op==='display_ack').length,before+1,`frame ${seq} at ${gapMs}ms cadence must ACK immediately`);
+   }
   }
-  // Rapid sustained <24ms cadence coalesces intermediate ACKs and flushes any held tail within ~12ms.
-  for(let seq=7;seq<=14;seq++){
-   await new Promise(r=>setTimeout(r,3));
-   f.emit({sequence:seq,kind:'video',key:false});
-   await stream.next();
-  }
-  const ackedBeforeFlush=f.ops.filter(c=>c.op==='display_ack').map(c=>c.sequence);
-  assert.ok(ackedBeforeFlush.length<14,`sustained <24ms stream should coalesce intermediate ACKs (got ${ackedBeforeFlush.length})`);
-  await new Promise(r=>setTimeout(r,25));
-  const lastAck=f.ops.filter(c=>c.op==='display_ack').at(-1);
-  assert.equal(lastAck?.sequence,14,'coalesced tail ACK must flush promptly via 12ms timer');
  }finally{await stream.close()}
+});
+
+test('MP-08/MP-10 attachBrowserDisplay forwards sinkFactory and rebinds fresh writable after decoder replacement to recover a keyframe',async()=>{
+ const prevWorker=globalThis.Worker;
+ globalThis.Worker=class{};
+ const f=pushFixture();
+ f.transport.kernelProtocolVersion=536;
+ const origRequest=f.transport.request;
+ f.transport.request=async req=>{
+  const cmd=req?.KernelBrowser?.command;
+  if(cmd?.op==='display_subscribe'){
+   return {KernelBrowser:{result:{subscription_id:'s',generation:1,tab_id:'t',source_kind:'region',binding_id:'b1',document_id:'d1',sequence:1,device_scale_factor:1,css_width:320,css_height:180,region_offset:{x:0,y:0}}}};
+  }
+  return origRequest(req);
+ };
+ const factoryCalls=[];
+ const attachedSinks=[];
+ const presented=[];
+ let decoderGen=0;
+ const makeFakeDecoder=shouldFail=>{
+  const gen=++decoderGen;
+  const dec={
+   closed:false,
+   setSink(w){attachedSinks.push([gen,w.id]);},
+   writeSink(){},
+   async decode(frame){
+    if(shouldFail&&frame.sequence===2){this.closed=true;throw Error('worker decode timeout');}
+    return {writtenAt:performance.now(),decodedAt:performance.now(),timestamp:frame.sequence};
+   },
+   close(){this.closed=true;},
+  };
+  return dec;
+ };
+ const canvas={isConnected:true,width:320,height:180,dataset:{},ownerDocument:{hidden:false,addEventListener(){},removeEventListener(){}},getContext:()=>({drawImage(){}})};
+ const stream=await attachBrowserDisplay(canvas,f.transport,{tab_id:'t',generation:1},{
+  idleMs:50,heartbeatMs:5000,skipDraw:true,
+  target:{kind:'region',mirror_subscription_id:'m1',document_id:'d1',sequence:1,region_id:'r1'},
+  sinkFactory:()=>{const w={id:factoryCalls.length+1};factoryCalls.push(w);return w;},
+  onPresented:frame=>presented.push(frame.sequence),
+ });
+ try{
+  let currentDecoder=makeFakeDecoder(true);
+  stream.presenter.workerDecoder=currentDecoder;
+  stream.presenter.getWorkerDecoder=()=>{
+   if(!currentDecoder||currentDecoder.closed)currentDecoder=makeFakeDecoder(false);
+   stream.presenter.workerDecoder=currentDecoder;
+   return currentDecoder;
+  };
+  const base={subscription_id:'s',tab_id:'t',generation:1,document_id:'d1',kind:'video',codec:'avc1.420033',width:320,height:180,css_width:320,css_height:180,device_scale_factor:1,data:new Uint8Array([1,2,3])};
+  f.emit({...base,sequence:1,key:true});
+  await stream.next();
+  assert.deepEqual(attachedSinks,[[1,1]],'initial region video attaches first sinkFactory writable');
+  // Frame 2 fails decode -> decoder closes and pushDisplay requests a keyframe.
+  f.emit({...base,sequence:2,key:false});
+  await new Promise(r=>setTimeout(r,20));
+  assert.ok(f.ops.some(c=>c.op==='display_ack'&&c.lost),'decode failure must request recovery keyframe');
+  // Frame 3 (recovered keyframe) creates replacement decoder #2 and rebinds a fresh writable from sinkFactory.
+  f.emit({...base,sequence:3,key:true});
+  await stream.next();
+  assert.deepEqual(attachedSinks,[[1,1],[2,2]],'replacement decoder must receive a fresh writable from sinkFactory');
+  assert.deepEqual(presented,[1,3],'recovered keyframe must present through the region attachment');
+ }finally{
+  await stream.close();
+  globalThis.Worker=prevWorker;
+ }
 });

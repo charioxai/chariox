@@ -4183,4 +4183,37 @@ test('retires spare ownership without closing or overwriting when the person sel
   assert.equal(closed.includes(spareId), false, 'selected spare target must never be closed');
   assert.notEqual(host.tabs.get(opened.tab_id).target_id, spareId, 'subsequent open must create a fresh tab instead of overwriting the person-selected spare');
   assert.ok(created >= 1, 'subsequent open creates a new CDP target');
+  await host.reconcile();
+  assert.ok([...host.tabs.values()].some(t => t.target_id === spareId), 'reconcile adopts the person-selected spare as a live user tab');
+}, { realCdp: true }));
+
+test('retires spare ownership during warmup without navigating or closing if the person selects it mid-warmup', () => using(async ({ host, connection }) => {
+  await host.request({ op: 'open', url: 'https://example.com/one' });
+  let createdSpareId = null;
+  const navigated = [];
+  const closed = [];
+  const origSend = connection.send.bind(connection);
+  const origEnsureSession = host.browser.ensureTargetSession.bind(host.browser);
+  const origClose = host.browser.closePageTarget.bind(host.browser);
+  host.browser.closePageTarget = async (conn, tid) => { closed.push(tid); return origClose(conn, tid); };
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.navigate') navigated.push({ url: params?.url, session });
+    const res = await origSend(method, params, session);
+    if (method === 'Target.createTarget' && !createdSpareId) createdSpareId = res?.targetId ?? null;
+    return res;
+  };
+  host.browser.ensureTargetSession = async (conn, tid, opts) => {
+    const sid = await origEnsureSession(conn, tid, opts);
+    // Simulate the person selecting the spare tab in Chrome while warmup is still setting up the session.
+    if (tid === createdSpareId) {
+      host.tabGroups = { active: async () => tid, cachedActive: () => tid };
+    }
+    return sid;
+  };
+  await host.warmSpareTarget('https://example.com/home');
+  assert.ok(createdSpareId, 'warmup created a spare target');
+  assert.equal(host.spareTarget, null, 'touched warmup target must not become spareTarget');
+  assert.equal(host.browser.spareTargetId, null, 'touched warmup target must clear browser.spareTargetId');
+  assert.equal(navigated.some(n => n.url === 'https://example.com/home'), false, 'warmup must not navigate a tab after the person selected it');
+  assert.equal(closed.includes(createdSpareId), false, 'warmup must not close a tab the person selected');
 }, { realCdp: true }));

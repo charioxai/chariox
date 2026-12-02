@@ -907,24 +907,46 @@ export class KernelBrowserHost {
     }
     return { cachedNative, initialLayout };
   }
-  // Retire spare ownership without closing the target if the person selected or navigated it in Chrome's native strip.
+  // Retire spare ownership without closing the target if the person selected or navigated it in Chrome's native strip
+  // (covering both an already-warmed spare and a spare still in session setup or warmup).
   retireSpareIfTouched(nativeActive = null) {
-    const spare = this.spareTarget;
-    if (!spare) return false;
-    const browser = spare.browser;
-    const liveUrl = browser?.currentPageFrame?.(spare.targetId)?.frame?.url ?? browser?.pageFramesByTarget?.get?.(spare.targetId)?.url ?? null;
+    let retired = false;
     const activeNow = nativeActive ?? this.tabGroups?.cachedActive?.() ?? null;
-    const selected = activeNow === spare.targetId || this.activeTarget === spare.targetId;
-    const navigated = typeof liveUrl === "string" && liveUrl.length > 0 && liveUrl !== spare.url && liveUrl !== spare.committedUrl && !(spare.url === "about:blank" && liveUrl === "about:blank");
-    if (!selected && !navigated) return false;
-    this.spareTarget = null;
-    if (browser?.spareTargetId === spare.targetId) browser.spareTargetId = null;
-    return true;
+    const warm = this.spareWarmTarget;
+    if (warm) {
+      const browser = warm.browser;
+      const liveUrl = browser?.currentPageFrame?.(warm.targetId)?.frame?.url ?? null;
+      const selected = activeNow === warm.targetId || this.activeTarget === warm.targetId;
+      const allowedWarmUrl = !liveUrl || liveUrl === "about:blank" || (warm.navigated && liveUrl === warm.warmupUrl);
+      const navigated = !allowedWarmUrl && !warm.navigated;
+      if (selected || navigated) {
+        this.spareWarmTarget = null;
+        if (browser?.spareTargetId === warm.targetId) browser.spareTargetId = null;
+        retired = true;
+      }
+    }
+    const spare = this.spareTarget;
+    if (spare) {
+      const browser = spare.browser;
+      const liveUrl = browser?.currentPageFrame?.(spare.targetId)?.frame?.url ?? null;
+      const selected = activeNow === spare.targetId || this.activeTarget === spare.targetId;
+      const navigated = typeof liveUrl === "string" && liveUrl.length > 0 && liveUrl !== spare.url && liveUrl !== spare.committedUrl && !(spare.url === "about:blank" && liveUrl === "about:blank");
+      if (selected || navigated) {
+        this.spareTarget = null;
+        if (browser?.spareTargetId === spare.targetId) browser.spareTargetId = null;
+        retired = true;
+      }
+    }
+    return retired;
   }
   dropSpareTarget() {
     clearTimeout(this.spareTimer);
     this.spareTimer = null;
-    if (this.retireSpareIfTouched()) return;
+    this.retireSpareIfTouched();
+    if (this.spareWarmTarget) {
+      // Cancel pending warmup ownership without closing if touched; otherwise let warmSpareTarget clean up cleanly.
+      this.spareWarmTarget.aborted = true;
+    }
     const spare = this.spareTarget;
     this.spareTarget = null;
     if (spare) {
@@ -948,7 +970,11 @@ export class KernelBrowserHost {
     if (!this.isBrowserLive()) return;
     const browser = this.browser;
     this.spareWarming = true;
-    let targetId = null, connection = null;
+    let targetId = null, connection = null, warmEntry = null;
+    const isStillOwned = () => {
+      this.retireSpareIfTouched();
+      return Boolean(warmEntry && this.spareWarmTarget === warmEntry && !warmEntry.aborted && browser === this.browser && browser.spareTargetId === targetId);
+    };
     try {
       connection = await browser.ensureConnection();
       if (browser !== this.browser || this.restoring || this.tabs.size >= TAB_LIMIT) return;
@@ -956,48 +982,68 @@ export class KernelBrowserHost {
       targetId = created?.targetId;
       if (typeof targetId !== "string" || !targetId) return;
       browser.spareTargetId = targetId;
+      warmEntry = { targetId, browser, warmupUrl: url, navigated: false, aborted: false };
+      this.spareWarmTarget = warmEntry;
+      if (!isStillOwned()) return;
       const { initialLayout } = this.computeInitialLayout(browser, targetId);
       const layoutKey = initialLayout ? `${initialLayout.width}x${initialLayout.height}` : '';
       const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: true, initialLayout, runObserverImmediately: url === "about:blank" });
+      if (!isStillOwned()) return;
       let spareUrl = "about:blank";
       if (url !== "about:blank") {
+        warmEntry.navigated = true;
         await connection.send("Page.navigate", { url }, sessionId).catch(() => {});
         const deadline = Date.now() + 2500;
-        while (Date.now() < deadline && browser === this.browser && !this.restoring && connection.isOpen?.() !== false) {
+        while (Date.now() < deadline && isStillOwned() && !this.restoring && connection.isOpen?.() !== false) {
           const live = browser.currentPageFrame?.(targetId);
           if (live?.frame?.loaderId && typeof live.frame.url === "string" && live.frame.url.startsWith("http")) {
             const ready = await connection.send("Runtime.evaluate", { expression: "document.readyState === 'complete'", returnByValue: true }, sessionId).catch(() => null);
+            if (!isStillOwned()) return;
             if (ready?.result?.value === true) { spareUrl = url; break; }
           }
           await new Promise(resolve => setTimeout(resolve, 40));
         }
+        if (!isStillOwned()) return;
         if (spareUrl === "about:blank") {
           const live = browser.currentPageFrame?.(targetId);
           if (live?.frame?.loaderId && typeof live.frame.url === "string" && live.frame.url.startsWith("http")) spareUrl = url;
         }
       }
+      if (!isStillOwned()) return;
       if (!browser.currentPageFrame?.(targetId) && browser.seedPageFrame) {
         const tree = await connection.send("Page.getFrameTree", {}, sessionId).catch(() => null);
+        if (!isStillOwned()) return;
         if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame);
       }
+      if (!isStillOwned()) return;
       const nowLayout = this.computeInitialLayout(browser, targetId).initialLayout;
       const nowKey = nowLayout ? `${nowLayout.width}x${nowLayout.height}` : '';
-      if (browser !== this.browser || this.restoring || this.tabs.size >= TAB_LIMIT || nowKey !== layoutKey || connection.isOpen?.() === false) {
-        if (browser.spareTargetId === targetId) browser.spareTargetId = null;
-        if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
+      if (this.restoring || this.tabs.size >= TAB_LIMIT || nowKey !== layoutKey || connection.isOpen?.() === false) {
+        if (isStillOwned()) {
+          this.spareWarmTarget = null;
+          if (browser.spareTargetId === targetId) browser.spareTargetId = null;
+          if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
+        }
         return;
       }
-      this.spareTarget = { targetId, sessionId, connection, browser, layoutKey, initialLayout, url: spareUrl, committedUrl: browser.currentPageFrame?.(targetId)?.frame?.url ?? spareUrl };
+      const committedUrl = spareUrl === "about:blank" ? "about:blank" : (browser.currentPageFrame?.(targetId)?.frame?.url ?? spareUrl);
+      this.spareWarmTarget = null;
+      this.spareTarget = { targetId, sessionId, connection, browser, layoutKey, initialLayout, url: spareUrl, committedUrl };
       if (spareUrl !== "about:blank") {
         const live = browser.currentPageFrame?.(targetId);
         if (live?.frame?.loaderId) this.mirror?.v2?.prewarmOpen?.({ target_id: targetId, document_id: live.frame.loaderId });
       }
     } catch {
-      if (targetId && browser?.spareTargetId === targetId) browser.spareTargetId = null;
-      if (targetId && browser?.closePageTarget && connection?.isOpen?.() !== false) {
-        await browser.closePageTarget(connection, targetId).catch(() => {});
+      const stillUntouched = Boolean(targetId && warmEntry && !this.retireSpareIfTouched() && this.spareWarmTarget === warmEntry);
+      if (this.spareWarmTarget === warmEntry) this.spareWarmTarget = null;
+      if (stillUntouched) {
+        if (browser?.spareTargetId === targetId) browser.spareTargetId = null;
+        if (browser?.closePageTarget && connection?.isOpen?.() !== false) {
+          await browser.closePageTarget(connection, targetId).catch(() => {});
+        }
       }
     } finally {
+      if (this.spareWarmTarget === warmEntry) this.spareWarmTarget = null;
       this.spareWarming = false;
     }
   }
@@ -1741,25 +1787,31 @@ export class KernelBrowserHost {
       // History navigation navigates in-place and commits asynchronously; return history_url immediately
       // so the viewer can reveal a warm BFCache iframe, and trigger a full metadata reconcile immediately on commit.
       if (historyKey && !agentRequest && !uploadResult) {
+        const browser = this.browser;
+        const generation = this.generation;
+        const targetId = tab.target_id;
         const prevDoc = tab.document_id;
-        const moveWatch = this.browser?.whenDocumentMoves?.(tab.target_id, prevDoc);
+        const moveWatch = browser?.whenDocumentMoves?.(targetId, prevDoc);
         const timer = setTimeout(() => { void this.reconcile().catch(() => {}); }, 100);
         timer.unref?.();
         if (moveWatch) {
           const watchExpire = setTimeout(() => moveWatch.cancel(), 1500);
           watchExpire.unref?.();
-          void moveWatch.promise.then(() => {
+          void moveWatch.promise.then(async () => {
             clearTimeout(watchExpire);
             clearTimeout(timer);
+            if (this.browser !== browser || this.generation !== generation) return;
             const liveTab = this.tabs.get(tab.tab_id);
-            const liveDoc = this.browser?.documentIdsByTarget?.get(tab.target_id);
-            const committedFrame = this.browser?.pageFramesByTarget?.get(tab.target_id);
-            if (liveTab && liveDoc && liveDoc !== prevDoc) {
-              liveTab.document_id = liveDoc;
-              if (committedFrame?.loaderId === liveDoc && typeof committedFrame.url === 'string' && committedFrame.url) {
-                liveTab.url = committedFrame.url;
+            if (!liveTab || liveTab.target_id !== targetId) return;
+            await this.displayTarget({ tab_id: tab.tab_id, generation }).catch(() => {
+              const committed = browser.currentPageFrame?.(targetId)?.frame;
+              const liveDoc = committed?.loaderId ?? browser.documentIdsByTarget?.get(targetId);
+              if (this.browser === browser && this.generation === generation && this.tabs.get(tab.tab_id) === liveTab && liveTab.target_id === targetId && liveDoc && liveDoc !== prevDoc) {
+                liveTab.document_id = liveDoc;
+                if (typeof committed?.url === 'string' && committed.url) liveTab.url = committed.url;
               }
-            }
+            });
+            if (this.browser !== browser || this.generation !== generation) return;
             const activeId = [...this.tabs.values()].find(t => t.target_id === this.activeTarget)?.tab_id ?? null;
             this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
             void this.reconcile().catch(() => {});
