@@ -4,11 +4,13 @@ use std::process::Stdio;
 use crate::runtime::process_resources::{EndPoll, PreparedDomain, Run};
 use crate::shutdown::deadline_exit_test;
 
-/// Running, not a zombie its new parent has yet to reap.
+/// Running, not a zombie its new parent has yet to reap. The name before the
+/// state is bytes, not always UTF-8.
 fn running(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(") ")
-            .is_some_and(|(_, rest)| !rest.starts_with(['Z', 'X']))
+    std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.iter()
+            .rposition(|byte| *byte == b')')
+            .is_some_and(|end| !matches!(stat.get(end + 2), Some(b'Z' | b'X')))
     })
 }
 
@@ -318,6 +320,99 @@ fn a_failed_member_read_never_reports_the_end_over_while_a_chosen_helper_runs() 
         job_kept,
         "a provider restart ended a job its parent detached"
     );
+}
+
+/// A retry whose read of the run's members fails still signals each chosen
+/// member a read of its own just verified (the process chosen, by its start),
+/// and keeps the end pending.
+#[test]
+fn a_retry_whose_member_list_cannot_be_read_still_signals_the_chosen_helper_it_verifies() {
+    let run = Run::new("unreadable-retry-signals").unwrap();
+    let (mut leader, helper, job) = leader_with_helper_and_job(&run);
+    Run::withhold_kill_for_test(helper, true);
+    let first = run.end_tree_of(leader.id());
+    let leader_gone = until(std::time::Duration::from_secs(2), || {
+        leader.try_wait().unwrap().is_some()
+    });
+    Run::withhold_kill_for_test(helper, false);
+    run.reads_fail_for_test(1);
+    let retried = run.poll_end();
+    let helper_gone = until(std::time::Duration::from_secs(2), || !running(helper));
+    let job_kept = running(job);
+    run.end();
+    assert_eq!(first, EndPoll::Pending, "a helper still runs");
+    assert!(leader_gone, "the leader was not ended");
+    assert_eq!(
+        retried,
+        EndPoll::Pending,
+        "a retry whose member read failed reported the end over"
+    );
+    assert!(
+        helper_gone,
+        "a retry whose member read failed left a chosen helper it verified unsignalled"
+    );
+    assert!(
+        job_kept,
+        "a provider restart ended a job its parent detached"
+    );
+}
+
+/// A process's name is bytes it chose, not always UTF-8. A provider restart
+/// still chooses a leader and helper with such names and keeps a detached
+/// job with one; the run's Stop ends the job.
+#[test]
+fn a_restart_chooses_and_keeps_members_whose_names_are_not_utf8() {
+    let run = Run::new("names-not-utf8").unwrap();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#"printf 'p\377' > /proc/$$/comm; sh -c 'printf "h\377" > /proc/$$/comm; sleep 303; :' & echo $!; (sh -c 'printf "j\377" > /proc/$$/comm; sleep 304; :' & echo $!); wait"#,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut leader = crate::process_spawn::spawn_command(command, &run).unwrap();
+    let mut lines = std::io::BufReader::new(leader.stdout.take().unwrap()).lines();
+    let mut next = || {
+        lines
+            .next()
+            .unwrap()
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap()
+    };
+    let (helper, job) = (next(), next());
+    let not_utf8 = |pid: u32| {
+        std::fs::read(format!("/proc/{pid}/comm"))
+            .is_ok_and(|name| std::str::from_utf8(&name).is_err())
+    };
+    let named = until(std::time::Duration::from_secs(5), || {
+        [leader.id(), helper, job].into_iter().all(not_utf8)
+    });
+    let ended = until(std::time::Duration::from_secs(3), || {
+        run.end_tree_of(leader.id()) == EndPoll::Ended
+    });
+    let leader_gone = until(std::time::Duration::from_secs(2), || {
+        leader.try_wait().unwrap().is_some()
+    });
+    let helper_gone = until(std::time::Duration::from_secs(2), || !running(helper));
+    let job_kept = running(job);
+    run.end();
+    let job_gone = until(std::time::Duration::from_secs(2), || !running(job));
+    assert!(named, "the processes did not take their names");
+    assert!(
+        ended,
+        "a restart whose members' names are not UTF-8 never chose them"
+    );
+    assert!(leader_gone, "the leader was not ended");
+    assert!(helper_gone, "the chosen helper outlived the restart");
+    assert!(
+        job_kept,
+        "a provider restart ended a job its parent detached"
+    );
+    assert!(job_gone, "the run's Stop left the job running");
 }
 
 /// Dropping a run's last hold kills what still runs there and never waits

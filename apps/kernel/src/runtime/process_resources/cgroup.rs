@@ -405,25 +405,35 @@ impl Domain {
         Ok(selection)
     }
 
-    /// The chosen members still in the run with the start they were chosen
-    /// with. A member leaves the selection only once a read confirms it is
-    /// gone or another process has its PID; a failed read is an error.
-    pub fn still_present(
-        &self,
-        selection: &BTreeSet<(u32, u64)>,
-    ) -> io::Result<BTreeSet<(u32, u64)>> {
-        let members = self.pids()?;
+    /// The chosen members not yet confirmed gone, each signalled again when
+    /// a read just now verified it: the process chosen, by its start. A
+    /// member leaves only once a read confirms it is gone, left the run or
+    /// another process has its PID; one that could not be read stays,
+    /// unsignalled. A failed read of the run's members leaves membership
+    /// unknown, never every member gone.
+    pub fn still_present(&self, selection: &BTreeSet<(u32, u64)>) -> BTreeSet<(u32, u64)> {
+        let members = self.pids().ok();
         let mut present = BTreeSet::new();
         for (pid, start) in selection {
-            if members.contains(pid) && start_of(*pid)? == Some(*start) {
-                present.insert((*pid, *start));
+            match start_of(*pid) {
+                Ok(Some(found))
+                    if found == *start
+                        && members.as_ref().is_none_or(|members| members.contains(pid)) =>
+                {
+                    self.kill_member(*pid);
+                    present.insert((*pid, *start));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    present.insert((*pid, *start));
+                }
             }
         }
-        Ok(present)
+        present
     }
 
     /// SIGKILL for a member the caller just verified.
-    pub fn kill_member(&self, pid: u32) {
+    fn kill_member(&self, pid: u32) {
         #[cfg(test)]
         if WITHHELD
             .lock()
@@ -524,15 +534,19 @@ fn start_of(pid: u32) -> io::Result<Option<u64>> {
 }
 
 /// Field `index` after the command name of a process's stat line; None once
-/// the process is gone, an error when it could not be read.
+/// the process is gone, an error when it could not be read. The name is any
+/// bytes the process chose (not always UTF-8, and may hold ") "): only the
+/// ASCII fields after its last ')' are decoded.
 fn stat_field<T: std::str::FromStr>(pid: u32, index: usize) -> io::Result<Option<T>> {
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    stat.rsplit_once(") ")
-        .and_then(|(_, rest)| rest.split_whitespace().nth(index)?.parse().ok())
+    stat.iter()
+        .rposition(|byte| *byte == b')')
+        .and_then(|end| std::str::from_utf8(&stat[end + 1..]).ok())
+        .and_then(|rest| rest.split_whitespace().nth(index)?.parse().ok())
         .map(Some)
         .ok_or_else(|| io::Error::other("unreadable process stat"))
 }

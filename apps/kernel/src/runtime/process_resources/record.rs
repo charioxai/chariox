@@ -157,18 +157,11 @@ impl RunRecord {
                     end.phase = Phase::Signalled;
                     return end.selection.is_empty();
                 }
-                match domain.still_present(&end.selection) {
-                    Ok(present) => end.selection = present,
-                    // A member that could not be read may still run: the
-                    // selection stays, and no PID unverified now is signalled.
-                    Err(_) => return false,
-                }
-                for (pid, _) in &end.selection {
-                    // Still a member with the start it was chosen with: the
-                    // same process, which a kill already reached unless it
-                    // sleeps where no signal is taken.
-                    domain.kill_member(*pid);
-                }
+                // Each one still there with the start it was chosen with is
+                // the same process, signalled again (a kill already reached
+                // it unless it sleeps where no signal is taken); one that
+                // could not be read stays chosen.
+                end.selection = domain.still_present(&end.selection);
                 end.selection.is_empty()
             }
         }

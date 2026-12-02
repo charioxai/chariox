@@ -91,13 +91,19 @@ struct Member {
     exited: bool,
 }
 
+/// A process's identity from its stat line. Its name is any bytes the process
+/// chose (not always UTF-8): only the ASCII fields after its last ')' are
+/// decoded.
 #[cfg(target_os = "linux")]
 fn member(pid: u32) -> io::Result<Member> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let fields: Vec<_> = stat[stat
-        .rfind(')')
-        .ok_or_else(|| io::Error::other("invalid process identity"))?
-        + 1..]
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    let invalid = || io::Error::other("invalid process identity");
+    let end = stat
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .ok_or_else(invalid)?;
+    let fields: Vec<_> = std::str::from_utf8(&stat[end + 1..])
+        .map_err(|_| invalid())?
         .split_whitespace()
         .collect();
     let number = |index: usize| {
@@ -579,5 +585,107 @@ mod macos_tests {
             !running(member),
             "the leader was reaped while its group ran"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::{birth, poll_exit, signal_session, Leader};
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    fn named_not_utf8(pid: u32) -> bool {
+        std::fs::read(format!("/proc/{pid}/comm"))
+            .is_ok_and(|name| std::str::from_utf8(&name).is_err())
+    }
+
+    fn gone(pid: u32) -> bool {
+        std::fs::read(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.iter()
+                .rposition(|byte| *byte == b')')
+                .is_some_and(|end| matches!(stat.get(end + 2), Some(b'Z' | b'X')))
+        })
+    }
+
+    /// A process's name is bytes it chose, not always UTF-8: a watched
+    /// session whose leader and member carry such names is still read,
+    /// signalled and settled.
+    #[test]
+    fn a_watched_session_whose_names_are_not_utf8_is_signalled_and_settled() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"printf 'w\377' > /proc/$$/comm; sh -c 'printf "m\377" > /proc/$$/comm; sleep 302; :' & echo $!; wait"#,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // SAFETY: setsid only, between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let member: u32 = line.trim().parse().unwrap();
+        let mut leader = Leader::Spawned(child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(named_not_utf8(leader.id()) && named_not_utf8(member)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the processes did not take their names"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let born = birth(leader.id());
+        let running = born
+            .as_ref()
+            .ok()
+            .map(|born| poll_exit(&mut leader, *born).map(|status| status.is_none()));
+        let signalled = born
+            .as_ref()
+            .is_ok_and(|born| signal_session(leader.id(), *born, libc::SIGKILL));
+        let settled = born.as_ref().ok().and_then(|born| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Ok(Some(status)) = poll_exit(&mut leader, *born) {
+                    break Some(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let member_gone = gone(member);
+        if settled.is_none() {
+            // SAFETY: this test's own session, by its leader's PID.
+            unsafe { libc::kill(-(leader.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = leader.bounded_wait();
+        }
+        assert!(
+            born.is_ok(),
+            "a leader whose name is not UTF-8 has no readable birth"
+        );
+        assert!(
+            matches!(running, Some(Ok(true))),
+            "a running session whose names are not UTF-8 was not read as running"
+        );
+        assert!(
+            signalled,
+            "a session whose names are not UTF-8 was not signalled"
+        );
+        assert!(
+            settled.is_some(),
+            "a session whose names are not UTF-8 never settled"
+        );
+        assert!(member_gone, "the session's member outlived its settlement");
     }
 }
