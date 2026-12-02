@@ -100,13 +100,25 @@ try {
     await k.client.subscribeToKernelEvents(R, attached)
     await k.rpc({ LaunchProviderRun: { session_id: R, agent_id: agent, adapter_key: provider, provider, account_profile: profile, model, variant: provider === "opencode" ? null : "low", native_tui: false } })
     rooms.push({ R, alias })
-    return { R, agent, attached, work }
+    return { R, agent, attached, work, alias }
   }
   const turnsOf = async r => (await k.rpc({ GetSessionHistoryOutline: { session_id: r.R, agent_ids: [r.agent], latest_prompt_count: 40, include_prefetched_content: true } })).SessionHistoryOutline.agents[0]?.turns ?? []
   const done = turns => turns.filter(turn => turn.lifecycle === "completed")
   const wakesOf = async r => ((await k.session(r.R)).agent_wakes ?? []).filter(w => w.agent_id === r.agent)
   const wakeById = async (r, id) => (await wakesOf(r)).find(w => w.id === id)
-  const prompt = (r, ask) => k.rpc(submitPromptRequest(r.R, r.attached, r.agent, ask, []))
+  // The kernel detaches a terminal attachment that went quiet; a long cell attaches again and retries once.
+  const reattach = async r => {
+    r.attached = (await k.rpc({ AttachToSession: { session_id: r.R, client_id: `waits868-${r.alias}-again`, capability_level: "FullTerminal" } })).SessionAttached.attachment.id
+    await k.client.subscribeToKernelEvents(r.R, r.attached)
+  }
+  const attachedCall = async (r, build) => {
+    try { return await k.rpc(build()) } catch (error) {
+      if (!String(error?.message ?? error).includes("was not found")) throw error
+      await reattach(r)
+      return k.rpc(build())
+    }
+  }
+  const prompt = (r, ask) => attachedCall(r, () => submitPromptRequest(r.R, r.attached, r.agent, ask, []))
   const idle = (session, r) => { const p = session.prompt_states?.[r.agent]; return !p?.active_prompt && !(p?.queued_prompts?.length) }
   // The agent shows as waiting: its turn has ended and its liveness names the wait (and lists it among its waiting events).
   const waitingSeen = (r, kind) => until(async () => {
@@ -174,7 +186,7 @@ try {
   // The person's Stop, with no expected prompt: what the kernel answered (NothingToStop for an idle agent) and how fast.
   const stopAgent = async r => {
     const t0 = Date.now()
-    try { const answer = Object.keys(await k.rpc(cancelActivePromptRequest(r.R, r.attached, r.agent)))[0]; return { ms: Date.now() - t0, answer } }
+    try { const answer = Object.keys(await attachedCall(r, () => cancelActivePromptRequest(r.R, r.attached, r.agent)))[0]; return { ms: Date.now() - t0, answer } }
     catch (error) { return { ms: Date.now() - t0, error: String(error.message ?? error).slice(0, 300) } }
   }
   const idleBoth = s => s.word === "idle" && s.tree === "idle"
@@ -198,7 +210,7 @@ try {
     if (!wake) { await keep(id, r); return cell(id, false, { why: "the wait was never armed" }) }
     const pid = pidOf(wake)
     const before = (await turnsOf(r)).length
-    await k.rpc(cancelAgentWakeRequest(r.R, r.attached, wake.id))
+    await attachedCall(r, () => cancelAgentWakeRequest(r.R, r.attached, wake.id))
     const t0 = Date.now()
     const stoppedMs = pid ? await until(() => gone(pid), "the process ends", 5000).then(() => Date.now() - t0, () => null) : "no process"
     const ended = await until(async () => { const w = await wakeById(r, wake.id); return w && !live(w) ? w : null }, "the wait ends", 10000).catch(() => null)
@@ -285,7 +297,7 @@ try {
       // An agent still inside its turn holds the message in the queue: steer it in, as an urgent message is.
       await delay(2000)
       const queued = (await k.session(r.R)).prompt_states?.[r.agent]?.queued_prompts?.[0]
-      if (queued) await k.rpc(steerQueuedPromptRequest(r.R, r.attached, r.agent, queued.id)).catch(error => k.note("steer-refused", { error: String(error.message ?? error).slice(0, 200) }))
+      if (queued) await attachedCall(r, () => steerQueuedPromptRequest(r.R, r.attached, r.agent, queued.id)).catch(error => k.note("steer-refused", { error: String(error.message ?? error).slice(0, 200) }))
       const answered = await until(async () => (await turnsOf(r)).findIndex(turn => whole(turn).includes("HERE42")) + 1, "the mid-build answer", 20000).catch(() => 0)
       const answerS = answered ? Math.round((Date.now() - sentAt) / 1000) : null
       const woken = answered > 0 && await until(async () => {
@@ -312,7 +324,7 @@ try {
       const wake = await arm(r, kernelStarted("WT3", "sleep 300") + " If you are later woken, reply with the single word WOKEN.", isProcess)
       const waiting = wake && await waitingSeen(r, "background_command")
       const before = waiting && await statusOf(r)
-      if (waiting) await k.rpc(cancelAgentWakeRequest(r.R, r.attached, wake.id))
+      if (waiting) await attachedCall(r, () => cancelAgentWakeRequest(r.R, r.attached, wake.id))
       const after = waiting ? await becomes(r, s => idleBoth(s) && !s.waiting_on, 2000) : null
       await keep("WT-3", r)
       cell("WT-3", !!(after && after.ms !== null), { wake: brief(wake), before, after })
@@ -324,7 +336,7 @@ try {
       remember(pidOf(b))
       const waiting = b && await waitingSeen(r, "background_command")
       const before = waiting && await statusOf(r)
-      if (waiting) await k.rpc(cancelAgentWakeRequest(r.R, r.attached, a.id))
+      if (waiting) await attachedCall(r, () => cancelAgentWakeRequest(r.R, r.attached, a.id))
       const named = s => [...s.waiting_events, ...s.stop_ends].map(e => e.label)
       const onlyB = s => s.word === "waiting" && s.tree === "waiting" && named(s).length > 0 && named(s).every(label => label.includes("WT4b"))
       const after = waiting ? await becomes(r, onlyB, 5000) : null
@@ -394,7 +406,8 @@ try {
           for (const [agent, activity] of Object.entries(state.agent_activity ?? {})) {
             sweep.samples++
             const waiting_on = activity.liveness?.waiting_on
-            if (!waiting_on || state.session.prompt_states?.[agent]?.active_prompt) continue
+            // The kernel's rule: waiting is an idle agent whose liveness names a wait; a working one waits on its provider.
+            if (!waiting_on || activity.status !== "idle" || state.session.prompt_states?.[agent]?.active_prompt) continue
             if ((state.session.agent_wakes ?? []).some(w => w.agent_id === agent && live(w)) || tasks.some(t => t.agent_id === agent && t.state === "waiting")) continue
             sweep.offences++
             if (sweep.first.length < 5) sweep.first.push({ at: new Date().toISOString(), room: alias, agent, status: activity.status, waiting_on, stop_ends: activity.liveness?.stop_ends ?? [] })
