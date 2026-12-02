@@ -71,6 +71,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 run,
                 submit_epoch,
                 now,
+                before_send,
                 ..
             } => Operation::BindSubmission {
                 room,
@@ -81,6 +82,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 run,
                 submit_epoch,
                 now,
+                before_send,
             },
             _ => unreachable!(),
         };
@@ -383,8 +385,12 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             run,
             submit_epoch,
             now,
+            before_send,
         } => {
             let mut e = get_event(tx, &room, &agent, sequence)?;
+            if before_send && withdraw_retired_send(tx, &e, &prompt)? {
+                return Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?));
+            }
             if e.prompt_id.as_deref() != Some(&prompt)
                 || e.target_prompt_id != target
                 || !matches!(
@@ -691,6 +697,69 @@ fn revert_refused_wake(
         }
     }
     Ok(())
+}
+
+/// The send boundary of a prompt that carries only fires their timers' cancels retired, none of
+/// them bound to a send yet: nothing reaches the provider. The fires expire in the transaction
+/// that would have bound the send, so no turn starts for them or reads them (row 619), also when
+/// the delivery sweep already counted the waiting prompt as taken. They keep the prompt, so the
+/// dispatch ends that prompt and a repeated dispatch finds it withdrawn again. A fire already
+/// sent is not touched: its receipt settles it.
+fn withdraw_retired_send(
+    tx: &Transaction<'_>,
+    lead: &InboxEvent,
+    prompt: &str,
+) -> Result<bool, DaemonError> {
+    if lead.prompt_id.as_deref() != Some(prompt) {
+        return Ok(false);
+    }
+    let batch = prompt_events(tx, &lead.room_id, &lead.agent_id, prompt)?;
+    let unsent_retired = |e: &InboxEvent| {
+        e.is_retired_fire()
+            && e.submit_epoch.is_none()
+            && !matches!(e.state.as_str(), "handled" | "failed")
+    };
+    if !batch.iter().all(unsent_retired) {
+        return Ok(false);
+    }
+    for mut e in batch.into_iter().filter(|e| e.state != "expired") {
+        e.state = "expired".into();
+        save_event(tx, &e)?;
+        super::wakes::record_delivery(tx, &e)?;
+    }
+    revert_refused_wake(tx, lead, prompt)?;
+    Ok(true)
+}
+
+/// The rows a prompt carries, in order.
+fn prompt_events(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+    prompt: &str,
+) -> Result<Vec<InboxEvent>, DaemonError> {
+    let mut statement = tx
+        .prepare_cached(
+            "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id')=?3 ELSE 0 END ORDER BY sequence",
+        )
+        .map_err(sql)?;
+    let rows = statement
+        .query_map(params![room, agent, prompt], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql)?;
+    rows.into_iter()
+        .map(|(sequence, source, id, payload)| {
+            decode_inbox(sequence, room, agent, &source, &id, &payload)
+        })
+        .collect()
 }
 
 /// Whether a pending row may join the batch of a wake: a steer wake carries

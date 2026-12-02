@@ -487,6 +487,66 @@ impl KernelRuntimeState {
         owned: &KernelRuntimeOwnedState,
         receipt_policy: SteerReceipt,
     ) -> Result<PromptDispatchAcceptance, DaemonError> {
+        let acceptance = self
+            .send_prompt_dispatch_after_liveness(dispatch, owned, receipt_policy)
+            .await?;
+        if acceptance == PromptDispatchAcceptance::Dropped
+            && !dispatch.steering
+            && owned.prompt_withdrawn_at_send(dispatch)?
+        {
+            self.end_withdrawn_prompt(dispatch).await?;
+        }
+        Ok(acceptance)
+    }
+
+    /// The send boundary withdrew this prompt (`bind_agent_event_submission`): its timers'
+    /// cancels retired every fire it carried before anything reached the provider. The prompt
+    /// ends here, never sent: the task its admission opened is withdrawn, the prompt ends
+    /// cancelled and the agent's queue moves on.
+    async fn end_withdrawn_prompt(
+        &self,
+        dispatch: &crate::app::KernelPromptDispatch,
+    ) -> Result<(), DaemonError> {
+        let (room, agent) = (&dispatch.session_id, &dispatch.agent_id);
+        let owned = &self.owned;
+        let session = owned.session_store.get_session(room)?;
+        let active = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .is_some_and(|prompt| prompt.id() == dispatch.prompt_id);
+        if !active {
+            return Ok(());
+        }
+        if owned
+            .durable_state_store
+            .agent_task(&dispatch.prompt_id)?
+            .is_some()
+        {
+            owned.withdraw_agent_task(&dispatch.prompt_id)?;
+        }
+        let Some(prompt) = owned.prompt_state_owner.begin_cancelling_prompt_if_matches(
+            &session,
+            agent,
+            Some(&dispatch.prompt_id),
+        ) else {
+            return Ok(());
+        };
+        let (active_prompt, queued_prompts) = owned.prompt_state_owner.state_parts(&session, agent);
+        owned.mirror_prompt_owner_agent_state(room, agent, active_prompt, queued_prompts)?;
+        let cancellation = self
+            .finalize_cancelled_prompt(room, agent, prompt.id(), Some(&dispatch.provider_run_id))
+            .await?;
+        self.start_queue_head_after_cancellation(room, agent, cancellation)
+            .await;
+        Ok(())
+    }
+
+    async fn send_prompt_dispatch_after_liveness(
+        &self,
+        dispatch: &crate::app::KernelPromptDispatch,
+        owned: &KernelRuntimeOwnedState,
+        receipt_policy: SteerReceipt,
+    ) -> Result<PromptDispatchAcceptance, DaemonError> {
         // A fresh run whose provider dies before it takes the prompt is replaced a bounded
         // number of times; then the dispatch goes to that run and fails there, once.
         const MAX_REROUTES: usize = 3;
@@ -736,6 +796,9 @@ impl KernelRuntimeState {
                 else {
                     return Ok(PromptDispatchAcceptance::Dropped);
                 };
+                if !owned.bind_agent_event_submission(dispatch)? {
+                    return Ok(PromptDispatchAcceptance::Dropped);
+                }
                 owned.note_prompt_started(&dispatch.provider_run_id);
                 owned.mark_active_prompt_delivery(
                     &dispatch.session_id,
@@ -747,7 +810,6 @@ impl KernelRuntimeState {
                 )?;
                 owned.consume_failed_requests(&dispatch.agent_id, &dispatch.prompt_id);
             }
-            owned.bind_agent_event_submission(dispatch)?;
             return Ok(PromptDispatchAcceptance::Submitted);
         }
         if uses_claude_native_bridge {
@@ -825,7 +887,9 @@ impl KernelRuntimeState {
                         let (protected_dispatch, protected_handoff) = owned
                             .protect_native_dispatch(&native_dispatch, context_handoff.clone())?;
                         context_handoff = protected_handoff;
-                        owned.bind_agent_event_submission(dispatch)?;
+                        if !owned.bind_agent_event_submission(dispatch)? {
+                            return Ok(None);
+                        }
                         app.process_claude_native_prompt_dispatch_attempt_for_runtime(
                             &dispatch.session_id,
                             &dispatch.provider_run_id,
@@ -843,7 +907,8 @@ impl KernelRuntimeState {
                     .await?;
                 drop(room_guard);
                 let Some(attempt) = attempt else {
-                    // Cancellation owns the prompt now. Release the run lane
+                    // Cancellation owns the prompt now, or the send boundary withdrew it.
+                    // Release the run lane
                     // so its abort can clear a still-unacknowledged composer.
                     return Ok(PromptDispatchAcceptance::Dropped);
                 };
@@ -950,7 +1015,9 @@ impl KernelRuntimeState {
             if !owned_for_write.ensure_prompt_dispatch_matches_active_prompt(&dispatch_for_write)? {
                 return Ok(PromptDispatchAcceptance::Dropped);
             }
-            owned_for_write.bind_agent_event_submission(&dispatch_for_write)?;
+            if !owned_for_write.bind_agent_event_submission(&dispatch_for_write)? {
+                return Ok(PromptDispatchAcceptance::Dropped);
+            }
             writer
                 .write_input(&provider_pty_input)
                 .map(|()| PromptDispatchAcceptance::Submitted)

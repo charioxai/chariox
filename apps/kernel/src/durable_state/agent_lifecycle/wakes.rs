@@ -469,7 +469,7 @@ fn handle_cancel_receipt(tx: &Transaction<'_>, wake: &AgentWake) -> Result<(), D
 /// the cancel. The decision is on the fire itself, not on the wake row that history retention
 /// may drop before the fire's receipt arrives.
 pub(super) fn requeued_state(e: &InboxEvent) -> &'static str {
-    if e.kind == "timer_fired" && e.payload[TIMER_CANCELLED] == true {
+    if e.is_retired_fire() {
         "expired"
     } else {
         "pending"
@@ -477,7 +477,7 @@ pub(super) fn requeued_state(e: &InboxEvent) -> &'static str {
 }
 
 /// Marks a fire whose timer was cancelled after the fire was admitted to a turn.
-const TIMER_CANCELLED: &str = "timer_cancelled";
+pub(super) const TIMER_CANCELLED: &str = "timer_cancelled";
 
 /// A cancelled timer retires its fires the agent has not read: none of them starts a turn after
 /// the cancel. A queued fire expires now; one already admitted to a turn keeps its attempt and

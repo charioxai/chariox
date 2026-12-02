@@ -239,6 +239,11 @@ impl InboxEvent {
             None => format!("agent-event-{}-{}", self.agent_id, self.sequence),
         }
     }
+    /// A fire its timer's cancel retired after the fire was admitted to a turn: it starts no
+    /// turn and no turn reads it (row 619).
+    pub(crate) fn is_retired_fire(&self) -> bool {
+        self.kind == "timer_fired" && self.payload[super::wakes::TIMER_CANCELLED] == true
+    }
     /// The outcome of a source the recipient waited on: the receipt of a source or a child's `child_finished`.
     pub(crate) fn is_source_outcome(&self) -> bool {
         matches!(
@@ -659,6 +664,10 @@ pub(crate) enum Operation {
         run: String,
         submit_epoch: u64,
         now: u64,
+        /// The bind comes before any provider I/O (the local send boundary), so a prompt its
+        /// timers' cancels emptied is withdrawn here. A leased worker's receipt binds an attempt
+        /// the worker already sent.
+        before_send: bool,
     },
     Receipt {
         room: String,

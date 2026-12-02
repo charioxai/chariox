@@ -968,6 +968,7 @@ impl KernelRuntimeState {
                             run,
                         ),
                         submit_epoch: 0,
+                        before_send: false,
                         now: crate::session::unix_epoch_ms(),
                     })?;
             }
@@ -1304,31 +1305,56 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
-    /// Bind only after dispatch admission and immediately before provider I/O.
+    /// Bind only after dispatch admission and immediately before provider I/O. Returns whether
+    /// the dispatch may send: not when the bind withdrew a prompt that carries only fires their
+    /// timers' cancels retired (row 619); the caller then sends nothing and the dispatch ends the
+    /// prompt (`end_withdrawn_prompt`).
     pub(super) fn bind_agent_event_submission(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<bool, DaemonError> {
         let Some(event) = self.durable_state_store.agent_event_for_prompt(
             &dispatch.session_id,
             &dispatch.agent_id,
             &dispatch.prompt_id,
         )?
         else {
-            return Ok(());
+            return Ok(true);
         };
-        self.durable_state_store
-            .agent_lifecycle(Operation::BindSubmission {
-                room: dispatch.session_id.clone(),
-                agent: dispatch.agent_id.clone(),
-                sequence: event.sequence,
-                prompt: dispatch.prompt_id.clone(),
-                target: dispatch.target_active_prompt_id.clone(),
-                run: dispatch.provider_run_id.clone(),
-                submit_epoch: self.provider_store.structured_submit_epoch(),
-                now: crate::session::unix_epoch_ms(),
-            })?;
-        Ok(())
+        let Outcome::Event(bound) =
+            self.durable_state_store
+                .agent_lifecycle(Operation::BindSubmission {
+                    room: dispatch.session_id.clone(),
+                    agent: dispatch.agent_id.clone(),
+                    sequence: event.sequence,
+                    prompt: dispatch.prompt_id.clone(),
+                    target: dispatch.target_active_prompt_id.clone(),
+                    run: dispatch.provider_run_id.clone(),
+                    submit_epoch: self.provider_store.structured_submit_epoch(),
+                    before_send: true,
+                    now: crate::session::unix_epoch_ms(),
+                })?
+        else {
+            unreachable!()
+        };
+        Ok(bound.state != "expired")
+    }
+
+    /// Whether the send boundary withdrew this prompt: every row it carries is a fire its
+    /// timer's cancel retired before anything was sent.
+    pub(super) fn prompt_withdrawn_at_send(
+        &self,
+        dispatch: &crate::app::KernelPromptDispatch,
+    ) -> Result<bool, DaemonError> {
+        let batch = self.durable_state_store.agent_events_for_prompt(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+        )?;
+        Ok(!batch.is_empty()
+            && batch
+                .iter()
+                .all(|e| e.state == "expired" && e.is_retired_fire()))
     }
 }
 #[cfg(test)]

@@ -324,3 +324,133 @@ async fn a_busy_refusal_after_the_person_cancels_retires_the_admitted_fire() {
 async fn an_unread_steer_after_the_person_cancels_retires_the_fire() {
     admitted_fire_then_cancel_starts_no_turn("recurring-cancel-unread-steer", true).await;
 }
+
+/// Review of #1889 (round 4): a fire admitted for a turn whose dispatch waits for the provider
+/// lane, and the person cancels the schedule before that dispatch reaches the provider. Before
+/// the lane opens, `meanwhile` happens. Once it opens nothing is sent: the fire is retired, no
+/// turn starts or reads it, and the agent is left idle.
+async fn a_fire_cancelled_before_its_send_starts_no_turn(label: &str, meanwhile: Meanwhile) {
+    let team = team_with(label, None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_end_turn(&team, now, &[]).await;
+    let lanes = &team.runtime.provider_runtime_lanes;
+    let held = lanes.acquire(&team.child_run).await;
+    let waiting = lanes.notify_on_next_acquire_for_tests(&team.child_run);
+    store
+        .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
+        .unwrap();
+    Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the fire's dispatch waits for the provider lane");
+    let fire = store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.source_id == wake.id)
+        .expect("the fire was admitted");
+    assert_eq!(
+        (fire.state.as_str(), fire.submit_epoch),
+        ("submitting", None),
+        "admitted, not yet sent: {fire:?}"
+    );
+    let owner = team.task.owner_user_id.clone();
+    store
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake.id.clone(),
+            room: team.room.clone(),
+            owner,
+        })
+        .unwrap();
+    match meanwhile {
+        Meanwhile::Nothing => {}
+        Meanwhile::Restart => {
+            team.runtime.recover_durable_runtime_after_restart().await;
+        }
+        // The delivery window ends while the dispatch still waits: the sweep finds the
+        // prompt active and records that the turn took the fire.
+        Meanwhile::DeliveryWindowEnds => team
+            .runtime
+            .settle_interrupted_deliveries(
+                crate::session::unix_epoch_ms()
+                    + crate::durable_state::agent_lifecycle::DELIVERY_TIMEOUT_MS
+                    + 1,
+            )
+            .unwrap(),
+    }
+    drop(held);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    let after = store
+        .agent_inbox_event(fire.sequence)
+        .unwrap()
+        .expect("the fire stays recorded")
+        .0;
+    assert_eq!(
+        (after.state.as_str(), after.submit_epoch),
+        ("expired", None),
+        "the cancelled fire was never sent: {:?}",
+        inbox_summary(&team)
+    );
+    let started: Vec<_> = store
+        .agent_tasks(Some(&team.room), Some(&team.child))
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.task_id != team.task.task_id)
+        .map(|t| (t.task_id, t.state))
+        .collect();
+    assert!(
+        started.is_empty(),
+        "the cancelled fire starts no turn: {started:?}; events {:?}",
+        inbox_summary(&team)
+    );
+    let session = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    let active = team
+        .runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, &team.child)
+        .map(|p| (p.id().to_string(), p.status()));
+    assert_eq!(active, None, "the agent is left idle");
+}
+
+enum Meanwhile {
+    Nothing,
+    Restart,
+    DeliveryWindowEnds,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fire_the_person_cancels_while_it_waits_for_the_provider_is_never_sent() {
+    a_fire_cancelled_before_its_send_starts_no_turn(
+        "recurring-cancel-before-send",
+        Meanwhile::Nothing,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fire_cancelled_before_its_send_is_never_sent_after_a_restart() {
+    a_fire_cancelled_before_its_send_starts_no_turn(
+        "recurring-cancel-before-send-restart",
+        Meanwhile::Restart,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_fire_the_delivery_sweep_counts_as_taken_is_never_sent() {
+    a_fire_cancelled_before_its_send_starts_no_turn(
+        "recurring-cancel-before-send-sweep",
+        Meanwhile::DeliveryWindowEnds,
+    )
+    .await;
+}

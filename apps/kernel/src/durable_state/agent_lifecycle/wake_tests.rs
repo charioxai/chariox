@@ -1190,6 +1190,7 @@ fn recurring_timer_ack_only_passes_keep_running_after_six_wakes() {
             target: None,
             run: "run".into(),
             submit_epoch: 1,
+            before_send: true,
             now: now + 3,
         });
         f.apply(Operation::Receipt {
