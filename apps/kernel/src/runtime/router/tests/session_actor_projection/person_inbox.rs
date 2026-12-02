@@ -401,7 +401,7 @@ async fn a_machine_event_from_the_connected_service_is_one_card_that_stays_one_a
         kernel_id: None,
         machine_id: None,
         available_actions: vec![],
-        reason: Some(MachineEventReason::CopyFailed),
+        reason: Some(MachineEventReason::CopyFailed.code().to_owned()),
         class_id: None,
         region: None,
         created_at: None,

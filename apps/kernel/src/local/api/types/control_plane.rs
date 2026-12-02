@@ -342,11 +342,11 @@ pub struct ControlPlaneMachineRow {
     pub kernel_id: Option<String>,
     pub machine_id: Option<String>,
     pub available_actions: Vec<String>,
-    /// Why the service stopped or failed this machine without the owner asking. Absent for a
-    /// machine the owner stopped. The service sends a code, never text; the kernel writes the
-    /// sentence the person reads.
+    /// Opaque status reason supplied by the connected service; absent for an owner-requested stop.
+    /// The service sends a code, never text; the kernel words the codes it knows
+    /// (`MachineEventReason`) for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<MachineEventReason>,
+    pub reason: Option<String>,
     /// The machine's class and region, when the service lists them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_id: Option<String>,
@@ -360,9 +360,9 @@ pub struct ControlPlaneMachineRow {
     pub hard_stop_at: Option<String>,
 }
 
-/// The closed set of machine events the connected service reports to the owner's kernels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The machine events the kernel words for the owner's Inbox. Other reason codes the service
+/// sends raise no card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachineEventReason {
     /// A managed copy of the owner's context to the machine failed.
     CopyFailed,
@@ -370,6 +370,25 @@ pub enum MachineEventReason {
     HardStop,
     /// The rental, or the machine's first start, failed.
     RentalFailed,
+}
+
+impl MachineEventReason {
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "copy_failed" => Some(Self::CopyFailed),
+            "hard_stop" => Some(Self::HardStop),
+            "rental_failed" => Some(Self::RentalFailed),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::CopyFailed => "copy_failed",
+            Self::HardStop => "hard_stop",
+            Self::RentalFailed => "rental_failed",
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

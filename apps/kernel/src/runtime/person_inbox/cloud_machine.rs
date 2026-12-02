@@ -26,11 +26,7 @@ pub(crate) struct CloudMachinePlan {
 /// One card per machine, reason and moment the machine entered that state: a restart finds the
 /// card it raised before, a new failure of the same machine is a new card.
 fn card_id(row: &ControlPlaneMachineRow, reason: MachineEventReason, since_ms: u64) -> String {
-    let code = match reason {
-        MachineEventReason::CopyFailed => "copy_failed",
-        MachineEventReason::HardStop => "hard_stop",
-        MachineEventReason::RentalFailed => "rental_failed",
-    };
+    let code = reason.code();
     format!(
         "{CLOUD_MACHINE_NOTICE_PREFIX}{}:{code}:{since_ms}",
         row.allocation_ref
@@ -75,7 +71,10 @@ fn standing(
     now_ms: u64,
 ) -> impl Iterator<Item = (&ControlPlaneMachineRow, MachineEventReason, u64)> {
     machines.iter().filter_map(move |row| {
-        let reason = row.reason?;
+        let reason = row
+            .reason
+            .as_deref()
+            .and_then(MachineEventReason::from_code)?;
         let since = since_ms(row)?;
         (now_ms.saturating_sub(since) <= RETENTION_MS).then_some((row, reason, since))
     })
@@ -182,7 +181,7 @@ mod tests {
             kernel_id: None,
             machine_id: None,
             available_actions: vec![],
-            reason,
+            reason: reason.map(|reason| reason.code().to_owned()),
             class_id: None,
             region: None,
             created_at: None,
