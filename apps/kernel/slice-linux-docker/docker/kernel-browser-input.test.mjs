@@ -558,9 +558,15 @@ test('BrowserBack/BrowserForward reuse cached history without focus emulation or
   assert.equal(browser.navigationHistoryByTarget.has(tab.target_id), false, 'cache entry is consumed on navigation');
 });
 
-test('BrowserBack returns target history_url on cross-document navigation and omits it on same-document hash navigation', async () => {
+test('BrowserBack returns target history_url only for known cross-document entries and omits pushState/hash/unknown entries', async () => {
   const { browser } = fixture();
   const wikiTab = { ...tab, url: 'https://en.wikipedia.org/wiki/Web_browser' };
+  // Record entry 10 as a prior different document and entry 15 as a same-document pushState path.
+  browser.historyEntryDocumentsByTarget = new Map([[wikiTab.target_id, new Map([
+    [10, 'doc-prev-mdn'],
+    [15, wikiTab.document_id],
+    [20, wikiTab.document_id],
+  ])]]);
   browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
     documentId: wikiTab.document_id,
     revision: 0,
@@ -574,23 +580,40 @@ test('BrowserBack returns target history_url on cross-document navigation and om
   const backRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserBack' });
   assert.deepEqual(backRes, { history_url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript' });
 
+  // Same-document pushState between two different paths must NOT emit history_url.
   browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
     documentId: wikiTab.document_id,
     revision: 1,
     currentIndex: 1,
     entries: [
-      { id: 10, url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript' },
+      { id: 15, url: 'https://en.wikipedia.org/wiki/Step_one_pushstate' },
       { id: 20, url: 'https://en.wikipedia.org/wiki/Web_browser' },
       { id: 30, url: 'https://en.wikipedia.org/wiki/Web_browser#History' },
+      { id: 40, url: 'https://en.wikipedia.org/wiki/Unknown_unobserved_entry' },
     ],
   }]]);
-  const hashRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserForward' });
-  assert.equal(hashRes, undefined, 'same-document hash traversal must not emit history_url');
+  const pushStateRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserBack' });
+  assert.equal(pushStateRes, undefined, 'same-document pushState traversal between different paths must not emit history_url');
+
+  // Unknown document identity for destination entry must NOT emit history_url.
+  browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
+    documentId: wikiTab.document_id,
+    revision: 2,
+    currentIndex: 2,
+    entries: [
+      { id: 15, url: 'https://en.wikipedia.org/wiki/Step_one_pushstate' },
+      { id: 20, url: 'https://en.wikipedia.org/wiki/Web_browser' },
+      { id: 30, url: 'https://en.wikipedia.org/wiki/Web_browser#History' },
+      { id: 40, url: 'https://en.wikipedia.org/wiki/Unknown_unobserved_entry' },
+    ],
+  }]]);
+  const unknownRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserForward' });
+  assert.equal(unknownRes, undefined, 'unknown destination document identity must suppress speculative history_url');
 });
 
 test('cross-document BrowserForward propagates CDP failure and retries stale cached entry with live URL', async () => {
   const wikiTab = { ...tab, url: 'https://en.wikipedia.org/wiki/Web_browser' };
-  // 1. Stale cached entryId rejected -> retries once live and returns the live entry's URL.
+  // 1. Stale cached entryId rejected -> retries once live and returns the live entry's URL when document is known cross-document.
   const r = fixture();
   const { connection: rConn } = await r.browser.resolvePageTarget();
   const rSend = rConn.send;
@@ -606,6 +629,7 @@ test('cross-document BrowserForward propagates CDP failure and retries stale cac
     }
     return rSend(method, params);
   };
+  r.browser.historyEntryDocumentsByTarget = new Map([[wikiTab.target_id, new Map([[10, wikiTab.document_id], [99, 'doc-updated-dest']])]]);
   r.browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
     documentId: wikiTab.document_id,
     revision: 0,

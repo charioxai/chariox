@@ -534,7 +534,7 @@ export class BrowserCdpClient {
       && (connection === undefined || connection.isOpen());
   }
 
-  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null, runObserverImmediately = true) {
+  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null) {
     let layoutOp = null;
     if (initialLayout && targetId && this.canonical && !this.applyCanonicalDisplay) {
       this.layoutByTarget.set(targetId, { width: initialLayout.width, height: initialLayout.height });
@@ -546,7 +546,7 @@ export class BrowserCdpClient {
         }, () => {});
       }
     }
-    const results = await Promise.allSettled([
+    const setupCalls = [
       ...(this.focusWorldSource ? [connection.send("Page.addScriptToEvaluateOnNewDocument", {
         source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: runObserverImmediately,
       }, sessionId)] : []),
@@ -569,9 +569,25 @@ export class BrowserCdpClient {
       this.frameSessions.start(connection, sessionId),
       ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
       this.pageFonts.install(connection, sessionId),
-    ]);
+    ];
+    // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
+    // so a busy renderer never stalls createTab while normal opens acquire the lease before navigation swaps.
+    if (preholdFocus && this.inputCapture) {
+      const held = this.inputCapture.hold(connection, sessionId, { knownVisible: true });
+      held.catch(() => {});
+      preholdFocus.promise = held;
+    }
+    // CDP commands on a single session execute in FIFO order: pipelining Page.navigate right after
+    // viewport, scrollbar, observer, and focus-emulation setup starts the network fetch without waiting an extra RTT.
+    if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
+      connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+    }
+    const results = await Promise.allSettled(setupCalls);
     const failed = results.find((result) => result.status === "rejected");
-    if (failed) throw failed.reason;
+    if (failed) {
+      void preholdFocus?.promise?.then(release => release?.().catch(() => {}), () => {});
+      throw failed.reason;
+    }
   }
 
   async configureWriterTargetSession(connection, sessionId) {
@@ -696,6 +712,7 @@ export class BrowserCdpClient {
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
     this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    this.historyEntryDocumentsByTarget?.delete(targetId);
     this.focusWorldsByTarget.delete(targetId);
     this.snapshotStateByTarget.delete(targetId);
     this.pagePermissions?.dropTarget(targetId);
@@ -1622,8 +1639,8 @@ export class BrowserCdpClient {
     };
   }
 
-  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null, runObserverImmediately = true } = {}) {
-    return this.ensureTargetSessionFor(connection, targetId, (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, seedFrame, initialLayout, runObserverImmediately));
+  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null } = {}) {
+    return this.ensureTargetSessionFor(connection, targetId, (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, seedFrame, initialLayout, runObserverImmediately, navigateUrl, preholdFocus));
   }
 
   // MP-08/MP-10/MP-11: short-lived workers can exit after Target.getTargets.

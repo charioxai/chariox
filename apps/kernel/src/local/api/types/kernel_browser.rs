@@ -479,7 +479,7 @@ fn deserialize_key_modifiers<'de, D: serde::Deserializer<'de>>(
     Ok(value)
 }
 
-/// Protocol 1024: optional inline `mirror_subscribe` payload carried on `KernelBrowserCommand::Open`.
+/// Protocol 1025: optional inline `mirror_subscribe` payload carried on `KernelBrowserCommand::Open`.
 /// Never carries `audience` or `observed_by`; the kernel stamps both identically to `MirrorSubscribe`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

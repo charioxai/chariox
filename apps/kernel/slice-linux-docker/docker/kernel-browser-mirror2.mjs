@@ -454,8 +454,27 @@ export class Mirror2 {
   }
   /** BROWSER-UX-05: the first (reset) packet is built at registration, overlapping the viewer's round trip
    * for its first credit; that credit takes the packet in flight instead of starting one. */
-  begin(stream, scope, generation, { known_sheets, known_fonts } = {}) {
-    const early = this.next(stream, { subscription_id: stream.id, generation, after_sequence: 0, wait_ms: 0, ...(known_sheets !== undefined ? { known_sheets } : {}), ...(known_fonts !== undefined ? { known_fonts } : {}) }, scope);
+  begin(stream, scope, generation, { known_sheets, known_fonts, await_navigation = false } = {}) {
+    const firstCredit = () => this.next(stream, { subscription_id: stream.id, generation, after_sequence: 0, wait_ms: 0, _early: true, ...(known_sheets !== undefined ? { known_sheets } : {}), ...(known_fonts !== undefined ? { known_fonts } : {}) }, scope);
+    let early;
+    if (await_navigation && stream.initialDocument) {
+      early = (async () => {
+        const tab = this.host.tabs?.get(stream.tab_id);
+        const frameEntry = tab ? (this.host.browser?.pageFramesByTarget?.get(tab.target_id) ?? this.host.browser?.suspendedPageFrames?.get?.(tab.target_id)) : null;
+        if (tab && (!frameEntry?.frame?.url || frameEntry.frame.url === 'about:blank') && typeof this.host.browser?.whenDocumentMoves === 'function') {
+          const watch = this.host.browser.whenDocumentMoves(tab.target_id, stream.initialDocument);
+          let timer;
+          try { await Promise.race([watch.promise, new Promise(resolve => { timer = setTimeout(resolve, 250); })]); }
+          finally { clearTimeout(timer); watch.cancel(); }
+          const liveDoc = this.host.browser?.documentIdsByTarget?.get(tab.target_id);
+          if (typeof liveDoc === 'string' && liveDoc) stream.initialDocument = liveDoc;
+        }
+        if (!this.service.streams.has(stream.id) || this.host.generation !== generation) return null;
+        return firstCredit();
+      })();
+    } else {
+      early = firstCredit();
+    }
     stream.early = early; stream.earlyPolicy = this.host.protection; stream.earlyLayout = this.layoutKey(stream.tab_id);
     early.catch(() => { if (stream.early === early) stream.early = null; });
   }
@@ -488,7 +507,7 @@ export class Mirror2 {
     if (lost) return lost;
     // MP-11: a packet built before a protection change never reaches the viewer.
     if (stream.early && (stream.earlyPolicy !== this.host.protection || stream.earlyLayout !== this.layoutKey(stream.tab_id))) stream.early = null;
-    if (stream.early && command.after_sequence === 0 && command.resend === undefined) {
+    if (!command._early && stream.early && command.after_sequence === 0 && command.resend === undefined) {
       const run = stream.early; stream.early = null;
       if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); }
       return run;

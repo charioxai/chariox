@@ -1,12 +1,14 @@
 // MP-08/MP-10/MP-11: one worker, eight repair chains and a <=3 video queue.
 const inWorker=typeof WorkerGlobalScope!=='undefined'&&globalThis instanceof WorkerGlobalScope;
 if(inWorker){
- const channels=new Map();let writer=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null;
+ const channels=new Map();let writer=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
+ const recentWrites=[];
  const now=()=>globalThis.performance?performance.timeOrigin+performance.now():Date.now();
+ const mono=()=>globalThis.performance?performance.now():Date.now();
  const retire=channel=>{const state=channels.get(channel);channels.delete(channel);if(state?.decoder?.state!=='closed')state?.decoder?.close();return state;};
  const fail=channel=>{const state=retire(channel);for(const job of state?.pending?.values()??[])self.postMessage({id:job.id,error:'MD-DISPLAY: worker decode failed'});};
  self.onmessage=({data})=>{
-  if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;writer=data.writable.getWriter();return;}
+  if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;writer=data.writable.getWriter();return;}
   if(data.op==='last'){const f=lastSinkFrame?lastSinkFrame.clone():null;if(f)self.postMessage({id:data.id,frame:f},[f]);else self.postMessage({id:data.id,frame:null});return;}
   if(data.op==='write'){const f=data.frame;if(writer&&f){writing=writing.then(async()=>{try{await writer.ready;await writer.write(f);}catch{}finally{f.close();}});}else f?.close();return;}
   const {id,codec,key,sequence,width,height,bytes}=data,channel=data.channel??0;
@@ -34,8 +36,19 @@ if(inWorker){
       try{
        if(job.sink&&writer){
         if(job.noReturn){
+         // Prevent TCP-coalesced frames during sustained 60fps motion from overwriting each other
+         // inside MediaStreamTrackGenerator before the compositor's 16.67ms vsync samples them.
+         const at=mono();
+         const sustained=recentWrites.length>=6&&at-recentWrites[0]<150;
+         const gap=at-lastWriteAt;
+         if(sustained&&current.pending.size<=2&&gap<11){
+          const wait=Math.min(11-gap,9);
+          if(wait>=1)await new Promise(resolve=>setTimeout(resolve,wait));
+          if(channels.get(channel)!==current)return;
+         }
          lastSinkFrame?.close();lastSinkFrame=frame.clone();
          await writer.ready;await writer.write(frame);writtenAt=now();
+         lastWriteAt=mono();recentWrites.push(lastWriteAt);if(recentWrites.length>6)recentWrites.shift();
          if(channels.get(channel)!==current)return;
          current.pending.delete(timestamp);
          self.postMessage({id:job.id,frame:null,decodedAt,writtenAt,timestamp});

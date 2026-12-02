@@ -62,9 +62,9 @@ export class BrowserInputCapture {
 
   // MD-DISPLAY-02: keep a hidden RenderWidget alive while a display is attached.
   // Physical visibility remains observational; this never activates an OS tab.
-  async hold(connection, sessionId) {
+  async hold(connection, sessionId, { knownVisible = false } = {}) {
     let lease=this.displayLeases.get(sessionId);
-    if(lease?.closing){await lease.closed;return this.hold(connection,sessionId)}
+    if(lease?.closing){await lease.closed;return this.hold(connection,sessionId,{knownVisible})}
     if(!lease){
       const ready=Promise.withResolvers(),release=Promise.withResolvers();
       lease={refs:0,active:0,isReady:false,ready:ready.promise,release:release.resolve,closing:false,waiters:[]};
@@ -73,7 +73,7 @@ export class BrowserInputCapture {
       lease.closed=this.runTransient(connection,sessionId,async()=>{
         lease.isReady=true;ready.resolve();await release.promise;
         if(lease.active)await new Promise(resolve=>lease.waiters.push(resolve));
-      }, true).then(settle,error=>{settle();ready.reject(error);throw error});
+      }, true, knownVisible).then(settle,error=>{settle();ready.reject(error);throw error});
       lease.closed.catch(()=>{});
     }
     lease.refs++;await lease.ready;let released=false;
@@ -104,7 +104,7 @@ export class BrowserInputCapture {
   }
   async runTransient(connection, sessionId, operation, keepAlive = false, knownVisible = false) {
     if (knownVisible && !keepAlive && !this.visibilityBySession.has(sessionId)) return operation();
-    const visible = await this.visibility(connection, sessionId, keepAlive);
+    const visible = knownVisible && !this.visibilityBySession.has(sessionId) ? true : await this.visibility(connection, sessionId, keepAlive);
     // A display can outlive physical foreground visibility. Acquire its
     // renderer wake-up at hold time, before any later background transition.
     if (visible && !keepAlive) return operation();

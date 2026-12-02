@@ -900,14 +900,14 @@ export class KernelBrowserHost {
     }
     return { cachedNative, initialLayout };
   }
-  async open(url, tabId = `host-tab-${randomUUID()}`, { signal, downloadSession, background = false } = {}) {
+  async open(url, tabId = `host-tab-${randomUUID()}`, { signal, downloadSession, background = false, preholdFocus = null, deferSession = false } = {}) {
     // A background Tab leaves the shown Tab, and the native claim on it, as they are.
     // Foreground open detaches any parked compositor asynchronously (tracked in displayTeardowns) so open() returns without stalling on teardown.
     if (!background) {
       void this.closeCompositors(undefined, { detachOnly: true });
       this.foreground.reset();
     }
-    await this.createTab(url, tabId, { signal, downloadSession, background });
+    const created = await this.createTab(url, tabId, { signal, downloadSession, background, preholdFocus, deferSession });
     const tab = this.tabs.get(tabId);
     // Only after an admitted foreground open succeeds—and never while App recovery or rebinding is pending—
     // supersede stale human-input pendingActive so open() can take the fast path.
@@ -915,20 +915,21 @@ export class KernelBrowserHost {
       this.pendingActive = null;
     }
     const frame = tab && this.browser?.currentPageFrame?.(tab.target_id);
-    if (tab && frame?.frame?.loaderId && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
-      tab.document_id = frame.frame.loaderId;
+    const committedDoc = frame?.frame?.loaderId ?? (tab && this.browser?.committedPageDocument?.(tab.target_id)?.document_id);
+    if (tab && (committedDoc || created?.deferredSession) && !this.pendingActive && !this.restoring && !this.webBotAuthRestoreUrls.has(tabId)) {
+      if (committedDoc) tab.document_id = committedDoc;
       if (!background) this.activeTarget = tab.target_id;
       const activeId = [...this.tabs.values()].find(t => t.target_id === this.activeTarget)?.tab_id ?? null;
       this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
       const state = this.tabState();
-      if (!background) this.mirror?.v2?.prewarmOpen?.(tab);
+      if (!background && navigationUrl(url) === "about:blank") this.mirror?.v2?.prewarmOpen?.(tab);
       void this.save().catch(() => {});
-      return { ...state, tab_id: tabId };
+      return { ...state, tab_id: tabId, ...(created?.deferredSession ? { deferredSession: true } : {}) };
     }
     const state = await this.reconcile();
     return { ...state, tab_id: tabId };
   }
-  async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, webBotAuthProjectId } = {}) {
+  async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false } = {}) {
     requireBrowserMemory();
     if (this.tabs.size >= TAB_LIMIT) await this.reconcile();
     if (this.tabs.size >= TAB_LIMIT) throw new Error("MD-2: host tab limit reached");
@@ -950,7 +951,34 @@ export class KernelBrowserHost {
       const nativeVp = !initialLayout && this.windowLayout && !this.restoring && this.chromium.desktop
         ? (cachedNative ? Promise.resolve(cachedNative) : Promise.resolve(browser.nativeViewport?.(targetId)).catch(() => null))
         : null;
-      const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: !this.restoring, initialLayout, runObserverImmediately: targetUrl === "about:blank" });
+      const needsDeferredLayout = Boolean(!initialLayout && this.windowLayout && !this.restoring);
+      const canPipelineNavigate = typeof browser.configurePageTargetSession === "function" && targetUrl !== "about:blank" && !deferredRestore && !needsDeferredLayout && browser.webBotAuth?.byTab.has(tabId) !== true;
+      const sessionPromise = browser.ensureTargetSession(connection, targetId, {
+        seedFrame: !this.restoring,
+        initialLayout,
+        runObserverImmediately: targetUrl === "about:blank",
+        ...(canPipelineNavigate ? { navigateUrl: targetUrl } : {}),
+        ...(preholdFocus ? { preholdFocus } : {}),
+      });
+      // For viewer foreground opens to a remote URL, overlap Target.attachToTarget + cold-renderer
+      // setup + Page.navigate with the viewer's open-reply/mirror_subscribe round trip. Every
+      // subsequent operation on this target joins the same targetSessionAttempts promise.
+      if (deferSession && !background && !this.restoring && canPipelineNavigate) {
+        if (initialLayout) {
+          const before = this.pageSize(tabId);
+          this.layouts.set(tabId, { ...initialLayout, subscriptionId: 'resize' });
+          this.noteLayout(tabId, before);
+        }
+        sessionPromise.then(() => {
+          const current = this.tabs.get(tabId);
+          const doc = browser.documentIdsByTarget?.get(targetId);
+          if (current && current.target_id === targetId && !current.document_id && typeof doc === "string" && doc) {
+            current.document_id = doc;
+          }
+        }, () => {});
+        return { deferredSession: true };
+      }
+      const sessionId = await sessionPromise;
       let layoutDone = null;
       if (initialLayout && browser.viewportByTarget?.has?.(targetId)) {
         const before = this.pageSize(tabId);
@@ -959,14 +987,14 @@ export class KernelBrowserHost {
       } else if (this.windowLayout && !this.restoring) {
         layoutDone = this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout, nativeVp).catch(() => {});
       }
-      const frameDone = !this.restoring && !browser.currentPageFrame?.(targetId) && browser.seedPageFrame
+      const frameDone = !this.restoring && !browser.currentPageFrame?.(targetId) && !browser.committedPageDocument?.(targetId) && browser.seedPageFrame
         ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})
         : null;
       if (layoutDone || frameDone) await Promise.all([layoutDone, frameDone]);
       if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       // Open answers once the Tab exists, as it did when Chrome created the target at its URL: a slow or failing load
       // shows in the Tab's state, never as a failed open.
-      if (targetUrl !== "about:blank") connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
+      if (targetUrl !== "about:blank" && !canPipelineNavigate) connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
     } catch (error) {
       this.tabs.delete(tabId);
       if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
@@ -1284,37 +1312,65 @@ export class KernelBrowserHost {
     if (agentRequest && ["open", "navigate"].includes(command.op) && extensionManagementUrl(command.url)) throw new Error(EXTENSIONS_REFUSED);
     // Only the person changes the visible Tab: an agent's new Tab opens behind it.
     if (command.op === "open") {
-      let opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background: Boolean(agentRequest) });
-      if (!this.chromeWindows?.bound?.tabbed?.isCurrent?.()) {
-        const hasChromeDisplay = [...this.displays.values()].some(d => ['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(d.regionTarget?.kind));
-        if (hasChromeDisplay) await this.rebindWindows();
-        else void this.rebindWindows().catch(() => {});
-      }
-      const tab = this.tabs.get(opened.tab_id);
-      if (agentRequest && tab) await this.holdBackground(tab).catch(() => {});
+      const wantInlineMirror = !agentRequest && command.mirror_subscribe && typeof command.mirror_subscribe === "object" && featureOn("CHARIOX_KERNEL_BROWSER_MIRROR");
+      const deferSession = Boolean(wantInlineMirror && navigationUrl(command.url) !== "about:blank");
+      const preholdFocus = wantInlineMirror && !deferSession ? { release: null } : null;
+      let opened;
       let mirrorSubscription = null;
-      if (!agentRequest && tab && command.mirror_subscribe && typeof command.mirror_subscribe === "object" && featureOn("CHARIOX_KERNEL_BROWSER_MIRROR")) {
-        if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
-          try {
-            // Attach the Mirror2 subscription immediately without stalling open() on a slow destination
-            // network commit or synchronous snapshot wait: stream.early starts in parallel on the kernel
-            // while the viewer skips the second mirror_subscribe round trip.
-            const { inline_initial_packet, ...subscribeOpts } = command.mirror_subscribe;
-            mirrorSubscription = await this.mirror.subscribe({
-              ...subscribeOpts,
-              ...(navigationUrl(command.url) === "about:blank" && inline_initial_packet === true ? { inline_initial_packet: true } : {}),
-              op: "mirror_subscribe",
-              tab_id: tab.tab_id,
-              generation: this.generation,
-            }, scope);
-            if (signal?.aborted && mirrorSubscription?.subscription_id) {
-              this.mirror.drop(mirrorSubscription.subscription_id);
-              mirrorSubscription = null;
-            }
-          } catch { mirrorSubscription = null; }
+      try {
+        opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background: Boolean(agentRequest), preholdFocus, deferSession });
+        const deferredSession = opened.deferredSession === true;
+        if (deferredSession) delete opened.deferredSession;
+        if (!this.chromeWindows?.bound?.tabbed?.isCurrent?.()) {
+          const hasChromeDisplay = [...this.displays.values()].some(d => ['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(d.regionTarget?.kind));
+          if (hasChromeDisplay) await this.rebindWindows();
+          else void this.rebindWindows().catch(() => {});
         }
+        const tab = this.tabs.get(opened.tab_id);
+        if (agentRequest && tab) await this.holdBackground(tab).catch(() => {});
+        if (wantInlineMirror && !deferredSession && tab) {
+          if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
+            const totalBudgetMs = Number.isFinite(this.inlineOpenMirrorMs) ? Math.max(0, this.inlineOpenMirrorMs) : 220;
+            const deadline = performance.now() + totalBudgetMs;
+            const abortPromise = signal
+              ? new Promise(resolve => { if (signal.aborted) resolve('aborted'); else signal.addEventListener('abort', () => resolve('aborted'), { once: true }); })
+              : null;
+            const raceBounded = async (promise, maxMs) => {
+              const ms = Math.max(0, Math.min(maxMs, deadline - performance.now()));
+              if (ms <= 0 || signal?.aborted) return { timedOut: true };
+              let timer;
+              const timeout = new Promise(resolve => { timer = setTimeout(() => resolve({ timedOut: true }), ms); });
+              const racers = [promise.then(value => ({ timedOut: false, value }), () => ({ timedOut: true })), timeout];
+              if (abortPromise) racers.push(abortPromise.then(() => ({ timedOut: true })));
+              try { return await Promise.race(racers); } finally { clearTimeout(timer); }
+            };
+            const remainingMs = deadline - performance.now();
+            if (remainingMs >= 20 && this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
+              // Bound optional Mirror2 registration (including renderer focus-emulation hold and inline snapshot)
+              // so a busy renderer or cancellation never stalls Open or reaches Open's browser-reset path.
+              const subPromise = Promise.resolve().then(() => this.mirror.subscribe({
+                ...command.mirror_subscribe,
+                inline_wait_ms: Math.max(0, Math.min(160, Math.floor(remainingMs - 40))),
+                _known_visible: true,
+                _await_navigation: navigationUrl(command.url) !== "about:blank",
+                op: "mirror_subscribe",
+                tab_id: tab.tab_id,
+                generation: this.generation,
+              }, scope));
+              const settled = await raceBounded(subPromise, remainingMs);
+              if (!settled.timedOut && settled.value && !signal?.aborted && this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab) {
+                mirrorSubscription = settled.value;
+              } else {
+                // Release any subscription that finishes after the bound or after cancellation.
+                void subPromise.then(late => { if (late?.subscription_id) this.mirror.drop(late.subscription_id); }, () => {});
+              }
+            }
+            if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab) opened = { ...this.tabState(), tab_id: tab.tab_id };
+          }
+        }
+      } finally {
+        void preholdFocus?.promise?.then(release => release?.().catch(() => {}), () => {});
       }
-      assertNotCancelled(signal);
       const observed = this.observe(opened, null, scope);
       return mirrorSubscription ? { ...observed, mirror_subscription: mirrorSubscription } : observed;
     }

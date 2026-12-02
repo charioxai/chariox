@@ -4073,6 +4073,7 @@ test('BrowserHeaderState caches history entry URLs so cached BrowserBack returns
     }
     return origSend(method, params, session);
   };
+  host.browser.historyEntryDocumentsByTarget = new Map([[tab.target_id, new Map([[101, 'doc-page-1'], [102, tab.document_id]])]]);
   host.header.update([tab], tabId, host.browser, host.tabGroups);
   await host.header.history(tabId);
   assert.equal(historyCalls, 1);
@@ -4176,57 +4177,158 @@ test('history moveWatch dispatches history traversal and leaves stored document_
   reconcileGate.resolve();
 }, { realCdp: true }));
 
-test('BrowserHeaderState exposes sanitized cross-document back_url/forward_url and open() returns inline mirror_subscription', () => using(async ({ host, connection }) => {
+test('BrowserHeaderState publishes document-bound hints, discards stale revisions, redacts Vault values, and open() bounds inline mirror_subscribe', () => using(async ({ host, connection, handlers }) => {
   const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   const subscribed = [], dropped = [];
+  const origSubscribe = host.mirror.subscribe.bind(host.mirror);
   host.mirror.subscribe = async (cmd, scope) => {
     subscribed.push({ cmd, scope });
-    return { subscription_id: 'sub-inline-1', generation: cmd.generation, tab_id: cmd.tab_id, initial_packet: { wire: 2, sequence: 1 } };
+    return { subscription_id: `sub-inline-${subscribed.length}`, generation: cmd.generation, tab_id: cmd.tab_id, initial_packet: { wire: 2, sequence: 1 } };
   };
   host.mirror.drop = id => { dropped.push(id); };
   try {
     process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '0';
     const disabled = await host.request({
       op: 'open',
-      url: 'https://example.com/disabled',
+      url: 'about:blank',
       mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
     });
     assert.equal(disabled.mirror_subscription, undefined, 'mirror_subscribe is ignored when CHARIOX_KERNEL_BROWSER_MIRROR is disabled');
     assert.equal(subscribed.length, 0);
 
+    // 1. about:blank attaches inline mirror immediately.
     process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
+    const openedBlank = await host.request({
+      op: 'open',
+      url: 'about:blank',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.equal(openedBlank.mirror_subscription?.subscription_id, 'sub-inline-1');
+    assert.equal(openedBlank.mirror_subscription?.tab_id, openedBlank.tab_id);
+    assert.equal(subscribed.length, 1);
+
+    // 2. Remote URL with inline mirror_subscribe overlaps target session setup + Page.navigate with the viewer RTT.
     const opened = await host.request({
       op: 'open',
       url: 'https://example.com/page-2',
       mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
     });
-    assert.equal(opened.mirror_subscription?.subscription_id, 'sub-inline-1');
-    assert.equal(opened.mirror_subscription?.tab_id, opened.tab_id);
-    assert.equal(subscribed.length, 1);
+    assert.ok(opened.tab_id, 'remote foreground open returns tab_id immediately');
+    assert.equal(opened.mirror_subscription, undefined, 'remote foreground open defers mirror attach instead of stalling on cold session setup');
+    await host.browser.ensureTargetSession(connection, host.tabs.get(opened.tab_id).target_id);
+    if (!host.tabs.get(opened.tab_id).document_id) host.tabs.get(opened.tab_id).document_id = host.browser.documentIdsByTarget.get(host.tabs.get(opened.tab_id).target_id);
 
+    // 3. Document-bound back_url/forward_url: known cross-document is published; pushState same-document & stale revision are suppressed; Vault values are redacted.
     const tab = host.tabs.get(opened.tab_id);
     const origSend = connection.send.bind(connection);
+    const historyGate = Promise.withResolvers();
+    let historyCall = 0;
     connection.send = async (method, params, session) => {
       if (method === 'Page.getNavigationHistory') {
+        historyCall++;
+        if (historyCall === 1) {
+          await historyGate.promise;
+          return {
+            currentIndex: 1,
+            entries: [
+              { id: 100, url: 'https://example.com/stale-old-page' },
+              { id: 102, url: 'https://example.com/page-2' },
+            ],
+          };
+        }
         return {
           currentIndex: 1,
           entries: [
-            { id: 101, url: 'https://example.com/page-1' },
+            { id: 101, url: 'https://example.com/page-1?secret=VaultSuperSecret99' },
             { id: 102, url: 'https://example.com/page-2' },
-            { id: 103, url: 'https://example.com/page-2#section' },
+            { id: 103, url: 'https://example.com/page-2/pushstate-step' },
+            { id: 104, url: 'https://example.com/unknown-entry' },
           ],
         };
       }
       return origSend(method, params, session);
     };
+    host.browser.historyEntryDocumentsByTarget = new Map([[tab.target_id, new Map([
+      [100, 'doc-stale'],
+      [101, 'doc-page-1'],
+      [102, tab.document_id],
+      [103, tab.document_id],
+    ])]]);
+    // Stale revision while Page.getNavigationHistory is in flight must be discarded.
+    host.browser.navigationHistoryByTarget?.delete(tab.target_id);
+    host.browser.historyRevisionByTarget = new Map([[tab.target_id, 1]]);
+    host.header.update([tab], tab.tab_id, host.browser, host.tabGroups);
+    host.browser.historyRevisionByTarget.set(tab.target_id, 2);
+    historyGate.resolve();
+    await host.header.history(tab.tab_id);
+    assert.equal(host.tabState().tabs.find(t => t.tab_id === tab.tab_id).back_url, null, 'stale revision history read must not be published');
+
+    // Fresh revision publishes known cross-document back_url, suppresses same-document pushState forward_url, and redacts protected Vault values in observe().
+    await new Promise(resolve => setTimeout(resolve, 0));
     host.header.update([tab], tab.tab_id, host.browser, host.tabGroups);
     await host.header.history(tab.tab_id);
-    const state = host.tabState();
-    const entry = state.tabs.find(t => t.tab_id === tab.tab_id);
-    assert.equal(entry.back_url, 'https://example.com/page-1', 'cross-document back_url is published');
-    assert.equal(entry.forward_url, null, 'same-document hash forward_url is omitted');
+    host.protection = { ...host.protection, values: [...(host.protection?.values ?? []), 'VaultSuperSecret99'] };
+    const observed = host.observe(host.tabState(), null, 'agent:test');
+    const entry = observed.tabs.find(t => t.tab_id === tab.tab_id);
+    assert.equal(entry.back_url, 'https://example.com/page-1?secret=[redacted]', 'protected Vault value in back_url is redacted at observation boundary');
+    assert.equal(entry.forward_url, null, 'same-document pushState path forward_url is suppressed');
+
+    // 4. Busy renderer hold during open() mirror registration returns the created tab within bound, never resets Chromium, and drops the late subscription.
+    host.inlineOpenMirrorMs = 40;
+    const holdGate = Promise.withResolvers();
+    let releasedLate = false;
+    host.mirror.subscribe = origSubscribe;
+    const origHold = host.browser.inputCapture.hold.bind(host.browser.inputCapture);
+    host.browser.inputCapture.hold = async () => {
+      await holdGate.promise;
+      return async () => { releasedLate = true; };
+    };
+    host.mirror.drop = id => { dropped.push(id); origSubscribe && host.mirror.streams.delete(id); };
+    const genBefore = host.generation;
+    const startedBusy = performance.now();
+    const busyOpened = await host.request({
+      op: 'open',
+      url: 'about:blank',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.ok(performance.now() - startedBusy < 250, 'open() bounds blocked renderer registration');
+    assert.equal(busyOpened.mirror_subscription, undefined, 'timed-out registration omits mirror_subscription and returns created tab');
+    assert.equal(host.generation, genBefore, 'bounded mirror timeout does not reset Chromium');
+    assert.ok(host.tabs.has(busyOpened.tab_id), 'created tab remains alive');
+    holdGate.resolve();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.ok(dropped.length >= 1, 'late subscription is dropped once blocked renderer hold finishes');
+    host.browser.inputCapture.hold = origHold;
   } finally {
     if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
     else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
   }
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: Page.navigateToHistoryEntry CDP timeout refuses without replaying or restarting Chromium', () => using(async ({ host, connection }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/first' });
+  const second = await host.request({ op: 'open', url: 'https://example.com/second' });
+  const tab = host.tabs.get(second.tab_id);
+  const genBefore = host.generation;
+  const origSend = connection.send.bind(connection);
+  let navCalls = 0;
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: 1, entries: [{ id: 10, url: 'https://example.com/prev' }, { id: 20, url: 'https://example.com/second' }] };
+    }
+    if (method === 'Page.navigateToHistoryEntry') {
+      navCalls++;
+      throw Object.assign(new Error('browser CDP method Page.navigateToHistoryEntry timed out after 5000ms'), { code: 'browser_cdp_timeout' });
+    }
+    return origSend(method, params, session);
+  };
+  await assert.rejects(
+    host.request({ op: 'input', tab_id: tab.tab_id, generation: genBefore, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } }),
+    { code: 'browser_cdp_timeout' },
+  );
+  assert.equal(navCalls, 1, 'timed-out history traversal must not replay');
+  assert.equal(host.generation, genBefore, 'history timeout must not reset Chromium generation');
+  assert.ok(host.tabs.has(first.tab_id), 'other tabs survive history timeout');
+  assert.ok(host.tabs.has(second.tab_id), 'acted tab survives history timeout');
+  await new Promise(resolve => setTimeout(resolve, 20));
 }, { realCdp: true }));

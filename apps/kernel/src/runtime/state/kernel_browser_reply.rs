@@ -30,6 +30,8 @@ pub(super) fn slim_agent_reply(
     for tab in tabs.iter_mut().filter_map(Value::as_object_mut) {
         tab.remove("favicon_png_base64");
         tab.remove("favicon_hash");
+        tab.remove("back_url");
+        tab.remove("forward_url");
     }
     let id = |tab: &Value| tab["tab_id"].as_str().map(str::to_owned);
     let ids: SeenTabs = tabs.iter().filter_map(id).collect();
@@ -202,5 +204,46 @@ mod tests {
                 "{op} stays a compact action reply"
             );
         }
+    }
+
+    #[test]
+    fn agent_replies_omit_viewer_history_urls_in_both_directions() {
+        let mut seen = SeenTabs::new();
+        let payload = json!({
+            "generation": 4,
+            "state": "running",
+            "tabs": [{
+                "tab_id": "host-tab-0",
+                "document_id": "doc-2",
+                "title": "Next",
+                "url": "https://site.example.com/done",
+                "back_url": "https://site.example.com/login?token=vault-secret-back",
+                "forward_url": "https://site.example.com/next?token=vault-secret-fwd",
+                "can_go_back": true,
+                "can_go_forward": true
+            }]
+        });
+        let state_out = slim_agent_reply("state", None, payload.clone(), &mut seen);
+        let state_text = state_out.to_string();
+        assert!(!state_text.contains("back_url"), "state omits back_url");
+        assert!(
+            !state_text.contains("forward_url"),
+            "state omits forward_url"
+        );
+        assert!(!state_text.contains("vault-secret-back"));
+        assert!(!state_text.contains("vault-secret-fwd"));
+
+        let action_out = slim_agent_reply("input", Some("host-tab-0"), payload, &mut seen);
+        let action_text = action_out.to_string();
+        assert!(
+            !action_text.contains("back_url"),
+            "acting tab omits back_url"
+        );
+        assert!(
+            !action_text.contains("forward_url"),
+            "acting tab omits forward_url"
+        );
+        assert!(!action_text.contains("vault-secret-back"));
+        assert!(!action_text.contains("vault-secret-fwd"));
     }
 }

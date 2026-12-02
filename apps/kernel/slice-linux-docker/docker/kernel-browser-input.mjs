@@ -4,6 +4,7 @@ import { uploadHostFiles } from './kernel-browser-upload.mjs';
 import { AgentToolRefusal, PointerOutsideViewport, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 import { topLevelNodeId, withLiveNode } from "./kernel-browser-node-ref.mjs";
 import { BrowserActionError, assertCurrentDocument, assertNotCancelled } from "./browser-controller-actions.mjs";
+import { knownCrossDocumentHistoryUrl, recordHistoryEntryDocument } from "./kernel-browser-header.mjs";
 // A definitive text refusal holds no keys/buttons and needs no browser reset.
 export class TextInsertionRefused extends BrowserActionError {
   constructor() { super('stale_element_reference', 'App text target changed before insertion; observe it again and retry'); }
@@ -139,9 +140,11 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       const revisions = (browser.historyRevisionByTarget ??= new Map());
       const readLive = async () => {
         const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+        const currentEntry = history.entries?.[history.currentIndex];
+        recordHistoryEntryDocument(browser, tab.target_id, currentEntry?.id, tab.document_id);
         return {
           entry: history.entries?.[history.currentIndex + delta],
-          currentUrl: history.entries?.[history.currentIndex]?.url ?? tab.url,
+          currentUrl: currentEntry?.url ?? tab.url,
         };
       };
       const dispatch = async entryId => {
@@ -166,6 +169,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         const live = hit
           ? { entry: cached.entries?.[cached.currentIndex + delta], currentUrl: cached.entries?.[cached.currentIndex]?.url ?? tab.url }
           : await readLive();
+        if (hit) recordHistoryEntryDocument(browser, tab.target_id, cached.entries?.[cached.currentIndex]?.id, tab.document_id);
         const entry = live?.entry;
         const currentUrl = live?.currentUrl ?? tab.url;
         if (!entry) {
@@ -180,9 +184,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         assertNotCancelled(signal);
         try {
           await dispatch(entry.id);
-          const sameDocument = typeof entry.url === "string" && typeof currentUrl === "string"
-            && entry.url.split("#")[0] === currentUrl.split("#")[0];
-          return sameDocument || typeof entry.url !== "string" || !entry.url ? undefined : { history_url: entry.url };
+          const historyUrl = knownCrossDocumentHistoryUrl(browser, tab.target_id, entry, currentUrl, tab.document_id);
+          return historyUrl ? { history_url: historyUrl } : undefined;
         } catch (error) {
           // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
           const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
