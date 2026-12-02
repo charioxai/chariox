@@ -1249,3 +1249,84 @@ async fn a_recovery_task_raises_no_card_on_any_projection() {
         t.assert_no_card(&task);
     }
 }
+
+// Row 638: `agent resume` / `agent resume cancel` on an agent whose only blocked task waits on its
+// question names the question card and how to answer it, the same words for the person and an
+// agent; an agent the control check refuses still gets only that refusal.
+#[tokio::test]
+async fn resume_of_an_agent_waiting_on_its_question_names_the_card_and_how_to_answer_it() {
+    use crate::durable_state::agent_lifecycle::{Operation, Outcome};
+    use crate::local::UsageLimitStopAction::{Cancel, ResumeWhenBack};
+    let t = tree(
+        "blocked-question-resume",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let peer = t.agent_at("peer", None, AgentPermissionLevel::Yolo).await;
+    let lower = t
+        .agent_at("lower", None, AgentPermissionLevel::Required)
+        .await;
+    let task = t.working_task_of(&t.g);
+    let store = &t.runtime.owned.durable_state_store;
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which branch should I use?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
+    };
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let id = Tree::blocked_card_id(&task);
+    let refusal = |caller: Option<String>, action| {
+        let runtime = &t.runtime;
+        let (room, g) = (t.room.clone(), t.g.clone());
+        async move {
+            runtime
+                .resolve_usage_limit_stop(&room, &g, "local", caller.as_deref(), action)
+                .await
+                .expect_err("a question is answered, not resumed")
+                .to_string()
+        }
+    };
+    for action in [ResumeWhenBack, Cancel] {
+        let person = refusal(None, action.clone()).await;
+        assert!(
+            !person.contains("has no blocked task")
+                && person.contains("Which branch should I use?")
+                && person.contains(&format!("agent answer {id} "))
+                && person.contains(&format!("chariox interaction answer {id} ")),
+            "{action:?}: {person}"
+        );
+        assert_eq!(
+            refusal(Some(peer.clone()), action.clone()).await,
+            person,
+            "the agent command says what the CLI says"
+        );
+        let refused = refusal(Some(lower.clone()), action.clone()).await;
+        assert!(!refused.contains(&id), "{action:?}: {refused}");
+    }
+    assert_eq!(
+        store.agent_task(&task.task_id).unwrap().unwrap().state,
+        ExecutionState::Blocked
+    );
+    // The named route answers it.
+    t.runtime
+        .owned
+        .resolve_runtime_interaction(&t.room, &id, "reply", Some("main"), Some("local"), false)
+        .unwrap();
+    for _ in 0..100 {
+        if store.agent_task(&task.task_id).unwrap().unwrap().state != ExecutionState::Blocked {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the answer did not reach the waiting task");
+}

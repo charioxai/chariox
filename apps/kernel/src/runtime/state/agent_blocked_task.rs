@@ -66,6 +66,43 @@ impl KernelRuntimeOwnedState {
                     && self.blocked_task_is_open(task).unwrap_or(false)
             }))
     }
+
+    /// The task of `agent_id` that waits on the agent's own question card: the person, or the
+    /// agent the card is passed to, answers it.
+    fn open_question_task(
+        &self,
+        room: &str,
+        agent_id: &str,
+    ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+        for task in self
+            .durable_state_store
+            .agent_unfinished_tasks(room, Some(agent_id))?
+            .into_iter()
+            .rev()
+        {
+            if task.owner_action == Some(TaskOwnerAction::Question)
+                && self.blocked_task_is_open(&task)?
+            {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A question is answered, not resumed: the refusal names the card and the commands that answer
+/// or stop it.
+fn question_refusal(agent: &crate::agent::AgentInstance, task: &AgentTaskExecution) -> String {
+    let name = agent.alias().unwrap_or(agent.agent_ref());
+    let question = crate::terminal::public_task_failure_reason(&task.reason);
+    let card = super::agent_task_owner_interactions::question_card_id(task);
+    format!(
+        "{name} is not blocked: it waits for the answer to its question \
+         \"{question}\" (card {card}). Answer the card in the Room, run \
+         `chariox interaction answer {card} reply --reply \"<text>\"`, or from an agent \
+         `agent answer {card} <text>`. To end its task instead, answer `stop`: \
+         `chariox interaction answer {card} stop` or `agent answer {card} stop`."
+    )
 }
 
 impl KernelRuntimeState {
@@ -136,6 +173,9 @@ impl KernelRuntimeState {
             }
         };
         let Some(task) = owned.blocked_task_for_command(agent.session_id(), agent.id())? else {
+            if let Some(question) = owned.open_question_task(agent.session_id(), agent.id())? {
+                return Err(refused(question_refusal(agent, &question)));
+            }
             return Err(refused(
                 "this agent has no blocked task and is not stopped by a usage limit",
             ));

@@ -9,6 +9,14 @@ use crate::session::{RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 pub(super) const DISMISS_BLOCKED_TASK_CARD: &str = "cancel";
 const STOP_BLOCKED_TASK: &str = "stop";
 
+/// The card of the agent's own question that blocks `task` at its current revision.
+pub(super) fn question_card_id(task: &AgentTaskExecution) -> String {
+    format!(
+        "{BLOCKED_TASK_DECISION_PREFIX}{}-{}",
+        task.task_id, task.blocked_revision
+    )
+}
+
 fn blocked_card_task(interaction_id: &str) -> Option<(&str, u64)> {
     let (task, revision) = interaction_id
         .strip_prefix(BLOCKED_TASK_DECISION_PREFIX)?
@@ -229,10 +237,7 @@ impl KernelRuntimeState {
             }
             return Ok(());
         }
-        let id = format!(
-            "{BLOCKED_TASK_DECISION_PREFIX}{}-{}",
-            task.task_id, task.blocked_revision
-        );
+        let id = question_card_id(&task);
         let session = self.owned.session_store.get_session(&task.room_id)?;
         let agent = self.owned.agent_store.get_agent(&task.agent_id).ok();
         let name = agent
