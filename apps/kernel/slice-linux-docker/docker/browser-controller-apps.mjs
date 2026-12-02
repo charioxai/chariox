@@ -152,11 +152,13 @@ const BRIDGE_SOURCE = `(() => {
   let cutoverFenced = false;
   let cutoverFenceOwner = null;
   const CUTOVER_BLOCKED_EVENTS = [
-    "beforeinput", "input", "keydown", "keypress", "paste", "cut", "drop",
-    "change", "click", "mousedown", "pointerdown", "submit",
+    "beforeinput", "input", "keydown", "keypress", "keyup", "paste", "cut", "drop",
+    "change", "click", "mousedown", "mouseup", "pointerdown", "pointerup", "contextmenu", "submit",
   ];
   const fencedControls = new Map();
   let previousRootInert = null;
+  let previousRootPointerEvents = null;
+  let previousRootUserSelect = null;
   const blockCutoverEdit = (event) => {
     if (!cutoverFenced) return;
     event.preventDefault?.();
@@ -182,17 +184,29 @@ const BRIDGE_SOURCE = `(() => {
           previousRootInert = Boolean(document.documentElement.inert);
           document.documentElement.inert = true;
         }
+        if (document.documentElement.style) {
+          if (previousRootPointerEvents === null) {
+            previousRootPointerEvents = document.documentElement.style.pointerEvents ?? "";
+            document.documentElement.style.pointerEvents = "none";
+          }
+          if (previousRootUserSelect === null) {
+            previousRootUserSelect = document.documentElement.style.userSelect ?? "";
+            document.documentElement.style.userSelect = "none";
+          }
+        }
+        try { document.activeElement?.blur?.(); } catch {}
+        // Fence interactive controls via inert + capture-phase event blocking + aria-disabled
+        // WITHOUT mutating el.disabled so native new FormData(form) in beforeUpdate handlers
+        // still serializes every enabled input, checkbox, radio button, textarea, and select.
         if (typeof document.querySelectorAll === "function") {
           for (const el of document.querySelectorAll("input, textarea, select, button, [contenteditable]")) {
             if (fencedControls.has(el)) continue;
             fencedControls.set(el, {
-              disabled: "disabled" in el ? Boolean(el.disabled) : undefined,
-              contentEditable: el.getAttribute?.("contenteditable"),
+              ariaDisabled: el.getAttribute?.("aria-disabled") ?? null,
+              contentEditable: el.getAttribute?.("contenteditable") ?? null,
             });
-            if ("disabled" in el) {
-              el.disabled = true;
-              el.setAttribute?.("data-chariox-cutover-disabled", "1");
-            }
+            el.setAttribute?.("aria-disabled", "true");
+            el.setAttribute?.("data-chariox-cutover-fenced", "1");
             if (el.getAttribute?.("contenteditable") != null) el.setAttribute("contenteditable", "false");
           }
         }
@@ -202,11 +216,20 @@ const BRIDGE_SOURCE = `(() => {
           document.documentElement.inert = previousRootInert;
           previousRootInert = null;
         }
-        for (const [el, prev] of fencedControls.entries()) {
-          if (prev.disabled !== undefined && "disabled" in el) {
-            el.disabled = prev.disabled;
-            el.removeAttribute?.("data-chariox-cutover-disabled");
+        if (document.documentElement.style) {
+          if (previousRootPointerEvents !== null) {
+            document.documentElement.style.pointerEvents = previousRootPointerEvents;
+            previousRootPointerEvents = null;
           }
+          if (previousRootUserSelect !== null) {
+            document.documentElement.style.userSelect = previousRootUserSelect;
+            previousRootUserSelect = null;
+          }
+        }
+        for (const [el, prev] of fencedControls.entries()) {
+          if (prev.ariaDisabled === null) el.removeAttribute?.("aria-disabled");
+          else el.setAttribute?.("aria-disabled", prev.ariaDisabled);
+          el.removeAttribute?.("data-chariox-cutover-fenced");
           if (prev.contentEditable != null) el.setAttribute?.("contenteditable", prev.contentEditable);
         }
         fencedControls.clear();
@@ -246,6 +269,16 @@ const BRIDGE_SOURCE = `(() => {
     }
     const DRAFT_INDEX_KEY = "chariox.cutover.draft-keys.v1";
     const draftKeyRe = /^chariox\\.(?:[a-z0-9-]+\\.)*(?:form-)?draft(?:[.:].*)?$/i;
+    const prefKeyRe = /^(?:(?:chariox\\.ui\\.|ui\\.|app\\.ui\\.)?[a-z0-9_.-]*(?:theme|color[-_]?scheme|dark[-_]?mode|locale|lang|language|sidebar(?:[-_]?width|[-_]?collapsed|[-_]?open)?|panel(?:[-_]?width|[-_]?collapsed|[-_]?open)?|layout|zoom|font[-_]?size|density|collapsed|expanded|sort[-_]?order|view[-_]?mode|prefs?|preferences?|settings?))$/i;
+    const draftHintRe = /(?:draft|unsaved|editor|document|workbook|backup|recovery)/i;
+    const isOrdinaryPref = (k, v) => {
+      if (typeof k !== "string" || typeof v !== "string") return false;
+      if (draftHintRe.test(k) || !prefKeyRe.test(k)) return false;
+      const trimmed = v.trim();
+      if (!trimmed || trimmed.length > 64 || /[\\r\\n]/.test(trimmed)) return false;
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) return false;
+      return true;
+    };
     const snapshotLocalStorage = () => {
       const snap = new Map();
       const ls = globalThis.localStorage;
@@ -348,7 +381,7 @@ const BRIDGE_SOURCE = `(() => {
       }
       for (const [k, v] of afterLs.entries()) {
         if (k === DRAFT_INDEX_KEY || !v || v === "{}" || v === "null") continue;
-        if (draftKeyRe.test(k) || indexedDraftKeys.has(k)) {
+        if (draftKeyRe.test(k) || indexedDraftKeys.has(k) || (!existingIndexRaw && !isOrdinaryPref(k, v))) {
           localDrafts[k] = v;
         }
       }

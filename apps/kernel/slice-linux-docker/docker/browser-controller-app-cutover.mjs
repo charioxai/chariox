@@ -394,17 +394,18 @@ function extractSemanticDigestsFromCommittedBytes(bytes) {
 
 function extractDocumentKeyFromJsonValue(parsed, depth = 0) {
   if (depth > 4 || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  if (parsed.workbook && typeof parsed.workbook === "object" && typeof parsed.workbook.id === "string" && parsed.workbook.id.trim()) {
-    return `workbook:${parsed.workbook.id.trim()}`;
+  // Univer persists a single durable workbook per installation under backend state key
+  // `workbook` regardless of the embedded `workbook.id`: bind all Univer workbooks to
+  // that single installation slot so saving a new workbook with a distinct ID always
+  // supersedes earlier Univer drafts and recovery copies.
+  if (parsed.workbook && typeof parsed.workbook === "object" && !Array.isArray(parsed.workbook)) {
+    return "slot:workbook";
   }
   if (parsed.document && typeof parsed.document === "object" && typeof parsed.document.id === "string" && parsed.document.id.trim()) {
     return `document:${parsed.document.id.trim()}`;
   }
   if (typeof parsed.documentId === "string" && parsed.documentId.trim()) {
     return `document:${parsed.documentId.trim()}`;
-  }
-  if (typeof parsed.workbookId === "string" && parsed.workbookId.trim()) {
-    return `workbook:${parsed.workbookId.trim()}`;
   }
   for (const key of Object.keys(parsed)) {
     const val = parsed[key];
@@ -432,14 +433,12 @@ function extractDocumentKeyFromPayload(payload) {
   return extractDocumentKeyFromJsonValue(payload);
 }
 
-function extractDocumentKeyFromCommittedBytes(bytes, params = {}) {
+function extractDocumentKeyFromCommittedBytes(bytes, params = {}, method = null) {
+  if (method === "save_workbook") return "slot:workbook";
   try {
     const fromJson = extractDocumentKeyFromJsonValue(JSON.parse(bytes.toString("utf8")));
     if (fromJson) return fromJson;
   } catch {}
-  if (typeof params?.workbookId === "string" && params.workbookId.trim()) {
-    return `workbook:${params.workbookId.trim()}`;
-  }
   if (typeof params?.documentId === "string" && params.documentId.trim()) {
     return `document:${params.documentId.trim()}`;
   }
@@ -460,9 +459,20 @@ function isBaseRevisionCompatibleWithSaved(baseRevision, savedRevision) {
 
 const CUTOVER_DRAFT_INDEX_KEY = "chariox.cutover.draft-keys.v1";
 const REGISTERED_DRAFT_STORAGE_KEY_RE = /^chariox\.(?:[a-z0-9-]+\.)*(?:form-)?draft(?:[.:].*)?$/i;
+const ORDINARY_PREFERENCE_KEY_RE = /^(?:(?:chariox\.ui\.|ui\.|app\.ui\.)?[a-z0-9_.-]*(?:theme|color[-_]?scheme|dark[-_]?mode|locale|lang|language|sidebar(?:[-_]?width|[-_]?collapsed|[-_]?open)?|panel(?:[-_]?width|[-_]?collapsed|[-_]?open)?|layout|zoom|font[-_]?size|density|collapsed|expanded|sort[-_]?order|view[-_]?mode|prefs?|preferences?|settings?))$/i;
+const DRAFT_HINT_KEY_RE = /(?:draft|unsaved|editor|document|workbook|backup|recovery)/i;
 
 export function isRegisteredDraftStorageKey(key) {
   return typeof key === "string" && REGISTERED_DRAFT_STORAGE_KEY_RE.test(key);
+}
+
+export function isOrdinaryPreferenceEntry(key, value) {
+  if (typeof key !== "string" || typeof value !== "string") return false;
+  if (DRAFT_HINT_KEY_RE.test(key) || !ORDINARY_PREFERENCE_KEY_RE.test(key)) return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64 || /[\r\n]/.test(trimmed)) return false;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return false;
+  return true;
 }
 
 function normalizeDraftRecord(raw, fallback) {
@@ -711,8 +721,9 @@ export async function readProfileDraftsFromDisk(profileDir) {
       bucket.entries[storageKey] = storageVal;
     }
     for (const bucket of [...byOrigin.values()].sort((a, b) => a.origin.localeCompare(b.origin))) {
+      const hasIndex = Object.hasOwn(bucket.entries, CUTOVER_DRAFT_INDEX_KEY);
       const indexedDraftKeys = new Set();
-      if (Object.hasOwn(bucket.entries, CUTOVER_DRAFT_INDEX_KEY)) {
+      if (hasIndex) {
         let parsedIndex;
         try {
           parsedIndex = JSON.parse(bucket.entries[CUTOVER_DRAFT_INDEX_KEY]);
@@ -726,10 +737,17 @@ export async function readProfileDraftsFromDisk(profileDir) {
           if (k !== CUTOVER_DRAFT_INDEX_KEY) indexedDraftKeys.add(k);
         }
       }
-      // Inventory registered Chariox draft keys plus any legacy beforeUpdate keys recorded
-      // in chariox.cutover.draft-keys.v1, keeping ordinary preferences (e.g. theme) out.
+      // When the origin has a cutover draft index, inventory registered draft keys plus indexed keys.
+      // When the origin predates the draft index (unclassified predecessor storage from the previous
+      // bridge), conservatively inventory every non-empty key except unambiguous scalar UI preferences
+      // so legacy beforeUpdate keys (e.g. "editorDraft") are never dropped.
       const keys = Object.keys(bucket.entries)
-        .filter((k) => k !== CUTOVER_DRAFT_INDEX_KEY && (isRegisteredDraftStorageKey(k) || indexedDraftKeys.has(k)))
+        .filter((k) => {
+          if (k === CUTOVER_DRAFT_INDEX_KEY) return false;
+          if (isRegisteredDraftStorageKey(k) || indexedDraftKeys.has(k)) return true;
+          if (!hasIndex && !isOrdinaryPreferenceEntry(k, bucket.entries[k])) return true;
+          return false;
+        })
         .sort();
       for (const storageKey of keys) {
         const normalized = normalizeDraftRecord({
@@ -947,7 +965,7 @@ export class AppCutoverBarrier {
     if (!bytes || bytes.byteLength === 0) return null;
     const rawSha = sha256Hex(bytes);
     const semanticDigests = extractSemanticDigestsFromCommittedBytes(bytes);
-    const documentKey = extractDocumentKeyFromCommittedBytes(bytes, params);
+    const documentKey = extractDocumentKeyFromCommittedBytes(bytes, params, method);
     const candidates = [];
     const trackedTab = this.active?.trackedTabs.get(targetId);
     if (trackedTab?.dirty && !trackedTab.captureError && trackedTab.sha256) {

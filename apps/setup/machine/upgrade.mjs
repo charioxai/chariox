@@ -60,20 +60,23 @@ async function checkPredecessorAttestation(invoke) {
 const DEFAULT_CUTOVER_LEASE_TTL_MS = 300_000
 const MAX_STOP_HANDOFF_SAFETY_MARGIN_MS = 30_000
 
-async function acquireAndStopWithFence({ barrier, serviceManager, service, phase = "upgrade", beforeStop = null, onFailure = null, now = () => performance.now() }) {
-  const operationId = `cutover-op-${randomBytes(8).toString("hex")}`
+async function acquireAndStopWithFence({ barrier, serviceManager, service, phase = "upgrade", resumeOperationId = null, beforeStop = null, onFailure = null, now = () => performance.now() }) {
+  const continuing = typeof resumeOperationId === "string" && resumeOperationId.length > 0
+  const operationId = continuing ? resumeOperationId : `cutover-op-${randomBytes(8).toString("hex")}`
   let handoffToken = null
   let fenced = false
   let stopDispatched = false
   let shutdownCommitted = false
   try {
-    // Mark fenced before dispatching Begin: the kernel fences admission before replying,
-    // so a lost or timed-out Begin reply must still trigger scoped Abort(operationId).
-    fenced = true
-    const begun = await barrier.begin({ operationId })
-    const begunOpId = begun?.state?.operationId ?? null
-    if (begunOpId && begunOpId !== operationId) {
-      fail(`App Tab cutover barrier held ${phase} before stopping the host: Begin operation mismatch`)
+    if (!continuing) {
+      // Mark fenced before dispatching Begin: the kernel fences admission before replying,
+      // so a lost or timed-out Begin reply must still trigger scoped Abort(operationId).
+      fenced = true
+      const begun = await barrier.begin({ operationId })
+      const begunOpId = begun?.state?.operationId ?? null
+      if (begunOpId && begunOpId !== operationId) {
+        fail(`App Tab cutover barrier held ${phase} before stopping the host: Begin operation mismatch`)
+      }
     }
     const verifyOnce = async () => {
       const startedAt = now()
@@ -137,7 +140,19 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
     return { operationId, handoffToken }
   } catch (error) {
     if (onFailure) await onFailure({ stopDispatched }).catch(() => {})
-    if (fenced && !shutdownCommitted) await barrier.abort({ operationId, handoffToken }).catch(() => {})
+    if (fenced && !shutdownCommitted) {
+      const aborted = await barrier.abort({ operationId, handoffToken }).catch(() => null)
+      if (!handoffToken && aborted?.blockers?.some(b => b.kind === "cutover_stop_handoff_protected")) {
+        // Verify succeeded server-side and minted a handoffToken before its reply was lost:
+        // recover the handoffToken (or clear it if readiness changed) via Verify(operationId),
+        // then release the fence cleanly.
+        const recovered = await barrier.verify({ operationId }).catch(() => null)
+        const recoveredToken = typeof recovered?.state?.handoffToken === "string" && recovered.state.handoffToken
+          ? recovered.state.handoffToken
+          : null
+        await barrier.abort({ operationId, handoffToken: recoveredToken }).catch(() => {})
+      }
+    }
     throw error
   }
 }
@@ -220,6 +235,7 @@ export async function upgradeRelease({ root, markerPath, marker, r, image, manif
           serviceManager,
           service,
           phase: "upgrade",
+          resumeOperationId: r.cutoverOperationId ?? null,
           beforeStop: async () => {
             await writeJournal()
             journalWritten = true

@@ -675,6 +675,13 @@ impl KernelRuntimeState {
                         });
                     }
                 }
+            } else if action == AppTabCutoverBarrierAction::Verify {
+                // Readiness was lost after a prior Verify (e.g. a host blocker appeared):
+                // clear verified_handoff_token so the operation owner can cleanly Abort.
+                if let Some(mut lease) = active_lease.filter(|l| !l.committed_for_shutdown) {
+                    lease.verified_handoff_token = None;
+                    self.set_app_tab_cutover_lease(Some(lease));
+                }
             }
         }
 

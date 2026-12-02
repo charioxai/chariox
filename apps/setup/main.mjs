@@ -12,20 +12,26 @@ export async function runSetup(build, argv = process.argv.slice(2)) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--version") { stdout.write(`Chariox Setup ${build.version}\n`); return }
-    if (arg === "--help") { stdout.write("MP-07/MP-08/MP-11: Chariox Setup [--repair|--upgrade [--offline-upgrade]|--uninstall] [--enroll] [--install-only --login] [--id ID --port PORT]\n--enroll reads a single-use code from stdin or a hidden terminal prompt; codes are never accepted in argv.\n"); stdout.write(buildToolchainHelp); return }
+    if (arg === "--help") { stdout.write("MP-07/MP-08/MP-11: Chariox Setup [--repair|--upgrade [--offline-upgrade|--cutover-operation ID]|--uninstall] [--enroll] [--install-only --login] [--id ID --port PORT]\n--enroll reads a single-use code from stdin or a hidden terminal prompt; codes are never accepted in argv.\n"); stdout.write(buildToolchainHelp); return }
     if (arg === "--enroll") { enroll = true; continue }
     if (arg === "--login") { login = true; continue }
     if (arg === "--install-only") { options.installOnly = true; continue }
     if (arg === "--offline-upgrade") { options.offlineUpgrade = true; continue }
     const actions = { "--repair": "repair", "--upgrade": "upgrade", "--uninstall": "remove" }
     if (actions[arg]) { if (options.action) throw new Error("choose one Setup action"); options.action = actions[arg]; continue }
-    const names = { "--id": "installId", "--port": "port", "--release-version": "version", "--api-url": "apiUrl", "--release-base": "releaseBase", "--user-id": "userId" }
+    const names = { "--id": "installId", "--port": "port", "--release-version": "version", "--api-url": "apiUrl", "--release-base": "releaseBase", "--user-id": "userId", "--cutover-operation": "cutoverOperationId" }
     if (!names[arg] || !argv[i + 1] || argv[i + 1].startsWith("--")) throw new Error("invalid Setup arguments; enrollment codes belong on stdin")
     const value = argv[++i]
     options[names[arg]] = arg === "--port" ? Number(value) : value
   }
   if (options.offlineUpgrade && options.action !== "upgrade") {
     throw new Error("--offline-upgrade can only be used with --upgrade")
+  }
+  if (options.cutoverOperationId && options.action !== "upgrade") {
+    throw new Error("--cutover-operation can only be used with --upgrade")
+  }
+  if (options.cutoverOperationId && options.offlineUpgrade) {
+    throw new Error("--cutover-operation cannot be combined with --offline-upgrade")
   }
   // argv must contain only public selections; never accept or echo an enrollment argument.
   if (enroll) {

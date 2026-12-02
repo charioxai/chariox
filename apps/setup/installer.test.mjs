@@ -1232,4 +1232,178 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
     assert.equal(recovered7.releaseDigest, recoveryAction === "upgrade" ? next7.digest : h7.f.digest)
     await assert.rejects(lstat(join(h7.root, "upgrade.json")), { code: "ENOENT" })
   }
+
+  // 8. Finding 4: Uncaptured Tab capture failure -> owner holds & confirms discard on that exact
+  //    operation -> Setup continues that held operation via `--upgrade --cutover-operation <op>`
+  //    (through real runSetup CLI entry point!) without re-running Begin or wiping the bound confirmation.
+  await assert.rejects(
+    runSetup({ version: "0.3.0", controlPlaneUrl: "http://127.0.0.1:1" }, ["--cutover-operation", "op-1"]),
+    /--cutover-operation can only be used with --upgrade/i,
+  )
+  await assert.rejects(
+    runSetup({ version: "0.3.0", controlPlaneUrl: "http://127.0.0.1:1" }, ["--upgrade", "--offline-upgrade", "--cutover-operation", "op-1"]),
+    /--cutover-operation cannot be combined with --offline-upgrade/i,
+  )
+  const h8 = await harness(t); await installLocal(h8.options)
+  const nextDir8 = join(h8.dir, "cand-8"); await mkdir(nextDir8)
+  const next8 = await setupFixture(nextDir8, { version: "0.6.6", keys: h8.f.keys }); await h8.serve(next8)
+  const { AppTabs } = await import("../kernel/slice-linux-docker/docker/browser-controller-apps.mjs")
+  const captureDir8 = join(h8.dir, "cutover-recovery-8")
+  const events8 = []
+  const fakeBrowser8 = (() => {
+    const listeners = new Set()
+    const connection = {
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+      async send(method, params = {}, sessionId) {
+        if (method === "Target.createTarget") return { targetId: "t-uncap" }
+        if (method === "Target.attachToTarget") return { sessionId: "s-uncap" }
+        if (method === "Browser.getWindowForTarget") return { windowId: 1 }
+        if (method === "Browser.getWindowBounds") return { bounds: { windowState: "fullscreen" } }
+        if (method === "Runtime.evaluate" && String(params.expression).includes("__charioxCutoverProtectOutgoing")) {
+          return { result: { value: { ok: false, hookInstalled: true, code: "before_update_failed", message: "producer threw during capture" } } }
+        }
+        if (method === "Page.navigate") {
+          queueMicrotask(() => { for (const fn of listeners) fn({ method: "Page.frameNavigated", sessionId, params: { frame: { id: "f-uncap", loaderId: "doc-uncap-1" } } }) })
+          return { frameId: "f-uncap", loaderId: "doc-uncap-1" }
+        }
+        return { result: { value: true } }
+      },
+      close() {},
+    }
+    return {
+      async ensureConnection() { return connection },
+      async ensureTargetSession() { return "s-uncap" },
+      async currentConnection() { return connection },
+    }
+  })()
+  const tabs8 = new AppTabs(fakeBrowser8, { cutover: { recoveryDir: captureDir8 } })
+  await tabs8.open({
+    origin_label: "broken-editor",
+    installation_id: "broken-editor",
+    assets: [{ path: "index.html", content_type: "text/html", body_base64: Buffer.from("<p>broken</p>").toString("base64") }],
+  })
+  let activeHandoff8 = null
+  const kernelCommand8 = async args => {
+    events8.push([...args])
+    const op = args[1]
+    if (args[0] === "--owner-managed-ready") {
+      return { connected: true, appTabCutoverBarrier: true, kernelId: "k8", machineId: "m8", userId: "u8", publicKeyThumbprint: "p8" }
+    }
+    if (args[0] === "--owner-managed-cutover-begin") {
+      const begun = await tabs8.beginCutover({ operationId: op })
+      return { ready: begun.status === "ready", blockers: begun.blockers, state: { admissionClosed: begun.admissionClosed, operationId: op } }
+    }
+    if (args[0] === "--owner-managed-cutover-verify") {
+      const verified = tabs8.verifyCutover({ operationId: op })
+      if (verified.ready) activeHandoff8 = activeHandoff8 ?? `handoff-${op}`
+      return {
+        ready: verified.ready,
+        blockers: verified.blockers,
+        state: { admissionClosed: verified.admissionClosed, operationId: op, leaseRemainingMs: verified.leaseRemainingMs, ...(verified.ready ? { handoffToken: activeHandoff8 } : {}) },
+      }
+    }
+    if (args[0] === "--owner-managed-cutover-commit-stop") {
+      assert.equal(args[2], activeHandoff8)
+      return { ready: true, blockers: [], state: { committed: true, admissionClosed: true, operationId: op } }
+    }
+    if (args[0] === "--owner-managed-cutover-abort") {
+      activeHandoff8 = null
+      await tabs8.abortCutover({ operationId: op })
+      return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+    }
+    throw new Error(`unexpected command: ${args.join(" ")}`)
+  }
+  // Step 8a: Default upgrade without continuation holds on uncaptured_tab and aborts cleanly.
+  await assert.rejects(
+    runSetup({ ...h8.options, controlPlaneUrl: h8.options.apiUrl, version: next8.version, kernelCommand: kernelCommand8 }, ["--upgrade"]),
+    /producer threw during capture/,
+  )
+  // Step 8b: Owner starts a held operation, inspects the uncaptured Tab, and confirms discard bound to it.
+  const heldOp = "owner-held-uncap-1"
+  const begun8 = await tabs8.beginCutover({ operationId: heldOp })
+  assert.equal(begun8.status, "holding")
+  assert.equal(begun8.blockers[0].kind, "uncaptured_tab")
+  await tabs8.resolveCutoverItem({
+    itemId: begun8.blockers[0].itemId,
+    kind: "discarded",
+    _authenticatedOwner: "owner-8",
+    confirmedBy: "owner-8",
+    confirmedItemId: begun8.blockers[0].itemId,
+    acknowledgeCaptureFailure: true,
+    confirmedReason: "owner verified uncaptured tab can be discarded",
+  })
+  // Step 8c: Setup continues the EXACT held operation via `--upgrade --cutover-operation <op>`
+  //          and succeeds without calling Begin (preserving the bound uncaptured discard!).
+  events8.length = 0
+  await runSetup({ ...h8.options, controlPlaneUrl: h8.options.apiUrl, version: next8.version, kernelCommand: kernelCommand8 }, ["--upgrade", "--cutover-operation", heldOp])
+  assert.equal(events8.some(c => c[0] === "--owner-managed-cutover-begin"), false, "continuation must skip Begin so bound uncaptured discard is preserved")
+  assert.ok(events8.some(c => c[0] === "--owner-managed-cutover-verify" && c[1] === heldOp))
+  assert.ok(events8.some(c => c[0] === "--owner-managed-cutover-commit-stop" && c[1] === heldOp && c[2] === `handoff-${heldOp}`))
+  assert.equal(await readlink(join(h8.root, "current")), `releases/${next8.digest.slice(7)}`)
+
+  // 9. Finding 5: Lost successful Verify reply through real Setup entry point:
+  //    Verify #1 installs handoffToken server-side before the reply is dropped. Setup's Abort
+  //    sees cutover_stop_handoff_protected, recovers handoffToken via Verify(op), and cleanly
+  //    aborts to reopen admission and page editing without stopping the host.
+  const h9 = await harness(t); await installLocal(h9.options)
+  const nextDir9 = join(h9.dir, "cand-9"); await mkdir(nextDir9)
+  const next9 = await setupFixture(nextDir9, { version: "0.6.7", keys: h9.f.keys }); await h9.serve(next9)
+  let fenced9 = false
+  let serverToken9 = null
+  let verifyAttempts9 = 0
+  const calls9 = []
+  const stops9 = []
+  await assert.rejects(
+    runSetup({
+      ...h9.options,
+      controlPlaneUrl: h9.options.apiUrl,
+      version: next9.version,
+      serviceManager: async args => {
+        if (args[0] === "disable") stops9.push(args)
+        return h9.options.serviceManager(args)
+      },
+      kernelCommand: async args => {
+        calls9.push([...args])
+        const op = args[1]
+        if (args[0] === "--owner-managed-ready") return { connected: true, appTabCutoverBarrier: true, kernelId: "k9", machineId: "m9", userId: "u9", publicKeyThumbprint: "p9" }
+        if (args[0] === "--owner-managed-cutover-begin") {
+          fenced9 = true
+          serverToken9 = null
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op } }
+        }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          verifyAttempts9 += 1
+          serverToken9 = serverToken9 ?? `handoff-${op}`
+          if (verifyAttempts9 === 1) {
+            throw new Error("lost Verify reply after server installed handoffToken")
+          }
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op, handoffToken: serverToken9, leaseRemainingMs: 250_000 } }
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          if (serverToken9 && args[2] !== serverToken9) {
+            return { ready: false, blockers: [{ kind: "cutover_stop_handoff_protected", message: "handoffToken required" }], state: { admissionClosed: true, operationId: op } }
+          }
+          fenced9 = false
+          serverToken9 = null
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }, ["--upgrade"]),
+    /lost Verify reply/,
+  )
+  assert.equal(fenced9, false, "Setup must recover handoffToken after lost Verify reply and release the fence cleanly")
+  assert.equal(stops9.length, 0, "lost Verify reply must not stop the host")
+  assert.deepEqual(
+    calls9.map(c => c[0]),
+    [
+      "--owner-managed-ready",
+      "--owner-managed-cutover-begin",
+      "--owner-managed-cutover-verify",
+      "--owner-managed-cutover-abort",
+      "--owner-managed-cutover-verify",
+      "--owner-managed-cutover-abort",
+    ],
+  )
+  await assert.rejects(lstat(join(h9.root, "upgrade.json")), { code: "ENOENT" })
 })

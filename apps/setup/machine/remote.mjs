@@ -14,9 +14,10 @@ const here = dirname(fileURLToPath(import.meta.url))
 const digestOf = bytes => `sha256:${createHash("sha256").update(bytes).digest("hex")}`
 const fail = message => { throw new Error(message) }
 export function validateRequest(r) {
-  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).some(k => !["action", "installId", "port", "releaseDigest", "offlineUpgrade"].includes(k))) fail("invalid install request")
+  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).some(k => !["action", "installId", "port", "releaseDigest", "offlineUpgrade", "cutoverOperationId"].includes(k))) fail("invalid install request")
   if (!["install", "start", "stop", "remove", "upgrade", "repair", "inspect", "preflight"].includes(r.action)) fail("invalid install action")
   if (r.offlineUpgrade !== undefined && (typeof r.offlineUpgrade !== "boolean" || r.action !== "upgrade")) fail("offlineUpgrade must be a boolean for upgrade requests")
+  if (r.cutoverOperationId !== undefined && (typeof r.cutoverOperationId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(r.cutoverOperationId) || r.action !== "upgrade" || r.offlineUpgrade === true)) fail("cutoverOperationId must be a valid operation ID for online upgrade requests")
   if (!/^[a-z][a-z0-9-]{0,47}$/.test(r.installId ?? "")) fail("install ID must be 1-48 lowercase letters, digits or hyphens")
   if (!Number.isInteger(r.port) || r.port < 1024 || r.port > 65534 || [43117, 43118, 43119, 43120].includes(r.port)) fail("choose a distinct unprivileged loopback port, other than the ordinary 43118 default")
   if (!/^sha256:[a-f0-9]{64}$/.test(r.releaseDigest ?? "")) fail("a pinned signed release digest is required")

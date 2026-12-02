@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { accessSync, constants as fsConstants } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -571,8 +573,10 @@ test("BRIDGE_SOURCE __charioxCutoverProtectOutgoing blocks pointer/control edits
   const captured = await ctx.__charioxCutoverProtectOutgoing("cutover", 1000);
   assert.equal(fenceActiveDuringBeforeUpdate, true, "edit fence must already be active when beforeUpdate runs");
   assert.equal(doc.documentElement.inert, true, "documentElement.inert must be enabled under fence");
-  assert.equal(mockButton.disabled, true, "interactive buttons must be disabled under fence");
-  assert.equal(mockInput.disabled, true, "inputs must be disabled under fence");
+  assert.equal(mockButton.disabled, false, "fence must NOT mutate el.disabled so native FormData stays intact");
+  assert.equal(mockInput.disabled, false, "fence must NOT mutate el.disabled so native FormData stays intact");
+  assert.equal(mockButton.getAttribute("aria-disabled"), "true");
+  assert.equal(mockInput.getAttribute("aria-disabled"), "true");
   assert.equal(captured.ok, true);
   assert.equal(captured.hookInstalled, true);
   assert.equal(captured.dirty, true);
@@ -591,11 +595,11 @@ test("BRIDGE_SOURCE __charioxCutoverProtectOutgoing blocks pointer/control edits
     assert.equal(stopped, true, `${eventType} must stopImmediatePropagation under fence`);
   }
 
-  // Releasing the fence restores inert and control disabled states cleanly.
+  // Releasing the fence restores inert and aria-disabled states cleanly.
   ctx.__charioxCutoverFence(false);
   assert.equal(doc.documentElement.inert, false);
-  assert.equal(mockButton.disabled, false);
-  assert.equal(mockInput.disabled, false);
+  assert.equal(mockButton.getAttribute("aria-disabled"), null);
+  assert.equal(mockInput.getAttribute("aria-disabled"), null);
 
   // Scenario B: A throwing beforeUpdate handler MUST fail cutover capture (not report clean!).
   const failDoc = makeMockDoc([]);
@@ -2041,4 +2045,203 @@ test("legacy beforeUpdate keys survive live + cold inventory alongside preferenc
   assert.equal(r2Begin.status, "holding", "restarted controller MUST NOT accept stale persisted Saved resolution after superseding Save B");
   assert.ok(r2Begin.blockers.some((b) => b.kind === "profile_draft" && b.itemId === profA.id), "cold profile draft A must hold after restart");
   assert.ok(r2Begin.blockers.some((b) => b.kind === "outgoing_draft" && b.itemId === outgoingA.id), "outgoing recovery copy A must hold after restart");
+});
+
+// Real LevelDB WAL (`000003.log`, 285 bytes) captured verbatim from Google Chrome 158.0.8127.89
+// on `https://app.legacy-notes.invalid` WITHOUT any `chariox.cutover.draft-keys.v1` index
+// (matching a cold profile produced by the previous bridge before L17):
+// - ordinary preference `theme = "dark"`
+// - legacy beforeUpdate draft `editorDraft = '{"base":2,"title":"legacy-café"}'` (Latin-1 `0xe9`)
+const REAL_CHROME_158_PREINDEX_LS_LOG = Buffer.from(
+  "9a1bdc35170001010000000000000001000000010756455253494f4e01315338b9f6f80001020000000000000004000000012e5f68747470733a2f2f6170702e6c65676163792d6e6f7465732e696e76616c69640001656469746f72447261667421017b2262617365223a322c227469746c65223a226c65676163792d636166e9227d01285f68747470733a2f2f6170702e6c65676163792d6e6f7465732e696e76616c696400017468656d6505016461726b012b4d4554414143434553533a68747470733a2f2f6170702e6c65676163792d6e6f7465732e696e76616c69640908efcf94d2e887f01701254d4554413a68747470733a2f2f6170702e6c65676163792d6e6f7465732e696e76616c69640b08efcf94d2e887f0171038",
+  "hex",
+);
+
+test("pre-index cold Chrome profile preserves legacy draft while skipping preference, Univer save slot supersedes distinct workbook IDs, and real Chromium preserves FormData under fence", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-r11-"));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const recoveryDir = join(dir, "recovery");
+
+  // 1. Cold real Chrome 158 profile produced by the PREVIOUS bridge (NO draft-keys index!):
+  //    MUST preserve `editorDraft` (Latin-1 `legacy-café`) in both inventory and durable recovery
+  //    store while keeping `theme = "dark"` out of dirty drafts.
+  const preIndexProfile = join(dir, "pre-index-profile");
+  const preIndexLs = join(preIndexProfile, "Default", "Local Storage", "leveldb");
+  await mkdir(preIndexLs, { recursive: true });
+  await writeFile(join(preIndexLs, "000003.log"), REAL_CHROME_158_PREINDEX_LS_LOG);
+  const preDisk = await readProfileDraftsFromDisk(preIndexProfile);
+  assert.equal(preDisk.length, 1, "unclassified pre-index profile must preserve editorDraft and skip scalar preference theme");
+  assert.equal(preDisk[0].storageKey, "editorDraft");
+  assert.equal(JSON.parse(JSON.parse(preDisk[0].payloadBytes.toString("utf8")).editorDraft).title, "legacy-café");
+
+  const { browser: bPre } = fakeCutoverBrowser();
+  const tabsPre = new AppTabs(bPre, { cutover: { profileDir: preIndexProfile, recoveryDir } });
+  const preBegin = await tabsPre.beginCutover({ operationId: "op-pre-index" });
+  assert.equal(preBegin.status, "holding");
+  assert.equal(preBegin.profileDrafts.length, 1);
+  assert.ok(preBegin.profileDrafts[0].copyPath, "unclassified legacy draft must be durably copied to recoveryDir");
+
+  // 2. Univer single backend storage slot (`workbook`):
+  //    Retained outgoing recovery copy for workbook A (`id: "wb-alpha"`, saved at rev 1),
+  //    followed by saving workbook B (`id: "wb-beta"`, DIFFERENT embedded ID!, saved at rev 2):
+  //    B overwrites Univer's single installation slot, so A MUST NOT reconcile against historical R1!
+  const { browser: bSlot, connection: cSlot, pageState: psSlot } = fakeCutoverBrowser();
+  const tabsSlot = new AppTabs(bSlot, { cutover: { recoveryDir } });
+  const slotOpen = await tabsSlot.open({ origin_label: "univer-slot", installation_id: "univer-slot", assets: [asset("index.html", "<p>u</p>")] });
+  const slotSession = [...tabsSlot.apps.keys()][0];
+  await cSlot.emit({ method: "Page.frameNavigated", sessionId: slotSession, params: { frame: { loaderId: "doc-slot-1" } } });
+  const wbAlpha = { id: "wb-alpha", name: "Alpha", sheetOrder: ["s1"], sheets: { s1: { id: "s1", name: "S1", cellData: { 0: { 0: { v: "ALPHA" } } } } } };
+  const wbBeta = { id: "wb-beta", name: "Beta", sheetOrder: ["s1"], sheets: { s1: { id: "s1", name: "S1", cellData: { 0: { 0: { v: "BETA" } } } } } };
+  psSlot.set(slotSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "univer-slot", payload: { localStorage: { "chariox.univer.draft": JSON.stringify({ base: 0, workbook: wbAlpha }) }, formDrafts: {} } },
+  });
+  await tabsSlot.reload({ target_id: slotOpen.target_id, assets: [asset("index.html", "<p>v2</p>")] });
+  psSlot.set(slotSession, { fenced: false, draft: { dirty: false } });
+  const commitSlotSave = async (tag, wb, prevV, nextV) => {
+    const text = JSON.stringify({ format: "chariox-univer-workbook", version: 1, workbook: wb });
+    await cSlot.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: slotSession,
+      params: { name: "__charioxAppCall", payload: JSON.stringify({ id: `sw-${tag}`, method: "write_file", params: { name: `save-${tag}.univer.json`, text, offset: 0, final: true, offer: false } }) },
+    });
+    await tabsSlot.takeCalls();
+    await tabsSlot.respond({ target_id: slotOpen.target_id, call_id: `sw-${tag}`, result: { written: text.length } });
+    await cSlot.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: slotSession,
+      params: { name: "__charioxAppCall", payload: JSON.stringify({ id: `ss-${tag}`, method: "save_workbook", params: { name: `save-${tag}.univer.json`, version: prevV } }) },
+    });
+    await tabsSlot.takeCalls();
+    return (await tabsSlot.respond({ target_id: slotOpen.target_id, call_id: `ss-${tag}`, result: { version: nextV } })).cutoverSaveReceipt;
+  };
+  await commitSlotSave("alpha", wbAlpha, 0, 1);
+  await commitSlotSave("beta", wbBeta, 1, 2);
+
+  const slotBegin = await tabsSlot.beginCutover({ operationId: "op-univer-slot" });
+  assert.equal(slotBegin.status, "holding", "saving workbook B with a distinct embedded ID overwrites Univer's single slot and MUST supersede A");
+  assert.ok(slotBegin.blockers.some((b) => b.kind === "outgoing_draft"));
+
+  // 3. Real Chromium test of the actual bridge with a FormData-based beforeUpdate handler on a
+  //    checkbox-only + radio form: fencing MUST NOT empty `new FormData(form)` and MUST still
+  //    block real pointer clicks from toggling controls while fenced!
+  const chromeCandidates = [
+    process.env.CHARIOX_KERNEL_BROWSER_EXECUTABLE,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+  ].filter(Boolean);
+  const chromePath = chromeCandidates.find((p) => {
+    try { accessSync(p, fsConstants.X_OK); return true; } catch { return false; }
+  });
+  if (chromePath) {
+    const bridgeSrc = cSlot.sent.find((m) => m.method === "Page.addScriptToEvaluateOnNewDocument").params.source;
+    const chromeProfile = join(dir, "real-chrome-formdata");
+    const proc = spawn(chromePath, [
+      "--headless=new", "--no-sandbox", "--disable-gpu",
+      "--remote-debugging-port=0", "--ignore-certificate-errors",
+      `--user-data-dir=${chromeProfile}`, "about:blank",
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+    t.after(() => { try { proc.kill("SIGKILL"); } catch {} });
+    let stderr = "";
+    const wsUrl = await new Promise((resolve, reject) => {
+      const startupTimer = setTimeout(() => reject(new Error(`Chromium DevTools startup timeout: ${stderr}`)), 10_000);
+      startupTimer.unref?.();
+      proc.stderr.on("data", (chunk) => {
+        stderr += chunk.toString();
+        const m = /DevTools listening on (ws:\/\/\S+)/.exec(stderr);
+        if (m) { clearTimeout(startupTimer); resolve(m[1]); }
+      });
+    });
+    const ws = new WebSocket(wsUrl);
+    t.after(() => { try { ws.close(); } catch {} });
+    await new Promise((r) => ws.addEventListener("open", r, { once: true }));
+    let seq = 0;
+    const pending = new Map();
+    let navDone;
+    const navPromise = new Promise((r) => { navDone = r; });
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(ev.data.toString());
+      if (msg.id && pending.has(msg.id)) {
+        const p = pending.get(msg.id);
+        pending.delete(msg.id);
+        p.resolve(msg.result);
+      } else if (msg.method === "Fetch.requestPaused") {
+        const html = `<!doctype html><form id="prefs-form">
+          <input id="agree" type="checkbox" name="agree" value="yes">
+          <input id="plan-pro" type="radio" name="plan" value="pro">
+        </form><script>
+          window.chariox.view.beforeUpdate(() => {
+            const data = Object.fromEntries(new FormData(document.getElementById("prefs-form")).entries());
+            localStorage.setItem("formDataDraft", JSON.stringify(data));
+          });
+        </script>`;
+        ws.send(JSON.stringify({
+          id: ++seq,
+          sessionId: msg.sessionId,
+          method: "Fetch.fulfillRequest",
+          params: {
+            requestId: msg.params.requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: "content-type", value: "text/html; charset=utf-8" }],
+            body: Buffer.from(html).toString("base64"),
+          },
+        }));
+      } else if (msg.method === "Page.loadEventFired") {
+        navDone();
+      }
+    });
+    const send = (method, params = {}, sessionId = undefined) => new Promise((resolve) => {
+      const id = ++seq;
+      pending.set(id, { resolve });
+      ws.send(JSON.stringify(sessionId ? { id, sessionId, method, params } : { id, method, params }));
+    });
+    const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+    await send("Page.enable", {}, sessionId);
+    await send("Runtime.enable", {}, sessionId);
+    await send("Runtime.addBinding", { name: "__charioxAppCall" }, sessionId);
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: bridgeSrc }, sessionId);
+    await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.univer-slot.invalid/*" }] }, sessionId);
+    await send("Page.navigate", { url: "https://app.univer-slot.invalid/" }, sessionId);
+    await navPromise;
+
+    // Check both checkbox and radio button, then run the actual cutover capture hook under fence!
+    await send("Runtime.evaluate", {
+      expression: `(() => { document.getElementById("agree").checked = true; document.getElementById("plan-pro").checked = true; })()`,
+    }, sessionId);
+    const evalRes = await send("Runtime.evaluate", {
+      expression: `globalThis.__charioxCutoverProtectOutgoing("cutover", 5000, "op-real-chrome")`,
+      awaitPromise: true,
+      returnByValue: true,
+    }, sessionId);
+    const capturedReal = evalRes?.result?.value;
+    assert.equal(capturedReal?.ok, true, `real Chrome eval failed: ${JSON.stringify(evalRes)}`);
+    assert.equal(capturedReal?.dirty, true, "checkbox-only FormData beforeUpdate handler MUST capture dirty draft under fence");
+    assert.deepEqual(
+      JSON.parse(capturedReal.payload.localStorage.formDataDraft),
+      { agree: "yes", plan: "pro" },
+      "real Chromium new FormData(form) MUST include checked checkbox and radio values while fenced",
+    );
+
+    // Real pointer click via CDP Input.dispatchMouseEvent while fenced MUST NOT untoggle checkbox!
+    const rectRes = await send("Runtime.evaluate", {
+      expression: `(() => { const r = document.getElementById("agree").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+      returnByValue: true,
+    }, sessionId);
+    const pt = rectRes.result.value;
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 }, sessionId);
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 }, sessionId);
+    const stillChecked = await send("Runtime.evaluate", {
+      expression: `document.getElementById("agree").checked`,
+      returnByValue: true,
+    }, sessionId);
+    assert.equal(stillChecked.result.value, true, "real pointer click on checkbox MUST be blocked while cutover fence is active");
+
+    const exited = new Promise((r) => proc.once("close", r));
+    await send("Browser.close");
+    ws.close();
+    await exited;
+  }
 });

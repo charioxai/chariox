@@ -3,7 +3,7 @@
 export function installAppDrafts() {
   if (typeof document === 'undefined' || typeof location === 'undefined') return;
   const key = 'chariox.form-draft.v1:' + location.pathname;
-  const eligible = field => field.form && (!field.disabled || field.hasAttribute?.('data-chariox-cutover-disabled')) && !field.readOnly
+  const eligible = field => field.form && !field.disabled && !field.readOnly
     && (field.id || field.name)
     && /^(?:INPUT|TEXTAREA|SELECT)$/.test(field.tagName)
     && (field.tagName !== 'INPUT' || /^(?:text|search|url|email|tel|number|date|datetime-local|time)$/.test(field.type))

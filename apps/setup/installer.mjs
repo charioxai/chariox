@@ -132,7 +132,14 @@ export async function installLocal(options) {
 
   if (!apiUrl) fail("a control plane URL is required (build Setup with one or pass --api-url)")
   publicUrl(apiUrl)
-  validateRequest({ action, installId, port, releaseDigest: `sha256:${"a".repeat(64)}` })
+  validateRequest({
+    action,
+    installId,
+    port,
+    releaseDigest: `sha256:${"a".repeat(64)}`,
+    ...(action === "upgrade" && options.offlineUpgrade === true ? { offlineUpgrade: true } : {}),
+    ...(action === "upgrade" && options.cutoverOperationId ? { cutoverOperationId: options.cutoverOperationId } : {}),
+  })
   if (!home || !home.startsWith("/") || home === "/" || await realpath(home) !== home) fail("user HOME must be canonical and absolute")
   // Linux services run in the user's systemd manager: prove it exists before creating or downloading anything.
   // An injected service manager is a test seam and brings its own answer.
@@ -152,7 +159,14 @@ export async function installLocal(options) {
       const marker = JSON.parse(await regular(join(root, "install.json")))
       digest = marker.releaseDigest
     } else digest = await prepareRelease({ stage, version, platform, releaseBase, publicKeyHex })
-    const request = { action: action === "start" ? "repair" : action, installId, port, releaseDigest: digest, ...(action === "upgrade" && options.offlineUpgrade === true ? { offlineUpgrade: true } : {}) }
+    const request = {
+      action: action === "start" ? "repair" : action,
+      installId,
+      port,
+      releaseDigest: digest,
+      ...(action === "upgrade" && options.offlineUpgrade === true ? { offlineUpgrade: true } : {}),
+      ...(action === "upgrade" && options.cutoverOperationId ? { cutoverOperationId: options.cutoverOperationId } : {}),
+    }
     const adapter = bundleAdapter({ version, platform, extractorSource })
     const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), ...(servicePersistence ? { servicePersistence } : {}), ...(agentConfinement ? { agentConfinement } : {}), ...(kernelCommand ? { kernelCommand } : {}), ...(options.cutoverBarrier ? { cutoverBarrier: options.cutoverBarrier } : {}) }
     if (platform === "linux-x64" && options.providerArtifacts && action === "install") {
