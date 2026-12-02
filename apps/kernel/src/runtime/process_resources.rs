@@ -319,6 +319,16 @@ impl Run {
         Self::adopt(&std::path::Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
     }
 
+    /// Keeps the run's freeze from completing, as a member the host cannot
+    /// freeze in time would.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn never_frozen_for_test(&self) {
+        cgroup::UNFREEZABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.cgroup.path().to_path_buf());
+    }
+
     /// Where the run is, for a record a later kernel life reads (`Run::adopt`).
     #[cfg(target_os = "linux")]
     pub(crate) fn path(&self) -> &std::path::Path {

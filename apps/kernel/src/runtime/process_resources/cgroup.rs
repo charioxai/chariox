@@ -126,6 +126,10 @@ impl Budget {
     }
 }
 
+/// Runs whose freeze a test keeps from completing.
+#[cfg(test)]
+pub(super) static UNFREEZABLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// One run's cgroup. Dropping it ends what still runs there.
 pub(super) struct Domain {
     path: PathBuf,
@@ -265,7 +269,17 @@ impl Domain {
     /// before its signal. Only the run's own members are read. Whether all of
     /// them are gone.
     pub fn end_tree_of(&self, leader: u32) -> bool {
-        let frozen = self.freeze(true) && self.wait_frozen();
+        let requested = self.freeze(true);
+        if !(requested && self.wait_frozen()) {
+            // Unfrozen, a member read here may exit and its PID go to another
+            // process before the signal: nothing is signalled, and a later
+            // attempt tries again. The request never stays behind to hold the
+            // jobs the run keeps.
+            if requested {
+                self.freeze(false);
+            }
+            return false;
+        }
         let members = self.pids().unwrap_or_default();
         let parents: BTreeMap<u32, u32> = members
             .iter()
@@ -288,9 +302,7 @@ impl Domain {
             // SAFETY: a member of the frozen run, which cannot exit before this signal.
             unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
         }
-        if frozen {
-            self.freeze(false);
-        }
+        self.freeze(false);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         let alive = || {
             let members = self.pids().unwrap_or_default();
@@ -303,6 +315,14 @@ impl Domain {
     }
 
     fn wait_frozen(&self) -> bool {
+        #[cfg(test)]
+        if UNFREEZABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&self.path)
+        {
+            return false;
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
             let frozen = std::fs::read_to_string(self.path.join("cgroup.events"))
