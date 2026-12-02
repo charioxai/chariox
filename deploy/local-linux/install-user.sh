@@ -56,6 +56,13 @@ case "$command" in
     [[ -f "$worker" && -x "$worker" ]] || die "$worker is missing; an installed kernel cannot run any App without the worker built with it"
     cli=$(dirname -- "$kernel")/chariox
     [[ -f "$cli" && -x "$cli" ]] || die "$cli is missing; use the chariox CLI bundled with this kernel"
+    # Row 497: Room Browser video runs through the kernel's native codec, which loads only the FFmpeg major the kernel
+    # was built with. One whose codec library does not load here would show every video as stills: refuse it. (A kernel
+    # without native display does not know the probe; a missing OpenH264 is installed on first use.)
+    if ! probe=$("$kernel" --display-native-codec-probe 2>&1 >/dev/null); then
+      missing=$(grep -m1 '^MD-DISPLAY: native codec unavailable: requires lib' <<<"$probe") &&
+        die "this kernel's native video codec does not load on this machine: ${missing#MD-DISPLAY: native codec unavailable: }. Without it the Room Browser shows video only as still pictures"
+    fi
     restart=0
     install -d -m 0700 "$HOME/.chariox" "$HOME/.chariox/logs" "$HOME/.config/chariox"
     put "$cli" "$CLI" 0755 || :

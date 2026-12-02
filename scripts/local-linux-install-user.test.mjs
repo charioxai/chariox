@@ -86,3 +86,23 @@ test("the user install refuses a kernel without its bundled CLI before installin
   assert.match(result.stderr, /chariox is missing/)
   assert.equal(existsSync(join(home, ".local/bin")), false)
 })
+
+// Row 497: an L16 kernel built for FFmpeg 59 went onto hosts with only FFmpeg 62 and showed every Room Browser video as
+// once-a-second stills. The install asks the kernel's own codec probe and refuses one whose codec library does not load
+// here; a kernel that only lacks OpenH264 (installed on first use) or has no native display at all installs as before.
+test("the user install refuses a kernel whose native codec library does not load on this machine", async t => {
+  const { home, bundle, run } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const probe = async body => { await writeFile(kernel, `#!/bin/sh\nif [ "$1" = --display-native-codec-probe ]; then ${body}; fi\necho chariox-kernel\n`); await chmod(kernel, 0o755) }
+  await probe('echo "MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI; install that library or rebuild the kernel for this distribution (other FFmpeg majors are incompatible)" >&2; echo "MD-DISPLAY: native stage native_codec_unavailable" >&2; exit 1')
+  const refused = run("install", "--kernel", kernel)
+  assert.notEqual(refused.status, 0)
+  assert.match(refused.stderr, /requires libavcodec\.so\.59/)
+  assert.match(refused.stderr, /video/)
+  assert.equal(existsSync(join(home, ".local/bin/chariox-kernel")), false)
+  for (const body of ['echo "MD-DISPLAY: native stage native_codec_unavailable" >&2; exit 1', 'echo "error: unknown argument" >&2; exit 2', 'echo "MP-08/MP-10: native decoder libavcodec.so.62"; exit 0']) {
+    await probe(body)
+    const installed = run("install", "--kernel", kernel)
+    assert.equal(installed.status, 0, installed.stderr)
+  }
+})
