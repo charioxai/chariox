@@ -150,51 +150,50 @@ fn swap_state(value: &mut serde_json::Value, from: &str, to: &str) {
 /// A row an agent or a client reads about one piece of work names it `work_id`, and finished work
 /// `completed`.
 pub(crate) fn work_row(row: serde_json::Value) -> serde_json::Value {
-    let mut row = rename_row(
-        row,
-        ("task_id", "work_id"),
-        ("completion_task_id", "completion_work_id"),
-    );
+    let mut row = rename_row(row, ("task_id", "work_id"), work_obligation);
     if let Some(state) = row.get_mut("state") {
         swap_state(state, "done", "completed");
     }
     row
 }
+/// An obligation as an agent or a client reads it, in its work row or alone: `completion_work_id`
+/// names the work that completes it.
+pub(crate) fn work_obligation(obligation: serde_json::Value) -> serde_json::Value {
+    rename_key(obligation, "completion_task_id", "completion_work_id")
+}
 /// The stored form of a row a client sent with work keys.
 fn task_row(row: serde_json::Value) -> serde_json::Value {
-    let mut row = rename_row(
-        row,
-        ("work_id", "task_id"),
-        ("completion_work_id", "completion_task_id"),
-    );
+    let mut row = rename_row(row, ("work_id", "task_id"), |obligation| {
+        rename_key(obligation, "completion_work_id", "completion_task_id")
+    });
     if let Some(state) = row.get_mut("state") {
         swap_state(state, "completed", "done");
     }
     row
 }
-/// A row and each of its obligations name their work with the given keys.
+/// A row names its work with the given keys, and each of its obligations reads as `obligation`
+/// gives it.
 fn rename_row(
-    mut row: serde_json::Value,
+    row: serde_json::Value,
     (id_from, id_to): (&str, &str),
-    (completion_from, completion_to): (&str, &str),
+    obligation: impl Fn(serde_json::Value) -> serde_json::Value,
 ) -> serde_json::Value {
-    let Some(fields) = row.as_object_mut() else {
-        return row;
-    };
-    if let Some(id) = fields.remove(id_from) {
-        fields.insert(id_to.into(), id);
-    }
-    let obligations = fields
+    let mut row = rename_key(row, id_from, id_to);
+    let obligations = row
         .get_mut("obligations")
         .and_then(serde_json::Value::as_array_mut);
-    for obligation in obligations.into_iter().flatten() {
-        if let Some(fields) = obligation.as_object_mut() {
-            if let Some(id) = fields.remove(completion_from) {
-                fields.insert(completion_to.into(), id);
-            }
-        }
+    for each in obligations.into_iter().flatten() {
+        *each = obligation(each.take());
     }
     row
+}
+fn rename_key(mut object: serde_json::Value, from: &str, to: &str) -> serde_json::Value {
+    if let Some(fields) = object.as_object_mut() {
+        if let Some(value) = fields.remove(from) {
+            fields.insert(to.into(), value);
+        }
+    }
+    object
 }
 /// The key an agent reads for a stored key naming a piece of work: `task_id` is `work_id`,
 /// `child_task_id` is `child_work_id`, `task_state` is `work_state`; other keys are unchanged.

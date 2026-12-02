@@ -1,6 +1,8 @@
 use super::list_page::{self, CreationKey, LIST_ROWS};
 use super::*;
-use crate::durable_state::agent_lifecycle::{self as ledger, work_row, AgentTaskExecution};
+use crate::durable_state::agent_lifecycle::{
+    self as ledger, work_obligation, work_row, AgentTaskExecution,
+};
 use crate::transport::runtime_tools::RuntimeToolResult;
 use serde_json::{json, Value};
 
@@ -44,7 +46,7 @@ impl KernelRuntimeState {
                             let position = index + 1;
                             (obligations_cursor.is_none_or(|before| position < before as usize)
                                 && (include_history || obligation.requires_resolution()))
-                            .then(|| (position, json!(obligation)))
+                            .then(|| (position, work_obligation(json!(obligation))))
                         },
                     ),
                     OBLIGATIONS_BYTES,

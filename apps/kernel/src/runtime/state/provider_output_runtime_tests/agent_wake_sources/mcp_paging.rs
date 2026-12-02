@@ -300,3 +300,67 @@ async fn mcp_paging_subscriptions_puts_live_registrations_ahead_of_history() {
     assert_eq!(first["work"]["work_id"], task.task_id.as_str());
     assert!(first["work"].get("task_id").is_none(), "{first}");
 }
+
+/// The work listing and opening that work by `work_id` give an obligation the same keys: both name
+/// the work that completes it `completion_work_id`.
+#[tokio::test]
+async fn listed_and_opened_work_name_an_obligations_completing_work_alike() {
+    let f = fixture("paging-obligation-keys", true).await;
+    let parent = f.begin(&f.prompt_id);
+    let token = auth(&f).await;
+    let now = crate::session::unix_epoch_ms();
+    for operation in [
+        Operation::RegisterObligation {
+            owner: "local".into(),
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: f.prompt_id.clone(),
+            run: Some(f.run.clone()),
+            id: "delegate-obligation".into(),
+            kind: "delegate".into(),
+            resource: Some("child-agent".into()),
+            now,
+        },
+        Operation::DispatchReceipt {
+            id: "delegate-obligation".into(),
+            accepted: true,
+            resource: Some("child-agent".into()),
+        },
+        Operation::Begin {
+            owner: "local".into(),
+            room: f.room.clone(),
+            agent: "child-agent".into(),
+            prompt: "child-work".into(),
+            run: None,
+            now,
+        },
+        Operation::BindDelegate {
+            parent_task: parent.task_id.clone(),
+            child_task: "child-work".into(),
+        },
+    ] {
+        f.store().agent_lifecycle(operation).unwrap();
+    }
+    let page = |arguments| async {
+        mcp_payload(
+            f.runtime
+                .dispatch_authenticated_runtime_tool_call(&token, AGENTS, arguments)
+                .await
+                .unwrap(),
+        )
+    };
+
+    let listed = page(json!({})).await;
+    let row = listed["agent_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["work_id"] == parent.task_id.as_str())
+        .cloned()
+        .unwrap();
+    let opened = page(json!({"work_id": parent.task_id})).await;
+    assert_eq!(row["obligations"], opened["obligations"]);
+    let obligation = &opened["obligations"][0];
+    assert_eq!(obligation["completion_work_id"], "child-work", "{opened}");
+    assert!(obligation.get("completion_task_id").is_none(), "{opened}");
+}
