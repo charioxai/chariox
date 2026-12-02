@@ -582,6 +582,21 @@ impl<'a> RemoteLeaseRuntime<'a> {
         std::fs::create_dir(folder).map_err(refused)
     }
 
+    /// The fresh folder belongs to the agent: the home keeps it in the binding and names it when it
+    /// renews the lease, so the agent works on there after this worker restarted.
+    pub(crate) fn record_created_folder(
+        &mut self,
+        mut agent: LeasedAgent,
+        folder: &Path,
+    ) -> LeasedAgent {
+        let folder = folder.display().to_string();
+        if let Some(stored) = self.app.leased_agents.get_mut(&agent.id) {
+            stored.created_worktree_id = Some(folder.clone());
+        }
+        agent.created_worktree_id = Some(folder);
+        agent
+    }
+
     /// A refused leased spawn removes the fresh folder it made, unless a backing agent was already
     /// registered in it. A folder that stays is named in the refusal.
     pub(crate) fn remove_unused_fresh_folder(
