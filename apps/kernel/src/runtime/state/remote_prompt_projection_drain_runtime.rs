@@ -857,6 +857,7 @@ impl KernelRuntimeState {
             )
     }
 
+    #[cfg(test)]
     pub(super) async fn project_remote_runtime_projection_event(
         &self,
         authority: crate::runtime::relay_peer_authority::RemoteProjectionAuthority,
