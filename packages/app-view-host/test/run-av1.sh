@@ -34,17 +34,39 @@ apps_root=$(realpath "${CHARIOX_APPS_ROOT:-$oss_root/..}")
 export CHARIOX_APPS_ROOT="$apps_root"
 excalidraw_dir="$apps_root/chariox-app-excalidraw"
 univer_dir="$apps_root/chariox-app-univer"
-for dir in "$excalidraw_dir" "$univer_dir"; do
-  if [[ ! -d "$dir" ]]; then echo "Missing standalone App checkout: $dir (set CHARIOX_APPS_ROOT)" >&2; exit 2; fi
-done
+verify_repo_head() {
+  local label=$1 dir=$2 canon top head
+  if [[ ! -d "$dir" ]]; then
+    echo "Missing standalone $label checkout: $dir (set CHARIOX_APPS_ROOT)" >&2
+    return 2
+  fi
+  canon=$(realpath "$dir")
+  top=$(git -C "$canon" rev-parse --show-toplevel) || {
+    echo "Not a Git checkout for $label: $canon" >&2
+    return 2
+  }
+  if [[ "$(realpath "$top")" != "$canon" ]]; then
+    echo "Standalone $label checkout must be its own Git worktree root (got $canon inside $top)" >&2
+    return 2
+  fi
+  head=$(git -C "$canon" rev-parse --verify 'HEAD^{commit}') || {
+    echo "Standalone $label checkout has no valid HEAD commit: $canon" >&2
+    return 2
+  }
+  printf '%s' "$head"
+}
+oss_head=$(verify_repo_head oss "$oss_root")
+cloud_head=$(verify_repo_head cloud "$cloud_root")
+excalidraw_head=$(verify_repo_head excalidraw "$excalidraw_dir")
+univer_head=$(verify_repo_head univer "$univer_dir")
 {
-  printf 'oss\t%s\n' "$(git -C "$oss_root" rev-parse HEAD)"
+  printf 'oss\t%s\n' "$oss_head"
   git -C "$oss_root" status --porcelain
-  printf 'cloud\t%s\n' "$(git -C "$cloud_root" rev-parse HEAD)"
+  printf 'cloud\t%s\n' "$cloud_head"
   git -C "$cloud_root" status --porcelain
-  printf 'excalidraw\t%s\n' "$(git -C "$excalidraw_dir" rev-parse HEAD)"
+  printf 'excalidraw\t%s\n' "$excalidraw_head"
   git -C "$excalidraw_dir" status --porcelain
-  printf 'univer\t%s\n' "$(git -C "$univer_dir" rev-parse HEAD)"
+  printf 'univer\t%s\n' "$univer_head"
   git -C "$univer_dir" status --porcelain
   df -h /
   free -h
