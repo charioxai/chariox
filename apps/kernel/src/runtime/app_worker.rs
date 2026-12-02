@@ -118,8 +118,8 @@ enum Phase {
 struct Admission {
     phase: Mutex<Phase>,
     changed: watch::Sender<Phase>,
-    cancellation: WorkerCancellation,
-    ending: WorkerEnding,
+    cancellation: Option<WorkerCancellation>,
+    ending: Option<WorkerEnding>,
     broker: Weak<dyn Broker>,
     broker_draining: std::sync::atomic::AtomicBool,
     /// Set for a staged worker that migrates its data before it registers.
@@ -190,7 +190,9 @@ impl Admission {
             Err(poisoned) => *poisoned.into_inner() = Phase::Stopped,
         }
         self.changed.send_replace(Phase::Stopped);
-        self.cancellation.cancel();
+        if let Some(ref cancellation) = self.cancellation {
+            cancellation.cancel();
+        }
         self.notify_broker_draining();
     }
     fn notify_broker_draining(&self) {
@@ -373,7 +375,11 @@ impl LiveWorker {
         if self.admission.closed_error() == AppWorkerError::Updating {
             return AppWorkerError::Updating;
         }
-        match self.admission.ending.failure(ENDING_WAIT).await {
+        let ending = match self.admission.ending.as_ref() {
+            Some(ending) => ending.failure(ENDING_WAIT).await,
+            None => None,
+        };
+        match ending {
             Some(chariox_app_runtime::worker_process::WorkerError::MemoryLimit) => {
                 AppWorkerError::MemoryLimit
             }
@@ -381,6 +387,75 @@ impl LiveWorker {
         }
     }
 }
+#[cfg(test)]
+pub(crate) struct TestInMemoryWorkerGuard {
+    _live: Arc<LiveWorker>,
+    peer_task: Option<PeerTask>,
+}
+
+#[cfg(test)]
+impl Drop for TestInMemoryWorkerGuard {
+    fn drop(&mut self) {
+        self._live.admission.stop();
+        self._live.peer.close();
+        let _ = self.peer_task.take();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn activate_in_memory_test_worker(
+    owner: &str,
+    catalog: Arc<EventCatalog>,
+    peer: WorkerPeer,
+    peer_task: PeerTask,
+) -> (ActivatedApp, TestInMemoryWorkerGuard) {
+    let (changed, _) = watch::channel(Phase::Active);
+    let admission = Arc::new(Admission {
+        phase: Mutex::new(Phase::Active),
+        changed,
+        cancellation: None,
+        ending: None,
+        broker: Weak::<DummyTestBroker>::new(),
+        broker_draining: std::sync::atomic::AtomicBool::new(false),
+        migrating: std::sync::atomic::AtomicBool::new(false),
+        updating: std::sync::atomic::AtomicBool::new(false),
+        deliveries: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let live = Arc::new(LiveWorker {
+        owner: owner.to_owned(),
+        catalog,
+        peer,
+        admission,
+        residency: Residency::new(crate::session::unix_epoch_ms()),
+    });
+    let activated = ActivatedApp(Arc::downgrade(&live));
+    (
+        activated,
+        TestInMemoryWorkerGuard {
+            _live: live,
+            peer_task: Some(peer_task),
+        },
+    )
+}
+
+#[cfg(test)]
+struct DummyTestBroker;
+#[cfg(test)]
+impl Broker for DummyTestBroker {
+    fn handle(
+        &self,
+        _: chariox_app_runtime::worker_peer::BrokerRequest,
+    ) -> chariox_app_runtime::worker_peer::BrokerFuture {
+        Box::pin(async {
+            Err(chariox_app_runtime::wire::RemoteError {
+                code: "TEST_UNSUPPORTED".into(),
+                message: "In-memory test broker".into(),
+                retryable: None,
+            })
+        })
+    }
+}
+
 impl ActivatedApp {
     pub(crate) fn lease(&self, trusted_owner: &str) -> Result<AppWorkerLease, AppWorkerError> {
         let live = self.0.upgrade().ok_or(AppWorkerError::Unavailable)?;

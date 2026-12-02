@@ -704,21 +704,101 @@ impl KernelRuntimeState {
         let mut hosts: Vec<Value> = Vec::new();
         let mut resolve_matched = 0usize;
 
-        // 1. User-domain kernel browser hosts (both live and cold on-disk profiles).
+        // 1. User-domain kernel browser hosts (both live and cold on-disk profiles) AND
+        // 2. Active Room browser controllers (running environment slices + locally leased
+        // Room browser controllers) fan out concurrently with bounded concurrency so
+        // multiple slow-but-healthy hosts/Tabs never serialize past Setup's RPC deadline.
+        const MAX_ROOM_CUTOVER_CONCURRENCY: usize = 8;
         let dispatch_kernel_host = match resolve_target_scope.as_deref() {
             None => true,
             Some(scope) => scope.starts_with("user:") || scope.starts_with("profile:"),
         };
-        if dispatch_kernel_host {
+        let kernel_host_fut = async {
+            if !dispatch_kernel_host {
+                return None;
+            }
             let browser_host = self.owned.kernel_browser_host.clone();
             let method = request.method();
             let params = request.params();
             let scope_filter = resolve_target_scope.clone();
-            match tokio::task::spawn_blocking(move || {
-                browser_host.cutover_barrier(method, params, scope_filter.as_deref())
-            })
-            .await
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    browser_host.cutover_barrier(method, params, scope_filter.as_deref())
+                })
+                .await,
+            )
+        };
+
+        let dispatch_rooms = match resolve_target_scope.as_deref() {
+            None => true,
+            Some(scope) => scope.starts_with("room:"),
+        };
+        let target_room_sessions: Vec<String> = if dispatch_rooms {
+            let mut room_sessions: BTreeSet<String> = self
+                .owned
+                .session_store
+                .list_all_sessions()
+                .into_iter()
+                .filter_map(|session| {
+                    let slice = self.owned.slice_store.environment_slice(session.id())?;
+                    (slice.status == crate::slice::SliceStatus::Running)
+                        .then(|| session.id().to_string())
+                })
+                .collect();
+            if self
+                .owned
+                .config_projection
+                .snapshot()
+                .room_environment_worker_binding
+                .is_none()
             {
+                if let Some(local_session_id) = self
+                    .owned
+                    .browser_controller_processes
+                    .local_leased_session_id()
+                {
+                    room_sessions.insert(local_session_id);
+                }
+            }
+            let target_room_session = resolve_target_scope
+                .as_deref()
+                .and_then(|scope| scope.strip_prefix("room:"));
+            room_sessions
+                .into_iter()
+                .filter(|session_id| target_room_session.is_none_or(|wanted| session_id == wanted))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let rooms_fut = async {
+            use futures_util::stream::{self, StreamExt};
+            let request_ref = &request;
+            stream::iter(
+                target_room_sessions
+                    .into_iter()
+                    .map(|session_id| async move {
+                        let scope = format!("room:{session_id}");
+                        let result = Box::pin(self.room_browser_controller_command(
+                            &session_id,
+                            RoomBrowserControllerCommand::AppView {
+                                request: request_ref.clone(),
+                            },
+                        ))
+                        .await;
+                        (scope, result)
+                    }),
+            )
+            .buffer_unordered(MAX_ROOM_CUTOVER_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await
+        };
+
+        let (kernel_host_outcome, mut room_outcomes) = tokio::join!(kernel_host_fut, rooms_fut);
+        room_outcomes.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        if let Some(outcome) = kernel_host_outcome {
+            match outcome {
                 Ok(Ok(results)) => {
                     for (scope, result) in results {
                         if action == AppTabCutoverBarrierAction::Resolve {
@@ -764,95 +844,44 @@ impl KernelRuntimeState {
             }
         }
 
-        // 2. Active Room browser controllers: BOTH running environment slices AND any
-        // locally leased Room browser controller that has no environment-slice record.
-        let dispatch_rooms = match resolve_target_scope.as_deref() {
-            None => true,
-            Some(scope) => scope.starts_with("room:"),
-        };
-        if dispatch_rooms {
-            let mut room_sessions: BTreeSet<String> = self
-                .owned
-                .session_store
-                .list_all_sessions()
-                .into_iter()
-                .filter_map(|session| {
-                    let slice = self.owned.slice_store.environment_slice(session.id())?;
-                    (slice.status == crate::slice::SliceStatus::Running)
-                        .then(|| session.id().to_string())
-                })
-                .collect();
-            if self
-                .owned
-                .config_projection
-                .snapshot()
-                .room_environment_worker_binding
-                .is_none()
-            {
-                if let Some(local_session_id) = self
-                    .owned
-                    .browser_controller_processes
-                    .local_leased_session_id()
-                {
-                    room_sessions.insert(local_session_id);
-                }
-            }
-
-            let target_room_session = resolve_target_scope
-                .as_deref()
-                .and_then(|scope| scope.strip_prefix("room:"));
-            for session_id in room_sessions {
-                if let Some(wanted_session) = target_room_session {
-                    if session_id != wanted_session {
-                        continue;
+        for (scope, outcome) in room_outcomes {
+            match outcome {
+                Ok(RoomBrowserControllerResult::AppView {
+                    result: Some(value),
+                }) => {
+                    if action == AppTabCutoverBarrierAction::Resolve {
+                        resolve_matched += 1;
+                        hosts.push(json!({ "scope": scope, "result": value }));
+                    } else {
+                        collect_host_cutover_outcome(scope, value, &mut blockers, &mut hosts);
                     }
                 }
-                let scope = format!("room:{session_id}");
-                match Box::pin(self.room_browser_controller_command(
-                    &session_id,
-                    RoomBrowserControllerCommand::AppView {
-                        request: request.clone(),
-                    },
-                ))
-                .await
-                {
-                    Ok(RoomBrowserControllerResult::AppView {
-                        result: Some(value),
-                    }) => {
-                        if action == AppTabCutoverBarrierAction::Resolve {
-                            resolve_matched += 1;
-                            hosts.push(json!({ "scope": scope, "result": value }));
-                        } else {
-                            collect_host_cutover_outcome(scope, value, &mut blockers, &mut hosts);
-                        }
+                Ok(_) => {
+                    if action != AppTabCutoverBarrierAction::Resolve {
+                        blockers.push(json!({
+                            "kind": "host_unreachable",
+                            "scope": scope,
+                            "message": "Room browser controller returned no cutover barrier state",
+                        }));
                     }
-                    Ok(_) => {
-                        if action != AppTabCutoverBarrierAction::Resolve {
-                            blockers.push(json!({
-                                "kind": "host_unreachable",
-                                "scope": scope,
-                                "message": "Room browser controller returned no cutover barrier state",
-                            }));
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if action == AppTabCutoverBarrierAction::Resolve {
+                        if !message.contains("app_cutover_unknown_item")
+                            && !message.contains("Unknown cutover item")
+                        {
+                            return Err(DaemonError::MachineRequest {
+                                code: "app_cutover_resolve_failed".into(),
+                                message: format!("Room browser controller cutover resolution failed ({scope}): {message}"),
+                            });
                         }
-                    }
-                    Err(error) => {
-                        let message = error.to_string();
-                        if action == AppTabCutoverBarrierAction::Resolve {
-                            if !message.contains("app_cutover_unknown_item")
-                                && !message.contains("Unknown cutover item")
-                            {
-                                return Err(DaemonError::MachineRequest {
-                                    code: "app_cutover_resolve_failed".into(),
-                                    message: format!("Room browser controller cutover resolution failed ({scope}): {message}"),
-                                });
-                            }
-                        } else {
-                            blockers.push(json!({
-                                "kind": "host_unreachable",
-                                "scope": scope,
-                                "message": format!("Room browser controller cutover barrier failed: {message}"),
-                            }));
-                        }
+                    } else {
+                        blockers.push(json!({
+                            "kind": "host_unreachable",
+                            "scope": scope,
+                            "message": format!("Room browser controller cutover barrier failed: {message}"),
+                        }));
                     }
                 }
             }
@@ -1088,7 +1117,7 @@ fn parse_numeric_revision(rev: Option<&str>) -> Option<u64> {
     rev?.trim().parse::<u64>().ok()
 }
 
-fn extract_document_key_from_json(parsed: &Value, depth: usize) -> Option<String> {
+fn extract_explicit_document_key_from_json(parsed: &Value, depth: usize) -> Option<String> {
     if depth > 4 {
         return None;
     }
@@ -1119,16 +1148,24 @@ fn extract_document_key_from_json(parsed: &Value, depth: usize) -> Option<String
         .or_else(|| non_empty_str(parsed, "entity_id"))
         .or_else(|| non_empty_str(parsed, "fileId"))
         .or_else(|| non_empty_str(parsed, "file_id"))
-        .or_else(|| non_empty_str(parsed, "id"))
     {
         return Some(format!("document:{doc_id}"));
     }
-    for key in ["payload", "document", "content", "snapshot", "scene"] {
+    for key in [
+        "payload",
+        "document",
+        "content",
+        "snapshot",
+        "scene",
+        "localStorage",
+    ] {
         let nested_found = match obj.get(key) {
             Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
                 .ok()
-                .and_then(|nested| extract_document_key_from_json(&nested, depth + 1)),
-            Some(nested) if nested.is_object() => extract_document_key_from_json(nested, depth + 1),
+                .and_then(|nested| extract_explicit_document_key_from_json(&nested, depth + 1)),
+            Some(nested) if nested.is_object() => {
+                extract_explicit_document_key_from_json(nested, depth + 1)
+            }
             _ => None,
         };
         if let Some(found) = nested_found {
@@ -1140,6 +1177,8 @@ fn extract_document_key_from_json(parsed: &Value, depth: usize) -> Option<String
 
 /// Shared document-key contract matching `browser-controller-app-cutover.mjs`:
 /// Univer workbooks bind to `"slot:workbook"` and per-document Apps bind to `"document:<id>"`.
+/// Always inspects the save target (`params`) before the backend response (`value`), and never
+/// treats a response's generic `id` (e.g. a save record ID like `"save-4"`) as a document key.
 fn extract_document_key_from_call(method: &str, params: &Value, value: &Value) -> Option<String> {
     if method == "save_workbook"
         || params
@@ -1149,7 +1188,9 @@ fn extract_document_key_from_call(method: &str, params: &Value, value: &Value) -
     {
         return Some("slot:workbook".into());
     }
-    extract_document_key_from_json(value, 0).or_else(|| extract_document_key_from_json(params, 0))
+    extract_explicit_document_key_from_json(params, 0)
+        .or_else(|| extract_explicit_document_key_from_json(value, 0))
+        .or_else(|| non_empty_str(params, "id").map(|id| format!("document:{id}")))
 }
 
 fn receipt_matches_resolved_content(receipt: &Value, resolved: &Value) -> bool {
@@ -1995,6 +2036,7 @@ mod tests {
             admission_closed: Arc<AtomicBool>,
             resolve_calls: Arc<AtomicUsize>,
             abort_calls: Arc<AtomicUsize>,
+            begin_delay_ms: Arc<AtomicU64>,
             saved_resolutions: Arc<std::sync::Mutex<Vec<Value>>>,
             save_receipts: Arc<std::sync::Mutex<Vec<Value>>>,
             stop: oneshot::Sender<()>,
@@ -2016,6 +2058,7 @@ mod tests {
             let admission_closed = Arc::new(AtomicBool::new(true));
             let resolve_calls = Arc::new(AtomicUsize::new(0));
             let abort_calls = Arc::new(AtomicUsize::new(0));
+            let begin_delay_ms = Arc::new(AtomicU64::new(0));
             let saved_resolutions = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
             let save_receipts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
             let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
@@ -2023,6 +2066,7 @@ mod tests {
             let admission_c = admission_closed.clone();
             let calls_c = resolve_calls.clone();
             let aborts_c = abort_calls.clone();
+            let delay_c = begin_delay_ms.clone();
             let saved_res_c = saved_resolutions.clone();
             let save_rec_c = save_receipts.clone();
             let did = daemon_id.to_string();
@@ -2102,6 +2146,12 @@ mod tests {
                                     let val = match request {
                                         BrowserAppViewRequest::CutoverBegin { .. }
                                         | BrowserAppViewRequest::CutoverVerify { .. } => {
+                                            if matches!(request, BrowserAppViewRequest::CutoverBegin { .. }) {
+                                                let delay = delay_c.load(Ordering::SeqCst);
+                                                if delay > 0 {
+                                                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                                                }
+                                            }
                                             let fenced = admission_c.load(Ordering::SeqCst);
                                             if !fenced {
                                                 json!({
@@ -2199,6 +2249,7 @@ mod tests {
                 admission_closed,
                 resolve_calls,
                 abort_calls,
+                begin_delay_ms,
                 saved_resolutions,
                 save_receipts,
                 stop: stop_tx,
@@ -3075,6 +3126,151 @@ mod tests {
         worker_b.save_receipts.lock().unwrap().clear();
         worker_a.saved_resolutions.lock().unwrap().clear();
 
+        // 10. Multi-document save watermark isolation + real client-rendered `CallUserAppView`
+        // entry point where backend returns a save record ID (`id: "save-4"`) different from the
+        // targeted `documentId: "doc-A"`, PLUS concurrent multi-host Begin fan-out verification.
+        let store = router
+            .runtime_state_for_tests()
+            .owned
+            .durable_state_store
+            .clone();
+        let (md_catalog, md_pkg_bytes, md_publisher) =
+            crate::durable_state::app_state::fixture_save_document_installation(
+                &store,
+                "owner-1",
+                "inst-multi-doc",
+            );
+        let md_verified = chariox_app_package::verify(
+            &md_pkg_bytes,
+            &chariox_app_package::VerificationPolicy::new(
+                crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                vec![md_publisher],
+            ),
+        )
+        .unwrap();
+        chariox_app_runtime::release_store::ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &md_verified,
+                &md_pkg_bytes,
+                chariox_app_runtime::release_store::StageBudget {
+                    max_stage_bytes: 1024 * 1024,
+                    reserved_bytes: 1024 * 1024,
+                    host_reserve_bytes: 1024 * 1024,
+                },
+            )
+            .unwrap();
+        let (sup_stream, worker_stream) = tokio::io::duplex(64 * 1024);
+        let md_gen = md_catalog.generation().to_string();
+        let sup_channel = chariox_app_runtime::wire::Channel::new(
+            sup_stream,
+            md_gen.clone(),
+            chariox_app_runtime::wire::Sender::Worker,
+        )
+        .unwrap();
+        let mut worker_channel = chariox_app_runtime::wire::Channel::new(
+            worker_stream,
+            md_gen,
+            chariox_app_runtime::wire::Sender::Supervisor,
+        )
+        .unwrap();
+        struct NoopTestBroker;
+        impl chariox_app_runtime::worker_peer::Broker for NoopTestBroker {
+            fn handle(
+                &self,
+                _: chariox_app_runtime::worker_peer::BrokerRequest,
+            ) -> chariox_app_runtime::worker_peer::BrokerFuture {
+                Box::pin(async {
+                    Err(chariox_app_runtime::wire::RemoteError {
+                        code: "UNSUPPORTED".into(),
+                        message: "unused in test".into(),
+                        retryable: None,
+                    })
+                })
+            }
+        }
+        let (md_peer, _md_events, md_peer_task) =
+            chariox_app_runtime::worker_peer::WorkerPeer::start(
+                sup_channel,
+                Arc::new(NoopTestBroker),
+                chariox_app_runtime::worker_peer::PeerLimits::default(),
+            )
+            .unwrap();
+        let (md_activated, _md_worker_guard) =
+            crate::runtime::app_worker::activate_in_memory_test_worker(
+                "owner-1",
+                md_catalog.clone(),
+                md_peer,
+                md_peer_task,
+            );
+        router
+            .runtime_state_for_tests()
+            .app_control()
+            .publish_app_worker("owner-1", md_activated)
+            .unwrap();
+
+        let hold_doc_a_entered = Arc::new(tokio::sync::Notify::new());
+        let hold_doc_a_release = Arc::new(tokio::sync::Notify::new());
+        let hold_entered_w = hold_doc_a_entered.clone();
+        let hold_release_w = hold_doc_a_release.clone();
+        let md_worker_loop = tokio::spawn(async move {
+            use chariox_app_runtime::wire::{Message, Outcome, Success, WIRE_VERSION};
+            while let Ok(msg) = worker_channel.receive(Duration::from_secs(5)).await {
+                if let Message::Request {
+                    generation,
+                    id,
+                    params,
+                    ..
+                } = msg
+                {
+                    let doc_id = params
+                        .get("input")
+                        .and_then(|v| v.get("documentId"))
+                        .or_else(|| params.get("documentId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let result = if doc_id == "doc-B" {
+                        json!({ "id": "save-8", "savedRevision": "8" })
+                    } else {
+                        hold_entered_w.notify_one();
+                        hold_release_w.notified().await;
+                        json!({ "id": "save-4", "savedRevision": "4" })
+                    };
+                    let _ = worker_channel
+                        .send(
+                            &Message::Response {
+                                version: WIRE_VERSION,
+                                generation,
+                                id,
+                                outcome: Outcome::Success(Success { result }),
+                            },
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let dispatch_user = |id: &str, req: LocalDaemonRequest| {
+            let mut cmd = KernelCommand::from_local_request(id, None, None, &req);
+            cmd.caller = cmd
+                .caller
+                .with_connection_class(KernelConnectionClass::Terminal);
+            cmd.caller.user_id = Some("owner-1".into());
+            (cmd, req)
+        };
+        let (cmd, req) = dispatch_user(
+            "open-client-rendered-md-view",
+            LocalDaemonRequest::OpenUserAppView(crate::local::OpenUserAppViewRequest {
+                installation_id: "inst-multi-doc".into(),
+                host: None,
+            }),
+        );
+        let md_view_id = match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::UserAppViewOpened { view, .. } => view.view_id,
+            other => panic!("unexpected OpenUserAppView response: {other:?}"),
+        };
+
         let sha_doc_a3 = "5555555555555555555555555555555555555555555555555555555555555555";
         let md_origin = "https://app.multi-doc.invalid";
         // Controller-produced receipts and Saved resolutions use the shared `"document:<id>"`
@@ -3112,7 +3308,7 @@ mod tests {
                 "t-md-a",
                 "save_document",
                 &json!({ "documentId": "doc-A" }),
-                &json!({ "savedRevision": "3" }),
+                &json!({ "id": "save-3", "savedRevision": "3" }),
                 md_bseq_a3,
             );
         router
@@ -3122,22 +3318,33 @@ mod tests {
                 md_r_a3,
                 Some(md_bseq_a3),
             );
-        // Independent save to "doc-B" at rev 8 in the SAME installation MUST NOT affect "doc-A"!
-        let md_bseq_b8 = router
-            .runtime_state_for_tests()
-            .next_app_cutover_backend_commit_seq();
-        router
-            .runtime_state_for_tests()
-            .record_app_cutover_backend_commit_watermark(
-                "user:owner-1",
-                "inst-multi-doc",
-                "user-view-b",
-                "save_document",
-                &json!({ "documentId": "doc-B" }),
-                &json!({ "savedRevision": "8" }),
-                md_bseq_b8,
-            );
+        // Independent save to "doc-B" through the REAL client-rendered CallUserAppView entry point
+        // whose response carries a different ID (`id: "save-8"`). MUST watermark `document:doc-B`
+        // and MUST NOT invalidate Room A's `document:doc-A` rev 3!
+        let (cmd, req) = dispatch_user(
+            "call-user-view-save-doc-b",
+            LocalDaemonRequest::CallUserAppView(crate::local::CallUserAppViewRequest {
+                view_id: md_view_id.clone(),
+                method: "save_document".into(),
+                input: json!({ "documentId": "doc-B", "content": "v8" }),
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::UserAppViewCallResult {
+                result: Some(val),
+                error: None,
+            } => {
+                assert_eq!(val["id"], json!("save-8"));
+                assert_eq!(val["savedRevision"], json!("8"));
+            }
+            other => panic!("unexpected doc-B CallUserAppView response: {other:?}"),
+        }
 
+        // Also prove bounded-concurrent multi-host Begin fan-out across Room A + Room B:
+        // both workers delay Begin by 400ms; concurrent fan-out finishes well under 750ms!
+        worker_a.begin_delay_ms.store(400, Ordering::SeqCst);
+        worker_b.begin_delay_ms.store(400, Ordering::SeqCst);
+        let begin_started = Instant::now();
         let (cmd, req) = dispatch_host(
             "scope-begin-multidoc",
             LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
@@ -3151,11 +3358,20 @@ mod tests {
             LocalDaemonResponse::AppTabCutoverBarrier { ready, .. } => {
                 assert!(
                     ready,
-                    "doc-B rev 8 watermark MUST NOT invalidate doc-A rev 3"
+                    "doc-B rev 8 CallUserAppView watermark MUST NOT invalidate doc-A rev 3"
                 );
             }
             other => panic!("unexpected multidoc begin: {other:?}"),
         }
+        let begin_elapsed = begin_started.elapsed();
+        worker_a.begin_delay_ms.store(0, Ordering::SeqCst);
+        worker_b.begin_delay_ms.store(0, Ordering::SeqCst);
+        assert!(
+            begin_elapsed < Duration::from_millis(750),
+            "multi-host Begin MUST fan out concurrently across Room hosts (2x400ms took {:?})",
+            begin_elapsed
+        );
+
         let (cmd, req) = dispatch_host(
             "scope-verify-multidoc",
             LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
@@ -3176,34 +3392,40 @@ mod tests {
             other => panic!("unexpected multidoc verify: {other:?}"),
         };
 
-        // Now simulate a user-domain save (`user:owner-1`, e.g. kernel-browser or CallUserAppView)
-        // committing "doc-A" rev 4 while racing with CommitStop for Room A sharing `inst-multi-doc`!
-        let rt_user_save = router.runtime_state_for_tests().clone();
-        let user_save_guard = rt_user_save
-            .enter_app_view_cutover_call()
-            .expect("call gate must admit in-flight user-domain save before CommitStop");
-        let user_save_task = tokio::spawn(async move {
+        // Now dispatch a REAL client-rendered `CallUserAppView` save for `doc-A` whose backend
+        // response returns `{ id: "save-4", savedRevision: "4" }` (a DIFFERENT response ID!)
+        // racing in-flight with CommitStop!
+        let router_for_call = router.clone();
+        let view_id_for_call = md_view_id.clone();
+        let user_call_task = tokio::spawn(async move {
+            let req = LocalDaemonRequest::CallUserAppView(crate::local::CallUserAppViewRequest {
+                view_id: view_id_for_call,
+                method: "save_document".into(),
+                input: json!({ "documentId": "doc-A", "content": "v4" }),
+            });
+            let mut cmd =
+                KernelCommand::from_local_request("call-user-view-save-doc-a", None, None, &req);
+            cmd.caller = cmd
+                .caller
+                .with_connection_class(KernelConnectionClass::Terminal);
+            cmd.caller.user_id = Some("owner-1".into());
+            router_for_call.dispatch(cmd, req).await
+        });
+        hold_doc_a_entered.notified().await;
+
+        let rt_for_release = router.runtime_state_for_tests().clone();
+        let release_task = tokio::spawn(async move {
             for _ in 0..100 {
-                if rt_user_save.enter_app_view_cutover_call().is_none() {
+                if rt_for_release.enter_app_view_cutover_call().is_none() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert!(
-                rt_user_save.enter_app_view_cutover_call().is_none(),
-                "CommitStop MUST fence new user-domain calls while draining"
+                rt_for_release.enter_app_view_cutover_call().is_none(),
+                "CommitStop MUST fence new CallUserAppView calls while draining in-flight doc-A save"
             );
-            let bseq_a4 = rt_user_save.next_app_cutover_backend_commit_seq();
-            rt_user_save.record_app_cutover_backend_commit_watermark(
-                "user:owner-1",
-                "inst-multi-doc",
-                "user-view-a",
-                "save_document",
-                &json!({ "documentId": "doc-A" }),
-                &json!({ "savedRevision": "4" }),
-                bseq_a4,
-            );
-            drop(user_save_guard);
+            hold_doc_a_release.notify_one();
         });
 
         let (cmd, req) = dispatch_host(
@@ -3223,18 +3445,31 @@ mod tests {
             } => {
                 assert!(
                     !ready,
-                    "CommitStop MUST drain user-domain doc-A rev 4 save and reject Room A rev 3"
+                    "CommitStop MUST drain CallUserAppView doc-A rev 4 (response id save-4) and reject Room A rev 3"
                 );
                 assert_eq!(state["committed"], json!(false));
                 let sup = blockers
                     .iter()
                     .find(|b| b["kind"] == json!("saved_resolution_superseded"))
-                    .expect("expected saved_resolution_superseded blocker for user-domain save");
+                    .expect(
+                        "expected saved_resolution_superseded blocker for CallUserAppView save",
+                    );
                 assert_eq!(sup["currentSavedRevision"], json!("4"));
             }
             other => panic!("unexpected user-domain race commit_stop response: {other:?}"),
         }
-        user_save_task.await.unwrap();
+        release_task.await.unwrap();
+        match user_call_task.await.unwrap().unwrap() {
+            LocalDaemonResponse::UserAppViewCallResult {
+                result: Some(val),
+                error: None,
+            } => {
+                assert_eq!(val["id"], json!("save-4"));
+                assert_eq!(val["savedRevision"], json!("4"));
+            }
+            other => panic!("unexpected in-flight doc-A CallUserAppView response: {other:?}"),
+        }
+        md_worker_loop.abort();
 
         let _ = worker_a.stop.send(());
         let _ = worker_b.stop.send(());

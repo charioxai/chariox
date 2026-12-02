@@ -406,11 +406,32 @@ function extractDocumentKeyFromJsonValue(parsed, depth = 0) {
   if (parsed.workbook && typeof parsed.workbook === "object" && !Array.isArray(parsed.workbook)) {
     return "slot:workbook";
   }
-  if (parsed.document && typeof parsed.document === "object" && typeof parsed.document.id === "string" && parsed.document.id.trim()) {
-    return `document:${parsed.document.id.trim()}`;
+  const explicitKey = [parsed.documentKey, parsed.document_key].find(
+    (v) => typeof v === "string" && v.trim(),
+  );
+  if (explicitKey) {
+    const trimmed = explicitKey.trim();
+    return trimmed.startsWith("slot:") || trimmed.startsWith("document:")
+      ? trimmed
+      : `document:${trimmed}`;
   }
-  if (typeof parsed.documentId === "string" && parsed.documentId.trim()) {
-    return `document:${parsed.documentId.trim()}`;
+  const explicitId = [
+    parsed.document && typeof parsed.document === "object" ? parsed.document.id : null,
+    parsed.documentId,
+    parsed.document_id,
+    parsed.docId,
+    parsed.doc_id,
+    parsed.sceneId,
+    parsed.scene_id,
+    parsed.noteId,
+    parsed.note_id,
+    parsed.entityId,
+    parsed.entity_id,
+    parsed.fileId,
+    parsed.file_id,
+  ].find((v) => typeof v === "string" && v.trim());
+  if (explicitId) {
+    return `document:${explicitId.trim()}`;
   }
   for (const key of Object.keys(parsed)) {
     const val = parsed[key];
@@ -419,7 +440,12 @@ function extractDocumentKeyFromJsonValue(parsed, depth = 0) {
         const nested = extractDocumentKeyFromJsonValue(JSON.parse(val), depth + 1);
         if (nested) return nested;
       } catch {}
-    } else if (val && typeof val === "object" && !Array.isArray(val) && key === "localStorage") {
+    } else if (
+      val
+      && typeof val === "object"
+      && !Array.isArray(val)
+      && (key === "localStorage" || key === "payload" || key === "document" || key === "content" || key === "snapshot" || key === "scene")
+    ) {
       const nested = extractDocumentKeyFromJsonValue(val, depth + 1);
       if (nested) return nested;
     }
@@ -439,13 +465,19 @@ function extractDocumentKeyFromPayload(payload) {
 }
 
 function extractDocumentKeyFromCommittedBytes(bytes, params = {}, method = null) {
-  if (method === "save_workbook") return "slot:workbook";
+  if (method === "save_workbook" || (typeof params?.name === "string" && params.name.endsWith(".univer.json"))) {
+    return "slot:workbook";
+  }
+  // Shared target-identity precedence with `app_cutover_runtime.rs::extract_document_key_from_call`:
+  // inspect explicit target identity in save params/payload first, then fall back to `params.id`.
+  const fromParams = extractDocumentKeyFromJsonValue(params);
+  if (fromParams) return fromParams;
   try {
     const fromJson = extractDocumentKeyFromJsonValue(JSON.parse(bytes.toString("utf8")));
     if (fromJson) return fromJson;
   } catch {}
-  if (typeof params?.documentId === "string" && params.documentId.trim()) {
-    return `document:${params.documentId.trim()}`;
+  if (typeof params?.id === "string" && params.id.trim()) {
+    return `document:${params.id.trim()}`;
   }
   return null;
 }
@@ -650,18 +682,29 @@ export function decodeChromiumIdbStringKey(buf) {
  * (including cleared empty `{}` tombstones encoded as `'o'` `'{'` 0x00).
  * Throws on truncated or corrupt wire bytes so cutover fails closed.
  */
-export function decodeBlinkSerializedValue(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 4) {
+export function decodeBlinkSerializedValue(inputBuf) {
+  if (!Buffer.isBuffer(inputBuf) || inputBuf.length < 4) {
     throw new Error("corrupt predecessor IndexedDB value: truncated header");
   }
-  const ver = readVarint(buf, 0);
+  const ver = readVarint(inputBuf, 0);
   if (!ver) throw new Error("corrupt predecessor IndexedDB value: invalid version varint");
-  const envelopeStart = ver.next;
+  let buf = inputBuf;
+  let envelopeStart = ver.next;
   let pos = envelopeStart;
   let v8End = buf.length;
   let sawHeader = false;
 
-  if (pos + 1 < buf.length && buf[pos] === 0xff) {
+  // Chromium IndexedDB `IDBValueWrapper` wraps compressible values (> ~64 KiB) with
+  // `0xFF 0x11 0x02 <snappy-compressed Blink SerializedScriptValue>`. Unwrap Snappy so
+  // large closed-profile drafts decode to one lossless JS value instead of raw bytes.
+  if (pos + 3 < buf.length && buf[pos] === 0xff && buf[pos + 1] === 0x11 && buf[pos + 2] === 0x02) {
+    buf = snappyDecompress(buf.subarray(pos + 3));
+    envelopeStart = 0;
+    pos = 0;
+    v8End = buf.length;
+  }
+
+  if (pos + 1 < v8End && buf[pos] === 0xff) {
     // First 0xFF <ver> may be either the Blink envelope header (followed by 0xFE trailer
     // offset header and/or V8 0xFF <v8Ver>) or a direct V8 ValueSerializer header.
     pos += 2;
@@ -952,29 +995,45 @@ export async function readProfileDraftsFromDisk(profileDir) {
           continue;
         }
         // Preserve App-owned custom IndexedDB object-store records (e.g. a beforeUpdate
-        // handler writing its draft to a custom database). Validate the Blink/V8 envelope
-        // and decode when supported; retain raw serialized bytes for exotic V8 tags so
-        // non-empty App drafts are never silently dropped.
+        // handler writing its draft to a custom database). Store ONE authoritative lossless
+        // representation so drafts within MAX_RECOVERY_PAYLOAD_BYTES are never inflated over
+        // the limit by duplicating both decoded JSON and raw Base64 wire bytes.
         let decodedCustom;
+        let fellBackToRaw = false;
         try {
           decodedCustom = decodeBlinkSerializedValue(value);
         } catch (error) {
           if (String(error?.message ?? "").includes("unsupported V8 tag")) {
-            decodedCustom = { rawBase64: value.toString("base64") };
+            fellBackToRaw = true;
           } else {
             throw error;
           }
         }
-        if (decodedCustom === null || decodedCustom === undefined || decodedCustom === "") continue;
-        if (typeof decodedCustom === "object" && !Array.isArray(decodedCustom) && Object.keys(decodedCustom).length === 0) continue;
-        customIdbRecords.push({
-          dbId: String(parsedKey.dbId),
-          storeId: String(parsedKey.osId),
-          key: parsedKey.keyLabel,
-          encodedKeyHex: parsedKey.encodedKeyHex,
-          value: encodeColdIdbValue(decodedCustom),
-          rawBase64: value.toString("base64"),
-        });
+        if (fellBackToRaw) {
+          customIdbRecords.push({
+            dbId: String(parsedKey.dbId),
+            storeId: String(parsedKey.osId),
+            key: parsedKey.keyLabel,
+            encodedKeyHex: parsedKey.encodedKeyHex,
+            rawBase64: value.toString("base64"),
+          });
+        } else {
+          if (decodedCustom === null || decodedCustom === undefined || decodedCustom === "") continue;
+          if (
+            typeof decodedCustom === "object"
+            && !Array.isArray(decodedCustom)
+            && Object.keys(decodedCustom).length === 0
+          ) {
+            continue;
+          }
+          customIdbRecords.push({
+            dbId: String(parsedKey.dbId),
+            storeId: String(parsedKey.osId),
+            key: parsedKey.keyLabel,
+            encodedKeyHex: parsedKey.encodedKeyHex,
+            value: encodeColdIdbValue(decodedCustom),
+          });
+        }
       }
       if (decodedRecords.length > 0) {
         decodedRecords.sort((a, b) => a.key.localeCompare(b.key));
@@ -1015,6 +1074,7 @@ export async function readProfileDraftsFromDisk(profileDir) {
           }
         };
         await collectBlobs(blobRoot);
+        const linkedBlobPaths = new Set();
         for (const rec of customIdbRecords) {
           const recordKey = `${rec.dbId}:${rec.storeId}:${rec.encodedKeyHex}`;
           const linkedEntries = blobEntriesByRecord.get(recordKey);
@@ -1029,6 +1089,7 @@ export async function readProfileDraftsFromDisk(profileDir) {
                 `missing predecessor IndexedDB blob file ${relPath} referenced by record ${recordKey}`,
               );
             }
+            linkedBlobPaths.add(relPath);
             return {
               ...meta,
               blobPath: relPath,
@@ -1036,14 +1097,20 @@ export async function readProfileDraftsFromDisk(profileDir) {
             };
           });
         }
+        // Store each external blob ONCE: blobs already linked on their owning record via
+        // `rec.externalObjects` are not duplicated in a second top-level map.
+        const unlinkedBlobs = {};
+        for (const [relPath, bytesBase64] of Object.entries(externalBlobs)) {
+          if (!linkedBlobPaths.has(relPath)) unlinkedBlobs[relPath] = bytesBase64;
+        }
         const normalized = normalizeDraftRecord({
           dirty: true,
           entityId: `indexeddb:${label}:app-custom`,
           origin,
           installation: label,
           storageKey: "indexeddb:app-custom",
-          payload: Object.keys(externalBlobs).length > 0
-            ? { indexedDB: customIdbRecords, indexedDBBlobs: externalBlobs }
+          payload: Object.keys(unlinkedBlobs).length > 0
+            ? { indexedDB: customIdbRecords, indexedDBBlobs: unlinkedBlobs }
             : { indexedDB: customIdbRecords },
         }, { entityId: `indexeddb:${label}:app-custom`, origin, installation: label });
         if (normalized?.dirty) drafts.push(normalized);
@@ -1813,46 +1880,74 @@ export class AppCutoverBarrier {
         state.unreadableProfileError = String(error?.message ?? error);
       }
 
-    for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
-      // Snapshot the loader/document ID BEFORE fencing, capturing, or writing the recovery
+    const CUTOVER_TAB_CAPTURE_CONCURRENCY = 8;
+    const liveEntries = [...(tabs?.apps ?? new Map()).entries()];
+    const trackedResults = new Array(liveEntries.length);
+    for (const [, app] of liveEntries) {
+      // Snapshot the loader/document ID BEFORE fencing, capturing, or writing any recovery
       // copy so a reload during any pending await is bound to the document that produced the
       // draft and never silently reassigned to the unfenced replacement document.
-      const capturedDocumentId = app.document ?? null;
       state.pinnedTargets.add(app.targetId);
-      state.pendingCaptureDocuments.set(app.targetId, capturedDocumentId);
-      let pageFenced = false;
-      try {
-        // Install and confirm the live page edit fence BEFORE waiting for in-flight
-        // mutations to settle so a settlement timeout leaves the Tab physically fenced
-        // read-only rather than interactive during discard approval.
-        pageFenced = await this.setPageFence(tabs, sessionId, true, "cutover", timeoutMs, cutoverId);
-        if (!pageFenced) {
-          throw new BrowserControllerError(
-            "app_cutover_fence_failed",
-            "Failed to install and confirm read-only edit fence on App Tab",
-          );
-        }
-        await this.settleInflightMutations(app, timeoutMs);
-        const draft = await this.captureLiveDraft(tabs, sessionId, app, { reason: "cutover", timeoutMs, ownerId: cutoverId });
-        const itemId = `tab:${app.targetId}`;
-        if (draft?.dirty) {
-          const copy = await this.persistRecoveryCopy("live-tab", draft, {
-            targetId: app.targetId,
-            reason: "cutover",
-            recoveryDir,
-          });
-          state.trackedTabs.set(app.targetId, {
-            ...copy,
-            id: itemId,
-            sessionId,
-            documentId: capturedDocumentId,
-            background: Boolean(app.background),
-            pageFenced: true,
-            captureError: null,
-          });
-        } else {
-          state.trackedTabs.set(app.targetId, {
-            id: itemId,
+      state.pendingCaptureDocuments.set(app.targetId, app.document ?? null);
+    }
+    let nextTabIdx = 0;
+    const captureWorker = async () => {
+      while (nextTabIdx < liveEntries.length) {
+        const idx = nextTabIdx++;
+        const [sessionId, app] = liveEntries[idx];
+        const capturedDocumentId = state.pendingCaptureDocuments.get(app.targetId) ?? (app.document ?? null);
+        let pageFenced = false;
+        let trackedEntry;
+        try {
+          // Install and confirm the live page edit fence BEFORE waiting for in-flight
+          // mutations to settle so a settlement timeout leaves the Tab physically fenced
+          // read-only rather than interactive during discard approval.
+          pageFenced = await this.setPageFence(tabs, sessionId, true, "cutover", timeoutMs, cutoverId);
+          if (!pageFenced) {
+            throw new BrowserControllerError(
+              "app_cutover_fence_failed",
+              "Failed to install and confirm read-only edit fence on App Tab",
+            );
+          }
+          await this.settleInflightMutations(app, timeoutMs);
+          const draft = await this.captureLiveDraft(tabs, sessionId, app, { reason: "cutover", timeoutMs, ownerId: cutoverId });
+          const itemId = `tab:${app.targetId}`;
+          if (draft?.dirty) {
+            const copy = await this.persistRecoveryCopy("live-tab", draft, {
+              targetId: app.targetId,
+              reason: "cutover",
+              recoveryDir,
+            });
+            trackedEntry = {
+              ...copy,
+              id: itemId,
+              sessionId,
+              documentId: capturedDocumentId,
+              background: Boolean(app.background),
+              pageFenced: true,
+              captureError: null,
+            };
+          } else {
+            trackedEntry = {
+              id: itemId,
+              kind: "live-tab",
+              targetId: app.targetId,
+              sessionId,
+              documentId: capturedDocumentId,
+              origin: app.origin,
+              installation: app.installation,
+              background: Boolean(app.background),
+              dirty: false,
+              baseRevision: null,
+              sha256: null,
+              copyPath: null,
+              pageFenced: true,
+              captureError: null,
+            };
+          }
+        } catch (error) {
+          trackedEntry = {
+            id: `tab:${app.targetId}`,
             kind: "live-tab",
             targetId: app.targetId,
             sessionId,
@@ -1860,40 +1955,31 @@ export class AppCutoverBarrier {
             origin: app.origin,
             installation: app.installation,
             background: Boolean(app.background),
-            dirty: false,
+            dirty: true,
             baseRevision: null,
             sha256: null,
             copyPath: null,
-            pageFenced: true,
-            captureError: null,
+            pageFenced,
+            captureError: String(error?.message ?? error),
+          };
+        } finally {
+          state.pendingCaptureDocuments.delete(app.targetId);
+        }
+        trackedResults[idx] = [app.targetId, trackedEntry];
+        if ((app.document ?? null) !== capturedDocumentId) {
+          state.navigatedTargets.set(app.targetId, {
+            previousDocumentId: capturedDocumentId,
+            currentDocumentId: app.document ?? null,
           });
         }
-      } catch (error) {
-        state.trackedTabs.set(app.targetId, {
-          id: `tab:${app.targetId}`,
-          kind: "live-tab",
-          targetId: app.targetId,
-          sessionId,
-          documentId: capturedDocumentId,
-          origin: app.origin,
-          installation: app.installation,
-          background: Boolean(app.background),
-          dirty: true,
-          baseRevision: null,
-          sha256: null,
-          copyPath: null,
-          pageFenced,
-          captureError: String(error?.message ?? error),
-        });
-      } finally {
-        state.pendingCaptureDocuments.delete(app.targetId);
       }
-      if ((app.document ?? null) !== capturedDocumentId) {
-        state.navigatedTargets.set(app.targetId, {
-          previousDocumentId: capturedDocumentId,
-          currentDocumentId: app.document ?? null,
-        });
-      }
+    };
+    const workerCount = Math.min(CUTOVER_TAB_CAPTURE_CONCURRENCY, liveEntries.length);
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, () => captureWorker()));
+    }
+    for (const pair of trackedResults) {
+      if (pair) state.trackedTabs.set(pair[0], pair[1]);
     }
 
     const reader = profileDraftReader ?? (profileDir ? () => readProfileDraftsFromDisk(profileDir) : null);
@@ -2349,7 +2435,7 @@ export class AppCutoverBarrier {
             targetId: item.targetId ?? null,
             origin: item.origin || current.origin || "",
             installation: current.installation || item.installation || "",
-            documentKey: item.documentKey ?? null,
+            documentKey: item.documentKey ?? current.documentKey ?? null,
             baseRevision: item.baseRevision ?? null,
             sha256: item.sha256 ?? null,
             semanticDigests: Array.isArray(item.semanticDigests) ? item.semanticDigests : [],

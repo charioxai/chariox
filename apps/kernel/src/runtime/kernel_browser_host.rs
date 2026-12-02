@@ -325,7 +325,7 @@ impl KernelBrowserHost {
                         self.root.join(&profile_key).display().to_string(),
                         self.app_storage_root.display().to_string(),
                     ],
-                    Duration::from_secs(20),
+                    Duration::from_secs(60),
                 )
                 .for_host();
                 let backend = Arc::new(Mutex::new(backend));
@@ -346,37 +346,95 @@ impl KernelBrowserHost {
             (targets, cold_to_stop)
         };
 
+        const MAX_HOST_CUTOVER_CONCURRENCY: usize = 4;
         let mut results = Vec::with_capacity(targets.len());
         let mut first_error = None;
-        for (scope, backend) in targets {
-            let call = (|| -> Result<Value, String> {
-                let mut backend = backend
-                    .lock()
-                    .map_err(|_| "MD-2: browser operation lock poisoned".to_string())?;
-                if !backend.host_is_live()? {
-                    backend.start()?;
+        if targets.len() <= 1 {
+            for (scope, backend) in targets {
+                let call = (|| -> Result<Value, String> {
+                    let mut backend = backend
+                        .lock()
+                        .map_err(|_| "MD-2: browser operation lock poisoned".to_string())?;
+                    if !backend.host_is_live()? {
+                        backend.start()?;
+                    }
+                    backend
+                        .host_request_classified(method, params.clone())
+                        .map_err(|error| error.to_string())
+                })();
+                match call {
+                    Ok(value) => results.push((scope, value)),
+                    Err(error)
+                        if is_resolve
+                            && (error.contains("app_cutover_unknown_item")
+                                || error.contains("Unknown cutover item")) =>
+                    {
+                        results.push((
+                            scope,
+                            serde_json::json!({
+                                "matched": false,
+                                "code": "app_cutover_unknown_item",
+                            }),
+                        ));
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(format!("{scope}: {error}"));
+                    }
                 }
-                backend
-                    .host_request_classified(method, params.clone())
-                    .map_err(|error| error.to_string())
-            })();
-            match call {
-                Ok(value) => results.push((scope, value)),
-                Err(error)
-                    if is_resolve
-                        && (error.contains("app_cutover_unknown_item")
-                            || error.contains("Unknown cutover item")) =>
-                {
-                    results.push((
-                        scope,
-                        serde_json::json!({
-                            "matched": false,
-                            "code": "app_cutover_unknown_item",
-                        }),
-                    ));
+            }
+        } else {
+            let queue = std::sync::Mutex::new(targets.into_iter().enumerate());
+            let worker_count = MAX_HOST_CUTOVER_CONCURRENCY;
+            let outcomes =
+                std::sync::Mutex::new(Vec::<(usize, String, Result<Value, String>)>::new());
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    let queue = &queue;
+                    let outcomes = &outcomes;
+                    let params = &params;
+                    s.spawn(move || loop {
+                        let next = queue.lock().ok().and_then(|mut q| q.next());
+                        let Some((idx, (scope, backend))) = next else {
+                            break;
+                        };
+                        let call = (|| -> Result<Value, String> {
+                            let mut backend = backend
+                                .lock()
+                                .map_err(|_| "MD-2: browser operation lock poisoned".to_string())?;
+                            if !backend.host_is_live()? {
+                                backend.start()?;
+                            }
+                            backend
+                                .host_request_classified(method, params.clone())
+                                .map_err(|error| error.to_string())
+                        })();
+                        if let Ok(mut out) = outcomes.lock() {
+                            out.push((idx, scope, call));
+                        }
+                    });
                 }
-                Err(error) => {
-                    first_error.get_or_insert(format!("{scope}: {error}"));
+            });
+            let mut collected = outcomes.into_inner().unwrap_or_default();
+            collected.sort_by_key(|(idx, _, _)| *idx);
+            for (_, scope, call) in collected {
+                match call {
+                    Ok(value) => results.push((scope, value)),
+                    Err(error)
+                        if is_resolve
+                            && (error.contains("app_cutover_unknown_item")
+                                || error.contains("Unknown cutover item")) =>
+                    {
+                        results.push((
+                            scope,
+                            serde_json::json!({
+                                "matched": false,
+                                "code": "app_cutover_unknown_item",
+                            }),
+                        ));
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(format!("{scope}: {error}"));
+                    }
                 }
             }
         }

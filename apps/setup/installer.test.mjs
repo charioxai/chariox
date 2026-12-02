@@ -1145,6 +1145,60 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
   assert.equal(parsedBounded.state.saveReceiptCount, 128)
   assert.ok(boundedOutput.length < 4096, `Setup summary must stay well below 8,192 bytes (got ${boundedOutput.length})`)
 
+  // 6b. Blocked response whose raw profile blocker carries a 12 KiB LocalStorage key in itemId:
+  //     once bounded by summarize_cutover_response_for_setup (<= 6 KiB), Setup's 8,192-byte
+  //     subprocess capture parses it cleanly into an actionable hold error (never overflow/JSON error).
+  const boundedBlockedRaw = await command(
+    process.execPath,
+    ["-e", `
+      const longItemId = "profile-draft:localstorage:inst-a:chariox.draft." + "k".repeat(12000);
+      if (JSON.stringify({ ready: false, blockers: [{ kind: "dirty_profile_draft", itemId: longItemId }] }).length <= 8192) process.exit(2);
+      const bounded = {
+        ready: false,
+        blockerCount: 1,
+        blockers: [{
+          kind: "dirty_profile_draft",
+          scope: "profile:abc123",
+          itemId: longItemId.slice(0, 157) + "...",
+          message: "Dirty predecessor profile draft",
+        }],
+        state: { action: "verify", operationId: "cutover-op-long-key", admissionClosed: true, hostCount: 1, saveReceiptCount: 0 },
+      };
+      process.stdout.write(JSON.stringify(bounded));
+    `],
+    true,
+  )
+  const parsedBlocked = JSON.parse(boundedBlockedRaw)
+  assert.equal(parsedBlocked.ready, false)
+  assert.equal(parsedBlocked.blockers[0].kind, "dirty_profile_draft")
+  assert.ok(boundedBlockedRaw.length < 6144, `Bounded blocked summary must fit comfortably under 8,192 bytes (got ${boundedBlockedRaw.length})`)
+  const h6b = await harness(t); await installLocal(h6b.options)
+  const nextDir6b = join(h6b.dir, "cand-6b"); await mkdir(nextDir6b)
+  const next6b = await setupFixture(nextDir6b, { version: "0.6.4", keys: h6b.f.keys }); await h6b.serve(next6b)
+  await assert.rejects(
+    installLocal({
+      ...h6b.options,
+      version: next6b.version,
+      action: "upgrade",
+      kernelCommand: async args => {
+        if (args[0] === "--owner-managed-ready") {
+          return { connected: true, appTabCutoverBarrier: true, kernelId: "k6b", machineId: "m6b", userId: "u6b", publicKeyThumbprint: "p6b" }
+        }
+        if (args[0] === "--owner-managed-cutover-begin") {
+          return { ready: false, blockers: parsedBlocked.blockers, state: { action: "begin", operationId: args[1], admissionClosed: true } }
+        }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          return parsedBlocked
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          return { ready: true, blockers: [], state: { action: "abort", operationId: args[1], admissionClosed: false } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }),
+    /App Tab cutover barrier held .*Dirty predecessor profile draft/,
+  )
+
   // 7. Lost CommitStop reply / CLI timeout after kernel accepted CommitStop and exited 0:
   //    Under macOS launchd (KeepAlive SuccessfulExit=false), the job stays LOADED with NO running
   //    process (`state = not running`, `last exit code = 0`). Setup MUST:

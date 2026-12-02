@@ -469,6 +469,12 @@ impl BrowserControllerProcessStdioBackend {
             // Physical display verification includes bounded streamer readback
             // and rollback. Do not kill its controller during that cleanup.
             self.timeout.max(Duration::from_secs(45))
+        } else if method == "browser.app.cutover.begin" {
+            // Multi-Tab live capture (bounded concurrency), cold profile scan, and
+            // durable recovery writes can take longer than the 20s default RPC budget.
+            self.timeout.max(Duration::from_secs(90))
+        } else if method.starts_with("browser.app.cutover.") {
+            self.timeout.max(Duration::from_secs(45))
         } else {
             self.timeout
         };
@@ -1147,7 +1153,13 @@ impl BrowserControllerProcessBackend for BrowserControllerProcessStdioBackend {
         request: &crate::runtime::browser_controller_app_view::BrowserAppViewRequest,
     ) -> Result<serde_json::Value, String> {
         let method = request.method();
-        let timeout = self.timeout;
+        let timeout = if method == "browser.app.cutover.begin" {
+            self.timeout.max(Duration::from_secs(90))
+        } else if method.starts_with("browser.app.cutover.") {
+            self.timeout.max(Duration::from_secs(45))
+        } else {
+            self.timeout
+        };
         self.request_serializable(method, &request.params(), timeout)?
             .into_result(method)
     }

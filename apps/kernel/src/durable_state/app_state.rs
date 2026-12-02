@@ -496,6 +496,19 @@ pub(crate) fn fixture_tool_catalog(store: &DurableKernelStateStore) -> Arc<Event
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_save_document_installation(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    installation_id: &str,
+) -> (
+    Arc<EventCatalog>,
+    Vec<u8>,
+    chariox_app_package::TrustedPublisher,
+) {
+    tests::save_document_installation(store, owner, installation_id)
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_tool_package() -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
     tests::tool_package()
 }

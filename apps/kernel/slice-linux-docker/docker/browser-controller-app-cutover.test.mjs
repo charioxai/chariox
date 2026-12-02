@@ -2754,6 +2754,175 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     "beta-str-num1-blob",
     "string key 'num:1' MUST link directly to beta-str-num1-blob without colliding with numeric 1",
   );
+  // Single authoritative lossless representation: decoded records MUST NOT duplicate rawBase64.
+  assert.equal(coldNested.rawBase64, undefined, "decoded cold IDB record MUST NOT duplicate rawBase64 alongside lossless value");
+  assert.equal(coldMap.rawBase64, undefined, "decoded cold IDB Map record MUST NOT duplicate rawBase64 alongside lossless value");
+
+  // 2b. Review 6158820845 Finding 3: A closed App with a 900 KiB plain-string IndexedDB draft
+  //     fits well inside the 2 MiB recovery payload limit when stored as ONE lossless
+  //     representation; Begin MUST create a resolvable profile_draft item (NOT unreadable_profile)!
+  const largeProfile = join(dir, "chrome-profile-900k");
+  await mkdir(largeProfile, { recursive: true });
+  const largeChrome = spawn(chromeBin, [
+    `--user-data-dir=${largeProfile}`,
+    "--headless=new",
+    "--remote-debugging-port=0",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-gpu",
+    "--ignore-certificate-errors",
+    `--host-resolver-rules=MAP app.large-idb.invalid 127.0.0.1`,
+    "about:blank",
+  ], { stdio: ["ignore", "ignore", "pipe"] });
+  const largeExited = new Promise((resolve) => largeChrome.once("exit", resolve));
+  let largeWsUrl = null;
+  await new Promise((resolve, reject) => {
+    let stderr = "";
+    const timer = setTimeout(() => reject(new Error(`Chrome 900k startup timeout: ${stderr}`)), 15_000);
+    largeChrome.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+      const m = /DevTools listening on (ws:\/\/\S+)/.exec(stderr);
+      if (m) {
+        clearTimeout(timer);
+        largeWsUrl = m[1];
+        resolve();
+      }
+    });
+  });
+  const largeWs = new WebSocket(largeWsUrl);
+  await new Promise((resolve, reject) => {
+    largeWs.addEventListener("open", resolve, { once: true });
+    largeWs.addEventListener("error", reject, { once: true });
+  });
+  let largeNextId = 1;
+  const largePending = new Map();
+  largeWs.addEventListener("message", (ev) => {
+    const msg = JSON.parse(String(ev.data));
+    if (msg.id && largePending.has(msg.id)) {
+      const { resolve, reject } = largePending.get(msg.id);
+      largePending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result);
+    }
+  });
+  const largeSend = (method, params = {}, sessionId = undefined) => new Promise((resolve, reject) => {
+    const id = largeNextId++;
+    largePending.set(id, { resolve, reject });
+    const req = { id, method, params };
+    if (sessionId) req.sessionId = sessionId;
+    largeWs.send(JSON.stringify(req));
+  });
+  const largeTargets = await largeSend("Target.getTargets");
+  const largePageTarget = largeTargets.targetInfos.find((ti) => ti.type === "page");
+  const { sessionId: largeSid } = await largeSend("Target.attachToTarget", { targetId: largePageTarget.targetId, flatten: true });
+  await largeSend("Page.enable", {}, largeSid);
+  await largeSend("Fetch.enable", { patterns: [{ urlPattern: "https://app.large-idb.invalid/*" }] }, largeSid);
+  largeWs.addEventListener("message", async (ev) => {
+    const msg = JSON.parse(String(ev.data));
+    if (msg.method === "Fetch.requestPaused" && msg.sessionId === largeSid) {
+      await largeSend("Fetch.fulfillRequest", {
+        requestId: msg.params.requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+        body: Buffer.from("<!doctype html><p>900k</p>").toString("base64"),
+      }, largeSid).catch(() => {});
+    }
+  });
+  await largeSend("Page.navigate", { url: "https://app.large-idb.invalid/" }, largeSid);
+  await new Promise((r) => setTimeout(r, 400));
+  const largeWrite = await largeSend("Runtime.evaluate", {
+    expression: `(async () => {
+      const db = await new Promise((res, rej) => {
+        const req = indexedDB.open("large-app-drafts", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("drafts");
+        req.onsuccess = () => res(req.result);
+        req.onerror = () => rej(req.error);
+      });
+      await new Promise((res, rej) => {
+        const tx = db.transaction("drafts", "readwrite");
+        tx.objectStore("drafts").put("S".repeat(900 * 1024), "big-doc");
+        tx.oncomplete = () => res();
+        tx.onerror = () => rej(tx.error);
+      });
+      db.close();
+      return "ok";
+    })()`,
+    awaitPromise: true,
+    returnByValue: true,
+  }, largeSid);
+  assert.equal(largeWrite.result?.value, "ok");
+  await largeSend("Browser.close").catch(() => {});
+  largeWs.close();
+  await largeExited;
+
+  const { browser: bLarge } = fakeCutoverBrowser();
+  const tabsLarge = new AppTabs(bLarge, { cutover: { recoveryDir: join(dir, "rec-900k") } });
+  const largeBegin = await tabsLarge.beginCutover({
+    operationId: "op-900k-cold",
+    profileDir: largeProfile,
+  });
+  assert.equal(largeBegin.status, "holding");
+  assert.equal(
+    largeBegin.blockers.some((b) => b.kind === "unreadable_profile"),
+    false,
+    `900 KiB closed-profile draft MUST NOT trip unreadable_profile: ${JSON.stringify(largeBegin.blockers)}`,
+  );
+  const largeVerify = tabsLarge.verifyCutover({ operationId: "op-900k-cold" });
+  assert.equal(largeVerify.ready, false);
+  assert.equal(largeVerify.blockers.some((b) => b.kind === "unreadable_profile"), false);
+  const largeDraftBlocker = largeBegin.blockers.find((b) => b.kind === "profile_draft");
+  assert.ok(largeDraftBlocker, `900 KiB closed-profile draft MUST produce a resolvable profile_draft blocker: ${JSON.stringify(largeBegin.blockers)}`);
+  const largeCopyRaw = JSON.parse(await readFile(largeDraftBlocker.copyPath, "utf8"));
+  const largePayloadObj = JSON.parse(Buffer.from(largeCopyRaw.payloadBase64, "base64").toString("utf8"));
+  const bigRec = largePayloadObj.indexedDB.find((rec) => rec.key === 'str:"big-doc"');
+  assert.equal(bigRec?.value?.length, 900 * 1024, "900 KiB plain-string cold draft MUST roundtrip losslessly");
+  assert.equal(bigRec?.rawBase64, undefined, "decoded 900 KiB cold draft MUST NOT carry duplicate rawBase64");
+
+  // 2c. Review 6158820845 Finding 2: Bounded-concurrent live Tab capture in Begin lets
+  //     7 slow-but-healthy App Tabs (each taking 350ms inside capture) finish in ~1 batch
+  //     instead of serializing past Setup's RPC deadline!
+  const { browser: bMany, connection: cMany, pageState: psMany } = fakeCutoverBrowser();
+  const origSend = cMany.send.bind(cMany);
+  cMany.send = async (method, params, sessionId) => {
+    if (
+      method === "Runtime.evaluate"
+      && typeof params?.expression === "string"
+      && params.expression.includes("__charioxCutoverCapture")
+    ) {
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    return origSend(method, params, sessionId);
+  };
+  const tabsMany = new AppTabs(bMany, { cutover: { recoveryDir: join(dir, "rec-7-tabs") } });
+  for (let i = 0; i < 7; i += 1) {
+    await tabsMany.open({
+      origin_label: `slow-app-${i}`,
+      installation_id: `inst-slow-${i}`,
+      assets: [asset("index.html", `<p>slow-${i}</p>`)],
+    });
+  }
+  let tabIdx = 0;
+  for (const [sid] of tabsMany.apps.entries()) {
+    psMany.set(sid, {
+      fenced: false,
+      draft: {
+        ok: true,
+        hookInstalled: true,
+        dirty: true,
+        entityId: `doc-${tabIdx}`,
+        payload: { localStorage: { "chariox.draft.v1": JSON.stringify({ documentId: `doc-${tabIdx}`, text: `edit-${tabIdx}` }) } },
+      },
+    });
+    tabIdx += 1;
+  }
+  const manyStart = Date.now();
+  const manyBegin = await tabsMany.beginCutover({ operationId: "op-7-slow-tabs" });
+  const manyElapsed = Date.now() - manyStart;
+  assert.equal(manyBegin.blockers.filter((b) => b.kind === "dirty_tab").length, 7, "all 7 healthy slow Tabs MUST be captured");
+  assert.ok(
+    manyElapsed < 1600,
+    `7 healthy slow Tabs (350ms each) MUST capture concurrently (<1600ms), took ${manyElapsed}ms`,
+  );
 
   // 3. Review 6156137868 Finding 2: Mixed outgoing copy containing BOTH a LocalStorage workbook
   //    draft AND custom IndexedDB edits MUST NOT be marked Saved by a workbook-only save!

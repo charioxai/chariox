@@ -55,6 +55,72 @@ pub(super) fn catalog(store: &DurableKernelStateStore) -> Arc<EventCatalog> {
 pub(super) fn tool_catalog(store: &DurableKernelStateStore) -> Arc<EventCatalog> {
     catalog_with_package(store, tool_package())
 }
+pub(super) fn save_document_installation(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    installation_id: &str,
+) -> (Arc<EventCatalog>, Vec<u8>, TrustedPublisher) {
+    let mut manifest: Manifest = serde_json::from_value(json!({
+        "schema":"chariox.app.v1","appId":"com.example.savedoc","version":"1.0.0",
+        "publisher":{"id":"com.example","keyId":"state-key","name":"Developer"},
+        "sdkVersion":chariox_app_package::SUPPORTED_SDK_VERSION,"appContractVersion":1,"minKernelProtocol":crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+        "resourcePolicy":"chariox.app.resources.v1","runtime":{"engine":"node","entry":"runtime/main.js"},
+        "ui":{"entry":"ui/index.html"},"events":"schemas/events.json","tools":"schemas/tools.json","capabilities":{}
+    })).unwrap();
+    let files = BTreeMap::from([
+        (
+            "runtime/main.js".into(),
+            b"export default function register() {}".to_vec(),
+        ),
+        (
+            "ui/index.html".into(),
+            b"<!doctype html><title>Save Document fixture</title>".to_vec(),
+        ),
+        (
+            "schemas/events.json".into(),
+            serde_json::to_vec(&json!({ "events": [{
+                "name":"changed","direction":"outgoing","schemaVersion":1,
+                "payloadSchema":{"type":"object","additionalProperties":false,
+                    "required":["text"],"properties":{"text":{"type":"string"}}}
+            }] }))
+            .unwrap(),
+        ),
+        (
+            "schemas/tools.json".into(),
+            serde_json::to_vec(&json!({"tools":[{
+                "name":"save_document",
+                "description":"Save a document and return a save record ID + savedRevision",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["documentId"],"properties":{"documentId":{"type":"string"},"content":{"type":"string"}}},
+                "outputSchema":{"type":"object","additionalProperties":false,"required":["id","savedRevision"],"properties":{"id":{"type":"string"},"savedRevision":{"type":"string"}}}
+            }]})).unwrap(),
+        ),
+    ]);
+    manifest.tools = Some("schemas/tools.json".into());
+    let bytes = pack(
+        &manifest,
+        &files,
+        &SigningKey::from_bytes(&[71; 32]),
+        &Limits::default(),
+    )
+    .unwrap();
+    let pub_key = publisher();
+    let _ = store.mutate_app_publisher(
+        owner,
+        AppPublisherMutation::Enroll {
+            publisher: pub_key.clone(),
+            expected_revision: 0,
+            decision: decision("enroll-savedoc"),
+            now_ms: 1,
+        },
+    );
+    let catalog = install_package(
+        store,
+        owner,
+        installation_id,
+        (bytes.clone(), pub_key.clone()),
+    );
+    (catalog, bytes, pub_key)
+}
 pub(super) fn http_catalog(store: &DurableKernelStateStore) -> Arc<EventCatalog> {
     catalog_with_package(store, http_package())
 }

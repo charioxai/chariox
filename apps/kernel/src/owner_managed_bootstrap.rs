@@ -463,31 +463,73 @@ pub async fn run_cutover_resolve_from_stdin() -> Result<(), DaemonError> {
     .await
 }
 
+fn truncate_chars_with_ellipsis(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let kept: String = prefix.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{kept}...")
+    } else {
+        prefix
+    }
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = 0;
+    for (idx, ch) in input.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    input[..end].to_string()
+}
+
 /// Bounds the JSON printed to Setup's stdout capture (`apps/setup/machine/remote.mjs` caps
-/// captured stdout at 8,192 bytes) so large clean Tab inventories or accumulated saveReceipts
-/// never overflow the process boundary. Detailed per-host inventories remain available over
-/// the owner WebSocket API.
+/// captured stdout at 8,192 bytes) so large clean Tab inventories, accumulated saveReceipts,
+/// or arbitrarily long blocker IDs (e.g. LocalStorage keys) never overflow the process
+/// boundary or turn an actionable hold into a JSON parse failure. Detailed per-host
+/// inventories remain available over the owner WebSocket API.
 pub fn summarize_cutover_response_for_setup(payload: &Value) -> Value {
     const MAX_BLOCKERS: usize = 8;
+    const MAX_SETUP_SUMMARY_BYTES: usize = 6 * 1024;
+    const MAX_KIND_CHARS: usize = 64;
+    const MAX_SCOPE_CHARS: usize = 128;
+    const MAX_ITEM_ID_CHARS: usize = 160;
+    const MAX_TARGET_ID_CHARS: usize = 128;
     const MAX_MESSAGE_CHARS: usize = 160;
+
     let blockers_arr = payload
         .get("blockers")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let compact_blockers: Vec<Value> = blockers_arr
+    let mut compact_blockers: Vec<Value> = blockers_arr
         .iter()
         .take(MAX_BLOCKERS)
         .map(|entry| {
             let mut item = serde_json::Map::new();
-            for key in ["kind", "scope", "itemId", "targetId"] {
+            for (key, limit) in [
+                ("kind", MAX_KIND_CHARS),
+                ("scope", MAX_SCOPE_CHARS),
+                ("itemId", MAX_ITEM_ID_CHARS),
+                ("targetId", MAX_TARGET_ID_CHARS),
+                ("message", MAX_MESSAGE_CHARS),
+            ] {
                 if let Some(val) = entry.get(key).filter(|v| !v.is_null()) {
-                    item.insert(key.into(), val.clone());
+                    if let Some(text) = val.as_str() {
+                        item.insert(
+                            key.into(),
+                            Value::String(truncate_chars_with_ellipsis(text, limit)),
+                        );
+                    } else {
+                        item.insert(key.into(), val.clone());
+                    }
                 }
-            }
-            if let Some(msg) = entry.get("message").and_then(Value::as_str) {
-                let truncated: String = msg.chars().take(MAX_MESSAGE_CHARS).collect();
-                item.insert("message".into(), Value::String(truncated));
             }
             Value::Object(item)
         })
@@ -505,7 +547,14 @@ pub fn summarize_cutover_response_for_setup(payload: &Value) -> Value {
         "resolved",
     ] {
         if let Some(val) = state.and_then(|s| s.get(key)).filter(|v| !v.is_null()) {
-            compact_state.insert(key.into(), val.clone());
+            if let Some(text) = val.as_str() {
+                compact_state.insert(
+                    key.into(),
+                    Value::String(truncate_chars_with_ellipsis(text, 256)),
+                );
+            } else {
+                compact_state.insert(key.into(), val.clone());
+            }
         }
     }
     let host_count = state
@@ -518,12 +567,73 @@ pub fn summarize_cutover_response_for_setup(payload: &Value) -> Value {
         .map_or(0, Vec::len);
     compact_state.insert("hostCount".into(), json!(host_count));
     compact_state.insert("saveReceiptCount".into(), json!(receipt_count));
-    json!({
-        "ready": payload.get("ready").and_then(Value::as_bool).unwrap_or(false),
-        "blockerCount": blockers_arr.len(),
-        "blockers": compact_blockers,
-        "state": Value::Object(compact_state),
-    })
+
+    let ready = payload
+        .get("ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let total_blockers = blockers_arr.len();
+    let build_summary = |blockers: &[Value]| {
+        let omitted = total_blockers.saturating_sub(blockers.len());
+        let mut obj = serde_json::Map::new();
+        obj.insert("ready".into(), json!(ready));
+        obj.insert("blockerCount".into(), json!(total_blockers));
+        if omitted > 0 {
+            obj.insert("omittedBlockers".into(), json!(omitted));
+        }
+        obj.insert("blockers".into(), Value::Array(blockers.to_vec()));
+        obj.insert("state".into(), Value::Object(compact_state.clone()));
+        Value::Object(obj)
+    };
+
+    let mut summary = build_summary(&compact_blockers);
+    while serde_json::to_vec(&summary)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+        > MAX_SETUP_SUMMARY_BYTES
+    {
+        if compact_blockers.len() > 1 {
+            compact_blockers.pop();
+            summary = build_summary(&compact_blockers);
+            continue;
+        }
+        if let Some(Value::Object(first)) = compact_blockers.first_mut() {
+            let mut shrank = false;
+            for key in ["message", "itemId", "scope", "targetId"] {
+                if let Some(Value::String(text)) = first
+                    .get_mut(key)
+                    .filter(|v| v.as_str().is_some_and(|s| s.len() > 48))
+                {
+                    *text = truncate_utf8_bytes(text, text.len() / 2);
+                    shrank = true;
+                }
+            }
+            if shrank {
+                summary = build_summary(&compact_blockers);
+                continue;
+            }
+            compact_blockers.clear();
+            summary = build_summary(&compact_blockers);
+            continue;
+        }
+        break;
+    }
+    summary
+}
+
+/// Coordinates Setup's CLI RPC timeout with the kernel's cutover capture budget
+/// (bounded-concurrent multi-Tab capture + profile scans + recovery writes) and
+/// the kernel's 300s cutover lease TTL / Setup's 300s subprocess timeout.
+pub(crate) fn cutover_barrier_cli_timeout(
+    action: crate::local::AppTabCutoverBarrierAction,
+) -> std::time::Duration {
+    match action {
+        crate::local::AppTabCutoverBarrierAction::Begin => std::time::Duration::from_secs(120),
+        crate::local::AppTabCutoverBarrierAction::Verify
+        | crate::local::AppTabCutoverBarrierAction::CommitStop
+        | crate::local::AppTabCutoverBarrierAction::Abort
+        | crate::local::AppTabCutoverBarrierAction::Resolve => std::time::Duration::from_secs(45),
+    }
 }
 
 async fn run_cutover_barrier_with_options(
@@ -536,7 +646,7 @@ async fn run_cutover_barrier_with_options(
     let config = DaemonConfig::load_from_env()?;
     let _ = public_identity(&config)?;
     let payload = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+        cutover_barrier_cli_timeout(action),
         cutover_barrier_once(&config, action, operation_id, handoff_token, resolution),
     )
     .await
@@ -870,10 +980,65 @@ mod tests {
             encoded.len()
         );
         assert_eq!(summary["blockerCount"], json!(50));
+        assert_eq!(summary["omittedBlockers"], json!(42));
         assert_eq!(summary["blockers"].as_array().unwrap().len(), 8);
         assert_eq!(summary["state"]["hostCount"], json!(1));
         assert_eq!(summary["state"]["saveReceiptCount"], json!(128));
         assert_eq!(summary["state"]["operationId"], json!("cutover-op-large"));
+
+        // An App with an arbitrarily long LocalStorage draft key in `itemId` (plus multi-byte
+        // UTF-8) MUST stay strictly within Setup's 8,192-byte subprocess stdout capture budget.
+        let huge_item_blockers: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({
+                    "kind": "dirty_profile_draft",
+                    "scope": format!("profile:{}", "a".repeat(200)),
+                    "itemId": format!("profile-draft:localstorage:inst-a:chariox.draft.{}-{}-{}", i, "🔑".repeat(600), "k".repeat(12_000)),
+                    "targetId": format!("target-{}-{}", i, "t".repeat(400)),
+                    "message": format!("Dirty profile draft {i} {}", "🔥".repeat(500))
+                })
+            })
+            .collect();
+        let raw_huge_id = json!({
+            "ready": false,
+            "blockers": huge_item_blockers,
+            "state": {
+                "action": "verify",
+                "operationId": "cutover-op-huge-id",
+                "admissionClosed": true,
+                "hosts": []
+            }
+        });
+        assert!(raw_huge_id.to_string().len() > 150_000);
+        let bounded_huge = summarize_cutover_response_for_setup(&raw_huge_id);
+        let bounded_bytes = serde_json::to_vec(&bounded_huge).unwrap();
+        assert!(
+            bounded_bytes.len() <= 6 * 1024,
+            "Setup blocker summary MUST stay under 6 KiB (8 KiB capture cap), got {} bytes",
+            bounded_bytes.len()
+        );
+        let reparsed: Value = serde_json::from_slice(&bounded_bytes).unwrap();
+        assert_eq!(reparsed["ready"], json!(false));
+        assert_eq!(reparsed["blockerCount"], json!(12));
+        assert_eq!(
+            reparsed["blockers"][0]["kind"],
+            json!("dirty_profile_draft")
+        );
+        assert!(reparsed["blockers"][0]["itemId"]
+            .as_str()
+            .unwrap()
+            .ends_with("..."));
+
+        // CLI RPC timeout for Begin is coordinated above sequential multi-Tab capture times
+        // and below both the 300s kernel lease TTL and Setup's 300s subprocess timeout.
+        assert!(
+            cutover_barrier_cli_timeout(crate::local::AppTabCutoverBarrierAction::Begin)
+                >= std::time::Duration::from_secs(120)
+        );
+        assert!(
+            cutover_barrier_cli_timeout(crate::local::AppTabCutoverBarrierAction::Begin)
+                < std::time::Duration::from_secs(300)
+        );
     }
 }
 
