@@ -199,6 +199,9 @@ mod macos {
 
     /// `pid`'s group and start; ESRCH once it is reaped.
     pub(crate) fn process(pid: u32) -> io::Result<Process> {
+        // With 0 the kernel skips zombies (ESRCH): an unreaped leader would
+        // read as gone. 1 finds them too (xnu proc_info.c, `findzomb`).
+        const ZOMBIES_TOO: u64 = 1;
         let pid = libc::c_int::try_from(pid)
             .ok()
             .filter(|pid| *pid > 1)
@@ -210,7 +213,7 @@ mod macos {
             libc::proc_pidinfo(
                 pid,
                 libc::PROC_PIDTBSDINFO,
-                0,
+                ZOMBIES_TOO,
                 std::ptr::addr_of_mut!(info).cast(),
                 size,
             )
