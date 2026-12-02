@@ -606,6 +606,26 @@ impl KernelRuntimeState {
         if tracked.is_cancelled() {
             return;
         }
+        // Hold the kernel cutover call gate across backend execution, Respond delivery, and
+        // save-receipt recording so CommitStop atomically fences new saves and drains every
+        // in-flight save + receipt before validating the shutdown boundary.
+        let Some(_cutover_call_guard) = self.enter_app_view_cutover_call() else {
+            let _ = self
+                .app_view_command::<Value>(
+                    &session_id,
+                    BrowserAppViewRequest::Respond {
+                        target_id: call.target_id.clone(),
+                        call_id: call.call_id,
+                        result: None,
+                        error: Some(view_error(
+                            "APP_CUTOVER_COMMITTING_STOP",
+                            "Cutover shutdown is committing; new App backend calls are fenced",
+                        )),
+                    },
+                )
+                .await;
+            return;
+        };
         let views = self.app_control().views().clone();
         let unbound = || view_error("APP_VIEW_UNBOUND", "This view is not bound to an App");
         let outcome = match views.binding_state(&session_id, &call.target_id) {
@@ -669,10 +689,22 @@ impl KernelRuntimeState {
             Err(error) => (None, Some(error)),
         };
         // Anchor backend completion order BEFORE delivering Respond to the browser controller
-        // so out-of-order controller replies never invert commit order at the shutdown boundary.
+        // so out-of-order controller replies never invert commit order at the shutdown boundary,
+        // and immediately record any backend-committed save revision watermark so a lagging or
+        // dropped Respond cannot hide a newer committed revision.
         let backend_commit_seq = result
             .as_ref()
             .map(|_| self.next_app_cutover_backend_commit_seq());
+        if let (Some(value), Some(commit_seq)) = (result.as_ref(), backend_commit_seq) {
+            self.record_app_cutover_backend_commit_watermark(
+                &session_id,
+                &call.installation_id,
+                &call.target_id,
+                &call.method,
+                value,
+                commit_seq,
+            );
+        }
         // An undelivered answer leaves the binding alone: the next poll's
         // `open_targets` drops Tabs that really closed. Retain any controller-verified
         // cutover save receipt so the owner cutover flow can surface and apply it.

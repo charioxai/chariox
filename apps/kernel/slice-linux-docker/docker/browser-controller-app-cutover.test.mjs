@@ -2563,7 +2563,11 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
           req.onsuccess = () => {
             const db = req.result;
             const tx = db.transaction("drafts", "readwrite");
-            tx.objectStore("drafts").put({ title: "Unsaved custom IDB draft", rev: 4 }, "doc-1");
+            const store = tx.objectStore("drafts");
+            store.put({ title: "Unsaved custom IDB draft", rev: 4 }, "doc-1");
+            // Typed key collision test: numeric 1 vs string "1", plus Map and Blob values!
+            store.put(new Map([["sheet", "Q4"], ["dirty", true]]), 1);
+            store.put(new Blob(["blob-draft-bytes"], { type: "text/plain" }), "1");
             tx.oncomplete = () => { db.close(); resolve(); };
             tx.onerror = () => { db.close(); reject(tx.error); };
           };
@@ -2608,14 +2612,26 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   const capturedLive = evalRes?.result?.value;
   assert.equal(capturedLive?.ok, true, `real Chrome IDB capture failed: ${JSON.stringify(evalRes)}`);
   assert.equal(capturedLive?.dirty, true, "live App writing to custom IndexedDB MUST be captured as dirty");
+  const liveDrafts = capturedLive.payload?.indexedDB?.["my-app-drafts"]?.drafts;
   assert.deepEqual(
-    capturedLive.payload?.indexedDB?.["my-app-drafts"]?.drafts?.["doc-1"],
+    liveDrafts?.['str:"doc-1"'],
     { title: "Unsaved custom IDB draft", rev: 4 },
-    "live capture MUST preserve exact custom IndexedDB object-store payload",
+    "live capture MUST preserve exact custom IndexedDB object-store payload under typed string key",
+  );
+  assert.deepEqual(
+    liveDrafts?.["num:1"],
+    { __type: "Map", entries: [["sheet", "Q4"], ["dirty", true]] },
+    "live capture MUST preserve nonempty Map under numeric key 1 without colliding with string key '1'",
+  );
+  assert.equal(liveDrafts?.['str:"1"']?.__type, "Blob", "live capture MUST preserve nonempty Blob under string key '1'");
+  assert.equal(
+    Buffer.from(liveDrafts?.['str:"1"']?.bytesBase64 ?? "", "base64").toString("utf8"),
+    "blob-draft-bytes",
   );
 
   // 2. Closed Tab (cold on-disk profile after Chrome exits): readProfileDraftsFromDisk MUST
-  //    inventory and preserve that exact custom IndexedDB draft without opening any view!
+  //    inventory and preserve ALL THREE custom IndexedDB records (string "doc-1", num 1 Map,
+  //    and string "1" Blob) without opening any view or colliding keys!
   await send("Browser.close").catch(() => {});
   ws.close();
   await exited;
@@ -2628,5 +2644,82 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   assert.ok(
     coldPayload.indexedDB.some((rec) => rec.key === "doc-1" && rec.value?.title === "Unsaved custom IDB draft" && rec.value?.rev === 4),
     `cold custom IndexedDB payload mismatch: ${JSON.stringify(coldPayload)}`,
+  );
+  assert.ok(
+    coldPayload.indexedDB.some((rec) => rec.key === "num:1"),
+    `cold custom IndexedDB MUST preserve numeric key 1 (Map): ${JSON.stringify(coldPayload)}`,
+  );
+  assert.ok(
+    coldPayload.indexedDB.some((rec) => rec.key === "1"),
+    `cold custom IndexedDB MUST preserve string key '1' (Blob) separately from num:1: ${JSON.stringify(coldPayload)}`,
+  );
+  assert.ok(
+    Object.values(coldPayload.indexedDBBlobs ?? {}).some(
+      (b64) => Buffer.from(b64, "base64").toString("utf8") === "blob-draft-bytes",
+    ),
+    `cold custom IndexedDB MUST preserve external Chromium Blob bytes: ${JSON.stringify(coldPayload)}`,
+  );
+
+  // 3. Review 6156137868 Finding 2: Mixed outgoing copy containing BOTH a LocalStorage workbook
+  //    draft AND custom IndexedDB edits MUST NOT be marked Saved by a workbook-only save!
+  const { browser: bMix, connection: cMix, pageState: psMix } = fakeCutoverBrowser();
+  const tabsMix = new AppTabs(bMix, { cutover: { recoveryDir: join(dir, "rec-mixed") } });
+  const mixOpen = await tabsMix.open({
+    origin_label: "mixed-univer",
+    installation_id: "inst-mixed-univer",
+    assets: [asset("index.html", "<p>v1</p>")],
+  });
+  const mixSession = [...tabsMix.apps.keys()][0];
+  const mixWb = { id: "wb-mix-1", name: "Mixed Budget", sheets: { s1: { cellData: { 0: { 0: { v: 99 } } } } } };
+  psMix.set(mixSession, {
+    fenced: false,
+    draft: {
+      ok: true,
+      hookInstalled: true,
+      dirty: true,
+      entityId: "chariox.univer.draft",
+      storageKey: "chariox.univer.draft",
+      payload: {
+        localStorage: { "chariox.univer.draft": JSON.stringify({ baseVersion: 1, workbook: mixWb }) },
+        formDrafts: {},
+        indexedDB: { "my-app-drafts": { drafts: { 'str:"note-1"': { text: "unsaved IDB note" } } } },
+      },
+    },
+  });
+  // Trigger a changed-assets reload so the mixed draft is persisted as an outgoing recovery copy!
+  await tabsMix.reload({ target_id: mixOpen.target_id, assets: [asset("index.html", "<p>v2</p>")] });
+  psMix.set(mixSession, { fenced: false, draft: { ok: true, hookInstalled: true, dirty: false } });
+  // Now commit a workbook-only save matching the LocalStorage workbook bytes!
+  const mixText = JSON.stringify(mixWb);
+  await cMix.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: mixSession,
+    params: { name: "__charioxAppCall", payload: JSON.stringify({ id: "mw-1", method: "write_file", params: { name: "save-mix.univer.json", text: mixText, offset: 0, final: true, offer: false } }) },
+  });
+  await tabsMix.takeCalls();
+  await tabsMix.respond({ target_id: mixOpen.target_id, call_id: "mw-1", result: { written: mixText.length } });
+  await cMix.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: mixSession,
+    params: { name: "__charioxAppCall", payload: JSON.stringify({ id: "ms-1", method: "save_workbook", params: { name: "save-mix.univer.json", version: 1 } }) },
+  });
+  await tabsMix.takeCalls();
+  const mixSaveResp = await tabsMix.respond({ target_id: mixOpen.target_id, call_id: "ms-1", result: { version: 2 } });
+  assert.ok(mixSaveResp.cutoverSaveReceipt);
+
+  const mixBegin = await tabsMix.beginCutover({ operationId: "op-mixed-outgoing" });
+  assert.equal(mixBegin.status, "holding", "workbook-only save MUST NOT auto-resolve a mixed LocalStorage+IndexedDB outgoing copy");
+  const mixBlocker = mixBegin.blockers.find((b) => b.kind === "outgoing_draft");
+  assert.ok(mixBlocker, "mixed outgoing copy MUST remain a blocking outgoing_draft");
+  await assert.rejects(
+    tabsMix.resolveCutoverItem({
+      itemId: mixBlocker.itemId,
+      kind: "saved",
+      sha256: mixBlocker.sha256,
+      savedRevision: "2",
+      saveReceiptId: mixSaveResp.cutoverSaveReceipt.saveReceiptId,
+    }),
+    /app_cutover_save_unverified|does not match/i,
+    "workbook-only save receipt MUST NOT be accepted to resolve a mixed LocalStorage+IndexedDB outgoing copy",
   );
 });

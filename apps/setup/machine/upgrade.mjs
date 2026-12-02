@@ -206,7 +206,9 @@ export async function recoverUpgrade({ root, markerPath, marker, r, service, sta
           cutoverOperationConsumed = Boolean(r.cutoverOperationId)
         } else {
           await serviceManager(["disable", "--now", service])
-          if (!stillOnPredecessor && r.cutoverOperationId) {
+          // Whenever recovery finds the kernel already stopped (whether candidate OR predecessor)
+          // and restarts a fresh predecessor, any prior operationId belongs to the dead process.
+          if (r.cutoverOperationId) {
             cutoverOperationConsumed = true
           }
         }

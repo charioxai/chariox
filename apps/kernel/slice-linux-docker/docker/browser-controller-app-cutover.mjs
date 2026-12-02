@@ -350,15 +350,20 @@ function extractSemanticDigestsFromDraftPayload(payload) {
     return [...digests];
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return [];
-  // Live-Tab capture wraps { localStorage, formDrafts, ... }. Only derive a single-document
-  // semantic digest when there are no separate dirty formDrafts and exactly one non-empty
-  // localStorage draft entry, so saving a workbook cannot attest unrelated form edits.
-  if (Object.hasOwn(payload, "localStorage") || Object.hasOwn(payload, "formDrafts")) {
+  // Live-Tab capture wraps { localStorage, formDrafts, indexedDB? }. Only derive a single-document
+  // semantic digest when there are no separate dirty formDrafts or App-owned indexedDB drafts and
+  // exactly one non-empty localStorage draft entry, so a workbook-only save cannot attest unrelated
+  // form or IndexedDB edits.
+  if (Object.hasOwn(payload, "localStorage") || Object.hasOwn(payload, "formDrafts") || Object.hasOwn(payload, "indexedDB")) {
     const formDrafts = payload.formDrafts && typeof payload.formDrafts === "object" ? payload.formDrafts : {};
     const hasFormDrafts = Object.values(formDrafts).some(
       (entry) => entry && typeof entry === "object" && Object.keys(entry).length > 0,
     );
-    if (hasFormDrafts) return [];
+    const idbDrafts = payload.indexedDB && typeof payload.indexedDB === "object" ? payload.indexedDB : null;
+    const hasIndexedDbDrafts = Array.isArray(idbDrafts)
+      ? idbDrafts.length > 0
+      : Boolean(idbDrafts && Object.keys(idbDrafts).length > 0);
+    if (hasFormDrafts || hasIndexedDbDrafts) return [];
     const ls = payload.localStorage && typeof payload.localStorage === "object" ? payload.localStorage : {};
     const lsEntries = Object.entries(ls).filter(([, v]) => typeof v === "string" && v.length > 0);
     if (lsEntries.length === 1) {
@@ -562,7 +567,8 @@ export function parseChromiumIdbObjectStoreDataKey(buf) {
     }
   }
   if (keyType === 0x03 && prefixLen + 9 === buf.length) {
-    return { dbId, osId, stringKey: null, keyLabel: `num:${buf.readDoubleBE(prefixLen + 1)}` };
+    // Chromium encodes IDBKeyNumber (0x03) as 8-byte IEEE-754 little-endian double.
+    return { dbId, osId, stringKey: null, keyLabel: `num:${buf.readDoubleLE(prefixLen + 1)}` };
   }
   return { dbId, osId, stringKey: null, keyLabel: `hex:${buf.subarray(prefixLen).toString("hex")}` };
 }
@@ -864,13 +870,39 @@ export async function readProfileDraftsFromDisk(profileDir) {
       if (customIdbRecords.length > 0) {
         customIdbRecords.sort((a, b) =>
           a.dbId.localeCompare(b.dbId) || a.storeId.localeCompare(b.storeId) || a.key.localeCompare(b.key));
+        // Also collect any external Chromium IndexedDB blob files (`<origin>_0.indexeddb.blob`)
+        // so cold recovery copies for Blob-backed IndexedDB records carry the actual blob bytes.
+        const blobRoot = join(idbRoot, `https_app.${label}.invalid_0.indexeddb.blob`);
+        const externalBlobs = {};
+        const collectBlobs = async (dirPath, relPrefix = "") => {
+          let kids;
+          try {
+            kids = await readdir(dirPath, { withFileTypes: true });
+          } catch (error) {
+            if (error?.code === "ENOENT") return;
+            throw new Error(`predecessor IndexedDB blob directory unreadable (${dirPath}): ${error?.message ?? error}`);
+          }
+          for (const kid of kids.sort((a, b) => a.name.localeCompare(b.name))) {
+            const full = join(dirPath, kid.name);
+            const rel = relPrefix ? `${relPrefix}/${kid.name}` : kid.name;
+            if (kid.isDirectory()) {
+              await collectBlobs(full, rel);
+            } else if (kid.isFile()) {
+              const bytes = await readFile(full);
+              externalBlobs[rel] = bytes.toString("base64");
+            }
+          }
+        };
+        await collectBlobs(blobRoot);
         const normalized = normalizeDraftRecord({
           dirty: true,
           entityId: `indexeddb:${label}:app-custom`,
           origin,
           installation: label,
           storageKey: "indexeddb:app-custom",
-          payload: { indexedDB: customIdbRecords },
+          payload: Object.keys(externalBlobs).length > 0
+            ? { indexedDB: customIdbRecords, indexedDBBlobs: externalBlobs }
+            : { indexedDB: customIdbRecords },
         }, { entityId: `indexeddb:${label}:app-custom`, origin, installation: label });
         if (normalized?.dirty) drafts.push(normalized);
       }

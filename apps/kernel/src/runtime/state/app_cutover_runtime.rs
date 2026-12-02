@@ -1,6 +1,7 @@
 //! Host-wide L17 predecessor App Tab cutover barrier orchestration.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -16,9 +17,23 @@ use crate::transport::room_browser_controller::{
 /// Bounded Begin lease TTL so an abrupt Setup crash or lost reply cannot wedge
 /// App Tab admission on a live host indefinitely.
 const APP_TAB_CUTOVER_LEASE_TTL: Duration = Duration::from_secs(300);
+const APP_TAB_CUTOVER_COMMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SAVED_CUTOVER_RECEIPTS: usize = 128;
 static NEXT_CUTOVER_SAVE_RECEIPT_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_CUTOVER_BACKEND_COMMIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct CommitStopFenceGuard {
+    flag: Arc<AtomicBool>,
+    keep_fenced: bool,
+}
+
+impl Drop for CommitStopFenceGuard {
+    fn drop(&mut self) {
+        if !self.keep_fenced {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct AppTabCutoverLeaseState {
@@ -55,6 +70,79 @@ impl KernelRuntimeState {
 
     pub(crate) fn next_app_cutover_backend_commit_seq(&self) -> u64 {
         NEXT_CUTOVER_BACKEND_COMMIT_SEQ.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn enter_app_view_cutover_call(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        if self
+            .owned
+            .app_tab_cutover_commit_stopping
+            .load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let guard = self
+            .owned
+            .app_tab_cutover_call_gate
+            .clone()
+            .try_read_owned()
+            .ok()?;
+        if self
+            .owned
+            .app_tab_cutover_commit_stopping
+            .load(Ordering::Acquire)
+        {
+            return None;
+        }
+        Some(guard)
+    }
+
+    pub(crate) fn record_app_cutover_backend_commit_watermark(
+        &self,
+        session_id: &str,
+        installation_id: &str,
+        target_id: &str,
+        method: &str,
+        value: &Value,
+        backend_commit_seq: u64,
+    ) {
+        const SAVE_METHODS: &[&str] = &[
+            "save",
+            "save_workbook",
+            "save_document",
+            "save_scene",
+            "commit",
+            "persist",
+            "write_state",
+            "put_state",
+        ];
+        if !SAVE_METHODS.contains(&method) {
+            return;
+        }
+        let rev = ["savedRevision", "saved_revision", "version", "revision"]
+            .into_iter()
+            .find_map(|key| match value.get(key) {
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Some(Value::Number(n)) => Some(n.to_string()),
+                _ => None,
+            });
+        let Some(saved_revision) = rev else {
+            return;
+        };
+        let receipt = json!({
+            "saveReceiptId": format!("backend-commit:{installation_id}:{backend_commit_seq}:{saved_revision}"),
+            "savedRevision": saved_revision,
+            "installation": installation_id,
+            "targetId": target_id,
+            "method": method,
+            "backendWatermark": true,
+        });
+        self.record_app_cutover_save_receipt_with_commit_seq(
+            session_id,
+            receipt,
+            Some(backend_commit_seq),
+        );
     }
 
     #[cfg(test)]
@@ -211,6 +299,8 @@ impl KernelRuntimeState {
         // from rather than added to the remaining live-fence window.
         let op_started = Instant::now();
         let mut resolve_target_scope: Option<String> = None;
+        let mut commit_stop_fence_guard: Option<CommitStopFenceGuard> = None;
+        let mut _commit_stop_write_guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>> = None;
         let (request, operation_id) = match action {
             AppTabCutoverBarrierAction::Begin => {
                 if let Some(active) = self.active_app_tab_cutover_lease() {
@@ -379,6 +469,38 @@ impl KernelRuntimeState {
                         }),
                     });
                 }
+                // Atomically fence all new App backend calls and drain every in-flight App
+                // view save (including its Respond receipt recording) BEFORE querying any
+                // controller or validating cross-host Saved resolutions for shutdown.
+                self.owned
+                    .app_tab_cutover_commit_stopping
+                    .store(true, Ordering::Release);
+                commit_stop_fence_guard = Some(CommitStopFenceGuard {
+                    flag: Arc::clone(&self.owned.app_tab_cutover_commit_stopping),
+                    keep_fenced: false,
+                });
+                let Ok(write_guard) = tokio::time::timeout(
+                    APP_TAB_CUTOVER_COMMIT_DRAIN_TIMEOUT,
+                    self.owned.app_tab_cutover_call_gate.clone().write_owned(),
+                )
+                .await
+                else {
+                    return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
+                        ready: false,
+                        blockers: vec![json!({
+                            "kind": "cutover_inflight_save_pending",
+                            "message": "Timed out draining in-flight App backend save calls at CommitStop",
+                        })],
+                        state: json!({
+                            "action": "commit_stop",
+                            "committed": false,
+                            "operationId": active.operation_id,
+                            "admissionClosed": true,
+                            "hosts": [],
+                        }),
+                    });
+                };
+                _commit_stop_write_guard = Some(write_guard);
                 (
                     BrowserAppViewRequest::CutoverVerify {
                         operation_id: active.operation_id.clone(),
@@ -811,6 +933,9 @@ impl KernelRuntimeState {
                     if action == AppTabCutoverBarrierAction::CommitStop {
                         lease.committed_for_shutdown = true;
                         shutdown_committed = true;
+                        if let Some(ref mut fence) = commit_stop_fence_guard {
+                            fence.keep_fenced = true;
+                        }
                     }
                     self.set_app_tab_cutover_lease(Some(lease));
                     handoff_token = Some(token);
@@ -1036,6 +1161,15 @@ fn validate_cross_host_saved_resolutions(
                 let other_rev_num = parse_numeric_revision(other_rev);
                 let same_revision = resolved_revision.is_some() && other_rev == resolved_revision;
                 let same_content = receipt_matches_resolved_content(other, resolved);
+                // A backend-commit watermark anchored to the exact same backendCommitSeq and
+                // revision as `resolved` represents the same commit rather than a conflict.
+                if other.get("backendWatermark") == Some(&Value::Bool(true))
+                    && other_backend_seq.is_some()
+                    && other_backend_seq == resolved_backend_seq
+                    && same_revision
+                {
+                    return false;
+                }
 
                 // 1. Authoritative backend revision order (e.g., Univer numeric workbook version):
                 //    even if Room A's reply for rev 1 arrived AFTER Room B's reply for rev 2,
@@ -2644,6 +2778,194 @@ mod tests {
             }
             other => panic!("unexpected reverse-order profile verify response: {other:?}"),
         }
+
+        // 9. Review 6156137868 Finding 3: Atomic CommitStop save-drain + write fence.
+        //    Start a fresh verified operation where Room A has a valid Saved resolution for rev 1,
+        //    then start an in-flight Room B save (holding the kernel cutover call gate) whose
+        //    Respond receipt for rev 2 is still in flight when CommitStop begins.
+        //    CommitStop MUST:
+        //    - immediately fence any new App view call (`enter_app_view_cutover_call()` -> None),
+        //    - drain the in-flight Room B save + receipt recording BEFORE validating shutdown, and
+        //    - reject CommitStop with `saved_resolution_superseded` (committed: false, rev "2")!
+        let (cmd, req) = dispatch_host(
+            "scope-abort-for-atomic-stop",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Abort,
+                operation_id: Some("op-room-unique".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, .. } => assert!(ready),
+            other => panic!("unexpected abort before atomic stop test: {other:?}"),
+        }
+        worker_a.admission_closed.store(true, Ordering::SeqCst);
+        worker_b.admission_closed.store(true, Ordering::SeqCst);
+        worker_a.resolved.store(true, Ordering::SeqCst);
+        worker_b.resolved.store(true, Ordering::SeqCst);
+        worker_a.save_receipts.lock().unwrap().clear();
+        worker_b.save_receipts.lock().unwrap().clear();
+        worker_a.saved_resolutions.lock().unwrap().clear();
+        let sha_atom1 = "3333333333333333333333333333333333333333333333333333333333333333";
+        let sha_atom2 = "4444444444444444444444444444444444444444444444444444444444444444";
+        let atom_origin = "https://app.atomic-stop.invalid";
+        let atom_r1 = json!({
+            "saveReceiptId": "ctrl-save:roomA:atom:1",
+            "savedRevision": "1",
+            "sha256": sha_atom1,
+            "semanticDigests": [sha_atom1],
+            "installation": "inst-atomic-stop",
+            "origin": atom_origin,
+            "documentKey": "slot:workbook",
+            "recordedAtMs": 1_700_000_020_000u64,
+        });
+        worker_a.save_receipts.lock().unwrap().push(atom_r1.clone());
+        worker_a.saved_resolutions.lock().unwrap().push(json!({
+            "itemId": "tab:atomic-a",
+            "installation": "inst-atomic-stop",
+            "origin": atom_origin,
+            "documentKey": "slot:workbook",
+            "sha256": sha_atom1,
+            "semanticDigests": [sha_atom1],
+            "saveReceiptId": "ctrl-save:roomA:atom:1",
+            "savedRevision": "1",
+            "recordedAtMs": 1_700_000_020_000u64,
+        }));
+        let atom_bseq1 = router
+            .runtime_state_for_tests()
+            .next_app_cutover_backend_commit_seq();
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_backend_commit_watermark(
+                room_a.id(),
+                "inst-atomic-stop",
+                "t-atom-a",
+                "save_workbook",
+                &json!({ "version": 1 }),
+                atom_bseq1,
+            );
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_save_receipt_with_commit_seq(
+                room_a.id(),
+                atom_r1,
+                Some(atom_bseq1),
+            );
+        let (cmd, req) = dispatch_host(
+            "scope-begin-atomic-stop",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Begin,
+                operation_id: Some("op-atomic-stop".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, .. } => assert!(ready),
+            other => panic!("unexpected begin atomic stop: {other:?}"),
+        }
+        let (cmd, req) = dispatch_host(
+            "scope-verify-atomic-stop",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Verify,
+                operation_id: Some("op-atomic-stop".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        let atomic_handoff = match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
+                assert!(
+                    ready,
+                    "Verify should pass while same-commit rev 1 watermark is current"
+                );
+                state["handoffToken"].as_str().unwrap().to_string()
+            }
+            other => panic!("unexpected verify atomic stop: {other:?}"),
+        };
+
+        // Hold an in-flight Room B save across CommitStop entry (simulating a lagging Respond reply!).
+        let rt_for_inflight = router.runtime_state_for_tests().clone();
+        let inflight_guard = rt_for_inflight
+            .enter_app_view_cutover_call()
+            .expect("call gate must admit in-flight save before CommitStop");
+        let room_b_id_clone = room_b.id().to_string();
+        let inflight_task = tokio::spawn(async move {
+            // Wait until CommitStop has engaged the write fence (new calls refused!).
+            for _ in 0..100 {
+                if rt_for_inflight.enter_app_view_cutover_call().is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                rt_for_inflight.enter_app_view_cutover_call().is_none(),
+                "CommitStop MUST fence new App backend calls while draining in-flight saves"
+            );
+            let bseq2 = rt_for_inflight.next_app_cutover_backend_commit_seq();
+            rt_for_inflight.record_app_cutover_backend_commit_watermark(
+                &room_b_id_clone,
+                "inst-atomic-stop",
+                "t-atom-b",
+                "save_workbook",
+                &json!({ "version": 2 }),
+                bseq2,
+            );
+            rt_for_inflight.record_app_cutover_save_receipt_with_commit_seq(
+                &room_b_id_clone,
+                json!({
+                    "saveReceiptId": "ctrl-save:roomB:atom:2",
+                    "savedRevision": "2",
+                    "sha256": sha_atom2,
+                    "semanticDigests": [sha_atom2],
+                    "installation": "inst-atomic-stop",
+                    "origin": atom_origin,
+                    "documentKey": "slot:workbook",
+                    "recordedAtMs": 1_700_000_021_000u64,
+                }),
+                Some(bseq2),
+            );
+            drop(inflight_guard);
+        });
+
+        let (cmd, req) = dispatch_host(
+            "scope-commit-stop-atomic-drain",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::CommitStop,
+                operation_id: Some("op-atomic-stop".into()),
+                handoff_token: Some(atomic_handoff),
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready,
+                blockers,
+                state,
+            } => {
+                assert!(
+                    !ready,
+                    "CommitStop MUST drain the lagging in-flight rev 2 save and reject rev 1"
+                );
+                assert_eq!(state["committed"], json!(false));
+                let sup = blockers
+                    .iter()
+                    .find(|b| b["kind"] == json!("saved_resolution_superseded"))
+                    .expect("expected saved_resolution_superseded blocker after draining rev 2");
+                assert_eq!(sup["currentSavedRevision"], json!("2"));
+            }
+            other => panic!("unexpected atomic commit_stop response: {other:?}"),
+        }
+        inflight_task.await.unwrap();
+        // Because CommitStop did NOT commit shutdown, the write fence must be released cleanly!
+        assert!(
+            router
+                .runtime_state_for_tests()
+                .enter_app_view_cutover_call()
+                .is_some(),
+            "failed CommitStop must release the call gate so the user can reconcile"
+        );
 
         let _ = worker_a.stop.send(());
         let _ = worker_b.stop.send(());

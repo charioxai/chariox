@@ -443,29 +443,100 @@ const BRIDGE_SOURCE = `(() => {
       }
       if (typeof globalThis.indexedDB.databases === "function") {
         try {
-          const encodeIdbValue = (val) => {
+          const bytesToBase64 = (bytes) => {
+            let bin = "";
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+              bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+            }
+            return btoa(bin);
+          };
+          const encodeIdbKey = (key) => {
+            if (typeof key === "string") return "str:" + JSON.stringify(key);
+            if (typeof key === "number") return "num:" + (Object.is(key, -0) ? "-0" : String(key));
+            if (key instanceof Date) return "date:" + String(key.getTime());
+            if (Array.isArray(key)) return "arr:[" + key.map(encodeIdbKey).join(",") + "]";
+            if (ArrayBuffer.isView(key)) {
+              const u8 = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
+              return "bin:" + bytesToBase64(u8);
+            }
+            if (key instanceof ArrayBuffer) return "bin:" + bytesToBase64(new Uint8Array(key));
+            throw new Error("unsupported IndexedDB key type: " + Object.prototype.toString.call(key));
+          };
+          const encodeIdbValue = async (val, seen = new Set()) => {
             if (val === null || val === undefined || val === "") return null;
-            if (typeof val === "object") {
+            if (typeof val === "boolean" || typeof val === "number" || typeof val === "string") return val;
+            if (typeof val === "bigint") return { __type: "BigInt", value: val.toString() };
+            if (typeof val !== "object") {
+              throw new Error("unrecoverable IndexedDB value type: " + typeof val);
+            }
+            if (seen.has(val)) throw new Error("cyclic IndexedDB value cannot be losslessly serialized");
+            seen.add(val);
+            try {
+              if (typeof Blob !== "undefined" && val instanceof Blob) {
+                const bytes = new Uint8Array(await val.arrayBuffer());
+                const isFile = typeof File !== "undefined" && val instanceof File;
+                if (bytes.byteLength === 0 && !val.type && !isFile) return null;
+                return {
+                  __type: isFile ? "File" : "Blob",
+                  type: val.type || "",
+                  ...(isFile ? { name: val.name, lastModified: val.lastModified } : {}),
+                  bytesBase64: bytesToBase64(bytes),
+                };
+              }
+              if (val instanceof Map) {
+                if (val.size === 0) return null;
+                const entries = [];
+                for (const [mk, mv] of val.entries()) {
+                  entries.push([await encodeIdbValue(mk, seen), await encodeIdbValue(mv, seen)]);
+                }
+                return { __type: "Map", entries };
+              }
+              if (val instanceof Set) {
+                if (val.size === 0) return null;
+                const values = [];
+                for (const sv of val.values()) values.push(await encodeIdbValue(sv, seen));
+                return { __type: "Set", values };
+              }
+              if (val instanceof Date) return { __type: "Date", iso: val.toISOString(), ms: val.getTime() };
+              if (val instanceof RegExp) return { __type: "RegExp", source: val.source, flags: val.flags };
               if (ArrayBuffer.isView(val)) {
-                return val.byteLength > 0 ? { __bytes: Array.from(new Uint8Array(val.buffer, val.byteOffset, val.byteLength)) } : null;
+                const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+                return bytes.byteLength > 0
+                  ? { __type: val.constructor?.name || "TypedArray", bytesBase64: bytesToBase64(bytes) }
+                  : null;
               }
               if (val instanceof ArrayBuffer) {
-                return val.byteLength > 0 ? { __bytes: Array.from(new Uint8Array(val)) } : null;
+                const bytes = new Uint8Array(val);
+                return bytes.byteLength > 0
+                  ? { __type: "ArrayBuffer", bytesBase64: bytesToBase64(bytes) }
+                  : null;
               }
-              if (!Array.isArray(val) && Object.keys(val).length === 0) return null;
-            }
-            try {
-              JSON.stringify(val);
-              return val;
-            } catch {
-              return { __nonJson: Object.prototype.toString.call(val) };
+              if (Array.isArray(val)) {
+                if (val.length === 0) return null;
+                const items = [];
+                for (const item of val) items.push(await encodeIdbValue(item, seen));
+                return items;
+              }
+              const proto = Object.getPrototypeOf(val);
+              if (proto === Object.prototype || proto === null) {
+                const keys = Object.keys(val);
+                if (keys.length === 0) return null;
+                const out = {};
+                for (const k of keys) out[k] = await encodeIdbValue(val[k], seen);
+                return out;
+              }
+              throw new Error("unrecoverable structured-clone type: " + Object.prototype.toString.call(val));
+            } finally {
+              seen.delete(val);
             }
           };
           const dbs = await globalThis.indexedDB.databases();
           for (const info of dbs ?? []) {
             const dbName = typeof info?.name === "string" ? info.name : "";
             if (!dbName || dbName === "chariox-form-drafts") continue;
-            const dbDump = await new Promise((resolve, reject) => {
+            // Collect raw (key, value) pairs synchronously inside the readonly transaction
+            // BEFORE awaiting async Blob reads so IndexedDB never auto-commits mid-cursor.
+            const rawStores = await new Promise((resolve, reject) => {
               const req = globalThis.indexedDB.open(dbName);
               req.onerror = () => reject(new Error("IndexedDB database unreadable: " + dbName));
               req.onsuccess = () => {
@@ -479,25 +550,33 @@ const BRIDGE_SOURCE = `(() => {
                 tx.onerror = () => { if (!failed) { failed = true; db.close?.(); reject(new Error("IndexedDB transaction failed: " + dbName)); } };
                 for (const storeName of storeNames) {
                   const store = tx.objectStore(storeName);
-                  const records = {};
+                  const pairs = [];
                   const cursorReq = store.openCursor();
                   cursorReq.onerror = () => { if (!failed) { failed = true; db.close?.(); reject(new Error("IndexedDB scan failed: " + dbName + "/" + storeName)); } };
                   cursorReq.onsuccess = () => {
                     if (failed) return;
                     const cursor = cursorReq.result;
                     if (!cursor) {
-                      if (Object.keys(records).length > 0) storesOut[storeName] = records;
+                      if (pairs.length > 0) storesOut[storeName] = pairs;
                       remaining -= 1;
                       if (remaining === 0) { db.close?.(); resolve(storesOut); }
                       return;
                     }
-                    const encoded = encodeIdbValue(cursor.value);
-                    if (encoded !== null) records[String(cursor.key)] = encoded;
+                    pairs.push([cursor.key, cursor.value]);
                     cursor.continue();
                   };
                 }
               };
             });
+            const dbDump = {};
+            for (const [storeName, pairs] of Object.entries(rawStores)) {
+              const records = {};
+              for (const [rawKey, rawVal] of pairs) {
+                const encoded = await encodeIdbValue(rawVal);
+                if (encoded !== null) records[encodeIdbKey(rawKey)] = encoded;
+              }
+              if (Object.keys(records).length > 0) dbDump[storeName] = records;
+            }
             if (Object.keys(dbDump).length > 0) appIdbDrafts[dbName] = dbDump;
           }
         } catch (error) {
