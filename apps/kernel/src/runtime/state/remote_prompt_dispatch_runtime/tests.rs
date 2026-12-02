@@ -2197,6 +2197,151 @@ mod receipt_reconciliation {
         );
     }
 
+    // A leased turn fails and its terminal event cannot be written, so its ending stays
+    // recorded; its successor then starts and the worker acknowledges it. Finishing the old
+    // ending does not put the agent back in Error over that successor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finishing_an_old_failed_ending_does_not_error_its_acknowledged_successor() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = make_receipt_reconciliation_fixture(&relay_url, "error-scope").await;
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.agent_id.clone();
+        let prompt_id = fixture.dispatch.prompt_id.clone();
+        let successor_prompt_id = fixture.successor_prompt_id.clone();
+        let reason = "The worker restarted while starting this turn, so it may have partly run.";
+        let owned = &fixture.runtime.owned;
+        let binding = owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("home agent should exist")
+            .remote_execution()
+            .cloned()
+            .expect("home agent should be leased");
+        let fault = rusqlite::Connection::open(owned.operational_history_store.path())
+            .expect("home history should open");
+        fault
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_terminal_event BEFORE INSERT ON history_events
+                 WHEN NEW.prompt_id = '{prompt_id}'
+                   AND json_extract(NEW.event_json, '$.metadata.{}') IS NOT NULL
+                 BEGIN SELECT RAISE(FAIL, 'injected terminal event failure'); END;",
+                crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY
+            ))
+            .expect("fault trigger should install");
+        let mut termination = crate::provider::ProviderRunTermination::host_lost(
+            reason,
+            crate::session::unix_epoch_ms(),
+        );
+        termination.failure = Some(crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::ProviderCrashed,
+            false,
+            reason,
+        ));
+        let _ = fixture
+            .runtime
+            .settle_remote_prompt_receipt(
+                &session_id,
+                &agent_id,
+                super::super::super::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
+                    prompt_id: &prompt_id,
+                    binding: &binding,
+                    provider_run_id: &format!("remote-dispatch:{prompt_id}"),
+                    termination: Some(termination),
+                    diagnostic: None,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            owned
+                .durable_state_store
+                .pending_remote_prompt_settlement(&session_id, &prompt_id)
+                .expect("settlement records should load")
+                .is_some(),
+            "the ending whose terminal event failed keeps its record"
+        );
+        // The successor starts and its worker acknowledges it.
+        let successor = owned
+            .advance_next_queued_remote_prompt_dispatch(&session_id, &agent_id)
+            .expect("the successor should advance")
+            .and_then(|submission| submission.remote_dispatch)
+            .expect("the successor should start on the worker");
+        assert_eq!(successor.prompt_id, successor_prompt_id);
+        owned
+            .mark_active_prompt_delivery(
+                &session_id,
+                &agent_id,
+                &successor_prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Dispatching,
+                None,
+                None,
+            )
+            .expect("the successor is dispatching");
+        fixture
+            .runtime
+            .finish_remote_prompt_dispatch(successor, Ok("worker-run-successor".to_string()))
+            .await
+            .expect("the worker's acknowledgement should settle");
+        assert_ne!(
+            owned
+                .agent_store
+                .get_agent(&agent_id)
+                .expect("home agent should exist")
+                .state(),
+            crate::agent::AgentState::Error,
+            "the acknowledged successor no longer holds the agent in Error"
+        );
+        fault
+            .execute_batch("DROP TRIGGER fail_terminal_event;")
+            .expect("fault trigger should drop");
+        // Nothing else starts a retry here: the home retries the recorded ending itself.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while owned
+            .durable_state_store
+            .pending_remote_prompt_settlement(&session_id, &prompt_id)
+            .expect("settlement records should load")
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the home never finished the old ending"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            owned
+                .operational_history_store
+                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+                .expect("history should load")
+                .is_some(),
+            "the old ending's terminal event is written"
+        );
+        let session = owned
+            .session_store
+            .get_session(&session_id)
+            .expect("home session should remain");
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            Some(successor_prompt_id),
+            "the acknowledged successor is still the agent's turn"
+        );
+        assert_ne!(
+            owned
+                .agent_store
+                .get_agent(&agent_id)
+                .expect("home agent should exist")
+                .state(),
+            crate::agent::AgentState::Error,
+            "finishing the old ending does not put Error over the running successor"
+        );
+    }
+
     async fn restarted_home_finishes_the_committed_ending(
         stop: SettlementStop,
         workflow_original: bool,

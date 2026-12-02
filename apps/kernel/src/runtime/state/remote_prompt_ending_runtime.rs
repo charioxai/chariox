@@ -10,7 +10,7 @@ use crate::durable_state::remote_prompt_settlements::{
 
 impl KernelRuntimeOwnedState {
     /// The turn's terminal history event, its git turn and its completion message, unless the
-    /// history already holds its settlement event.
+    /// history already holds its settlement event. The agent's Error came with the commit.
     pub(super) fn record_remote_prompt_ending_history(
         &self,
         settlement: &RemotePromptSettlement,
@@ -43,10 +43,6 @@ impl KernelRuntimeOwnedState {
         } else {
             crate::git_observer::CompletedTurnSettlementStatus::Completed
         };
-        if settlement.failed() {
-            self.agent_store
-                .mark_unexpected_provider_exit_error(agent_id, true)?;
-        }
         // The terminal event is the durable sign that this step ran, so it is its last write.
         self.operational_history_store.append_prompt_settlement(
             archive_enabled,
