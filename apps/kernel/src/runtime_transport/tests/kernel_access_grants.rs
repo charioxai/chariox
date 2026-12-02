@@ -728,29 +728,25 @@ impl Kernel {
             .expect("the test kernel socket path is bounded independently of TMPDIR");
         let mut starting = StartingKernel {
             root: root.clone(),
-            child: Some(
-                contained(
-                    Command::new(std::env::current_exe().unwrap())
-                        .args(["kernel_access_child_server", "--ignored", "--nocapture"])
-                        .env("CHARIOX_ACCESS_TEST_ROOT", &root)
-                        .env("CHARIOX_ACCESS_TEST_SUDO", if sudo { "1" } else { "0" })
-                        .env(
-                            "CHARIOX_ACCESS_TEST_CREDENTIAL_SESSION",
-                            if credential_session { "1" } else { "0" },
-                        )
-                        .env("CHARIOX_HOME", root.join("state"))
-                        .env("TMPDIR", root.join("tmp"))
-                        .env("HOME", root.join("home"))
-                        .envs(extra_env.iter().copied())
-                        .env_remove("CLAUDE_CONFIG_DIR")
-                        .env_remove("CODEX_HOME")
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::inherit()),
-                    &root,
-                )
-                .spawn()
-                .unwrap(),
-            ),
+            child: Some(spawn_contained(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["kernel_access_child_server", "--ignored", "--nocapture"])
+                    .env("CHARIOX_ACCESS_TEST_ROOT", &root)
+                    .env("CHARIOX_ACCESS_TEST_SUDO", if sudo { "1" } else { "0" })
+                    .env(
+                        "CHARIOX_ACCESS_TEST_CREDENTIAL_SESSION",
+                        if credential_session { "1" } else { "0" },
+                    )
+                    .env("CHARIOX_HOME", root.join("state"))
+                    .env("TMPDIR", root.join("tmp"))
+                    .env("HOME", root.join("home"))
+                    .envs(extra_env.iter().copied())
+                    .env_remove("CLAUDE_CONFIG_DIR")
+                    .env_remove("CODEX_HOME")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit()),
+                &root,
+            )),
         };
         let addr = starting
             .wait_ready(FIXTURE_START_BUDGET, FIXTURE_READY_BUDGET)
@@ -912,45 +908,61 @@ impl Drop for Kernel {
 const FIXTURE_START_BUDGET: Duration = Duration::from_secs(120);
 const FIXTURE_READY_BUDGET: Duration = Duration::from_secs(120);
 
-/// Stops the fixture process and removes its disposable state. The `Child`
-/// The fixture runs in a run of this test kernel, whose path under `root`
-/// lets its reaper end all it started, in any session.
-fn contained<'a>(command: &'a mut Command, root: &Path) -> &'a mut Command {
+/// The runs of the fixtures this test binary started, by their disposable
+/// root.
+static FIXTURE_RUNS: std::sync::Mutex<
+    std::collections::BTreeMap<PathBuf, crate::runtime::process_resources::Run>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Starts the fixture in a run of this test kernel, as the kernel starts its
+/// own (on macOS a session and group of its own), kept by `root` so its
+/// reaper ends all it started through the run's record.
+fn spawn_contained(command: &mut Command, root: &Path) -> Child {
     let run = crate::runtime::process_resources::Run::new("kernel-access-fixture").unwrap();
-    run.join(command);
-    #[cfg(target_os = "linux")]
-    std::fs::write(
-        root.join("run.cgroup"),
-        run.path().as_os_str().as_encoded_bytes(),
-    )
-    .unwrap();
-    #[cfg(not(target_os = "linux"))]
-    let _ = root;
-    // The reaper ends it by its path (Linux) or by the fixture's group (macOS).
-    std::mem::forget(run);
-    command
+    let command = std::mem::replace(command, Command::new("true"));
+    let child = crate::process_spawn::spawn_command(command, &run).unwrap();
+    FIXTURE_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root.to_path_buf(), run);
+    child
 }
 
-/// handle is still unreaped here, so its pid cannot belong to another process.
+/// Whether the fixture exited, observed without reaping it: its run's
+/// record decides when it may be reaped (`reap_fixture`).
+fn exited_unreaped(child: &Child) -> std::io::Result<bool> {
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    // SAFETY: waitid writes one siginfo_t through a valid pointer.
+    if unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: waitid filled the record (si_pid 0: nothing exited).
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+/// Stops the fixture process and removes its disposable state: all it
+/// started, in any session, ends through its run's record while the fixture
+/// is still unreaped, and only then is it reaped.
 fn reap_fixture(child: &mut Child, root: &Path) {
-    if child.id() > 1 {
-        // macOS: the fixture leads its run's group, which its unreaped PID
-        // names alone; what left the group escapes (the stated limit).
-        #[cfg(not(target_os = "linux"))]
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-        let _ = child.kill();
+    let run = FIXTURE_RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(root);
+    if let Some(run) = &run {
+        run.end();
     }
+    // Still this test's unreaped child: its PID is its own.
+    let _ = child.kill();
     let _ = child.wait();
-    // Provider servers the kernel started run in sessions of their own; the
-    // fixture's run holds them all.
-    #[cfg(target_os = "linux")]
-    if let Ok(path) = std::fs::read_to_string(root.join("run.cgroup")) {
-        if let Some(run) = crate::runtime::process_resources::Run::adopt(Path::new(&path)) {
-            run.end();
-        }
-    }
+    drop(run);
     if let Ok(pid) = std::fs::read_to_string(root.join("descendant-pid")) {
         let fields = pid.split_whitespace().collect::<Vec<_>>();
         if let [pid, start] = fields.as_slice() {
@@ -991,8 +1003,8 @@ impl StartingKernel {
             if let Ok(addr) = std::fs::read_to_string(self.root.join("ready")) {
                 return Ok(addr);
             }
-            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-                return Err(format!("the fixture exited before it was ready: {status}"));
+            if exited_unreaped(child).map_err(|error| error.to_string())? {
+                return Err("the fixture exited before it was ready".into());
             }
             if started_at.is_none() && self.root.join("started").exists() {
                 started_at = Some(std::time::Instant::now());
@@ -1032,15 +1044,13 @@ fn reaping_a_fixture_ends_the_job_its_kernel_detached() {
     let root = std::env::temp_dir().join(format!("a{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&root).unwrap();
     let seconds = 300_000 + std::process::id() % 100_000;
-    let mut child = contained(
+    let mut child = spawn_contained(
         Command::new("sh").arg("-c").arg(format!(
             "{}; exec sleep 600",
             crate::test_support::detached_job("/dev/null", seconds)
         )),
         &root,
-    )
-    .spawn()
-    .unwrap();
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !crate::test_support::detached_sleeper_running(seconds) {
         assert!(std::time::Instant::now() < deadline, "the job should start");
@@ -1058,7 +1068,7 @@ async fn a_fixture_that_never_becomes_ready_is_reaped() {
     let root = std::env::temp_dir().join(format!("a{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("started"), "").unwrap();
-    let child = Command::new("sleep").arg("600").spawn().unwrap();
+    let child = spawn_contained(Command::new("sleep").arg("600"), &root);
     let pid = child.id();
     let mut starting = StartingKernel {
         root: root.clone(),
@@ -1071,7 +1081,7 @@ async fn a_fixture_that_never_becomes_ready_is_reaped() {
     assert!(error.contains("without publishing its address"), "{error}");
     drop(starting);
     assert!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
+        !crate::test_support::process_alive(pid as i32),
         "the timed-out fixture process must be killed and reaped"
     );
     assert!(
@@ -1084,7 +1094,7 @@ async fn a_fixture_that_never_becomes_ready_is_reaped() {
 async fn a_fixture_that_exits_before_it_is_ready_fails_fast_and_is_reaped() {
     let root = std::env::temp_dir().join(format!("a{:016x}", rand::random::<u64>()));
     std::fs::create_dir(&root).unwrap();
-    let child = Command::new("true").spawn().unwrap();
+    let child = spawn_contained(&mut Command::new("true"), &root);
     let mut starting = StartingKernel {
         root: root.clone(),
         child: Some(child),
