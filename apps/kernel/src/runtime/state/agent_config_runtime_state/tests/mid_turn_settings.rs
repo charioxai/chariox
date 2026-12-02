@@ -156,6 +156,7 @@ async fn assert_deferred_provider_change(cancelled: bool) {
             None,
             Some(NEXT_MODEL.into()),
             None,
+            None,
             crate::runtime::state::agent_settings_change::SettingsContext::person(),
         )
         .await
@@ -499,6 +500,7 @@ async fn agent_profile_turn_end_holds_the_active_process_and_updates_the_next_tu
             None,
             Some(NEXT_MODEL.into()),
             None,
+            None,
             context.clone(),
         )
         .await
@@ -564,6 +566,7 @@ async fn agent_profile_turn_end_holds_the_active_process_and_updates_the_next_tu
             None,
             Some("idle-model".into()),
             None,
+            None,
             context,
         )
         .await
@@ -623,6 +626,7 @@ async fn agent_profile_turn_end_survives_reopening_the_kernel() {
             None,
             None,
             Some(NEXT_MODEL.into()),
+            None,
             None,
             context,
         )
@@ -761,6 +765,7 @@ async fn a_model_switch_between_turns_keeps_the_process_that_runs_a_background_c
             None,
             None,
             Some(NEXT_MODEL.into()),
+            None,
             None,
             crate::runtime::state::agent_settings_change::SettingsContext::person(),
         )

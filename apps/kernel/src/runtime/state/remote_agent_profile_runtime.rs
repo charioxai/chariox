@@ -56,6 +56,7 @@ impl KernelRuntimeState {
             account_profile: account_profile.clone(),
             model: update.model.clone(),
             effort: update.effort.clone(),
+            service_tier: update.service_tier.clone(),
         };
         let response = self
             .send_remote_profile_request(&config, &update.worker_kernel_id, request)
@@ -324,6 +325,7 @@ mod tests {
             account_profile: "work".into(),
             model: Some("haiku".into()),
             effort: None,
+            service_tier: None,
         };
         assert_eq!(
             remote_profile_response_timeout(&config, &request),

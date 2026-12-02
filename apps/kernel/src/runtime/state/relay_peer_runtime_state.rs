@@ -221,6 +221,8 @@ impl KernelRuntimeState {
         account_profile: &str,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
+        service_tier_inherited: Option<bool>,
         execution_mode: Option<AgentExecutionMode>,
         permission_level: Option<AgentPermissionLevel>,
         workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
@@ -238,7 +240,13 @@ impl KernelRuntimeState {
                 move |app| RemoteLeaseRuntime::new(app).execution_lease_owner(&lease_id)
             })
             .await?;
-        let (model, effort) = self
+        let service_tier_source =
+            if service_tier.is_some() && !service_tier_inherited.unwrap_or(false) {
+                super::ModelSource::Named
+            } else {
+                super::ModelSource::Inherited
+            };
+        let (model, effort, service_tier) = self
             .resolve_new_agent_selection(
                 &lease_owner,
                 &provider,
@@ -246,6 +254,8 @@ impl KernelRuntimeState {
                 model,
                 super::ModelSource::Named,
                 effort,
+                service_tier,
+                service_tier_source,
             )
             .await?;
         self.with_app_side_effect(move |app| {
@@ -260,12 +270,13 @@ impl KernelRuntimeState {
             if let Some(folder) = &fresh_folder {
                 runtime.create_fresh_leased_agent_folder(folder)?;
             }
-            let created = runtime.create_leased_agent(
+            let created = runtime.create_leased_agent_with_service_tier(
                 &lease_id,
                 &provider,
                 &account_profile,
                 model,
                 effort,
+                service_tier,
                 execution_mode,
                 permission_level,
                 workspace_live_sync_mode,
@@ -386,6 +397,7 @@ impl KernelRuntimeState {
         account_profile: String,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
     ) -> Result<LeasedAgent, DaemonError> {
         let _operation = self.leased_agent_operations.lock(leased_agent_id).await;
         let id = leased_agent_id.to_string();
@@ -404,6 +416,7 @@ impl KernelRuntimeState {
                     account_profile,
                     model,
                     effort,
+                    service_tier,
                 },
                 before.is_some(),
                 None,

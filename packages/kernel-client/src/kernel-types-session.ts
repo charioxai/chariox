@@ -257,6 +257,7 @@ export type SessionAgentDefaults = {
   provider: string
   model?: string | null
   effort?: string | null
+  service_tier?: string | null
   account_profile?: string | null
   execution_mode?: "build" | "plan" | null
   permission_level?: "required" | "yolo" | null

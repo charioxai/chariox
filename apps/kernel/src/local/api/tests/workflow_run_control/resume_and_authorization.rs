@@ -167,6 +167,7 @@ fn local_request_api_rejects_workflow_run_when_agent_lacks_required_control_capa
             provider: Some("dev-invalid-pty".to_string()),
             model: Some("default".to_string()),
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

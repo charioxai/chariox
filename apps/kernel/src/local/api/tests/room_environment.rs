@@ -1832,6 +1832,7 @@ fn room_environment_reconciles_human_and_agent_presence() {
             provider: Some("dev-stub".to_string()),
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

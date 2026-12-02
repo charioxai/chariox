@@ -320,6 +320,8 @@ pub struct RelayAgentExecutionProfile {
     pub account_profile: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 impl From<&crate::agent::AgentInstance> for RelayAgentExecutionProfile {
@@ -329,6 +331,7 @@ impl From<&crate::agent::AgentInstance> for RelayAgentExecutionProfile {
             account_profile: agent.provider_account_profile().to_string(),
             model: agent.model().map(str::to_string),
             effort: agent.effort().map(str::to_string),
+            service_tier: agent.service_tier().map(str::to_string),
         }
     }
 }
@@ -1193,6 +1196,10 @@ pub enum RelayPeerRequest {
         model: Option<String>,
         effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier_inherited: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_level: Option<crate::provider::AgentPermissionLevel>,
@@ -1217,6 +1224,8 @@ pub enum RelayPeerRequest {
         account_profile: String,
         model: Option<String>,
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_tier: Option<String>,
     },
     UpdateLeasedAgentMetaMode {
         leased_agent_id: String,

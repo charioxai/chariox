@@ -266,6 +266,7 @@ impl LocalRouterTestHarness {
                 provider: Some("dev-stub".to_string()),
                 model: Some("workflow-test-idle".to_string()),
                 effort: None,
+                service_tier: None,
                 execution_mode: None,
                 permission_level: None,
                 worktree_id: worktree_id.map(str::to_string),

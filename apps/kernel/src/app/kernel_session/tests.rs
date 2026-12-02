@@ -139,6 +139,8 @@ fn cache_test_provider_catalog(app: &mut DaemonApp) {
                     aliases: Vec::new(),
                     limit: None,
                     variants: BTreeMap::new(),
+                    service_tiers: Vec::new(),
+                    default_service_tier: None,
                 },
             )]),
         }],

@@ -25,6 +25,7 @@ impl owned::OwnedRemoteAgentProfileUpdate {
             || leased_agent.account_profile != account_profile
             || leased_agent.model != self.model
             || leased_agent.effort != self.effort
+            || leased_agent.service_tier != self.service_tier
         {
             return Err(DaemonError::LocalTransport {
                 operation: "update remote leased agent profile",
@@ -41,6 +42,7 @@ pub(super) struct AgentProfileSelections {
     pub(super) account_profile: Option<String>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<Option<String>>,
+    pub(super) service_tier: Option<Option<String>>,
     pub(super) continue_limit: Option<crate::agent::UsageLimitStop>,
 }
 
@@ -50,6 +52,7 @@ pub(super) struct ValidatedAgentProfile {
     pub(super) account_profile: String,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
+    pub(super) service_tier: Option<String>,
 }
 
 impl KernelRuntimeOwnedState {
@@ -104,6 +107,7 @@ impl KernelRuntimeOwnedState {
             account_profile,
             model,
             effort,
+            service_tier,
             ..
         } = selections;
         let provider = provider
@@ -116,6 +120,11 @@ impl KernelRuntimeOwnedState {
             value
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
+        });
+        let service_tier = service_tier.map(|value| {
+            value
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty() && value != "default")
         });
         let agent = self.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {
@@ -174,8 +183,15 @@ impl KernelRuntimeOwnedState {
             None if family_changed => None,
             None => agent.effort(),
         };
+        let model_changed = target_model.as_deref() != agent.model();
+        let target_service_tier = match service_tier.as_ref() {
+            Some(value) => value.as_deref(),
+            None if family_changed || model_changed => None,
+            None => agent.service_tier(),
+        };
         Ok(ValidatedAgentProfile {
             effort: target_effort.map(str::to_string),
+            service_tier: target_service_tier.map(str::to_string),
             agent,
             provider: target_provider,
             account_profile: target_account_profile,
@@ -205,6 +221,7 @@ impl KernelRuntimeOwnedState {
         let target_account_profile = validated.account_profile;
         let target_model = validated.model;
         let target_effort = validated.effort.as_deref();
+        let target_service_tier = validated.service_tier.as_deref();
         let source_account = self.agent_profile_source_account(&agent);
         let provider_model_or_account_changed = target_provider != agent.provider()
             || target_model.as_deref() != agent.model()
@@ -213,6 +230,7 @@ impl KernelRuntimeOwnedState {
             account_requested && target_account_profile != agent.provider_account_profile();
         if !provider_model_or_account_changed
             && target_effort == agent.effort()
+            && target_service_tier == agent.service_tier()
             && !selection_changed
             && agent.pending_profile().is_none()
         {
@@ -235,6 +253,7 @@ impl KernelRuntimeOwnedState {
                     account_profile: target_account_profile.clone(),
                     model: target_model.clone(),
                     effort: target_effort.map(str::to_string),
+                    service_tier: target_service_tier.map(str::to_string),
                 });
         let mut terminated_run_ids = Vec::new();
         // A running turn keeps its process: the step-boundary swap or the next dispatch replaces
@@ -252,7 +271,9 @@ impl KernelRuntimeOwnedState {
                 }
                 _ => false,
             };
-        let changed = provider_model_or_account_changed || target_effort != agent.effort();
+        let changed = provider_model_or_account_changed
+            || target_effort != agent.effort()
+            || target_service_tier != agent.service_tier();
         if remote_update.is_none() && !active_turn && background_command_runs && changed {
             // The next turn after the command ended starts the new process.
             if let Some(run) = self.provider_store.get_run_for_agent(session_id, agent_id) {
@@ -324,6 +345,7 @@ impl KernelRuntimeOwnedState {
                 } else {
                     updated
                 };
+                updated.set_service_tier(target_service_tier.map(str::to_string));
                 // A committed profile answers a change that was waiting for the turn to end.
                 updated.set_pending_profile(None);
                 agents.restore_agent(updated)
@@ -351,6 +373,7 @@ impl KernelRuntimeOwnedState {
         Ok(agent)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_remote_agent_profile_update(
         &self,
         session_id: &str,
@@ -359,6 +382,7 @@ impl KernelRuntimeOwnedState {
         account_profile: String,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         let agent = self.agent_store.get_agent(agent_id)?;
         if agent.session_id() != session_id {
@@ -427,8 +451,9 @@ impl KernelRuntimeOwnedState {
             &provider,
             &account_profile,
         );
-        self.agent_store
-            .set_agent_runtime_profile_with_account_profile(
+        {
+            let mut agents = self.agent_store.write();
+            let mut updated = agents.set_agent_runtime_profile_with_account_profile(
                 agent_id,
                 &provider,
                 model,
@@ -436,6 +461,9 @@ impl KernelRuntimeOwnedState {
                 Some(account_profile),
                 resume_state,
             )?;
+            updated.set_service_tier(service_tier);
+            agents.restore_agent(updated);
+        }
         if !active_turn {
             self.agent_store
                 .set_remote_execution_active_worker_provider_run_id(agent_id, None)?;

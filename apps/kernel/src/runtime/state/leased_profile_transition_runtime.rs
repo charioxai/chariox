@@ -20,6 +20,7 @@ impl KernelRuntimeState {
                     profile.account_profile,
                     profile.model,
                     profile.effort,
+                    profile.service_tier,
                     while_turn_runs,
                 )
             })

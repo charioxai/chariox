@@ -4,7 +4,7 @@ use super::result::meta_command_error;
 use super::*;
 use crate::local::{UpdateAgentConfigRequest, UpdateAgentProfileRequest};
 
-const USAGE: &str = "usage: agent settings set [<agent>] [--model M] [--effort E | --clear-effort] [--account-profile P] [--provider P] [--reason TEXT] [--at-turn-end]  |  agent settings set [<agent>] [--mode build|plan] [--permission required|yolo] [--dir PATH] [--reason TEXT]";
+const USAGE: &str = "usage: agent settings set [<agent>] [--model M] [--effort E | --clear-effort] [--service-tier T | --clear-service-tier] [--account-profile P] [--provider P] [--reason TEXT] [--at-turn-end]  |  agent settings set [<agent>] [--mode build|plan] [--permission required|yolo] [--dir PATH] [--reason TEXT]";
 
 /// The request the arguments after `agent settings` ask for: the profile request, or the config
 /// request when they name a mode, permission level or directory. One command changes one kind.
@@ -21,9 +21,16 @@ pub(super) fn meta_agent_settings_request(
         return Err(meta_command_error(USAGE));
     }
     let mut reference = None;
-    let (mut provider, mut account_profile, mut model, mut effort) = (None, None, None, None);
-    let (mut clear_effort, mut mode, mut permission, mut directory, mut reason) =
-        (false, None, None, None, None);
+    let (mut provider, mut account_profile, mut model, mut effort, mut service_tier) =
+        (None, None, None, None, None);
+    let (
+        mut clear_effort,
+        mut clear_service_tier,
+        mut mode,
+        mut permission,
+        mut directory,
+        mut reason,
+    ) = (false, false, None, None, None, None);
     let mut at_turn_end = false;
     let mut index = 0;
     while index < rest.len() {
@@ -40,6 +47,11 @@ pub(super) fn meta_agent_settings_request(
             index += 1;
             continue;
         }
+        if arg == "--clear-service-tier" {
+            clear_service_tier = true;
+            index += 1;
+            continue;
+        }
         if arg == "--at-turn-end" {
             at_turn_end = true;
             index += 1;
@@ -52,6 +64,7 @@ pub(super) fn meta_agent_settings_request(
         match arg {
             "--model" => model = Some(value.clone()),
             "--effort" => effort = Some(value.clone()),
+            "--service-tier" => service_tier = Some(value.clone()),
             "--account-profile" => account_profile = Some(value.clone()),
             "--provider" => provider = Some(value.clone()),
             "--reason" => reason = Some(value.clone()),
@@ -87,7 +100,9 @@ pub(super) fn meta_agent_settings_request(
         || account_profile.is_some()
         || model.is_some()
         || effort.is_some()
-        || clear_effort;
+        || clear_effort
+        || service_tier.is_some()
+        || clear_service_tier;
     let config = mode.is_some() || permission.is_some() || directory.is_some();
     if config && at_turn_end {
         return Err(meta_command_error(
@@ -96,6 +111,11 @@ pub(super) fn meta_agent_settings_request(
     }
     if clear_effort && effort.is_some() {
         return Err(meta_command_error("choose --effort or --clear-effort"));
+    }
+    if clear_service_tier && service_tier.is_some() {
+        return Err(meta_command_error(
+            "choose --service-tier or --clear-service-tier",
+        ));
     }
     match (profile, config) {
         (true, false) => {
@@ -107,6 +127,8 @@ pub(super) fn meta_agent_settings_request(
                 model,
                 effort,
                 clear_effort,
+                service_tier,
+                clear_service_tier,
                 reason,
             };
             Ok(if at_turn_end {

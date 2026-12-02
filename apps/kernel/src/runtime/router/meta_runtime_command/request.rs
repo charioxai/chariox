@@ -65,6 +65,7 @@ pub(super) fn meta_agent_request(
                 effort: spawn
                     .effort
                     .or_else(|| metaagent.effort().map(str::to_string)),
+                service_tier: metaagent.service_tier().map(str::to_string),
                 // Omitted, the child takes the parent's effective limit where it is created.
                 execution_mode: None,
                 permission_level: spawn.permission_level,

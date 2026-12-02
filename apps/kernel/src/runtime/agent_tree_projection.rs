@@ -273,6 +273,7 @@ pub(crate) fn project_agent_tree(
             execution_mode: Some(effective.mode),
             permission_level: Some(effective.permission_level),
             effort: agent.effort().map(str::to_owned),
+            service_tier: agent.service_tier().map(str::to_owned),
             account_profile: agent.account_profile().map(str::to_owned),
             // An agent with no place of its own works where its Room does.
             workspace_id: Some(

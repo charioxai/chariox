@@ -551,6 +551,7 @@ fn leased_agent(id: &str, mode: Mode, level: Level) -> crate::execution_lease::L
         account_profile: "default".to_string(),
         model: None,
         effort: None,
+        service_tier: None,
         execution_mode: Some(mode),
         permission_level: Some(level),
         backing_session_id: "worker-session".to_string(),

@@ -103,6 +103,7 @@ async fn confirmed_remote_profile(
             "default".into(),
             Some("model-next".into()),
             None,
+            None,
         )
         .unwrap();
     assert_eq!(agent.model(), Some("model-next"));

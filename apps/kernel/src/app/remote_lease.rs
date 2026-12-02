@@ -629,13 +629,50 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 operation: "resolve leased agent working directory",
                 message: error.to_string(),
             })?;
-        self.create_leased_agent_from_base_directory(
+        self.create_leased_agent_from_base_directory_with_service_tier(
             &base_directory,
             lease_id,
             provider,
             account_profile,
             model,
             effort,
+            None,
+            execution_mode,
+            permission_level,
+            workspace_live_sync_mode,
+            worktree_id,
+            worktree_placement,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_leased_agent_with_service_tier(
+        &mut self,
+        lease_id: &str,
+        provider: &str,
+        account_profile: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
+        execution_mode: Option<crate::provider::AgentExecutionMode>,
+        permission_level: Option<crate::provider::AgentPermissionLevel>,
+        workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
+        worktree_id: Option<String>,
+        worktree_placement: Option<GitWorktreePlacement>,
+    ) -> Result<LeasedAgent, DaemonError> {
+        let base_directory =
+            std::env::current_dir().map_err(|error| DaemonError::LocalTransport {
+                operation: "resolve leased agent working directory",
+                message: error.to_string(),
+            })?;
+        self.create_leased_agent_from_base_directory_with_service_tier(
+            &base_directory,
+            lease_id,
+            provider,
+            account_profile,
+            model,
+            effort,
+            service_tier,
             execution_mode,
             permission_level,
             workspace_live_sync_mode,
@@ -687,6 +724,41 @@ impl<'a> RemoteLeaseRuntime<'a> {
         account_profile: &str,
         model: Option<String>,
         effort: Option<String>,
+        execution_mode: Option<crate::provider::AgentExecutionMode>,
+        permission_level: Option<crate::provider::AgentPermissionLevel>,
+        workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
+        worktree_id: Option<String>,
+        worktree_placement: Option<GitWorktreePlacement>,
+    ) -> Result<LeasedAgent, DaemonError> {
+        self.create_leased_agent_from_base_directory_with_service_tier(
+            base_directory,
+            lease_id,
+            provider,
+            account_profile,
+            model,
+            effort,
+            None,
+            execution_mode,
+            permission_level,
+            workspace_live_sync_mode,
+            worktree_id,
+            worktree_placement,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing create_leased_agent_from_base_directory operation signature and explicit context arguments"
+    )]
+    fn create_leased_agent_from_base_directory_with_service_tier(
+        &mut self,
+        base_directory: &Path,
+        lease_id: &str,
+        provider: &str,
+        account_profile: &str,
+        model: Option<String>,
+        effort: Option<String>,
+        service_tier: Option<String>,
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         permission_level: Option<crate::provider::AgentPermissionLevel>,
         workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
@@ -760,6 +832,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             account_profile,
             model,
             effort,
+            service_tier,
             execution_mode,
             permission_level,
             workspace_live_sync_mode,
@@ -801,6 +874,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         account_profile: &str,
         model: Option<String>,
         effort: Option<String>,
+        service_tier: Option<String>,
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         permission_level: Option<crate::provider::AgentPermissionLevel>,
         workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
@@ -899,6 +973,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .with_worktree(session.worktree_id());
             request.model = model.clone();
             request.effort = effort.clone();
+            request.service_tier = service_tier.clone();
             if let Some(execution_mode) = execution_mode {
                 request = request.with_execution_mode_override(execution_mode);
             }
@@ -943,6 +1018,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             backing_agent.id().to_string(),
             attachment.id().to_string(),
         );
+        agent.service_tier = service_tier;
         agent.created_worktree_id = created_worktree_id;
         let caller = self.app.execution_lease_callers.get(lease_id).cloned();
         if let Some(caller) = caller.as_ref() {
@@ -1726,6 +1802,7 @@ mod tests {
                 account.clone(),
                 Some("gpt-6-luna".into()),
                 Some("low".into()),
+                None,
                 false,
             )
             .unwrap();

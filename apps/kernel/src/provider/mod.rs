@@ -205,7 +205,7 @@ pub use opencode_client::{
     OpenCodeMessageCacheTokens, OpenCodeMessageInfo, OpenCodeMessageTime, OpenCodeMessageTokens,
     OpenCodePart, OpenCodePartTime, OpenCodeProviderCatalog, OpenCodeProviderInfo,
     OpenCodeProviderModel, OpenCodeProviderModelLimit, OpenCodeSelectedModel,
-    OpenCodeSessionSnapshot, OpenCodeToolState,
+    OpenCodeSessionSnapshot, OpenCodeToolState, ProviderModelServiceTier,
 };
 pub use process_info::{ProviderProcessInfo, ProviderProcessStatus};
 pub(crate) use prompt_signals::{

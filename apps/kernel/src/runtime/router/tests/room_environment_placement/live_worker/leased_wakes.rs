@@ -2374,6 +2374,8 @@ async fn leased_process_after_lease_removal(cancel: bool) {
                     account_profile: "default".into(),
                     model: Some("controlled-cancel-idle".into()),
                     effort: None,
+                    service_tier: None,
+                    service_tier_inherited: None,
                     execution_mode: None,
                     permission_level: None,
                     workspace_live_sync_mode: None,

@@ -484,6 +484,7 @@ mod tests {
             provider: None,
             model: None,
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

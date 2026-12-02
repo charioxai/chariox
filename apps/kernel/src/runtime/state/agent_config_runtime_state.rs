@@ -1265,6 +1265,7 @@ impl KernelRuntimeState {
             account_profile,
             model,
             effort,
+            None,
             SettingsContext::person(),
         )
         .await
@@ -1287,6 +1288,7 @@ impl KernelRuntimeState {
         account_profile: Option<String>,
         model: Option<String>,
         effort: Option<Option<String>>,
+        service_tier: Option<Option<String>>,
         context: SettingsContext,
     ) -> Result<(crate::agent::AgentInstance, SettingsApplies), DaemonError> {
         self.update_agent_profile_with_selections(
@@ -1298,6 +1300,7 @@ impl KernelRuntimeState {
                 account_profile,
                 model,
                 effort,
+                service_tier,
                 continue_limit: None,
             },
             context,
@@ -1410,6 +1413,7 @@ impl KernelRuntimeState {
                     remote_update.account_profile,
                     remote_update.model,
                     remote_update.effort,
+                    remote_update.service_tier,
                 )?;
                 self.append_agent_durable_event("agent.updated", &agent, None)
                     .await?;

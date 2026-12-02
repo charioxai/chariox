@@ -119,6 +119,8 @@ pub struct AgentSettings {
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub account_profile: String,
     pub execution_mode_override: Option<AgentExecutionMode>,
     pub permission_level_override: Option<AgentPermissionLevel>,
@@ -137,6 +139,7 @@ impl From<&crate::agent::AgentInstance> for AgentSettings {
             provider: agent.provider().to_string(),
             model: agent.model().map(str::to_string),
             effort: agent.effort().map(str::to_string),
+            service_tier: agent.service_tier().map(str::to_string),
             account_profile: agent.provider_account_profile().to_string(),
             execution_mode_override: agent.execution_mode_override(),
             permission_level_override: agent.permission_level_override(),
@@ -160,6 +163,10 @@ pub struct UpdateAgentProfileRequest {
     pub effort: Option<String>,
     #[serde(default)]
     pub clear_effort: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_service_tier: bool,
     /// Why an agent asked for the change; shown with the change in history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

@@ -587,6 +587,8 @@ pub struct LaunchProviderRequest {
     pub account_profile: String,
     pub model: String,
     pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
     pub working_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_live_sync_roots: Vec<PathBuf>,
@@ -821,6 +823,7 @@ impl LaunchProviderRequest {
             account_profile: account_profile.into(),
             model: model.into(),
             variant: None,
+            service_tier: None,
             working_directory: None,
             workspace_live_sync_roots: Vec::new(),
             skill_cache_roots: Vec::new(),
@@ -852,6 +855,14 @@ impl LaunchProviderRequest {
 
     pub fn with_variant(mut self, variant: Option<String>) -> Self {
         self.variant = variant.and_then(|value| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        });
+        self
+    }
+
+    pub fn with_service_tier(mut self, service_tier: Option<String>) -> Self {
+        self.service_tier = service_tier.and_then(|value| {
             let value = value.trim();
             (!value.is_empty()).then(|| value.to_string())
         });
@@ -1070,6 +1081,7 @@ impl LaunchProviderRequest {
             && run.account_profile() == self.account_profile
             && run.model() == self.model
             && run.variant() == self.variant.as_deref()
+            && run.service_tier() == self.service_tier.as_deref()
             && run.client_interface() == self.client_interface
             && run.working_directory() == self.working_directory.as_ref()
             && run.write_access_mode() == self.write_access_mode

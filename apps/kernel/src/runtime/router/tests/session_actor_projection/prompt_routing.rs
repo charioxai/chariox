@@ -446,6 +446,7 @@ async fn agent_spawn_refreshes_focus_projection_for_followup_prompt_routing() {
         provider: Some("claude-code".to_string()),
         model: None,
         effort: None,
+        service_tier: None,
         execution_mode: None,
         permission_level: None,
         worktree_id: None,

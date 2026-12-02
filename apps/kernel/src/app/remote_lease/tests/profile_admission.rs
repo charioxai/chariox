@@ -189,6 +189,7 @@ async fn leased_prompt_admission_prevents_interleaved_profile_changes() {
         profile.account_profile.clone(),
         Some("interleaved-model".into()),
         Some("high".into()),
+        None,
     );
     tokio::pin!(update);
     poll_fn(|cx| {
@@ -211,6 +212,7 @@ async fn leased_prompt_admission_prevents_interleaved_profile_changes() {
             profile.account_profile.clone(),
             profile.model.clone(),
             profile.effort.clone(),
+            profile.service_tier.clone(),
         )
         .await
         .unwrap();
@@ -259,6 +261,7 @@ async fn cancelling_leased_prompt_admission_releases_profile_operations() {
             profile.account_profile,
             Some("after-cancellation".into()),
             profile.effort,
+            profile.service_tier,
         ),
     )
     .await

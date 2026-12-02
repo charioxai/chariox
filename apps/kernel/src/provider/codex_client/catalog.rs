@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::DaemonError;
-use crate::provider::{OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel};
+use crate::provider::{
+    OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel, ProviderModelServiceTier,
+};
 
 use super::CodexClient;
 
@@ -27,14 +29,69 @@ pub(super) struct CodexModel {
     hidden: bool,
     #[serde(rename = "supportedReasoningEfforts", default)]
     supported_reasoning_efforts: Vec<CodexReasoningEffort>,
+    #[serde(rename = "serviceTiers", default)]
+    service_tiers: Vec<CodexServiceTier>,
+    #[serde(rename = "additionalSpeedTiers", default)]
+    additional_speed_tiers: Vec<String>,
+    #[serde(rename = "defaultServiceTier", default)]
+    default_service_tier: Option<String>,
     #[serde(rename = "isDefault", default)]
     is_default: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CodexServiceTier {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct CodexReasoningEffort {
     #[serde(rename = "reasoningEffort")]
     reasoning_effort: String,
+}
+
+fn codex_service_tiers_for_model(model: &CodexModel) -> Vec<ProviderModelServiceTier> {
+    if !model.service_tiers.is_empty() {
+        return model
+            .service_tiers
+            .iter()
+            .filter_map(|tier| {
+                let id = tier.id.trim();
+                let name = tier.name.trim();
+                if id.is_empty() || name.is_empty() {
+                    return None;
+                }
+                Some(ProviderModelServiceTier {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    description: tier.description.trim().to_string(),
+                })
+            })
+            .collect();
+    }
+    model
+        .additional_speed_tiers
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (id, name) = match trimmed {
+                "fast" => ("priority", "Fast"),
+                "ultrafast" => ("ultrafast", "Ultrafast"),
+                other => (other, other),
+            };
+            Some(ProviderModelServiceTier {
+                id: id.to_string(),
+                name: name.to_string(),
+                description: String::new(),
+            })
+        })
+        .collect()
 }
 
 pub(super) fn codex_catalog_from_models(models: Vec<CodexModel>) -> OpenCodeProviderCatalog {
@@ -56,6 +113,13 @@ pub(super) fn codex_catalog_from_models(models: Vec<CodexModel>) -> OpenCodeProv
         if model.is_default {
             default.insert("codex".to_string(), model_id.clone());
         }
+        let service_tiers = codex_service_tiers_for_model(&model);
+        let default_service_tier = model
+            .default_service_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|tier_id| service_tiers.iter().any(|tier| tier.id == *tier_id))
+            .map(str::to_string);
         let variants = model
             .supported_reasoning_efforts
             .into_iter()
@@ -70,6 +134,8 @@ pub(super) fn codex_catalog_from_models(models: Vec<CodexModel>) -> OpenCodeProv
                 aliases,
                 limit: None,
                 variants,
+                service_tiers,
+                default_service_tier,
             },
         );
     }
@@ -192,6 +258,50 @@ mod tests {
                 serde_json::from_value(model("same", false, true)).unwrap()
             ]);
         assert!(same.all[0].models["same"].aliases.is_empty());
+    }
+
+    #[test]
+    fn maps_codex_service_tiers_and_legacy_additional_speed_tiers() {
+        let catalog = codex_catalog_from_models(vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "gpt-6.2-sol",
+                "model": "gpt-6.2-sol",
+                "displayName": "GPT-6.2-Sol",
+                "defaultServiceTier": "priority",
+                "serviceTiers": [
+                    {"id": "priority", "name": "Fast", "description": "2x speed"},
+                    {"id": "ultrafast", "name": "Ultrafast", "description": "Fastest responses"}
+                ],
+                "supportedReasoningEfforts": [{"reasoningEffort": "high"}]
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "gpt-legacy",
+                "model": "gpt-legacy",
+                "displayName": "GPT-Legacy",
+                "additionalSpeedTiers": ["fast", "ultrafast"],
+                "supportedReasoningEfforts": []
+            }))
+            .unwrap(),
+        ]);
+        let sol = &catalog.all[0].models["gpt-6.2-sol"];
+        assert_eq!(sol.default_service_tier.as_deref(), Some("priority"));
+        assert_eq!(sol.service_tiers.len(), 2);
+        assert_eq!(sol.service_tiers[0].id, "priority");
+        assert_eq!(sol.service_tiers[0].name, "Fast");
+        assert_eq!(sol.service_tiers[1].id, "ultrafast");
+        assert_eq!(sol.service_tiers[1].name, "Ultrafast");
+
+        let legacy = &catalog.all[0].models["gpt-legacy"];
+        assert_eq!(legacy.default_service_tier, None);
+        assert_eq!(
+            legacy
+                .service_tiers
+                .iter()
+                .map(|tier| (tier.id.as_str(), tier.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("priority", "Fast"), ("ultrafast", "Ultrafast")]
+        );
     }
 
     #[test]

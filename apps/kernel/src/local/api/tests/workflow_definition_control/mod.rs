@@ -113,6 +113,7 @@ fn create_publication_test_graph_in_workspace(
             provider: Some("dev-stub".to_string()),
             model: Some("default".to_string()),
             effort: None,
+            service_tier: None,
             execution_mode: None,
             permission_level: None,
             worktree_id: None,

@@ -74,6 +74,7 @@ pub(crate) fn project_pane_feed(
             account: account_label(sources.accounts, agent),
             model: agent.model().map(str::to_owned),
             effort: agent.effort().map(str::to_owned),
+            service_tier: agent.service_tier().map(str::to_owned),
             execution_mode: config.mode,
             permission_level: config.permission_level,
         },

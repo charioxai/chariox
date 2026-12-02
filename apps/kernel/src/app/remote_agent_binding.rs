@@ -367,6 +367,8 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
             ),
             model: plan.agent.model().map(ToOwned::to_owned),
             effort: plan.agent.effort().map(ToOwned::to_owned),
+            service_tier: plan.agent.service_tier().map(ToOwned::to_owned),
+            service_tier_inherited: plan.agent.service_tier_inherited().then_some(true),
             execution_mode: Some(plan.execution_mode),
             permission_level: Some(plan.permission_level),
             workspace_live_sync_mode: Some(plan.workspace_live_sync_mode),
@@ -408,6 +410,9 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
         }
     };
     let leased_agent_id = leased_agent.id;
+    let worker_model = leased_agent.model;
+    let worker_effort = leased_agent.effort;
+    let worker_service_tier = leased_agent.service_tier;
     let remote_execution = RemoteAgentBinding {
         worker_kernel_id: worker_kernel.kernel_id,
         worker_machine_id: worker_kernel.machine_id,
@@ -429,6 +434,9 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
         agent_id: plan.agent.id().to_string(),
         expected_binding: plan.expected_binding,
         remote_execution,
+        worker_model,
+        worker_effort,
+        worker_service_tier,
         relay_config,
         relay_state: plan.relay_state,
         use_connected_relay,
@@ -440,6 +448,9 @@ pub(crate) struct RemoteAgentBindingRefreshResult {
     agent_id: String,
     expected_binding: RemoteAgentBinding,
     pub(crate) remote_execution: RemoteAgentBinding,
+    worker_model: Option<String>,
+    worker_effort: Option<String>,
+    worker_service_tier: Option<String>,
     relay_config: DaemonConfig,
     relay_state: Arc<tokio::sync::RwLock<RelayClientState>>,
     use_connected_relay: bool,
@@ -998,6 +1009,8 @@ impl DaemonApp {
                 ),
                 model: agent.model().map(ToOwned::to_owned),
                 effort: agent.effort().map(ToOwned::to_owned),
+                service_tier: agent.service_tier().map(ToOwned::to_owned),
+                service_tier_inherited: agent.service_tier_inherited().then_some(true),
                 execution_mode: Some(effective_config.mode),
                 permission_level: Some(effective_config.permission_level),
                 workspace_live_sync_mode: Some(workspace_live_sync_mode),
@@ -1030,8 +1043,11 @@ impl DaemonApp {
             );
             return Err(error);
         }
-        let (worker_model, worker_effort) =
-            (leased_agent.model.clone(), leased_agent.effort.clone());
+        let (worker_model, worker_effort, worker_service_tier) = (
+            leased_agent.model.clone(),
+            leased_agent.effort.clone(),
+            leased_agent.service_tier.clone(),
+        );
         let leased_agent_id = leased_agent.id.clone();
         let lease_id = lease.id.clone();
         let remote_execution = RemoteAgentBinding {
@@ -1057,13 +1073,12 @@ impl DaemonApp {
                 .bind_remote_execution(agent.id(), remote_execution)
         }
         .and_then(|bound| {
-            if (bound.model(), bound.effort())
-                == (worker_model.as_deref(), worker_effort.as_deref())
-            {
-                return Ok(bound);
-            }
-            self.agents
-                .set_worker_model_selection(bound.id(), worker_model, worker_effort)
+            self.commit_worker_model_selection(
+                bound,
+                worker_model,
+                worker_effort,
+                worker_service_tier,
+            )
         });
         let bound = match bound_result {
             Ok(bound) => bound,
@@ -1079,6 +1094,30 @@ impl DaemonApp {
             }
         };
         Ok(bound)
+    }
+
+    fn commit_worker_model_selection(
+        &mut self,
+        bound: AgentInstance,
+        worker_model: Option<String>,
+        worker_effort: Option<String>,
+        worker_service_tier: Option<String>,
+    ) -> Result<AgentInstance, DaemonError> {
+        if (bound.model(), bound.effort(), bound.service_tier())
+            == (
+                worker_model.as_deref(),
+                worker_effort.as_deref(),
+                worker_service_tier.as_deref(),
+            )
+        {
+            return Ok(bound);
+        }
+        self.agents.set_worker_model_selection(
+            bound.id(),
+            worker_model,
+            worker_effort,
+            worker_service_tier,
+        )
     }
 
     pub(crate) fn prepare_remote_agent_binding_refresh(
@@ -1162,6 +1201,15 @@ impl DaemonApp {
         {
             Ok(rebound) => rebound,
             Err(error) => return (Err(error), false),
+        };
+        let rebound = match self.commit_worker_model_selection(
+            rebound,
+            refresh.worker_model.clone(),
+            refresh.worker_effort.clone(),
+            refresh.worker_service_tier.clone(),
+        ) {
+            Ok(rebound) => rebound,
+            Err(error) => return (Err(error), true),
         };
         if let Err(error) = self.durable_state_store().append_event(
             "agent.updated",
@@ -3105,6 +3153,9 @@ mod cleanup_tests {
             agent_id: agent.id().into(),
             expected_binding: original.clone(),
             remote_execution: replacement.clone(),
+            worker_model: agent.model().map(ToOwned::to_owned),
+            worker_effort: agent.effort().map(ToOwned::to_owned),
+            worker_service_tier: agent.service_tier().map(ToOwned::to_owned),
             relay_config: app.config().clone(),
             relay_state: app.relay_client_state(),
             use_connected_relay: false,
