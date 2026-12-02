@@ -122,6 +122,13 @@ pub(crate) async fn build_daemon_health_projection(
             without_channel,
         );
     }
+    // Row 497: present only while a browser controller's native video codec does not load (no video at all).
+    let without_codec = crate::runtime::browser_controller_process::native_codecs_unavailable();
+    if without_codec > 0 {
+        projection
+            .sample_counts
+            .insert("browser_native_codec_unavailable".into(), without_codec);
+    }
     projection
 }
 

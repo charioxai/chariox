@@ -718,3 +718,71 @@ async fn a_controller_without_the_frame_channel_keeps_its_diagnostic_through_rec
         .unwrap();
     assert_eq!(diagnostic(), None, "the channel is back: the note goes");
 }
+
+// Row 497: a kernel whose native codec cannot load on this host (an FFmpeg major the build did not
+// use) serves no region or page video at all. The Room's BrowserController component names it, on
+// every observation and through a restart, and clears it once a controller has the codec.
+#[tokio::test]
+async fn a_controller_without_the_native_codec_names_it_in_the_room() {
+    let (state, room, _tool, _) = fixture().await;
+    let process = state
+        .ensure_browser_controller_process_started(&room)
+        .await
+        .unwrap()
+        .unwrap();
+    let reconciliation = |generation: u64, diagnostic: Option<&str>| {
+        let mut process = process.clone();
+        process.runtime_generation = generation;
+        process.diagnostic_code = diagnostic.map(str::to_owned);
+        crate::runtime::browser_controller_process::BrowserControllerReconciliation {
+            process,
+            browser: serde_json::from_value(serde_json::json!({
+                "browser_generation": generation, "event_cursor": 1, "tabs": [],
+                "focused_target_id": null,
+                "resource_inventory": {"browser_ids": [], "profile_ids": []},
+                "viewport": {"css_width": 1280, "css_height": 800, "device_scale_factor": 1,
+                    "desktop_pixel_width": 1280, "desktop_pixel_height": 800}
+            }))
+            .unwrap(),
+        }
+    };
+    let diagnostic = || {
+        let environment = state.room_environment_snapshot(&room).unwrap();
+        assert_eq!(environment.lifecycle, Lifecycle::Ready);
+        environment
+            .health
+            .iter()
+            .find(|health| health.component == Component::BrowserController)
+            .and_then(|health| health.diagnostic_code.clone())
+    };
+    let generation = process.runtime_generation;
+    state
+        .observe_browser_controller_reconciliation(
+            &room,
+            reconciliation(generation, Some("native_codec_unavailable")),
+        )
+        .unwrap();
+    assert_eq!(diagnostic().as_deref(), Some("native_codec_unavailable"));
+    state
+        .observe_browser_controller_reconciliation(
+            &room,
+            reconciliation(generation + 1, Some("native_codec_unavailable")),
+        )
+        .unwrap();
+    assert_eq!(
+        diagnostic().as_deref(),
+        Some("controller_recovered_native_codec_unavailable")
+    );
+    state
+        .update_room_environment_component_health(
+            &room,
+            Component::BrowserController,
+            Health::Ready,
+            Some("native_codec_unavailable"),
+        )
+        .unwrap();
+    state
+        .observe_browser_controller_reconciliation(&room, reconciliation(generation + 1, None))
+        .unwrap();
+    assert_eq!(diagnostic(), None, "the codec loads again: the note goes");
+}

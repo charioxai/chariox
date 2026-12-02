@@ -117,12 +117,12 @@ impl KernelRuntimeState {
                 return Err(error);
             }
         };
-        // A missing native frame channel is a speed-only fallback: the component stays Ready
-        // (the Room's lifecycle is unchanged) and carries the reason as its diagnostic.
+        // A missing native frame channel (slower video) or native codec (stills only, row 497) leaves the
+        // component Ready (the Room's lifecycle is unchanged) and carries the reason as its diagnostic.
         let diagnostic = snapshot
             .and_then(|snapshot| snapshot.diagnostic_code)
             .filter(|code| {
-                code == crate::runtime::browser_controller_process::FRAME_CHANNEL_UNAVAILABLE
+                crate::runtime::browser_controller_process::is_native_display_diagnostic(code)
             });
         self.update_room_environment_component_health(
             session_id,
@@ -350,7 +350,7 @@ impl KernelRuntimeState {
             .diagnostic_code
             .clone()
             .filter(|code| {
-                code == crate::runtime::browser_controller_process::FRAME_CHANNEL_UNAVAILABLE
+                crate::runtime::browser_controller_process::is_native_display_diagnostic(code)
             });
         let tabs = reconciliation
             .browser
@@ -375,11 +375,13 @@ impl KernelRuntimeState {
                 session_id,
                 EnvironmentComponent::BrowserController,
                 EnvironmentComponentHealthState::Ready,
-                // Both facts in one code: the CLI shows the retry hint and the slower video.
-                Some(if channel_diagnostic.is_some() {
-                    "controller_recovered_native_frame_channel_unavailable"
-                } else {
-                    "controller_recovered"
+                // Both facts in one code: the retry hint and the slower video (or the stills-only codec).
+                Some(match channel_diagnostic.as_deref() {
+                    Some(crate::runtime::browser_controller_process::NATIVE_CODEC_UNAVAILABLE) => {
+                        "controller_recovered_native_codec_unavailable"
+                    }
+                    Some(_) => "controller_recovered_native_frame_channel_unavailable",
+                    None => "controller_recovered",
                 }),
             )
             .map_err(|error| environment_runtime_error("browser_controller.recover", error))?;
@@ -396,16 +398,16 @@ impl KernelRuntimeState {
             self.complete_browser_controller_generation_recovery(session_id)?;
         } else {
             // A recovery marker keeps its place (it already says whether the channel is down);
-            // otherwise the observation restores or clears the slower-video diagnostic.
+            // otherwise the observation restores or clears the native display diagnostic.
             let current = environment
                 .health
                 .iter()
                 .find(|health| health.component == EnvironmentComponent::BrowserController)
                 .and_then(|health| health.diagnostic_code.as_deref());
-            let marked = current
-                == Some(crate::runtime::browser_controller_process::FRAME_CHANNEL_UNAVAILABLE);
-            if channel_diagnostic.is_some() != marked
-                && (channel_diagnostic.is_some() || marked)
+            let marked = current.filter(|code| {
+                crate::runtime::browser_controller_process::is_native_display_diagnostic(code)
+            });
+            if channel_diagnostic.as_deref() != marked
                 && !current.is_some_and(|code| code.starts_with("controller_recovered"))
             {
                 environment = self
