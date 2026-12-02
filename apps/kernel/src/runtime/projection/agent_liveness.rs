@@ -371,6 +371,65 @@ pub(crate) fn annotate_cards(
     }
 }
 
+/// A worker a blocked `chariox.agents.run` call waits for: `caller` is the agent whose turn made the
+/// call, `name` the worker's name in it, `since_ms` when the call started waiting on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AwaitedWorker {
+    pub caller: String,
+    pub worker: String,
+    pub name: String,
+    pub since_ms: u64,
+}
+
+/// Names the workers each agent's blocked `chariox.agents.run` call waits for. The agent's turn is
+/// running, but on its workers, not on its provider or the call: each one still running is listed
+/// until its end reaches the call, and the oldest of all a wait names is `waiting_on`.
+pub(crate) fn annotate_worker_waits(
+    activity: &mut BTreeMap<String, AgentRuntimeActivity>,
+    awaited: &[AwaitedWorker],
+) {
+    for wait in awaited {
+        let Some(activity) = activity.get_mut(&wait.caller) else {
+            continue;
+        };
+        let label = format!("sub-agent {}", wait.name);
+        activity.liveness.waiting_events.push(AgentWaitEvent {
+            id: wait.worker.clone(),
+            kind: AgentWaitKind::Source,
+            label: label.clone(),
+            since_ms: wait.since_ms,
+            due_at_ms: None,
+            task_id: String::new(),
+            wait_started_at_ms: wait.since_ms,
+            cancel_wake_id: None,
+        });
+        activity
+            .liveness
+            .waiting_events
+            .sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
+        // A held or paused command stays the reason the person sees: the pane shows its resource
+        // only while it is `waiting_on`, and the worker is still listed in `waiting_events`.
+        if activity
+            .liveness
+            .waiting_on
+            .as_ref()
+            .is_none_or(|on| match on.kind {
+                AgentWaitKind::CommandHeld | AgentWaitKind::CommandPaused => false,
+                AgentWaitKind::Provider | AgentWaitKind::Tool => true,
+                _ => wait.since_ms < on.since_ms,
+            })
+        {
+            activity.liveness.waiting_on = Some(AgentWaitingOn {
+                kind: AgentWaitKind::Source,
+                detail: label,
+                resource: None,
+                since_ms: wait.since_ms,
+                due_at_ms: None,
+            });
+        }
+    }
+}
+
 /// The live wakes of an agent whose task is no longer waiting (it settled, or has a turn running): a
 /// process, job, terminal or timer that outlives its turn. They are what the agent waits on while it
 /// shows idle.
@@ -829,6 +888,48 @@ mod tests {
         assert_eq!(waiting.resource, Some(WaitReason::Memory));
         assert_eq!(waiting.detail, "cargo build");
         assert_eq!(waiting.since_ms, 5_000);
+    }
+
+    #[test]
+    fn a_held_or_paused_command_stays_the_reason_beside_an_older_worker_wait() {
+        let mut activity = BTreeMap::from([
+            ("a".to_string(), idle_activity()),
+            ("b".to_string(), idle_activity()),
+        ]);
+        let held = match paused_since(5_000) {
+            SessionProcessState::Paused(waiting) => SessionProcessState::Held(waiting),
+            other => other,
+        };
+        let processes = [row("a", paused_since(5_000)), row("b", held)];
+        annotate_waits(
+            &mut activity,
+            &processes,
+            &YieldedSources::default(),
+            &SourceLabels::default(),
+        );
+        let worker = |caller: &str| AwaitedWorker {
+            caller: caller.into(),
+            worker: format!("{caller}-w1"),
+            name: "w1".into(),
+            since_ms: 1_000,
+        };
+        annotate_worker_waits(&mut activity, &[worker("a"), worker("b")]);
+        for (agent, kind) in [
+            ("a", AgentWaitKind::CommandPaused),
+            ("b", AgentWaitKind::CommandHeld),
+        ] {
+            let liveness = &activity[agent].liveness;
+            let waiting = liveness.waiting_on.clone().unwrap();
+            assert_eq!(waiting.kind, kind, "{agent}");
+            assert_eq!(waiting.since_ms, 5_000, "{agent}");
+            assert!(
+                liveness
+                    .waiting_events
+                    .iter()
+                    .any(|event| event.label == "sub-agent w1"),
+                "{agent}: the worker is still listed"
+            );
+        }
     }
 
     fn task(agent: &str, id: &str, state: &str) -> AgentTaskExecution {
