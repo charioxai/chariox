@@ -479,6 +479,99 @@ async fn a_blocked_question_stored_before_the_work_rename_stays_one_card_after_a
     );
 }
 
+/// Review 1868: a parent holds a blocked work's Question, and the kernel before the work rename
+/// stored the card and the parent's urgent notice under `task-blocked-…`. After the upgrade the
+/// parent has one notice, naming the card's new id, and its answer settles that one card.
+#[tokio::test]
+async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_after_a_restart() {
+    let t = tree(
+        "blocked-question-notice-pre-rename",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    t.begin_task(&t.g);
+    t.begin_task(&t.p);
+    let task = t.working_task_of(&t.c);
+    let store = &t.runtime.owned.durable_state_store;
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which branch should I use?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
+    };
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let id = Tree::blocked_card_id(&task);
+    assert_eq!(t.holder(&id), DecisionHolder::Agent(t.p.clone()));
+    let notices = t.decision_events(&t.p);
+    assert_eq!(notices.len(), 1, "the parent holds it and is told");
+    // What the previous kernel stored: the Room's card and the parent's notice under the old id.
+    let old = |value: &str| value.replacen("work-blocked-", "task-blocked-", 1);
+    let mut stored = serde_json::to_value(t.session()).unwrap();
+    for card in stored["active_interactions"].as_array_mut().unwrap() {
+        for key in ["id", "kernel_operation_id"] {
+            if let Some(id) = card[key].as_str() {
+                card[key] = old(id).into();
+            }
+        }
+    }
+    let mut notice = serde_json::to_value(&notices[0]).unwrap();
+    notice["occurrence_id"] = old(&notices[0].occurrence_id).into();
+    notice["payload"]["interaction_id"] = old(&id).into();
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute(
+        "UPDATE agent_inbox SET occurrence_id=?1,payload=?2 WHERE sequence=?3",
+        rusqlite::params![
+            old(&notices[0].occurrence_id),
+            notice.to_string(),
+            notices[0].sequence as i64
+        ],
+    )
+    .unwrap();
+    drop(db);
+    // A restart: the store opens again, the Room loads as stored and no reply channel survives.
+    crate::durable_state::DurableKernelStateStore::open(store.path().to_owned()).unwrap();
+    t.runtime
+        .owned
+        .session_store
+        .restore_session(serde_json::from_value(stored).unwrap());
+    t.runtime.owned.pending_interactions.write().clear();
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+
+    let notices = t.decision_events(&t.p);
+    assert_eq!(
+        notices.len(),
+        1,
+        "one notice after the upgrade: {notices:?}"
+    );
+    assert_eq!(notices[0].payload["interaction_id"], id.as_str());
+    assert!(notices[0].occurrence_id.contains(&id));
+    assert_eq!(
+        t.runtime
+            .answer_child_decision(&t.room, &t.p, &id, "Use main")
+            .await
+            .unwrap(),
+        ChildDecisionStatus::Answered
+    );
+    assert!(t.all_closed(&t.p), "the parent's notice closes");
+    assert!(t
+        .session()
+        .active_interactions()
+        .iter()
+        .all(|card| !card.id().contains(&task.task_id)));
+}
+
 #[tokio::test]
 async fn the_person_resumes_or_cancels_a_blocked_task_and_an_unrelated_agent_cannot() {
     let t = tree(

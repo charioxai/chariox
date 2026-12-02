@@ -25,8 +25,9 @@ pub(crate) fn is_blocked_task_decision(interaction_id: &str) -> bool {
 
 /// Kernels before the work rename named a blocked task's decision so. A stored one loads under
 /// this kernel's id, its operation subject with it, so recovery reopens that card and the
-/// stale-card sweep can withdraw it, instead of a second card opening beside it.
-const PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
+/// stale-card sweep can withdraw it, instead of a second card opening beside it. Its holder's
+/// stored notice moves with it when the store opens (`agent_lifecycle::initialize`).
+pub(crate) const PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
 
 fn rename_stored_blocked_task_decision(record: &mut serde_json::Map<String, serde_json::Value>) {
     for key in ["id", "kernel_operation_id"] {
