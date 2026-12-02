@@ -344,3 +344,89 @@ fn a_held_turn_runs_with_its_steer_under_the_homes_run_after_the_hot_reload() {
         );
     });
 }
+
+#[test]
+fn a_second_recovery_pass_leaves_a_restored_held_turn_in_its_place() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-held-second-pass", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let config = worker_config(Some(1));
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let first = leased_agent(&mut app, "agent-first");
+        let second = leased_agent(&mut app, "agent-second");
+        let third = leased_agent(&mut app, "agent-third");
+        submit(&mut app, &first, "first turn\n", "home-prompt-first", None);
+        let second_run = submit(
+            &mut app,
+            &second,
+            "second held prompt\n",
+            "home-prompt-second",
+            None,
+        );
+        let third_run = submit(
+            &mut app,
+            &third,
+            "third held prompt\n",
+            "home-prompt-third",
+            None,
+        );
+        assert!(RemoteLeaseRuntime::new(&mut app).leased_turn_is_waiting_for_capacity(&third.id));
+
+        // The held runs' launch identities come over, so the first pass gives both held turns
+        // their runs; this covers what a later pass does with them.
+        let kept = [second_run, third_run];
+        let swap = stop_for_hot_reload(&mut app, &kept);
+        drop(app);
+        let app = Arc::new(Mutex::new(next_program(&config, swap)));
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::clone(&app),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        );
+        let runtime = router.runtime_state();
+        runtime.recover_durable_runtime_after_restart().await;
+        // Recovery passes again, as it does while another target is still failing, with the
+        // first turn still in the one slot: the held turns wait where they are.
+        let second_pass = runtime.recover_durable_runtime_after_restart().await;
+
+        let mut output = String::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            {
+                let mut app = app.lock().await;
+                let run = app
+                    .providers
+                    .get_run_for_agent(&third.backing_session_id, &third.backing_agent_id)
+                    .map(|run| run.id().to_string());
+                if let Some(run) = run {
+                    if let Ok(Some((_, event))) = RemoteLeaseRuntime::new(&mut app)
+                        .drain_leased_runtime_projection(&third.id, &run, true)
+                    {
+                        output.extend(provider_output(event));
+                    }
+                }
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let still_held = RemoteLeaseRuntime::new(&mut *app.lock().await)
+            .leased_turn_is_waiting_for_capacity(&third.id);
+        for run in &kept {
+            crate::hot_reload::forget_unclaimed_run_for_test(run);
+        }
+        app.lock()
+            .await
+            .teardown_provider_processes(Some("managed-dev-stub"), true)
+            .expect("clean the fixture's provider processes");
+        assert!(
+            !output.contains("third held prompt"),
+            "a later recovery pass does not start a held turn past the worker's capacity: {output:?}"
+        );
+        assert!(
+            still_held,
+            "the third turn still waits for capacity in its place"
+        );
+        assert_eq!(
+            second_pass.failed_reconciliations, 0,
+            "a later pass leaves the held turns waiting instead of recovering their providers again: {second_pass:?}"
+        );
+    });
+}

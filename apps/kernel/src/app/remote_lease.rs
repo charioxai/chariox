@@ -35,7 +35,7 @@ mod turn_capacity;
 pub(crate) use projection::RemoteCompletionHarvest;
 pub(crate) use projection_delivery::{DrainedLeasedProjection, LeasedProjectionDelivery};
 pub(crate) use prompt_lifecycle::PreparedLeasedProviderRun;
-pub(crate) use turn_capacity::LeasedTurnWaitingForCapacity;
+pub(crate) use turn_capacity::{HeldTurnRecovery, LeasedTurnWaitingForCapacity};
 
 // Keep only small worker-generated IDs, not completed agents or prompt history.
 // Unknown IDs still return not-found; the home may reconcile only an authenticated

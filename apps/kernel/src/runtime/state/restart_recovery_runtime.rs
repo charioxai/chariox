@@ -1509,27 +1509,44 @@ impl KernelRuntimeState {
         agent_id: &str,
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
+        // A leased turn held for worker capacity waits in its place, with the steers it took,
+        // instead of starting now: a turn the previous program handed over gets its provider run
+        // once, and a later pass leaves it waiting.
+        let (session, agent, prompt_id) = (
+            session_id.to_string(),
+            agent_id.to_string(),
+            prompt.id().to_string(),
+        );
+        let held = self
+            .with_app_side_effect(move |app| {
+                crate::app::RemoteLeaseRuntime::new(app)
+                    .held_turn_recovery(&session, &agent, &prompt_id)
+            })
+            .await;
+        match held {
+            Some(crate::app::HeldTurnRecovery::Waiting) => return Ok(()),
+            Some(crate::app::HeldTurnRecovery::AwaitsItsRun) => {
+                let run = self
+                    .recover_local_prompt_provider(session_id, agent_id, prompt)
+                    .await?;
+                let (session, agent, prompt_id) = (
+                    session_id.to_string(),
+                    agent_id.to_string(),
+                    prompt.id().to_string(),
+                );
+                self.with_app_side_effect(move |app| {
+                    crate::app::RemoteLeaseRuntime::new(app)
+                        .resume_held_turn_after_restart(&session, &agent, &prompt_id, &run)
+                })
+                .await;
+                return Ok(());
+            }
+            None => {}
+        }
         let provider_run_id = self
             .recover_local_prompt_provider(session_id, agent_id, prompt)
             .await?;
         let dispatch = restart_recovery_dispatch(session_id, agent_id, provider_run_id, prompt);
-        // A leased turn held for worker capacity before a hot reload waits in its place
-        // again, with the steers it took, instead of starting now.
-        let (session, agent, prompt_id, run) = (
-            dispatch.session_id.clone(),
-            dispatch.agent_id.clone(),
-            dispatch.prompt_id.clone(),
-            dispatch.provider_run_id.clone(),
-        );
-        if self
-            .with_app_side_effect(move |app| {
-                crate::app::RemoteLeaseRuntime::new(app)
-                    .resume_held_turn_after_restart(&session, &agent, &prompt_id, &run)
-            })
-            .await
-        {
-            return Ok(());
-        }
         self.enqueue_prompt_dispatch(&dispatch).await
     }
 

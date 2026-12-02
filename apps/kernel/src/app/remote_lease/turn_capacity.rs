@@ -27,6 +27,14 @@ pub(crate) struct LeasedTurnWaitingForCapacity {
     waits_for_restart_recovery: bool,
 }
 
+/// A leased turn held for worker capacity, as restart recovery finds it.
+pub(crate) enum HeldTurnRecovery {
+    /// Handed over by the previous program: recovery gives it its provider run, once.
+    AwaitsItsRun,
+    /// It has its run and waits in its place.
+    Waiting,
+}
+
 impl LeasedTurnWaitingForCapacity {
     pub(crate) fn leased_agent_id(&self) -> &str {
         &self.leased_agent_id
@@ -34,6 +42,12 @@ impl LeasedTurnWaitingForCapacity {
 
     pub(crate) fn provider_run_id(&self) -> &str {
         &self.dispatch.provider_run_id
+    }
+
+    fn is_turn(&self, session_id: &str, agent_id: &str, prompt_id: &str) -> bool {
+        self.dispatch.session_id == session_id
+            && self.dispatch.agent_id == agent_id
+            && self.dispatch.prompt_id == prompt_id
     }
 
     /// The turn as the next program takes it over.
@@ -92,32 +106,49 @@ impl<'a> RemoteLeaseRuntime<'a> {
             });
     }
 
+    /// What restart recovery does for an accepted prompt that is a leased turn held for worker
+    /// capacity, on every pass: `None` for a prompt that is no such turn.
+    pub(crate) fn held_turn_recovery(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Option<HeldTurnRecovery> {
+        self.app
+            .leased_turns_waiting_for_capacity
+            .iter()
+            .find(|waiting| waiting.is_turn(session_id, agent_id, prompt_id))
+            .map(|waiting| {
+                if waiting.waits_for_restart_recovery {
+                    HeldTurnRecovery::AwaitsItsRun
+                } else {
+                    HeldTurnRecovery::Waiting
+                }
+            })
+    }
+
     /// Restart recovery gave a handed-over held turn its provider run: the turn waits in its
-    /// place for capacity again. False for a prompt that is no such turn.
+    /// place for capacity again.
     pub(crate) fn resume_held_turn_after_restart(
         &mut self,
         session_id: &str,
         agent_id: &str,
         prompt_id: &str,
         provider_run_id: &str,
-    ) -> bool {
-        let Some(waiting) = self
-            .app
-            .leased_turns_waiting_for_capacity
-            .iter_mut()
-            .find(|waiting| {
-                waiting.waits_for_restart_recovery
-                    && waiting.dispatch.session_id == session_id
-                    && waiting.dispatch.agent_id == agent_id
-                    && waiting.dispatch.prompt_id == prompt_id
-            })
-        else {
-            return false;
-        };
-        waiting.dispatch.provider_run_id = provider_run_id.to_string();
-        waiting.waits_for_restart_recovery = false;
+    ) {
+        if let Some(waiting) =
+            self.app
+                .leased_turns_waiting_for_capacity
+                .iter_mut()
+                .find(|waiting| {
+                    waiting.waits_for_restart_recovery
+                        && waiting.is_turn(session_id, agent_id, prompt_id)
+                })
+        {
+            waiting.dispatch.provider_run_id = provider_run_id.to_string();
+            waiting.waits_for_restart_recovery = false;
+        }
         self.admit_leased_turns_waiting_for_capacity();
-        true
     }
 
     /// A steer for a turn that has not reached its provider yet is delivered
