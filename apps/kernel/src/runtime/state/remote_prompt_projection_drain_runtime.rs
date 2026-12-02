@@ -129,11 +129,18 @@ impl KernelRuntimeState {
                         .to_string(),
                 );
             }
-            self.project_remote_runtime_projection_event(authority, event)
+            if !self
+                .project_drained_remote_runtime_projection(authority, event)
                 .await
                 .map_err(|error| {
                     format!("completed worker projection could not be applied: {error}")
-                })?;
+                })?
+            {
+                return Err(
+                    "the kernel is stopping; the worker keeps the projection for its next program"
+                        .to_string(),
+                );
+            }
             if let Some(sequence) = projection_sequence {
                 self.acknowledge_remote_projection(&binding, sequence)
                     .map_err(|error| error.to_string())?;
@@ -807,8 +814,12 @@ impl KernelRuntimeState {
                             RemotePromptRunBindingRecovery::Rejected => return Ok(false),
                         }
                     }
-                    self.project_remote_runtime_projection_event(authority, event)
-                        .await?;
+                    if !self
+                        .project_drained_remote_runtime_projection(authority, event)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
                     if let Some(sequence) = projection_sequence {
                         self.acknowledge_remote_projection(&remote_execution, sequence)?;
                     }
