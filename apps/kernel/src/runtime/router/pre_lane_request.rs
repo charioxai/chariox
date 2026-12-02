@@ -25,6 +25,79 @@ type PreLaneRequestFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<LocalDaemonResponse>, DaemonError>> + Send + 'a>>;
 
 impl CommandRouter {
+    /// Row 582: starts, as the owner's own kernel, the transfer a service ticket names: the owner's
+    /// logins go to a managed machine this kernel acquired, carrying the acquiring Room's session
+    /// and preflight launch id so `vault_for_login_export` uses that exact hold.
+    pub(crate) fn start_agent_machine_install(
+        &self,
+        ticket: crate::managed_context::outbound_service::ManagedContextTransferTicket,
+        context: crate::runtime::agent_machine_install::AgentInstallContext,
+    ) -> Result<
+        crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus,
+        DaemonError,
+    > {
+        let response = execute_managed_context_outbound_request(
+            self.config_projection.snapshot(),
+            Arc::clone(&self.relay_state),
+            self.managed_context_outbound.clone(),
+            self.provider_account_profiles.clone(),
+            self.runtime_state.clone(),
+            OutboundRequester {
+                user_id: crate::session::DEFAULT_LOCAL_USER_ID,
+                session_id: context.session_id.as_deref(),
+            },
+            LocalDaemonRequest::StartManagedContextTransfer(Box::new(
+                crate::local::StartManagedContextTransferRequest {
+                    ticket: Some(ticket),
+                    owner_managed: None,
+                    interactive: false,
+                    launch_id: context.launch_id,
+                },
+            )),
+        )?;
+        match response {
+            LocalDaemonResponse::ManagedContextTransferStarted { status } => Ok(status),
+            _ => Err(DaemonError::LocalTransport {
+                operation: "agent_machine_install",
+                message: "unexpected response starting managed context transfer".into(),
+            }),
+        }
+    }
+
+    /// Row 582: reads asynchronous transfer status so the watcher follows the transfer to
+    /// completion or terminal refusal and retries retryable failures automatically.
+    pub(crate) fn agent_machine_install_status(
+        &self,
+        context_id: &str,
+    ) -> Result<
+        crate::managed_context::outbound_service::ManagedContextOutboundOperationStatus,
+        DaemonError,
+    > {
+        let response = execute_managed_context_outbound_request(
+            self.config_projection.snapshot(),
+            Arc::clone(&self.relay_state),
+            self.managed_context_outbound.clone(),
+            self.provider_account_profiles.clone(),
+            self.runtime_state.clone(),
+            OutboundRequester {
+                user_id: crate::session::DEFAULT_LOCAL_USER_ID,
+                session_id: None,
+            },
+            LocalDaemonRequest::GetManagedContextTransferStatus(
+                crate::local::GetManagedContextTransferStatusRequest {
+                    context_id: context_id.to_string(),
+                },
+            ),
+        )?;
+        match response {
+            LocalDaemonResponse::ManagedContextTransferStatus { status } => Ok(status),
+            _ => Err(DaemonError::LocalTransport {
+                operation: "agent_machine_install",
+                message: "unexpected response reading managed context transfer status".into(),
+            }),
+        }
+    }
+
     // Keep unrelated request handlers out of the active router poll frame.
     #[inline(never)]
     pub(super) fn select_pre_lane_request<'a>(

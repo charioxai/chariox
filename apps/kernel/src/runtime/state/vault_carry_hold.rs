@@ -115,6 +115,14 @@ impl KernelRuntimeState {
             });
             entry.ask = command.clone();
             entry.launched = next_launch();
+            let held_only_for_single_use = !guard.locks_on_drop()
+                && crate::secret::chariox_vault_held_for_another(&path, None).unwrap_or(false);
+            if !guard.has_vault_path() || held_only_for_single_use {
+                // Preflight observed the Vault open only on another launch's single-use hold
+                // without owning an unlock of its own: keep `entry.ask` for this launch's Room,
+                // and let export acquire its own unlock when it runs.
+                return;
+            }
             let live = entry
                 .held
                 .as_ref()
@@ -152,6 +160,24 @@ impl KernelRuntimeState {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_vault_carry_holds_for_test(&self) -> usize {
+        let Some(path) = self.carry_vault_path() else {
+            return 0;
+        };
+        let lapsed: Vec<Held> = {
+            let mut entries = locked_entries();
+            entries
+                .iter_mut()
+                .filter(|((entry_path, _), _)| *entry_path == path)
+                .filter_map(|(_, entry)| entry.held.take())
+                .collect()
+        };
+        let count = lapsed.len();
+        drop(lapsed);
+        count
+    }
+
     /// The Vault, open for one export. Takes the unlock preflight held; when that lapsed or was
     /// used, asks again with the unlock card of the session that launched the machine. An export
     /// with a launch key takes only that launch's hold; one with neither a key nor a known session
@@ -182,25 +208,51 @@ impl KernelRuntimeState {
             }
         };
         if let Some(held) = held {
-            if held.deadline > Instant::now() && held.guard.still_unlocked() {
+            let reusable_non_owning = held.guard.locks_on_drop()
+                || !crate::secret::chariox_vault_held_for_another(&path, None)?;
+            if held.deadline > Instant::now() && reusable_non_owning && held.guard.still_unlocked()
+            {
                 return Ok(held.guard);
             }
             drop(held);
         }
         match ask {
             Some(command) => {
-                self.ensure_vault_unlocked_for_command_context(
+                self.ensure_vault_unlocked_for_export_command(
                     &command,
-                    None,
-                    None,
+                    launch_id,
                     "provider_account_portability",
                 )
                 .await
             }
-            None if crate::secret::chariox_encrypted_vault_status(&path)?.unlocked => {
-                Ok(VaultUnlockGuard::not_required())
+            None => {
+                let claim_holder =
+                    super::runtime_vault_unlock_state::next_export_claim_holder(launch_id, "");
+                if let Some(guard) =
+                    VaultUnlockGuard::for_existing_unlock(path.clone(), &claim_holder)?
+                {
+                    return Ok(guard);
+                }
+                // After a source kernel restart the in-memory carry entry is gone:
+                // - A recovered automatic install carries both an explicit `launch_id` and its
+                //   persisted acquiring Room (`session_id`), so it reasks directly in that Room.
+                // - A non-launch export (`launch_id = None`) or an unrecorded install with no
+                //   Room ends with the locked refusal instead of waiting indefinitely or taking
+                //   an unrelated hold.
+                let (Some(_), Some(room_id)) = (launch_id, session_id) else {
+                    return Err(super::vault_unlock_request::vault_locked_error());
+                };
+                let agent_id = self
+                    .vault_prompt_agent(room_id, None, "provider_account_portability")
+                    .await?;
+                self.ensure_vault_unlocked_for_agent_holder(
+                    room_id,
+                    &agent_id,
+                    &claim_holder,
+                    "provider_account_portability",
+                )
+                .await
             }
-            None => Err(super::vault_unlock_request::vault_locked_error()),
         }
     }
 }
