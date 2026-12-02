@@ -6,6 +6,8 @@ mod batch_task_tests;
 mod batch_tests;
 #[cfg(test)]
 mod catalog_continuation_tests;
+#[cfg(test)]
+mod child_decision_migration_tests;
 pub(crate) mod completion;
 mod continuations;
 mod deadline_clock;
@@ -184,14 +186,24 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     // before the rename names the card, its key and its Cancel choice the old way. The card loads
     // under the new id and recovery reopens it with the new wording, so the notice is rewritten
     // once as this kernel writes it: recovery then finds this notice under its key instead of
-    // adding a second, and the parent's answer reaches the one card.
+    // adding a second, and the parent's answer reaches the one card. Only those rows are read:
+    // the store opens on every start and keeps every settled and current notice, so the old key
+    // is matched before any payload is parsed.
     let stored: Vec<(i64, String, String)> = db
         .prepare(
             "SELECT sequence,occurrence_id,payload FROM agent_inbox
-             WHERE json_valid(payload) AND json_extract(payload,'$.kind')='child_decision'",
+             WHERE substr(occurrence_id,1,length(?1||?2))=?1||?2 AND json_valid(payload)
+                 AND json_extract(payload,'$.kind')='child_decision'
+                 AND substr(json_extract(payload,'$.payload.interaction_id'),1,length(?2))=?2",
         )
         .map_err(sql)?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_map(
+            params![
+                "child-decision-",
+                crate::session::PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .map_err(sql)?
         .collect::<Result<_, _>>()
         .map_err(sql)?;
