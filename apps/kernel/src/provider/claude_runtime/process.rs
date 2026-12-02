@@ -65,18 +65,35 @@ impl ClaudeOwnedChild {
     /// (`Run::may_reap`): until then the unreaped process is the witness for
     /// its group and session (macOS), whose members are noted first.
     fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        if let Some(run) = &self.run {
-            if exited_unreaped(self.child.id())? && !run.may_reap() {
-                return Ok(None);
-            }
+        let Some(run) = &self.run else {
+            return self.child.try_wait();
+        };
+        let observed = self.child.observe()?;
+        #[cfg(test)]
+        tests::after_observation(self.child.id());
+        match observed {
+            ChildExit::Reaped(status) => Ok(Some(status)),
+            // Running when observed: one exiting since then is reaped only
+            // by a later call, which asks the record first.
+            ChildExit::Running => Ok(None),
+            ChildExit::Exited if run.may_reap() => self.child.try_wait(),
+            ChildExit::Exited => Ok(None),
         }
-        self.child.try_wait()
     }
 }
 
-/// Whether this program's child `pid` exited and is not reaped yet, observed
-/// without reaping it. One already reaped (an adopted child's cached status)
-/// reads as not.
+/// Claude's process as observed without reaping it.
+enum ChildExit {
+    Running,
+    /// Exited and still unreaped.
+    Exited,
+    /// Reaped already, with the status kept then.
+    Reaped(ExitStatus),
+}
+
+/// Whether this program's unreaped child `pid` exited, observed without
+/// reaping it. A child that is not this program's to wait for (ECHILD) is an
+/// error, never an exit.
 fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
     // SAFETY: siginfo_t is plain data the kernel fills.
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
@@ -92,11 +109,7 @@ fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
     if result == 0 {
         return Ok(info.si_signo != 0);
     }
-    let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ECHILD) => Ok(false),
-        _ => Err(error),
-    }
+    Err(std::io::Error::last_os_error())
 }
 
 struct ClaudeProcessOwnership {
@@ -497,7 +510,7 @@ pub(super) fn spawn_claude_child(
         }),
     );
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let mut child = ClaudeOwnedChild::new(ClaudeChild::Started(child), Some(run));
+    let mut child = ClaudeOwnedChild::new(ClaudeChild::started(child), Some(run));
     #[cfg(test)]
     pause_after_spawn_for_test();
     let resources = match prepared.start(child.child.id()) {
@@ -546,7 +559,11 @@ pub(super) fn spawn_claude_child(
 /// The Claude Code process: started by this kernel program, or started by the
 /// previous one and inherited across a hot reload (still this process's child).
 pub(super) enum ClaudeChild {
-    Started(Child),
+    Started {
+        child: Child,
+        /// Kept once reaped: the PID may name another process after that.
+        status: Option<ExitStatus>,
+    },
     Adopted {
         pid: u32,
         status: Option<ExitStatus>,
@@ -554,16 +571,28 @@ pub(super) enum ClaudeChild {
 }
 
 impl ClaudeChild {
+    pub(super) fn started(child: Child) -> Self {
+        Self::Started {
+            child,
+            status: None,
+        }
+    }
+
     pub(super) fn id(&self) -> u32 {
         match self {
-            Self::Started(child) => child.id(),
+            Self::Started { child, .. } => child.id(),
             Self::Adopted { pid, .. } => *pid,
         }
     }
 
     pub(super) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         match self {
-            Self::Started(child) => child.try_wait(),
+            Self::Started { child, status } => {
+                if status.is_none() {
+                    *status = child.try_wait()?;
+                }
+                Ok(*status)
+            }
             Self::Adopted { pid, status } => {
                 if status.is_none() {
                     *status = reap(*pid, libc::WNOHANG)?;
@@ -571,6 +600,18 @@ impl ClaudeChild {
                 Ok(*status)
             }
         }
+    }
+
+    /// The child's state, never reaping it.
+    fn observe(&self) -> std::io::Result<ChildExit> {
+        let (Self::Started { status, .. } | Self::Adopted { status, .. }) = self;
+        if let Some(status) = status {
+            return Ok(ChildExit::Reaped(*status));
+        }
+        Ok(match exited_unreaped(self.id())? {
+            true => ChildExit::Exited,
+            false => ChildExit::Running,
+        })
     }
 
     pub(super) fn start_output(
@@ -595,9 +636,9 @@ impl ClaudeChild {
 
     fn kill_and_wait(&mut self) {
         match self {
-            Self::Started(child) => {
+            Self::Started { child, status } => {
                 let _ = child.kill();
-                let _ = child.bounded_wait();
+                *status = child.bounded_wait().ok();
             }
             Self::Adopted { pid, status } => {
                 unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
@@ -711,4 +752,85 @@ pub(super) fn write_json_line(stdin: &mut ChildStdin, value: &Value) -> Result<(
             operation: "claude_write_stdin",
             message: error.to_string(),
         })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{ClaudeChild, ClaudeOwnedChild};
+    use crate::runtime::process_resources::{EndKind, Run};
+    use std::cell::RefCell;
+
+    /// What a test runs right after Claude was observed, with its PID.
+    type Hook = Box<dyn FnOnce(u32)>;
+
+    thread_local! {
+        static AFTER_OBSERVATION: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    /// Runs the hook a test set for the moment after Claude was observed.
+    pub(super) fn after_observation(pid: u32) {
+        if let Some(hook) = AFTER_OBSERVATION.with(|hook| hook.borrow_mut().take()) {
+            hook(pid);
+        }
+    }
+
+    /// Whether `pid` exited and is still unreaped.
+    fn unreaped_exit(pid: u32) -> bool {
+        super::exited_unreaped(pid).unwrap_or(false)
+    }
+
+    /// Claude observed running and exiting right after is not reaped by that
+    /// poll: its run's record has not allowed the reap, and the unreaped
+    /// process stays the witness of its group and session.
+    #[test]
+    fn a_claude_exiting_between_its_observation_and_the_reap_stays_unreaped_until_its_record_allows(
+    ) {
+        let run = Run::new("claude-observed-running").unwrap();
+        let mut command = std::process::Command::new("/bin/sleep");
+        command
+            .arg("300")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = crate::process_spawn::spawn_command(command, &run).unwrap();
+        let pid = child.id();
+        let mut owned = ClaudeOwnedChild::new(ClaudeChild::started(child), Some(run.clone()));
+        // An end asked for and not yet over: the record does not allow the reap.
+        run.request_end(EndKind::Whole);
+        assert!(
+            !run.may_reap(),
+            "the record allowed the reap before the end"
+        );
+        AFTER_OBSERVATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|pid: u32| {
+                // SAFETY: the test's own child, unreaped.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !unreaped_exit(pid) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }))
+        });
+        let polled = owned.try_wait().unwrap();
+        let still_unreaped = unreaped_exit(pid);
+        let next = owned.try_wait().unwrap();
+        run.end();
+        let reaped = owned.try_wait().unwrap();
+        assert!(
+            polled.is_none(),
+            "Claude was reaped before its record allowed it"
+        );
+        assert!(
+            still_unreaped,
+            "Claude exited between the observation and the reap and was reaped"
+        );
+        assert!(
+            next.is_none(),
+            "Claude was reaped while its run's end was still pending"
+        );
+        assert!(
+            reaped.is_some(),
+            "Claude was not reaped once its end was over"
+        );
+    }
 }

@@ -680,7 +680,7 @@ mod wake_allocation_tests {
                 stdin: Some(child.stdin.take().unwrap().into()),
                 stdout: Some(child.stdout.take().unwrap().into()),
                 stderr: Some(child.stderr.take().unwrap().into()),
-                child: ClaudeChild::Started(child),
+                child: ClaudeChild::started(child),
                 _state: state,
             }
         }

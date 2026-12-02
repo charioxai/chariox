@@ -1000,7 +1000,7 @@ mod tests {
             .expect("fixture child should spawn");
         let stdin = child.stdin.take().expect("fixture stdin should exist");
         let child = ClaudeRuntimeProcess::new(super::process::ClaudeOwnedChild::new(
-            super::process::ClaudeChild::Started(child),
+            super::process::ClaudeChild::started(child),
             None,
         ));
         let output = super::process::ClaudeOutput::detached();
