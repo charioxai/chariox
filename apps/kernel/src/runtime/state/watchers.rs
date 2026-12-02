@@ -58,7 +58,7 @@ impl WatcherRuns {
 }
 
 /// Beside the watcher's package: the cgroup path of its running run.
-fn run_record(store: &DurableKernelStateStore, watcher_id: &str) -> std::path::PathBuf {
+pub(super) fn run_record(store: &DurableKernelStateStore, watcher_id: &str) -> std::path::PathBuf {
     package_dir(store, watcher_id).with_extension("run")
 }
 
@@ -453,7 +453,14 @@ async fn run_once(
     };
     // What an earlier kernel life left of this watcher ends before a new run starts.
     let run_record = run_record(store, &watcher_id);
-    crate::watcher::run::end_run_left_by_an_earlier_life(&run_record);
+    if !crate::watcher::run::end_run_left_by_an_earlier_life(&run_record) {
+        let reason = "its run from before the kernel restarted is still running".to_string();
+        fail(reason.clone(), None);
+        return RunEnd::Failed {
+            reason,
+            output: String::new(),
+        };
+    }
     let stream = record.manifest.mode == WatcherMode::Stream;
     let run_id = random_id();
     let mut pending = RunCommit {

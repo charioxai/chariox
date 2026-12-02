@@ -44,17 +44,23 @@ pub(crate) enum RunEnd {
 }
 
 /// What an earlier kernel life left of a watcher's run, by the cgroup path
-/// recorded at `record`, ends before the watcher runs again.
-pub(crate) fn end_run_left_by_an_earlier_life(record: &std::path::Path) {
+/// recorded at `record`, ends before the watcher runs again: whether it is
+/// gone. Until it is, the record stays and the watcher does not run.
+pub(crate) fn end_run_left_by_an_earlier_life(record: &std::path::Path) -> bool {
     #[cfg(target_os = "linux")]
-    if let Ok(path) = std::fs::read_to_string(record) {
-        if let Some(run) =
-            crate::runtime::process_resources::Run::adopt(std::path::Path::new(path.trim()))
-        {
-            run.end();
+    match std::fs::read_to_string(record) {
+        Ok(path) => {
+            if !crate::runtime::process_resources::Run::end_recorded(std::path::Path::new(
+                path.trim(),
+            )) {
+                return false;
+            }
         }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return false,
+        Err(_) => {}
     }
     let _ = std::fs::remove_file(record);
+    true
 }
 
 /// Runs the script once. `report` gets each line in order; an error it returns fails the run.

@@ -157,12 +157,14 @@ impl SetupRuns {
         {
             return Ok(run);
         }
-        // A run that is gone (its cgroup ended with the earlier kernel's unit)
-        // has nothing left. macOS keeps no path: a group is not proof after a restart.
+        // The run the record names is ended, by this kernel life or an earlier one (a restart
+        // gives the kernel another PID and cgroup); one it cannot take keeps the checkout until
+        // it is empty. macOS keeps no path: a group is not proof after a restart.
         #[cfg(target_os = "linux")]
-        let ended = run.run.as_deref().is_none_or(|path| {
-            crate::runtime::process_resources::Run::adopt(path).is_none_or(|run| run.end())
-        });
+        let ended = run
+            .run
+            .as_deref()
+            .is_none_or(crate::runtime::process_resources::Run::end_recorded);
         #[cfg(not(target_os = "linux"))]
         let ended = true;
         match ended {
@@ -921,25 +923,91 @@ mod tests {
             .current_dir(dir.0.join("checkout"));
         earlier.join(&mut command);
         let child = command.spawn().unwrap();
+        #[cfg(target_os = "linux")]
+        let path = Some(earlier.path().to_path_buf());
+        #[cfg(not(target_os = "linux"))]
+        let path = None;
+        saved_running(dir, operation_id, path);
+        // The earlier kernel life ends without its destructors.
+        std::mem::forget(earlier);
+        child
+    }
+
+    /// `operation_id` saved as still running in the run at `path`.
+    fn saved_running(dir: &Scratch, operation_id: &str, path: Option<PathBuf>) {
         let runs = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
         let mut view = runs.start(spec(dir, operation_id, "true")).unwrap();
         while runs.get(operation_id).unwrap().unwrap().state == EnvironmentOperationState::Running {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         view.state = EnvironmentOperationState::Running;
-        #[cfg(target_os = "linux")]
-        let path = Some(earlier.path().to_path_buf());
-        #[cfg(not(target_os = "linux"))]
-        let path = None;
         runs.persist(&StoredRun {
             view,
             script_digest: digest(&["true"]),
             run: path,
         })
         .unwrap();
-        // The earlier kernel life ends without its destructors.
-        std::mem::forget(earlier);
-        child
+    }
+
+    /// A kernel restart gives the kernel another PID and with it another
+    /// cgroup. The Setup its earlier life left running is ended through the
+    /// run its record names; one in a cgroup this kernel cannot take keeps
+    /// the checkout until nothing runs there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_an_earlier_kernel_pid_left_running_keeps_its_checkout_until_it_is_gone() {
+        use crate::runtime::process_resources::OtherKernelRun;
+        let script = || {
+            let mut command = std::process::Command::new("sleep");
+            command
+                .arg("303")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            command
+        };
+        let dir = scratch();
+        let mut earlier =
+            OtherKernelRun::spawn(&format!("chariox-{}", rand::random::<u32>()), script());
+        saved_running(&dir, "op-earlier", Some(earlier.path.clone()));
+        let after = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
+        assert!(
+            exited(&mut earlier.child),
+            "the Setup an earlier kernel life left kept running"
+        );
+        let view = after.get("op-earlier").unwrap().unwrap();
+        assert_eq!(view.state, EnvironmentOperationState::Failed);
+        assert_eq!(view.reason.as_deref(), Some("Kernel restarted"));
+
+        let other = scratch();
+        let mut foreign =
+            OtherKernelRun::spawn(&format!("elsewhere-{:x}", rand::random::<u64>()), script());
+        saved_running(&other, "op-foreign", Some(foreign.path.clone()));
+        let after = SetupRuns::new(&other.0, super::super::OperationChanges::new());
+        assert_eq!(
+            after.get("op-foreign").unwrap().unwrap().state,
+            EnvironmentOperationState::Running
+        );
+        assert!(
+            after.start(spec(&other, "op-early", "true")).is_err(),
+            "the checkout was freed while the run its record names still ran"
+        );
+        // Only this test's own child.
+        foreign.child.kill().unwrap();
+        foreign.child.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while foreign.populated() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            after.get("op-foreign").unwrap().unwrap().state,
+            EnvironmentOperationState::Failed
+        );
+        after.start(spec(&other, "op-next", "echo next")).unwrap();
+        assert_eq!(
+            finished(&after, "op-next").await.state,
+            EnvironmentOperationState::Succeeded
+        );
     }
 
     #[cfg(target_os = "linux")]

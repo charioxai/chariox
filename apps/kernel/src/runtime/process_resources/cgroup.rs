@@ -170,6 +170,47 @@ impl Domain {
         Self::open(previous.to_path_buf(), unit, budget.memory).ok()
     }
 
+    /// The run `previous` that an earlier life of this kernel started, as its
+    /// own record names it. A restart gives the kernel another PID and with
+    /// it another cgroup beside the earlier one's, in the cgroup both were
+    /// started in: only a run at `chariox-<pid>/runs/unit-*/process-*` there
+    /// is taken, so that it can be ended.
+    pub fn adopt_earlier_life(budget: &Arc<Budget>, previous: &Path) -> Option<Self> {
+        use std::path::Component;
+        let unit = previous.parent()?;
+        let runs = unit.parent()?;
+        let root = runs.parent()?;
+        let start = budget.path.parent()?.parent()?;
+        let named = |path: &Path, prefix: &str| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(prefix))
+                .is_some_and(|rest| !rest.is_empty())
+        };
+        let a_kernel = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("chariox-"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()));
+        if !(previous
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+            && root.parent() == Some(start)
+            && a_kernel
+            && runs.file_name() == Some("runs".as_ref())
+            && named(unit, "unit-")
+            && named(previous, "process-"))
+        {
+            return None;
+        }
+        // Not the owner's unit: this life's runs of that owner start in its own.
+        let unit = Arc::new(Unit {
+            path: unit.to_path_buf(),
+            _budget: budget.clone(),
+        });
+        Self::open(previous.to_path_buf(), unit, budget.memory).ok()
+    }
+
     fn open(path: PathBuf, unit: Arc<Unit>, memory: bool) -> io::Result<Self> {
         let open = |name: &str| -> io::Result<OwnedFd> {
             Ok(std::fs::OpenOptions::new()
@@ -362,7 +403,7 @@ impl Drop for Domain {
 }
 
 /// A cgroup that cannot be read (short of descriptors) may still hold processes.
-fn populated(path: &Path) -> bool {
+pub(super) fn populated(path: &Path) -> bool {
     match std::fs::read_to_string(path.join("cgroup.events")) {
         Ok(text) => text.lines().any(|line| line == "populated 1"),
         Err(error) => error.kind() != io::ErrorKind::NotFound,
