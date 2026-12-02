@@ -98,12 +98,14 @@ impl KernelRuntimeState {
         Some(guard)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_app_cutover_backend_commit_watermark(
         &self,
-        session_id: &str,
+        scope_or_session: &str,
         installation_id: &str,
         target_id: &str,
         method: &str,
+        params: &Value,
         value: &Value,
         backend_commit_seq: u64,
     ) {
@@ -130,7 +132,8 @@ impl KernelRuntimeState {
         let Some(saved_revision) = rev else {
             return;
         };
-        let receipt = json!({
+        let document_key = extract_document_key_from_call(method, params, value);
+        let mut receipt = json!({
             "saveReceiptId": format!("backend-commit:{installation_id}:{backend_commit_seq}:{saved_revision}"),
             "savedRevision": saved_revision,
             "installation": installation_id,
@@ -138,8 +141,11 @@ impl KernelRuntimeState {
             "method": method,
             "backendWatermark": true,
         });
+        if let (Some(doc_key), Some(obj)) = (document_key, receipt.as_object_mut()) {
+            obj.insert("documentKey".into(), Value::String(doc_key));
+        }
         self.record_app_cutover_save_receipt_with_commit_seq(
-            session_id,
+            scope_or_session,
             receipt,
             Some(backend_commit_seq),
         );
@@ -152,14 +158,22 @@ impl KernelRuntimeState {
 
     pub(crate) fn record_app_cutover_save_receipt_with_commit_seq(
         &self,
-        session_id: &str,
+        scope_or_session: &str,
         mut receipt: Value,
         backend_commit_seq: Option<u64>,
     ) {
         let seq = NEXT_CUTOVER_SAVE_RECEIPT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let scope_label = if scope_or_session.starts_with("user:")
+            || scope_or_session.starts_with("room:")
+            || scope_or_session.starts_with("profile:")
+        {
+            scope_or_session.to_string()
+        } else {
+            format!("room:{scope_or_session}")
+        };
         if let Some(obj) = receipt.as_object_mut() {
             obj.entry("scope")
-                .or_insert_with(|| Value::String(format!("room:{session_id}")));
+                .or_insert_with(|| Value::String(scope_label));
             obj.insert("recordedSeq".into(), json!(seq));
             if let Some(commit_seq) = backend_commit_seq {
                 obj.insert("backendCommitSeq".into(), json!(commit_seq));
@@ -1072,6 +1086,44 @@ fn receipt_matches_resolved_scope(receipt: &Value, resolved: &Value) -> bool {
 
 fn parse_numeric_revision(rev: Option<&str>) -> Option<u64> {
     rev?.trim().parse::<u64>().ok()
+}
+
+fn extract_document_key_from_call(method: &str, params: &Value, value: &Value) -> Option<String> {
+    if method == "save_workbook"
+        || params.get("workbook").is_some()
+        || params
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.ends_with(".univer.json"))
+    {
+        return Some("slot:workbook".into());
+    }
+    const DOC_KEYS: &[&str] = &[
+        "documentKey",
+        "document_key",
+        "documentId",
+        "document_id",
+        "docId",
+        "doc_id",
+        "sceneId",
+        "scene_id",
+        "noteId",
+        "note_id",
+        "entityId",
+        "entity_id",
+        "fileId",
+        "file_id",
+        "id",
+        "name",
+    ];
+    for source in [value, params] {
+        for key in DOC_KEYS {
+            if let Some(doc_key) = non_empty_str(source, key) {
+                return Some(doc_key.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn receipt_matches_resolved_content(receipt: &Value, resolved: &Value) -> bool {
@@ -2842,6 +2894,7 @@ mod tests {
                 "inst-atomic-stop",
                 "t-atom-a",
                 "save_workbook",
+                &json!({ "name": "save-a.univer.json" }),
                 &json!({ "version": 1 }),
                 atom_bseq1,
             );
@@ -2909,6 +2962,7 @@ mod tests {
                 "inst-atomic-stop",
                 "t-atom-b",
                 "save_workbook",
+                &json!({ "name": "save-b.univer.json" }),
                 &json!({ "version": 2 }),
                 bseq2,
             );
@@ -2934,7 +2988,7 @@ mod tests {
             LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
                 action: AppTabCutoverBarrierAction::CommitStop,
                 operation_id: Some("op-atomic-stop".into()),
-                handoff_token: Some(atomic_handoff),
+                handoff_token: Some(atomic_handoff.clone()),
                 resolution: None,
             }),
         );
@@ -2966,6 +3020,193 @@ mod tests {
                 .is_some(),
             "failed CommitStop must release the call gate so the user can reconcile"
         );
+
+        // 10. Review 6157020275 Findings 1 & 4:
+        //     - Finding 4: Per-document watermark scoping — saving document "doc-B" at rev 8
+        //       in `inst-multi-doc` MUST NOT invalidate a valid Saved resolution for "doc-A" at
+        //       rev 3 in the same installation; saving "doc-A" at rev 4 DOES invalidate "doc-A".
+        //     - Finding 1: User-domain save (`user:owner-1` scope) racing with CommitStop for a
+        //       Room that shares `inst-multi-doc` drains atomically through `app_tab_cutover_call_gate`
+        //       and invalidates the Room's rev 3 resolution with `saved_resolution_superseded`!
+        let (cmd, req) = dispatch_host(
+            "scope-abort-for-multidoc",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Abort,
+                operation_id: Some("op-atomic-stop".into()),
+                handoff_token: Some(atomic_handoff),
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, .. } => assert!(ready),
+            other => panic!("unexpected abort before multidoc test: {other:?}"),
+        }
+        worker_a.admission_closed.store(true, Ordering::SeqCst);
+        worker_b.admission_closed.store(true, Ordering::SeqCst);
+        worker_a.resolved.store(true, Ordering::SeqCst);
+        worker_b.resolved.store(true, Ordering::SeqCst);
+        worker_a.save_receipts.lock().unwrap().clear();
+        worker_b.save_receipts.lock().unwrap().clear();
+        worker_a.saved_resolutions.lock().unwrap().clear();
+
+        let sha_doc_a3 = "5555555555555555555555555555555555555555555555555555555555555555";
+        let md_origin = "https://app.multi-doc.invalid";
+        let md_r_a3 = json!({
+            "saveReceiptId": "ctrl-save:roomA:docA:3",
+            "savedRevision": "3",
+            "sha256": sha_doc_a3,
+            "semanticDigests": [sha_doc_a3],
+            "installation": "inst-multi-doc",
+            "origin": md_origin,
+            "documentKey": "doc-A",
+            "recordedAtMs": 1_700_000_030_000u64,
+        });
+        worker_a.save_receipts.lock().unwrap().push(md_r_a3.clone());
+        worker_a.saved_resolutions.lock().unwrap().push(json!({
+            "itemId": "tab:md-a",
+            "installation": "inst-multi-doc",
+            "origin": md_origin,
+            "documentKey": "doc-A",
+            "sha256": sha_doc_a3,
+            "semanticDigests": [sha_doc_a3],
+            "saveReceiptId": "ctrl-save:roomA:docA:3",
+            "savedRevision": "3",
+            "recordedAtMs": 1_700_000_030_000u64,
+        }));
+        let md_bseq_a3 = router
+            .runtime_state_for_tests()
+            .next_app_cutover_backend_commit_seq();
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_backend_commit_watermark(
+                room_a.id(),
+                "inst-multi-doc",
+                "t-md-a",
+                "save_document",
+                &json!({ "documentId": "doc-A" }),
+                &json!({ "savedRevision": "3" }),
+                md_bseq_a3,
+            );
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_save_receipt_with_commit_seq(
+                room_a.id(),
+                md_r_a3,
+                Some(md_bseq_a3),
+            );
+        // Independent save to "doc-B" at rev 8 in the SAME installation MUST NOT affect "doc-A"!
+        let md_bseq_b8 = router
+            .runtime_state_for_tests()
+            .next_app_cutover_backend_commit_seq();
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_backend_commit_watermark(
+                "user:owner-1",
+                "inst-multi-doc",
+                "user-view-b",
+                "save_document",
+                &json!({ "documentId": "doc-B" }),
+                &json!({ "savedRevision": "8" }),
+                md_bseq_b8,
+            );
+
+        let (cmd, req) = dispatch_host(
+            "scope-begin-multidoc",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Begin,
+                operation_id: Some("op-multi-doc".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, .. } => {
+                assert!(
+                    ready,
+                    "doc-B rev 8 watermark MUST NOT invalidate doc-A rev 3"
+                );
+            }
+            other => panic!("unexpected multidoc begin: {other:?}"),
+        }
+        let (cmd, req) = dispatch_host(
+            "scope-verify-multidoc",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Verify,
+                operation_id: Some("op-multi-doc".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        let md_handoff = match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
+                assert!(
+                    ready,
+                    "Verify MUST pass for doc-A rev 3 despite doc-B rev 8"
+                );
+                state["handoffToken"].as_str().unwrap().to_string()
+            }
+            other => panic!("unexpected multidoc verify: {other:?}"),
+        };
+
+        // Now simulate a user-domain save (`user:owner-1`, e.g. kernel-browser or CallUserAppView)
+        // committing "doc-A" rev 4 while racing with CommitStop for Room A sharing `inst-multi-doc`!
+        let rt_user_save = router.runtime_state_for_tests().clone();
+        let user_save_guard = rt_user_save
+            .enter_app_view_cutover_call()
+            .expect("call gate must admit in-flight user-domain save before CommitStop");
+        let user_save_task = tokio::spawn(async move {
+            for _ in 0..100 {
+                if rt_user_save.enter_app_view_cutover_call().is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                rt_user_save.enter_app_view_cutover_call().is_none(),
+                "CommitStop MUST fence new user-domain calls while draining"
+            );
+            let bseq_a4 = rt_user_save.next_app_cutover_backend_commit_seq();
+            rt_user_save.record_app_cutover_backend_commit_watermark(
+                "user:owner-1",
+                "inst-multi-doc",
+                "user-view-a",
+                "save_document",
+                &json!({ "documentId": "doc-A" }),
+                &json!({ "savedRevision": "4" }),
+                bseq_a4,
+            );
+            drop(user_save_guard);
+        });
+
+        let (cmd, req) = dispatch_host(
+            "scope-commit-stop-user-save-race",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::CommitStop,
+                operation_id: Some("op-multi-doc".into()),
+                handoff_token: Some(md_handoff),
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready,
+                blockers,
+                state,
+            } => {
+                assert!(
+                    !ready,
+                    "CommitStop MUST drain user-domain doc-A rev 4 save and reject Room A rev 3"
+                );
+                assert_eq!(state["committed"], json!(false));
+                let sup = blockers
+                    .iter()
+                    .find(|b| b["kind"] == json!("saved_resolution_superseded"))
+                    .expect("expected saved_resolution_superseded blocker for user-domain save");
+                assert_eq!(sup["currentSavedRevision"], json!("4"));
+            }
+            other => panic!("unexpected user-domain race commit_stop response: {other:?}"),
+        }
+        user_save_task.await.unwrap();
 
         let _ = worker_a.stop.send(());
         let _ = worker_b.stop.send(());

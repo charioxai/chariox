@@ -374,6 +374,25 @@ impl KernelRuntimeState {
         let Some((binding, _)) = self.app_control().user_views().get(&owner, &view.view_id) else {
             return;
         };
+        let Some(_cutover_call_guard) = self.enter_app_view_cutover_call() else {
+            let _ = KernelBrowserAppViewHost {
+                state: &self,
+                owner: &owner,
+                generation: view.browser.map(|b| b.generation),
+            }
+            .command(BrowserAppViewRequest::Respond {
+                target_id: call.target_id,
+                call_id: call.call_id,
+                result: None,
+                error: Some(super::app_view_runtime::view_error(
+                    "APP_CUTOVER_COMMITTING_STOP",
+                    "Cutover shutdown is committing; new App backend calls are fenced",
+                )),
+            })
+            .await;
+            return;
+        };
+        let call_params = call.params.clone();
         let agent = call
             .actor
             .as_ref()
@@ -410,17 +429,41 @@ impl KernelRuntimeState {
             Ok(value) => (Some(value), None),
             Err(error) => (None, Some(error)),
         };
-        let _ = KernelBrowserAppViewHost {
+        let user_scope = format!("user:{owner}");
+        let backend_commit_seq = result
+            .as_ref()
+            .map(|_| self.next_app_cutover_backend_commit_seq());
+        if let (Some(value), Some(commit_seq)) = (result.as_ref(), backend_commit_seq) {
+            self.record_app_cutover_backend_commit_watermark(
+                &user_scope,
+                &binding.installation,
+                &call.target_id,
+                &call.method,
+                &call_params,
+                value,
+                commit_seq,
+            );
+        }
+        if let Ok(Some(response)) = (KernelBrowserAppViewHost {
             state: &self,
             owner: &owner,
             generation: view.browser.map(|b| b.generation),
-        }
+        })
         .command(BrowserAppViewRequest::Respond {
             target_id: call.target_id,
             call_id: call.call_id,
             result,
             error,
         })
-        .await;
+        .await
+        {
+            if let Some(receipt) = response.get("cutoverSaveReceipt").filter(|r| r.is_object()) {
+                self.record_app_cutover_save_receipt_with_commit_seq(
+                    &user_scope,
+                    receipt.clone(),
+                    backend_commit_seq,
+                );
+            }
+        }
     }
 }

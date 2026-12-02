@@ -152,6 +152,15 @@ impl KernelRuntimeState {
                     self.app_control().views().keep_pumping(&request.view_id);
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 }
+                let Some(_cutover_call_guard) = self.enter_app_view_cutover_call() else {
+                    return Ok(LocalDaemonResponse::UserAppViewCallResult {
+                        result: None,
+                        error: Some(super::app_view_runtime::view_error(
+                            "APP_CUTOVER_COMMITTING_STOP",
+                            "Cutover shutdown is committing; new App backend calls are fenced",
+                        )),
+                    });
+                };
                 let result = self
                     .invoke_user_app_view_call(
                         owner,
@@ -164,10 +173,22 @@ impl KernelRuntimeState {
                     )
                     .await;
                 match result {
-                    Ok(result) => Ok(LocalDaemonResponse::UserAppViewCallResult {
-                        result: Some(result),
-                        error: None,
-                    }),
+                    Ok(result) => {
+                        let commit_seq = self.next_app_cutover_backend_commit_seq();
+                        self.record_app_cutover_backend_commit_watermark(
+                            &format!("user:{owner}"),
+                            &binding.installation,
+                            &request.view_id,
+                            &request.method,
+                            &request.input,
+                            &result,
+                            commit_seq,
+                        );
+                        Ok(LocalDaemonResponse::UserAppViewCallResult {
+                            result: Some(result),
+                            error: None,
+                        })
+                    }
                     Err(error) => Ok(LocalDaemonResponse::UserAppViewCallResult {
                         result: None,
                         error: Some(error),

@@ -462,9 +462,30 @@ const BRIDGE_SOURCE = `(() => {
             if (key instanceof ArrayBuffer) return "bin:" + bytesToBase64(new Uint8Array(key));
             throw new Error("unsupported IndexedDB key type: " + Object.prototype.toString.call(key));
           };
+          const isTopLevelEmpty = (val) => {
+            if (val === null || val === undefined || val === "") return true;
+            if (typeof val !== "object") return false;
+            if (typeof Blob !== "undefined" && val instanceof Blob) {
+              const isFile = typeof File !== "undefined" && val instanceof File;
+              return val.size === 0 && !val.type && !isFile;
+            }
+            if (val instanceof Map || val instanceof Set) return val.size === 0;
+            if (Array.isArray(val)) return val.length === 0;
+            if (ArrayBuffer.isView(val) || val instanceof ArrayBuffer) return val.byteLength === 0;
+            const proto = Object.getPrototypeOf(val);
+            if (proto === Object.prototype || proto === null) return Object.keys(val).length === 0;
+            return false;
+          };
           const encodeIdbValue = async (val, seen = new Set()) => {
-            if (val === null || val === undefined || val === "") return null;
-            if (typeof val === "boolean" || typeof val === "number" || typeof val === "string") return val;
+            if (val === undefined) return { __type: "Undefined" };
+            if (val === null) return null;
+            if (typeof val === "boolean" || typeof val === "string") return val;
+            if (typeof val === "number") {
+              if (Number.isNaN(val)) return { __type: "Number", value: "NaN" };
+              if (!Number.isFinite(val)) return { __type: "Number", value: val > 0 ? "Infinity" : "-Infinity" };
+              if (Object.is(val, -0)) return { __type: "Number", value: "-0" };
+              return val;
+            }
             if (typeof val === "bigint") return { __type: "BigInt", value: val.toString() };
             if (typeof val !== "object") {
               throw new Error("unrecoverable IndexedDB value type: " + typeof val);
@@ -475,7 +496,6 @@ const BRIDGE_SOURCE = `(() => {
               if (typeof Blob !== "undefined" && val instanceof Blob) {
                 const bytes = new Uint8Array(await val.arrayBuffer());
                 const isFile = typeof File !== "undefined" && val instanceof File;
-                if (bytes.byteLength === 0 && !val.type && !isFile) return null;
                 return {
                   __type: isFile ? "File" : "Blob",
                   type: val.type || "",
@@ -484,7 +504,6 @@ const BRIDGE_SOURCE = `(() => {
                 };
               }
               if (val instanceof Map) {
-                if (val.size === 0) return null;
                 const entries = [];
                 for (const [mk, mv] of val.entries()) {
                   entries.push([await encodeIdbValue(mk, seen), await encodeIdbValue(mv, seen)]);
@@ -492,7 +511,6 @@ const BRIDGE_SOURCE = `(() => {
                 return { __type: "Map", entries };
               }
               if (val instanceof Set) {
-                if (val.size === 0) return null;
                 const values = [];
                 for (const sv of val.values()) values.push(await encodeIdbValue(sv, seen));
                 return { __type: "Set", values };
@@ -501,18 +519,13 @@ const BRIDGE_SOURCE = `(() => {
               if (val instanceof RegExp) return { __type: "RegExp", source: val.source, flags: val.flags };
               if (ArrayBuffer.isView(val)) {
                 const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
-                return bytes.byteLength > 0
-                  ? { __type: val.constructor?.name || "TypedArray", bytesBase64: bytesToBase64(bytes) }
-                  : null;
+                return { __type: val.constructor?.name || "TypedArray", bytesBase64: bytesToBase64(bytes) };
               }
               if (val instanceof ArrayBuffer) {
                 const bytes = new Uint8Array(val);
-                return bytes.byteLength > 0
-                  ? { __type: "ArrayBuffer", bytesBase64: bytesToBase64(bytes) }
-                  : null;
+                return { __type: "ArrayBuffer", bytesBase64: bytesToBase64(bytes) };
               }
               if (Array.isArray(val)) {
-                if (val.length === 0) return null;
                 const items = [];
                 for (const item of val) items.push(await encodeIdbValue(item, seen));
                 return items;
@@ -520,9 +533,15 @@ const BRIDGE_SOURCE = `(() => {
               const proto = Object.getPrototypeOf(val);
               if (proto === Object.prototype || proto === null) {
                 const keys = Object.keys(val);
-                if (keys.length === 0) return null;
                 const out = {};
-                for (const k of keys) out[k] = await encodeIdbValue(val[k], seen);
+                for (const k of keys) {
+                  Object.defineProperty(out, k, {
+                    value: await encodeIdbValue(val[k], seen),
+                    enumerable: true,
+                    writable: true,
+                    configurable: true,
+                  });
+                }
                 return out;
               }
               throw new Error("unrecoverable structured-clone type: " + Object.prototype.toString.call(val));
@@ -572,8 +591,14 @@ const BRIDGE_SOURCE = `(() => {
             for (const [storeName, pairs] of Object.entries(rawStores)) {
               const records = {};
               for (const [rawKey, rawVal] of pairs) {
+                if (isTopLevelEmpty(rawVal)) continue;
                 const encoded = await encodeIdbValue(rawVal);
-                if (encoded !== null) records[encodeIdbKey(rawKey)] = encoded;
+                Object.defineProperty(records, encodeIdbKey(rawKey), {
+                  value: encoded,
+                  enumerable: true,
+                  writable: true,
+                  configurable: true,
+                });
               }
               if (Object.keys(records).length > 0) dbDump[storeName] = records;
             }

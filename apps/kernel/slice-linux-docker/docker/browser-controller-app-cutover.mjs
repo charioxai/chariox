@@ -532,7 +532,7 @@ function parseAppOriginLabel(origin) {
  * Returns the decoded string if this key is an ObjectStoreDataKey with a string IDBKey,
  * or null for metadata / ExistsEntryKey (indexId=2) / non-string keys.
  */
-export function parseChromiumIdbObjectStoreDataKey(buf) {
+export function parseChromiumIdbRecordKey(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 5) return null;
   // Chromium KeyPrefix header byte: bits 5..7 = db_id_bytes-1, bits 2..4 = os_id_bytes-1, bits 0..1 = idx_id_bytes-1.
   const first = buf[0];
@@ -547,8 +547,8 @@ export function parseChromiumIdbObjectStoreDataKey(buf) {
   for (let i = 0; i < osBytes; i++) osId = (osId << 8n) | BigInt(buf[1 + dbBytes + i]);
   let idxId = 0n;
   for (let i = 0; i < idxBytes; i++) idxId = (idxId << 8n) | BigInt(buf[1 + dbBytes + osBytes + i]);
-  // ObjectStoreDataIndexId === 1 in Chromium; dbId === 0 or osId === 0 are metadata keys.
-  if (dbId === 0n || osId === 0n || idxId !== 1n) return null;
+  // ObjectStoreDataIndexId === 1, BlobEntryIndexId === 3; dbId === 0 or osId === 0 are metadata.
+  if (dbId === 0n || osId === 0n || (idxId !== 1n && idxId !== 3n)) return null;
   const keyType = buf[prefixLen];
   if (keyType === 0x01) {
     let pos = prefixLen + 1;
@@ -562,15 +562,73 @@ export function parseChromiumIdbObjectStoreDataKey(buf) {
           out[i] = (buf[pos + i * 2] << 8) | buf[pos + i * 2 + 1];
         }
         const stringKey = String.fromCharCode(...out);
-        return { dbId, osId, stringKey, keyLabel: stringKey };
+        return { dbId, osId, idxId, stringKey, keyLabel: stringKey };
       }
     }
   }
   if (keyType === 0x03 && prefixLen + 9 === buf.length) {
     // Chromium encodes IDBKeyNumber (0x03) as 8-byte IEEE-754 little-endian double.
-    return { dbId, osId, stringKey: null, keyLabel: `num:${buf.readDoubleLE(prefixLen + 1)}` };
+    return { dbId, osId, idxId, stringKey: null, keyLabel: `num:${buf.readDoubleLE(prefixLen + 1)}` };
   }
-  return { dbId, osId, stringKey: null, keyLabel: `hex:${buf.subarray(prefixLen).toString("hex")}` };
+  return { dbId, osId, idxId, stringKey: null, keyLabel: `hex:${buf.subarray(prefixLen).toString("hex")}` };
+}
+
+export function parseChromiumIdbObjectStoreDataKey(buf) {
+  const parsed = parseChromiumIdbRecordKey(buf);
+  return parsed?.idxId === 1n ? parsed : null;
+}
+
+/**
+ * Decodes Chromium's IndexedDB `BlobEntryKey` (idxId=3) value (`backing_store.cc`):
+ * sequence of IndexedDBExternalObject entries linking a specific (dbId, osId, userKey)
+ * record to its exact blob files and MIME/File metadata on disk.
+ */
+export function decodeChromiumIdbBlobEntryValue(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return [];
+  const entries = [];
+  let pos = 0;
+  const readUtf16BeString = () => {
+    const lenInfo = readVarint(buf, pos);
+    if (!lenInfo) throw new Error("corrupt predecessor IndexedDB BlobEntry string length");
+    pos = lenInfo.next;
+    const byteLen = lenInfo.value * 2;
+    if (pos + byteLen > buf.length) throw new Error("corrupt predecessor IndexedDB BlobEntry truncated string");
+    const out = new Uint16Array(lenInfo.value);
+    for (let i = 0; i < lenInfo.value; i++) {
+      out[i] = (buf[pos + i * 2] << 8) | buf[pos + i * 2 + 1];
+    }
+    pos += byteLen;
+    return String.fromCharCode(...out);
+  };
+  while (pos < buf.length) {
+    const objectType = buf[pos++];
+    if (objectType !== 0 && objectType !== 1) {
+      throw new Error(`unsupported predecessor IndexedDB external object type ${objectType}`);
+    }
+    const blobNumInfo = readVarint(buf, pos);
+    if (!blobNumInfo) throw new Error("corrupt predecessor IndexedDB BlobEntry blob_number");
+    pos = blobNumInfo.next;
+    const mimeType = readUtf16BeString();
+    const sizeInfo = readVarint(buf, pos);
+    if (!sizeInfo) throw new Error("corrupt predecessor IndexedDB BlobEntry size");
+    pos = sizeInfo.next;
+    const entry = {
+      index: entries.length,
+      objectType: objectType === 1 ? "File" : "Blob",
+      blobNumber: blobNumInfo.value,
+      mimeType,
+      size: sizeInfo.value,
+    };
+    if (objectType === 1) {
+      entry.fileName = readUtf16BeString();
+      const lmInfo = readVarint(buf, pos);
+      if (!lmInfo) throw new Error("corrupt predecessor IndexedDB BlobEntry last_modified");
+      pos = lmInfo.next;
+      entry.lastModifiedUs = lmInfo.value;
+    }
+    entries.push(entry);
+  }
+  return entries;
 }
 
 export function decodeChromiumIdbStringKey(buf) {
@@ -683,7 +741,12 @@ export function decodeBlinkSerializedValue(buf) {
       while (pos < v8End && buf[pos] !== 0x7b) {
         const key = readValue();
         const val = readValue();
-        obj[String(key)] = val;
+        Object.defineProperty(obj, String(key), {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
         count += 1;
         skipPadding();
       }
@@ -818,9 +881,15 @@ export async function readProfileDraftsFromDisk(profileDir) {
       if (!live || live.size === 0) continue;
       const decodedRecords = [];
       const customIdbRecords = [];
+      const blobEntriesByRecord = new Map();
       for (const { key, value } of live.values()) {
-        const parsedKey = parseChromiumIdbObjectStoreDataKey(key);
+        const parsedKey = parseChromiumIdbRecordKey(key);
         if (!parsedKey) continue;
+        if (parsedKey.idxId === 3n) {
+          const recordKey = `${parsedKey.dbId}:${parsedKey.osId}:${parsedKey.keyLabel}`;
+          blobEntriesByRecord.set(recordKey, decodeChromiumIdbBlobEntryValue(value));
+          continue;
+        }
         if (parsedKey.stringKey && parsedKey.stringKey.startsWith("chariox.form-draft.v1:")) {
           // Decode Blink/V8 structured-clone payload (fails closed on corrupt bytes).
           const decodedVal = decodeBlinkSerializedValue(value);
@@ -870,8 +939,8 @@ export async function readProfileDraftsFromDisk(profileDir) {
       if (customIdbRecords.length > 0) {
         customIdbRecords.sort((a, b) =>
           a.dbId.localeCompare(b.dbId) || a.storeId.localeCompare(b.storeId) || a.key.localeCompare(b.key));
-        // Also collect any external Chromium IndexedDB blob files (`<origin>_0.indexeddb.blob`)
-        // so cold recovery copies for Blob-backed IndexedDB records carry the actual blob bytes.
+        // Collect external Chromium IndexedDB blob files (`<origin>_0.indexeddb.blob`) AND
+        // bind each record's BlobEntryKey (idxId=3) metadata directly to its exact blob bytes.
         const blobRoot = join(idbRoot, `https_app.${label}.invalid_0.indexeddb.blob`);
         const externalBlobs = {};
         const collectBlobs = async (dirPath, relPrefix = "") => {
@@ -894,6 +963,27 @@ export async function readProfileDraftsFromDisk(profileDir) {
           }
         };
         await collectBlobs(blobRoot);
+        for (const rec of customIdbRecords) {
+          const recordKey = `${rec.dbId}:${rec.storeId}:${rec.key}`;
+          const linkedEntries = blobEntriesByRecord.get(recordKey);
+          if (!linkedEntries || linkedEntries.length === 0) continue;
+          rec.externalObjects = linkedEntries.map((meta) => {
+            const dirHex = ((meta.blobNumber >> 8) & 0xff).toString(16).padStart(2, "0");
+            const fileHex = meta.blobNumber.toString(16);
+            const relPath = `${rec.dbId}/${dirHex}/${fileHex}`;
+            const bytesBase64 = externalBlobs[relPath];
+            if (typeof bytesBase64 !== "string") {
+              throw new Error(
+                `missing predecessor IndexedDB blob file ${relPath} referenced by record ${recordKey}`,
+              );
+            }
+            return {
+              ...meta,
+              blobPath: relPath,
+              bytesBase64,
+            };
+          });
+        }
         const normalized = normalizeDraftRecord({
           dirty: true,
           entityId: `indexeddb:${label}:app-custom`,

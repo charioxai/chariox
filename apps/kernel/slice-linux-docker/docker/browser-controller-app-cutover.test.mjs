@@ -2565,9 +2565,12 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
             const tx = db.transaction("drafts", "readwrite");
             const store = tx.objectStore("drafts");
             store.put({ title: "Unsaved custom IDB draft", rev: 4 }, "doc-1");
-            // Typed key collision test: numeric 1 vs string "1", plus Map and Blob values!
-            store.put(new Map([["sheet", "Q4"], ["dirty", true]]), 1);
-            store.put(new Blob(["blob-draft-bytes"], { type: "text/plain" }), "1");
+            // Finding 2: Nested empty string, null, undefined Map keys + sole own __proto__ property!
+            store.put(new Map([["", "empty-key-val"], [null, "null-key-val"], [undefined, "undef-key-val"]]), 1);
+            store.put(Object.defineProperty({}, "__proto__", { value: "own-proto-draft", enumerable: true }), "proto-only");
+            // Finding 3: Two distinct Blob records (and numeric 1 vs string "1" typed keys)!
+            store.put(new Blob(["alpha-blob-bytes"], { type: "text/plain" }), "1");
+            store.put(new Blob(["beta-blob-bytes"], { type: "application/octet-stream" }), "blob-2");
             tx.oncomplete = () => { db.close(); resolve(); };
             tx.onerror = () => { db.close(); reject(tx.error); };
           };
@@ -2620,18 +2623,52 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   );
   assert.deepEqual(
     liveDrafts?.["num:1"],
-    { __type: "Map", entries: [["sheet", "Q4"], ["dirty", true]] },
-    "live capture MUST preserve nonempty Map under numeric key 1 without colliding with string key '1'",
+    { __type: "Map", entries: [["", "empty-key-val"], [null, "null-key-val"], [{ __type: "Undefined" }, "undef-key-val"]] },
+    "live capture MUST distinguish nested '', null, and undefined Map keys under numeric key 1",
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(liveDrafts?.['str:"proto-only"'] ?? {}, "__proto__"),
+    true,
+    "live capture MUST preserve sole own '__proto__' property instead of dropping it",
+  );
+  assert.equal(
+    Object.getOwnPropertyDescriptor(liveDrafts['str:"proto-only"'], "__proto__")?.value,
+    "own-proto-draft",
+  );
+  // Round-trip live capture through real outgoing navigation recovery persistence to verify JSON survival of __proto__ and Map keys.
+  const rtDir = join(dir, "rec-roundtrip");
+  const { browser: rtBrowser, pageState: rtPs } = fakeCutoverBrowser();
+  const rtTabs = new AppTabs(rtBrowser, { cutover: { recoveryDir: rtDir } });
+  const rtOpen = await rtTabs.open({ origin_label: "custom-idb", installation_id: "inst-custom-idb", assets: [asset("index.html", "<p>v1</p>")] });
+  const rtSession = [...rtTabs.apps.keys()][0];
+  rtPs.set(rtSession, { fenced: false, draft: capturedLive });
+  await rtTabs.reload({ target_id: rtOpen.target_id, assets: [asset("index.html", "<p>v2</p>")] });
+  const persistedRt = [...rtTabs.cutover.outgoingCopies.values()][0];
+  assert.ok(persistedRt?.copyPath, "outgoing navigation MUST persist recovery copy for custom IndexedDB draft");
+  const rtEnvelope = JSON.parse(await readFile(persistedRt.copyPath, "utf8"));
+  const rtPayload = JSON.parse(Buffer.from(rtEnvelope.payloadBase64, "base64").toString("utf8"));
+  assert.equal(
+    Object.getOwnPropertyDescriptor(rtPayload.indexedDB["my-app-drafts"].drafts['str:"proto-only"'], "__proto__")?.value,
+    "own-proto-draft",
+    "outgoing recovery copy JSON MUST preserve own '__proto__' property",
+  );
+  assert.deepEqual(
+    rtPayload.indexedDB["my-app-drafts"].drafts["num:1"],
+    { __type: "Map", entries: [["", "empty-key-val"], [null, "null-key-val"], [{ __type: "Undefined" }, "undef-key-val"]] },
   );
   assert.equal(liveDrafts?.['str:"1"']?.__type, "Blob", "live capture MUST preserve nonempty Blob under string key '1'");
   assert.equal(
     Buffer.from(liveDrafts?.['str:"1"']?.bytesBase64 ?? "", "base64").toString("utf8"),
-    "blob-draft-bytes",
+    "alpha-blob-bytes",
+  );
+  assert.equal(
+    Buffer.from(liveDrafts?.['str:"blob-2"']?.bytesBase64 ?? "", "base64").toString("utf8"),
+    "beta-blob-bytes",
   );
 
   // 2. Closed Tab (cold on-disk profile after Chrome exits): readProfileDraftsFromDisk MUST
-  //    inventory and preserve ALL THREE custom IndexedDB records (string "doc-1", num 1 Map,
-  //    and string "1" Blob) without opening any view or colliding keys!
+  //    inventory and preserve ALL FIVE custom IndexedDB records, keep own "__proto__" non-empty,
+  //    and link EACH of the two Blob records directly to its own exact blob bytes and MIME type!
   await send("Browser.close").catch(() => {});
   ws.close();
   await exited;
@@ -2649,15 +2686,28 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     coldPayload.indexedDB.some((rec) => rec.key === "num:1"),
     `cold custom IndexedDB MUST preserve numeric key 1 (Map): ${JSON.stringify(coldPayload)}`,
   );
-  assert.ok(
-    coldPayload.indexedDB.some((rec) => rec.key === "1"),
-    `cold custom IndexedDB MUST preserve string key '1' (Blob) separately from num:1: ${JSON.stringify(coldPayload)}`,
+  const coldProtoRec = coldPayload.indexedDB.find((rec) => rec.key === "proto-only");
+  assert.ok(coldProtoRec, `cold custom IndexedDB MUST preserve sole own '__proto__' record: ${JSON.stringify(coldPayload)}`);
+  assert.equal(
+    Object.getOwnPropertyDescriptor(coldProtoRec.value, "__proto__")?.value,
+    "own-proto-draft",
+    "cold decoder MUST preserve own '__proto__' value without classifying the record as empty",
   );
-  assert.ok(
-    Object.values(coldPayload.indexedDBBlobs ?? {}).some(
-      (b64) => Buffer.from(b64, "base64").toString("utf8") === "blob-draft-bytes",
-    ),
-    `cold custom IndexedDB MUST preserve external Chromium Blob bytes: ${JSON.stringify(coldPayload)}`,
+  const coldBlob1 = coldPayload.indexedDB.find((rec) => rec.key === "1");
+  const coldBlob2 = coldPayload.indexedDB.find((rec) => rec.key === "blob-2");
+  assert.ok(coldBlob1?.externalObjects?.length === 1, `record '1' MUST carry linked externalObject metadata: ${JSON.stringify(coldBlob1)}`);
+  assert.ok(coldBlob2?.externalObjects?.length === 1, `record 'blob-2' MUST carry linked externalObject metadata: ${JSON.stringify(coldBlob2)}`);
+  assert.equal(coldBlob1.externalObjects[0].mimeType, "text/plain");
+  assert.equal(
+    Buffer.from(coldBlob1.externalObjects[0].bytesBase64, "base64").toString("utf8"),
+    "alpha-blob-bytes",
+    "record '1' MUST link directly to alpha-blob-bytes",
+  );
+  assert.equal(coldBlob2.externalObjects[0].mimeType, "application/octet-stream");
+  assert.equal(
+    Buffer.from(coldBlob2.externalObjects[0].bytesBase64, "base64").toString("utf8"),
+    "beta-blob-bytes",
+    "record 'blob-2' MUST link directly to beta-blob-bytes",
   );
 
   // 3. Review 6156137868 Finding 2: Mixed outgoing copy containing BOTH a LocalStorage workbook

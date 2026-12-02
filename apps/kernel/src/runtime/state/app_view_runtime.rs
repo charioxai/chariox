@@ -627,6 +627,7 @@ impl KernelRuntimeState {
             return;
         };
         let views = self.app_control().views().clone();
+        let call_params = call.params.clone();
         let unbound = || view_error("APP_VIEW_UNBOUND", "This view is not bound to an App");
         let outcome = match views.binding_state(&session_id, &call.target_id) {
             // Bound to the new generation, but still showing the old page.
@@ -701,6 +702,7 @@ impl KernelRuntimeState {
                 &call.installation_id,
                 &call.target_id,
                 &call.method,
+                &call_params,
                 value,
                 commit_seq,
             );
