@@ -354,7 +354,9 @@ that SIGKILL as a clean stop). A hot reload keeps the PID and the cgroup; the ne
 the previous program's runs by their paths and owns them. A kernel without a cgroup of its own
 refuses provider launches with the fix in the message. macOS has no cgroups: each run leads a
 session and process group of its own, and the stop and the deadline kill each run's group from
-the list built at spawn; a descendant that calls `setsid` or `setpgid` itself escapes them.
+the list built at spawn (or, after a hot reload, from the leader the next program inherits), and
+the other groups of its session (a terminal's jobs); a descendant that calls `setsid` itself
+escapes them.
 
 ### 3.4 Relay Server
 
