@@ -185,6 +185,8 @@ fn a_job_runs_chariox_by_name_where_its_namespace_masks_the_install() {
         environment,
         kernel.workspace.clone(),
         None,
+        "room-1",
+        None,
     );
     match previous {
         Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),

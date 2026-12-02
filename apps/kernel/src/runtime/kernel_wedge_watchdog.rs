@@ -44,6 +44,9 @@ pub(crate) enum Verdict {
 /// What held the kernel: the app lock's holder or a registered operation still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Holder {
+    /// The app-lock hold when the app lock's holder held the kernel: recovery acts only while
+    /// that hold stands. An open operation has none.
+    pub(crate) hold: Option<u64>,
     pub(crate) operation: String,
     pub(crate) thread: String,
     pub(crate) held: Duration,
@@ -69,6 +72,7 @@ pub(crate) fn judge(
     let app_lock = app_lock
         .filter(|holder| holder.held > token_lifetime)
         .map(|holder| Holder {
+            hold: Some(holder.id),
             operation: holder.operation.to_owned(),
             thread: holder.thread,
             held: holder.held,
@@ -77,6 +81,7 @@ pub(crate) fn judge(
         .into_iter()
         .filter(|operation| operation.open > token_lifetime.max(operation.own_limit))
         .map(|operation| Holder {
+            hold: None,
             operation: format!(
                 "{} {} at {}",
                 operation.component, operation.operation, operation.call_site
@@ -259,7 +264,7 @@ fn watch(
                 };
                 let record =
                     RestartRecord::new(config.private_runtime_state_root(), attempt_id(), &reason);
-                let reload = |supervisor: &str| try_hot_reload(supervisor, holder.id);
+                let reload = |supervisor: &str| try_hot_reload(supervisor, holder.hold);
                 let exit = |supervisor: &str| {
                     crate::logging::error_with_fields(
                         "kernel.wedge_watchdog",
@@ -267,8 +272,13 @@ fn watch(
                         serde_json::json!({ "restart_supervisor": supervisor }),
                     );
                     // The check and the exit are one step: the hold cannot end in between.
-                    crate::runtime::app_lock::while_held(holder.id, || std::process::exit(1))
-                        .is_some()
+                    match holder.hold {
+                        Some(hold) => {
+                            crate::runtime::app_lock::while_held(hold, || std::process::exit(1))
+                                .is_some()
+                        }
+                        None => std::process::exit(1),
+                    }
                 };
                 match supervised_recovery(supervision, &record, reload, exit) {
                     WedgeEnd::HoldEnded => crate::logging::warn_with_fields(
@@ -376,9 +386,9 @@ fn supervised_recovery(
     end
 }
 
-/// One try of the product's hot reload for app-lock `hold`; returns when it did not replace the
-/// kernel.
-fn try_hot_reload(supervisor: &str, hold: u64) -> ReloadEnd {
+/// One try of the product's hot reload, for app-lock `hold` when the app lock held the kernel;
+/// returns when it did not replace the kernel.
+fn try_hot_reload(supervisor: &str, hold: Option<u64>) -> ReloadEnd {
     crate::logging::warn_with_fields(
         "kernel.wedge_watchdog",
         "trying a hot reload of the kernel",

@@ -1664,7 +1664,15 @@ pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
             }
             None => (None, None, None),
         };
-        match prepare(&terminals, &handover_path, requested_deadline, hold, &requester).await {
+        match prepare(
+            &terminals,
+            &handover_path,
+            requested_deadline,
+            hold,
+            &requester,
+        )
+        .await
+        {
             Ok(terminals) => {
                 *PREPARED.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Prepared::new(terminals, handover_path));
@@ -1704,16 +1712,16 @@ pub async fn request_restart(requester: String) -> Result<(), String> {
 }
 
 /// `request_restart` for a thread outside the runtime (the kernel's own watchdog): the same
-/// request and wait, to end app-lock `hold`, so it commits only while that hold still stands. It
-/// cannot use the runtime's timer, which may be what stopped advancing.
+/// request and wait, to end app-lock `hold` when one held the kernel, so it commits only while
+/// that hold still stands. It cannot use the runtime's timer, which may be what stopped advancing.
 pub(crate) fn request_restart_from_thread(
-    hold: u64,
+    hold: Option<u64>,
     requester: String,
 ) -> Result<(), ReloadRefusal> {
     let Some(requests) = RESTART_REQUESTS.get() else {
         return Err("hot reload is unavailable on this kernel".into());
     };
-    let mut reply = enqueue_restart(requests, Some(hold), requester)?;
+    let mut reply = enqueue_restart(requests, hold, requester)?;
     let deadline = Instant::now() + request_wait();
     loop {
         match reply.try_recv() {
@@ -2245,7 +2253,15 @@ mod tests {
         drop(admit_abort_into(&gate, &late, &committed));
         assert_eq!(late.load(Ordering::SeqCst), 1);
         assert_eq!(
-            commit_safe_point_into(&gate, &late, &committed, &no_holds, &nothing_busy, None, None),
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &no_holds,
+                &nothing_busy,
+                None,
+                None
+            ),
             SafePointCommit::Spoiled(Vec::new())
         );
         assert!(
@@ -2256,7 +2272,15 @@ mod tests {
         // The next attempt, with no late abort and nothing busy, commits and stays closed.
         *gate.write().unwrap() = true;
         assert_eq!(
-            commit_safe_point_into(&gate, &late, &committed, &no_holds, &nothing_busy, None, None),
+            commit_safe_point_into(
+                &gate,
+                &late,
+                &committed,
+                &no_holds,
+                &nothing_busy,
+                None,
+                None
+            ),
             SafePointCommit::Committed
         );
         assert!(*gate.read().unwrap());
@@ -2328,7 +2352,10 @@ mod tests {
         );
         assert!(!*gate.read().unwrap(), "admission is open again");
         assert!(!committed.load(Ordering::SeqCst), "nothing committed");
-        assert!(lock(&holds).is_empty(), "the reopen hands back what it held");
+        assert!(
+            lock(&holds).is_empty(),
+            "the reopen hands back what it held"
+        );
     }
 
     #[test]

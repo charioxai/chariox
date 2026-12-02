@@ -232,19 +232,6 @@ impl ProviderRunRuntimeRegistry {
         processes
     }
 
-    /// A turn handed over to the next kernel program leaves this program's ownership: the run's
-    /// retirement as the kernel stops must not end the process the next program adopts.
-    pub(super) fn release_handed_over_claude(&self, run_id: &str) {
-        self.claude_owned_processes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(run_id);
-        self.claude_processes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(run_id);
-    }
-
     fn retire_claude_runtime(&self, run_id: &str) {
         let process = self
             .claude_owned_processes
