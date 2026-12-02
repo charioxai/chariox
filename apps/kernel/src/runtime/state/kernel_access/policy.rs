@@ -320,6 +320,16 @@ impl KernelRuntimeState {
         self.card_person_only(&answer.session_id, &answer.interaction_id)
     }
 
+    /// Whether an owner's agent driving a Room through reach must leave `answer` to the person:
+    /// a card the person keeps, or a machine rental the owner was asked about. A rental is a
+    /// payment the owner decides each time; this path has none of the requester checks of
+    /// `agent answer --room` (`refuse_self_approval`).
+    pub(crate) fn reach_answer_person_only(&self, answer: &RespondToInteractionRequest) -> bool {
+        crate::runtime::state::machine_acquisition::is_machine_acquisition_decision(
+            &answer.interaction_id,
+        ) || self.interaction_person_only(answer)
+    }
+
     /// Whether `request` answers a card only the person answers: a Room's card, or one outside
     /// any Room by the same rule.
     pub(crate) fn answers_a_person_only_card(&self, request: &LocalDaemonRequest) -> bool {

@@ -138,3 +138,90 @@ async fn an_owners_agent_raises_no_access_grant_or_sudo_extension_card() {
         .await;
     assert!(listed.is_ok(), "{listed:?}");
 }
+
+// machine_acquisition, asked because offload_without_asking is off: a rental is a payment, so
+// the owner's agent cannot approve it through its kernel request tool, even its own request.
+// The card stays open for the owner, whose approval lets the rental go ahead.
+#[tokio::test]
+async fn an_owners_agent_cannot_approve_a_machine_rental_card() {
+    use crate::local::{
+        ControlPlaneRequest, JobMachineOffer, JobMachineRate, JobNeeds, KernelConnectionClass,
+        LocalDaemonRequest, MachineAllocationCapability,
+    };
+    let f = fixture();
+    let room = f.request.session_id.clone();
+    let request = ControlPlaneRequest::AcquireJob {
+        capability_revision: "v1".into(),
+        request_id: "rental".into(),
+        job_ref: "job".into(),
+        needs: JobNeeds::default(),
+        timeout_s: 60,
+    };
+    let mut command = crate::runtime::command::KernelCommand::from_local_request(
+        "acquire-job",
+        None,
+        None,
+        &LocalDaemonRequest::ControlPlane(request.clone()),
+    );
+    command.agent_id = f.request.target_agent_id.clone();
+    command.session_id = Some(room.clone());
+    command.caller.connection_class = Some(KernelConnectionClass::KernelAgent);
+    let capability = MachineAllocationCapability {
+        account_machines: None,
+        account_spend: None,
+        revision: "v1".into(),
+        actions: vec!["acquire_job".into()],
+        offer: None,
+        offers: vec![],
+        job_default_class_id: Some("build".into()),
+        job_offers: vec![JobMachineOffer {
+            class_id: "build".into(),
+            vcpu: 4,
+            usable_memory_mib: 7000,
+            disk_gib: 40,
+            rate_per_minute: JobMachineRate {
+                amount_micros: 600,
+                currency: "USD".into(),
+            },
+        }],
+    };
+    let state = f.state.clone();
+    let rental = tokio::spawn(async move {
+        state
+            .approve_machine_acquisition(&command, &request, Some(&capability))
+            .await
+    });
+    let card = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(card) = open_cards(&f).await.pop() {
+                break card;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the rental raised no card");
+    let answered = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            REQUEST,
+            serde_json::json!({"request": {"RespondToInteraction": {
+                "session_id": room, "interaction_id": card, "choice_id": "approve"}}}),
+        )
+        .await;
+    assert!(
+        format!("{answered:?}").contains("agents cannot answer approvals"),
+        "the owner's agent approved a machine rental: {answered:?}"
+    );
+    assert_eq!(open_cards(&f).await, [card.clone()]);
+    assert!(!rental.is_finished(), "the rental went ahead unapproved");
+    f.state
+        .resolve_terminal_runtime_interaction(&room, &card, "approve", None, Some("local"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rental.await.unwrap(),
+        Ok(crate::runtime::state::machine_acquisition::Approval::Owner)
+    ));
+}
