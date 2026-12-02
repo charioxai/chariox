@@ -64,6 +64,10 @@ impl Placed {
         *self.asked_at.lock().expect("placed launch poisoned")
     }
 
+    fn answered_at(&self) -> Option<std::time::Instant> {
+        *self.answered_at.lock().expect("placed launch poisoned")
+    }
+
     /// Asks that kernel how it holds the launch, for a list that began at `listed_at`, one list at
     /// a time. A list that waited for another list's ask uses its answer when it came after this
     /// list began, and a start confirmed meanwhile is not asked again.
@@ -74,7 +78,7 @@ impl Placed {
         let Ok(_asking) = tokio::time::timeout_at(deadline, self.asking.lock()).await else {
             return;
         };
-        let answered_at = *self.answered_at.lock().expect("placed launch poisoned");
+        let answered_at = self.answered_at();
         if self
             .started_there
             .load(std::sync::atomic::Ordering::Acquire)

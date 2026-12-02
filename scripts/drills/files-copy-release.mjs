@@ -14,6 +14,7 @@ import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { getSessionHistoryOutlineRequest } from "../../packages/kernel-client/dist/ipc-recall-requests.js"
+import { enrollStandInKernel } from "./local-owner-cloud.test-support.mjs"
 import { createDrill, until } from "./orchestration-acceptance-support.mjs"
 
 const WebSocket = createRequire(new URL("../../packages/kernel-client/package.json", import.meta.url))("ws")
@@ -60,18 +61,11 @@ async function turnCalls(marker) {
 // each peer request the relay delivers to it.
 async function olderStandIn(machineId) {
   const cloud = JSON.parse(a.env.CHARIOX_CLOUD_RELAY_CONFIG_JSON)
-  const post = async (path, body) => {
-    const response = await fetch(`${cloud.api_url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
-    assert(response.ok, `${path}: ${response.status}`)
-    return response.json()
-  }
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
   const jwk = publicKey.export({ format: "jwk" })
   const publicKeyBase64 = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, "base64url"), Buffer.from(jwk.y, "base64url")]).toString("base64")
   const kernelId = `kernel-${randomBytes(8).toString("hex")}`
-  await post("/auth/kernel/migrate", { kernelId, machineId, publicKeyThumbprint: sha256hex(publicKeyBase64) })
-  await post("/kernels/presence", { kernelId, machineId, status: "ONLINE", metadata: { relay_public_key: publicKeyBase64 } })
-  const { token } = await post("/relay/token", { subject: kernelId, subjectKind: "kernel", publicKeyThumbprint: sha256hex(publicKeyBase64), allowedActions: ["daemon.register", "daemon.heartbeat", "packet.route", "peer.request", "peer.event"] })
+  const token = await enrollStandInKernel(cloud.api_url, { kernelId, machineId, publicKeyBase64, thumbprint: sha256hex(publicKeyBase64), allowedActions: ["daemon.register", "daemon.heartbeat", "packet.route", "peer.request", "peer.event"] })
   const socket = new WebSocket(cloud.relay_url)
   const challenge = await new Promise((resolve, reject) => {
     let offered
