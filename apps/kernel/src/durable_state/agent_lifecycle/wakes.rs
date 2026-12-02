@@ -464,6 +464,31 @@ fn handle_cancel_receipt(tx: &Transaction<'_>, wake: &AgentWake) -> Result<(), D
     Ok(())
 }
 
+/// A cancelled timer takes its fires still queued for the agent with it: none of them starts a
+/// turn after the cancel. Returns the wake as their retirement left it.
+fn retire_queued_fires(tx: &Transaction<'_>, wake: AgentWake) -> Result<AgentWake, DaemonError> {
+    if wake.kind != "timer" {
+        return Ok(wake);
+    }
+    let queued: Vec<i64> = tx
+        .prepare("SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.kind')='timer_fired' AND json_extract(payload,'$.state')='pending'")
+        .and_then(|mut q| {
+            q.query_map(params![wake.room_id, wake.agent_id, wake.id], |r| r.get(0))?
+                .collect()
+        })
+        .map_err(sql)?;
+    if queued.is_empty() {
+        return Ok(wake);
+    }
+    for sequence in queued {
+        let mut e = get_event(tx, &wake.room_id, &wake.agent_id, sequence as u64)?;
+        e.state = "expired".into();
+        save_event(tx, &e)?;
+        record_delivery(tx, &e)?;
+    }
+    load_wake(tx, &wake.id)
+}
+
 fn cancel_settle(tx: &Transaction<'_>, wake: &mut AgentWake, now: u64) -> Result<(), DaemonError> {
     cancel_settle_because(tx, wake, now, None)
 }
@@ -988,7 +1013,22 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     wake.state = "cancelling".into();
                     save_wake(tx, &wake)?;
                 } else {
+                    // Work the ended turn left running is the person's to stop without waking
+                    // the agent: the cancel is on the retained obligation before the source
+                    // settles, so the settlement tells no one.
+                    if task.state == ExecutionState::Done {
+                        if let Some(o) = task
+                            .obligations
+                            .iter_mut()
+                            .find(|o| o.id == id && o.outlives_turn())
+                        {
+                            o.dispatch_state = "cancel_requested".into();
+                            task.revision += 1;
+                            save(tx, &task)?;
+                        }
+                    }
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
+                    wake = retire_queued_fires(tx, wake)?;
                     task = load(tx, &wake.task_id)?;
                 }
                 if let Some(obligation) = task.obligations.iter_mut().find(|o| o.id == id) {
@@ -1087,6 +1127,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
                 }
             }
+            let wake = retire_queued_fires(tx, wake)?;
             Ok(Outcome::Wakes(vec![wake]))
         }
         Operation::CancelOwnerWait {

@@ -166,3 +166,64 @@ async fn a_recurring_fire_queued_during_its_turn_wakes_the_agent_after_the_turn(
         "{armed:?}"
     );
 }
+
+/// Review of #1889: once the person cancels the schedule the turn left, no further turn starts
+/// for it: neither from a fire queued before the cancel nor from the cancellation itself.
+async fn owner_cancel_starts_no_turn(label: &str, queued_tick: bool) {
+    let team = team_with(label, None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_end_turn(&team, now, &[]).await;
+    if queued_tick {
+        store
+            .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
+            .unwrap();
+    }
+    let owner = store
+        .agent_tasks(Some(&team.room), Some(&team.child))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task_id == team.task.task_id)
+        .unwrap()
+        .owner_user_id;
+    store
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake.id.clone(),
+            room: team.room.clone(),
+            owner,
+        })
+        .unwrap();
+    Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        store.agent_wake(&wake.id).unwrap().unwrap().state,
+        "cancelled"
+    );
+    assert!(
+        timer_turns(&team, &wake).is_empty(),
+        "a cancelled schedule starts no turn: {:?}",
+        inbox_summary(&team)
+    );
+    let deliverable: Vec<_> = store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.source_id == wake.id && e.state == "pending")
+        .collect();
+    assert!(
+        deliverable.is_empty(),
+        "nothing of it waits to wake the agent: {deliverable:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_person_cancelling_an_idle_schedule_starts_no_turn() {
+    owner_cancel_starts_no_turn("recurring-cancel-idle", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_person_cancelling_a_schedule_with_a_queued_fire_starts_no_turn() {
+    owner_cancel_starts_no_turn("recurring-cancel-queued", true).await;
+}
