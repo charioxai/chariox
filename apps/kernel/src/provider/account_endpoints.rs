@@ -768,14 +768,14 @@ mod tests {
         })
     }
 
-    /// A provider start handed to the spawn owner before the stop began runs
-    /// once the owner is free again, after the stop's close: what it starts
-    /// is in its run, and the deadline ends it.
+    /// A provider start handed to the spawn owner before the stop began is
+    /// refused when the owner takes it after the stop's close, so it starts
+    /// nothing; the deadline ends what the stalled spawn started.
     #[test]
     fn a_start_queued_on_the_spawn_owner_before_the_stop_never_survives_it() {
         const NAME: &str = "provider::account_endpoints::tests::a_start_queued_on_the_spawn_owner_before_the_stop_never_survives_it";
         let Some(pid_file) = deadline_exit_test::pid_file() else {
-            let (survivors, diagnostic) = deadline_exit_test::run(NAME, 2);
+            let (survivors, diagnostic) = deadline_exit_test::run(NAME, 1);
             assert!(
                 survivors.is_empty(),
                 "{survivors:?} outlived the deadline exit: {diagnostic}"
@@ -794,7 +794,12 @@ mod tests {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 in_own_session(&mut command);
-                spawned(command)
+                ManagedAccountEndpoint::spawn("unused".into(), command, |error| {
+                    DaemonError::LocalTransport {
+                        operation: "account_endpoint_fixture",
+                        message: error.to_string(),
+                    }
+                })
             }
         });
         // Let the start pass the owner's close check and queue behind the stall.
@@ -802,7 +807,13 @@ mod tests {
         crate::process_spawn::close();
         drop(release);
         stalled.join().unwrap();
-        let _endpoint = queued.join().unwrap();
-        deadline_exit_test::exit_at_the_deadline(&pid_file, 2);
+        let refused = queued.join().unwrap().err().map(|error| error.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|message| message.contains("the kernel is stopping")),
+            "a start queued before the stop ran after it: {refused:?}"
+        );
+        deadline_exit_test::exit_at_the_deadline(&pid_file, 1);
     }
 }
