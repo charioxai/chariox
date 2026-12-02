@@ -343,10 +343,16 @@ impl Run {
     /// freeze in time would.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn never_frozen_for_test(&self) {
+        self.freezes_fail_for_test(usize::MAX);
+    }
+
+    /// The run's next `times` freezes do not complete.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn freezes_fail_for_test(&self, times: usize) {
         cgroup::UNFREEZABLE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(self.cgroup.path().to_path_buf());
+            .insert(self.cgroup.path().to_path_buf(), times);
     }
 
     /// Where the run is, for a record a later kernel life reads (`Run::adopt`).
