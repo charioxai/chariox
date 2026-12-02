@@ -273,10 +273,18 @@ pub(super) fn poll_exit(
     if !leader(child.id(), birth)?.exited {
         return Ok(None);
     }
-    let running = crate::runtime::containment::group_members(child.id())?
+    // A member that could not be read is no confirmed exit.
+    let mut running = false;
+    for pid in crate::runtime::containment::group_members(child.id())?
         .into_iter()
         .filter(|pid| *pid != child.id())
-        .any(|pid| crate::runtime::containment::process(pid).is_ok_and(|member| !member.exited));
+    {
+        running |= match crate::runtime::containment::process(pid) {
+            Ok(member) => !member.exited,
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => false,
+            Err(error) => return Err(error),
+        };
+    }
     if running {
         if !signal_session(child.id(), birth, libc::SIGKILL) {
             return Err(io::Error::other("owned descendants could not be settled"));

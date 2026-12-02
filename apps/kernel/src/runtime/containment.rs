@@ -317,20 +317,61 @@ mod macos {
         /// Whether the recorded leader is still this process, running or
         /// unreaped: while it is, its PID, and so its group's and session's
         /// ID, can name no other process. Once it is reaped only verified
-        /// members are signalled, never a group by its ID.
-        fn held(&self) -> bool {
-            process(self.pid)
-                .is_ok_and(|found| found.start == self.start && found.group == self.pid)
+        /// members are signalled, never a group by its ID. False only when a
+        /// read confirms it was reaped or its PID names another process; a
+        /// read that failed is an error.
+        fn held(&self) -> io::Result<bool> {
+            #[cfg(test)]
+            if fails_once(&LEADER_READS_FAIL, self.pid.into()) {
+                return Err(io::Error::from_raw_os_error(libc::EMFILE));
+            }
+            match process(self.pid) {
+                Ok(found) => Ok(found.start == self.start && found.group == self.pid),
+                Err(error) if gone(&error) => Ok(false),
+                Err(error) => Err(error),
+            }
         }
     }
 
     #[derive(Default)]
     struct State {
         leader: Option<Leader>,
+        /// A leader recorded while its first read failed: it is read again
+        /// before any use, and until then nothing of the run counts as over.
+        unread: Option<u32>,
         /// Members of the leader's session, by PID and start, as read while
         /// the leader was held: after its reap only these and what they
         /// started are signalled.
         members: BTreeMap<u32, u64>,
+    }
+
+    impl State {
+        /// The run's leader, reading one whose earlier read failed again: an
+        /// error while it cannot be read, never a run without a leader. Its
+        /// owner holds it unreaped meanwhile (`before_reap` refuses), so the
+        /// read finds the process it spawned.
+        fn leader(&mut self) -> io::Result<Option<Leader>> {
+            if let Some(pid) = self.unread {
+                #[cfg(test)]
+                if RECORD_READ_FAILS.with(|fails| fails.replace(false)) {
+                    return Err(io::Error::from_raw_os_error(libc::EMFILE));
+                }
+                match process(pid) {
+                    Ok(found) => {
+                        self.unread = None;
+                        if found.group == pid {
+                            self.leader = Some(Leader {
+                                pid,
+                                start: found.start,
+                            });
+                        }
+                    }
+                    Err(error) if gone(&error) => self.unread = None,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(self.leader)
+        }
     }
 
     /// A run's process group and session, the macOS side of the run's record
@@ -346,24 +387,22 @@ mod macos {
         /// `leader` was spawned as the leader of a new session; the caller
         /// still holds it unreaped, so this reads the process it started.
         pub(crate) fn record(&self, leader: u32) {
-            let Ok(found) = process(leader) else {
-                return;
-            };
-            if found.group != leader {
-                return;
-            }
             GROUPS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(leader, Arc::downgrade(&self.0));
             let mut state = self.state();
-            let previous = state.leader.replace(Leader {
-                pid: leader,
-                start: found.start,
-            });
+            let previous = state
+                .leader
+                .take()
+                .map(|previous| previous.pid)
+                .or(state.unread);
             state.members.clear();
-            if let Some(previous) = previous.filter(|previous| previous.pid != leader) {
-                forget(previous.pid);
+            state.unread = Some(leader);
+            // A read that fails now is tried again on the run's next use.
+            let _ = state.leader();
+            if let Some(previous) = previous.filter(|previous| *previous != leader) {
+                forget(previous);
             }
         }
 
@@ -372,7 +411,7 @@ mod macos {
         pub(crate) fn recorded(leader: u32, start: u64) -> Self {
             Self(Arc::new(Mutex::new(State {
                 leader: Some(Leader { pid: leader, start }),
-                members: BTreeMap::new(),
+                ..State::default()
             })))
         }
 
@@ -391,13 +430,18 @@ mod macos {
         /// already reaped left its children to launchd: nothing descends from
         /// it any more, and nothing is chosen.
         pub(crate) fn select_tree_of(&self, pid: u32) -> Option<BTreeSet<(u32, u64)>> {
-            let state = self.state();
-            let Some(leader) = state
-                .leader
-                .filter(|leader| leader.pid == pid && leader.held())
-            else {
+            // Held through the choice: the deadline's whole end waits for it.
+            let mut state = self.state();
+            let Some(leader) = state.leader().ok()?.filter(|leader| leader.pid == pid) else {
                 return Some(BTreeSet::new());
             };
+            match leader.held() {
+                Ok(true) => {}
+                Ok(false) => return Some(BTreeSet::new()),
+                // Not read: it may still run and parent members. Nothing is
+                // chosen or signalled, and the next tick chooses again.
+                Err(_) => return None,
+            }
             let mut stopped = BTreeSet::new();
             for _ in 0..STOP_ROUNDS {
                 let Ok(table) = table_since(leader.start) else {
@@ -441,7 +485,10 @@ mod macos {
         /// not be read, so nothing is left unnoted.
         pub(crate) fn before_reap(&self, nothing_asked: bool) -> bool {
             let mut state = self.state();
-            let Some(leader) = state.leader else {
+            let Ok(leader) = state.leader() else {
+                return false;
+            };
+            let Some(leader) = leader else {
                 return true;
             };
             let exited = match process(leader.pid) {
@@ -499,8 +546,10 @@ mod macos {
 
     impl Drop for RunGroup {
         fn drop(&mut self) {
-            if let Some(leader) = self.state().leader.take() {
-                forget(leader.pid);
+            let mut state = self.state();
+            let leader = state.leader.take().map(|leader| leader.pid);
+            if let Some(pid) = leader.or(state.unread.take()) {
+                forget(pid);
             }
         }
     }
@@ -543,6 +592,29 @@ mod macos {
             }
         }
         Ok(table)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Set: the first read of the next leader started on this thread
+        /// fails, as with a descriptor shortage.
+        pub(crate) static RECORD_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Leader PIDs whose next reads fail, as with a descriptor shortage.
+    #[cfg(test)]
+    pub(crate) static LEADER_READS_FAIL: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+
+    #[cfg(test)]
+    fn fails_once(failing: &Mutex<BTreeMap<u64, usize>>, key: u64) -> bool {
+        let mut failing = failing.lock().unwrap_or_else(PoisonError::into_inner);
+        match failing.get_mut(&key).filter(|left| **left > 0) {
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+            None => false,
+        }
     }
 
     /// The `seeds` still in `table` with their start, and every process of
@@ -592,11 +664,17 @@ mod macos {
     /// member and what it started, by verified PID. Whether none was left:
     /// not while the table could not be read.
     fn end_whole(state: &mut State) -> bool {
-        let Some(leader) = state.leader else {
+        let Ok(leader) = state.leader() else {
+            // Its leader not read yet: nothing is known to signal, and the
+            // end is not over.
+            return false;
+        };
+        let Some(leader) = leader else {
             return true;
         };
         let table = table_since(leader.start);
-        if leader.held() {
+        let held = leader.held();
+        if let Ok(true) = held {
             // SAFETY: the held leader's PID names exactly its group.
             unsafe { libc::kill(-(leader.pid as libc::pid_t), libc::SIGKILL) };
             if let Ok(table) = &table {
@@ -626,7 +704,8 @@ mod macos {
             running |= signal_verified(*pid, *start, libc::SIGKILL);
         }
         state.members = left.into_iter().collect();
-        !running
+        // A leader that could not be read may still hold members unnoted.
+        !running && held.is_ok()
     }
 
     /// A stop that finished in time: what a run started and nothing stopped
@@ -653,7 +732,7 @@ mod macos {
     /// agent process watch shares.
     pub(crate) fn held_leader(pid: u32, birth: u64) -> io::Result<Process> {
         let found = process(pid)?;
-        if birth == 0 || !(Leader { pid, start: birth }).held() {
+        if birth == 0 || !(Leader { pid, start: birth }).held()? {
             return Err(io::Error::other("process has no isolated owned group"));
         }
         Ok(found)
@@ -666,8 +745,8 @@ mod tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
-    use super::macos::{process, RunGroup};
-    use crate::runtime::process_resources::Run;
+    use super::macos::{process, RunGroup, LEADER_READS_FAIL, RECORD_READ_FAILS};
+    use crate::runtime::process_resources::{EndPoll, Run};
     use std::io::BufRead;
     use std::process::Stdio;
 
@@ -1009,6 +1088,69 @@ mod macos_tests {
         assert!(
             untouched,
             "a group recorded with another start was signalled"
+        );
+    }
+
+    /// A leader read that fails (short of descriptors) is no confirmed exit:
+    /// the restart chooses nothing and stays pending, with the leader not to
+    /// be reaped, until a read chooses its members and ends them.
+    #[test]
+    fn a_restart_whose_leader_read_fails_stays_pending_until_a_read_chooses_its_members() {
+        let run = Run::new("macos-unread-leader").unwrap();
+        let (mut leader, helper) = spawn_printing(&run, "sleep 301 & echo $!; wait");
+        LEADER_READS_FAIL
+            .lock()
+            .unwrap()
+            .insert(leader.id().into(), 1);
+        let unread = run.end_tree_of(leader.id());
+        let reapable = run.may_reap();
+        let untouched = running(leader.id()) && running(helper);
+        let chosen = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if run.poll_end() == EndPoll::Ended {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let helper_gone = gone_within(helper, std::time::Duration::from_secs(2));
+        leader.wait().unwrap();
+        end_own(helper);
+        assert_eq!(
+            unread,
+            EndPoll::Pending,
+            "a restart whose leader read failed reported the end over"
+        );
+        assert!(
+            !reapable,
+            "the leader may be reaped before its members were chosen"
+        );
+        assert!(untouched, "a restart whose leader read failed signalled");
+        assert!(chosen, "the next read did not end the restart");
+        assert!(helper_gone, "the helper the restart chose outlived it");
+    }
+
+    /// A leader whose first read fails at its start is read again on the
+    /// run's next use: the run is never taken for one without processes.
+    #[test]
+    fn a_leader_whose_first_read_fails_is_still_ended_with_its_run() {
+        let run = Run::new("macos-unrecorded").unwrap();
+        RECORD_READ_FAILS.with(|fails| fails.set(true));
+        let (mut leader, member) = spawn_printing(&run, "sleep 301 & echo $!; wait");
+        let failed = !RECORD_READ_FAILS.with(|fails| fails.get());
+        let ended = run.end();
+        let member_gone = gone_within(member, std::time::Duration::from_secs(2));
+        leader.wait().unwrap();
+        end_own(member);
+        assert!(failed, "the leader's first read did not fail");
+        assert!(ended, "the run's Stop did not end");
+        assert!(
+            member_gone,
+            "a run whose leader's first read failed left its member running"
         );
     }
 }
