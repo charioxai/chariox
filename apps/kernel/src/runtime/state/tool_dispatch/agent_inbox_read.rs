@@ -358,7 +358,7 @@ impl KernelRuntimeState {
         };
         if let Some(through) = args["through"].as_u64() {
             let (mut acknowledged, mut skipped) = (Vec::new(), Vec::new());
-            let mut cursor = 0;
+            let (mut cursor, mut settled) = (0, 0);
             loop {
                 let page = self.owned.durable_state_store.agent_work_inbox(
                     room,
@@ -377,6 +377,10 @@ impl KernelRuntimeState {
                     .into_iter()
                     .map(|event| event.sequence)
                     .collect();
+                settled += page
+                    .iter()
+                    .filter(|event| event.sequence <= through && !ledger::is_open(event))
+                    .count();
                 for event in page
                     .iter()
                     .filter(|event| event.sequence <= through && ledger::is_open(event))
@@ -402,7 +406,12 @@ impl KernelRuntimeState {
                 }
                 cursor = last;
             }
-            return Ok(serde_json::json!({"acknowledged": acknowledged, "skipped": skipped}));
+            let mut result = serde_json::json!({"acknowledged": acknowledged, "skipped": skipped});
+            if acknowledged.is_empty() {
+                result["reason"] =
+                    nothing_acknowledged(through, settled, &skipped, work.is_some()).into();
+            }
+            return Ok(result);
         }
         let seq = args["sequence"]
             .as_u64()
@@ -428,4 +437,30 @@ impl KernelRuntimeState {
         ack(&event)?;
         Ok(serde_json::json!({"acknowledged": seq}))
     }
+}
+
+/// Why an ack through `through` acknowledged nothing, and what to do next.
+fn nothing_acknowledged(
+    through: u64,
+    settled: usize,
+    skipped: &[serde_json::Value],
+    in_sudo_work: bool,
+) -> String {
+    if !skipped.is_empty() {
+        return format!("Every open event at or below {through} was skipped; each skipped entry names why. Handle those, then acknowledge again.");
+    }
+    if settled > 0 {
+        let (events, are) = if settled == 1 {
+            ("event", "is")
+        } else {
+            ("events", "are")
+        };
+        return format!("The {settled} {events} at or below {through} {are} already settled (acknowledged, handled, expired or failed); nothing is left to acknowledge.");
+    }
+    let inbox = if in_sudo_work {
+        "This sudo work's inbox"
+    } else {
+        "This inbox"
+    };
+    format!("{inbox} has no event at or below {through}. Read chariox.events.inbox for the sequences to acknowledge.")
 }
