@@ -90,8 +90,8 @@ pub(super) fn save_document_installation(
             serde_json::to_vec(&json!({"tools":[{
                 "name":"save_document",
                 "description":"Save a document and return a save record ID + savedRevision",
-                "inputSchema":{"type":"object","additionalProperties":false,"required":["documentId"],"properties":{"documentId":{"type":"string"},"content":{"type":"string"}}},
-                "outputSchema":{"type":"object","additionalProperties":false,"required":["id","savedRevision"],"properties":{"id":{"type":"string"},"savedRevision":{"type":"string"}}}
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"documentId":{"type":"string"},"id":{"type":"string"},"content":{"type":"string"}}},
+                "outputSchema":{"type":"object","additionalProperties":false,"required":["id","savedRevision"],"properties":{"id":{"type":"string"},"documentId":{"type":"string"},"savedRevision":{"type":"string"}}}
             }]})).unwrap(),
         ),
     ]);

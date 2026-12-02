@@ -533,6 +533,14 @@ const BRIDGE_SOURCE = `(() => {
               const proto = Object.getPrototypeOf(val);
               if (proto === Object.prototype || proto === null) {
                 const keys = Object.keys(val);
+                if (
+                  Object.prototype.hasOwnProperty.call(val, "__type")
+                  || Object.prototype.hasOwnProperty.call(val, "__proto__")
+                ) {
+                  const entries = [];
+                  for (const k of keys) entries.push([k, await encodeIdbValue(val[k], seen)]);
+                  return { __type: "Object", entries };
+                }
                 const out = {};
                 for (const k of keys) {
                   Object.defineProperty(out, k, {

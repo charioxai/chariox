@@ -632,7 +632,7 @@ pub(crate) fn cutover_barrier_cli_timeout(
         crate::local::AppTabCutoverBarrierAction::Verify
         | crate::local::AppTabCutoverBarrierAction::CommitStop
         | crate::local::AppTabCutoverBarrierAction::Abort
-        | crate::local::AppTabCutoverBarrierAction::Resolve => std::time::Duration::from_secs(45),
+        | crate::local::AppTabCutoverBarrierAction::Resolve => std::time::Duration::from_secs(60),
     }
 }
 

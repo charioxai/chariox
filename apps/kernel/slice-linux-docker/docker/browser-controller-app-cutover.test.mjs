@@ -12,6 +12,7 @@ import { AppTabs } from "./browser-controller-apps.mjs";
 import {
   decodeBlinkSerializedValue,
   decodeChromiumIdbStringKey,
+  decodeStructuredRecoveryValue,
   readProfileDraftsFromDisk,
 } from "./browser-controller-app-cutover.mjs";
 import { resolveColdProfileDir } from "./linux-browser-user.mjs";
@@ -2573,7 +2574,9 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
             store.put({ title: "Unsaved custom IDB draft", rev: 4 }, "doc-1");
             // Finding 3: nested undefined, NaN, and Map with '', null, undefined keys!
             store.put({ cursor: undefined, amount: NaN }, "nested-vals");
+            store.put({ cursor: { __type: "Undefined" }, amount: { __type: "Number", value: "NaN" } }, "plain-nested-tags");
             store.put(new Map([["", "empty-key-val"], [null, "null-key-val"], [undefined, "undef-key-val"]]), "map-rec");
+            store.put({ __type: "Map", entries: [["", "empty-key-val"], [null, "null-key-val"], [undefined, "undef-key-val"]] }, "plain-map-tag");
             store.put(Object.defineProperty({}, "__proto__", { value: "own-proto-draft", enumerable: true }), "proto-only");
             // Finding 2: numeric 1 vs string "num:1" with TWO distinct Blobs in the same store!
             store.put(new Blob(["alpha-num-1-blob"], { type: "text/plain" }), 1);
@@ -2639,18 +2642,33 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     "live capture MUST distinguish nested '', null, and undefined Map keys",
   );
   assert.deepEqual(
+    liveDrafts?.['str:"plain-map-tag"'],
+    {
+      __type: "Object",
+      entries: [
+        ["__type", "Map"],
+        ["entries", [["", "empty-key-val"], [null, "null-key-val"], [{ __type: "Undefined" }, "undef-key-val"]]],
+      ],
+    },
+    "live capture MUST escape plain objects with __type so they never collide with real Map markers",
+  );
+  assert.deepEqual(
     liveDrafts?.['str:"nested-vals"'],
     { cursor: { __type: "Undefined" }, amount: { __type: "Number", value: "NaN" } },
     "live capture MUST preserve nested undefined and NaN losslessly",
   );
-  assert.equal(
-    Object.prototype.hasOwnProperty.call(liveDrafts?.['str:"proto-only"'] ?? {}, "__proto__"),
-    true,
-    "live capture MUST preserve sole own '__proto__' property instead of dropping it",
+  assert.deepEqual(
+    liveDrafts?.['str:"plain-nested-tags"'],
+    {
+      cursor: { __type: "Object", entries: [["__type", "Undefined"]] },
+      amount: { __type: "Object", entries: [["__type", "Number"], ["value", "NaN"]] },
+    },
+    "live capture MUST escape plain objects carrying __type: Undefined/Number so they never collide with real undefined/NaN",
   );
-  assert.equal(
-    Object.getOwnPropertyDescriptor(liveDrafts['str:"proto-only"'], "__proto__")?.value,
-    "own-proto-draft",
+  assert.deepEqual(
+    liveDrafts?.['str:"proto-only"'],
+    { __type: "Object", entries: [["__proto__", "own-proto-draft"]] },
+    "live capture MUST preserve sole own '__proto__' property via injective Object marker",
   );
   // Finding 4: DB and store named "__proto__" plus empty DB name "" MUST survive live capture!
   const protoDb = Object.getOwnPropertyDescriptor(capturedLive.payload?.indexedDB ?? {}, "__proto__")?.value;
@@ -2670,8 +2688,9 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
   assert.ok(persistedRt?.copyPath, "outgoing navigation MUST persist recovery copy for custom IndexedDB draft");
   const rtEnvelope = JSON.parse(await readFile(persistedRt.copyPath, "utf8"));
   const rtPayload = JSON.parse(Buffer.from(rtEnvelope.payloadBase64, "base64").toString("utf8"));
+  const rtDecodedProto = decodeStructuredRecoveryValue(rtPayload.indexedDB["my-app-drafts"].drafts['str:"proto-only"']);
   assert.equal(
-    Object.getOwnPropertyDescriptor(rtPayload.indexedDB["my-app-drafts"].drafts['str:"proto-only"'], "__proto__")?.value,
+    Object.getOwnPropertyDescriptor(rtDecodedProto, "__proto__")?.value,
     "own-proto-draft",
     "outgoing recovery copy JSON MUST preserve own '__proto__' property",
   );
@@ -2720,21 +2739,69 @@ test("Review 6155862687 Finding 1: real Chromium App writing draft to custom Ind
     `cold custom IndexedDB payload mismatch: ${JSON.stringify(coldPayload)}`,
   );
   const coldNested = coldPayload.indexedDB.find((rec) => rec.key === 'str:"nested-vals"');
+  const coldPlainNested = coldPayload.indexedDB.find((rec) => rec.key === 'str:"plain-nested-tags"');
   assert.deepEqual(
     coldNested?.value,
     { cursor: { __type: "Undefined" }, amount: { __type: "Number", value: "NaN" } },
     `cold recovery MUST preserve nested undefined and NaN losslessly: ${JSON.stringify(coldNested)}`,
   );
+  assert.deepEqual(
+    coldPlainNested?.value,
+    {
+      cursor: { __type: "Object", entries: [["__type", "Undefined"]] },
+      amount: { __type: "Object", entries: [["__type", "Number"], ["value", "NaN"]] },
+    },
+    `cold recovery MUST distinguish plain { __type: "Undefined" }/{ __type: "Number" } from real undefined/NaN: ${JSON.stringify(coldPlainNested)}`,
+  );
+  assert.notEqual(
+    JSON.stringify(coldNested.value),
+    JSON.stringify(coldPlainNested.value),
+    "real undefined/NaN and plain objects with matching __type keys MUST NOT collide in recovery JSON",
+  );
+  const decodedColdNested = decodeStructuredRecoveryValue(coldNested.value);
+  const decodedColdPlainNested = decodeStructuredRecoveryValue(coldPlainNested.value);
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedColdNested, "cursor"), true);
+  assert.equal(decodedColdNested.cursor, undefined);
+  assert.equal(Number.isNaN(decodedColdNested.amount), true);
+  assert.deepEqual(decodedColdPlainNested, { cursor: { __type: "Undefined" }, amount: { __type: "Number", value: "NaN" } });
+
   const coldMap = coldPayload.indexedDB.find((rec) => rec.key === 'str:"map-rec"');
+  const coldPlainMapTag = coldPayload.indexedDB.find((rec) => rec.key === 'str:"plain-map-tag"');
   assert.deepEqual(
     coldMap?.value,
     { __type: "Map", entries: [["", "empty-key-val"], [null, "null-key-val"], [{ __type: "Undefined" }, "undef-key-val"]] },
     `cold recovery MUST preserve Map contents with distinct '', null, and undefined keys: ${JSON.stringify(coldMap)}`,
   );
+  assert.deepEqual(
+    coldPlainMapTag?.value,
+    {
+      __type: "Object",
+      entries: [
+        ["__type", "Map"],
+        ["entries", [["", "empty-key-val"], [null, "null-key-val"], [{ __type: "Undefined" }, "undef-key-val"]]],
+      ],
+    },
+    `cold recovery MUST escape plain { __type: "Map", entries } so it never collides with a real Map: ${JSON.stringify(coldPlainMapTag)}`,
+  );
+  assert.notEqual(
+    JSON.stringify(coldMap.value),
+    JSON.stringify(coldPlainMapTag.value),
+    "real Map and plain { __type: 'Map', entries } MUST NOT collide in recovery JSON",
+  );
+  const decodedColdMap = decodeStructuredRecoveryValue(coldMap.value);
+  const decodedColdPlainMap = decodeStructuredRecoveryValue(coldPlainMapTag.value);
+  assert.ok(decodedColdMap instanceof Map, "decoded real Map MUST reconstruct as Map instance");
+  assert.equal(decodedColdMap.get(""), "empty-key-val");
+  assert.equal(decodedColdMap.get(null), "null-key-val");
+  assert.equal(decodedColdMap.get(undefined), "undef-key-val");
+  assert.equal(decodedColdPlainMap instanceof Map, false, "decoded plain { __type: 'Map' } MUST remain a plain object");
+  assert.deepEqual(decodedColdPlainMap, { __type: "Map", entries: [["", "empty-key-val"], [null, "null-key-val"], [undefined, "undef-key-val"]] });
+
   const coldProtoRec = coldPayload.indexedDB.find((rec) => rec.key === 'str:"proto-only"');
   assert.ok(coldProtoRec, `cold custom IndexedDB MUST preserve sole own '__proto__' record: ${JSON.stringify(coldPayload)}`);
+  const decodedColdProto = decodeStructuredRecoveryValue(coldProtoRec.value);
   assert.equal(
-    Object.getOwnPropertyDescriptor(coldProtoRec.value, "__proto__")?.value,
+    Object.getOwnPropertyDescriptor(decodedColdProto, "__proto__")?.value,
     "own-proto-draft",
     "cold decoder MUST preserve own '__proto__' value without classifying the record as empty",
   );

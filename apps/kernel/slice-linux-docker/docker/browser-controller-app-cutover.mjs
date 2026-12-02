@@ -807,6 +807,51 @@ export function decodeBlinkSerializedValue(inputBuf) {
       pos = declared.next;
       return obj;
     }
+    if (tag === 0x41) { // 'A' BeginDenseJSArray
+      const lenInfo = readVarint(buf, pos);
+      if (!lenInfo || lenInfo.next > v8End) {
+        throw new Error("corrupt predecessor IndexedDB value: invalid DenseJSArray length");
+      }
+      pos = lenInfo.next;
+      const arr = new Array(lenInfo.value);
+      for (let i = 0; i < lenInfo.value; i += 1) {
+        skipPadding();
+        if (pos < v8End && buf[pos] === 0x2d) { // '-' kTheHole
+          pos += 1;
+        } else {
+          arr[i] = readValue();
+        }
+      }
+      skipPadding();
+      let extraProps = 0;
+      while (pos < v8End && buf[pos] !== 0x24) { // '$' EndDenseJSArray
+        const key = readValue();
+        const val = readValue();
+        Object.defineProperty(arr, String(key), {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        extraProps += 1;
+        skipPadding();
+      }
+      if (pos >= v8End || buf[pos] !== 0x24) {
+        throw new Error("corrupt predecessor IndexedDB value: unterminated DenseJSArray");
+      }
+      pos += 1; // '$'
+      const propCount = readVarint(buf, pos);
+      if (!propCount || propCount.next > v8End || propCount.value !== extraProps) {
+        throw new Error("corrupt predecessor IndexedDB value: DenseJSArray property count mismatch");
+      }
+      pos = propCount.next;
+      const declaredLen = readVarint(buf, pos);
+      if (!declaredLen || declaredLen.next > v8End || declaredLen.value !== lenInfo.value) {
+        throw new Error("corrupt predecessor IndexedDB value: DenseJSArray trailing length mismatch");
+      }
+      pos = declaredLen.next;
+      return arr;
+    }
     if (tag === 0x3b) { // ';' BeginJSMap
       const entries = [];
       skipPadding();
@@ -825,7 +870,7 @@ export function decodeBlinkSerializedValue(inputBuf) {
         throw new Error("corrupt predecessor IndexedDB value: JSMap entry count mismatch");
       }
       pos = declared.next;
-      return { __type: "Map", entries };
+      return new Map(entries);
     }
     throw new Error(`corrupt predecessor IndexedDB value: unsupported V8 tag 0x${tag.toString(16)}`);
   };
@@ -841,8 +886,27 @@ function encodeColdIdbValue(val) {
     if (Object.is(val, -0)) return { __type: "Number", value: "-0" };
     return val;
   }
+  if (val instanceof Map) {
+    return {
+      __type: "Map",
+      entries: [...val.entries()].map(([mk, mv]) => [encodeColdIdbValue(mk), encodeColdIdbValue(mv)]),
+    };
+  }
   if (Array.isArray(val)) return val.map(encodeColdIdbValue);
   if (typeof val === "object") {
+    // Injective tagged JSON encoding: any plain object carrying own `__type` or `__proto__`
+    // is escaped under `{ __type: "Object", entries }` so it can NEVER collide with a typed
+    // marker (e.g. a real `Map` vs plain `{ __type: "Map", entries: ... }`, or `undefined` vs
+    // plain `{ __type: "Undefined" }`).
+    if (
+      Object.prototype.hasOwnProperty.call(val, "__type")
+      || Object.prototype.hasOwnProperty.call(val, "__proto__")
+    ) {
+      return {
+        __type: "Object",
+        entries: Object.keys(val).map((k) => [k, encodeColdIdbValue(val[k])]),
+      };
+    }
     const out = {};
     for (const k of Object.keys(val)) {
       Object.defineProperty(out, k, {
@@ -855,6 +919,63 @@ function encodeColdIdbValue(val) {
     return out;
   }
   return val;
+}
+
+/**
+ * Lossless inverse of `encodeColdIdbValue` / live `encodeIdbValue` for typed JSON recovery copies.
+ */
+export function decodeStructuredRecoveryValue(val) {
+  if (val === null || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map(decodeStructuredRecoveryValue);
+  if (Object.prototype.hasOwnProperty.call(val, "__type")) {
+    switch (val.__type) {
+      case "Undefined":
+        return undefined;
+      case "Number":
+        if (val.value === "NaN") return Number.NaN;
+        if (val.value === "Infinity") return Number.POSITIVE_INFINITY;
+        if (val.value === "-Infinity") return Number.NEGATIVE_INFINITY;
+        if (val.value === "-0") return -0;
+        return Number(val.value);
+      case "BigInt":
+        return BigInt(val.value);
+      case "Map":
+        return new Map((val.entries ?? []).map(([k, v]) => [
+          decodeStructuredRecoveryValue(k),
+          decodeStructuredRecoveryValue(v),
+        ]));
+      case "Set":
+        return new Set((val.values ?? []).map(decodeStructuredRecoveryValue));
+      case "Date":
+        return new Date(val.ms);
+      case "RegExp":
+        return new RegExp(val.source, val.flags);
+      case "Object": {
+        const obj = {};
+        for (const [k, v] of val.entries ?? []) {
+          Object.defineProperty(obj, k, {
+            value: decodeStructuredRecoveryValue(v),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        return obj;
+      }
+      default:
+        return val;
+    }
+  }
+  const out = {};
+  for (const k of Object.keys(val)) {
+    Object.defineProperty(out, k, {
+      value: decodeStructuredRecoveryValue(val[k]),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
 }
 
 export async function readProfileDraftsFromDisk(profileDir) {
@@ -1019,7 +1140,9 @@ export async function readProfileDraftsFromDisk(profileDir) {
           });
         } else {
           if (decodedCustom === null || decodedCustom === undefined || decodedCustom === "") continue;
-          if (
+          if (decodedCustom instanceof Map) {
+            if (decodedCustom.size === 0) continue;
+          } else if (
             typeof decodedCustom === "object"
             && !Array.isArray(decodedCustom)
             && Object.keys(decodedCustom).length === 0

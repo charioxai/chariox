@@ -428,6 +428,20 @@ impl KernelRuntimeState {
                 Command::AppView { request: crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Agent { deadline_ms, .. } } => {
                     Duration::from_secs(15).saturating_add(Duration::from_millis(*deadline_ms))
                 }
+                // Coordinated end-to-end cutover budget:
+                // worker stdio RPC (90s Begin / 45s others)
+                // < Room peer hop (105s Begin / 50s others)
+                // < Setup CLI RPC (120s Begin / 60s others)
+                // < kernel lease TTL & Setup subprocess timeout (300s).
+                Command::AppView {
+                    request: crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverBegin { .. },
+                } => Duration::from_secs(105),
+                Command::AppView {
+                    request:
+                        crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverVerify { .. }
+                        | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverAbort { .. }
+                        | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverResolve { .. },
+                } => Duration::from_secs(50),
                 _ => Duration::from_secs(15),
             };
             self.send_room_slice_peer_request(&config, target, request(command), timeout)

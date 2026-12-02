@@ -1177,9 +1177,11 @@ fn extract_explicit_document_key_from_json(parsed: &Value, depth: usize) -> Opti
 
 /// Shared document-key contract matching `browser-controller-app-cutover.mjs`:
 /// Univer workbooks bind to `"slot:workbook"` and per-document Apps bind to `"document:<id>"`.
-/// Always inspects the save target (`params`) before the backend response (`value`), and never
-/// treats a response's generic `id` (e.g. a save record ID like `"save-4"`) as a document key.
-fn extract_document_key_from_call(method: &str, params: &Value, value: &Value) -> Option<String> {
+/// Target identity is derived strictly from the save request (`method`, `params`), matching
+/// `browser-controller-app-cutover.mjs::extractDocumentKeyFromCommittedBytes`, so backend
+/// response metadata (such as `{ id: "save-4", documentId: "copy-B" }`) can never redirect
+/// the watermark away from the saved target document.
+fn extract_document_key_from_call(method: &str, params: &Value, _value: &Value) -> Option<String> {
     if method == "save_workbook"
         || params
             .get("name")
@@ -1189,7 +1191,6 @@ fn extract_document_key_from_call(method: &str, params: &Value, value: &Value) -
         return Some("slot:workbook".into());
     }
     extract_explicit_document_key_from_json(params, 0)
-        .or_else(|| extract_explicit_document_key_from_json(value, 0))
         .or_else(|| non_empty_str(params, "id").map(|id| format!("document:{id}")))
 }
 
@@ -3225,16 +3226,16 @@ mod tests {
                 {
                     let doc_id = params
                         .get("input")
-                        .and_then(|v| v.get("documentId"))
-                        .or_else(|| params.get("documentId"))
+                        .and_then(|v| v.get("documentId").or_else(|| v.get("id")))
+                        .or_else(|| params.get("documentId").or_else(|| params.get("id")))
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let result = if doc_id == "doc-B" {
-                        json!({ "id": "save-8", "savedRevision": "8" })
+                        json!({ "id": "save-8", "documentId": "copy-A-irrelevant", "savedRevision": "8" })
                     } else {
                         hold_entered_w.notify_one();
                         hold_release_w.notified().await;
-                        json!({ "id": "save-4", "savedRevision": "4" })
+                        json!({ "id": "save-4", "documentId": "copy-B", "savedRevision": "4" })
                     };
                     let _ = worker_channel
                         .send(
@@ -3340,10 +3341,11 @@ mod tests {
             other => panic!("unexpected doc-B CallUserAppView response: {other:?}"),
         }
 
-        // Also prove bounded-concurrent multi-host Begin fan-out across Room A + Room B:
-        // both workers delay Begin by 400ms; concurrent fan-out finishes well under 750ms!
-        worker_a.begin_delay_ms.store(400, Ordering::SeqCst);
-        worker_b.begin_delay_ms.store(400, Ordering::SeqCst);
+        // Also prove that a healthy multi-host Begin exceeding the old 15s Room peer fallback
+        // (both Room workers delaying 15.2s) succeeds through the real Room peer route AND fans
+        // out concurrently (< 22s total instead of > 30.4s sequential)!
+        worker_a.begin_delay_ms.store(15_200, Ordering::SeqCst);
+        worker_b.begin_delay_ms.store(15_200, Ordering::SeqCst);
         let begin_started = Instant::now();
         let (cmd, req) = dispatch_host(
             "scope-begin-multidoc",
@@ -3358,7 +3360,7 @@ mod tests {
             LocalDaemonResponse::AppTabCutoverBarrier { ready, .. } => {
                 assert!(
                     ready,
-                    "doc-B rev 8 CallUserAppView watermark MUST NOT invalidate doc-A rev 3"
+                    "healthy >15s Room peer Begin MUST succeed and doc-B rev 8 MUST NOT invalidate doc-A rev 3"
                 );
             }
             other => panic!("unexpected multidoc begin: {other:?}"),
@@ -3367,8 +3369,13 @@ mod tests {
         worker_a.begin_delay_ms.store(0, Ordering::SeqCst);
         worker_b.begin_delay_ms.store(0, Ordering::SeqCst);
         assert!(
-            begin_elapsed < Duration::from_millis(750),
-            "multi-host Begin MUST fan out concurrently across Room hosts (2x400ms took {:?})",
+            begin_elapsed >= Duration::from_secs(15),
+            "test must genuinely exceed 15s Room peer hop (took {:?})",
+            begin_elapsed
+        );
+        assert!(
+            begin_elapsed < Duration::from_secs(22),
+            "multi-host Begin MUST fan out concurrently across Room hosts (2x15.2s took {:?})",
             begin_elapsed
         );
 
@@ -3392,8 +3399,9 @@ mod tests {
             other => panic!("unexpected multidoc verify: {other:?}"),
         };
 
-        // Now dispatch a REAL client-rendered `CallUserAppView` save for `doc-A` whose backend
-        // response returns `{ id: "save-4", savedRevision: "4" }` (a DIFFERENT response ID!)
+        // Now dispatch a REAL client-rendered `CallUserAppView` save using the `id` fallback
+        // (`{ id: "doc-A", content: "v4" }`) whose backend response explicitly returns a
+        // DIFFERENT `documentId` (`{ id: "save-4", documentId: "copy-B", savedRevision: "4" }`)
         // racing in-flight with CommitStop!
         let router_for_call = router.clone();
         let view_id_for_call = md_view_id.clone();
@@ -3401,7 +3409,7 @@ mod tests {
             let req = LocalDaemonRequest::CallUserAppView(crate::local::CallUserAppViewRequest {
                 view_id: view_id_for_call,
                 method: "save_document".into(),
-                input: json!({ "documentId": "doc-A", "content": "v4" }),
+                input: json!({ "id": "doc-A", "content": "v4" }),
             });
             let mut cmd =
                 KernelCommand::from_local_request("call-user-view-save-doc-a", None, None, &req);
