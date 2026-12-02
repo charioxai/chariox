@@ -591,48 +591,7 @@ impl KernelRuntimeState {
                     self.record_agent_delivery_receipt(room, agent, event.sequence, "rejected")?;
                 }
                 Err(e) => {
-                    if let DaemonError::VaultUnlock {
-                        code: "vault_unlock_declined",
-                        retryable: false,
-                        ..
-                    } = &e
-                    {
-                        self.owned.block_vault_refused_inbox_start(
-                            room,
-                            agent,
-                            event.sequence,
-                            &e,
-                        )?;
-                    }
-                    // A start that will be tried again has not failed for whoever waits on it:
-                    // a reply request or a delegate obligation ends only when the attempts are
-                    // spent (or the refusal is final), not at the first refused start.
-                    let mut start_will_be_retried = false;
-                    // Refusals that waiting cannot change are final at once: a deadline that has
-                    // ended, a declined Vault unlock, and a provider account that is not signed
-                    // in. A usage limit is not final: it resets.
-                    if crate::error::is_agent_deadline_refusal(&e)
-                        || matches!(
-                            &e,
-                            DaemonError::VaultUnlock {
-                                code: "vault_unlock_declined",
-                                ..
-                            } | DaemonError::ProviderProfileRefused {
-                                reason: crate::error::ProviderProfileRefusal::Unauthenticated,
-                                ..
-                            }
-                        )
-                    {
-                        let state = ledger::delivery_receipt_state(None, false);
-                        self.record_agent_delivery_receipt(room, agent, event.sequence, state)?;
-                    } else {
-                        start_will_be_retried =
-                            self.record_agent_start_failure(room, agent, event.sequence, &e)?;
-                    }
-                    if !crate::error::is_agent_deadline_refusal(&e) && !start_will_be_retried {
-                        self.owned
-                            .settle_failed_delegate_start(room, agent, &e.to_string())?;
-                    }
+                    self.record_refused_inbox_start(room, agent, event.sequence, &e)?;
                     // The parent is told once that the ended limit refused this work, with the way to
                     // extend it; the refused delivery itself stays retired.
                     if crate::error::is_agent_deadline_refusal(&e) {
@@ -1022,10 +981,59 @@ impl KernelRuntimeState {
             );
         }
     }
+    /// The agent could not start for this delivery. Whoever waits on the agent (a reply request,
+    /// a delegate obligation) is told it failed only when the start has failed for good.
+    pub(super) fn record_refused_inbox_start(
+        &self,
+        room: &str,
+        agent: &str,
+        sequence: u64,
+        e: &DaemonError,
+    ) -> Result<(), DaemonError> {
+        if let DaemonError::VaultUnlock {
+            code: "vault_unlock_declined",
+            retryable: false,
+            ..
+        } = e
+        {
+            self.owned
+                .block_vault_refused_inbox_start(room, agent, sequence, e)?;
+        }
+        // A start that will be tried again has not failed for whoever waits on it:
+        // a reply request or a delegate obligation ends only when the attempts are
+        // spent (or the refusal is final), not at the first refused start.
+        let mut start_will_be_retried = false;
+        // Refusals that waiting cannot change are final at once: a deadline that has
+        // ended, a declined Vault unlock, and a provider account that is not signed
+        // in. A usage limit is not final: it resets.
+        if crate::error::is_agent_deadline_refusal(e)
+            || matches!(
+                e,
+                DaemonError::VaultUnlock {
+                    code: "vault_unlock_declined",
+                    ..
+                } | DaemonError::ProviderProfileRefused {
+                    reason: crate::error::ProviderProfileRefusal::Unauthenticated,
+                    ..
+                }
+            )
+        {
+            let state = ledger::delivery_receipt_state(None, false);
+            self.record_agent_delivery_receipt(room, agent, sequence, state)?;
+        } else {
+            start_will_be_retried = self.record_agent_start_failure(room, agent, sequence, e)?;
+        }
+        if !crate::error::is_agent_deadline_refusal(e) && !start_will_be_retried {
+            self.owned
+                .settle_failed_delegate_start(room, agent, &e.to_string())?;
+        }
+        Ok(())
+    }
     /// The agent could not start for this delivery: it stays pending, says when it tries again,
     /// and the sweep ends it only after the attempts are spent.
-    /// Returns whether the delivery will be tried again: attempts remain, or the start waits on
-    /// the owner. Only a spent budget lets the sweep end it.
+    /// Returns whether whoever waits on the agent keeps waiting: attempts remain, the start waits
+    /// on the owner, or the delivery was a fire its cancelled timer retired (row 619), which
+    /// failed no one. Only a spent budget lets the sweep end it.
     pub(super) fn record_agent_start_failure(
         &self,
         room: &str,
@@ -1057,6 +1065,10 @@ impl KernelRuntimeState {
         else {
             unreachable!()
         };
+        // The agent is still there for the next delivery; it tries the start again then.
+        if event.state == "expired" {
+            return Ok(true);
+        }
         self.owned.record_wake_refused(&event);
         let failure = self
             .owned
@@ -1106,6 +1118,10 @@ impl KernelRuntimeState {
         // uncertain receipt needs a client notice. Sweep surfaces bounded failures.
         if event.state == "pending" {
             self.owned.record_wake_refused(&event);
+            return Ok(());
+        }
+        // A refusal retired a fire whose timer was cancelled: there is no delivery to reconcile.
+        if event.state == "expired" && matches!(state, "rejected" | "recovered") {
             return Ok(());
         }
         self.owned.record_notice_for_agent(
