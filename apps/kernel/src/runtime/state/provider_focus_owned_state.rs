@@ -380,13 +380,16 @@ impl KernelRuntimeOwnedState {
 /// Test hook: ending a projected run (named by id) waits here, after the run is marked ended and
 /// before that end is published, until the test lets it go.
 #[cfg(test)]
-pub(super) static PROJECTED_RUN_END_PAUSE: std::sync::Mutex<
-    Option<(
-        String,
-        std::sync::mpsc::Sender<()>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
-> = std::sync::Mutex::new(None);
+pub(super) static PROJECTED_RUN_END_PAUSE: std::sync::Mutex<Option<ProjectedRunEndPause>> =
+    std::sync::Mutex::new(None);
+
+/// The paused run's id, the sender that reports the pause, and the receiver that releases it.
+#[cfg(test)]
+pub(super) type ProjectedRunEndPause = (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 #[cfg(test)]
 fn pause_projected_run_end(run_id: &str) {

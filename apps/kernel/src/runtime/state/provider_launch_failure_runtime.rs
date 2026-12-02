@@ -371,13 +371,16 @@ impl KernelRuntimeState {
 /// Test hook: the cleanup of a failed run (named by its Room and run) waits here, after it checked
 /// the Room's previous run and before it hands the Room back, until the test lets it go.
 #[cfg(test)]
-pub(super) static HAND_BACK_PAUSE: std::sync::Mutex<
-    Option<(
-        (String, String),
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
-> = std::sync::Mutex::new(None);
+pub(super) static HAND_BACK_PAUSE: std::sync::Mutex<Option<HandBackPause>> =
+    std::sync::Mutex::new(None);
+
+/// The paused (Room, run), the sender that reports the pause, and the receiver that releases it.
+#[cfg(test)]
+pub(super) type HandBackPause = (
+    (String, String),
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 #[cfg(test)]
 async fn pause_before_hand_back(session_id: &str, failed_run: &str) {
