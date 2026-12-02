@@ -2442,7 +2442,8 @@ async fn an_agent_whose_notification_trigger_is_off_is_woken_once_by_the_start_o
 }
 
 // Row 599: once the start's receipt has woken the agent of a run whose trigger was off, that
-// wake is the one for the run's end: switching the trigger back on admits no notification of it.
+// wake is the one for the run's end: switching the trigger back on admits no notification of it,
+// and the notification's inbox row ends handled.
 #[tokio::test]
 async fn a_trigger_switched_back_on_after_the_receipt_woke_the_agent_wakes_it_no_more() {
     for (sweep_first, queued) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -2473,6 +2474,14 @@ async fn a_trigger_switched_back_on_after_the_receipt_woke_the_agent_wakes_it_no
         let receipts = rig.start_receipts(&run.started);
         assert_eq!(receipts.len(), 1, "{case}: {receipts:?}");
         assert_eq!(receipts[0].state, "pending", "{case}");
+        // The occurrence the router put in the inbox while the trigger was off was told by the
+        // receipt: its row ends handled with the delivery, not accepted until it expires.
+        let told = rig.notification_inbox();
+        assert_eq!(told.len(), usize::from(!sweep_first), "{case}: {told:?}");
+        assert!(
+            told.iter().all(|event| event.state == "handled"),
+            "{case}: {told:?}"
+        );
     }
 }
 

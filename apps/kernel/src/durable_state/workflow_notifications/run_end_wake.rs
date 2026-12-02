@@ -61,21 +61,36 @@ pub(crate) fn notification_admitted(
     )
 }
 
+/// The run end a receipt's not yet admitted notification would wake its agent for.
+struct NotifiedRunEnd {
+    room: String,
+    agent: String,
+    run: String,
+    subscription: String,
+}
+
 /// The agent and run end a receipt's not yet admitted notification would wake.
 fn notified_run_end(
     tx: &Transaction<'_>,
     receipt_id: &str,
-) -> rusqlite::Result<Option<(String, String, String)>> {
+) -> rusqlite::Result<Option<NotifiedRunEnd>> {
     tx.query_row(
         "SELECT json_extract(s.notification_json,'$.session_id'),
-                json_extract(s.notification_json,'$.endpoint_id'), o.occurrence_id
+                json_extract(s.notification_json,'$.endpoint_id'), o.occurrence_id, o.automation_id
          FROM app_outbox o JOIN app_automations s
            ON s.automation_id=o.automation_id AND s.source_kind='workflow_completion'
          WHERE o.receipt_id=?1 AND o.source_kind='workflow_completion'
            AND o.state IN ('accepted','retryable') AND o.queued_prompt_id IS NULL
            AND json_extract(s.notification_json,'$.target_kind')='agent'",
         [receipt_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| {
+            Ok(NotifiedRunEnd {
+                room: row.get(0)?,
+                agent: row.get(1)?,
+                run: row.get(2)?,
+                subscription: row.get(3)?,
+            })
+        },
     )
     .optional()
 }
@@ -100,22 +115,30 @@ fn claim(
 }
 
 /// Before the router admits the notification of `receipt_id`: true when it may wake the agent.
-/// When the start's receipt already woke it, the occurrence is delivered without a prompt.
+/// When the start's receipt already woke it, the occurrence is delivered without a prompt, and
+/// its row in the agent's inbox, put there by an earlier try, ends handled: the receipt told it.
 pub(super) fn claim_for_notification(
     tx: &Transaction<'_>,
     receipt_id: &str,
     now: u64,
 ) -> rusqlite::Result<bool> {
-    let Some((room, agent, run)) = notified_run_end(tx, receipt_id)? else {
+    let Some(end) = notified_run_end(tx, receipt_id)? else {
         return Ok(true);
     };
-    if claim(tx, (&room, &agent, &run), NOTIFICATION, now)? == NOTIFICATION {
+    if claim(tx, (&end.room, &end.agent, &end.run), NOTIFICATION, now)? == NOTIFICATION {
         return Ok(true);
     }
     tx.execute(
         "UPDATE app_outbox SET state='delivered' WHERE receipt_id=?1
            AND state IN ('accepted','retryable') AND queued_prompt_id IS NULL",
         [receipt_id],
+    )?;
+    tx.execute(
+        "UPDATE agent_inbox SET payload=json_set(payload,'$.state','handled')
+         WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id=?4
+           AND json_extract(payload,'$.kind')='notification'
+           AND json_extract(payload,'$.state')='accepted'",
+        params![end.room, end.agent, end.subscription, end.run],
     )?;
     Ok(false)
 }
@@ -126,15 +149,15 @@ pub(super) fn release_for_notification(
     tx: &Transaction<'_>,
     receipt_id: &str,
 ) -> rusqlite::Result<()> {
-    let Some((room, agent, run)) = notified_run_end(tx, receipt_id)? else {
+    let Some(end) = notified_run_end(tx, receipt_id)? else {
         return Ok(());
     };
-    if notification_admitted(tx, &room, &agent, &run)? {
+    if notification_admitted(tx, &end.room, &end.agent, &end.run)? {
         return Ok(());
     }
     tx.execute(
         "DELETE FROM agent_run_end_wakes WHERE room_id=?1 AND agent_id=?2 AND run_id=?3 AND wake=?4",
-        params![room, agent, run, NOTIFICATION],
+        params![end.room, end.agent, end.run, NOTIFICATION],
     )?;
     Ok(())
 }
