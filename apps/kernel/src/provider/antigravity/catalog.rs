@@ -20,6 +20,7 @@ use crate::error::DaemonError;
 use crate::provider::{
     OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel, ProviderAuthStatus,
 };
+use crate::runtime::bounded_process::BoundedChildExt as _;
 
 use super::{
     antigravity_acp_profile_args, antigravity_base_process_env, antigravity_provider_env_remove,
@@ -695,7 +696,7 @@ fn wait_for_acp_response(
 fn stop_probe_child(child: &mut Child) {
     let _ = crate::runtime::process_health::terminate_process_tree(child.id());
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.bounded_wait();
 }
 
 #[cfg(test)]

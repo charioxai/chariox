@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::error::DaemonError;
 use crate::provider::output_ready::ProviderEventNotifier;
+use crate::runtime::bounded_process::BoundedChildExt as _;
 
 pub(super) enum AntigravityRuntimeMessage {
     Stdout(Value),
@@ -145,7 +146,7 @@ pub(super) fn stop_child(child: &mut Child) {
         Ok(None) => {
             let _ = crate::runtime::process_health::terminate_process_tree(child.id());
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.bounded_wait();
         }
         Err(_) => {}
     }
