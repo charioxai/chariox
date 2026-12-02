@@ -1,5 +1,6 @@
 //! Persist the next provider profile while leaving the active turn's profile alone.
 
+use super::agent_model_resolution::CatalogWait;
 use super::agent_profile_owned_state::{AgentProfileSelections, ValidatedAgentProfile};
 use super::*;
 use crate::agent::{AgentInstance, PendingAgentProfile};
@@ -64,7 +65,8 @@ impl KernelRuntimeState {
         if original.remote_execution().is_some() {
             return Err(DaemonError::LocalTransport {
                 operation: "defer agent profile update",
-                message: "Use the ordinary profile update for an agent running on a leased kernel."
+                // The worker owns a leased agent's turn: the home cannot hold a change for its end.
+                message: "An agent running on a leased kernel cannot keep a change for its turn end. Run the command again without --at-turn-end to change it now, or once its turn has ended."
                     .to_string(),
             });
         }
@@ -73,7 +75,13 @@ impl KernelRuntimeState {
         };
         let target = validate(selections.clone())?;
         let selections = self
-            .resolve_updated_agent_selection(caller_user_id, original, &target, selections)
+            .resolve_updated_agent_selection(
+                caller_user_id,
+                original,
+                &target,
+                selections,
+                CatalogWait::HeldOnly,
+            )
             .await?;
         let ValidatedAgentProfile {
             provider,

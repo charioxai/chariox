@@ -1316,6 +1316,7 @@ impl KernelRuntimeState {
         selections: super::agent_profile_owned_state::AgentProfileSelections,
         context: SettingsContext,
     ) -> Result<(crate::agent::AgentInstance, SettingsApplies), DaemonError> {
+        let selections = selections.trimmed();
         let original =
             self.owned
                 .ensure_agent_owner(agent_id, caller_user_id, "update agent profile")?;
@@ -1372,8 +1373,14 @@ impl KernelRuntimeState {
                 selections.clone(),
             )?;
             let selections = if original.remote_execution().is_none() {
-                self.resolve_updated_agent_selection(caller_user_id, &original, &target, selections)
-                    .await?
+                self.resolve_updated_agent_selection(
+                    caller_user_id,
+                    &original,
+                    &target,
+                    selections,
+                    super::agent_model_resolution::CatalogWait::Discover,
+                )
+                .await?
             } else {
                 selections
             };

@@ -4,7 +4,9 @@ use crate::local::provider_requests::{
     CatalogLoad, PROVIDER_CATALOG_CACHE_TTL,
 };
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
-use crate::runtime::projection::{DaemonConfigProjectionStore, ProviderCatalogProjectionStore};
+use crate::runtime::projection::{
+    DaemonConfigProjectionStore, FailureKept, ProviderCatalogProjectionStore,
+};
 use std::time::Instant;
 
 pub(crate) async fn execute_provider_catalog_request(
@@ -111,6 +113,53 @@ pub(super) async fn load_catalog(
     }
 }
 
+/// What a caller that must not wait for model discovery can use now.
+pub(super) enum HeldCatalog {
+    /// The list held for the scope, or a stale one where allowed.
+    Held(crate::provider::OpenCodeProviderCatalog),
+    /// No list yet; discovery runs in the background.
+    Loading,
+    /// The last completed discovery failed with this error; another one runs in the background.
+    Failed(String),
+}
+
+/// The catalog for a caller that must not wait for model discovery: the one held for `request`,
+/// or a stale one where `allow_stale`. Otherwise discovery starts in the background and the
+/// answer says whether the last one failed.
+pub(super) fn held_catalog(
+    provider_catalog_projection: &ProviderCatalogProjectionStore,
+    config_projection: &DaemonConfigProjectionStore,
+    account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    request: crate::local::GetProviderCatalogRequest,
+    allow_stale: bool,
+) -> HeldCatalog {
+    let cache_key = provider_catalog_cache_key(owner_user_id, &request);
+    if let Some(catalog) =
+        provider_catalog_projection.get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
+    {
+        return HeldCatalog::Held(catalog);
+    }
+    let stale = provider_catalog_projection
+        .cached_scoped(&cache_key)
+        .filter(|_| allow_stale);
+    let failure = provider_catalog_projection.load_failure(&cache_key);
+    refresh_provider_catalog_in_background(
+        provider_catalog_projection.clone(),
+        config_projection.snapshot(),
+        account_profiles.clone(),
+        owner_user_id.to_string(),
+        request,
+        cache_key,
+        FailureKept::ForAgentDiscovery,
+    );
+    match (stale, failure) {
+        (Some(catalog), _) => HeldCatalog::Held(catalog),
+        (None, Some(error)) => HeldCatalog::Failed(error),
+        (None, None) => HeldCatalog::Loading,
+    }
+}
+
 // Model discovery can take many seconds and must never hold back the account,
 // command and revision sections of a snapshot the client could already render.
 pub(super) async fn read_catalog(
@@ -150,6 +199,7 @@ pub(super) async fn read_catalog(
             owner_user_id.clone(),
             request,
             cache_key,
+            FailureKept::No,
         );
         return Ok(match stale {
             Some(catalog) => {
@@ -186,7 +236,12 @@ pub(super) async fn read_catalog(
     .map_err(|error| DaemonError::LocalTransport {
         operation: "load provider catalog",
         message: error.to_string(),
-    })??;
+    })
+    .and_then(|loaded| loaded);
+    // A waited read answers its own failure to its caller; only background discovery, which
+    // runs for the scopes agents use, keeps a failure for a later deferred change.
+    let catalog = catalog?;
+    provider_catalog_projection.clear_load_failure(&cache_key);
     crate::logging::info_with_fields(
         "daemon.startup",
         "provider catalog loaded",
@@ -255,8 +310,10 @@ fn refresh_provider_catalog_in_background(
     owner_user_id: String,
     request: crate::local::GetProviderCatalogRequest,
     cache_key: String,
+    failure_kept: FailureKept,
 ) {
-    let Some(generation) = provider_catalog_projection.begin_refresh(&cache_key) else {
+    let Some(generation) = provider_catalog_projection.begin_refresh(&cache_key, failure_kept)
+    else {
         return;
     };
     tokio::spawn(async move {
@@ -265,7 +322,7 @@ fn refresh_provider_catalog_in_background(
             .get_scoped(&cache_key, PROVIDER_CATALOG_CACHE_TTL)
             .is_some()
         {
-            provider_catalog_projection.finish_refresh(&cache_key, generation);
+            provider_catalog_projection.finish_refresh(&cache_key, generation, None);
             return;
         }
         let load_started = Instant::now();
@@ -274,6 +331,14 @@ fn refresh_provider_catalog_in_background(
                 load_provider_catalog(config, registry, owner_user_id, request)
             })
             .await;
+        let failure = match &result {
+            Ok(Ok(_)) => {
+                provider_catalog_projection.clear_load_failure(&cache_key);
+                None
+            }
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(error) => Some(error.to_string()),
+        };
         match result {
             Ok(Ok(catalog)) => {
                 crate::logging::info_with_fields(
@@ -315,7 +380,7 @@ fn refresh_provider_catalog_in_background(
                 }),
             ),
         }
-        provider_catalog_projection.finish_refresh(&cache_key, generation);
+        provider_catalog_projection.finish_refresh(&cache_key, generation, failure);
     });
 }
 
@@ -339,6 +404,102 @@ pub(crate) fn provider_catalog_cache_key(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    // Review P2 on #1864: a client's catalog read for a scope whose account profile does not
+    // exist fails in the background; that failure is not kept for the scope.
+    #[tokio::test]
+    async fn a_clients_read_of_an_unknown_scope_keeps_no_failure() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestTempDir::new("catalog-unknown-scope");
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            root.path().join("profiles.json"),
+        )
+        .unwrap();
+        let config = DaemonConfigProjectionStore::new(crate::config::DaemonConfig::for_tests());
+        let projection = ProviderCatalogProjectionStore::default();
+        let owner = "catalog-unknown-scope-owner";
+        let request = crate::local::GetProviderCatalogRequest {
+            provider: Some("claude".into()),
+            account_profiles: BTreeMap::from([("claude".into(), "no-such-profile".into())]),
+            ..Default::default()
+        };
+        let key = provider_catalog_cache_key(owner, &request);
+        let read = read_catalog(&projection, &config, &registry, owner, request, true, true)
+            .await
+            .unwrap();
+        assert!(matches!(read, CatalogRead::Revalidating));
+        // The background discovery is over once its scope can be refreshed again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let generation = loop {
+            if let Some(generation) = projection.begin_refresh(&key, FailureKept::No) {
+                break generation;
+            }
+            assert!(std::time::Instant::now() < deadline, "the discovery ends");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        projection.finish_refresh(&key, generation, None);
+        assert_eq!(projection.load_failure(&key), None);
+    }
+
+    // Review P2 on #1864 (5ecb1c2aaf6): an agent's discovery that joins a refresh a client's read
+    // already started is told how it failed on its next look, instead of loading again.
+    #[tokio::test]
+    async fn an_agent_joining_a_clients_discovery_is_told_its_failure() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestTempDir::new("catalog-joined-failure");
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            root.path().join("profiles.json"),
+        )
+        .unwrap();
+        let config = DaemonConfigProjectionStore::new(crate::config::DaemonConfig::for_tests());
+        let projection = ProviderCatalogProjectionStore::default();
+        let owner = "catalog-joined-failure-owner";
+        let request = crate::local::GetProviderCatalogRequest {
+            provider: Some("claude".into()),
+            account_profiles: BTreeMap::from([("claude".into(), "no-such-profile".into())]),
+            ..Default::default()
+        };
+        let key = provider_catalog_cache_key(owner, &request);
+        // The client's discovery has begun but waits on the scope's load until the agent joined.
+        let load = projection.lock_load(&key).await;
+        let read = read_catalog(
+            &projection,
+            &config,
+            &registry,
+            owner,
+            request.clone(),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(read, CatalogRead::Revalidating));
+        assert!(matches!(
+            held_catalog(
+                &projection,
+                &config,
+                &registry,
+                owner,
+                request.clone(),
+                true
+            ),
+            HeldCatalog::Loading
+        ));
+        drop(load);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let generation = loop {
+            if let Some(generation) = projection.begin_refresh(&key, FailureKept::No) {
+                break generation;
+            }
+            assert!(std::time::Instant::now() < deadline, "the discovery ends");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        projection.finish_refresh(&key, generation, None);
+        assert!(matches!(
+            held_catalog(&projection, &config, &registry, owner, request, true),
+            HeldCatalog::Failed(_)
+        ));
+    }
 
     // MP-08 / MP-10 / MP-11: concurrent fresh clients share one native catalog load.
     #[tokio::test]

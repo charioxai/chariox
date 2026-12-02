@@ -5,6 +5,15 @@ use super::agent_model_choice::{choose_with_service_tier, ModelRefusal, Requeste
 use super::agent_profile_owned_state::{AgentProfileSelections, ValidatedAgentProfile};
 use super::*;
 
+/// Whether a profile update may wait for its account's model list to be discovered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogWait {
+    /// A change that applies now waits for the list like any read of it.
+    Discover,
+    /// A change for the turn end is only a recorded intent: it reads a list the kernel holds.
+    HeldOnly,
+}
+
 impl KernelRuntimeState {
     /// The model, variant, and service tier a new agent runs. Providers without a catalog (the dev
     /// stub) keep what the caller sent. A model or explicit service tier the caller names now
@@ -66,7 +75,13 @@ impl KernelRuntimeState {
             Source::Inherited
         };
         let catalog = match self
-            .read_account_catalog(owner_user_id, provider, family, &profile)
+            .read_account_catalog(
+                owner_user_id,
+                provider,
+                family,
+                &profile,
+                CatalogWait::Discover,
+            )
             .await
         {
             Ok(catalog) => catalog,
@@ -153,6 +168,7 @@ impl KernelRuntimeState {
         original: &crate::agent::AgentInstance,
         target: &ValidatedAgentProfile,
         mut selections: AgentProfileSelections,
+        wait: CatalogWait,
     ) -> Result<AgentProfileSelections, DaemonError> {
         let Some(family) = crate::provider::canonical_provider_family(&target.provider) else {
             return Ok(selections);
@@ -205,12 +221,21 @@ impl KernelRuntimeState {
                 &target.provider,
                 family,
                 &target.account_profile,
+                wait,
             )
             .await
         {
             Ok(catalog) => catalog,
-            // The agent keeps a model it already runs; only its variant waits for a readable catalog.
-            Err(error) if keeps_model && !model_requested && !service_tier_named => {
+            // The agent keeps a model it already runs; only its variant waits for a readable
+            // catalog. A change for the turn end whose variant the catalog picks (the effort is
+            // cleared or not named) reads only a held list, so it is refused until there is one:
+            // otherwise it would settle without the variant a held list gives it.
+            Err(error)
+                if keeps_model
+                    && !model_requested
+                    && !service_tier_named
+                    && (effort_named || wait == CatalogWait::Discover) =>
+            {
                 crate::logging::warn_with_fields(
                     "agent.model",
                     "the model list could not be read; the agent keeps what it has",
@@ -275,23 +300,47 @@ impl KernelRuntimeState {
         provider: &str,
         family: &str,
         profile_id: &str,
+        wait: CatalogWait,
     ) -> Result<crate::provider::OpenCodeProviderCatalog, DaemonError> {
-        let projection = self
-            .with_app_side_effect(|app| app.provider_catalog_projection_store())
-            .await;
         let request = crate::local::GetProviderCatalogRequest {
             provider: Some(provider.to_string()),
             account_profiles: BTreeMap::from([(family.to_string(), profile_id.to_string())]),
             ..Default::default()
         };
+        // OpenCode can replace its bundled list after the native catalog refresh.
+        let allow_stale = family != "opencode";
+        if wait == CatalogWait::HeldOnly {
+            use crate::runtime::provider_catalog_control::{held_catalog, HeldCatalog};
+            return match held_catalog(
+                &self.owned.provider_catalog_projection,
+                &self.owned.config_projection,
+                &self.owned.provider_account_profiles,
+                owner_user_id,
+                request,
+                allow_stale,
+            ) {
+                HeldCatalog::Held(catalog) => Ok(catalog),
+                HeldCatalog::Loading => Err(DaemonError::LocalTransport {
+                    operation: "resolve agent model",
+                    message: format!(
+                        "the model list of {provider} account `{profile_id}` is still loading; run the command again in a moment"
+                    ),
+                }),
+                HeldCatalog::Failed(error) => Err(DaemonError::LocalTransport {
+                    operation: "resolve agent model",
+                    message: format!(
+                        "the model list of {provider} account `{profile_id}` could not be read: {error}. Check the account and retry"
+                    ),
+                }),
+            };
+        }
         crate::runtime::provider_catalog_control::load_catalog(
-            &projection,
+            &self.owned.provider_catalog_projection,
             &self.owned.config_projection,
             &self.owned.provider_account_profiles,
             owner_user_id,
             request,
-            // OpenCode can replace its bundled list after the native catalog refresh.
-            family != "opencode",
+            allow_stale,
         )
         .await
         .map_err(|error| match error {
