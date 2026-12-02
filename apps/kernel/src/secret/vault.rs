@@ -881,6 +881,7 @@ pub(crate) fn claim_chariox_vault_unlock_for_guard(
 /// atomically under the unlock mutex. Nested Vault use within that operation must not close
 /// the Vault before the outer operation ends. `holder` names who took it: only its own uses
 /// may share the open Vault.
+#[cfg(test)]
 pub(crate) fn take_chariox_vault_single_use_unlock(
     path: impl AsRef<Path>,
     holder: &str,

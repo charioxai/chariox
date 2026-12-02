@@ -46,6 +46,7 @@ impl KernelRuntimeState {
         &self.owned.agent_install_watchers
     }
 
+    #[cfg(test)]
     pub(crate) fn agent_install_contexts(&self) -> &AgentInstallContexts {
         &self.owned.agent_install_contexts
     }
@@ -231,6 +232,7 @@ impl KernelRuntimeState {
         Some(binding)
     }
 
+    #[cfg(test)]
     pub(crate) fn record_agent_install_context(
         &self,
         allocation_ref: &str,

@@ -33,6 +33,7 @@ pub(crate) use vault::hold_chariox_vault_unlock_until;
 pub(crate) use vault::lock_chariox_encrypted_vault_if_generation;
 pub(crate) use vault::release_chariox_vault_single_use_claim;
 pub(crate) use vault::remove_installed_transferred_vault;
+#[cfg(test)]
 pub(crate) use vault::take_chariox_vault_single_use_unlock;
 use vault::vault_store_for_config;
 pub(crate) use vault::vault_store_for_config as web_bot_auth_vault_store;

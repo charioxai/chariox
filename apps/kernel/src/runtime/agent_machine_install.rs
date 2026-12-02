@@ -100,6 +100,7 @@ pub(crate) struct InstallAttempts(Mutex<BTreeSet<String>>);
 impl InstallAttempts {
     /// The allocations in `awaiting_context` not yet tried, now marked tried. A machine that left
     /// the state is forgotten, so a machine restarted into it is tried again.
+    #[cfg(test)]
     pub(crate) fn due(&self, machines: &[ControlPlaneMachineRow]) -> Vec<String> {
         let mut tried = self
             .0
