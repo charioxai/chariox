@@ -42,6 +42,7 @@ pub(crate) struct AgentInstallBinding {
 
 /// Starts the transfer a ticket names and reads its asynchronous status, handed over at spawn by
 /// the router which owns the relay state and transfer store.
+#[allow(clippy::type_complexity)]
 #[derive(Clone)]
 pub(crate) struct AgentInstallDriver {
     pub(crate) start: Arc<

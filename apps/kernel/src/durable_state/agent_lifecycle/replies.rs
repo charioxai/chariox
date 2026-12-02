@@ -259,6 +259,7 @@ pub(super) fn reconcile_event(tx: &Transaction<'_>, event: &InboxEvent) -> Resul
         );
     }
     // A task that ended with a turn still running was ended in that turn, its last one.
+    #[allow(clippy::type_complexity)]
     let proof: Option<(String, Option<String>, bool, bool, Option<String>)> = tx.query_row(
         "SELECT l.task_id,t.prompt_id,l.started_by_request,o.success,o.public_answer FROM agent_reply_turns l JOIN agent_source_occurrences o ON o.source_id=l.task_id AND o.room_id=?2 LEFT JOIN agent_tasks t ON t.task_id=l.task_id WHERE l.sequence=?1 AND o.occurrence_id='task-terminal-'||l.task_id",
         params![sql_integer(event.sequence)?,event.room_id],

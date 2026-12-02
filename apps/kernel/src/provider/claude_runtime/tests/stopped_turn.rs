@@ -43,7 +43,7 @@ pub(crate) fn turn_after_a_stopped_one(
 ) {
     let worktree = crate::test_support::TestWorktree::new(label);
     let run = RuntimeProviderRun::new(
-        &format!("provider-run-{label}"),
+        format!("provider-run-{label}"),
         &LaunchProviderRequest::new("room", "claude", "claude", "default", "sonnet"),
         ProviderLaunchResult {
             endpoint_mode: AgentEndpointMode::External,

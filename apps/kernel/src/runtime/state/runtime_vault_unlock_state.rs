@@ -1647,8 +1647,7 @@ mod tests {
             let refusal = tokio::time::timeout(std::time::Duration::from_secs(230), &mut call)
                 .await
                 .expect("the call ends within its tool budget")
-                .err()
-                .expect("an unanswered unlock does not open the Vault");
+                .expect_err("an unanswered unlock does not open the Vault");
             let message = refusal.to_string();
             assert!(
                 message.contains("The Vault is locked")

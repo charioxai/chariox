@@ -317,7 +317,7 @@ fn configure_locked_vault_login(
     )
     .expect("store vault login");
     crate::test_support::authenticate_provider_account(
-        &registry,
+        registry,
         crate::session::DEFAULT_LOCAL_USER_ID,
         "claude",
         &profile.profile_id,

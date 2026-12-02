@@ -159,6 +159,7 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        #[allow(clippy::large_enum_variant)]
         enum StaleClearResult {
             Cleared(crate::agent::AgentInstance),
             ReplacementWaitActive,

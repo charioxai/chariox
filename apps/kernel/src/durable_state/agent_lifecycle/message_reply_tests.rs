@@ -744,6 +744,7 @@ fn delivery_receipt(f: &Fixture, question: &InboxEvent, state: &str) {
 /// before or after that end and never shown, was not read there: it goes back to pending, and a
 /// message that turn sent the asker is not its answer.
 #[test]
+#[allow(clippy::type_complexity)]
 fn an_unread_steered_request_returns_to_pending_when_its_turn_hands_over_or_holds() {
     let ends: [(&str, fn(&Fixture)); 2] =
         [("catalog", prepare_peer_catalog), ("held", end_held_turn)];

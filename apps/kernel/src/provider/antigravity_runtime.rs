@@ -210,7 +210,11 @@ for line in sys.stdin:
         path
     }
 
-    fn mock_run(script: &PathBuf, model: &str, variant: Option<&str>) -> RuntimeProviderRun {
+    fn mock_run(
+        script: &std::path::Path,
+        model: &str,
+        variant: Option<&str>,
+    ) -> RuntimeProviderRun {
         let mut request =
             LaunchProviderRequest::new("session-1", "antigravity", "antigravity", "default", model)
                 .with_working_directory(std::env::temp_dir())

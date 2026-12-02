@@ -17,6 +17,7 @@ pub(super) enum AntigravityRuntimeMessage {
     Stderr(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_antigravity_child(
     provider_run_id: &str,
     program: &str,

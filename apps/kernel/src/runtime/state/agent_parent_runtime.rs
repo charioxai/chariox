@@ -136,7 +136,7 @@ impl KernelRuntimeOwnedState {
             // placement: this request shares that handover, so whichever of them gets the new
             // limits to the worker takes the agent up.
             (Some(task), Some(parent)) if agent.parent_agent_id() == Some(parent) => {
-                task.handing_over().then(|| (task.task_id, task.revision))
+                task.handing_over().then_some((task.task_id, task.revision))
             }
             // A move to another parent hands the owner-stopped agent over, anew if a move
             // elsewhere had begun one: that move no longer takes it up.

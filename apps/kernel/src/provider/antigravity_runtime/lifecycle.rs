@@ -132,10 +132,9 @@ pub(crate) fn submit_antigravity_prompt(
     ensure_antigravity_session_ready(run, state, hidden_context, hidden_hash.as_deref())?;
     sync_antigravity_session_config(run, state)?;
 
-    let inline_hidden_context = if hidden_context.is_empty() {
-        None
-    } else if state.supports_system_prompt_append
-        && state.session_system_prompt_hash.as_deref() == hidden_hash.as_deref()
+    let inline_hidden_context = if hidden_context.is_empty()
+        || (state.supports_system_prompt_append
+            && state.session_system_prompt_hash.as_deref() == hidden_hash.as_deref())
     {
         None
     } else {

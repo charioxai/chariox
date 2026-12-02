@@ -214,7 +214,7 @@ async fn an_owners_agent_cannot_approve_a_machine_rental_card() {
         format!("{answered:?}").contains("agents cannot answer approvals"),
         "the owner's agent approved a machine rental: {answered:?}"
     );
-    assert_eq!(open_cards(&f).await, [card.clone()]);
+    assert_eq!(open_cards(&f).await, std::slice::from_ref(&card));
     assert!(!rental.is_finished(), "the rental went ahead unapproved");
     f.state
         .resolve_terminal_runtime_interaction(&room, &card, "approve", None, Some("local"))

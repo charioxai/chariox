@@ -435,7 +435,7 @@ pub(crate) async fn execute(
                 crate::runtime::provider_account_portability::execute_authorized_preflight(
                     state,
                     config,
-                    &state.provider_account_profile_registry(),
+                    state.provider_account_profile_registry(),
                     command,
                     &crate::local::PreflightProviderAccountPortabilityRequest {
                         provider_accounts: crate::local::ProviderAccountTransferSelection::All,
