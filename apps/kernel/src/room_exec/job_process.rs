@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::net::unix::pipe::Receiver;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::output_end;
 use super::process::{self, Process};
 use super::{
     buffer::PIPE_READ_BYTES, CancelReason, ExecOutcome, ExecStream, Record, RoomExecService,
@@ -233,6 +234,10 @@ struct Supervisor {
     stdout: Option<Receiver>,
     stderr: Option<Receiver>,
     outcome: Option<ChildExit>,
+    /// The group the job's leader led; none for a job that ended before a reload.
+    run_group: Option<u32>,
+    /// Whether the pipes were read to their end after the job's run ended.
+    output_settled: bool,
 }
 
 pub(super) fn start(
@@ -269,6 +274,8 @@ pub(super) fn start(
     };
     let stdin = process.child.stdin.take().expect("piped stdin");
     let writer = process::start_input(stdin, input, cancel.clone());
+    // The leader started a session of its own, so its PID names its group.
+    let run_group = process.child.id();
     let supervisor = Supervisor {
         child: Some(JobChild::Started(process)),
         permit: Some(permit),
@@ -276,6 +283,8 @@ pub(super) fn start(
         stdout: Some(stdout),
         stderr: Some(stderr),
         outcome: None,
+        run_group,
+        output_settled: false,
     };
     tokio::spawn(supervisor.run(service, record, cancel, requests));
 }
@@ -288,6 +297,7 @@ pub(super) fn resume(
     record: Arc<Record>,
     requests: mpsc::Receiver<TransferRequest>,
 ) -> io::Result<()> {
+    let run_group = handover.pid();
     let (child, outcome) = match handover.child {
         ChildState::Running(child) => (Some(JobChild::adopt(child, &record)?), None),
         ChildState::Ended(outcome) => (None, Some(outcome)),
@@ -302,6 +312,8 @@ pub(super) fn resume(
         stdout,
         stderr,
         outcome,
+        run_group,
+        output_settled: false,
     };
     tokio::spawn(supervisor.run(service, record, cancel, requests));
     Ok(())
@@ -329,6 +341,14 @@ impl Supervisor {
         let mut stdout = vec![0u8; PIPE_READ_BYTES];
         let mut stderr = vec![0u8; PIPE_READ_BYTES];
         let outcome = loop {
+            if self.child.is_none() && !self.output_settled {
+                self.output_settled = true;
+                if let Err(error) = self.settle_output(&record).await {
+                    break ExecOutcome::Failed {
+                        message: format!("job output pipe failed: {error}"),
+                    };
+                }
+            }
             if self.child.is_none() && self.stdout.is_none() && self.stderr.is_none() {
                 break self
                     .outcome
@@ -448,6 +468,28 @@ impl Supervisor {
                 _permit: self.permit.take(),
             },
         })
+    }
+
+    /// The job's run has ended: read its pipes to their end without waiting
+    /// for a process outside the run that still holds one (`output_end`).
+    async fn settle_output(&mut self, record: &Record) -> io::Result<()> {
+        let mut ends = Vec::new();
+        for (pipe, stream) in [
+            (&mut self.stdout, ExecStream::Stdout),
+            (&mut self.stderr, ExecStream::Stderr),
+        ] {
+            let Some(receiver) = pipe.as_ref() else {
+                continue;
+            };
+            if let Some(settled) =
+                output_end::settle(receiver, record, stream, self.run_group).await?
+            {
+                *pipe = None;
+                ends.push(settled);
+            }
+        }
+        output_end::report(record, &ends);
+        Ok(())
     }
 
     async fn end_child(&mut self, inspection: Option<io::Error>) {
