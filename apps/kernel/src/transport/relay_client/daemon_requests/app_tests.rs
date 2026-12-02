@@ -1049,6 +1049,7 @@ async fn md3_browser_relay_replay_binds_user_and_rechecks_admission() {
     let request = LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
         command: crate::local::KernelBrowserCommand::Open {
             url: "about:blank".into(),
+            mirror_subscribe: None,
         },
     });
     let command = KernelCommand::from_local_request_with_caller(

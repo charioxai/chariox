@@ -710,4 +710,6 @@ pub use workspace::*;
 /// `GatewayCommandStatus` (`not_run`, `running`, `ran` with the original result, `interrupted`, `expired`).
 /// Local 1016 (additive, row 652): the owner view's `Publish` may carry `browser` (the viewer's delivered frames/s, path and input-to-paint
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1022;
+/// Local 1025: `KernelBrowserCommand::Open` may carry optional `mirror_subscribe` (answering with
+/// `mirror_subscription`), and owner browser tab state carries document-bound `back_url`/`forward_url` hints.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1025;

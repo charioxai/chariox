@@ -1174,6 +1174,7 @@ async fn check_app_tab_restore(
         router,
         KernelBrowserCommand::Open {
             url: "about:blank".into(),
+            mirror_subscribe: None,
         },
     )
     .await;
@@ -1220,6 +1221,7 @@ async fn check_app_tab_restore(
         router,
         KernelBrowserCommand::Open {
             url: "about:blank".into(),
+            mirror_subscribe: None,
         },
     )
     .await;

@@ -70,8 +70,10 @@ export function scriptFontsCss(faces) {
 export class BrowserPageFonts {
   constructor(owner) { this.owner = owner; this.contexts = new Map(); this.byTarget = new Map(); this.serial = 0; }
   async install(connection, sessionId) {
-    await connection.send('Runtime.addBinding', { name: scriptFontsBinding }, sessionId);
-    await connection.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installScriptFontRecorder})(${JSON.stringify(scriptFontsBinding)})`, runImmediately: true }, sessionId);
+    await Promise.all([
+      connection.send('Runtime.addBinding', { name: scriptFontsBinding }, sessionId),
+      connection.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installScriptFontRecorder})(${JSON.stringify(scriptFontsBinding)})`, runImmediately: true }, sessionId),
+    ]);
   }
   observe(message) {
     const { method, params = {}, sessionId } = message ?? {};

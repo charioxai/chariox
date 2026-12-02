@@ -429,9 +429,26 @@ impl KernelRuntimeState {
                 }
                 #[allow(unused_variables)]
                 let stop = matches!(command, KernelBrowserCommand::Stop);
+                let has_open_mirror = matches!(
+                    &command,
+                    KernelBrowserCommand::Open {
+                        mirror_subscribe: Some(_),
+                        ..
+                    }
+                );
                 let mut params = serde_json::to_value(command)
                     .map_err(|_| host_error("MD-2: invalid command".into()))?;
                 params["observed_by"] = serde_json::json!(actor);
+                if has_open_mirror {
+                    if features::mirror_enabled() {
+                        // VAUDIT S3 / AU-03: only the kernel names audience; typed client commands never carry one.
+                        params["mirror_subscribe"]["audience"] = serde_json::json!(
+                            crate::transport::room_shared_display::RoomDisplayAudience::Owner
+                        );
+                    } else if let Some(obj) = params.as_object_mut() {
+                        obj.remove("mirror_subscribe");
+                    }
+                }
                 if let Some(room) = &download_room {
                     params["_download_session"] = serde_json::json!(room);
                 }

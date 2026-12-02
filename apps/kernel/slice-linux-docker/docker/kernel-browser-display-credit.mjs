@@ -112,6 +112,16 @@ async function displayCreditOnce(host, stream, command, signal) {
   const epoch = host.inputEpochs.get(tab.tab_id) ?? 0;
   const compositor=await host.compositorFor(tab,stream);
   const regionRevision=compositor?.regionRevision;
+  const sample=compositor?.sample(),p=stream.producer,sampleW=sample?.width??sample?.raw?.width,sampleH=sample?.height??sample?.raw?.height;
+  const producerCurrent=Boolean(p&&p.source===compositor&&(!p.holdsVideo||p.frames.every(f=>f.document_id===tab.document_id)&&(!p.active||p.activeDocumentId===tab.document_id)));
+  const tabPFrameSafe=Boolean(
+    stream.tabDisplay&&stream.dependencies&&stream.previous&&stream.compositorMasks==='[]'
+    &&!(host.protection?.targets?.length||host.protection?.values?.length)
+    &&stream.acceptsCredit(command.after_sequence)
+    &&producerCurrent
+    &&sample&&sampleW===stream.previous.width&&sampleH===stream.previous.height
+    &&!(sample.raw?.[displayMaskRegions]?.length)
+  );
   if(stream.compositorRegionRevision!==regionRevision){
     // MP-11: no pixels may leave during the metadata fence. Keep only the
     // local canvas bookkeeping until a fresh capture decides whether its
@@ -121,14 +131,25 @@ async function displayCreditOnce(host, stream, command, signal) {
       compositor?.rejected?.('region_revision');
       return {generation:host.generation,frame_sent:false,display_frame:null};
     }
+    // Wait for the new document's first painted sample before deciding whether an unprotected Tab display needs a key.
+    if(stream.tabDisplay&&!sample&&stream.previous&&stream.compositorMasks==='[]'&&!(host.protection?.targets?.length||host.protection?.values?.length))
+      return {generation:host.generation,frame_sent:false,display_frame:null};
     // MP-08/MP-10/MP-11: keep only a COMPLETE exact canvas after a fresh
     // post-fence capture proves the same masks and an exact source base.
     // Unsent old frames still retire; unknown/new geometry takes a key.
     const stable=nativeRegionBaseCurrent(stream,compositor,tab.document_id,host.protection);
-    if(stable){stream.producer.retireUnsent(undefined,'region_stable');stream.refiner?.invalidate();}else stream.invalidate(true,'region_revision');
+    if(stable){stream.producer.retireUnsent(undefined,'region_stable');stream.refiner?.invalidate();}
+    else if(tabPFrameSafe){stream.refiner?.invalidate();if(!p.holdsVideo){p.dropPending();p.lastSerial=-1;p.offer(sample);}}
+    else{
+      // Keep an already-encoded or in-flight post-fence independent keyframe for this exact sample instead of re-encoding it.
+      const ready=compositor?.sample?.(),p=stream.producer,freshKey=Boolean(ready&&p?.source===compositor&&(
+        p.independentFrameReady&&p.frames[0]?.serial===ready.serial&&p.frames[0]?.document_id===tab.document_id||
+        p.active&&p.activeKey&&p.activeSerial===ready.serial&&p.activeDocumentId===tab.document_id&&!p.frames.length
+      ));
+      stream.invalidate(!freshKey,'region_revision');
+    }
     stream.compositorRegionRevision=regionRevision;
   }
-  const sample=compositor?.sample();
   let source;
   // MP-08/MP-10/MP-11: an admitted native source refreshing its masks
   // must not put an exact CDP capture in front of the next input credit.
@@ -140,8 +161,8 @@ async function displayCreditOnce(host, stream, command, signal) {
     // Admit recovery before selecting a native patch or taking an encoded
     // packet. A lost canvas base also reoffers any skipped patchable source.
     // Once retired, empty credits must let the pending recovery key finish.
-    if(stream.previous&&(stream.document_id!==tab.document_id||!stream.acceptsCredit(command.after_sequence)))stream.invalidate(true,stream.document_id!==tab.document_id?'document':'credit_lag');
-    if(!stream.refiner||stream.refinerDocument!==tab.document_id){await stream.refiner?.close();stream.refiner=new NativeRefiner(async binding=>(binding.pixels!==undefined?await displayCreditViewerStill(host,tab,stream,binding):null)??(binding.native?binding.sample:region&&stream.regionSource.exactCapture?await stream.regionSource.exactCapture():await host.displayScreenshot(tab,null,false)),{now:()=>performance.now(),prepareTiles:true,timing:host.timing});stream.refinerDocument=tab.document_id;}
+    if(stream.previous&&(!stream.acceptsCredit(command.after_sequence)||stream.document_id!==tab.document_id&&!tabPFrameSafe))stream.invalidate(true,stream.document_id!==tab.document_id?'document':'credit_lag');
+    if(!stream.refiner||stream.refinerDocument!==tab.document_id){await stream.refiner?.close();stream.refiner=new NativeRefiner(async binding=>(binding.pixels!==undefined?await displayCreditViewerStill(host,tab,stream,binding):null)??(binding.native?binding.sample:region&&stream.regionSource.exactCapture?await stream.regionSource.exactCapture():await host.displayScreenshot(tab,null,false)),{now:()=>performance.now(),prepareTiles:true,...(stream.tabDisplay?{quietNativeMs:1200}:{}),timing:host.timing});stream.refinerDocument=tab.document_id;}
     // Row 341 (A): while a still at the viewer's density is pending, refinement follows the page's pixels, not the source's
     // frame serial: the clip-scale capture itself repaints the page, and a new serial for the
     // same pixels must not restart it.
@@ -219,7 +240,7 @@ async function displayCreditOnce(host, stream, command, signal) {
       if(!await host.displayDocuments.validate(tab)){compositor?.rejected?.('stale_document');return false;}
     }else await assertCurrentDocument(connection, sessionId, tab.target_id, tab.document_id);
     return !compositor?.closed&&compositor?.regionRevision===regionRevision&&(source.motion || ((host.inputEpochs.get(tab.tab_id) ?? 0) === epoch&&((source.refinement_serial===undefined||compositor?.sample()?.serial===source.refinement_serial)&&nativeRevisionCurrent(source,stream.encoder))));
-  },()=>(region?region.isAlive()&&stream.regionWindow.isCurrent():!native||host.displayDocuments.current(tab))&&!compositor?.closed&&compositor?.regionRevision===regionRevision&&host.protection===capturePolicy&&(source.motion||((host.inputEpochs.get(tab.tab_id)??0)===epoch&&((source.refinement_serial===undefined||compositor?.sample()?.serial===source.refinement_serial)&&nativeRevisionCurrent(source,stream.encoder)))));
+  },()=>(region?region.isAlive()&&stream.regionWindow.isCurrent()&&(!region.isSteady||region.isSteady()):!native||host.displayDocuments.current(tab))&&!compositor?.closed&&compositor?.regionRevision===regionRevision&&host.protection===capturePolicy&&(source.motion||((host.inputEpochs.get(tab.tab_id)??0)===epoch&&((source.refinement_serial===undefined||compositor?.sample()?.serial===source.refinement_serial)&&nativeRevisionCurrent(source,stream.encoder)))));
   if(frame)host.timing.event?.('frame_out',{at:source.captured_ms,source_kind:{browser_chrome:1,region:2,browser_auxiliary:3,visible_page:4,browser_window:5}[stream.regionTarget?.kind]??0,width:stream.css_width*stream.device_scale_factor,height:stream.css_height*stream.device_scale_factor,sequence:frame.sequence,kind:frameKinds[frame.kind]??0,input_triggered:source.input_triggered?1:0,input_epoch:epoch,
     damage_ready_ms:source.raw?.damage_ready_ms,input_wake_ms:source.raw?.input_wake_ms,published_ms:source.published_ms,encode_offered_ms:Number.isFinite(source.offeredAt)?performance.timeOrigin+source.offeredAt:undefined,encode_started_ms:source.encode_started_ms,encoded_ms:source.encoded_ms,native_serial:source.raw?.serial,key:frame.key?1:0,get payload_bytes(){return egressBytes(frame,stream.relay_binary)}});
   // Diagnostics (labels only): what forced this key.

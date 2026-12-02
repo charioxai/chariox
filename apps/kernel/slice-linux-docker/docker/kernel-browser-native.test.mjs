@@ -540,5 +540,21 @@ test('MP-08/MP-10 parking a Tab display source pauses its worker readback and un
   source.valid=()=>!source.closed;source.child={stdin:{destroyed:false,write:text=>controls.push(JSON.parse(text))}};
   source.park(true);source.park(true);source.park(false);
   assert.deepEqual(controls,[{pause:true},{pause:false}]);
+  assert.equal(source.lastPublishedSample,null,'parking clears stale fingerprint from prior previews');
  });
+});
+test('MP-08/MP-10 paintHold does not publish unchanged pre-paint frames after 20 ms',async()=>{
+ const {LinuxCapture}=await import('./kernel-browser-native.mjs');const {NativeRegionProtection}=await import('./kernel-browser-region-protection.mjs');
+ const connection={send:async method=>assert.fail('unexpected '+method)};
+ const source=new LinuxCapture({connection,sessionId:'s',tab:{target_id:'t',tab_id:'tab',document_id:'d1'},policy:{},allowed:()=>true,followsDocument:true});
+ source.valid=()=>!source.closed;source.attested=true;source.child={stdin:{destroyed:false,write:()=>{}}};
+ source.regions=new NativeRegionProtection(connection,'s',{policy:{targets:[],values:[]}});source.regions.measure=async()=>[];await source.regions.refresh();
+ const page=fill=>{const pixels=Buffer.alloc(64*32*4,255);pixels.fill(fill,0,64*4*8);return pixels};
+ const readback=(serial,signature,pixels,offset=0)=>({width:64,height:32,length:pixels.length,pixels,serial,signature,format:'bgr0',captured_ms:performance.timeOrigin+performance.now()+offset});
+ source.onCdp({sessionId:'s',method:'Page.frameNavigated',params:{frame:{id:'f',loaderId:'d2'}}});
+ await source.regions.refresh();await new Promise(resolve=>setTimeout(resolve,2));
+ source.pending=readback(1,'old',page(10),0);await source.publish();assert.equal(source.sample(),null);
+ source.pending=readback(2,'old',page(10),35);await source.publish();assert.equal(source.sample(),null,'unchanged pre-paint signature stays held past 20 ms');
+ source.pending=readback(3,'new',page(90),40);await source.publish();assert.equal(source.sample()?.serial,3);
+ await source.close();
 });

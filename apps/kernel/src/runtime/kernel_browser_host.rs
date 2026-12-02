@@ -746,18 +746,20 @@ impl KernelBrowserHost {
         let action = if mutation {
             // Reconcile the SAME supervised browser before ledger admission. Takeover
             // uses only the model lock, so it can cancel while CDP holds the backend.
-            let observed_input = method == "host.browser"
-                && params["op"] == "input"
-                && model
-                    .lock()
-                    .map_err(|_| "MD-3: actor lock poisoned")?
-                    .input_is_current(&params);
-            if !observed_input {
+            let skip_preflight = method == "host.browser" && {
+                let ledger = model.lock().map_err(|_| "MD-3: actor lock poisoned")?;
+                (params["op"] == "input" && ledger.input_is_current(&params))
+                    || (params["op"] == "open"
+                        && params["tab_id"].is_null()
+                        && ledger.has_live_tabs())
+            };
+            if !skip_preflight {
                 let state = backend.host_request_cancellable(
                     "host.browser",
                     match params["op"].as_str() {
                         Some("open") => serde_json::json!({"op":"start"}),
                         Some("navigate" | "resize") => target_state(&params),
+                        Some("input") if params["tab_id"].is_string() => target_state(&params),
                         _ => serde_json::json!({"op":"state"}),
                     },
                     admission.map(|a| a.cancellation.clone()),

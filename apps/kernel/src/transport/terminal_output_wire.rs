@@ -133,16 +133,20 @@ fn mirror_fields(response: &Value) -> Vec<String> {
     };
     let is_bytes = |field: Option<&Value>| field.is_some_and(|f| f.is_string() || f.is_array());
     let mut fields = Vec::new();
-    if is_bytes(result.get("packet_base64")) {
-        fields.push("/KernelBrowser/result/packet_base64".to_string());
-    }
-    let resources = result.get("resources").and_then(Value::as_array);
-    for (index, resource) in resources.into_iter().flatten().enumerate() {
-        if is_bytes(resource.get("data_base64")) {
-            fields.push(format!(
-                "/KernelBrowser/result/resources/{index}/data_base64"
-            ));
+    let mut collect_packet = |prefix: &str, packet: &Value| {
+        if is_bytes(packet.get("packet_base64")) {
+            fields.push(format!("{prefix}/packet_base64"));
         }
+        let resources = packet.get("resources").and_then(Value::as_array);
+        for (index, resource) in resources.into_iter().flatten().enumerate() {
+            if is_bytes(resource.get("data_base64")) {
+                fields.push(format!("{prefix}/resources/{index}/data_base64"));
+            }
+        }
+    };
+    collect_packet("/KernelBrowser/result", result);
+    if let Some(initial) = result.get("initial_packet").filter(|v| v.is_object()) {
+        collect_packet("/KernelBrowser/result/initial_packet", initial);
     }
     if is_bytes(result.get("data_base64")) {
         fields.push("/KernelBrowser/result/data_base64".to_string());
@@ -530,6 +534,31 @@ mod mirror_reply_tests {
         let original = response.clone();
         let wire = encode_reply(&mut response).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), original);
+    }
+
+    #[test]
+    fn an_inline_initial_packet_subscribe_reply_carries_its_bytes_raw() {
+        let engine = base64::engine::general_purpose::STANDARD;
+        let original = serde_json::json!({"KernelBrowser":{"result":{
+        "subscription_id":"s1","generation":1,"tab_id":"t1","device_scale_factor":1,"wire":2,
+        "initial_packet":{
+            "wire":2,"sequence":1,"reset":true,"encoding":"deflate","packet_bytes":9,
+            "packet_base64":engine.encode(vec![0xa5u8; 4096]),
+            "resources":[
+                {"key":"f","resource_id":"r","mime_type":"font/woff2","data_base64":engine.encode(vec![7u8; 300])}
+            ]}}}});
+        let mut response = original.clone();
+        let wire = encode_reply(&mut response).unwrap();
+        assert!(wire.starts_with(b"CXT1"));
+        assert!(
+            wire.len() < 4096 + 300 + 640,
+            "inline initial_packet still travels as base64: {}",
+            wire.len()
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&open(&wire).unwrap()).unwrap(),
+            original
+        );
     }
 
     #[test]

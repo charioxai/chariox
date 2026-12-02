@@ -9,6 +9,7 @@ import { materializeMirrorResources,MirrorTreeHasher } from './kernel-browser-mi
 import { sanitizeMirrorTree } from './kernel-browser-mirror-sanitize.mjs';
 import { locateBrowserRegions } from './browser-observation-regions.mjs';
 import { assertCurrentDocument,assertNotCancelled } from './browser-controller-actions.mjs';
+import { UserDomainRefusal } from './kernel-browser-refusal.mjs';
 import { captureRegionMasks } from './kernel-browser-region-protection.mjs';
 import { decodePng,maskPixels } from './kernel-browser-pixels.mjs';
 import { Mirror2,MirrorInputEpochRefusal,maskPolicy } from './kernel-browser-mirror2.mjs';
@@ -64,13 +65,17 @@ export class MirrorService {
     if(command.viewport_first!==undefined&&(command.viewport_first!==true||command.wire!==2))throw new Error('MP-08: mirror viewport-first negotiation');
     if(command.visited_links!==undefined&&(command.visited_links!==true||command.wire!==2))throw new Error('MP-08: mirror visited-links negotiation');
     if(command.layout_delta!==undefined&&(command.layout_delta!==true||command.wire!==2))throw new Error('MP-08: mirror layout-delta negotiation');
+    if(command.inline_initial_packet!==undefined&&(command.inline_initial_packet!==true||command.wire!==2))throw new Error('MP-08: mirror inline-initial-packet negotiation');
+    if(command.known_sheets!==undefined&&(command.wire!==2||!Array.isArray(command.known_sheets)||command.known_sheets.length>128||command.known_sheets.some(d=>typeof d!=='string'||!/^[a-f0-9]{24}$/.test(d))))throw new Error('MP-11: invalid mirror sheet dictionary');
+    if(command.known_fonts!==undefined&&(command.wire!==2||!Array.isArray(command.known_fonts)||command.known_fonts.length>128||command.known_fonts.some(d=>typeof d!=='string'||!/^[a-f0-9]{24}$/.test(d))))throw new Error('MP-11: invalid mirror font dictionary');
     // VAUDIT S3 / AU-03: only the kernel names the owner (typed client commands cannot carry it), as for the desktop.
     if(command.audience!==undefined&&command.audience!=='owner')throw new Error('MP-11: mirror audience is kernel-owned');
     const audience=command.audience==='owner'?'owner':'masked';
     this.expire();if(this.streams.size>=8||![1,2].includes(command.device_scale_factor)||![undefined,1,2].includes(command.wire))throw new Error('MP-11: mirror negotiation bounds');
     // MP-08/MP-10: a v2 viewer reads only its own Tab's live document; a full all-tab reconcile
     // waits for busy (loading) pages and delayed every new Tab's and Tab switch's first paint.
-    const tab=await (command.wire===2&&this.host.displayTarget?this.host.displayTarget(command):this.host.target(command)),scale=this.host.viewport().device_scale_factor;
+    const resolveTarget=command.wire===2?(this.host.mirrorTarget??this.host.displayTarget):null;
+    const tab=await (resolveTarget?resolveTarget.call(this.host,command):this.host.target(command)),scale=this.host.viewport().device_scale_factor;
     if(this.host.scales.has(tab.tab_id) && this.host.scales.get(tab.tab_id)!==scale)throw new Error('MP-08: canonical mirror geometry already selected');
     // MP-08/MP-10: target() reconciles the kernel-owned viewport. An
     // attached mirror is an observer and must never resize the shared page.
@@ -83,15 +88,36 @@ export class MirrorService {
       // MP-08/MP-10: like an attached video view, a live DOM view keeps its
       // hidden RenderWidget awake. No OS activation or shared-page resize.
       const {connection,sessionId}=await this.host.browser.resolvePageTarget(tab.target_id);
-      // The event-fed cached document equal to the Tab's needs no renderer round trip (see displayTarget).
-      const current=()=>this.host.browser.documentIdsByTarget?.get(tab.target_id)===tab.document_id?null:assertCurrentDocument(connection,sessionId,tab.target_id,tab.document_id);
+      // A v2 stream follows its Tab across navigations: if a newly opened Tab commits its first
+      // page while layout/hold setup is in flight, adopt the live document instead of failing subscribe.
+      const generation=this.host.generation;
+      const current=async()=>{
+        if(this.host.generation!==generation||(this.host.tabs&&this.host.tabs.get(tab.tab_id)?.target_id!==tab.target_id))throw new UserDomainRefusal('stale_reference','mirror_retired');
+        const cached=this.host.browser.documentIdsByTarget?.get(tab.target_id);
+        if(typeof cached==='string'&&cached&&connection.isOpen?.()!==false&&(!this.host.browser.sessionsByTarget||this.host.browser.sessionsByTarget.get(tab.target_id)===sessionId))return cached;
+        await assertCurrentDocument(connection,sessionId,tab.target_id,tab.document_id);
+        return tab.document_id;
+      };
       await current();
-      const releaseRender=await this.host.browser.inputCapture.hold(connection,sessionId);
-      try{await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument:tab.document_id,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
+      const releaseRender=await this.host.browser.inputCapture.hold(connection,sessionId,{knownVisible:command._known_visible===true});
+      try{const initialDocument=await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
 
       catch(error){await releaseRender().catch(()=>{});throw error;}
-      this.v2.begin(this.streams.get(subscription_id),scope,this.host.generation);
-      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{})};}
+      const stream=this.streams.get(subscription_id);
+      this.v2.begin(stream,scope,this.host.generation,{known_sheets:command.known_sheets,known_fonts:command.known_fonts,await_navigation:command._await_navigation===true});
+      let initial_packet;
+      if(command.inline_initial_packet===true&&stream.early){
+        const early=stream.early;
+        const inlineWaitMs=Number.isFinite(command.inline_wait_ms)?Math.max(0,Math.min(250,Math.floor(command.inline_wait_ms))):250;
+        let timer;
+        const settled=inlineWaitMs>0?await Promise.race([early.catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),inlineWaitMs);})]):null;
+        clearTimeout(timer);
+        if(settled&&stream.early===early&&stream.earlyPolicy===this.host.protection&&stream.earlyLayout===this.v2.layoutKey(stream.tab_id)){
+          stream.early=null;
+          initial_packet=settled;
+        }
+      }
+      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{}),...(initial_packet?{initial_packet}:{})};}
     this.streams.set(subscription_id,{scope,audience,tab_id:tab.tab_id,sequence:0,epochs:[],previous:null,resources:new Map(),cache:new Map(),hasher:new MirrorTreeHasher(),fallback:new Set(),expires:Date.now()+lifetime,policy:null});
     return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale};
     } catch(error) {await this.host.releaseLayout?.(tab.tab_id,subscription_id);throw error;}

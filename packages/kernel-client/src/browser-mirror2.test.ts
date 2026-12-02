@@ -62,6 +62,11 @@ test('Row 486: media_playing is a boolean header field', () => {
   for (const media_playing of ['true', 1, null, {}]) assert.throws(() => validateMirror2Packet(base(tree(), { media_playing } as never), new Map()), /unsafe mirror header/, JSON.stringify(media_playing))
 })
 
+test('Protocol 1023: url is an optional bounded non-empty string header field', () => {
+  for (const url of [undefined, 'https://example.com/a', 'about:blank']) assert.doesNotThrow(() => validateMirror2Packet(base(tree(), { url } as never), new Map()))
+  for (const url of ['', 'x'.repeat(8193), 1, null, {}]) assert.throws(() => validateMirror2Packet(base(tree(), { url } as never), new Map()), /unsafe mirror header/, JSON.stringify(url))
+})
+
 test('MP-10: protocol 629 mirror accepts the full shared resize range', () => {
   // BH: up to the largest kernel page bound, 3840 per side and 3840x2400 in area.
   for (const [css_width, css_height] of [[320, 200], [900, 600], [1920, 1080], [2560, 1600], [1452, 1866], [3840, 2400], [1600, 3840]] as const)

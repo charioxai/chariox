@@ -43,12 +43,13 @@ int cx_openh264_available(void) {pthread_once(&once,load);return ready;}
  * white or old tiles until then) leaves the budget to the first changed frame after it: a cap, not a spend.
  * A page settles in steps (first paint, then fonts and images reflow it), so the first mostly changed
  * frame within a second of the key gets one more budget instead of a new key. */
-struct Encoder {ISVCEncoder *e;SEncParamExt p;uint8_t *previous;double fill,*model;int qp,max_qp,fresh;};
+struct Encoder {ISVCEncoder *e;SEncParamExt p;uint8_t *previous;double fill,*model;int qp,max_qp,fresh,motion;};
 void cx_openh264_close(void *encoder) {
     struct Encoder *h=encoder;
     if (h) {(*h->e)->Uninitialize(h->e);destroy_encoder(h->e);free(h->previous);free(h);}
 }
-#define CX_QP_MIN 24
+#define CX_QP_MIN 20
+#define CX_MOTION_QP_MIN 30
 #define CX_QP_MAX 51
 #define CX_IDR_FRAMES 5
 /* A refinement frame (nothing changed) lowers the QP this much while the VBV has room. */
@@ -121,7 +122,8 @@ void *cx_openh264_open(int width,int height,int bitrate,int threads,int max_qp,d
     SEncParamExt *p=&h->p;
     int quiet=WELS_LOG_QUIET; /* The worker's stderr carries no codec traces. */
     if ((*e)->SetOption(e,ENCODER_OPTION_TRACE_LEVEL,&quiet)||(*e)->GetDefaultParams(e,p)) {cx_openh264_close(h);return NULL;}
-    p->iUsageType=CAMERA_VIDEO_REAL_TIME;p->iPicWidth=width;p->iPicHeight=height;p->iTargetBitrate=bitrate;p->iRCMode=RC_OFF_MODE;p->fMaxFrameRate=60;
+    /* Match x264 ultrafast (no background detection, AQ, or in-loop deblocking) so 60fps canvas regions stay low-CPU on both encoder and viewer decode; exact repair certifies settled frames. */
+    p->iUsageType=CAMERA_VIDEO_REAL_TIME;p->iComplexityMode=LOW_COMPLEXITY;p->bEnableBackgroundDetection=false;p->bEnableAdaptiveQuant=false;p->iLoopFilterDisableIdc=1;p->iPicWidth=width;p->iPicHeight=height;p->iTargetBitrate=bitrate;p->iRCMode=RC_OFF_MODE;p->fMaxFrameRate=60;
     p->iTemporalLayerNum=1;p->iSpatialLayerNum=1;p->uiIntraPeriod=0;p->iNumRefFrame=1;p->eSpsPpsIdStrategy=CONSTANT_ID;
     p->bPrefixNalAddingCtrl=false;p->bEnableSSEI=false;p->iEntropyCodingModeFlag=0;p->iPaddingFlag=0;
     p->bEnableFrameSkip=false;p->iMaxBitrate=UNSPECIFIED_BIT_RATE;p->bEnableSceneChangeDetect=false;p->bEnableLongTermReference=false;
@@ -164,17 +166,22 @@ int cx_openh264_encode(void *encoder,uint8_t *const planes[3],const int strides[
     h->fill=sequence?fmin(1.5*frame_bits(h),h->fill+frame_bits(h)):CX_IDR_FRAMES*frame_bits(h);
     if (!sequence) h->fresh=2;
     else if (changed&&h->fresh&&sequence<=60&&(intra||h->fresh==2)) {h->fresh--;h->fill=fmax(h->fill,CX_IDR_FRAMES*frame_bits(h));}
+    else if (changed*5>=blocks*2&&h->fill>=frame_bits(h)) {h->fill=fmax(h->fill,CX_IDR_FRAMES*frame_bits(h));}
     int qp;
     if (!changed) {
+        h->motion=0;
         /* Refinement of an unchanged picture: its cost is the coarse reference, not its activity, so it
          * steps down only while the VBV has room and otherwise holds the QP (a nearly empty frame). */
         qp=h->fill>0?h->qp-CX_REFINE_STEP:h->qp;
         if (qp<CX_QP_MIN) qp=CX_QP_MIN;
     } else {
+        if (h->motion<100) h->motion++;
+        int qp_min=!intra&&h->motion>4?CX_MOTION_QP_MIN:CX_QP_MIN;
         /* Refining a coarse reference costs more than its activity: an inter
          * frame's QP falls by one per frame. */
-        qp=intra?CX_QP_MIN:h->qp-1<CX_QP_MIN?CX_QP_MIN:h->qp-1;
+        qp=intra?CX_QP_MIN:h->qp-1<qp_min?qp_min:h->qp-1;
         while (qp<h->max_qp&&rate*busy*scale(qp)>h->fill) qp++;
+        if (h->motion>4&&qp>qp_min&&qp<h->max_qp&&abs(qp-h->qp)<2) qp=h->qp;
     }
     if (qp>h->max_qp) qp=h->max_qp;
     if (qp!=h->qp) {

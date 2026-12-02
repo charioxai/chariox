@@ -5,9 +5,11 @@
 const LIMIT = 32, TTL_MS = 60_000, STALE_MS = 3_000;
 
 export const markDispatched = error => { if (error && typeof error === 'object') error.afterDispatch = true; return error; };
-// Any CDP read the fences make; an Input.* call that timed out may have reached the page.
-// A CDP input call whose acknowledgement timed out: the press and its release were sent in order, so nothing is stuck.
-export const lateInputAck = error => error?.code === 'browser_cdp_timeout' && /^browser CDP method Input\./.test(error.message);
+// Any CDP read the fences make; an Input.* or history-traversal call that timed out may have reached the page.
+// Input.* presses and releases are sent in order and Page.navigateToHistoryEntry holds no key or button,
+// so neither leaves stuck input or requires restarting Chromium.
+export const lateInputAck = error => error?.code === 'browser_cdp_timeout'
+  && /^browser CDP method (?:Input\.|Page\.navigateToHistoryEntry\b)/.test(error.message);
 const busy = error => error?.code === 'browser_cdp_timeout' && error.afterDispatch !== true && !lateInputAck(error);
 
 // A reference refused as stale while the person's tab and document are unchanged is a binding that moved under a

@@ -125,6 +125,7 @@ async fn mdnotes_two_local_connections_child() {
                 "MD-N5-a-open",
                 Browser::Open {
                     url: "https://fixture.test/d1".into(),
+                    mirror_subscribe: None,
                 },
             )
             .await,
@@ -260,6 +261,9 @@ async fn mdnotes_two_local_connections_child() {
                     layout_delta: None,
                     layout_width: None,
                     layout_height: None,
+                    inline_initial_packet: None,
+                    known_sheets: vec![],
+                    known_fonts: vec![],
                 },
             )
             .await,
@@ -375,6 +379,9 @@ async fn mdnotes_two_local_connections_child() {
                     layout_delta: None,
                     layout_width: None,
                     layout_height: None,
+                    inline_initial_packet: None,
+                    known_sheets: vec![],
+                    known_fonts: vec![],
                 },
             )
             .await,

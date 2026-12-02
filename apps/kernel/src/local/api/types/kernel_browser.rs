@@ -86,6 +86,16 @@ pub enum KernelBrowserCommand {
         layout_width: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout_height: Option<u32>,
+        /// Protocol 1024: return the first (reset) packet inline on the subscribe reply as `initial_packet`
+        /// when ready within the bounded subscribe wait, saving one WAN round trip (needs `wire: 2`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_initial_packet: Option<bool>,
+        /// Protocol 1024: retained sheet digests passed with `inline_initial_packet` (<= 128, each 24 hex chars).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        known_sheets: Vec<String>,
+        /// Protocol 1024: retained font digests passed with `inline_initial_packet` (<= 128, each 24 hex chars).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        known_fonts: Vec<String>,
     },
     /// MP-08/MP-10: protocol 482 `wait_ms` (<= 2000) makes a v2 credit a long
     /// poll answered by the next page change; credits apply in sequence.
@@ -220,6 +230,10 @@ pub enum KernelBrowserCommand {
     Stop,
     Open {
         url: String,
+        /// Protocol 1024: optional inline Mirror2 subscription options so a foreground new tab
+        /// returns its subscription and initial packet in the same round trip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror_subscribe: Option<KernelBrowserOpenMirror>,
     },
     Close {
         tab_id: String,
@@ -463,6 +477,38 @@ fn deserialize_key_modifiers<'de, D: serde::Deserializer<'de>>(
         return Err(serde::de::Error::custom("invalid key modifiers"));
     }
     Ok(value)
+}
+
+/// Protocol 1025: optional inline `mirror_subscribe` payload carried on `KernelBrowserCommand::Open`.
+/// Never carries `audience` or `observed_by`; the kernel stamps both identically to `MirrorSubscribe`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelBrowserOpenMirror {
+    pub device_scale_factor: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_preview: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_requirements: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_absent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_first: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visited_links: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_delta: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_initial_packet: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_sheets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_fonts: Vec<String>,
 }
 
 /// MP-08/MP-10/MP-11: kernel-private §2a target, ready for the 519 adapter.

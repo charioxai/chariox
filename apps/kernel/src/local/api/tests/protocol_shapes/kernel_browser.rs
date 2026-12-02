@@ -1,5 +1,6 @@
 //! MD-2: protocol 461 sessionless host-browser snapshots.
 use super::*;
+use crate::local::api::KernelBrowserOpenMirror;
 use crate::local::{
     KernelBrowserCommand as Command, KernelBrowserInput as Input, KernelBrowserRequest,
 };
@@ -59,8 +60,48 @@ fn kernel_browser_protocol_443_request_snapshots() {
         (
             Command::Open {
                 url: "https://example.com".into(),
+                mirror_subscribe: None,
             },
             serde_json::json!({"op":"open","url":"https://example.com"}),
+        ),
+        (
+            Command::Open {
+                url: "https://example.com".into(),
+                mirror_subscribe: Some(KernelBrowserOpenMirror {
+                    device_scale_factor: 1,
+                    wire: Some(2),
+                    navigation_preview: Some(true),
+                    font_requirements: Some(true),
+                    font_absent: Some(true),
+                    viewport_first: Some(true),
+                    visited_links: Some(true),
+                    layout_delta: Some(true),
+                    layout_width: Some(1280),
+                    layout_height: Some(800),
+                    inline_initial_packet: Some(true),
+                    known_sheets: vec!["0123456789abcdef01234567".into()],
+                    known_fonts: vec!["fedcba9876543210fedcba98".into()],
+                }),
+            },
+            serde_json::json!({
+                "op":"open",
+                "url":"https://example.com",
+                "mirror_subscribe":{
+                    "device_scale_factor":1,
+                    "wire":2,
+                    "navigation_preview":true,
+                    "font_requirements":true,
+                    "font_absent":true,
+                    "viewport_first":true,
+                    "visited_links":true,
+                    "layout_delta":true,
+                    "layout_width":1280,
+                    "layout_height":800,
+                    "inline_initial_packet":true,
+                    "known_sheets":["0123456789abcdef01234567"],
+                    "known_fonts":["fedcba9876543210fedcba98"]
+                }
+            }),
         ),
         (
             Command::Close {
@@ -557,7 +598,7 @@ fn mp08_browser_state_wait_unchanged_1008_snapshot() {
     let bytes = include_bytes!("browser-state-wait-unchanged-1008.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "1fc6afead27ae09b753d51b57d6165c72bb21aa5ab7f3ffa10917a0258e38de4"
+        "a4df6d2498ad36b5767ce882026c2971b88197f17a3006e42b822e75e9f436bd"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(snapshot["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -607,7 +648,7 @@ fn mp08_mp10_mp11_mirror_completion_550_158_snapshot_hash() {
     let bytes = include_bytes!("browser-mirror2-completion-550.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "3ad0b0bbf8bba45c718c4f8b52604b95cfadf3f351b1058335e07c7e6962f666"
+        "cce2c80c57ecb47d6714f11af18bc98b258c4bb7157c83e6934ea5dfc3757940"
     );
     let value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(value["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -768,7 +809,7 @@ fn mp08_mp10_browser_favicon_cache_1012_shape_and_hash() {
     let bytes = include_bytes!("browser-favicon-cache-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d3f040d7f0e4d5b644222f35f1d062ab1414083621da8aac65eb457d7f074ae7"
+        "b60f37e371aaec383aafc6b3e9772200be018ab5fad80d1ab14e1029d8ef2304"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
@@ -795,7 +836,7 @@ fn mp08_mp11_vault_fill_941_shape_and_hash() {
     let bytes = include_bytes!("kernel-browser-vault-fill-941.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "9a2b332d7229906f07b78a7cd6f791891289e5031ccd470de4ea18790a1798a9"
+        "0e37aa6b82200317ff220aa53e2773450f7c4aa07dd8ce4df1ab833f5d7d377d"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     let request: LocalDaemonRequest = serde_json::from_value(fixture["request"].clone()).unwrap();

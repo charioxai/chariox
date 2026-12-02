@@ -14,6 +14,21 @@ export type KernelBrowserDisplayTarget =
   // Protocol 530: a popup of the band's window, by its id in the state's chrome_window.auxiliary.
   | { kind: "browser_auxiliary"; window_generation: number; auxiliary_id: number }
   | { kind: "browser_window"; window_generation: number }
+export type KernelBrowserOpenMirror = {
+  device_scale_factor: 1 | 2
+  wire?: 2
+  navigation_preview?: true
+  viewport_first?: true
+  visited_links?: true
+  layout_delta?: true
+  font_requirements?: true
+  font_absent?: true
+  inline_initial_packet?: true
+  known_sheets?: string[]
+  known_fonts?: string[]
+  layout_width?: number
+  layout_height?: number
+}
 export type KernelBrowserPlainCommand =
   | { op: "paste_secret"; credential_id: string; tab_id: string; generation: number }
 
@@ -39,7 +54,7 @@ export type KernelBrowserPlainCommand =
   | { op: "display_input"; binding_id?: string; sequence?: number; tab_id: string; generation: number; document_id: string; input: KernelBrowserInput }
   // Row 548 (protocol 1015): `restart` stops the controller and starts a fresh one; the answer is the restored browser state.
   | { op: "start" | "state" | "stop" | "restart" }
-  | { op: "open"; url: string }
+  | { op: "open"; url: string; mirror_subscribe?: KernelBrowserOpenMirror }
   | { op: "close" | "snapshot" | "screenshot"; tab_id: string; generation: number }
   | { op: "resize"; tab_id: string; generation: number; width: number; height: number }
   | { op: "navigate"; tab_id: string; generation: number; url: string }
@@ -67,7 +82,7 @@ export type KernelBrowserFrame = {
 export type KernelLeasedComputerResult = { agent_id: string; leased_computer: boolean }
 export type KernelBrowserTabActor = { actor_id: string; kind: "agent" | "human"; display_label: string }
 export type KernelBrowserAgentActivity = { sequence: number; tab_id: string; actor: KernelBrowserTabActor }
-export type KernelBrowserTab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; favicon_hash?: string | null; favicon_png_base64?: string; tab_id: string; document_id: string; url: string; title: string; opened_by?: KernelBrowserTabActor | null; opener_tab_id?: string; taken_over?: boolean }
+export type KernelBrowserTab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string; tab_id: string; document_id: string; url: string; title: string; opened_by?: KernelBrowserTabActor | null; opener_tab_id?: string; taken_over?: boolean }
 export type KernelBrowserDialog = {
   dialog_id: string; tab_id: string; generation: number; document_id: string;
   kind: "alert" | "confirm" | "prompt" | "beforeunload" | "permission"; message: string; origin: string; default_prompt?: string
@@ -86,7 +101,7 @@ export type KernelBrowserResult = {
   downloads?: KernelBrowserDownload[];
   active_tab_id?: string | null;
   generation?: number; state?: "ready" | "stopped"; tabs?: KernelBrowserTab[]; agent_activity?: KernelBrowserAgentActivity | null;
-  tab_id?: string; subscription_id?: string; frame?: KernelBrowserFrame | null;
+  tab_id?: string; subscription_id?: string; mirror_subscription?: Record<string, unknown>; frame?: KernelBrowserFrame | null;
   snapshot?: unknown; unsubscribed?: boolean;
   // Protocol 556: a `state_wait` reply's opaque revision, echoed back as the next `after`.
   revision?: string
