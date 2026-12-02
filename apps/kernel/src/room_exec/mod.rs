@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, watch, Notify};
 
 use crate::error::DaemonError;
 use crate::room_terminal::managed_work::ManagedWork;
+use crate::runtime::kernel_access::process::ProcessIdentity;
 use crate::runtime::process_resources::{LaunchAdmission, LaunchWait};
 use crate::runtime::state::ManagedKernelQuiescenceGate;
 #[cfg(unix)]
@@ -75,6 +76,10 @@ pub enum ExecState {
     Finished,
 }
 
+/// An agent's job reaches the agent's local access socket under the name the agent's
+/// own shell sees it by; the job's launch binds the socket in.
+pub(crate) const LOCAL_ACCESS_SOCKET_ENV: &str = "CHARIOX_DAEMON_SOCKET";
+
 /// Original intent only. Process state, credentials and inherited environment
 /// belong to execution and are never part of a queued launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +88,10 @@ pub struct LaunchIntent {
     pub session_id: String,
     pub owner_user_id: String,
     pub acting_agent: Option<String>,
+    /// The agent run that started a job. Only that run's credential reaches the job,
+    /// so a job that starts after the run ended has none, even if the agent runs again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_run_id: Option<String>,
     pub cwd: PathBuf,
     pub command: Vec<String>,
     pub timeout_ms: Option<u64>,
@@ -147,6 +156,9 @@ pub(super) struct Record {
     job: bool,
     minimum_memory: u64,
     state: Mutex<ExecState>,
+    /// A job's own process, the kernel's child: the kernel tells the job's calls on its
+    /// local socket by it.
+    root: Mutex<Option<ProcessIdentity>>,
     force: watch::Sender<bool>,
     place: watch::Sender<Option<Arc<placement::Placed>>>,
     created_at: tokio::time::Instant,
@@ -175,6 +187,14 @@ impl Record {
             timeout_ms,
             exit: CommandExit::NotStarted,
         })
+    }
+
+    /// Remembers the OS identity of a job's own process, which the kernel just started or adopted.
+    fn hold_root(&self, pid: Option<u32>) {
+        let identity = pid
+            .and_then(|pid| crate::runtime::kernel_access::process::inspect(pid).ok())
+            .map(|(identity, _)| identity);
+        *self.root.lock().expect("job root poisoned") = identity;
     }
 
     fn renew_reader(&self) {
@@ -253,6 +273,7 @@ impl RoomExecService {
             command,
             authority,
             acting_agent,
+            None,
             false,
             0,
             None,
@@ -283,6 +304,7 @@ impl RoomExecService {
             command,
             Some(authority),
             acting_agent,
+            None,
             false,
             0,
             timeout_ms,
@@ -301,6 +323,7 @@ impl RoomExecService {
         needs: &crate::local::JobNeeds,
         authority: Option<crate::runtime::state::KernelRuntimeState>,
         acting_agent: Option<String>,
+        agent_run_id: Option<String>,
     ) -> Result<String, DaemonError> {
         self.open_launch(
             session_id,
@@ -310,6 +333,7 @@ impl RoomExecService {
             command,
             authority,
             acting_agent,
+            agent_run_id,
             true,
             u64::from(needs.memory_gib.unwrap_or(0)) * 1024 * 1024 * 1024,
             None,
@@ -328,6 +352,7 @@ impl RoomExecService {
         command: &[String],
         authority: Option<crate::runtime::state::KernelRuntimeState>,
         acting_agent: Option<String>,
+        agent_run_id: Option<String>,
         job: bool,
         minimum_memory: u64,
         timeout_ms: Option<u64>,
@@ -421,11 +446,13 @@ impl RoomExecService {
                 session_id: session_id.to_owned(),
                 owner_user_id: owner_user_id.to_owned(),
                 acting_agent,
+                agent_run_id,
                 cwd,
                 command: command.to_vec(),
                 timeout_ms,
             },
             state: Mutex::new(ExecState::Starting),
+            root: Mutex::new(None),
             force,
             place,
             created_at,
@@ -625,6 +652,60 @@ impl RoomExecService {
                     .page(after_cursor);
             }
         }
+    }
+
+    /// A job that has not ended. Its process may already call the kernel while the
+    /// launch still reads as starting; a job not spawned here has no credential.
+    pub(crate) fn running_job(&self, exec_id: &str) -> Option<LaunchIntent> {
+        let record = self
+            .inner
+            .records
+            .lock()
+            .expect("exec records poisoned")
+            .get(exec_id)
+            .filter(|record| record.job)?
+            .clone();
+        let running = matches!(
+            *record.state.lock().expect("exec state poisoned"),
+            ExecState::Starting | ExecState::Running
+        );
+        running.then(|| record.intent.clone())
+    }
+
+    /// The job that `root`, a child of this kernel, is the own process of, while it runs.
+    pub(crate) fn running_job_rooted_at(&self, root: &ProcessIdentity) -> Option<LaunchIntent> {
+        let exec_id = self
+            .inner
+            .records
+            .lock()
+            .expect("exec records poisoned")
+            .values()
+            .filter(|record| record.job)
+            .find(|record| {
+                record
+                    .root
+                    .lock()
+                    .expect("job root poisoned")
+                    .as_ref()
+                    .is_some_and(|known| {
+                        known.pid == root.pid && known.uid == root.uid && known.start == root.start
+                    })
+            })
+            .map(|record| record.intent.exec_id.clone())?;
+        self.running_job(&exec_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn job_root(&self, exec_id: &str) -> Option<ProcessIdentity> {
+        self.inner
+            .records
+            .lock()
+            .expect("exec records poisoned")
+            .get(exec_id)?
+            .root
+            .lock()
+            .expect("job root poisoned")
+            .clone()
     }
 
     pub fn start_now(&self, session_id: &str, exec_id: &str) -> Result<(), DaemonError> {

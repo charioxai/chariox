@@ -177,7 +177,7 @@ pub use launch_contract::{
 pub(crate) use managed_isolation::managed_provider_isolation_env_remove;
 pub(crate) use managed_isolation::{
     apply_managed_provider_isolation, chariox_cli_command, command_from_provider_launch,
-    managed_isolated_utility_command, managed_isolated_utility_launch,
+    managed_isolated_job_launch, managed_isolated_utility_command, managed_isolated_utility_launch,
     managed_provider_control_env_remove, managed_provider_isolation_required,
     managed_provider_parent_credential_env_remove, provider_account_environment_on_kernel,
     provider_reported_transcript_location, provider_reported_transcript_on_kernel,
@@ -231,7 +231,8 @@ pub(crate) use run_actor::{
     ProviderRunOperationPermit,
 };
 pub(crate) use runtime_run::{
-    projected_leased_provider_run_id, worker_provider_run_id_from_projected_leased_id, ProcessStart,
+    projected_leased_provider_run_id, put_chariox_command_on_path,
+    worker_provider_run_id_from_projected_leased_id, ProcessStart,
 };
 pub use runtime_run::{ProviderRunTokenUsage, RuntimeProviderRun};
 pub use service::{ProviderProcessService, ProviderProcessServiceStore};

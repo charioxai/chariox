@@ -123,6 +123,7 @@ mod file_watch_runtime;
 mod job_compute;
 #[cfg(test)]
 pub(super) use job_compute::stand_in_kernel;
+mod job_kernel_access;
 mod jobs;
 mod kernel_enrollment;
 mod leased_agent_file_serve;

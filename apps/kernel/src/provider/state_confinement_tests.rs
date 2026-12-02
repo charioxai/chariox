@@ -163,6 +163,45 @@ fn a_command_the_kernel_starts_for_an_agent_cannot_read_the_kernels_secrets() {
     kernel.assert_confined(&stdout);
 }
 
+/// Row 614: a job given a kernel credential runs `chariox` by name even where its
+/// namespace masks the folder the command is installed in (here the kernel's
+/// state, as a managed namespace masks a host home): the command is bound in.
+#[test]
+fn a_job_runs_chariox_by_name_where_its_namespace_masks_the_install() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let kernel = DummyKernelHome::new();
+    let cli = kernel.home.join("state/bin/chariox");
+    write(&cli, "#!/bin/sh\necho chariox-ran\n");
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("CHARIOX_CLI_BIN");
+    std::env::set_var("CHARIOX_CLI_BIN", &cli);
+    let mut environment = kernel.agent_environment();
+    environment.insert("CHARIOX_AGENT_CLI_TOKEN".into(), "job-credential".into());
+    crate::provider::put_chariox_command_on_path(&mut environment);
+    let launch = crate::provider::managed_isolated_job_launch(
+        "/bin/sh",
+        vec!["-c".to_string(), "chariox".to_string()],
+        environment,
+        kernel.workspace.clone(),
+        None,
+    );
+    match previous {
+        Some(value) => std::env::set_var("CHARIOX_CLI_BIN", value),
+        None => std::env::remove_var("CHARIOX_CLI_BIN"),
+    }
+    let output = crate::provider::command_from_provider_launch(launch.expect("a job launch"))
+        .expect("a job command is built")
+        .output()
+        .expect("a job command runs");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "chariox-ran",
+        "the job must run the installed chariox by name: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn an_agent_folder_cannot_be_the_kernels_state_folder() {
     let kernel = DummyKernelHome::new();

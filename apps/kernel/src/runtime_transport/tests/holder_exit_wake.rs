@@ -37,7 +37,7 @@ async fn a_dead_holder_does_not_spin_the_pump_while_maintenance_waits() {
         .0;
     holder.kill().unwrap();
     holder.wait().unwrap();
-    let grant = state.insert_access_grant_held_by_for_test(identity);
+    let grant = state.insert_access_grant_held_by_for_test(identity, "owner");
 
     let before = state.transport_pump_iterations_for_test();
     tokio::time::sleep(Duration::from_millis(500)).await;

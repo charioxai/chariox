@@ -24,6 +24,7 @@ impl KernelRuntimeState {
             &record.request.needs,
             Some(self.clone()),
             Some(record.agent_id.clone()),
+            record.agent_run_id.clone(),
         )?;
         let owned = LocalExec {
             service: execs.clone(),

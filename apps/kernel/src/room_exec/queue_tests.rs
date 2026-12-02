@@ -58,6 +58,7 @@ pub(crate) fn timed_held(
             &["/bin/sh".into(), "-c".into(), script.into()],
             None,
             None,
+            None,
             false,
             0,
             Some(timeout_ms),
@@ -100,6 +101,7 @@ async fn command_deadline_expires_while_waiting_for_admission() {
             crate::session::DEFAULT_LOCAL_USER_ID,
             directory.path(),
             &["/bin/sh".into(), "-c".into(), "touch started".into()],
+            None,
             None,
             None,
             false,
@@ -239,6 +241,7 @@ async fn job_admission_still_waits_for_managed_memory() {
             },
             None,
             Some("agent".into()),
+            None,
         )
         .unwrap();
     queued(&service, &id).await;
@@ -280,6 +283,7 @@ async fn a_named_stdin_file_replaced_by_fifo_during_admission_does_not_hold_the_
             crate::session::DEFAULT_LOCAL_USER_ID,
             directory.path(),
             &["/bin/sh".into(), "-c".into(), "touch started".into()],
+            None,
             None,
             None,
             false,

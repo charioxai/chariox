@@ -8,6 +8,10 @@ pub(super) struct Record {
     pub(super) registration_id: String,
     pub(super) room_id: String,
     pub(super) agent_id: String,
+    /// The agent run that started the job. A job reaches its kernel only with that run's
+    /// credential, so one that starts after the run ended gets none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agent_run_id: Option<String>,
     pub(super) request: RunJobRequest,
     pub(super) workspace: PathBuf,
     pub(super) cwd: PathBuf,
@@ -75,6 +79,7 @@ impl Record {
             registration_id: wake.registration_id.clone(),
             room_id: wake.room_id.clone(),
             agent_id: wake.agent_id.clone(),
+            agent_run_id: None,
             request,
             workspace,
             cwd,

@@ -87,13 +87,23 @@ impl KernelRuntimeState {
         Ok((root_index, run_id.clone()))
     }
 
-    /// A grant can bind only to the dedicated root identified in this peer's verified chain.
+    /// A grant can bind only to the dedicated root identified in this peer's verified chain:
+    /// the agent's provider process, or the own process of a job the agent's run started.
     pub(in crate::runtime::state) fn access_agent_of_chain<'a>(
         &self,
         chain: &'a [ProcessIdentity],
     ) -> Option<(&'a ProcessIdentity, crate::agent::AgentInstance)> {
-        let (index, run_id) = self.tracked_provider_run(chain).ok()?;
-        let run = self.owned.provider_store.get_run(&run_id).ok()?;
+        let (index, run_id) = self
+            .tracked_provider_run(chain)
+            .ok()
+            .or_else(|| self.job_run_of_chain(chain))?;
+        self.live_run_agent(&run_id)
+            .map(|agent| (&chain[index], agent))
+    }
+
+    /// The agent a run speaks for, while it is that agent's current run and running.
+    fn live_run_agent(&self, run_id: &str) -> Option<crate::agent::AgentInstance> {
+        let run = self.owned.provider_store.get_run(run_id).ok()?;
         let agent = self
             .owned
             .agent_store
@@ -105,7 +115,32 @@ impl KernelRuntimeState {
             .get_run_for_agent(run.session_id(), agent.id())
             .is_some_and(|current| current.id() == run_id);
         (current && run.state() == crate::provider::ProviderRunState::Running && !agent.archived())
-            .then_some((&chain[index], agent))
+            .then_some(agent)
+    }
+
+    /// Whether `holder` is the own process of a running job that no longer speaks for an agent
+    /// run: the run that started it ended, or no agent run started it. Such a job outlives
+    /// the run its access came from, so a grant it holds serves it no longer.
+    pub(in crate::runtime::state) fn job_outlived_its_run(&self, holder: &ProcessIdentity) -> bool {
+        self.owned
+            .room_execs
+            .running_job_rooted_at(holder)
+            .is_some_and(|job| {
+                job.agent_run_id
+                    .as_deref()
+                    .and_then(|run_id| self.live_run_agent(run_id))
+                    .is_none()
+            })
+    }
+
+    /// The run that started the job `chain` runs in, and where the job's own process sits in
+    /// the chain. The kernel starts a job as its own child, outside the provider's process
+    /// tree, so only the kernel's record of the job ties the job to the run.
+    fn job_run_of_chain(&self, chain: &[ProcessIdentity]) -> Option<(usize, String)> {
+        let kernel = std::process::id();
+        let index = chain.windows(2).position(|pair| pair[1].pid == kernel)?;
+        let job = self.owned.room_execs.running_job_rooted_at(&chain[index])?;
+        Some((index, job.agent_run_id?))
     }
 
     fn sudo_for_chain(&self, chain: &[ProcessIdentity]) -> Result<KernelSudoTurn, DaemonError> {

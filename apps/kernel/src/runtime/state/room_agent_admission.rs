@@ -410,6 +410,37 @@ fn rooms_named(request: &LocalDaemonRequest) -> Vec<String> {
 }
 
 impl KernelRuntimeState {
+    /// Every Room a request addresses, with references and attachments resolved. It does
+    /// not depend on the Room agent tools setting, so a credential that names one Room
+    /// is held to it either way. A reference that does not resolve addresses no Room
+    /// here; the request then fails where it is handled.
+    pub(crate) async fn rooms_addressed(&self, request: &LocalDaemonRequest) -> Vec<String> {
+        use crate::runtime::session_membership::scope::{
+            request_session_scope, SessionMembershipScope,
+        };
+        let resolved = match request_session_scope(request) {
+            Some(SessionMembershipScope::SessionRef {
+                session_ref,
+                workspace_id,
+            }) => {
+                self.resolve_session_ref_id(&session_ref, workspace_id.as_deref())
+                    .await
+            }
+            Some(SessionMembershipScope::DeleteSessionRef {
+                session_ref,
+                workspace_id,
+            }) => {
+                self.resolve_session_ref_id_for_delete(&session_ref, workspace_id.as_deref())
+                    .await
+            }
+            Some(SessionMembershipScope::AttachmentId(attachment)) => {
+                self.attachment_session_id(&attachment).await
+            }
+            _ => return rooms_named(request),
+        };
+        resolved.into_iter().collect()
+    }
+
     /// Only an agent of the kernel's owner makes Rooms; a guest's agent and an agent of another
     /// owner ask the owner.
     fn authorize_room_create(

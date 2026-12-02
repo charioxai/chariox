@@ -32,6 +32,7 @@ impl ExecPlacement for SecondKernel {
                 &intent.command,
                 None,
                 attributed_agent,
+                None,
                 false,
                 0,
                 intent.timeout_ms,

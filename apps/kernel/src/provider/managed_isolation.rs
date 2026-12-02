@@ -1151,6 +1151,7 @@ pub(crate) fn apply_managed_provider_isolation(
                 .insert("CHARIOX_DAEMON_SOCKET".into(), socket.display().to_string());
             shared.extend([cli, socket.to_path_buf()]);
         }
+        shared.extend(chariox_command(request).map(|(file, _)| file));
         return super::state_confinement::confine_launch(launch, &shared);
     }
 
@@ -1403,6 +1404,9 @@ pub(crate) fn apply_managed_provider_isolation(
                 SANDBOX_ACCESS_SOCKET.into(),
             ]);
         }
+        if let Some((file, named)) = chariox_command(request) {
+            append_read_only_bind(&mut args, &file, &named, &mut created_directories);
+        }
         append_managed_git_safe_directory_environment(&mut args, &workspace_roots);
         args.extend([
             "--chdir".to_string(),
@@ -1436,6 +1440,18 @@ fn agent_cli(request: &LaunchProviderRequest) -> Option<(PathBuf, &Path)> {
         return None;
     }
     Some((chariox_cli_executable()?, socket))
+}
+
+/// The `chariox` command a credentialed process's PATH names, and the file it runs.
+/// The kernel finds the command where it is installed, but the process's namespace
+/// may mask that folder (a host home, the kernel's private state): the file is bound
+/// in read-only at the name, so `chariox` runs by name inside it too.
+fn chariox_command(request: &LaunchProviderRequest) -> Option<(PathBuf, PathBuf)> {
+    if !request.chariox_command {
+        return None;
+    }
+    let named = chariox_cli_command()?;
+    Some((named.canonicalize().ok()?, named))
 }
 
 /// The `chariox` command with every link resolved: the file a sandbox binds in.
@@ -1591,6 +1607,41 @@ pub(crate) fn managed_isolated_utility_launch(
     working_directory: Option<PathBuf>,
     label: &str,
 ) -> Result<ProviderLaunchResult, DaemonError> {
+    isolated_launch(program, args, environment, working_directory, label, |_| {})
+}
+
+/// A job's launch. A job given a kernel credential runs `chariox` by name, and an
+/// agent's job reaches the agent's local access endpoint (`local_access_socket`)
+/// exactly as the agent's own shell does: the same variables, the same binds.
+pub(crate) fn managed_isolated_job_launch(
+    program: impl Into<String>,
+    args: Vec<String>,
+    environment: BTreeMap<String, String>,
+    working_directory: PathBuf,
+    local_access_socket: Option<PathBuf>,
+) -> Result<ProviderLaunchResult, DaemonError> {
+    let chariox_command = environment.contains_key("CHARIOX_AGENT_CLI_TOKEN");
+    isolated_launch(
+        program,
+        args,
+        environment,
+        Some(working_directory),
+        "agent-job",
+        |request| {
+            request.chariox_command = chariox_command;
+            request.local_access_socket = local_access_socket;
+        },
+    )
+}
+
+fn isolated_launch(
+    program: impl Into<String>,
+    args: Vec<String>,
+    environment: BTreeMap<String, String>,
+    working_directory: Option<PathBuf>,
+    label: &str,
+    configure: impl FnOnce(&mut LaunchProviderRequest),
+) -> Result<ProviderLaunchResult, DaemonError> {
     let mut request = LaunchProviderRequest::new(
         if working_directory.is_some() {
             "managed-utility"
@@ -1605,6 +1656,7 @@ pub(crate) fn managed_isolated_utility_launch(
     if let Some(directory) = working_directory.clone() {
         request = request.with_working_directory(directory);
     }
+    configure(&mut request);
     let launch = ProviderLaunchResult {
         endpoint_mode: AgentEndpointMode::Managed,
         process_label: label.to_string(),
