@@ -304,20 +304,38 @@ impl Run {
     }
 
     /// Ends the run a record at `path` names, which this kernel life or an
-    /// earlier one started, and whether nothing runs there any more. A run
-    /// this kernel cannot take is not ended here: it counts as ended only once
-    /// it is empty, so whoever keeps the record waits for it.
+    /// earlier one started, and whether nothing runs there any more within a
+    /// second. A run this kernel cannot take is not ended here: it counts as
+    /// ended only once it is empty, so whoever keeps the record waits for it.
     #[cfg(target_os = "linux")]
     pub(crate) fn end_recorded(path: &std::path::Path) -> bool {
-        let taken = Self::adopt(path).or_else(|| {
-            Some(Self(Arc::new(RunRecord::new(
-                cgroup::Domain::adopt_earlier_life(&pool::Pool::shared().budget().ok()?, path)?,
-            ))))
-        });
-        match taken {
+        match Self::recorded(path) {
             Some(run) => run.end(),
             None => !cgroup::populated(path),
         }
+    }
+
+    /// As `end_recorded`, one step that never waits: whoever keeps the record
+    /// asks again on its next read.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_end_recorded(path: &std::path::Path) -> bool {
+        match Self::recorded(path) {
+            Some(run) => {
+                run.request_end(EndKind::Whole);
+                run.poll_end() == EndPoll::Ended
+            }
+            None => !cgroup::populated(path),
+        }
+    }
+
+    /// The run at `path`, this kernel life's or an earlier one's.
+    #[cfg(target_os = "linux")]
+    fn recorded(path: &std::path::Path) -> Option<Self> {
+        Self::adopt(path).or_else(|| {
+            Some(Self(Arc::new(RunRecord::new(
+                cgroup::Domain::adopt_earlier_life(&pool::Pool::shared().budget().ok()?, path)?,
+            ))))
+        })
     }
 
     /// The run `pid` runs in, when it is one of this kernel's.

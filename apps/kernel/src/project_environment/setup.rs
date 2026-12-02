@@ -97,19 +97,12 @@ impl SetupRuns {
             let Ok(bytes) = fs::read(entry.path()) else {
                 continue;
             };
-            let Ok(mut run) = serde_json::from_slice::<StoredRun>(&bytes) else {
+            let Ok(run) = serde_json::from_slice::<StoredRun>(&bytes) else {
                 continue;
             };
-            // A signalled tree is usually gone within moments; a slower one keeps its run open.
-            for _ in 0..40 {
-                match runs.settle_orphan(run) {
-                    Ok(settled) if settled.view.state == EnvironmentOperationState::Running => {
-                        run = settled;
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
-                    _ => break,
-                }
-            }
+            // Asked to end, never waited for: a run still emptying keeps its checkout busy
+            // and settles on a later read.
+            let _ = runs.settle_orphan(run);
         }
         runs
     }
@@ -164,7 +157,7 @@ impl SetupRuns {
         let ended = run
             .run
             .as_deref()
-            .is_none_or(crate::runtime::process_resources::Run::end_recorded);
+            .is_none_or(crate::runtime::process_resources::Run::request_end_recorded);
         #[cfg(not(target_os = "linux"))]
         let ended = true;
         match ended {
@@ -1008,6 +1001,55 @@ mod tests {
             finished(&after, "op-next").await.state,
             EnvironmentOperationState::Succeeded
         );
+    }
+
+    /// A kernel start asks the runs its earlier life left to end and never
+    /// waits for them: one that stays populated (a member asleep where no
+    /// signal is taken) keeps its checkout busy, and settles as failed on a
+    /// later read once it is empty.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_whose_earlier_run_stays_populated_does_not_hold_the_kernel_start() {
+        use crate::runtime::process_resources::{OtherKernelRun, Run};
+        let mut command = std::process::Command::new("sleep");
+        command
+            .arg("304")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let dir = scratch();
+        let earlier = OtherKernelRun::spawn(&format!("chariox-{}", rand::random::<u32>()), command);
+        saved_running(&dir, "op-pinned", Some(earlier.path.clone()));
+        Run::withhold_kill_for_test(earlier.child.id(), true);
+        let started = std::time::Instant::now();
+        let after = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
+        let took = started.elapsed();
+        let view = after.get("op-pinned").unwrap().unwrap();
+        let busy = after.start(spec(&dir, "op-early", "true")).is_err();
+        Run::withhold_kill_for_test(earlier.child.id(), false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let settled = loop {
+            let view = after.get("op-pinned").unwrap().unwrap();
+            if view.state != EnvironmentOperationState::Running
+                || std::time::Instant::now() >= deadline
+            {
+                break view;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(earlier);
+        assert!(
+            took < std::time::Duration::from_millis(200),
+            "the kernel start waited {took:?} for a Setup run that stayed"
+        );
+        assert_eq!(view.state, EnvironmentOperationState::Running);
+        assert_eq!(view.reason.as_deref(), Some(RECONCILING));
+        assert!(
+            busy,
+            "the checkout was freed while its earlier run still ran"
+        );
+        assert_eq!(settled.state, EnvironmentOperationState::Failed);
+        assert_eq!(settled.reason.as_deref(), Some("Kernel restarted"));
     }
 
     #[cfg(target_os = "linux")]
