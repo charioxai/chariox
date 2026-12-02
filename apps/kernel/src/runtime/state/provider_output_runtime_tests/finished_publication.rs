@@ -273,7 +273,7 @@ async fn publications_a_turn_end_made_hold_no_place_from_a_task_still_due() {
     }
     let store = &runtime.owned.durable_state_store;
     // Every publication is turned away and takes its turn.
-    runtime.publish_due_finished_tasks(&mut Default::default());
+    runtime.publish_due_finished_tasks();
     let still_due = tasks.pop().unwrap();
     let session = runtime.owned.session_store.get_session(room.id()).unwrap();
     for task in &tasks {

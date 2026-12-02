@@ -1242,6 +1242,7 @@ impl KernelRuntimeState {
         let publishes_own = !correction
             && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
             && !resources_unsettled;
+        let mut turn_ended = !correction && task.state != ExecutionState::Working;
         if correction {
             let mut text = self.owned.task_correction_text(&task)?;
             if let Some(goal) = self.owned.goal_continuation_context(&task)? {
@@ -1262,8 +1263,11 @@ impl KernelRuntimeState {
                     .agent_task(&task.task_id)?
                     .map_or_else(|| task.prompt_id.clone(), |t| t.prompt_id);
                 self.owned.durable_state_store.agent_lifecycle(Operation::Block{task:task.task_id.clone(),prompt,reason:format!("Correction delivery failed or uncertain: {e}; reconcile before owner resume")})?;
+                // No continuation follows: the agent's turn ended here.
+                turn_ended = true;
             }
-        } else if task.state != ExecutionState::Working {
+        }
+        if turn_ended {
             // The turn ended: every other finished task of its agent that waits on nothing
             // publishes now, not on a later sweep (row 816). A receipt turn can finish an older
             // wait: that exact task publishes with this turn's answer when this turn handled the

@@ -8,14 +8,13 @@ const PUBLISH_WORK: &str = "publish:";
 impl KernelRuntimeState {
     /// Row 816: a finished task publishes the moment its last wait ends, not on a later sweep.
     /// Every committed lifecycle step can be that end, so after each one the tasks that wait on
-    /// nothing the ledger holds publish. A task whose agent is in a turn is left to the end of
-    /// that turn, which publishes every finished task of its agent, and is not read again here.
-    /// A publication turned away while every place of the work runs is started again when a
-    /// place frees up.
+    /// nothing the ledger holds publish. A task whose agent is in a turn is read again after the
+    /// next step, as the end of that turn publishes every finished task of its agent: whichever
+    /// comes first publishes it. A publication turned away while every place of the work runs
+    /// is started again when a place frees up.
     pub(crate) async fn run_finished_task_publisher(&self) {
-        let mut left_to_turn_end = std::collections::BTreeSet::new();
         loop {
-            self.publish_due_finished_tasks(&mut left_to_turn_end);
+            self.publish_due_finished_tasks();
             tokio::select! {
                 () = self.owned.durable_state_store.agent_lifecycle_commit() => {}
                 () = self.task_work.child_place_freed() => {}
@@ -26,22 +25,15 @@ impl KernelRuntimeState {
     /// Starts the publication of every due task. Each runs as its own work: telling a parent
     /// can wait on that parent's provider, and one parent that does not answer must not hold the
     /// outcomes of other agents. Its own commit asks for the next read. A publication turned away
-    /// earlier whose task is no longer read here was published another way (its agent's turn
-    /// ended): it gives up its turn, so it holds no place back from the tasks still due.
-    pub(super) fn publish_due_finished_tasks(
-        &self,
-        left_to_turn_end: &mut std::collections::BTreeSet<String>,
-    ) {
+    /// earlier whose task is not ready now (published another way, or its agent is in a turn)
+    /// gives up its turn, so it holds no place back from the tasks ready now.
+    pub(super) fn publish_due_finished_tasks(&self) {
         let due = match self.owned.durable_state_store.agent_finished_tasks_due() {
             Ok(due) => due,
             Err(error) => return finished_task_retained(None, &error),
         };
-        left_to_turn_end.retain(|id| due.iter().any(|task| &task.task_id == id));
         let mut ready = Vec::new();
         for task in due {
-            if left_to_turn_end.contains(&task.task_id) {
-                continue;
-            }
             // A task of a deleted Room has nobody left to publish to.
             let now_ready = match self.owned.session_store.get_session(&task.room_id) {
                 Ok(session) => self.finished_task_ready(&task, &session),
@@ -49,9 +41,7 @@ impl KernelRuntimeState {
             };
             match now_ready {
                 Ok(true) => ready.push((format!("{PUBLISH_WORK}{}", task.task_id), task)),
-                Ok(false) => {
-                    left_to_turn_end.insert(task.task_id);
-                }
+                Ok(false) => {}
                 Err(error) => finished_task_retained(Some(&task.task_id), &error),
             }
         }

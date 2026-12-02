@@ -409,3 +409,133 @@ async fn a_finished_task_publishes_when_its_last_wait_ends_while_its_agent_is_id
         "an idle agent costs a sweep nothing"
     );
 }
+
+/// Row 816 review: the owner ends a finished task's last timer while a newer turn of its agent
+/// runs, and that turn ends needing a correction that cannot start. The agent is idle then: the
+/// older task is published, though the publisher read it while the newer turn ran.
+#[tokio::test]
+async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_still_publishes() {
+    let f = child_fixture("watch-open-failed-correction").await;
+    let publisher = {
+        let runtime = f.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let task = f.begin(&f.prompt_id);
+    let token = {
+        let app = f.app.lock().await;
+        app.providers
+            .get_run(&f.run)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .expect("runtime MCP auth")
+            .to_string()
+    };
+    let timer = call(
+        &f,
+        &token,
+        "chariox.events.timer",
+        &task,
+        serde_json::json!({"label":"check in","delay_ms":3_600_000}),
+    )
+    .await
+    .unwrap()
+    .payload;
+    let wake = timer["wake_id"].as_str().unwrap().to_owned();
+    assert_eq!(f.end_turn(&f.prompt_id).await.state, ExecutionState::Done);
+
+    // A newer turn with a goal runs.
+    let newer_prompt = {
+        let mut app = f.app.lock().await;
+        crate::test_support::admit_room_test_turn(&mut app, &f.room, &f.agent);
+        app.sessions()
+            .get_session(&f.room)
+            .unwrap()
+            .active_prompt_for_agent(&f.agent)
+            .unwrap()
+            .id()
+            .to_owned()
+    };
+    let newer = f.begin(&newer_prompt);
+    f.store()
+        .agent_lifecycle(Operation::StartGoal {
+            task: newer.task_id.clone(),
+            owner: newer.owner_user_id.clone(),
+            objective: "Answer the request".into(),
+            minutes: 1,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    // The owner ends the older task's timer while the newer turn runs.
+    f.store()
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake,
+            room: f.room.clone(),
+            owner: f.task(&task.task_id).owner_user_id,
+        })
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        f.child_finished().is_empty(),
+        "the agent is in a turn: {:?}",
+        f.child_finished()
+    );
+
+    // The newer turn ends needing a correction, which cannot start.
+    let Outcome::Settled {
+        task: mut settled,
+        correction,
+    } = f
+        .store()
+        .agent_lifecycle(Operation::Settle {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            prompt: newer_prompt.clone(),
+            run: f.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("settled")
+    };
+    assert!(correction, "the goal asks for a completion check");
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    settled.pending_prompt_id = None;
+    let source = crate::session::PromptQueueItem::new(
+        newer_prompt,
+        "client-watch-open",
+        &f.agent,
+        "",
+        crate::session::PromptStatus::Completed,
+    );
+    f.runtime
+        .finish_agent_task_settlement(Some((settled, correction)), &source)
+        .await
+        .unwrap();
+    assert_eq!(f.task(&newer.task_id).state, ExecutionState::Blocked);
+
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if !f.child_finished().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    assert!(
+        heard.is_ok(),
+        "the older task is published once its agent is idle"
+    );
+    let ended: Vec<_> = f
+        .child_finished()
+        .iter()
+        .map(|event| event.payload["child_task_id"].clone())
+        .collect();
+    assert_eq!(ended, vec![serde_json::json!(task.task_id)]);
+}
