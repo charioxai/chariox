@@ -1,6 +1,7 @@
 //! A leased turn's ending at its home: recorded in the same writer transaction as the prompt
 //! state that removes the exact prompt, and kept until every effect of that ending happened, so
 //! a home that stops in between resumes them once (history, task, workflow) after its restart.
+//! The turn either ended on the worker, or the worker refused to start it.
 use super::DurableKernelStateStore;
 use crate::{
     durable_prompt_state::DurablePromptStateEventPayload,
@@ -17,7 +18,7 @@ pub(super) const FINISHED_EVENT_KIND: &str = "session.remote_prompt_settlement.f
 pub(crate) struct RemotePromptSettlement {
     pub(crate) session_id: String,
     pub(crate) agent_id: String,
-    /// The ended prompt, `Completed` like the prompt the receipt took.
+    /// The ended prompt: `Completed` like the prompt the receipt took, `Cancelled` if refused.
     pub(crate) prompt: PromptQueueItem,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private_state: Option<DurablePromptPrivateState>,
@@ -31,6 +32,20 @@ pub(crate) struct RemotePromptSettlement {
     pub(crate) failure: Option<crate::provider::TurnOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) diagnostic: Option<String>,
+    #[serde(default)]
+    pub(crate) kind: RemotePromptEndingKind,
+}
+
+/// How the leased turn ended, which decides the effects that follow it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RemotePromptEndingKind {
+    /// The worker's receipt ended the turn: its task and workflow node end with the outcome.
+    #[default]
+    TurnEnded,
+    /// The worker refused to start the turn (`failure` says why to the person): an error row,
+    /// the person's task blocked, and its workflow node failed with `error`.
+    DispatchRejected { error: String },
 }
 
 impl RemotePromptSettlement {
@@ -60,6 +75,33 @@ impl RemotePromptSettlement {
             termination,
             failure,
             diagnostic,
+            kind: RemotePromptEndingKind::TurnEnded,
+        }
+    }
+
+    /// The worker refused to start `prompt`, which ends as Cancelled with `failure`.
+    pub(crate) fn dispatch_rejected(
+        session_id: &str,
+        agent_id: &str,
+        prompt: PromptQueueItem,
+        leased_agent_id: &str,
+        failure: crate::provider::TurnOutcome,
+        error: String,
+    ) -> Self {
+        let provider_run_id = format!("remote-dispatch:{}", prompt.id());
+        Self {
+            kind: RemotePromptEndingKind::DispatchRejected { error },
+            ..Self::new(
+                session_id,
+                agent_id,
+                prompt,
+                Some(leased_agent_id.to_string()),
+                &provider_run_id,
+                crate::session::unix_epoch_ms(),
+                None,
+                Some(failure),
+                None,
+            )
         }
     }
 

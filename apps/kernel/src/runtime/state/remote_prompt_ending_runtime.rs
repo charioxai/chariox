@@ -4,7 +4,9 @@
 //! the turn's receipt, or a restart of the home.
 
 use super::*;
-use crate::durable_state::remote_prompt_settlements::RemotePromptSettlement;
+use crate::durable_state::remote_prompt_settlements::{
+    RemotePromptEndingKind, RemotePromptSettlement,
+};
 
 impl KernelRuntimeOwnedState {
     /// The turn's terminal history event, its git turn and its completion message, unless the
@@ -81,6 +83,165 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// A refused turn's error row and failed turn, each unless the history already holds it.
+    /// Attached clients see the refusal live from the dispatch's own run.
+    pub(super) fn record_remote_dispatch_rejection_history(
+        &self,
+        settlement: &RemotePromptSettlement,
+    ) -> Result<(), DaemonError> {
+        let RemotePromptSettlement {
+            session_id,
+            agent_id,
+            prompt,
+            ..
+        } = settlement;
+        if self
+            .operational_history_store
+            .load_prompt_settlement_event(session_id, agent_id, prompt.id())?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let failure = remote_dispatch_rejection_failure(settlement);
+        let merge_key = format!("remote-dispatch-error:{}", prompt.id());
+        let error_row_written = self
+            .operational_history_store
+            .latest_transcript_by_merge_key_prefix(session_id, agent_id, &merge_key)?
+            .is_some_and(|row| {
+                row.metadata
+                    .get("merge_key")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(merge_key.as_str())
+            });
+        if !error_row_written {
+            self.append_remote_dispatch_rejection_error_row(settlement, merge_key, &failure.reason);
+        }
+        self.record_failed_prompt_settlement(
+            session_id,
+            agent_id,
+            prompt,
+            prompt.durable_delivery_provider_run_id(),
+            failure,
+        );
+        Ok(())
+    }
+
+    fn append_remote_dispatch_rejection_error_row(
+        &self,
+        settlement: &RemotePromptSettlement,
+        merge_key: String,
+        reason: &str,
+    ) {
+        let RemotePromptSettlement {
+            session_id,
+            agent_id,
+            prompt,
+            provider_run_id,
+            ..
+        } = settlement;
+        let workflow_id = prompt.workflow_run_id().and_then(|run_id| {
+            self.session_store
+                .get_session(session_id)
+                .ok()
+                .and_then(|session| {
+                    session
+                        .workflow_run(run_id)
+                        .map(|run| run.workflow_id().to_string())
+                })
+        });
+        self.append_operational_history_entry_with_context(
+            &SessionHistoryEntry::provider_output(
+                session_id,
+                provider_run_id,
+                Some(agent_id),
+                crate::terminal::TerminalOutputKind::ProviderError,
+                Some(merge_key),
+                reason.to_string(),
+            )
+            .with_prompt_origin(prompt.prompt_origin())
+            .with_source_attachment_id(Some(prompt.source_attachment_id().to_string())),
+            crate::history::HistoryEventTurnContext {
+                workflow_id,
+                session_id: Some(session_id.clone()),
+                agent_id: Some(agent_id.clone()),
+                provider_run_id: Some(provider_run_id.clone()),
+                prompt_id: Some(prompt.id().to_string()),
+                turn_id: Some(prompt.id().to_string()),
+                workflow_run_id: prompt.workflow_run_id().map(str::to_string),
+                workflow_node_id: prompt.workflow_node_run_id().map(str::to_string),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// The person's task of a refused turn waits for them (a workflow's turn has none), and its
+    /// workflow node fails with the refusal, unless the node already ended.
+    fn settle_remote_dispatch_rejection(
+        &self,
+        settlement: &RemotePromptSettlement,
+        error: &str,
+    ) -> Result<bool, DaemonError> {
+        let RemotePromptSettlement {
+            session_id,
+            agent_id,
+            prompt,
+            ..
+        } = settlement;
+        let failure = remote_dispatch_rejection_failure(settlement);
+        self.update_metaagent_event_prompt_delivery_for_prompt(
+            prompt.id(),
+            crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus::Failed,
+            Some(failure.reason.clone()),
+        );
+        let task_blocked = prompt.workflow_run_id().is_none();
+        if task_blocked {
+            // The ledger blocks a Working task once.
+            self.block_failed_prompt_task(
+                session_id,
+                agent_id,
+                prompt.id(),
+                None,
+                &failure.reason,
+            )?;
+        }
+        if let (Some(run_id), Some(node_run_id)) =
+            (prompt.workflow_run_id(), prompt.workflow_node_run_id())
+        {
+            self.release_workflow_node_workspace_claim(session_id, run_id, node_run_id);
+            if !self.remote_prompt_workflow_node_ended(session_id, run_id, node_run_id)? {
+                self.workflow_fail_node_after_dispatch_error(
+                    session_id,
+                    run_id,
+                    node_run_id,
+                    error,
+                );
+            }
+        }
+        let _ = self.session_snapshot(session_id);
+        Ok(task_blocked)
+    }
+
+    fn remote_prompt_workflow_node_ended(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        node_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .session_store
+            .get_session(session_id)?
+            .workflow_run(run_id)
+            .and_then(|run| run.node_runs().iter().find(|node| node.id() == node_run_id))
+            .is_some_and(|node| {
+                matches!(
+                    node.status(),
+                    crate::session::WorkflowNodeRunStatus::Completed
+                        | crate::session::WorkflowNodeRunStatus::Failed
+                        | crate::session::WorkflowNodeRunStatus::Stopped
+                )
+            }))
+    }
+
     /// The turn's workflow node ends with it, unless the node already ended.
     fn settle_remote_prompt_ending_workflow(
         &self,
@@ -92,20 +253,7 @@ impl KernelRuntimeOwnedState {
         else {
             return Ok(WorkflowPromptDispatches::default());
         };
-        let node_ended = self
-            .session_store
-            .get_session(&settlement.session_id)?
-            .workflow_run(run_id)
-            .and_then(|run| run.node_runs().iter().find(|node| node.id() == node_run_id))
-            .is_some_and(|node| {
-                matches!(
-                    node.status(),
-                    crate::session::WorkflowNodeRunStatus::Completed
-                        | crate::session::WorkflowNodeRunStatus::Failed
-                        | crate::session::WorkflowNodeRunStatus::Stopped
-                )
-            });
-        if node_ended {
+        if self.remote_prompt_workflow_node_ended(&settlement.session_id, run_id, node_run_id)? {
             return Ok(WorkflowPromptDispatches::default());
         }
         let provider_run_id = Some(settlement.provider_run_id.as_str());
@@ -178,7 +326,7 @@ impl KernelRuntimeState {
     }
 
     /// History, task and workflow node of the ended turn, then the record goes.
-    async fn finish_remote_prompt_settlement(
+    pub(super) async fn finish_remote_prompt_settlement(
         &self,
         settlement: &RemotePromptSettlement,
     ) -> Result<(), DaemonError> {
@@ -186,7 +334,33 @@ impl KernelRuntimeState {
         // Without operational history nothing durable tells whether the commit's own run
         // recorded the ending; that run always does, so only a recorded history is resumed.
         if owned.operational_history_store.capture_enabled() {
-            owned.record_remote_prompt_ending_history(settlement)?;
+            match settlement.kind {
+                RemotePromptEndingKind::TurnEnded => {
+                    owned.record_remote_prompt_ending_history(settlement)?
+                }
+                RemotePromptEndingKind::DispatchRejected { .. } => {
+                    owned.record_remote_dispatch_rejection_history(settlement)?
+                }
+            }
+        }
+        if let RemotePromptEndingKind::DispatchRejected { error } = &settlement.kind {
+            // The proven refusal returns the leased wake to pending, as its answer.
+            if let Some(leased_agent_id) = settlement.leased_agent_id.as_deref() {
+                self.record_leased_prompt_event_receipt(
+                    &settlement.session_id,
+                    &settlement.agent_id,
+                    settlement.prompt.id(),
+                    leased_agent_id,
+                    None,
+                    "rejected",
+                );
+            }
+            if owned.settle_remote_dispatch_rejection(settlement, error)? {
+                self.schedule_agent_lifecycle_sweep();
+            }
+            return owned
+                .durable_state_store
+                .finish_remote_prompt_settlement(settlement);
         }
         // A10: home alone commits the leased task outcome; the ledger ends a task once.
         if let Some(leased_agent_id) = settlement.leased_agent_id.as_deref() {
@@ -215,4 +389,17 @@ impl KernelRuntimeState {
             .durable_state_store
             .finish_remote_prompt_settlement(settlement)
     }
+}
+
+/// Why the worker refused the turn, in words for the person: the record carries it.
+fn remote_dispatch_rejection_failure(
+    settlement: &RemotePromptSettlement,
+) -> crate::provider::TurnOutcome {
+    settlement.failure.clone().unwrap_or_else(|| {
+        let reason = match &settlement.kind {
+            RemotePromptEndingKind::DispatchRejected { error } => error.as_str(),
+            RemotePromptEndingKind::TurnEnded => "The worker kernel could not start this turn.",
+        };
+        crate::provider::TurnOutcome::new(crate::provider::TurnOutcomeKind::Other, false, reason)
+    })
 }

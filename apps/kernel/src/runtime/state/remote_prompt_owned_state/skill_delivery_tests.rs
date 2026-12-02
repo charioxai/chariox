@@ -53,7 +53,7 @@ async fn fixture_with_dispatch(
     if settled {
         runtime
             .owned
-            .settle_remote_dispatch_if_current(&dispatch, Some("worker-run-1"))
+            .settle_remote_dispatch_if_current(&dispatch, Ok("worker-run-1"))
             .unwrap();
     }
     let session = runtime
@@ -222,7 +222,7 @@ async fn leased_skill_native_duplicate_retains_manual_receipt_and_next_turn_load
     let dispatch = submission.remote_dispatch.unwrap();
     runtime
         .owned
-        .settle_remote_dispatch_if_current(&dispatch, Some("worker-run-1"))
+        .settle_remote_dispatch_if_current(&dispatch, Ok("worker-run-1"))
         .unwrap();
     let session = runtime
         .owned
@@ -388,10 +388,7 @@ async fn leased_native_selection_turn(
         .unwrap();
     runtime
         .owned
-        .settle_remote_dispatch_if_current(
-            &submission.remote_dispatch.unwrap(),
-            Some("worker-run-1"),
-        )
+        .settle_remote_dispatch_if_current(&submission.remote_dispatch.unwrap(), Ok("worker-run-1"))
         .unwrap();
     let session = runtime
         .owned
@@ -542,10 +539,7 @@ async fn worker_leased_turn(
         .unwrap();
     runtime
         .owned
-        .settle_remote_dispatch_if_current(
-            &submission.remote_dispatch.unwrap(),
-            Some("worker-run-1"),
-        )
+        .settle_remote_dispatch_if_current(&submission.remote_dispatch.unwrap(), Ok("worker-run-1"))
         .unwrap();
     let prompt_id = runtime
         .owned
@@ -701,10 +695,7 @@ async fn leased_claude_native_copy_without_ack_is_delivered_by_chariox() {
         .unwrap();
     runtime
         .owned
-        .settle_remote_dispatch_if_current(
-            &submission.remote_dispatch.unwrap(),
-            Some("worker-run-1"),
-        )
+        .settle_remote_dispatch_if_current(&submission.remote_dispatch.unwrap(), Ok("worker-run-1"))
         .unwrap();
     let session = runtime
         .owned
@@ -919,7 +910,7 @@ async fn leased_turn_requests_worker_inventory_only_when_it_can_use_it() {
         .unwrap();
     runtime
         .owned
-        .settle_remote_dispatch_if_current(&dispatch, Some("worker-run-1"))
+        .settle_remote_dispatch_if_current(&dispatch, Ok("worker-run-1"))
         .unwrap();
     let session = runtime
         .owned
@@ -1007,10 +998,7 @@ async fn second_named_kernel_leased_turn_skips_inventory(text: &str, user_skill_
         .unwrap();
     runtime
         .owned
-        .settle_remote_dispatch_if_current(
-            &submission.remote_dispatch.unwrap(),
-            Some("worker-run-1"),
-        )
+        .settle_remote_dispatch_if_current(&submission.remote_dispatch.unwrap(), Ok("worker-run-1"))
         .unwrap();
     let session = runtime
         .owned
@@ -1111,10 +1099,7 @@ async fn second_named_kernel_local_turn_is_not_refused(text: &str, user_skill_sy
         .unwrap();
     runtime
         .owned
-        .settle_remote_dispatch_if_current(
-            &submission.remote_dispatch.unwrap(),
-            Some("worker-run-1"),
-        )
+        .settle_remote_dispatch_if_current(&submission.remote_dispatch.unwrap(), Ok("worker-run-1"))
         .unwrap();
     let session = runtime
         .owned
@@ -1290,7 +1275,7 @@ async fn leased_load_is_delivered_once_per_worker_run(relaunch: Relaunch) {
     let settle = |dispatch: &crate::app::KernelRemotePromptDispatch, worker_run: &str| {
         runtime
             .owned
-            .settle_remote_dispatch_if_current(dispatch, Some(worker_run))
+            .settle_remote_dispatch_if_current(dispatch, Ok(worker_run))
             .unwrap();
         complete(worker_run);
     };
@@ -1324,7 +1309,7 @@ async fn leased_load_is_delivered_once_per_worker_run(relaunch: Relaunch) {
     assert!(roots(&first_turn).contains("Review source."));
     runtime
         .owned
-        .settle_remote_dispatch_if_current(&first, Some("worker-run-1"))
+        .settle_remote_dispatch_if_current(&first, Ok("worker-run-1"))
         .unwrap();
     let context = RemoteWorkspaceLiveSyncContext {
         home_kernel_id: config.daemon_id.clone(),
@@ -1372,7 +1357,7 @@ async fn leased_load_is_delivered_once_per_worker_run(relaunch: Relaunch) {
         );
         runtime
             .owned
-            .settle_remote_dispatch_if_current(&third, Some("worker-run-1"))
+            .settle_remote_dispatch_if_current(&third, Ok("worker-run-1"))
             .unwrap();
         let third_context = RemoteWorkspaceLiveSyncContext {
             home_prompt_id: Some(third.prompt_id.clone()),
@@ -1566,7 +1551,7 @@ async fn partial_compaction_recovery(other_session_is_newer: bool) {
     let settle = |dispatch: &crate::app::KernelRemotePromptDispatch| {
         runtime
             .owned
-            .settle_remote_dispatch_if_current(dispatch, Some("worker-run-1"))
+            .settle_remote_dispatch_if_current(dispatch, Ok("worker-run-1"))
             .unwrap();
     };
     let complete = || {
@@ -1707,10 +1692,7 @@ pub(super) async fn manual_review_fixture() -> (
         .unwrap();
     runtime
         .owned
-        .settle_remote_dispatch_if_current(
-            &submission.remote_dispatch.unwrap(),
-            Some("worker-run-1"),
-        )
+        .settle_remote_dispatch_if_current(&submission.remote_dispatch.unwrap(), Ok("worker-run-1"))
         .unwrap();
     let session = runtime
         .owned

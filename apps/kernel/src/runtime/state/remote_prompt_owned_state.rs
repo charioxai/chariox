@@ -8,23 +8,31 @@ use crate::runtime::prompt_state::RemotePromptDelivery;
 
 pub(super) enum RemotePromptDispatchSettlement {
     Settled(crate::session::PromptQueueItem),
+    /// The refused prompt is gone; the record carries the rest of its ending.
+    Rejected(Box<crate::durable_state::remote_prompt_settlements::RemotePromptSettlement>),
     Superseded,
     BindingChanged(crate::session::PromptQueueItem),
 }
 
 impl KernelRuntimeOwnedState {
+    /// The worker's answer to the dispatch: its run, or why it refused to start the turn.
     pub(super) fn settle_remote_dispatch_if_current(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
-        delivered_run_id: Option<&str>,
+        result: Result<&str, &DaemonError>,
     ) -> Result<RemotePromptDispatchSettlement, DaemonError> {
-        self.commit_remote_dispatch_if_current(
-            dispatch,
-            delivered_run_id.map_or(
-                RemotePromptDelivery::Rejected,
-                RemotePromptDelivery::Delivered,
+        match result {
+            Ok(run_id) => self.commit_remote_dispatch_if_current(
+                dispatch,
+                RemotePromptDelivery::Delivered(run_id),
+                None,
             ),
-        )
+            Err(error) => self.commit_remote_dispatch_if_current(
+                dispatch,
+                RemotePromptDelivery::Rejected,
+                Some(error),
+            ),
+        }
     }
 
     pub(super) fn defer_remote_dispatch_for_memory(
@@ -35,13 +43,17 @@ impl KernelRuntimeOwnedState {
         self.commit_remote_dispatch_if_current(
             dispatch,
             RemotePromptDelivery::WaitingForMemory(reason),
+            None,
         )
     }
 
+    /// A refusal (`rejection`) removes the prompt and records the rest of its ending in one
+    /// durable write, so a stop or failure after it still finishes that ending once.
     fn commit_remote_dispatch_if_current(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
         delivery: RemotePromptDelivery<'_>,
+        rejection: Option<&DaemonError>,
     ) -> Result<RemotePromptDispatchSettlement, DaemonError> {
         let delivered_run_id = match delivery {
             RemotePromptDelivery::Delivered(run_id) => Some(run_id),
@@ -52,6 +64,7 @@ impl KernelRuntimeOwnedState {
         let mut sessions = self.session_store.write();
         let session = sessions.get_session(&dispatch.session_id)?;
         let mut binding_changed = None;
+        let mut rejected = None;
         let settled = self
             .prompt_state_owner
             .settle_active_remote_dispatch_if_matches(
@@ -80,11 +93,32 @@ impl KernelRuntimeOwnedState {
                         active,
                         queued,
                     )?;
+                    let record = rejection.map(|error| {
+                        let mut ended = previous.clone();
+                        ended.set_status(crate::session::PromptStatus::Cancelled);
+                        crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::dispatch_rejected(
+                            &dispatch.session_id,
+                            &dispatch.agent_id,
+                            ended,
+                            &dispatch.leased_agent_id,
+                            super::remote_prompt_dispatch_settlement_runtime::remote_dispatch_failure_outcome(
+                                error,
+                                &dispatch.worker_kernel_id,
+                            ),
+                            error.to_string(),
+                        )
+                    });
                     // Persist under the ownership locks so a successor cannot
                     // race the durable commit. This briefly blocks readers.
-                    if let Err(error) =
-                        self.persist_prompt_session_state(&mirrored, &dispatch.agent_id)
-                    {
+                    let persisted = match record.clone() {
+                        Some(record) => crate::durable_prompt_state::append_durable_prompt_state_event_with_remote_settlement(
+                            &self.durable_state_store,
+                            &mirrored,
+                            record,
+                        ),
+                        None => self.persist_prompt_session_state(&mirrored, &dispatch.agent_id),
+                    };
+                    if let Err(error) = persisted {
                         sessions.mirror_agent_prompt_state(
                             &dispatch.session_id,
                             &dispatch.agent_id,
@@ -113,6 +147,7 @@ impl KernelRuntimeOwnedState {
                         };
                         agents.set_agent_state(&dispatch.agent_id, state)?;
                     }
+                    rejected = record;
                     Ok(true)
                 },
             )?;
@@ -131,10 +166,13 @@ impl KernelRuntimeOwnedState {
                 self.clear_accepted_remote_lease_context(dispatch);
             }
         }
-        Ok(match (settled, binding_changed) {
-            (Some(prompt), _) => RemotePromptDispatchSettlement::Settled(prompt),
-            (None, Some(prompt)) => RemotePromptDispatchSettlement::BindingChanged(prompt),
-            (None, None) => RemotePromptDispatchSettlement::Superseded,
+        Ok(match (settled, rejected, binding_changed) {
+            (Some(_), Some(record), _) => {
+                RemotePromptDispatchSettlement::Rejected(Box::new(record))
+            }
+            (Some(prompt), None, _) => RemotePromptDispatchSettlement::Settled(prompt),
+            (None, _, Some(prompt)) => RemotePromptDispatchSettlement::BindingChanged(prompt),
+            (None, _, None) => RemotePromptDispatchSettlement::Superseded,
         })
     }
 

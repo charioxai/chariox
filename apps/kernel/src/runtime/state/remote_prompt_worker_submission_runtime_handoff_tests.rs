@@ -346,7 +346,7 @@ async fn assert_home_handoff_scenario(
         .owned
         .settle_remote_dispatch_if_current(
             &settlement_dispatch,
-            Some("provider-run-recreated-handoff"),
+            Ok("provider-run-recreated-handoff"),
         )
         .unwrap();
     let pending = runtime
