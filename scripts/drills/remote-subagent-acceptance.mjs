@@ -4,7 +4,8 @@
 // Run under a private systemd unit:
 //   node scripts/drills/remote-subagent-acceptance.mjs --kernel-binary K --relay-binary R --state-root S
 //     --evidence-dir E --provider codex --codex-profile-path P [--cells spawn,cli,steer,cancel,reload,restart,card,delete]
-//   or with --provider opencode (account-free opencode/big-pickle; CHARIOX_DRILL_OPENCODE overrides /usr/local/bin/opencode).
+//   or with --provider opencode (account-free opencode/big-pickle; CHARIOX_DRILL_OPENCODE overrides /usr/local/bin/opencode),
+//   or with --provider claude (claude-haiku-5-5 signed in on the home; the spawn copies the account to the worker).
 import { execFileSync } from "node:child_process"
 import { readdirSync, readFileSync } from "node:fs"
 import { setTimeout as delay } from "node:timers/promises"
@@ -15,7 +16,7 @@ import { createDrill, until } from "./orchestration-acceptance-support.mjs"
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i += 2) flags.set(process.argv[i], process.argv[i + 1])
 const wanted = new Set((flags.get("--cells") ?? "spawn,cli,steer,cancel,reload,restart,card,delete").split(","))
-const drill = await createDrill(flags, { kernelEnvironment: { CHARIOX_ROOM_AGENT_TOOLS: "1", CHARIOX_OPENCODE_BIN: process.env.CHARIOX_DRILL_OPENCODE ?? "/usr/local/bin/opencode" } })
+const drill = await createDrill(flags, { copyClaudeAccount: false, kernelEnvironment: { CHARIOX_ROOM_AGENT_TOOLS: "1", CHARIOX_OPENCODE_BIN: process.env.CHARIOX_DRILL_OPENCODE ?? "/usr/local/bin/opencode" } })
 const { a, b, room, provider, model, record, save, state } = drill
 const cells = []
 const cell = (name, ok, detail = {}) => { cells.push({ name, result: ok ? "PASS" : "FAIL", ...detail }); save("cells.json", cells); record(`cell ${name}`, { ok, ...detail }) }
