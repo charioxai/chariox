@@ -2065,7 +2065,31 @@ test("pending browser observation promoted during responsive-timeout retry backo
   const obsPromise = client.send({ KernelBrowser: { session_id: "s-1", command: { op: "snapshot" } } }) as Promise<{
     KernelBrowser?: { ok?: boolean; receipt_id?: string }
   }>
-  await backoffEntered
+  let backoffDeadlineTimer: ReturnType<typeof setTimeout> | undefined
+  const gateOutcome = await Promise.race([
+    backoffEntered.then(() => ({ kind: "entered" as const })),
+    obsPromise.then(
+      () => ({ kind: "resolved_early" as const }),
+      (error: unknown) => ({ kind: "rejected_early" as const, error }),
+    ),
+    new Promise<{ kind: "timed_out" }>((resolve) => {
+      backoffDeadlineTimer = setTimeout(() => resolve({ kind: "timed_out" }), 2_000)
+      backoffDeadlineTimer.unref?.()
+    }),
+  ])
+  if (backoffDeadlineTimer) clearTimeout(backoffDeadlineTimer)
+  if (gateOutcome.kind !== "entered") {
+    obsPromise.catch(() => {})
+    if (gateOutcome.kind === "rejected_early") {
+      const message = gateOutcome.error instanceof Error ? gateOutcome.error.message : String(gateOutcome.error)
+      assert.fail(`browser observation rejected before entering retry backoff: ${message}`)
+    }
+    assert.fail(
+      gateOutcome.kind === "resolved_early"
+        ? "browser observation resolved before entering retry backoff"
+        : "timed out waiting for browser observation to enter responsive-timeout retry backoff",
+    )
+  }
   assert.equal(responsiveRetryCount, 1, "first attempt must take the responsive-timeout retry backoff path")
   assert.equal(relayObsCount, 1, "exactly one observation attempt must have been sent on relay")
   assert.equal(directObsCount, 0, "no direct retry may start before the backoff gate is released")
