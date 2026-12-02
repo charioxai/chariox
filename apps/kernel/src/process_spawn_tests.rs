@@ -348,3 +348,42 @@ fn spawning_a_child_does_not_fork_a_large_kernel() {
         .unwrap();
     assert!(status.success(), "spawns forked a large kernel");
 }
+
+/// A spawn queued behind a slow one before the stop began comes up after the
+/// close: it is refused then, so nothing starts once admission has closed.
+#[test]
+fn a_spawn_queued_before_the_stop_never_starts_after_it() {
+    const NAME: &str = "process_spawn::tests::a_spawn_queued_before_the_stop_never_starts_after_it";
+    let Some(pid_file) = crate::shutdown::deadline_exit_test::pid_file() else {
+        crate::shutdown::deadline_exit_test::run_to_completion(NAME);
+        return;
+    };
+    let (entered, busy) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let slow = std::thread::spawn(move || {
+        on_owner(
+            move || {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(())
+            },
+            |()| {},
+        )
+    });
+    busy.recv().unwrap();
+    let started = pid_file.with_extension("queued-started");
+    let marker = started.clone();
+    let queued =
+        std::thread::spawn(move || on_owner(move || std::fs::write(&marker, b"started"), |()| {}));
+    // The queued spawn is handed to the busy owner well within this.
+    std::thread::sleep(Duration::from_millis(500));
+    close();
+    release.send(()).unwrap();
+    slow.join().unwrap().unwrap();
+    let refused = queued.join().unwrap();
+    assert!(
+        !started.exists(),
+        "a spawn queued before the stop ran after the close"
+    );
+    assert!(refused.is_err(), "the queued spawn must be refused");
+}

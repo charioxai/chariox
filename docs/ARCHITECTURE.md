@@ -347,8 +347,8 @@ Each run (a provider stream, a terminal, an account server, an MCP server, a Roo
 command) has a cgroup `runs/unit-<owner>/process-<run>`, which its child joins between fork and
 exec through a descriptor opened once per run: whatever it starts, in any session or group, is
 inside. Stopping a run freezes its cgroup, writes `cgroup.kill`, waits until it is empty and
-removes it. When the stop begins, the spawn owner takes no new spawn; a spawn already handed to it
-still runs, into its run. The stop's deadline is one write to the kernel's own `cgroup.kill`,
+removes it. When the stop begins, the spawn owner takes no new spawn, one still queued for it
+included; a spawn it already runs finishes, into its run. The stop's deadline is one write to the kernel's own `cgroup.kill`,
 opened at start: it ends every run, every child not yet in one, and the kernel (the unit counts
 that SIGKILL as a clean stop). A hot reload keeps the PID and the cgroup; the next program takes
 the previous program's runs by their paths and owns them. A kernel without a cgroup of its own
