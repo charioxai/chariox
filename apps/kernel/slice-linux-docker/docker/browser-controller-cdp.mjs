@@ -218,8 +218,10 @@ export class BrowserCdpClient {
       : null;
     const connection = await this.ensureConnection();
     try {
-      // Snapshot deferred Opens before Target.getTargets so a concurrent Open that registers a new target
-      // while Target.getTargets or retired-target frame cleanup is awaited is never swept as missing.
+      // Snapshot active sessions and deferred Opens before Target.getTargets so a concurrent Open
+      // that creates/attaches a target while Target.getTargets or retired-target frame cleanup is
+      // awaited is never visited by retirement or swept as missing.
+      const sessionsBeforeTargets = new Map(this.sessionsByTarget);
       const deferredBeforeTargets = new Map(this.deferredOpenOptionsByTarget);
       const { targetInfos = [] } = await connection.send("Target.getTargets");
       const pages = targetInfos.filter(
@@ -232,9 +234,12 @@ export class BrowserCdpClient {
       const persistentTargetIds = new Set(
         [...pages, ...writerTargets].map((target) => target.targetId),
       );
-      for (const targetId of this.sessionsByTarget.keys()) {
-        if (!persistentTargetIds.has(targetId)) {
-          await this.forgetTarget(targetId, { deleteDeferredOpen: deferredBeforeTargets.has(targetId) });
+      for (const [targetId, sessionId] of sessionsBeforeTargets) {
+        if (!persistentTargetIds.has(targetId) && this.sessionsByTarget.get(targetId) === sessionId) {
+          await this.forgetTarget(targetId, {
+            deleteDeferredOpen: deferredBeforeTargets.has(targetId),
+            expectedSessionId: sessionId,
+          });
         }
       }
       for (const [targetId, entry] of deferredBeforeTargets) {
@@ -720,10 +725,11 @@ export class BrowserCdpClient {
     return this.beginTargetSessionAttempt(connection, targetId, configure);
   }
 
-  async forgetTarget(targetId, { deleteDeferredOpen = false } = {}) {
+  async forgetTarget(targetId, { deleteDeferredOpen = false, expectedSessionId = null } = {}) {
+    const sessionId = this.sessionsByTarget.get(targetId);
+    if (expectedSessionId != null && sessionId !== expectedSessionId) return;
     this.rendererRecovery.forget(targetId);
     this.invalidateTargetSession(targetId);
-    const sessionId = this.sessionsByTarget.get(targetId);
     this.targetsBySession.delete(sessionId);
     this.networkRequestsBySession.delete(sessionId);
     this.responseBodies.drop(sessionId);

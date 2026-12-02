@@ -14,6 +14,7 @@ import { OwnedDisplay } from './viewer-display.mjs';
 import {
   buildBenchmarkKernelEnv,
   buildChildEnv,
+  buildDirectKernelConfigToml,
   CELL_SPECS,
   compareCell,
   directKernelStateDir,
@@ -211,6 +212,7 @@ async function runCharioxArm(runIndex, runDir) {
     if (useScopedDirect) {
       const kernelStateDir = directKernelStateDir(kernelHome, directDaemonId);
       await mkdir(kernelStateDir, { recursive: true, mode: 0o700 });
+      await writeFile(path.join(kernelHome, 'config.toml'), buildDirectKernelConfigToml(kernelStateDir), { mode: 0o600 });
       const kernelJwt = signScopedKernelToken({
         issuer: scopedIssuer,
         secret: scopedSecret,

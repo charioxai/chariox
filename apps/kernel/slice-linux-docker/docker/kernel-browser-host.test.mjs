@@ -4575,15 +4575,32 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab acro
     await host.request({ op: 'open', url: 'about:blank' });
 
     let failMode = 'none';
+    let holdSetupSessionTarget = null;
+    let setupPausedResolve = null;
+    let releaseSetupPause = null;
+    let pendingAttachReachedResolve = null;
+    let rejectPendingAttach = null;
     connection.send = async (method, params, session) => {
       if (method === 'Target.attachToTarget' && failAttachTarget && params?.targetId === failAttachTarget) {
         if (failMode === 'reject') throw new Error('Target closed or detached during session initialization.');
-        if (failMode === 'hang') return await new Promise(() => {});
+        if (failMode === 'hang') {
+          pendingAttachReachedResolve?.();
+          return await new Promise((_resolve, reject) => { rejectPendingAttach = reject; });
+        }
+      }
+      if (method === 'Page.enable' && holdSetupSessionTarget && host.browser.targetsBySession.get(session) === holdSetupSessionTarget) {
+        setupPausedResolve?.();
+        await new Promise(resolve => { releaseSetupPause = resolve; });
       }
       if (method === 'Page.navigate' && params?.url) navigatedUrls.push(params.url);
       if (method === 'Target.createTarget' && failAttachTarget === 'NEXT') {
         const res = await origSend(method, params, session);
         failAttachTarget = res.targetId;
+        return res;
+      }
+      if (method === 'Target.createTarget' && holdSetupSessionTarget === 'NEXT') {
+        const res = await origSend(method, params, session);
+        holdSetupSessionTarget = res.targetId;
         return res;
       }
       return origSend(method, params, session);
@@ -4634,7 +4651,8 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab acro
     connection.send = origSendWithClose;
     for (const f of fillerTabs) host.tabs.delete(f.tab_id);
 
-    // 2. Concurrent Open registering a deferred destination while reconcile awaits retired-target frame cleanup must not be swept.
+    // 2. Concurrent Open that attaches a real target and publishes its CDP session while reconcile
+    // awaits retired-target frame cleanup must keep its session binding, deferred destination, and commit.
     let releaseFrameCleanup;
     const origForget = host.browser.forgetTarget.bind(host.browser);
     host.browser.sessionsByTarget.set('retired-target-cleanup', 'session-retired-cleanup');
@@ -4649,25 +4667,72 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab acro
     };
     const reconcileDuringCleanup = host.browser.reconcile(host.viewport());
     await cleanupWaiting;
-    host.browser.deferredOpenOptionsByTarget.set('concurrent-open-target', { navigateUrl: 'https://example.com/concurrent-during-reconcile' });
+    host.spareTargetId = null;
+    host.spareTargetPromise = null;
+    failAttachTarget = null;
+    holdSetupSessionTarget = 'NEXT';
+    const setupPaused = new Promise(resolve => { setupPausedResolve = resolve; });
+    const concurrentOpen = await host.request({
+      op: 'open',
+      url: 'https://example.com/concurrent-during-reconcile',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    await setupPaused;
+    const concurrentTargetId = host.tabs.get(concurrentOpen.tab_id)?.target_id;
+    assert.ok(concurrentTargetId && concurrentTargetId !== 'NEXT', 'concurrent Open created a real target');
+    const publishedSessionId = host.browser.sessionsByTarget.get(concurrentTargetId);
+    assert.ok(publishedSessionId, 'concurrent Open published its CDP session while setup was still running');
+    const pendingAttempt = host.browser.targetSessionAttempts.get(concurrentTargetId);
+    assert.ok(pendingAttempt && !pendingAttempt.invalidated, 'concurrent Open session setup is still active before reconcile finishes');
+    host.browser.deferredOpenOptionsByTarget.set('concurrent-unattached-open', { navigateUrl: 'https://example.com/concurrent-unattached' });
     releaseFrameCleanup();
     await reconcileDuringCleanup;
     host.browser.forgetTarget = origForget;
     assert.equal(
-      host.browser.deferredOpenOptionsByTarget.get('concurrent-open-target')?.navigateUrl,
-      'https://example.com/concurrent-during-reconcile',
-      'deferred Open registered while reconcile awaited frame cleanup must not be swept',
+      host.browser.sessionsByTarget.get(concurrentTargetId),
+      publishedSessionId,
+      'reconcile cleanup must preserve CDP session published by concurrent Open during cleanup',
     );
-    host.browser.deferredOpenOptionsByTarget.delete('concurrent-open-target');
+    assert.equal(
+      host.browser.targetsBySession.get(publishedSessionId),
+      concurrentTargetId,
+      'reconcile cleanup must preserve reverse target lookup for concurrent Open session',
+    );
+    assert.equal(pendingAttempt.invalidated, false, 'reconcile cleanup must not invalidate concurrent Open in-flight setup');
+    assert.equal(
+      host.browser.deferredOpenOptionsByTarget.get('concurrent-unattached-open')?.navigateUrl,
+      'https://example.com/concurrent-unattached',
+      'unattached deferred Open registered while reconcile awaited frame cleanup must not be swept',
+    );
+    host.browser.deferredOpenOptionsByTarget.delete('concurrent-unattached-open');
+    releaseSetupPause();
+    holdSetupSessionTarget = null;
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(
+      navigatedUrls.includes('https://example.com/concurrent-during-reconcile'),
+      'concurrent Open finishes Page.navigate cleanly on its preserved session after reconcile completes',
+    );
+    const concurrentSub = await host.handle({
+      id: 'concurrent-sub',
+      method: 'host.browser',
+      params: { op: 'mirror_subscribe', tab_id: concurrentOpen.tab_id, generation: concurrentOpen.generation, device_scale_factor: 1, wire: 2 },
+    });
+    assert.equal(concurrentSub.ok, true, 'Mirror2 subscribe succeeds on concurrent Open tab after reconcile');
+    await host.handle({ id: 'concurrent-sub-close', method: 'host.browser', params: { op: 'mirror_close', subscription_id: concurrentSub.result.subscription_id, generation: concurrentOpen.generation } });
 
-    // 3. Close the production CDP pipe while Open's OWN Target.attachToTarget is still pending (never rejecting early).
+    // 3. Close the production CDP pipe while Open's OWN Target.attachToTarget is pending and reject the in-flight attach on pipe loss.
+    host.spareTargetId = null;
+    host.spareTargetPromise = null;
     failAttachTarget = 'NEXT';
     failMode = 'hang';
+    const pendingAttachReached = new Promise(resolve => { pendingAttachReachedResolve = resolve; });
     const pendingOpened = await host.request({
       op: 'open',
       url: 'https://example.com/pipe-closed-during-own-open',
       mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
     });
+    await pendingAttachReached;
+    assert.equal(typeof rejectPendingAttach, 'function', 'second deferred Open reached its own pending Target.attachToTarget call');
     assert.ok(host.tabs.has(pendingOpened.tab_id), 'second deferred Open has its own in-flight attach pending');
     const retiredBrowser = host.browser;
     let retiredReconnects = 0;
@@ -4677,6 +4742,7 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab acro
     pipeOpen = false;
     for (const handler of [...handlers]) handler({ method: 'Chariox.browserDisconnected' });
     retiredBrowser.invalidateConnection(connection);
+    rejectPendingAttach(new Error('CDP pipe closed'));
     await new Promise(resolve => setTimeout(resolve, 35));
     assert.equal(unhandled.length, 0, 'closed pipe during Open own pending attach must not throw unhandledRejection');
     assert.equal(retiredReconnects, 0, 'retired controller must not attempt ensureConnection() when Open own attach rejects on pipe close');

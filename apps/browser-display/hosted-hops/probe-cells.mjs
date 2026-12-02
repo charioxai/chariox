@@ -1180,6 +1180,13 @@ export function directKernelStateDir(kernelHome, daemonId) {
   return path.join(kernelHome, 'kernels', daemonId);
 }
 
+export function buildDirectKernelConfigToml(kernelStateDir) {
+  // UserStateConfig::default() sets state.path = "~/.chariox/state/kernel.db", which resolves
+  // private_runtime_state_root() to <kernelHome>/state/. Point state.path into the per-kernel
+  // state directory so chariox-kernel loads <kernelStateDir>/cloud-relay.json cleanly.
+  return `[state]\npath = ${JSON.stringify(path.join(kernelStateDir, 'state.db'))}\n`;
+}
+
 /** Build the child environment for the benchmark kernel, clearing inherited relay overrides on direct runs. */
 export function buildBenchmarkKernelEnv(parentEnv, {
   preserveHome = false,

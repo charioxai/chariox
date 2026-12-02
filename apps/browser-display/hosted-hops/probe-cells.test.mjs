@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBenchmarkKernelEnv, buildCellCarrierRecord, buildChildEnv, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, directKernelStateDir, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, queryLocalKernelRelayState, resolveTrialPlan, selectPostLayoutResizeSample, validateResizeTransition, waitForDirectKernelRelayRegistration } from './probe-cells.mjs';
+import { buildBenchmarkKernelEnv, buildCellCarrierRecord, buildChildEnv, buildDirectKernelConfigToml, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, directKernelStateDir, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, queryLocalKernelRelayState, resolveTrialPlan, selectPostLayoutResizeSample, validateResizeTransition, waitForDirectKernelRelayRegistration } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -887,6 +887,11 @@ test('direct benchmark kernel setup seeds per-kernel state dir and strips inheri
     directKernelStateDir(kernelHome, daemonId),
     '/tmp/bench-run/state/chariox-home/kernels/kernel-direct-abcdef123456',
     'direct cloud-relay.json resolves beside default_durable_state_path under kernels/<daemon-id>',
+  );
+  assert.equal(
+    buildDirectKernelConfigToml(directKernelStateDir(kernelHome, daemonId)),
+    '[state]\npath = "/tmp/bench-run/state/chariox-home/kernels/kernel-direct-abcdef123456/state.db"\n',
+    'config.toml points state.path into the per-kernel state dir so private_runtime_state_root() reads that dir',
   );
 
   const parentEnv = {
