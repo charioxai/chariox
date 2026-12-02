@@ -1,5 +1,5 @@
 // Row 664: a promised tool-refresh continuation survives a kernel restart.
-// A real Codex agent is asked to open a page in the kernel browser. It calls chariox.load_kernel_browser, which answers
+// A real agent (account-free OpenCode by default, or Codex on a linked profile) is asked to open a page in the kernel browser. It calls chariox.load_kernel_browser, which answers
 // after_provider_reload ("end this turn; Chariox refreshes the tools and continues the request"), and ends its turn.
 // The turn's task then waits, Working, for the continuation task-catalog:<P>. Right then (before the relaunch starts the
 // continuation) the drill restarts the kernel: --mode cold stops it by its exact PID and starts it again on the same
@@ -7,10 +7,10 @@
 // PASS: a task-catalog:<P> turn starts after the restart, the agent answers with the page title and the task is done.
 // FAIL: no continuation turn starts; the task later ends interrupted.
 // Timing: a 100 ms read of the task finds the binding the moment the loader turn ends; the relaunch that runs the
-// continuation starts about 12 s later, so the restart lands well inside that window (checked: restart-before-continuation).
-// node scripts/drills/catalog-continuation-restart.mjs --kernel-binary <kernel> --codex-profile-path <product CODEX_HOME>
-//   --state-root <~/.chariox/dev/...> --evidence-dir <outside-checkout> [--mode cold|hot] [--stop-signal SIGTERM|SIGKILL]
-//   [--model gpt-6-luna] [--outcome-s 300]
+// continuation starts later, so the restart lands inside that window (checked: restart-before-continuation).
+// node scripts/drills/catalog-continuation-restart.mjs --kernel-binary <kernel> --state-root <~/.chariox/dev/...>
+//   --evidence-dir <outside-checkout> [--provider opencode|codex] [--codex-profile-path <product CODEX_HOME>]
+//   [--mode cold|hot] [--stop-signal SIGTERM|SIGKILL] [--model <model>] [--outcome-s 300]
 // Task and history rows are read from the drill kernel's own state files, read-only; nothing is written to them.
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -22,12 +22,15 @@ import { drillFlags, startDrillKernel, until } from "./own-kernel.mjs"
 
 const { flags, need } = drillFlags(process.argv)
 const binary = need("--kernel-binary"), stateRoot = need("--state-root"), evidence = need("--evidence-dir")
-const codexProfilePath = need("--codex-profile-path")
+const provider = flags.get("--provider") ?? "opencode"
+if (!["opencode", "codex"].includes(provider)) throw new Error("--provider must be opencode or codex")
+const codexProfilePath = provider === "codex" ? need("--codex-profile-path") : null
 const mode = flags.get("--mode") ?? "cold"
 if (!["cold", "hot"].includes(mode)) throw new Error("--mode must be cold or hot")
 const stopSignal = flags.get("--stop-signal") ?? "SIGTERM"
 if (!["SIGTERM", "SIGKILL"].includes(stopSignal)) throw new Error("--stop-signal must be SIGTERM or SIGKILL")
-const model = flags.get("--model") ?? "gpt-6-luna"
+const model = flags.get("--model") ?? (provider === "codex" ? "gpt-6-luna" : "opencode/big-pickle")
+const variant = provider === "codex" ? "low" : null
 const outcomeMs = Number(flags.get("--outcome-s") ?? 300) * 1000
 const request = "open https://example.com in the kernel browser and tell me its title"
 const title = "Example Domain"
@@ -36,7 +39,7 @@ const sql = (db, query) => JSON.parse(execFileSync("sqlite3", ["-readonly", "-js
 const checks = []
 function check(k, id, passed, detail) {
   checks.push({ id, status: passed ? "PASS" : "FAIL", detail })
-  writeFileSync(join(evidence, "verdict.json"), JSON.stringify({ mode, stop_signal: stopSignal, checks }, null, 2) + "\n")
+  writeFileSync(join(evidence, "verdict.json"), JSON.stringify({ mode, stop_signal: stopSignal, provider, model, checks }, null, 2) + "\n")
   k.note(id, { passed })
 }
 
@@ -45,6 +48,7 @@ const k = await startDrillKernel({
   extraEnv: {
     CHARIOX_ROOM_AGENT_TOOLS: "1", CHARIOX_KERNEL_BROWSER_EXECUTABLE: "/usr/bin/google-chrome",
     CHARIOX_KERNEL_BROWSER_HEADLESS: "1", CHARIOX_KERNEL_BROWSER_DISPLAY: "0",
+    CHARIOX_OPENCODE_BIN: process.env.CHARIOX_DRILL_OPENCODE ?? "/usr/local/bin/opencode",
   },
 })
 // The kernel picks its own database paths under its private home: find the ones holding the tables read here.
@@ -83,15 +87,20 @@ async function attach() {
   return attached
 }
 try {
-  k.note("binary", { sha256: createHash("sha256").update(readFileSync(binary)).digest("hex"), mode, stop_signal: stopSignal, model })
-  const profile = (await k.rpc({ LinkProviderAccountProfile: { provider: "codex", label: "cat664", path: codexProfilePath } })).ProviderAccountProfile.profile.profile_id
-  await k.rpc({ RefreshProviderAccountProfile: { provider: "codex", account_profile: profile } })
+  k.note("binary", { sha256: createHash("sha256").update(readFileSync(binary)).digest("hex"), mode, stop_signal: stopSignal, provider, model })
+  let profile
+  if (provider === "codex") {
+    profile = (await k.rpc({ LinkProviderAccountProfile: { provider, label: "cat664", path: codexProfilePath } })).ProviderAccountProfile.profile.profile_id
+    await k.rpc({ RefreshProviderAccountProfile: { provider, account_profile: profile } })
+  } else {
+    profile = (await k.rpc({ GetProviderAccountProfile: { provider, account_profile: "default" } })).ProviderAccountProfile.profile.profile_id
+  }
   const work = join(k.dir, "work", "cat664")
   mkdirSync(work, { recursive: true })
-  const made = (await k.rpc({ CreateSession: { workspace_id: work, worktree_id: work, alias: "cat664", agent_defaults: { provider: "codex", account_profile: profile, model, effort: "low", permission_level: "yolo" } } })).SessionCreated
+  const made = (await k.rpc({ CreateSession: { workspace_id: work, worktree_id: work, alias: "cat664", agent_defaults: { provider, account_profile: profile, model, effort: "low", permission_level: "yolo" } } })).SessionCreated
   room = made.session.id; agent = made.agent.id
   const attached = await attach()
-  await k.rpc({ LaunchProviderRun: { session_id: room, agent_id: agent, adapter_key: "codex", provider: "codex", account_profile: profile, model, variant: "low", native_tui: false } })
+  await k.rpc({ LaunchProviderRun: { session_id: room, agent_id: agent, adapter_key: provider, provider, account_profile: profile, model, variant, native_tui: false } })
   await k.rpc(submitPromptRequest(room, attached, agent, request, []))
   const submittedAt = Date.now()
   k.note("request-submitted", { room, agent, request })
