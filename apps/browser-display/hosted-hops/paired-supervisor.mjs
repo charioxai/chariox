@@ -23,6 +23,7 @@ import {
   resolveTrialPlan,
   startFixtureServer,
   startTlsProxy,
+  waitForDirectKernelRelayRegistration,
 } from './probe-cells.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -290,24 +291,13 @@ async function runCharioxArm(runIndex, runDir) {
     if (!daemonId) throw new Error('chariox-kernel did not register active kernel within 25s');
 
     if (useScopedDirect) {
-      const regDeadline = Date.now() + 15000;
-      let registered = false;
-      const { readdir } = await import('node:fs/promises');
-      while (Date.now() < regDeadline && !registered) {
-        try {
-          const files = await readdir(logsDir);
-          for (const f of files) {
-            if (!f.endsWith('.ndjson')) continue;
-            const text = await readFile(path.join(logsDir, f), 'utf8');
-            if (text.includes('relay registration accepted') && text.includes('"cloud_profile_present":true')) {
-              registered = true;
-              break;
-            }
-          }
-        } catch {}
-        if (!registered) await new Promise(r => setTimeout(r, 150));
-      }
-      if (!registered) throw new Error('direct-arm chariox-kernel did not load cloud-relay.json and complete scoped relay registration within 15s');
+      await waitForDirectKernelRelayRegistration({
+        kernelPort,
+        kernelHome,
+        expectedDaemonId: directDaemonId,
+        expectedRelayUrl: `ws://127.0.0.1:${relayPort}`,
+        timeoutMs: 15000,
+      });
     }
 
     let machineId = 'local-dev-machine';

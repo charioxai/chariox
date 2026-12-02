@@ -7,6 +7,7 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import { execFileSync } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1227,4 +1228,162 @@ export function buildBenchmarkKernelEnv(parentEnv, {
     ...(kernelBrowserScript ? { CHARIOX_KERNEL_BROWSER_SCRIPT: kernelBrowserScript } : {}),
     LD_LIBRARY_PATH: ldLibraryPath ?? parentEnv.LD_LIBRARY_PATH ?? '',
   });
+}
+
+function encodeWsTextFrame(text) {
+  const payload = Buffer.from(text, 'utf8');
+  const mask = randomBytes(4);
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, 0x80 | payload.length]);
+  } else if (payload.length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  const masked = Buffer.alloc(payload.length);
+  for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
+  return Buffer.concat([header, mask, masked]);
+}
+
+function decodeWsFrames(buf) {
+  const messages = [];
+  let offset = 0;
+  while (offset + 2 <= buf.length) {
+    const opcode = buf[offset] & 0x0f;
+    const masked = (buf[offset + 1] & 0x80) !== 0;
+    let len = buf[offset + 1] & 0x7f;
+    let pos = offset + 2;
+    if (len === 126) {
+      if (pos + 2 > buf.length) break;
+      len = buf.readUInt16BE(pos);
+      pos += 2;
+    } else if (len === 127) {
+      if (pos + 8 > buf.length) break;
+      len = Number(buf.readBigUInt64BE(pos));
+      pos += 8;
+    }
+    const maskBytes = masked ? 4 : 0;
+    if (pos + maskBytes + len > buf.length) break;
+    let payload = buf.subarray(pos + maskBytes, pos + maskBytes + len);
+    if (masked) {
+      const mask = buf.subarray(pos, pos + 4);
+      const out = Buffer.alloc(len);
+      for (let i = 0; i < len; i++) out[i] = payload[i] ^ mask[i & 3];
+      payload = out;
+    }
+    if (opcode === 0x1) messages.push(payload.toString('utf8'));
+    offset = pos + maskBytes + len;
+  }
+  return { messages, rest: buf.subarray(offset) };
+}
+
+/** Query the live kernel's authoritative RelayStatus and CloudRelayStatus over local IPC (independent of log level). */
+export async function queryLocalKernelRelayState({ kernelPort, kernelHome, timeoutMs = 2000 }) {
+  const tokenPath = path.join(kernelHome, 'state', 'kernel-local-auth', `${kernelPort}.token`);
+  const token = readFileSync(tokenPath, 'utf8').trim();
+  if (!token) throw new Error(`empty kernel local auth token at ${tokenPath}`);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: kernelPort,
+      path: '/kernel',
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const timer = setTimeout(() => {
+      req.destroy();
+      reject(new Error('local kernel RelayStatus query timed out'));
+    }, timeoutMs);
+    let socket = null;
+    const done = (err, value) => {
+      clearTimeout(timer);
+      try { socket?.destroy(); } catch {}
+      if (err) reject(err);
+      else resolve(value);
+    };
+    req.on('error', err => done(err));
+    req.on('response', res => done(new Error(`unexpected HTTP ${res.statusCode} on /kernel`)));
+    req.on('upgrade', (_res, sock, head) => {
+      socket = sock;
+      const relayReqId = randomUUID();
+      const cloudReqId = randomUUID();
+      let relayStatus = null;
+      let cloudProfile = undefined;
+      let pendingBuf = head?.length ? Buffer.from(head) : Buffer.alloc(0);
+      const onChunk = chunk => {
+        pendingBuf = Buffer.concat([pendingBuf, chunk]);
+        const { messages, rest } = decodeWsFrames(pendingBuf);
+        pendingBuf = rest;
+        for (const msg of messages) {
+          let frame;
+          try { frame = JSON.parse(msg); } catch { continue; }
+          if (frame.request_id === relayReqId) {
+            if (frame.error) return done(new Error(frame.error.message ?? 'RelayStatus failed'));
+            relayStatus = frame.response?.RelayStatus?.status ?? frame.RelayStatus?.status ?? null;
+          } else if (frame.request_id === cloudReqId) {
+            if (frame.error) return done(new Error(frame.error.message ?? 'CloudRelayStatus failed'));
+            cloudProfile = frame.response?.CloudRelayStatus?.profile ?? frame.CloudRelayStatus?.profile ?? null;
+          }
+          if (relayStatus !== null && cloudProfile !== undefined) {
+            return done(null, { relayStatus, cloudProfile });
+          }
+        }
+      };
+      sock.on('data', onChunk);
+      sock.on('error', err => done(err));
+      sock.on('close', () => {
+        if (relayStatus === null || cloudProfile === undefined) done(new Error('kernel socket closed before status replies'));
+      });
+      if (pendingBuf.length) onChunk(Buffer.alloc(0));
+      sock.write(encodeWsTextFrame(JSON.stringify({ type: 'request', request_id: relayReqId, command_id: relayReqId, request: { RelayStatus: null } })));
+      sock.write(encodeWsTextFrame(JSON.stringify({ type: 'request', request_id: cloudReqId, command_id: cloudReqId, request: { CloudRelayStatus: null } })));
+    });
+    req.end();
+  });
+}
+
+/** Wait for the spawned direct-arm kernel to report live scoped relay registration and matching Cloud profile. */
+export async function waitForDirectKernelRelayRegistration({
+  kernelPort,
+  kernelHome,
+  expectedDaemonId,
+  expectedRelayUrl,
+  timeoutMs = 15000,
+  pollIntervalMs = 150,
+  queryState = queryLocalKernelRelayState,
+}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastReason = 'kernel local auth / status not yet ready';
+  while (Date.now() < deadline) {
+    try {
+      const { relayStatus, cloudProfile } = await queryState({ kernelPort, kernelHome, timeoutMs: Math.min(2000, Math.max(250, deadline - Date.now())) });
+      if (relayStatus?.registration_refused) {
+        throw new Error(`direct-arm kernel relay registration refused: ${relayStatus.registration_refused.reason ?? 'unknown'}`);
+      }
+      const daemonMatch = relayStatus?.daemon_id === expectedDaemonId;
+      const relayMatch = !expectedRelayUrl || relayStatus?.relay_url === expectedRelayUrl;
+      const profileMatch = cloudProfile?.kernel_id === expectedDaemonId;
+      if (relayStatus?.connected === true && daemonMatch && relayMatch && profileMatch) {
+        return { relayStatus, cloudProfile };
+      }
+      lastReason = `connected=${relayStatus?.connected} daemon_id=${relayStatus?.daemon_id} relay_url=${relayStatus?.relay_url} profile_kernel_id=${cloudProfile?.kernel_id ?? null}`;
+    } catch (error) {
+      if (/registration refused/i.test(error?.message ?? '')) throw error;
+      lastReason = error?.message ?? String(error);
+    }
+    await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
+  }
+  throw new Error(`direct-arm chariox-kernel did not complete scoped relay registration within ${timeoutMs}ms (${lastReason})`);
 }

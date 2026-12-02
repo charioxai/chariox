@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBenchmarkKernelEnv, buildCellCarrierRecord, buildChildEnv, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, directKernelStateDir, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, resolveTrialPlan, selectPostLayoutResizeSample, validateResizeTransition } from './probe-cells.mjs';
+import { buildBenchmarkKernelEnv, buildCellCarrierRecord, buildChildEnv, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, directKernelStateDir, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, queryLocalKernelRelayState, resolveTrialPlan, selectPostLayoutResizeSample, validateResizeTransition, waitForDirectKernelRelayRegistration } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -937,4 +937,111 @@ test('direct benchmark kernel setup seeds per-kernel state dir and strips inheri
   assert.equal('A' in cleaned, false);
   assert.equal(cleaned.B, '2');
   assert.equal(cleaned.C, '3');
+});
+
+test('waitForDirectKernelRelayRegistration checks live kernel IPC state independently of reused logs or warn log level', async () => {
+  const { createHash } = await import('node:crypto');
+  const http = await import('node:http');
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+
+  const root = mkdtempSync(path.join(tmpdir(), 'chariox-direct-ready-'));
+  const logsDir = path.join(root, 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  // Seed a stale log from a prior run in a reused directory AND verify CHARIOX_LOG_LEVEL=warn does not affect IPC readiness.
+  writeFileSync(path.join(logsDir, '0000-old-daemon.ndjson'), '{"cloud_profile_present":true,"message":"relay registration accepted"}\n');
+
+  let connected = false;
+  let seenAuth = null;
+  let seenRequests = 0;
+  const server = http.createServer();
+  server.on('upgrade', (req, socket) => {
+    seenAuth = req.headers.authorization ?? null;
+    const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const sendText = text => {
+      const payload = Buffer.from(text, 'utf8');
+      const header = payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      socket.write(Buffer.concat([header, payload]));
+    };
+    let buf = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 6) {
+        let len = buf[1] & 0x7f;
+        let pos = 2;
+        if (len === 126) { if (buf.length < 8) break; len = buf.readUInt16BE(2); pos = 4; }
+        if (buf.length < pos + 4 + len) break;
+        const mask = buf.subarray(pos, pos + 4);
+        const data = Buffer.alloc(len);
+        for (let i = 0; i < len; i++) data[i] = buf[pos + 4 + i] ^ mask[i & 3];
+        buf = buf.subarray(pos + 4 + len);
+        const frame = JSON.parse(data.toString('utf8'));
+        seenRequests++;
+        if ('RelayStatus' in frame.request) {
+          sendText(JSON.stringify({
+            request_id: frame.request_id,
+            response: { RelayStatus: { status: { connected, daemon_id: 'kernel-direct-live', relay_url: 'ws://127.0.0.1:45555', registration_refused: null } } },
+          }));
+        } else if ('CloudRelayStatus' in frame.request) {
+          sendText(JSON.stringify({
+            request_id: frame.request_id,
+            response: { CloudRelayStatus: { profile: { kernel_id: 'kernel-direct-live' } } },
+          }));
+        }
+      }
+    });
+  });
+
+  try {
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const authDir = path.join(root, 'state', 'kernel-local-auth');
+    mkdirSync(authDir, { recursive: true });
+    writeFileSync(path.join(authDir, `${port}.token`), 'test-local-auth-token\n');
+
+    // First poll sees connected=false (must ignore stale old log in reused dir!), then flips to true.
+    setTimeout(() => { connected = true; }, 60);
+    const res = await waitForDirectKernelRelayRegistration({
+      kernelPort: port,
+      kernelHome: root,
+      expectedDaemonId: 'kernel-direct-live',
+      expectedRelayUrl: 'ws://127.0.0.1:45555',
+      timeoutMs: 3000,
+      pollIntervalMs: 25,
+      queryState: queryLocalKernelRelayState,
+    });
+    assert.equal(seenAuth, 'Bearer test-local-auth-token');
+    assert.ok(seenRequests >= 4, 'waited past initial disconnected state instead of trusting stale logs');
+    assert.equal(res.relayStatus.connected, true);
+    assert.equal(res.cloudProfile.kernel_id, 'kernel-direct-live');
+
+    // Refused registration fails immediately without waiting for timeout.
+    await assert.rejects(
+      waitForDirectKernelRelayRegistration({
+        kernelPort: port,
+        kernelHome: root,
+        expectedDaemonId: 'kernel-direct-live',
+        expectedRelayUrl: 'ws://127.0.0.1:45555',
+        timeoutMs: 3000,
+        pollIntervalMs: 25,
+        queryState: async () => ({
+          relayStatus: { connected: false, daemon_id: 'kernel-direct-live', relay_url: 'ws://127.0.0.1:45555', registration_refused: { reason: 'invalid_token' } },
+          cloudProfile: { kernel_id: 'kernel-direct-live' },
+        }),
+      }),
+      /registration refused: invalid_token/,
+    );
+  } finally {
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

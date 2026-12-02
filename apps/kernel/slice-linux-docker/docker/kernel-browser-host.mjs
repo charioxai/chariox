@@ -975,17 +975,23 @@ export class KernelBrowserHost {
           if (current && current.target_id === targetId && !current.document_id && typeof doc === "string" && doc) {
             current.document_id = doc;
           }
-        }, error => {
-          // If the target is already gone or the browser disconnected, retire the provisional tab.
-          // Otherwise browser.deferredOpenOptionsByTarget retains the unsent navigateUrl so the next
-          // resolvePageTarget / viewer mirror_subscribe recovers the session and dispatches Page.navigate.
-          const gone = browser !== this.browser || browser.connection?.isOpen?.() === false
-            || /no target|target.*closed|session.*closed/i.test(error?.message ?? "");
-          if (gone) {
+        }, () => {
+          // If the browser restarted or disconnected, retire the provisional tab immediately.
+          if (browser !== this.browser || browser.connection?.isOpen?.() === false) {
             browser.deferredOpenOptionsByTarget?.delete(targetId);
             const current = this.tabs.get(tabId);
             if (current && current.target_id === targetId) this.tabs.delete(tabId);
+            return;
           }
+          // A session-only detach (e.g. Target.detachedFromTarget during attach) leaves the page target alive in Chromium.
+          // Confirm via Target.getTargetInfo before retiring the provisional tab or dropping its unsent navigation.
+          void browser.connection.send("Target.getTargetInfo", { targetId }).then(() => {}, infoErr => {
+            if (browser === this.browser && /no target|target.*not found/i.test(infoErr?.message ?? "")) {
+              browser.deferredOpenOptionsByTarget?.delete(targetId);
+              const current = this.tabs.get(tabId);
+              if (current && current.target_id === targetId) this.tabs.delete(tabId);
+            }
+          });
         });
         return { deferredSession: true };
       }

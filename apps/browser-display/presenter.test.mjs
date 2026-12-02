@@ -614,3 +614,25 @@ test('MP-08/MP-10 partial tiles after closed worker with unrecoverable track-onl
   globalThis.Worker=prevWorker;globalThis.OffscreenCanvas=prevOffscreen;globalThis.createImageBitmap=prevBitmap;
  }
 });
+
+test('MP-08/MP-10 push display awaits options.beforeAck before sending display_ack on active push stream',async()=>{
+ const f=pushFixture();
+ f.transport.kernelProtocolVersion=1025;
+ const gates=[];
+ const stream=await attachBrowserDisplay({width:1,height:1},f.transport,{tab_id:'t',generation:1},{
+  idleMs:20,
+  beforeAck:frame=>new Promise(resolve=>{gates.push({seq:frame.sequence,resolve});}),
+ });
+ stream.presenter.present=async frame=>{stream.presenter.sequence=frame.sequence;return true};
+ try{
+  const ackSeqs=()=>f.ops.filter(c=>c.op==='display_ack').map(c=>c.sequence);
+  assert.deepEqual(ackSeqs(),[0],'initial ack 0 opens push stream');
+  f.emit({sequence:1,kind:'video',key:true});
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(gates.length,1,'beforeAck called for pushed frame 1');
+  assert.deepEqual(ackSeqs(),[0],'display_ack for frame 1 waits while beforeAck gate is held');
+  gates[0].resolve();
+  await stream.next();
+  assert.deepEqual(ackSeqs(),[0,1],'display_ack for frame 1 fires once beforeAck resolves');
+ }finally{await stream.close();}
+});

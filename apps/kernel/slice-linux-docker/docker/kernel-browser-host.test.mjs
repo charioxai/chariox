@@ -4441,6 +4441,51 @@ test('MP-08/MP-10/MP-11: deferred Open recovers unsent Page.navigate on subseque
     // A second resolve does not double-navigate once dispatched.
     await host.browser.resolvePageTarget(tab.target_id);
     assert.deepEqual(navigatedUrls, ['https://example.com/deferred-recovery'], 'unsent navigation is cleared once dispatched');
+
+    // Session-only detach during deferred Open setup ("Target closed or detached during session initialization.")
+    // must preserve the provisional tab when Target.getTargetInfo confirms the page target is still alive,
+    // allowing a subsequent mirror_subscribe using the returned tab_id to recover and dispatch Page.navigate.
+    let failSessionDetach = true;
+    const detachNavUrls = [];
+    const origMirrorSub = host.mirror.subscribe.bind(host.mirror);
+    host.mirror.subscribe = async (cmd) => {
+      const liveTab = host.tabs.get(cmd.tab_id);
+      assert.ok(liveTab, 'mirror_subscribe finds the preserved provisional tab by returned tab_id');
+      await host.browser.resolvePageTarget(liveTab.target_id);
+      return { subscription_id: 'sub-after-detach', generation: cmd.generation, tab_id: cmd.tab_id };
+    };
+    connection.send = async (method, params, session) => {
+      if (method === 'Target.attachToTarget' && failSessionDetach) {
+        failSessionDetach = false;
+        throw Object.assign(new Error('Target closed or detached during session initialization.'), { code: 'browser_cdp_disconnected' });
+      }
+      if (method === 'Target.getTargetInfo') {
+        return { targetInfo: { targetId: params.targetId, type: 'page', url: 'about:blank' } };
+      }
+      if (method === 'Page.navigate') detachNavUrls.push(params?.url);
+      return origSend(method, params, session);
+    };
+    try {
+      const detachedOpen = await host.request({
+        op: 'open',
+        url: 'https://example.com/session-detach-recovery',
+        mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(host.tabs.has(detachedOpen.tab_id), 'session-only detach preserves provisional tab while target is alive');
+      assert.deepEqual(detachNavUrls, [], 'detached initial session did not dispatch Page.navigate yet');
+      const sub = await host.request({
+        op: 'mirror_subscribe',
+        tab_id: detachedOpen.tab_id,
+        generation: host.generation,
+        device_scale_factor: 1,
+        wire: 2,
+      });
+      assert.equal(sub.subscription_id, 'sub-after-detach');
+      assert.deepEqual(detachNavUrls, ['https://example.com/session-detach-recovery'], 'subsequent mirror_subscribe recovers session and dispatches unsent URL');
+    } finally {
+      host.mirror.subscribe = origMirrorSub;
+    }
     await new Promise(resolve => setTimeout(resolve, 20));
   } finally {
     host.header.update = origHeaderUpdate;

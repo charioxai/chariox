@@ -534,6 +534,8 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       onTiming('client_present_total', at);
       options.onAccepted?.(frame);
       if (presenter.wasDrawn(frame) !== false) options.onPresented?.(frame,presenter.outcomes.get(frame));
+      if (options.beforeAck) await options.beforeAck(frame);
+      if (failure || closed) return;
       ack(frame.sequence);
       unread.push(frame); if (unread.length > 64) unread.shift();
       for (const wake of waiters) wake();
