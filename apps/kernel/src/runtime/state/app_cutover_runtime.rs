@@ -1,5 +1,6 @@
 //! Host-wide L17 predecessor App Tab cutover barrier orchestration.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -16,6 +17,13 @@ use crate::transport::room_browser_controller::{
 /// App Tab admission on a live host indefinitely.
 const APP_TAB_CUTOVER_LEASE_TTL: Duration = Duration::from_secs(300);
 const MAX_SAVED_CUTOVER_RECEIPTS: usize = 128;
+static NEXT_CUTOVER_SAVE_RECEIPT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Default)]
+pub(crate) struct AppTabCutoverLeaseState {
+    pub active: Option<AppTabCutoverLease>,
+    pub used_operation_ids: BTreeSet<String>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct AppTabCutoverLease {
@@ -45,9 +53,11 @@ impl KernelRuntimeState {
     }
 
     pub(crate) fn record_app_cutover_save_receipt(&self, session_id: &str, mut receipt: Value) {
+        let seq = NEXT_CUTOVER_SAVE_RECEIPT_SEQ.fetch_add(1, Ordering::Relaxed);
         if let Some(obj) = receipt.as_object_mut() {
             obj.entry("scope")
                 .or_insert_with(|| Value::String(format!("room:{session_id}")));
+            obj.insert("recordedSeq".into(), json!(seq));
         }
         let receipt_id = receipt
             .get("saveReceiptId")
@@ -67,34 +77,50 @@ impl KernelRuntimeState {
     }
 
     fn collect_app_cutover_save_receipts(&self, hosts: &[Value]) -> Vec<Value> {
-        let mut seen = BTreeSet::new();
-        let mut receipts = Vec::new();
-        let mut push_receipt = |entry: Value| {
+        let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
+        let mut receipts: Vec<Value> = Vec::new();
+        let mut push_receipt = |mut entry: Value, scope_hint: Option<&str>| {
+            if let (Some(scope), Some(obj)) = (scope_hint, entry.as_object_mut()) {
+                obj.entry("scope")
+                    .or_insert_with(|| Value::String(scope.to_string()));
+            }
             let key = entry
                 .get("saveReceiptId")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             if let Some(id) = key {
-                if !seen.insert(id) {
+                if let Some(&idx) = by_id.get(&id) {
+                    // Merge kernel-authoritative recordedSeq or fuller host metadata into the existing entry.
+                    if let (Some(existing), Some(incoming)) =
+                        (receipts[idx].as_object_mut(), entry.as_object())
+                    {
+                        for (field, val) in incoming {
+                            if field == "recordedSeq" || !existing.contains_key(field) {
+                                existing.insert(field.clone(), val.clone());
+                            }
+                        }
+                    }
                     return;
                 }
+                by_id.insert(id, receipts.len());
             }
             receipts.push(entry);
         };
+        if let Ok(guard) = self.owned.app_cutover_save_receipts.lock() {
+            for item in guard.iter() {
+                push_receipt(item.clone(), None);
+            }
+        }
         for host in hosts {
+            let host_scope = host.get("scope").and_then(Value::as_str);
             if let Some(items) = host
                 .get("result")
                 .and_then(|r| r.get("saveReceipts"))
                 .and_then(Value::as_array)
             {
                 for item in items {
-                    push_receipt(item.clone());
+                    push_receipt(item.clone(), host_scope);
                 }
-            }
-        }
-        if let Ok(guard) = self.owned.app_cutover_save_receipts.lock() {
-            for item in guard.iter() {
-                push_receipt(item.clone());
             }
         }
         receipts
@@ -104,10 +130,10 @@ impl KernelRuntimeState {
         let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
             return None;
         };
-        match guard.as_ref() {
+        match guard.active.as_ref() {
             Some(lease) if Instant::now() < lease.expires_at => Some(lease.clone()),
             Some(_) => {
-                *guard = None;
+                guard.active = None;
                 None
             }
             None => None,
@@ -119,9 +145,23 @@ impl KernelRuntimeState {
             .map(|lease| lease.operation_id)
     }
 
+    fn begin_app_tab_cutover_lease(&self, lease: AppTabCutoverLease) -> bool {
+        let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
+            return false;
+        };
+        if !guard.used_operation_ids.insert(lease.operation_id.clone()) {
+            return false;
+        }
+        guard.active = Some(lease);
+        true
+    }
+
     fn set_app_tab_cutover_lease(&self, lease: Option<AppTabCutoverLease>) {
         if let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() {
-            *guard = lease;
+            if let Some(ref entry) = lease {
+                guard.used_operation_ids.insert(entry.operation_id.clone());
+            }
+            guard.active = lease;
         }
     }
 
@@ -176,12 +216,33 @@ impl KernelRuntimeState {
                 }
                 let op_id = requested_op_id
                     .unwrap_or_else(|| format!("cutover-op-{:016x}", rand::random::<u64>()));
-                self.set_app_tab_cutover_lease(Some(AppTabCutoverLease {
+                let new_lease = AppTabCutoverLease {
                     operation_id: op_id.clone(),
                     expires_at: op_started + APP_TAB_CUTOVER_LEASE_TTL,
                     verified_handoff_token: None,
                     committed_for_shutdown: false,
-                }));
+                };
+                if !self.begin_app_tab_cutover_lease(new_lease) {
+                    return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
+                        ready: false,
+                        blockers: vec![json!({
+                            "kind": "cutover_operation_id_reused",
+                            "operationId": op_id,
+                            "message": format!(
+                                "Cutover Begin rejected: operation {} was already used for an earlier capture; call Verify on the active operation or start Begin with a fresh operationId",
+                                op_id
+                            ),
+                        })],
+                        state: json!({
+                            "action": "begin",
+                            "operationId": self.active_app_tab_cutover_operation_id(),
+                            "requestedOperationId": op_id,
+                            "admissionClosed": self.is_app_tab_cutover_active(),
+                            "hosts": [],
+                            "saveReceipts": self.collect_app_cutover_save_receipts(&[]),
+                        }),
+                    });
+                }
                 (
                     BrowserAppViewRequest::CutoverBegin {
                         operation_id: op_id.clone(),
@@ -664,6 +725,16 @@ impl KernelRuntimeState {
             self.set_app_tab_cutover_lease(None);
         }
 
+        let save_receipts = self.collect_app_cutover_save_receipts(&hosts);
+        if matches!(
+            action,
+            AppTabCutoverBarrierAction::Begin
+                | AppTabCutoverBarrierAction::Verify
+                | AppTabCutoverBarrierAction::CommitStop
+        ) {
+            validate_cross_host_saved_resolutions(&hosts, &save_receipts, &mut blockers);
+        }
+
         let admission_closed = self.is_app_tab_cutover_active();
         let mut handoff_token: Option<String> = None;
         let mut lease_remaining_ms: Option<u64> = None;
@@ -756,7 +827,6 @@ impl KernelRuntimeState {
             }
             _ => blockers.is_empty(),
         };
-        let save_receipts = self.collect_app_cutover_save_receipts(&hosts);
         let mut state_obj = serde_json::Map::new();
         state_obj.insert("action".into(), json!(action_label));
         state_obj.insert("operationId".into(), json!(operation_id));
@@ -814,6 +884,162 @@ fn collect_host_cutover_outcome(
         "scope": scope,
         "result": result,
     }));
+}
+
+fn non_empty_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn receipt_matches_resolved_scope(receipt: &Value, resolved: &Value) -> bool {
+    let same_app = match (
+        non_empty_str(receipt, "installation"),
+        non_empty_str(resolved, "installation"),
+    ) {
+        (Some(r_inst), Some(res_inst)) => r_inst == res_inst,
+        _ => match (
+            non_empty_str(receipt, "origin"),
+            non_empty_str(resolved, "origin"),
+        ) {
+            (Some(r_orig), Some(res_orig)) => r_orig == res_orig,
+            _ => false,
+        },
+    };
+    if !same_app {
+        return false;
+    }
+    match (
+        non_empty_str(receipt, "documentKey"),
+        non_empty_str(resolved, "documentKey"),
+    ) {
+        (Some(r_doc), Some(res_doc)) => r_doc == res_doc,
+        _ => true,
+    }
+}
+
+fn receipt_matches_resolved_content(receipt: &Value, resolved: &Value) -> bool {
+    let Some(res_sha) = non_empty_str(resolved, "sha256") else {
+        return false;
+    };
+    if non_empty_str(receipt, "sha256") == Some(res_sha) {
+        return true;
+    }
+    let res_semantics: Vec<&str> = resolved
+        .get("semanticDigests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if res_semantics.is_empty() {
+        return false;
+    }
+    receipt
+        .get("semanticDigests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|digest| res_semantics.contains(&digest))
+}
+
+/// Validates every host-local `Saved` resolution against all kernel-recorded and peer-host
+/// save receipts for the same `(installation/origin, documentKey)` slot. Prevents one Room
+/// controller from passing Begin/Verify/CommitStop against a locally cached save A after
+/// another Room controller saved revision B to the same shared installation slot.
+fn validate_cross_host_saved_resolutions(
+    hosts: &[Value],
+    all_receipts: &[Value],
+    blockers: &mut Vec<Value>,
+) {
+    for host in hosts {
+        let host_scope = non_empty_str(host, "scope").unwrap_or("");
+        let Some(saved_resolutions) = host
+            .get("result")
+            .and_then(|r| r.get("savedResolutions"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for resolved in saved_resolutions {
+            let item_id = non_empty_str(resolved, "itemId").unwrap_or("unknown");
+            let resolved_receipt_id = non_empty_str(resolved, "saveReceiptId");
+            let resolved_revision = non_empty_str(resolved, "savedRevision");
+            let matching: Vec<&Value> = all_receipts
+                .iter()
+                .filter(|receipt| receipt_matches_resolved_scope(receipt, resolved))
+                .collect();
+            let resolved_receipt = resolved_receipt_id.and_then(|rid| {
+                matching
+                    .iter()
+                    .copied()
+                    .find(|receipt| non_empty_str(receipt, "saveReceiptId") == Some(rid))
+            });
+            let resolved_seq = resolved_receipt
+                .and_then(|receipt| receipt.get("recordedSeq"))
+                .and_then(Value::as_u64);
+            let resolved_at = resolved_receipt
+                .and_then(|receipt| receipt.get("recordedAtMs"))
+                .and_then(Value::as_u64)
+                .or_else(|| resolved.get("recordedAtMs").and_then(Value::as_u64))
+                .unwrap_or(0);
+
+            let superseding = matching.iter().copied().find(|other| {
+                let other_id = non_empty_str(other, "saveReceiptId");
+                if resolved_receipt_id.is_some() && other_id == resolved_receipt_id {
+                    return false;
+                }
+                let other_seq = other.get("recordedSeq").and_then(Value::as_u64);
+                let other_at = other
+                    .get("recordedAtMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let other_scope = non_empty_str(other, "scope").unwrap_or("");
+                let other_rev = non_empty_str(other, "savedRevision");
+                let same_revision = resolved_revision.is_some() && other_rev == resolved_revision;
+                let same_content = receipt_matches_resolved_content(other, resolved);
+
+                if let Some(o_seq) = other_seq {
+                    match resolved_seq {
+                        Some(r_seq) if o_seq > r_seq => return !(same_revision && same_content),
+                        None => return !(same_revision && same_content),
+                        _ => return false,
+                    }
+                }
+                if other_at > resolved_at {
+                    return !(same_revision && same_content);
+                }
+                // Cross-host concurrent/same-millisecond (or untimestamped) save without kernel
+                // sequence proof: fail closed if another controller holds a different revision/content.
+                let possibly_newer_or_concurrent =
+                    other_at == 0 || resolved_at == 0 || other_at >= resolved_at;
+                other_scope != host_scope
+                    && possibly_newer_or_concurrent
+                    && !(same_revision && same_content)
+            });
+
+            if let Some(current) = superseding {
+                blockers.push(json!({
+                    "kind": "saved_resolution_superseded",
+                    "scope": host_scope,
+                    "itemId": item_id,
+                    "installation": non_empty_str(resolved, "installation"),
+                    "documentKey": non_empty_str(resolved, "documentKey"),
+                    "saveReceiptId": resolved_receipt_id,
+                    "currentSaveReceiptId": non_empty_str(current, "saveReceiptId"),
+                    "currentSavedRevision": non_empty_str(current, "savedRevision"),
+                    "message": format!(
+                        "Saved draft resolution for {} was superseded by a newer or conflicting backend save ({}) on the same installation slot",
+                        item_id,
+                        non_empty_str(current, "savedRevision").unwrap_or("unknown"),
+                    ),
+                }));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1497,6 +1723,8 @@ mod tests {
             admission_closed: Arc<AtomicBool>,
             resolve_calls: Arc<AtomicUsize>,
             abort_calls: Arc<AtomicUsize>,
+            saved_resolutions: Arc<std::sync::Mutex<Vec<Value>>>,
+            save_receipts: Arc<std::sync::Mutex<Vec<Value>>>,
             stop: oneshot::Sender<()>,
             task: tokio::task::JoinHandle<()>,
         }
@@ -1516,11 +1744,15 @@ mod tests {
             let admission_closed = Arc::new(AtomicBool::new(true));
             let resolve_calls = Arc::new(AtomicUsize::new(0));
             let abort_calls = Arc::new(AtomicUsize::new(0));
+            let saved_resolutions = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let save_receipts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
             let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
             let resolved_c = resolved.clone();
             let admission_c = admission_closed.clone();
             let calls_c = resolve_calls.clone();
             let aborts_c = abort_calls.clone();
+            let saved_res_c = saved_resolutions.clone();
+            let save_rec_c = save_receipts.clone();
             let did = daemon_id.to_string();
             let mid = machine_id.to_string();
             let task = tokio::spawn(async move {
@@ -1606,17 +1838,24 @@ mod tests {
                                                     "blockers": [{ "kind": "cutover_not_started", "message": "controller restarted" }],
                                                 })
                                             } else if resolved_c.load(Ordering::SeqCst) {
+                                                let saved_res = saved_res_c.lock().unwrap().clone();
+                                                let save_recs = save_rec_c.lock().unwrap().clone();
                                                 json!({
                                                     "ready": true,
                                                     "admissionClosed": true,
                                                     "leaseRemainingMs": 290_000,
                                                     "blockers": [],
+                                                    "saveReceipts": save_recs,
+                                                    "savedResolutions": saved_res,
                                                 })
                                             } else {
+                                                let save_recs = save_rec_c.lock().unwrap().clone();
                                                 json!({
                                                     "ready": false,
                                                     "admissionClosed": true,
                                                     "leaseRemainingMs": 290_000,
+                                                    "saveReceipts": save_recs,
+                                                    "savedResolutions": [],
                                                     "blockers": [{
                                                         "kind": "profile_draft",
                                                         "itemId": item_id,
@@ -1688,6 +1927,8 @@ mod tests {
                 admission_closed,
                 resolve_calls,
                 abort_calls,
+                saved_resolutions,
+                save_receipts,
                 stop: stop_tx,
                 task,
             }
@@ -2071,6 +2312,173 @@ mod tests {
             1,
             "second tokenless Abort must reach and unfence remaining Room worker B"
         );
+
+        // 6. Review 6154925563 Finding 1: Repeated Begin with the same operationId MUST be
+        //    rejected without replacing the capture (both while active and after abort).
+        worker_a.admission_closed.store(true, Ordering::SeqCst);
+        worker_b.admission_closed.store(true, Ordering::SeqCst);
+        worker_a.resolved.store(true, Ordering::SeqCst);
+        worker_b.resolved.store(true, Ordering::SeqCst);
+        let (cmd, req) = dispatch_host(
+            "scope-begin-unique-1",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Begin,
+                operation_id: Some("op-room-unique".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, .. } => assert!(ready),
+            other => panic!("unexpected unique begin 1 response: {other:?}"),
+        }
+        let (cmd, req) = dispatch_host(
+            "scope-begin-unique-dup",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Begin,
+                operation_id: Some("op-room-unique".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready, blockers, ..
+            } => {
+                assert!(!ready);
+                assert_eq!(blockers[0]["kind"], json!("cutover_operation_id_reused"));
+            }
+            other => panic!("unexpected duplicate begin response: {other:?}"),
+        }
+
+        // 7. Review 6154925563 Finding 2: Two Room controllers sharing one Univer installation
+        //    ("inst-univer-shared", "slot:workbook"):
+        //    - Room A reconciles its draft against local Save A (rev "1", sha A).
+        //    - Room B saves revision B (rev "2", sha B) to the SAME installation without updating
+        //      Room A's local receipt cache.
+        //    - Both Verify AND CommitStop MUST fail with `saved_resolution_superseded`!
+        let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let receipt_a = json!({
+            "saveReceiptId": "ctrl-save:roomA:call1:1",
+            "savedRevision": "1",
+            "sha256": sha_a,
+            "semanticDigests": [sha_a],
+            "installation": "inst-univer-shared",
+            "origin": "https://univer.room-a.invalid",
+            "documentKey": "slot:workbook",
+            "recordedAtMs": 1_700_000_001_000u64,
+        });
+        let receipt_b = json!({
+            "saveReceiptId": "ctrl-save:roomB:call2:2",
+            "savedRevision": "2",
+            "sha256": sha_b,
+            "semanticDigests": [sha_b],
+            "installation": "inst-univer-shared",
+            "origin": "https://univer.room-b.invalid",
+            "documentKey": "slot:workbook",
+            "recordedAtMs": 1_700_000_002_000u64,
+        });
+        worker_a
+            .save_receipts
+            .lock()
+            .unwrap()
+            .push(receipt_a.clone());
+        worker_a.saved_resolutions.lock().unwrap().push(json!({
+            "itemId": "tab:univer-a",
+            "installation": "inst-univer-shared",
+            "origin": "https://univer.room-a.invalid",
+            "documentKey": "slot:workbook",
+            "sha256": sha_a,
+            "semanticDigests": [sha_a],
+            "saveReceiptId": "ctrl-save:roomA:call1:1",
+            "savedRevision": "1",
+            "recordedAtMs": 1_700_000_001_000u64,
+        }));
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_save_receipt(room_a.id(), receipt_a);
+
+        // Before Room B saves B, Verify succeeds and mints a handoffToken.
+        let (cmd, req) = dispatch_host(
+            "scope-verify-before-room-b-save",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Verify,
+                operation_id: Some("op-room-unique".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        let handoff_before_b = match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
+                assert!(ready, "Verify should pass while Room A's Save A is current");
+                state["handoffToken"].as_str().unwrap().to_string()
+            }
+            other => panic!("unexpected verify before room B save: {other:?}"),
+        };
+
+        // Now Room B saves revision B to the same shared installation slot (Room A's cache still has only A!).
+        worker_b
+            .save_receipts
+            .lock()
+            .unwrap()
+            .push(receipt_b.clone());
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_save_receipt(room_b.id(), receipt_b);
+
+        // CommitStop with the earlier handoffToken MUST be rejected because Save B superseded Save A!
+        let (cmd, req) = dispatch_host(
+            "scope-commit-stop-after-room-b-save",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::CommitStop,
+                operation_id: Some("op-room-unique".into()),
+                handoff_token: Some(handoff_before_b),
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready,
+                blockers,
+                state,
+            } => {
+                assert!(
+                    !ready,
+                    "CommitStop MUST refuse shutdown after Room B superseded Room A's Saved resolution"
+                );
+                assert_eq!(state["committed"], json!(false));
+                assert!(
+                    blockers
+                        .iter()
+                        .any(|b| b["kind"] == json!("saved_resolution_superseded")),
+                    "expected saved_resolution_superseded blocker, got: {blockers:?}"
+                );
+            }
+            other => panic!("unexpected commit_stop after room B save: {other:?}"),
+        }
+
+        // Verify also reports saved_resolution_superseded AND clears verified_handoff_token!
+        let (cmd, req) = dispatch_host(
+            "scope-verify-after-room-b-save",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Verify,
+                operation_id: Some("op-room-unique".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready, blockers, ..
+            } => {
+                assert!(!ready);
+                assert!(blockers
+                    .iter()
+                    .any(|b| b["kind"] == json!("saved_resolution_superseded")));
+            }
+            other => panic!("unexpected verify after room B save: {other:?}"),
+        }
 
         let _ = worker_a.stop.send(());
         let _ = worker_b.stop.send(());

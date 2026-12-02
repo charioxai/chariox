@@ -285,7 +285,7 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
       await directory(join(root, "releases"), false)
       const releases = await readdir(join(root, "releases"))
       if (releases.some(digest => !/^[a-f0-9]{64}$/.test(digest))) fail("unexpected release material")
-      marker = await recoverUpgrade({
+      const recovered = await recoverUpgrade({
         root,
         markerPath,
         marker,
@@ -299,6 +299,11 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
         env: kernelEnvironment(home, stateRelative, r),
         cutoverBarrier,
       })
+      marker = recovered.marker
+      if (recovered.cutoverOperationConsumed && r.cutoverOperationId) {
+        const { cutoverOperationId: _consumed, ...withoutCutoverOp } = r
+        r = withoutCutoverOp
+      }
       const current = await lstat(join(root, "current"))
       if (!current.isSymbolicLink() || await readlink(join(root, "current")) !== `releases/${marker.releaseDigest.slice(7)}`) fail("active release pointer was changed")
       await directory(join(root, "releases"), false)

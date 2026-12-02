@@ -26,6 +26,9 @@ function fakeConnection(targets = []) {
       if (method === "Browser.getWindowBounds") return { bounds: { windowState: this.windowState } };
       if (method === "Browser.setWindowBounds") this.windowState = params.bounds.windowState;
       if (method === "Page.getFrameTree") return { frameTree: { frame: { loaderId: this.loaderId } } };
+      if (method === "Runtime.evaluate" && String(params?.expression ?? "").includes("__charioxCutoverFence")) {
+        return { result: { value: String(params?.expression ?? "").includes("(true") } };
+      }
       if (method === "Runtime.evaluate" && String(params?.expression ?? "").includes("__charioxCutoverProtectOutgoing")) {
         return { result: { value: { ok: true, hookInstalled: true, dirty: false } } };
       }
@@ -164,7 +167,7 @@ test("opening an installation again shows its one App Tab with the current asset
     entry: "v2.html", assets: [asset("v2.html", "<p>v2</p>")] });
   assert.deepEqual(again, result);
   assert.deepEqual(connection.sent.map((m) => m.method), ["Target.activateTarget", "Browser.getWindowForTarget",
-    "Browser.getWindowBounds", "Runtime.evaluate", "Page.navigate"]);
+    "Browser.getWindowBounds", "Runtime.evaluate", "Runtime.evaluate", "Page.navigate"]);
   assert.equal(connection.sent.at(-1).params.url, "https://app.todo-1.invalid/");
   assert.deepEqual((await tabs.takeCalls()).open_targets, ["t1"]);
   await connection.emit({ method: "Fetch.requestPaused", sessionId: "s1",

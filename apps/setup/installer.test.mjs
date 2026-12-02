@@ -1497,4 +1497,107 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
     ],
   )
   await assert.rejects(lstat(join(h9.root, "upgrade.json")), { code: "ENOENT" })
+
+  // 10. Review 6154925563 Finding 4: Interrupted candidate rollback with an uncaptured Tab
+  //     carries `--cutover-operation <op>` through `recoverUpgrade` for the running candidate
+  //     (preserving its operation-scoped confirmation without starting a replacement Begin),
+  //     then consumes that operationId so `upgradeRelease` starts a fresh Begin on the restored
+  //     predecessor release.
+  const h10 = await harness(t); await installLocal(h10.options)
+  const nextDir10 = join(h10.dir, "cand-10"); await mkdir(nextDir10)
+  const next10 = await setupFixture(nextDir10, { version: "0.6.8", keys: h10.f.keys }); await h10.serve(next10)
+  const prevMarker10 = JSON.parse(await readFile(join(h10.root, "install.json"), "utf8"))
+  // Stage and verify candidate release on disk via an interrupted upgrade attempt, then switch
+  // `current` to the candidate with `upgrade.json` present to simulate a running candidate rollback.
+  let stageAttempts10 = 0
+  await assert.rejects(installLocal({
+    ...h10.options,
+    version: next10.version,
+    action: "upgrade",
+    kernelCommand: async args => {
+      if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: args[1] } }
+      if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: args[1], handoffToken: "stage-tok", leaseRemainingMs: 250_000 } }
+      if (args[0] === "--owner-managed-cutover-commit-stop") return { ready: true, blockers: [], state: { committed: true, admissionClosed: true, operationId: args[1] } }
+      if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: args[1] } }
+      if (++stageAttempts10 === 1) return { connected: true, appTabCutoverBarrier: true }
+      throw new Error("interrupted candidate readiness")
+    },
+  }))
+  await rm(join(h10.root, "current"))
+  await symlink(`releases/${next10.digest.slice(7)}`, join(h10.root, "current"))
+  await writeFile(
+    join(h10.root, "upgrade.json"),
+    JSON.stringify({ previous: prevMarker10, target: next10.digest }),
+    { mode: 0o600 },
+  )
+  // Running candidate holds an uncaptured Tab under `cand-op-held` that the owner resolved.
+  const candHeldOp = "cand-op-held"
+  let runningRelease10 = "candidate"
+  const calls10 = []
+  let predOp10 = null
+  await runSetup({
+    ...h10.options,
+    controlPlaneUrl: h10.options.apiUrl,
+    version: next10.version,
+    serviceManager: async args => {
+      if (args[0] === "show") {
+        const active = runningRelease10 === "candidate" || runningRelease10 === "predecessor" || runningRelease10 === "candidate-final"
+        return `LoadState=loaded\nFragmentPath=\nDropInPaths=\nActiveState=${active ? "active" : "inactive"}\nUnitFileState=enabled\n`
+      }
+      if (args[0] === "enable" && runningRelease10 === "candidate-stopped") {
+        runningRelease10 = "predecessor"
+      } else if (args[0] === "disable" && runningRelease10 === "candidate") {
+        runningRelease10 = "candidate-stopped"
+      } else if (args[0] === "enable" && runningRelease10 === "predecessor-stopped") {
+        runningRelease10 = "candidate-final"
+      } else if (args[0] === "disable" && runningRelease10 === "predecessor") {
+        runningRelease10 = "predecessor-stopped"
+      }
+      return h10.options.serviceManager(args)
+    },
+    kernelCommand: async args => {
+      calls10.push({ release: runningRelease10, args: [...args] })
+      if (args[0] === "--owner-managed-ready") {
+        return { connected: true, appTabCutoverBarrier: true, kernelId: "k10", machineId: "m10", userId: "u10", publicKeyThumbprint: "p10" }
+      }
+      if (runningRelease10 === "candidate") {
+        if (args[0] === "--owner-managed-cutover-begin") {
+          throw new Error("recoverUpgrade MUST NOT start a replacement Begin when resuming cand-op-held")
+        }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          assert.equal(args[1], candHeldOp, "recoverUpgrade must verify the resumed candidate operationId")
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: candHeldOp, handoffToken: "cand-handoff-1", leaseRemainingMs: 250_000 } }
+        }
+        if (args[0] === "--owner-managed-cutover-commit-stop") {
+          assert.equal(args[1], candHeldOp)
+          assert.equal(args[2], "cand-handoff-1")
+          return { ready: true, blockers: [], state: { committed: true, admissionClosed: true, operationId: candHeldOp } }
+        }
+      }
+      if (runningRelease10 === "predecessor") {
+        if (args[0] === "--owner-managed-cutover-begin") {
+          predOp10 = args[1]
+          assert.notEqual(predOp10, candHeldOp, "upgradeRelease must start a fresh operationId after recovery consumed cand-op-held")
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: predOp10 } }
+        }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          assert.equal(args[1], predOp10)
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: predOp10, handoffToken: "pred-handoff-1", leaseRemainingMs: 250_000 } }
+        }
+        if (args[0] === "--owner-managed-cutover-commit-stop") {
+          assert.equal(args[1], predOp10)
+          assert.equal(args[2], "pred-handoff-1")
+          return { ready: true, blockers: [], state: { committed: true, admissionClosed: true, operationId: predOp10 } }
+        }
+      }
+      throw new Error(`unexpected command (${runningRelease10}): ${args.join(" ")}`)
+    },
+  }, ["--upgrade", "--cutover-operation", candHeldOp])
+  const finalMarker10 = JSON.parse(await readFile(join(h10.root, "install.json"), "utf8"))
+  assert.equal(finalMarker10.releaseDigest, next10.digest)
+  const candCalls10 = calls10.filter(c => c.release === "candidate").map(c => c.args[0])
+  assert.deepEqual(candCalls10, ["--owner-managed-cutover-verify", "--owner-managed-cutover-commit-stop"])
+  const predCalls10 = calls10.filter(c => c.release === "predecessor").map(c => c.args[0])
+  assert.deepEqual(predCalls10, ["--owner-managed-ready", "--owner-managed-cutover-begin", "--owner-managed-cutover-verify", "--owner-managed-cutover-commit-stop"])
+  await assert.rejects(lstat(join(h10.root, "upgrade.json")), { code: "ENOENT" })
 })

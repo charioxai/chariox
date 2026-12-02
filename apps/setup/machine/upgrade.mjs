@@ -171,6 +171,7 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
 
 export async function recoverUpgrade({ root, markerPath, marker, r, service, stage, verify, serviceManager, kernelCommand, kernelPath, env, cutoverBarrier }) {
       const journalPath = join(root, "upgrade.json")
+      let cutoverOperationConsumed = false
       if (await metadata(journalPath)) {
         const journal = JSON.parse(await regular(journalPath))
         if (journal?.previous?.format !== FORMAT || journal.previous.installId !== r.installId || journal.previous.port !== r.port || journal.previous.service !== service || journal.previous.unitDigest !== marker.unitDigest || !/^sha256:[a-f0-9]{64}$/.test(journal.previous.releaseDigest) || !/^sha256:[a-f0-9]{64}$/.test(journal.target) || (journal.predecessorStopped !== undefined && typeof journal.predecessorStopped !== "boolean")) fail("invalid upgrade recovery journal")
@@ -188,7 +189,7 @@ export async function recoverUpgrade({ root, markerPath, marker, r, service, sta
             // Do not stop the live predecessor during recovery; remove the stale pre-stop
             // journal so upgradeRelease() immediately runs a fresh attested cutover barrier.
             await rm(journalPath)
-            return marker
+            return { marker, cutoverOperationConsumed: false }
           }
           const invoke = kernelCommand ?? (async args => JSON.parse(await command(join(root, "current", kernelPath), args, true, undefined, env)))
           const barrier = makeBarrier({ invoke, cutoverBarrier })
@@ -200,7 +201,9 @@ export async function recoverUpgrade({ root, markerPath, marker, r, service, sta
             serviceManager,
             service,
             phase: stillOnPredecessor ? "recovery" : "candidate rollback",
+            resumeOperationId: r.cutoverOperationId ?? null,
           })
+          cutoverOperationConsumed = Boolean(r.cutoverOperationId)
         } else {
           await serviceManager(["disable", "--now", service])
         }
@@ -212,7 +215,7 @@ export async function recoverUpgrade({ root, markerPath, marker, r, service, sta
         }
         await rm(journalPath)
       }
-  return marker
+  return { marker, cutoverOperationConsumed }
 }
 
 export async function upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env, service, cutoverBarrier }) {

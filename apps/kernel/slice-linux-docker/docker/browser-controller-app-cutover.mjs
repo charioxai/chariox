@@ -873,6 +873,7 @@ export class AppCutoverBarrier {
     this.verifiedSaveReceipts = new Map(); // receiptId -> { targetId, receiptId, revision, sha256 }
     this.persistedResolutions = new Map(); // `${itemId}:${sha256}` -> Resolution
     this.abortedOperations = new Set();
+    this.usedOperationIds = new Set();
     this.leaseTimer = null;
     this.boundTabs = null;
     this.active = null;
@@ -938,7 +939,7 @@ export class AppCutoverBarrier {
    * Records a verified backend save receipt emitted by the controller/kernel when an App
    * save call actually completes. Callers cannot forge save receipts with arbitrary strings.
    */
-  recordSaveReceipt({ targetId = null, origin = null, installation = null, documentKey = null, receiptId, revision, sha256, semanticDigests = [], matchedItems = [], method = null }) {
+  recordSaveReceipt({ targetId = null, origin = null, installation = null, documentKey = null, receiptId, revision, sha256, semanticDigests = [], matchedItems = [], method = null, recordedAtMs = Date.now() }) {
     if (typeof receiptId !== "string" || !receiptId.trim()) return;
     if (revision === null || revision === undefined || !String(revision).trim()) return;
     if (typeof sha256 !== "string" || !sha256.trim()) return;
@@ -954,6 +955,7 @@ export class AppCutoverBarrier {
       semanticDigests: normalizedDigests,
       matchedItems: Array.isArray(matchedItems) ? matchedItems : [],
       method,
+      recordedAtMs: Number.isFinite(Number(recordedAtMs)) ? Number(recordedAtMs) : Date.now(),
     });
     if (this.verifiedSaveReceipts.size > 256) {
       const oldest = this.verifiedSaveReceipts.keys().next().value;
@@ -1004,6 +1006,7 @@ export class AppCutoverBarrier {
       }
     }
     const receiptId = `ctrl-save:${targetId}:${callId}:${savedRevision}`;
+    const recordedAtMs = Date.now();
     this.recordSaveReceipt({
       targetId,
       origin,
@@ -1015,17 +1018,20 @@ export class AppCutoverBarrier {
       semanticDigests,
       matchedItems,
       method,
+      recordedAtMs,
     });
     return {
       saveReceiptId: receiptId,
       savedRevision: String(savedRevision),
       sha256: rawSha,
+      semanticDigests: [...new Set([rawSha, ...semanticDigests])],
       matchedItems,
       targetId,
       origin,
       installation,
       documentKey,
       method,
+      recordedAtMs,
     };
   }
 
@@ -1088,9 +1094,14 @@ export class AppCutoverBarrier {
       saveReceiptId: r.receiptId,
       savedRevision: r.revision,
       sha256: r.sha256,
+      semanticDigests: Array.isArray(r.semanticDigests) ? r.semanticDigests : [r.sha256],
       targetId: r.targetId,
+      origin: r.origin ?? null,
+      installation: r.installation ?? null,
+      documentKey: r.documentKey ?? null,
       method: r.method,
       matchedItems: r.matchedItems ?? [],
+      recordedAtMs: r.recordedAtMs ?? 0,
     }));
   }
 
@@ -1254,12 +1265,35 @@ export class AppCutoverBarrier {
   }
 
   async setPageFence(tabs, sessionId, enabled, reason = "cutover", timeoutMs = this.captureTimeoutMs, ownerId = null) {
-    if (!tabs.connection) return;
-    await tabs.connection.send("Runtime.evaluate", {
-      expression: `globalThis.__charioxCutoverFence?.(${JSON.stringify(Boolean(enabled))}, ${JSON.stringify(reason)}, ${JSON.stringify(ownerId)}) ?? true`,
-      awaitPromise: true,
-      returnByValue: true,
-    }, sessionId, { timeoutMs });
+    if (!tabs?.connection) return false;
+    const isEnable = Boolean(enabled);
+    const expression = isEnable
+      ? `(typeof globalThis.__charioxCutoverFence === "function" && globalThis.__charioxCutoverFence(true, ${JSON.stringify(reason)}, ${JSON.stringify(ownerId)}) === true)`
+      : `globalThis.__charioxCutoverFence?.(false, ${JSON.stringify(reason)}, ${JSON.stringify(ownerId)}) ?? true`;
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new BrowserControllerError(
+        "app_cutover_fence_timeout",
+        "Timed out installing read-only edit fence on App Tab",
+      )), timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      const reply = await Promise.race([
+        tabs.connection.send("Runtime.evaluate", {
+          expression,
+          awaitPromise: true,
+          returnByValue: true,
+        }, sessionId, { timeoutMs }),
+        deadline,
+      ]);
+      if (reply?.exceptionDetails) return false;
+      return isEnable ? reply?.result?.value === true : true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async settleInflightMutations(app, timeoutMs) {
@@ -1388,6 +1422,13 @@ export class AppCutoverBarrier {
   async protectOutgoingDocument(tabs, sessionId, app, { reason = "navigate", timeoutMs = this.captureTimeoutMs, recoveryDir = this.recoveryDir } = {}) {
     this.outgoingFences.set(app.targetId, { documentId: app.document, reason });
     try {
+      const fenced = await this.setPageFence(tabs, sessionId, true, reason, timeoutMs);
+      if (!fenced) {
+        throw new BrowserControllerError(
+          "app_cutover_fence_failed",
+          "Failed to install and confirm read-only edit fence on outgoing App document",
+        );
+      }
       await this.settleInflightMutations(app, timeoutMs);
       const draft = await this.captureLiveDraft(tabs, sessionId, app, { reason, timeoutMs });
       if (draft?.dirty) {
@@ -1477,6 +1518,13 @@ export class AppCutoverBarrier {
         `Late cutover Begin rejected: operation ${opId} was already aborted`,
       );
     }
+    if (this.usedOperationIds.has(opId)) {
+      throw new BrowserControllerError(
+        "app_cutover_operation_reused",
+        `Cutover Begin rejected: operation ${opId} was already used for an earlier capture; use Verify or start a fresh operationId`,
+      );
+    }
+    this.usedOperationIds.add(opId);
     const rawTtl = Number(leaseTtlMs ?? lease_ttl_ms ?? this.leaseTtlMs);
     const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.min(rawTtl, DEFAULT_LEASE_TTL_MS) : this.leaseTtlMs;
     const state = {
@@ -1548,7 +1596,18 @@ export class AppCutoverBarrier {
       const capturedDocumentId = app.document ?? null;
       state.pinnedTargets.add(app.targetId);
       state.pendingCaptureDocuments.set(app.targetId, capturedDocumentId);
+      let pageFenced = false;
       try {
+        // Install and confirm the live page edit fence BEFORE waiting for in-flight
+        // mutations to settle so a settlement timeout leaves the Tab physically fenced
+        // read-only rather than interactive during discard approval.
+        pageFenced = await this.setPageFence(tabs, sessionId, true, "cutover", timeoutMs, cutoverId);
+        if (!pageFenced) {
+          throw new BrowserControllerError(
+            "app_cutover_fence_failed",
+            "Failed to install and confirm read-only edit fence on App Tab",
+          );
+        }
         await this.settleInflightMutations(app, timeoutMs);
         const draft = await this.captureLiveDraft(tabs, sessionId, app, { reason: "cutover", timeoutMs, ownerId: cutoverId });
         const itemId = `tab:${app.targetId}`;
@@ -1564,6 +1623,7 @@ export class AppCutoverBarrier {
             sessionId,
             documentId: capturedDocumentId,
             background: Boolean(app.background),
+            pageFenced: true,
             captureError: null,
           });
         } else {
@@ -1580,6 +1640,7 @@ export class AppCutoverBarrier {
             baseRevision: null,
             sha256: null,
             copyPath: null,
+            pageFenced: true,
             captureError: null,
           });
         }
@@ -1597,6 +1658,7 @@ export class AppCutoverBarrier {
           baseRevision: null,
           sha256: null,
           copyPath: null,
+          pageFenced,
           captureError: String(error?.message ?? error),
         });
       } finally {
@@ -1696,6 +1758,7 @@ export class AppCutoverBarrier {
       unreadableProfileError: state.unreadableProfileError,
       blockers: verification.blockers,
       saveReceipts: verification.saveReceipts ?? [],
+      savedResolutions: verification.savedResolutions ?? [],
     };
     } catch (error) {
       await unwindOwnedFence("begin_error");
@@ -1861,6 +1924,12 @@ export class AppCutoverBarrier {
         throw new BrowserControllerError("app_cutover_resolution_mismatch", "Discard confirmation must explicitly bind to confirmedItemId");
       }
       if (item.captureError) {
+        if (item.kind === "live-tab" && item.pageFenced !== true) {
+          throw new BrowserControllerError(
+            "app_cutover_tab_unfenced",
+            "Cannot discard an uncaptured App Tab whose live read-only page fence was not confirmed",
+          );
+        }
         if (acknowledgeCaptureFailure !== true || typeof confirmedReason !== "string" || !confirmedReason.trim()) {
           throw new BrowserControllerError(
             "app_cutover_discard_unconfirmed",
@@ -2025,6 +2094,7 @@ export class AppCutoverBarrier {
     this.active.leaseExpiresAt = Date.now() + ttlMs;
     this.armLeaseTimer(tabs, this.active);
     const blockers = [];
+    const savedResolutions = [];
     if (this.active.unreadableProfileError) {
       blockers.push({
         kind: "unreadable_profile",
@@ -2036,6 +2106,7 @@ export class AppCutoverBarrier {
       if (!res) return false;
       if (res.cutoverId && res.cutoverId !== this.active.id) return false;
       if (item.captureError || !item.sha256) {
+        if (item.kind === "live-tab" && item.pageFenced !== true) return false;
         return res.kind === "discarded" && res.cutoverId === this.active.id;
       }
       if (res.sha256 !== item.sha256) return false;
@@ -2043,11 +2114,27 @@ export class AppCutoverBarrier {
         // Revalidate every Saved resolution against the CURRENT durable save receipt at
         // every Verify / CommitStop check so a superseding save while held immediately blocks.
         const current = this.findCurrentSaveReceipt(item);
-        return Boolean(
+        const valid = Boolean(
           current
           && current.receiptId === res.saveReceiptId
           && this.isSaveReceiptCurrentForItem(current, item),
         );
+        if (valid) {
+          savedResolutions.push({
+            itemId: item.id,
+            targetId: item.targetId ?? null,
+            origin: item.origin ?? "",
+            installation: item.installation ?? "",
+            documentKey: item.documentKey ?? null,
+            baseRevision: item.baseRevision ?? null,
+            sha256: item.sha256 ?? null,
+            semanticDigests: Array.isArray(item.semanticDigests) ? item.semanticDigests : [],
+            saveReceiptId: res.saveReceiptId ?? null,
+            savedRevision: res.savedRevision ?? null,
+            recordedAtMs: current.recordedAtMs ?? 0,
+          });
+        }
+        return valid;
       }
       return true;
     };
@@ -2063,6 +2150,17 @@ export class AppCutoverBarrier {
           itemId: tab.id,
           targetId,
           message: `Tracked App Tab ${targetId} disappeared during cutover before verified resolution`,
+        });
+        continue;
+      }
+      // A still-open Tab whose live read-only page fence was never confirmed stays interactive
+      // and must keep blocking shutdown even if a discard confirmation was attempted.
+      if (liveApp != null && tab.pageFenced !== true) {
+        blockers.push({
+          kind: "unfenced_tab",
+          itemId: tab.id,
+          targetId,
+          message: `Tracked App Tab ${targetId} could not be fenced read-only; restart cutover or close the Tab after saving`,
         });
         continue;
       }
@@ -2145,6 +2243,7 @@ export class AppCutoverBarrier {
       leaseRemainingMs: Math.max(0, this.active.leaseExpiresAt - Date.now()),
       blockers,
       saveReceipts: this.listVerifiedSaveReceipts(),
+      savedResolutions,
     };
   }
 

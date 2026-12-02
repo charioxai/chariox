@@ -2392,3 +2392,107 @@ test("delayed uncaptured discard after replacement Begin is rejected, supersedin
     "partial draft index MUST NOT drop a separate pre-index draft on the same origin",
   );
 });
+
+test("Review 6154925563: reject repeated Begin with same operationId, fence before settlement timeout, and keep unfenced Tabs blocking discard/shutdown", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-r13-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Finding 1: Repeated Begin with the same operationId MUST be rejected so a delayed
+  //    uncaptured discard for capture #1 can never bind to a replacement capture under the same ID.
+  const { browser: bDup, pageState: psDup } = fakeCutoverBrowser();
+  const tabsDup = new AppTabs(bDup, { cutover: { recoveryDir: join(dir, "rec-dup") } });
+  const dupOpen = await tabsDup.open({ origin_label: "dup-op", installation_id: "inst-dup", assets: [asset("index.html", "<p>d</p>")] });
+  const dupSession = [...tabsDup.apps.keys()][0];
+  psDup.set(dupSession, {
+    fenced: false,
+    draft: { ok: false, hookInstalled: true, code: "app_cutover_capture_failed", message: "capture failed" },
+  });
+  const firstBegin = await tabsDup.beginCutover({ operationId: "op-unique-1" });
+  assert.equal(firstBegin.status, "holding");
+  const firstCutoverId = firstBegin.cutoverId;
+  await assert.rejects(
+    tabsDup.beginCutover({ operationId: "op-unique-1" }),
+    /app_cutover_operation_reused|already used/i,
+    "repeated Begin with the same operationId MUST be rejected without replacing the active capture",
+  );
+  assert.equal(tabsDup.cutover.active?.id, firstCutoverId, "rejected repeated Begin must leave original capture intact");
+  await tabsDup.abortCutover({ operationId: "op-unique-1" });
+  await assert.rejects(
+    tabsDup.beginCutover({ operationId: "op-unique-1" }),
+    /aborted|already used/i,
+    "aborted operationId cannot be reused for a replacement Begin either",
+  );
+
+  // 2. Finding 3a: Settlement timeout MUST still leave the Tab physically fenced BEFORE waiting
+  //    for in-flight mutations, so the page cannot remain interactive during discard approval.
+  const { browser: bSettle, pageState: psSettle } = fakeCutoverBrowser();
+  const tabsSettle = new AppTabs(bSettle, { cutover: { recoveryDir: join(dir, "rec-settle"), captureTimeoutMs: 30 } });
+  const settleOpen = await tabsSettle.open({ origin_label: "settle-op", installation_id: "inst-settle", assets: [asset("index.html", "<p>s</p>")] });
+  const settleSession = [...tabsSettle.apps.keys()][0];
+  const settleApp = tabsSettle.apps.get(settleSession);
+  psSettle.set(settleSession, { fenced: false, draft: { ok: true, hookInstalled: true, dirty: false } });
+  let releaseInflight;
+  settleApp.agentRunning = new Promise((resolve) => { releaseInflight = resolve; });
+  try {
+    const settleBegin = await tabsSettle.beginCutover({ operationId: "op-settle-fence", timeoutMs: 30 });
+    assert.equal(settleBegin.status, "holding");
+    assert.ok(settleBegin.blockers.some((b) => b.kind === "uncaptured_tab"));
+    assert.equal(
+      psSettle.get(settleSession).fenced,
+      true,
+      "live page edit fence MUST be installed and confirmed BEFORE settlement wait times out",
+    );
+    const trackedSettle = settleBegin.liveTabs.find((x) => x.targetId === settleOpen.target_id);
+    assert.equal(trackedSettle?.pageFenced, true);
+    // Because the page IS confirmed fenced read-only, owner-confirmed uncaptured discard IS allowed.
+    await tabsSettle.resolveCutoverItem({
+      itemId: `tab:${settleOpen.target_id}`,
+      kind: "discarded",
+      operationId: "op-settle-fence",
+      _authenticatedOwner: "owner-1",
+      confirmedBy: "owner-1",
+      confirmedItemId: `tab:${settleOpen.target_id}`,
+      acknowledgeCaptureFailure: true,
+      confirmedReason: "owner accepted discard after confirmed fence",
+    });
+    assert.equal(tabsSettle.verifyCutover({ operationId: "op-settle-fence" }).ready, true);
+  } finally {
+    releaseInflight?.();
+  }
+
+  // 3. Finding 3b: A Tab whose live page fence could NOT be installed/confirmed MUST refuse
+  //    uncaptured discard and MUST keep blocking Verify/shutdown as `unfenced_tab`.
+  const { browser: bUnfenced } = fakeCutoverBrowser({
+    onSend: ({ method, params }) => {
+      if (method === "Runtime.evaluate" && String(params?.expression ?? "").includes("__charioxCutoverFence")) {
+        return { result: { value: false } };
+      }
+      return undefined;
+    },
+  });
+  const tabsUnfenced = new AppTabs(bUnfenced, { cutover: { recoveryDir: join(dir, "rec-unfenced") } });
+  const unfOpen = await tabsUnfenced.open({ origin_label: "unfenced-op", installation_id: "inst-unfenced", assets: [asset("index.html", "<p>u</p>")] });
+  const unfBegin = await tabsUnfenced.beginCutover({ operationId: "op-unfenced-tab" });
+  assert.equal(unfBegin.status, "holding");
+  assert.ok(
+    unfBegin.blockers.some((b) => b.kind === "unfenced_tab"),
+    "Tab that failed live fencing MUST report unfenced_tab blocker",
+  );
+  await assert.rejects(
+    tabsUnfenced.resolveCutoverItem({
+      itemId: `tab:${unfOpen.target_id}`,
+      kind: "discarded",
+      operationId: "op-unfenced-tab",
+      _authenticatedOwner: "owner-1",
+      confirmedBy: "owner-1",
+      confirmedItemId: `tab:${unfOpen.target_id}`,
+      acknowledgeCaptureFailure: true,
+      confirmedReason: "must not discard still-interactive unfenced tab",
+    }),
+    /unfenced|read-only page fence/i,
+    "discard MUST be rejected while live page fence is not confirmed active",
+  );
+  const unfVerify = tabsUnfenced.verifyCutover({ operationId: "op-unfenced-tab" });
+  assert.equal(unfVerify.ready, false, "unfenced Tab MUST keep blocking shutdown");
+  assert.ok(unfVerify.blockers.some((b) => b.kind === "unfenced_tab"));
+});

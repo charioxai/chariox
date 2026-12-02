@@ -1304,21 +1304,32 @@ export class AppTabs {
       if (typeof explicit.saveReceiptId === "string"
         && explicit.savedRevision !== undefined && explicit.savedRevision !== null
         && typeof explicit.sha256 === "string") {
+        const recordedAtMs = Date.now();
+        const documentKey = typeof explicit.documentKey === "string" && explicit.documentKey.trim()
+          ? explicit.documentKey.trim()
+          : null;
         this.cutover.recordSaveReceipt({
           targetId: app.targetId,
           origin: app.origin,
           installation: app.installation,
+          documentKey,
           receiptId: explicit.saveReceiptId,
           revision: explicit.savedRevision,
           sha256: explicit.sha256,
           method: pendingSave?.method ?? null,
+          recordedAtMs,
         });
         cutoverSaveReceipt = {
           saveReceiptId: explicit.saveReceiptId,
           savedRevision: String(explicit.savedRevision),
           sha256: explicit.sha256,
+          semanticDigests: [explicit.sha256],
           targetId: app.targetId,
+          origin: app.origin,
+          installation: app.installation,
+          documentKey,
           method: pendingSave?.method ?? null,
+          recordedAtMs,
         };
       } else if (pendingSave && ALLOWED_SAVE_METHODS.has(pendingSave.method)) {
         const committedRev = params.result.savedRevision
