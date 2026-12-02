@@ -245,6 +245,77 @@ while IFS= read -r line; do :; done"#,
     );
 }
 
+// A restart whose first freeze of Claude's run does not complete signals
+// nothing and keeps Claude running, so the retry still finds its tree from
+// it: the helper it still runs ends, the job it detached stays.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_claude_restart_retried_after_an_incomplete_freeze_still_ends_claudes_helpers() {
+    let worktree = crate::test_support::TestWorktree::new("claude-freeze-retry");
+    let detached = worktree.path().join("detached.pid");
+    let attached = worktree.path().join("attached.pid");
+    let run = RuntimeProviderRun::new(
+        "freeze-retry-run",
+        &LaunchProviderRequest::new("freeze-room", "claude", "claude", "default", "sonnet")
+            .with_agent_id("freeze-agent"),
+        ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::External,
+            process_label: "claude-freeze-retry".into(),
+            pty_target: None,
+            pty_program: Some("/bin/sh".into()),
+            pty_args: vec![
+                "-c".into(),
+                format!(
+                    r#"if [ ! -e "$DETACHED" ]; then
+  (nohup {} </dev/null >/dev/null 2>&1 &)
+  sh -c 'echo $$ > "$ATTACHED"; exec sleep 8897' </dev/null >/dev/null 2>&1 &
+fi
+while IFS= read -r line; do :; done"#,
+                    crate::test_support::detached_job("\"$DETACHED\"", 8898),
+                ),
+            ],
+            pty_env: BTreeMap::from([
+                ("DETACHED".into(), detached.display().to_string()),
+                ("ATTACHED".into(), attached.display().to_string()),
+            ]),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(worktree.path().to_path_buf()),
+            structured_endpoint: None,
+        },
+    );
+    let mut binding = initialize_claude_runtime(&run).unwrap();
+    let pid = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .filter(|pid| *pid > 1)
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid(&detached).is_none() || pid(&attached).is_none() {
+        assert!(Instant::now() < deadline, "the agent's jobs did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (job, helper) = (pid(&detached).unwrap(), pid(&attached).unwrap());
+    binding.state.child.freezes_fail_for_test(1);
+    restart_claude_runtime(&run, &mut binding.state, "regression_restart_freeze").unwrap();
+    let alive = crate::test_support::process_alive;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive(helper) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (job_alive, helper_alive) = (alive(job), alive(helper));
+    binding.state.child.stop();
+    for pid in [job, helper] {
+        // SAFETY: the positive PIDs of the jobs this test started; never a group.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(
+        !helper_alive,
+        "a helper Claude still ran outlived the retried restart"
+    );
+    assert!(job_alive, "a job the agent detached ended with the restart");
+}
+
 // The person's Stop is not a restart: it ends the agent's whole run, the job
 // it detached included, which a restart keeps (above).
 #[test]

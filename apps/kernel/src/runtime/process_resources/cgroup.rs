@@ -126,9 +126,10 @@ impl Budget {
     }
 }
 
-/// Runs whose freeze a test keeps from completing.
+/// Runs whose freeze a test keeps from completing, each with how many more
+/// freezes fail.
 #[cfg(test)]
-pub(super) static UNFREEZABLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+pub(super) static UNFREEZABLE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
 /// One run's cgroup. Dropping it ends what still runs there.
 pub(super) struct Domain {
@@ -357,11 +358,13 @@ impl Domain {
 
     fn wait_frozen(&self) -> bool {
         #[cfg(test)]
-        if UNFREEZABLE
+        if let Some(failing) = UNFREEZABLE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&self.path)
+            .get_mut(&self.path)
+            .filter(|failing| **failing > 0)
         {
+            *failing -= 1;
             return false;
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);

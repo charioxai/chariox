@@ -40,6 +40,11 @@ impl ClaudeOwnedChild {
                 run.end_tree_of(leader)
             }
         });
+        if !(ended || whole_run) {
+            // The retry finds Claude's tree from its leader: ended and reaped
+            // here, its helpers would be reparented and missed.
+            return Ok(false);
+        }
         if self.child.try_wait()?.is_none() {
             self.child.kill_and_wait();
         }
@@ -120,6 +125,19 @@ impl ClaudeRuntimeProcess {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .poll_lease_gate
             .clone()
+    }
+
+    /// The current child's run fails its next `times` freezes.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn freezes_fail_for_test(&self, times: usize) {
+        if let Some(run) = &self
+            .current()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .run
+        {
+            run.freezes_fail_for_test(times);
+        }
     }
 
     #[cfg(test)]
