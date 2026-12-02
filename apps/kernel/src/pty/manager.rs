@@ -332,22 +332,6 @@ fn disable_pty_input_echo(
     Ok(())
 }
 
-#[cfg(unix)]
-fn terminate_pty_process_group(master: &dyn MasterPty, process_group: Option<i32>) {
-    let Some(process_group) = process_group else {
-        return;
-    };
-    // MP-08/MP-10: the recorded leader must still reserve this PID. The
-    // foreground group may disappear once the leader exits, before reaping.
-    for process_group in [master.process_group_leader(), Some(process_group)]
-        .into_iter()
-        .flatten()
-        .filter(|group| *group > 0)
-    {
-        let _ = unsafe { libc::kill(-process_group, libc::SIGKILL) };
-    }
-}
-
 /// Discard what was written to the master and the program has not read yet:
 /// the pending buffers of the slave side (flushed from the master) and the
 /// slave's line-discipline read buffer. Returns whether both were flushed.
@@ -361,9 +345,6 @@ fn discard_unread_input_after_interrupt(master_fd: std::os::fd::RawFd) -> bool {
     let master = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(master_fd) });
     discard_unread_input(Some(&master)).is_ok()
 }
-
-#[cfg(not(unix))]
-fn terminate_pty_process_group(_master: &dyn MasterPty, _process_group: Option<i32>) {}
 
 #[derive(Clone)]
 pub(crate) struct PtyInputWriter {
@@ -552,7 +533,6 @@ struct PtyProcess {
     discovery_config: Option<crate::provider::OpenCodeDiscoveryConfigDirectory>,
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
-    process_group: Option<i32>,
     input_writer: PtyInputWriter,
     output_rx: Receiver<Vec<u8>>,
     diagnostic_tail: Arc<Mutex<VecDeque<u8>>>,
@@ -600,6 +580,15 @@ impl PtyProcess {
             .and_then(|pid| i32::try_from(pid).ok())
     }
 
+    /// Asks the run's record to end the whole run, without waiting: the
+    /// shutdown reap polls it.
+    fn request_whole_end(&self) {
+        if let Some(run) = self.resources.run() {
+            run.request_end(crate::runtime::process_resources::EndKind::Whole);
+            run.poll_end();
+        }
+    }
+
     /// Ends the provider and what still descends from it, in any session;
     /// jobs it detached stay in its run for the agent. Whether those are gone.
     fn end_leader_tree(&self, leader: i32) -> bool {
@@ -635,8 +624,9 @@ struct PendingReap {
 }
 
 impl PendingReap {
+    /// The leader by its PID, still this program's unreaped child; what it
+    /// started ends through its run's record.
     fn signal(&mut self) -> Result<(), DaemonError> {
-        terminate_pty_process_group(self.process.master.as_ref(), self.process.process_group);
         self.process.child.kill().map_err(|error| self.error(error))
     }
 
@@ -661,8 +651,11 @@ impl PtyShutdownReaps {
 
     pub(crate) fn finish(mut self) -> Result<(), DaemonError> {
         for reap in &self.pending {
-            if let Some(leader) = reap.process.live_jobs_leader() {
-                reap.process.end_leader_tree(leader);
+            match reap.process.live_jobs_leader() {
+                Some(leader) => {
+                    reap.process.end_leader_tree(leader);
+                }
+                None => reap.process.request_whole_end(),
             }
         }
         let mut first_error = None;
@@ -675,14 +668,18 @@ impl PtyShutdownReaps {
 
         let deadline = std::time::Instant::now() + crate::runtime::bounded_process::REAP_LIMIT;
         while !self.pending.is_empty() {
-            self.pending
-                .retain_mut(|reap| match reap.process.child.try_wait() {
+            self.pending.retain_mut(|reap| {
+                if let Some(run) = reap.process.resources.run() {
+                    run.poll_end();
+                }
+                match try_wait_pty_process(&mut reap.process) {
                     Ok(status) => status.is_none(),
                     Err(error) => {
                         first_error.get_or_insert_with(|| reap.error(error));
                         false
                     }
-                });
+                }
+            });
             if self.pending.is_empty() {
                 break;
             }
@@ -762,7 +759,6 @@ fn cache_pty_process_exit(process: &mut PtyProcess, status: portable_pty::ExitSt
     let exit = observe_pty_process_exit(status);
     process.exit_code = exit.exit_code;
     process.signal = exit.signal;
-    process.process_group = None;
 }
 
 /// Ends a PTY's run: its child by its PID first, while it is unreaped (a stop
@@ -778,13 +774,15 @@ fn end_pty_run(process: &mut PtyProcess) -> Result<bool, String> {
     Ok(process.resources.end_processes())
 }
 
+/// Observes the PTY's leader without reaping it, and reaps it only once its
+/// run's record allows (`Run::may_reap`): until then the unreaped leader is
+/// the witness for its group and session (macOS), and an end in progress
+/// still has it to choose from.
 fn try_wait_pty_process(
     process: &mut PtyProcess,
 ) -> Result<Option<portable_pty::ExitStatus>, String> {
     #[cfg(unix)]
     if let Some(pid) = process.child.process_id() {
-        // MP-08/MP-10/MP-11: observe without reaping, so the zombie still
-        // reserves its PGID while we terminate any surviving descendants.
         let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
         let result = unsafe {
             libc::waitid(
@@ -799,22 +797,12 @@ fn try_wait_pty_process(
             if error.raw_os_error() != Some(libc::ECHILD) {
                 return Err(error.to_string());
             }
-            // Another owner already reaped it. Never use the recorded group.
-            process.process_group = None;
-        } else if info.si_signo == 0 {
+            // Another owner already reaped it.
+        } else if info.si_signo == 0 || !process.resources.run().is_none_or(|run| run.may_reap()) {
             return Ok(None);
-        } else {
-            terminate_pty_process_group(process.master.as_ref(), process.process_group);
         }
     }
-    let status = process
-        .child
-        .try_wait()
-        .map_err(|error| error.to_string())?;
-    if status.is_some() {
-        process.process_group = None;
-    }
-    Ok(status)
+    process.child.try_wait().map_err(|error| error.to_string())
 }
 
 fn append_pty_diagnostic_tail(tail: &Mutex<VecDeque<u8>>, bytes: &[u8]) {
@@ -1227,12 +1215,6 @@ impl PtyManager {
             return Err(spawn_failed(&provider_run_id, &error));
         }
 
-        // portable-pty creates a new Unix session whose leader is the child.
-        // Record it while owned, before exit can detach the controlling TTY.
-        #[cfg(unix)]
-        let process_group = child.process_id().and_then(|pid| i32::try_from(pid).ok());
-        #[cfg(not(unix))]
-        let process_group = None;
         self.processes.insert(
             process_key.clone(),
             PtyProcess {
@@ -1241,7 +1223,6 @@ impl PtyManager {
                 resources,
                 agent,
                 master,
-                process_group,
                 input_writer,
                 output_rx,
                 diagnostic_tail,
@@ -1343,7 +1324,12 @@ impl PtyManager {
                 .child
                 .process_id()
                 .ok_or_else(|| unavailable("the PTY child has no PID"))?,
-            process_group: process.process_group,
+            // The leader leads its session's group; the next program finds
+            // the group through the run's record instead.
+            process_group: process
+                .child
+                .process_id()
+                .and_then(|pid| i32::try_from(pid).ok()),
             cgroup: process.resources.cgroup_path(),
             agent: process.agent.clone(),
             submissions: process.resources.submissions(),
@@ -1876,18 +1862,6 @@ impl PtyManager {
         Ok(None)
     }
 
-    /// The owner ends this process's session itself (a Room terminal's sweep),
-    /// so exiting or removing the process does not also kill its process group.
-    pub fn hand_group_cleanup_to_owner(&mut self, provider_run_id: &str) {
-        if let Some(process) = self
-            .process_aliases
-            .get(provider_run_id)
-            .and_then(|key| self.processes.get_mut(key))
-        {
-            process.process_group = None;
-        }
-    }
-
     /// Lets jobs that left an exited process's session outlive it; see
     /// `ProcessDomain::release`.
     pub fn release_exited_process_jobs(
@@ -2070,7 +2044,6 @@ impl PtyManager {
                 .map_err(cleanup_error)?
                 .is_none()
         {
-            terminate_pty_process_group(process.master.as_ref(), process.process_group);
             process
                 .child
                 .kill()
@@ -2962,8 +2935,6 @@ mod tests {
             })
             .unwrap();
         assert!(wait_for_exit(&mut manager, id).is_exited());
-        // Deterministically model the recorded PGID being reused after reap.
-        manager.processes.get_mut(id).unwrap().process_group = Some(probe.0.id() as i32);
         manager.remove_process(id).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(

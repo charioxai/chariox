@@ -528,3 +528,105 @@ fn a_run_opening_the_target_between_cancel_attempts_never_joins_the_stopping_pro
     let _ = manager.remove_process_retrying(first.id());
     let _ = manager.remove_process_retrying(second.id());
 }
+
+/// Removes the provider process as a restart does, retrying while its end
+/// is pending.
+fn replace(manager: &mut PtyManager, run: &RuntimeProviderRun) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match manager.remove_process(run.id()) {
+            Ok(_) => return,
+            Err(crate::error::DaemonError::PtyCleanup { .. }) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => panic!("the provider process ends: {other:?}"),
+        }
+    }
+}
+
+/// One rule for a replacement, on every system: what still descends from the
+/// provider ends, a foreground job in a group of its own that ignores SIGHUP
+/// included; a job whose parent already left was handed off and stays.
+#[test]
+fn a_pty_replacement_ends_the_foreground_job_and_keeps_the_detached_one() {
+    let worktree = crate::test_support::TestWorktree::new("pty-foreground-job");
+    let run = agent_run(
+        &worktree,
+        "pty-foreground-run",
+        "pty-foreground-agent",
+        &format!(
+            r#"(nohup {} </dev/null >/dev/null 2>&1 &)
+python3 -c 'import os, signal, time; signal.signal(signal.SIGHUP, signal.SIG_IGN); os.setpgid(0, 0); f = open(os.environ["TOOL"], "w"); f.write(str(os.getpid())); f.close(); time.sleep(8901)' </dev/null >/dev/null 2>&1 &
+while IFS= read -r line; do :; done"#,
+            crate::test_support::detached_job("\"$DETACHED\"", 8902),
+        ),
+    );
+    let mut manager = PtyManager::new();
+    manager
+        .spawn_for_run(&run)
+        .expect("the provider process starts");
+    wait_for_pids(&worktree, &["detached.pid", "tool.pid"]);
+    let (job, foreground) = (
+        pid(&worktree, "detached.pid").unwrap(),
+        pid(&worktree, "tool.pid").unwrap(),
+    );
+    replace(&mut manager, &run);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive(foreground) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (job_alive, foreground_alive) = (alive(job), alive(foreground));
+    for pid in [job, foreground] {
+        // SAFETY: the positive PIDs of the jobs this test started; never a group.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(
+        job_alive,
+        "a job the agent detached ended with the replacement"
+    );
+    assert!(
+        !foreground_alive,
+        "a foreground job the provider still ran outlived its replacement"
+    );
+}
+
+/// macOS: a provider shell that exits on its own takes its own group with it
+/// before its reap frees the group's ID (`Run::may_reap`), so no member of
+/// that group is left behind.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_pty_whose_shell_exits_leaves_no_member_of_its_group() {
+    let worktree = crate::test_support::TestWorktree::new("pty-natural-exit");
+    let run = agent_run(
+        &worktree,
+        "pty-natural-exit-run",
+        "pty-natural-exit-agent",
+        r#"sleep 8903 & echo $! > "$TOOL"; exit 0"#,
+    );
+    let mut manager = PtyManager::new();
+    manager
+        .spawn_for_run(&run)
+        .expect("the provider process starts");
+    wait_for_pids(&worktree, &["tool.pid"]);
+    let member = pid(&worktree, "tool.pid").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(
+        manager.poll_process_state(run.id()),
+        Ok(crate::pty::PtyProcessState::Running)
+    ) {
+        assert!(Instant::now() < deadline, "the shell did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive(member) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let survived = alive(member);
+    // SAFETY: the positive PID this test's shell started; never a group.
+    unsafe { libc::kill(member, libc::SIGKILL) };
+    let _ = manager.remove_process(run.id());
+    assert!(
+        !survived,
+        "a member of the exited shell's group was left running"
+    );
+}
