@@ -23,6 +23,9 @@ async function prepare({worker,python,root,environment,execute}){
  if(initial.error)throw Error('codec probe spawn');
  if(initial.expired)throw Error('codec probe timeout');
  if(initial.code===0)return undefined;
+ // Row 497: the codec library itself does not load (an FFmpeg or x264 ABI this build did not use): no retry or download
+ // changes that. Anything else (a missing OpenH264, a timeout, a failed download) can pass on a later setup.
+ if(/^MD-DISPLAY: native codec unavailable: requires lib/m.test(initial.stderr))throw Object.assign(Error('codec incompatible'),{incompatible:true});
  const installed=await execute(python,[installer,'--root',root],environment,45_000);
  const codec=installed.stdout.trim(),expected=path.join(root,'libopenh264.so.8');
  if(installed.error||installed.expired||installed.code!==0||codec!==expected)throw Error('codec install');
@@ -45,7 +48,8 @@ export async function prepareNativeCodecEnvironment({worker,environment=process.
  try{
   const codec=await setup;
   return codec?{...environment,CHARIOX_BROWSER_DISPLAY_OPENH264:codec}:environment;
- }catch{
+ }catch(error){
+  if(error?.incompatible)throw Object.assign(Error('MP-08/MP-10: this kernel\'s native video codec library does not load on its host; run a kernel built for this host'),{nativeStage:'native_codec_incompatible'});
   throw Object.assign(Error('MP-08/MP-10: native browser display codec setup failed; check network access and the compatible FFmpeg ABI, then retry'),{nativeStage:'native_codec_unavailable'});
  }
 }

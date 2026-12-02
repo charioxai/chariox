@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {prepareNativeCodecEnvironment} from './kernel-browser-native-codec.mjs';
+import {hostFailureMessage} from './kernel-browser-error-label.mjs';
 
 test('MP-08/MP-10 installs a missing default codec before retrying the native worker probe and reuses it',async()=>{
  const calls=[],environment={CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:'/kernel/state/browser/display-codecs'};
@@ -49,4 +50,23 @@ test('MP-08/MP-10 setup failures reject clearly and can be retried',async()=>{
  const afterFirst=calls;
  await assert.rejects(prepareNativeCodecEnvironment(options),/native browser display codec setup failed/);
  assert.equal(calls,afterFirst*2,'a failed setup is not cached as a permanently rejected promise');
+});
+
+// Row 497 review: a viewer stops asking for region video only when the kernel's codec library itself does not load
+// (an FFmpeg or x264 ABI its build did not use); a timed-out probe or a failed OpenH264 download stays retryable.
+test('Row 497 a codec library that does not load is refused as incompatible; other setup failures stay retryable',async()=>{
+ const refusal=async run=>{
+  try{await prepareNativeCodecEnvironment({worker:'/kernel/worker',python:'python3',environment:{CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:'/kernel/state/abi-codecs'},run});}catch(error){return hostFailureMessage(error);}
+  assert.fail('setup succeeded');
+ };
+ const abi='MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI; install that library or rebuild the kernel for this distribution (other FFmpeg majors are incompatible)\nMD-DISPLAY: native stage native_codec_unavailable\n';
+ const incompatible=await refusal(async(command,args)=>args[0]==='--display-native-codec-probe'?{code:1,stdout:'',stderr:abi}:assert.fail('nothing to download for an ABI that does not load'));
+ assert.match(incompatible,/\(Error native_worker_native_codec_incompatible\)$/);
+ for(const run of [
+  async()=>({code:null,stdout:'',stderr:'',expired:true}),
+  async(command,args)=>args[0]==='--display-native-codec-probe'?{code:1,stdout:'',stderr:'MD-DISPLAY: native stage native_codec_unavailable\n'}:{code:1,stdout:'',stderr:'download failed'},
+ ]){
+  const retryable=await refusal(run);
+  assert.match(retryable,/\(Error native_worker_native_codec_unavailable\)$/);
+ }
 });
