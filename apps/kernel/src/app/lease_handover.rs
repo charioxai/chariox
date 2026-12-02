@@ -25,7 +25,17 @@ pub(crate) struct LeaseHandover {
     // on across the swap keeps its run id, and its workflow tools reach the home through these.
     workflow_turns: BTreeMap<String, LeasedWorkflowTurnBinding>,
     // Its turn held for worker capacity, with the steers it took, at its place in the queue.
-    held_turns: Vec<(usize, super::remote_lease::LeasedTurnWaitingForCapacity)>,
+    held_turns: Vec<HeldTurnHandover>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HeldTurnHandover {
+    position: usize,
+    turn: super::remote_lease::LeasedTurnWaitingForCapacity,
+    // The turn's provider run. The turn never reached it, so a Codex or Claude process does not go
+    // over; the next program starts the turn's provider with these settings under this run's id,
+    // the one the home names.
+    run: Option<crate::hot_reload::RunIdentity>,
 }
 
 impl DaemonApp {
@@ -65,7 +75,15 @@ impl DaemonApp {
                         .iter()
                         .enumerate()
                         .filter(|(_, held)| held.leased_agent_id() == leased_agent.id)
-                        .map(|(position, held)| (position, held.for_hot_reload()))
+                        .map(|(position, held)| HeldTurnHandover {
+                            position,
+                            run: self
+                                .providers
+                                .get_run(held.provider_run_id())
+                                .ok()
+                                .map(|run| crate::hot_reload::RunIdentity::of(&run)),
+                            turn: held.for_hot_reload(),
+                        })
                         .collect(),
                 })
             })
@@ -91,15 +109,22 @@ impl DaemonApp {
             }
         }
         // Admission order across the leased agents, as the previous program held them.
-        held_turns.sort_by_key(|(position, _)| *position);
-        self.leased_turns_waiting_for_capacity
-            .extend(held_turns.into_iter().map(|(_, held)| held));
+        held_turns.sort_by_key(|held| held.position);
+        for held in held_turns {
+            if let Some(run) = held.run {
+                let run = run.into_run();
+                if !crate::hot_reload::is_handed_over_run(run.id()) {
+                    crate::hot_reload::hold_run_of_held_turn(run);
+                }
+            }
+            self.leased_turns_waiting_for_capacity.push_back(held.turn);
+        }
     }
 
     fn restore_handed_over_lease(
         &mut self,
         handover: LeaseHandover,
-    ) -> Result<Vec<(usize, super::remote_lease::LeasedTurnWaitingForCapacity)>, DaemonError> {
+    ) -> Result<Vec<HeldTurnHandover>, DaemonError> {
         let LeaseHandover {
             lease,
             leased_agent,
@@ -124,7 +149,7 @@ impl DaemonApp {
                 .any(|binding| binding.leased_agent_id != leased_agent.id)
             || held_turns
                 .iter()
-                .any(|(_, held)| held.leased_agent_id() != leased_agent.id)
+                .any(|held| held.turn.leased_agent_id() != leased_agent.id)
         {
             return Err(DaemonError::LocalTransport {
                 operation: "restore handed-over leased agent",

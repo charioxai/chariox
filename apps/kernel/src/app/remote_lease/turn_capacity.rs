@@ -32,6 +32,10 @@ impl LeasedTurnWaitingForCapacity {
         &self.leased_agent_id
     }
 
+    pub(crate) fn provider_run_id(&self) -> &str {
+        &self.dispatch.provider_run_id
+    }
+
     /// The turn as the next program takes it over.
     pub(crate) fn for_hot_reload(&self) -> Self {
         Self {

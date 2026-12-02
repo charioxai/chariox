@@ -250,7 +250,7 @@ fn a_remote_workflow_turn_sends_its_output_home_after_the_hot_reload() {
 }
 
 #[test]
-fn a_steer_accepted_for_a_held_turn_is_delivered_once_after_the_hot_reload() {
+fn a_held_turn_runs_with_its_steer_under_the_homes_run_after_the_hot_reload() {
     crate::test_support::isolated_env_test!();
     run_async_with_large_test_stack("lease-reload-held-steer", || async {
         let _relay_guard = relay_client_test_guard().await;
@@ -259,6 +259,7 @@ fn a_steer_accepted_for_a_held_turn_is_delivered_once_after_the_hot_reload() {
         let first = leased_agent(&mut app, "agent-first");
         let second = leased_agent(&mut app, "agent-second");
         submit(&mut app, &first, "first turn\n", "home-prompt-first", None);
+        // The run the home's receipt names for the held turn.
         let held_run = submit(
             &mut app,
             &second,
@@ -282,9 +283,9 @@ fn a_steer_accepted_for_a_held_turn_is_delivered_once_after_the_hot_reload() {
             "the steer rides with the held turn"
         );
 
-        // The held turn's provider process goes on across the swap; the running one's does not,
-        // so its turn ends and a slot opens.
-        let swap = stop_for_hot_reload(&mut app, std::slice::from_ref(&held_run));
+        // No provider process goes on across the swap: a Codex or Claude provider whose turn never
+        // started is not handed over, and the running turn ends, so a slot opens.
+        let swap = stop_for_hot_reload(&mut app, &[]);
         drop(app);
         let app = Arc::new(Mutex::new(next_program(&config, swap)));
         let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
@@ -293,23 +294,17 @@ fn a_steer_accepted_for_a_held_turn_is_delivered_once_after_the_hot_reload() {
         );
         let _recovery = router.runtime_state().spawn_durable_restart_recovery();
 
-        // The home drains the held turn as it always does; its provider echoes what it gets.
+        // The home drains the held turn under its receipt's run; its provider echoes what it gets.
         let mut output = String::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut settle_until = None;
         loop {
             {
                 let mut app = app.lock().await;
-                let run = app
-                    .providers
-                    .get_run_for_agent(&second.backing_session_id, &second.backing_agent_id)
-                    .map(|run| run.id().to_string());
-                if let Some(run) = run {
-                    if let Ok(Some((_, event))) = RemoteLeaseRuntime::new(&mut app)
-                        .drain_leased_runtime_projection(&second.id, &run, true)
-                    {
-                        output.extend(provider_output(event));
-                    }
+                if let Ok(Some((_, event))) = RemoteLeaseRuntime::new(&mut app)
+                    .drain_leased_runtime_projection(&second.id, &held_run, true)
+                {
+                    output.extend(provider_output(event));
                 }
             }
             if settle_until.is_none() && output.contains("held remote prompt") {
@@ -322,7 +317,12 @@ fn a_steer_accepted_for_a_held_turn_is_delivered_once_after_the_hot_reload() {
             }
             sleep(Duration::from_millis(50)).await;
         }
-        crate::hot_reload::forget_unclaimed_run_for_test(&held_run);
+        let agent_run = app
+            .lock()
+            .await
+            .providers
+            .get_latest_run_for_agent(&second.backing_session_id, &second.backing_agent_id)
+            .map(|run| run.id().to_string());
         app.lock()
             .await
             .teardown_provider_processes(Some("managed-dev-stub"), true)
@@ -331,6 +331,11 @@ fn a_steer_accepted_for_a_held_turn_is_delivered_once_after_the_hot_reload() {
         assert!(
             prompts > 0,
             "the held turn starts after the hot reload: {output:?}"
+        );
+        assert_eq!(
+            agent_run.as_deref(),
+            Some(held_run.as_str()),
+            "the held turn's provider runs under the run the home's receipt names"
         );
         assert_eq!(
             output.matches("more context").count(),

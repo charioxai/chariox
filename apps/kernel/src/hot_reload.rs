@@ -266,6 +266,10 @@ static RECEIVED_LEASES: Mutex<Vec<crate::app::LeaseHandover>> = Mutex::new(Vec::
 // their processes are alive and keep calling the kernel's tools with the token they have.
 static UNCLAIMED_RUNS: Mutex<BTreeMap<String, crate::provider::RuntimeProviderRun>> =
     Mutex::new(BTreeMap::new());
+// The runs of leased turns held for worker capacity: the turn never reached its provider, so no
+// process went over, and the provider recovery launches for it takes the run id the home names.
+static HELD_RUNS: Mutex<BTreeMap<String, crate::provider::RuntimeProviderRun>> =
+    Mutex::new(BTreeMap::new());
 // Claimed by a new run of the same agent, until its runtime adopts the process.
 static ADOPTING: Mutex<BTreeMap<String, HandedOverProcess>> = Mutex::new(BTreeMap::new());
 
@@ -766,6 +770,24 @@ pub(crate) fn unclaimed_run_for_agent(
         .cloned()
 }
 
+/// A leased turn held for worker capacity before the swap: the next run of its agent takes this
+/// run's id, and until then no other run does.
+pub(crate) fn hold_run_of_held_turn(run: crate::provider::RuntimeProviderRun) {
+    lock(&HELD_RUNS).insert(run.id().to_string(), run);
+}
+
+/// The run of the agent's held turn that no provider has taken yet: its launch settings are the
+/// ones the turn's provider starts with.
+pub(crate) fn held_turn_run_for_agent(
+    session_id: &str,
+    agent_id: &str,
+) -> Option<crate::provider::RuntimeProviderRun> {
+    lock(&HELD_RUNS)
+        .values()
+        .find(|run| run.session_id() == session_id && run.agent_instance_id() == Some(agent_id))
+        .cloned()
+}
+
 /// The run as the next program reads it from the handover: through the serialized form.
 #[cfg(test)]
 pub(crate) fn run_after_handover_for_tests(
@@ -854,16 +876,38 @@ pub(crate) fn take_codex(run_id: &str) -> Option<crate::provider::CodexHandover>
     }
 }
 
+/// A new run of the agent whose turn was held takes that turn's run id: the home names it.
+pub(crate) fn claim_held_turn_run(
+    session_id: &str,
+    agent_id: Option<&str>,
+    adapter_key: &str,
+) -> Option<String> {
+    let mut held = lock(&HELD_RUNS);
+    let run_id = held
+        .values()
+        .find(|run| {
+            run.session_id() == session_id
+                && run.agent_instance_id() == agent_id
+                && run.adapter_key() == adapter_key
+        })?
+        .id()
+        .to_string();
+    held.remove(&run_id);
+    Some(run_id)
+}
+
 /// New runs must not take a handed-over run's id.
 pub(crate) fn is_handed_over_run(run_id: &str) -> bool {
     lock(&RECEIVED_PROVIDERS).iter().any(|p| p.run_id == run_id)
         || lock(&ADOPTING).contains_key(run_id)
+        || lock(&HELD_RUNS).contains_key(run_id)
 }
 
 /// Ends handed-over turns no recovered prompt claimed, as a restart would have.
 pub(crate) fn end_unclaimed_providers() {
     let unclaimed = std::mem::take(&mut *lock(&RECEIVED_PROVIDERS));
     lock(&UNCLAIMED_RUNS).clear();
+    lock(&HELD_RUNS).clear();
     for provider in unclaimed {
         release_retained_goal_approval(&provider.run_id);
         crate::logging::warn_with_fields(

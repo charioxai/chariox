@@ -374,7 +374,8 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .ok_or_else(|| DaemonError::ExecutionLeaseNotFound {
                 lease_id: leased_agent.lease_id.clone(),
             })?;
-        // After a hot reload the store is new: the turn's run is the one the swap handed over.
+        // After a hot reload the store is new: the turn's run is the one the swap handed over,
+        // or the run of a turn that was held for capacity and never reached its provider.
         let ended = self
             .app
             .providers
@@ -489,6 +490,7 @@ fn handed_over_run(
     agent_id: &str,
 ) -> Option<crate::provider::RuntimeProviderRun> {
     crate::hot_reload::unclaimed_run_for_agent(session_id, agent_id)
+        .or_else(|| crate::hot_reload::held_turn_run_for_agent(session_id, agent_id))
 }
 
 #[cfg(not(unix))]

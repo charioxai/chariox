@@ -148,6 +148,12 @@ impl ProviderProcessService {
             ) {
                 let endpoint = crate::hot_reload::adopting_codex_endpoint(&id);
                 outcome.run.adopt_handed_over_identity(id, token, endpoint);
+            } else if let Some(id) = crate::hot_reload::claim_held_turn_run(
+                run.session_id(),
+                run.agent_instance_id(),
+                run.adapter_key(),
+            ) {
+                outcome.run.adopt_handed_over_identity(id, None, None);
             }
         }
         self.runs
