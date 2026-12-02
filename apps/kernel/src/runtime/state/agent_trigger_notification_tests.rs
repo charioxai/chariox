@@ -2228,83 +2228,136 @@ async fn a_notification_woken_agent_starts_a_gated_workflow() {
     assert_eq!(entry.binding_id, format!("manual:{endpoint}"));
 }
 
+/// Row 599: a run the agent starts and follows through its notification trigger.
+struct StartedRun {
+    workflow: String,
+    trigger: String,
+    /// What the start's receipt names: the run, or the queue item of a queued start.
+    started: String,
+    queued: bool,
+}
+
+async fn a_followed_run_the_agent_started(rig: &Rig, queued: bool) -> StartedRun {
+    use crate::durable_state::agent_lifecycle::Operation;
+    let started = if queued { "queued-599" } else { "run-599" };
+    let mut config = rig.runtime.owned.config_projection.snapshot();
+    config.room_agent_tools = true;
+    rig.runtime.owned.config_projection.update(config);
+    let workflow = rig.workflow_with_exit("pipeline");
+    let source = rig.register(&workflow);
+    let trigger = rig.trigger_on(&source).await;
+    let store = &rig.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: rig.session_id.clone(),
+            agent: rig.agent_id.clone(),
+            prompt: "starter-599".into(),
+            run: Some(rig.run_id.clone()),
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::RegisterObligation {
+            owner: "local".into(),
+            room: rig.session_id.clone(),
+            agent: rig.agent_id.clone(),
+            prompt: "starter-599".into(),
+            run: Some(rig.run_id.clone()),
+            id: "start-599".into(),
+            kind: "workflow_run".into(),
+            resource: Some(workflow.clone()),
+            now,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::DispatchReceipt {
+            id: "start-599".into(),
+            accepted: true,
+            resource: Some(started.into()),
+        })
+        .unwrap();
+    StartedRun {
+        workflow,
+        trigger,
+        started: started.into(),
+        queued,
+    }
+}
+
+/// The run ends; a queued start's run then leaves the room's live runs.
+fn the_started_run_ends(rig: &Rig, run: &StartedRun) {
+    let store = &rig.runtime.owned.durable_state_store;
+    rig.complete(&run.workflow, "run-599", "done");
+    if run.queued {
+        let mut room = rig
+            .runtime
+            .owned
+            .session_store
+            .get_session(&rig.session_id)
+            .unwrap();
+        room.workflow_run_mut("run-599")
+            .unwrap()
+            .set_invocation_context(0, None, Some(run.started.clone()), 0, None);
+        rig.runtime
+            .owned
+            .session_store
+            .write()
+            .restore_session(room.clone());
+        store
+            .persist_workflow_runtime_transition(&room, "queued start run")
+            .unwrap();
+        rig.runtime
+            .owned
+            .session_store
+            .write()
+            .archive_terminal_workflow_runs(&rig.session_id)
+            .unwrap();
+    }
+}
+
+impl Rig {
+    /// The start's receipts of the run's end in the agent's inbox.
+    fn start_receipts(
+        &self,
+        started: &str,
+    ) -> Vec<crate::durable_state::agent_lifecycle::InboxEvent> {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_work_inbox(&self.session_id, &self.agent_id, 0, None)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.source_id == started)
+            .collect()
+    }
+
+    fn start_obligation_status(&self) -> String {
+        self.runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&self.session_id), Some(&self.agent_id))
+            .unwrap()
+            .into_iter()
+            .find(|task| task.task_id == "starter-599")
+            .unwrap()
+            .obligations[0]
+            .status
+            .clone()
+    }
+}
+
 // Row 599: an agent that started a run and follows it is woken once by that run's end: its
 // notification wakes it, and the start's receipt of the same end arrives handled, whichever of
 // the two the kernel reaches first. A queued start finds its run after the run left the room's
 // live runs.
 #[tokio::test]
 async fn an_agent_that_started_a_run_it_follows_is_woken_once_by_its_end() {
-    use crate::durable_state::agent_lifecycle::Operation;
     for (sweep_first, queued) in [(true, false), (false, false), (true, true), (false, true)] {
-        let started = if queued { "queued-599" } else { "run-599" };
         let rig = rig().await;
-        let mut config = rig.runtime.owned.config_projection.snapshot();
-        config.room_agent_tools = true;
-        rig.runtime.owned.config_projection.update(config);
-        let workflow = rig.workflow_with_exit("pipeline");
-        let source = rig.register(&workflow);
-        rig.runtime
-            .create_agent_trigger(rig.request(&source), "local")
-            .await
-            .unwrap();
-        let store = &rig.runtime.owned.durable_state_store;
-        let now = crate::session::unix_epoch_ms();
-        store
-            .agent_lifecycle(Operation::Begin {
-                owner: "local".into(),
-                room: rig.session_id.clone(),
-                agent: rig.agent_id.clone(),
-                prompt: "starter-599".into(),
-                run: Some(rig.run_id.clone()),
-                now,
-            })
-            .unwrap();
-        store
-            .agent_lifecycle(Operation::RegisterObligation {
-                owner: "local".into(),
-                room: rig.session_id.clone(),
-                agent: rig.agent_id.clone(),
-                prompt: "starter-599".into(),
-                run: Some(rig.run_id.clone()),
-                id: "start-599".into(),
-                kind: "workflow_run".into(),
-                resource: Some(workflow.clone()),
-                now,
-            })
-            .unwrap();
-        store
-            .agent_lifecycle(Operation::DispatchReceipt {
-                id: "start-599".into(),
-                accepted: true,
-                resource: Some(started.into()),
-            })
-            .unwrap();
-        rig.complete(&workflow, "run-599", "done");
-        if queued {
-            let mut room = rig
-                .runtime
-                .owned
-                .session_store
-                .get_session(&rig.session_id)
-                .unwrap();
-            room.workflow_run_mut("run-599")
-                .unwrap()
-                .set_invocation_context(0, None, Some(started.into()), 0, None);
-            rig.runtime
-                .owned
-                .session_store
-                .write()
-                .restore_session(room.clone());
-            store
-                .persist_workflow_runtime_transition(&room, "queued start run")
-                .unwrap();
-            rig.runtime
-                .owned
-                .session_store
-                .write()
-                .archive_terminal_workflow_runs(&rig.session_id)
-                .unwrap();
-        }
+        let run = a_followed_run_the_agent_started(&rig, queued).await;
+        the_started_run_ends(&rig, &run);
         if sweep_first {
             rig.runtime.sweep_agent_lifecycle().await.unwrap();
         }
@@ -2321,12 +2374,7 @@ async fn an_agent_that_started_a_run_it_follows_is_woken_once_by_its_end() {
             1,
             "the notification is the wake (sweep_first={sweep_first} queued={queued})"
         );
-        let receipts: Vec<_> = store
-            .agent_work_inbox(&rig.session_id, &rig.agent_id, 0, None)
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.source_id == started)
-            .collect();
+        let receipts = rig.start_receipts(&run.started);
         assert_eq!(
             receipts.len(),
             1,
@@ -2336,17 +2384,66 @@ async fn an_agent_that_started_a_run_it_follows_is_woken_once_by_its_end() {
             receipts[0].state, "handled",
             "the start's receipt wakes nobody (sweep_first={sweep_first} queued={queued})"
         );
-        let task = store
-            .agent_tasks(Some(&rig.session_id), Some(&rig.agent_id))
-            .unwrap()
-            .into_iter()
-            .find(|task| task.task_id == "starter-599")
-            .unwrap();
         assert_eq!(
-            task.obligations[0].status, "satisfied",
+            rig.start_obligation_status(),
+            "satisfied",
             "sweep_first={sweep_first} queued={queued}"
         );
     }
+}
+
+// Row 599: between the router putting the occurrence in the agent's inbox and its prompt's
+// admission the notification is still on its way: a sweep there neither delivers the start's
+// receipt nor folds it into a notification that has woken nobody yet.
+#[tokio::test]
+async fn a_sweep_before_the_notification_prompt_is_admitted_waits_for_it() {
+    let rig = rig().await;
+    let run = a_followed_run_the_agent_started(&rig, false).await;
+    the_started_run_ends(&rig, &run);
+    // The trigger is mid-firing: the pass accepts the occurrence and admits no prompt.
+    assert!(rig
+        .runtime
+        .owned
+        .session_store
+        .write()
+        .claim_input_agent_trigger(
+            &rig.session_id,
+            &run.trigger,
+            crate::session::TriggerInputKind::Notification,
+            serde_json::json!({}),
+        )
+        .unwrap()
+        .is_some());
+    rig.pass().await;
+    assert_eq!(rig.notification_inbox().len(), 1);
+    assert!(rig.queued_prompts().is_empty());
+    rig.runtime.sweep_agent_lifecycle().await.unwrap();
+    assert!(
+        rig.start_receipts(&run.started).is_empty(),
+        "the start's receipt waits for the notification's prompt: {:?}",
+        rig.start_receipts(&run.started)
+    );
+    assert_eq!(rig.start_obligation_status(), "open");
+
+    rig.runtime
+        .owned
+        .session_store
+        .write()
+        .defer_agent_trigger(&rig.session_id, &run.trigger, 0)
+        .unwrap();
+    // The router tries an accepted occurrence again a second after its last try.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    rig.pass().await;
+    rig.runtime.sweep_agent_lifecycle().await.unwrap();
+    assert_eq!(
+        rig.queued_prompts().len(),
+        1,
+        "the notification is the wake"
+    );
+    let receipts = rig.start_receipts(&run.started);
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert_eq!(receipts[0].state, "handled");
+    assert_eq!(rig.start_obligation_status(), "satisfied");
 }
 
 // MP-08 / MP-09 / MP-10 / MP-11: an App notification steered into a running turn joins that turn's lineage.

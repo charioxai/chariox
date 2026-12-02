@@ -1823,7 +1823,8 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
         return Err(error("inbox full; unacknowledged events retained"));
     }
     // A child's end is told once, by its `child_finished`, and a run's end once to an agent that
-    // follows the run, by its notification (row 599): a receipt of the same end arrives handled.
+    // follows the run, by its notification's prompt (row 599): a receipt of the same end arrives
+    // handled.
     if receipt_folded(tx, &e)? || run_end_told(tx, &e)? {
         e.state = "handled".into();
     }
@@ -1848,7 +1849,8 @@ fn folded_into_handled_child_end(
 }
 /// Prefix of the occurrence id of a workflow run's end: `<prefix><run id>-<completed at ms>`.
 pub(crate) const RUN_END_OCCURRENCE: &str = "source-terminal-";
-/// The receipt `e` of a workflow run's end, for a recipient its notification of that run reached.
+/// The receipt `e` of a workflow run's end, for a recipient whose notification of that run was
+/// admitted as its prompt or steered into its turn: that admission is what wakes it.
 fn run_end_told(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
     if !matches!(e.kind.as_str(), "source_completed" | "source_lost") {
         return Ok(false);
@@ -1860,7 +1862,7 @@ fn run_end_told(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonErro
     else {
         return Ok(false);
     };
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='notification')", params![e.room_id, e.agent_id, run], |r| r.get(0)).map_err(sql)
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM app_outbox o JOIN app_automations s ON s.automation_id=o.automation_id AND s.source_kind='workflow_completion' WHERE o.source_kind='workflow_completion' AND o.occurrence_id=?3 AND o.queued_session_id=?1 AND o.queued_prompt_id IS NOT NULL AND json_extract(s.notification_json,'$.target_kind')='agent' AND json_extract(s.notification_json,'$.session_id')=?1 AND json_extract(s.notification_json,'$.endpoint_id')=?2)", params![e.room_id, e.agent_id, run], |r| r.get(0)).map_err(sql)
 }
 /// The receipt `e` of a task's end, for a recipient that already has that task's `child_finished`.
 fn receipt_folded(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {

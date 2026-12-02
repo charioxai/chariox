@@ -2055,16 +2055,18 @@ impl KernelRuntimeState {
                     None
                 };
                 // Row 599: an agent that also follows this run is told its end once, by the
-                // run's notification. This receipt waits for it, then arrives handled.
+                // run's notification. This receipt waits until its prompt is admitted, then
+                // arrives handled.
                 if let Some(run) = workflow_source.as_ref() {
-                    if self
+                    if !self
                         .owned
                         .durable_state_store
-                        .agent_run_end_notification_pending(
+                        .agent_run_end_notifications_in_transit(
                             &task.room_id,
                             &task.agent_id,
                             run.id(),
                         )?
+                        .is_empty()
                     {
                         continue;
                     }
