@@ -20,11 +20,13 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "wasm-snapshot-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        let path = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "wasm-snapshot-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = Dir::open_private(&path).unwrap();
