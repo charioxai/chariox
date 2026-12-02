@@ -18,14 +18,20 @@ test("offload setting defaults Off, writes the kernel and reads back its confirm
   } }
   const read = await executeConfigCommand(parseShellCommand("config agents-offload"), { client })
   assert.equal(read.ok, true)
-  assert.match(read.message ?? "", /Agents may offload and acquire machines without asking: Off/)
-  const on = await executeConfigCommand(parseShellCommand("config agents-offload on"), { client })
+  assert.match(read.message ?? "", /Offload and rent without asking: Ask every time/)
+  const on = await executeConfigCommand(parseShellCommand("config agents-offload budget"), { client })
   assert.equal(on.ok, true)
-  assert.match(on.message ?? "", /: On/)
+  assert.match(on.message ?? "", /: Within budget/)
   assert.equal(requests.filter(request => !request.MachineAcquisition).length, 3, "the account read comes after the config requests")
-  const off = await executeConfigCommand(parseShellCommand("config agents-offload off"), { client })
+  const off = await executeConfigCommand(parseShellCommand("config agents-offload ask"), { client })
   assert.equal(off.ok, true)
-  assert.match(off.message ?? "", /: Off/)
+  assert.match(off.message ?? "", /: Ask every time/)
+  const legacyOn = await executeConfigCommand(parseShellCommand("config agents-offload on"), { client })
+  assert.equal(legacyOn.ok, true)
+  assert.match(legacyOn.message ?? "", /: Within budget/)
+  const legacyOff = await executeConfigCommand(parseShellCommand("config agents-offload off"), { client })
+  assert.equal(legacyOff.ok, true)
+  assert.match(legacyOff.message ?? "", /: Ask every time/)
 })
 
 test("offload limits change one key each, unset back to the defaults, and the summary names them", async () => {
@@ -41,7 +47,7 @@ test("offload limits change one key each, unset back to the defaults, and the su
     return set || unset ? { UserConfigUpdated: { path: "settings", config } } : { UserConfig: { path: "settings", config } }
   } }
   const run = (line: string) => executeConfigCommand(parseShellCommand(line), { client })
-  assert.match((await run("config agents-offload")).message ?? "", /On \(classes: the smallest offered; at most 4 at the same time; no daily cap\)/)
+  assert.match((await run("config agents-offload")).message ?? "", /Within budget \(allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold\)/)
   await run("config agents-offload classes small,medium")
   await run("config agents-offload max 2")
   const capped = await run("config agents-offload cap 5.25")
@@ -50,11 +56,11 @@ test("offload limits change one key each, unset back to the defaults, and the su
     { path: "agents.offload_max_machines", value: "2" },
     { path: "agents.offload_daily_cap_micros", value: "5250000" },
   ])
-  assert.match(capped.message ?? "", /classes: small, medium; at most 2 at the same time; at most 5.25 per day/)
+  assert.match(capped.message ?? "", /allowed sizes: small, medium; at most 2 at the same time; new rentals require approval once daily spend reaches 5.25 in the account's currency/)
   await run("config agents-offload classes smallest")
   await run("config agents-offload max default")
   const reset = await run("config agents-offload cap none")
-  assert.match(reset.message ?? "", /classes: the smallest offered; at most 4 at the same time; no daily cap/)
+  assert.match(reset.message ?? "", /allowed sizes: the smallest offered; at most 4 at the same time; no daily approval threshold/)
   for (const bad of ["config agents-offload cap 5.1234567", "config agents-offload cap -1", "config agents-offload max", "config agents-offload fast"]) {
     const refused = await run(bad)
     assert.equal(refused.ok, false, bad)
