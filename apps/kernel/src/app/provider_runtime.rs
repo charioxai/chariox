@@ -412,8 +412,8 @@ impl DaemonApp {
         run: &RuntimeProviderRun,
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let run = self.providers.mark_run_running(run.id())?;
-        self.sessions
-            .set_active_provider_run(run.session_id(), Some(run.id().to_string()))?;
+        // The launch made its run the Room's active run when it started.
+        self.publish_launched_run(&run, Some(run.id()))?;
         crate::app::KernelSessionReadService::new(self).session_snapshot(run.session_id())?;
         crate::logging::info_with_fields(
             "daemon.app",
@@ -582,7 +582,9 @@ impl DaemonApp {
         match spawned {
             Ok(run) => Ok(StartedProviderLaunch {
                 run,
-                previous_active_run_id: None,
+                // The run becomes the Room's active run once its handshake succeeds, unless a
+                // later launch took the Room over from this one meanwhile.
+                previous_active_run_id: session.active_provider_run_id().map(str::to_owned),
                 provider_credential_env,
             }),
             Err(error) => {
@@ -617,8 +619,7 @@ impl DaemonApp {
             // A native checkpoint is imported by runtime initialization.
             // Keep admission in Starting until that binding has been applied.
             let run = self.providers.mark_run_running(started.run.id())?;
-            self.sessions
-                .set_active_provider_run(run.session_id(), Some(run.id().to_string()))?;
+            self.publish_launched_run(&run, started.previous_active_run_id.as_deref())?;
             let _ = self.providers.record_run_activity(run.id());
             // A substitute run reruns one turn; it never becomes the agent's profile.
             if let Some(agent_id) = run
@@ -647,6 +648,27 @@ impl DaemonApp {
             self.fail_detached_provider_launch(started.run.clone(), error);
         }
         launch_result
+    }
+
+    /// Makes a launched run the Room's active run while the Room still names `named` (what it
+    /// named when the launch made its last change to it) or no run. Its handshake ran without the
+    /// app, so another launch in the Room (another agent's recovery) may have taken the Room over
+    /// meanwhile: that newer launch keeps it, in one step under the session lock it publishes with.
+    fn publish_launched_run(
+        &mut self,
+        run: &RuntimeProviderRun,
+        named: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        for from in [named, None] {
+            if self.sessions.hand_back_active_provider_run(
+                run.session_id(),
+                from,
+                Some(run.id().to_owned()),
+            )? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn fail_detached_provider_launch(&mut self, run: RuntimeProviderRun, error: &DaemonError) {

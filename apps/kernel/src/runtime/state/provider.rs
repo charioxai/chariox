@@ -225,7 +225,7 @@ impl KernelRuntimeOwnedState {
         let session_id = failed.session_id();
         if !self.session_store.hand_back_active_provider_run(
             session_id,
-            failed.id(),
+            Some(failed.id()),
             previous
                 .as_ref()
                 .map(|(previous, _)| previous.id().to_owned()),
@@ -252,7 +252,7 @@ impl KernelRuntimeOwnedState {
                 Err(error) => {
                     self.session_store.hand_back_active_provider_run(
                         session_id,
-                        previous.id(),
+                        Some(previous.id()),
                         None,
                     )?;
                     Err(error)
@@ -265,8 +265,11 @@ impl KernelRuntimeOwnedState {
                 current.state() == crate::provider::ProviderRunState::Ended
             });
         if ended {
-            self.session_store
-                .hand_back_active_provider_run(session_id, previous.id(), None)?;
+            self.session_store.hand_back_active_provider_run(
+                session_id,
+                Some(previous.id()),
+                None,
+            )?;
             return Ok(None);
         }
         self.provider_run_projection.update(previous);

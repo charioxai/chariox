@@ -249,16 +249,16 @@ impl SessionService {
         Ok(session.clone())
     }
 
-    /// Moves the session's active provider run from `from` to `to` only while `from` still is
-    /// the active run, and returns whether it moved. A launch publishes its own active run
-    /// under the same lock, so a launch that took the session over is never displaced.
+    /// Moves the session's active provider run from `from` (`None`: no run) to `to` only while
+    /// `from` still is the active run, and returns whether it moved. A launch publishes its own
+    /// active run under the same lock, so a launch that took the session over is never displaced.
     pub fn hand_back_active_provider_run(
         &mut self,
         session_id: &str,
-        from: &str,
+        from: Option<&str>,
         to: Option<String>,
     ) -> Result<bool, DaemonError> {
-        if self.get_session(session_id)?.active_provider_run_id() != Some(from) {
+        if self.get_session(session_id)?.active_provider_run_id() != from {
             return Ok(false);
         }
         self.set_active_provider_run(session_id, to)?;

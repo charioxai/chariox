@@ -297,7 +297,7 @@ impl KernelRuntimeOwnedState {
         pause_projected_run_end(&run_id);
         self.provider_run_projection.update(run);
         self.session_store
-            .hand_back_active_provider_run(session_id, &run_id, None)?;
+            .hand_back_active_provider_run(session_id, Some(&run_id), None)?;
         self.clear_prompt_activity(&run_id);
         Ok(())
     }

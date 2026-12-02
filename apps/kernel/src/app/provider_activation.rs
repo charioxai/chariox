@@ -235,7 +235,7 @@ impl ProviderRunActivationState {
         let session_id = failed.session_id();
         if !app.sessions.hand_back_active_provider_run(
             session_id,
-            failed.id(),
+            Some(failed.id()),
             previous
                 .as_ref()
                 .map(|(previous, _)| previous.id().to_owned()),
@@ -258,8 +258,11 @@ impl ProviderRunActivationState {
                     Ok(Some(run))
                 }
                 Err(error) => {
-                    app.sessions
-                        .hand_back_active_provider_run(session_id, previous.id(), None)?;
+                    app.sessions.hand_back_active_provider_run(
+                        session_id,
+                        Some(previous.id()),
+                        None,
+                    )?;
                     Err(error)
                 }
             };
@@ -270,7 +273,7 @@ impl ProviderRunActivationState {
             });
         if ended {
             app.sessions
-                .hand_back_active_provider_run(session_id, previous.id(), None)?;
+                .hand_back_active_provider_run(session_id, Some(previous.id()), None)?;
             return Ok(None);
         }
         app.update_provider_run_projection(previous);

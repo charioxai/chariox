@@ -725,7 +725,7 @@ impl SessionStateStore {
     pub(crate) fn hand_back_active_provider_run(
         &self,
         session_id: &str,
-        from: &str,
+        from: Option<&str>,
         to: Option<String>,
     ) -> Result<bool, DaemonError> {
         self.write()

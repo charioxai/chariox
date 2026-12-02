@@ -5678,6 +5678,81 @@ mod tests {
         );
     }
 
+    /// Review P2 on #1854: two workflow agents of one Room relaunch after a restart, and the older
+    /// launch's handshake answers only after the newer launch has gone live. The older turn still
+    /// reaches its provider, and the Room keeps the newer launch's run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_workflow_launch_answering_last_leaves_the_room_to_the_newer_one() {
+        let (runtime, session_id, agents) = runtime_with_workflow_prompts(2);
+        let holds: Vec<_> = agents
+            .iter()
+            .map(|agent| {
+                crate::provider::ProviderInitializationHold::install(
+                    agent,
+                    std::time::Duration::from_secs(10),
+                )
+            })
+            .collect();
+        let recovery = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.recover_durable_runtime_after_restart().await })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !holds.iter().all(|hold| hold.holding()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            holds.iter().all(|hold| hold.holding()),
+            "both launches should wait in their handshakes"
+        );
+        // Recovery picks the launch order; the newer launch is released first.
+        let mut launches: Vec<(usize, crate::provider::RuntimeProviderRun)> = agents
+            .iter()
+            .enumerate()
+            .map(|(index, agent)| {
+                let run = runtime
+                    .owned
+                    .provider_store
+                    .get_latest_run_for_agent(&session_id, agent)
+                    .expect("each agent has a launched run");
+                (index, run)
+            })
+            .collect();
+        launches.sort_by(|(_, left), (_, right)| left.start_order().cmp(&right.start_order()));
+        let ((older, older_run), (newer, newer_run)) = (&launches[0], &launches[1]);
+        let state_of = |run: &str| runtime.owned.provider_store.get_run(run).unwrap().state();
+        holds[*newer].release();
+        while state_of(newer_run.id()) != crate::provider::ProviderRunState::Running
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state_of(newer_run.id()),
+            crate::provider::ProviderRunState::Running,
+            "the newer launch goes live"
+        );
+        holds[*older].release();
+        let summary = recovery.await.expect("recovery should finish");
+
+        assert_eq!(summary.accepted_local_redispatched, 2, "{summary:?}");
+        assert_ne!(
+            state_of(older_run.id()),
+            crate::provider::ProviderRunState::Ended,
+            "the older launch still completes: {summary:?}"
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_provider_run_id(),
+            Some(newer_run.id()),
+            "a request naming no run reaches the newer launch"
+        );
+    }
+
     /// Review P1 on #1854: three workflow agents of one Room relaunch after a restart while their
     /// handshakes are held, and the middle launch fails. Its cleanup leaves the Room to the later
     /// launch that took it over: the other two turns reach their providers, on their own processes.
