@@ -924,6 +924,7 @@ async fn change_model_at_turn_end(
             None,
             Some(model.into()),
             None,
+            None,
             context,
         ),
     )
@@ -1151,6 +1152,7 @@ async fn clear_effort_at_turn_end(
             None,
             None,
             Some(effort),
+            None,
             context,
         ),
     )
