@@ -1,6 +1,6 @@
 {
-  "local_protocol": 1022,
-  "peer_protocol": 459,
+  "local_protocol": 1080,
+  "peer_protocol": 480,
   "tool_with_image": {
     "tool": "Read",
     "status": "completed",

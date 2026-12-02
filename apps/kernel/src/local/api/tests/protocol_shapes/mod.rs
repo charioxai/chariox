@@ -185,4 +185,5 @@ mod owner_view;
 mod pane_feed;
 mod person_inbox;
 mod totp;
+mod transport_direct;
 mod watcher;

@@ -1,6 +1,6 @@
 {
-  "local": 1022,
-  "peer": 459,
+  "local": 1080,
+  "peer": 480,
   "liveness": {
     "waiting_on": {
       "kind": "source",
