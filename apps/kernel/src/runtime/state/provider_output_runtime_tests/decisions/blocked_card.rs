@@ -385,6 +385,100 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
         .all(|card| card.id() != id));
 }
 
+/// The kernel before the work rename stored a blocked work's card as `task-blocked-…`. After the
+/// upgrade it is still one card: recovery reopens it, the person answers it, and a stored copy of
+/// it whose work has ended is withdrawn by the stale-card sweep.
+#[tokio::test]
+async fn a_blocked_question_stored_before_the_work_rename_stays_one_card_after_a_restart() {
+    let t = tree(
+        "blocked-question-pre-rename",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let task = t.working_task_of(&t.g);
+    let store = &t.runtime.owned.durable_state_store;
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which branch should I use?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
+    };
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let mut stored = serde_json::to_value(t.session()).unwrap();
+    for card in stored["active_interactions"].as_array_mut().unwrap() {
+        for key in ["id", "kernel_operation_id"] {
+            if let Some(id) = card[key].as_str() {
+                card[key] = id.replacen("work-blocked-", "task-blocked-", 1).into();
+            }
+        }
+    }
+    assert!(stored.to_string().contains("task-blocked-"));
+    // A restart: the Room loads as the previous kernel stored it and no reply channel survives.
+    let restart = || {
+        t.runtime
+            .owned
+            .session_store
+            .restore_session(serde_json::from_value(stored.clone()).unwrap());
+        t.runtime.owned.pending_interactions.write().clear();
+    };
+    let cards = || {
+        t.session()
+            .active_interactions()
+            .iter()
+            .filter(|card| card.id().contains(&task.task_id))
+            .map(|card| card.id().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let id = Tree::blocked_card_id(&task);
+
+    restart();
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    assert_eq!(cards(), vec![id.clone()]);
+    t.runtime
+        .owned
+        .retract_stale_task_owner_interactions(&t.room)
+        .unwrap();
+    assert_eq!(cards(), vec![id.clone()], "an open wait keeps its card");
+    t.runtime
+        .owned
+        .resolve_runtime_interaction(&t.room, &id, "stop", None, Some("local"), false)
+        .unwrap();
+    for _ in 0..100 {
+        if store.agent_task(&task.task_id).unwrap().unwrap().state == ExecutionState::Cancelled {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        store.agent_task(&task.task_id).unwrap().unwrap().state,
+        ExecutionState::Cancelled
+    );
+    assert!(cards().is_empty());
+
+    restart();
+    assert_eq!(cards(), vec![id]);
+    t.runtime
+        .owned
+        .retract_stale_task_owner_interactions(&t.room)
+        .unwrap();
+    assert!(
+        cards().is_empty(),
+        "the sweep withdraws the ended wait's card"
+    );
+}
+
 #[tokio::test]
 async fn the_person_resumes_or_cancels_a_blocked_task_and_an_unrelated_agent_cannot() {
     let t = tree(

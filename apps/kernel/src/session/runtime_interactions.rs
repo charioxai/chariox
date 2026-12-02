@@ -23,8 +23,20 @@ pub(crate) fn is_blocked_task_decision(interaction_id: &str) -> bool {
     interaction_id.starts_with(BLOCKED_TASK_DECISION_PREFIX)
 }
 
-/// Kernels that stored interactions without `surface` (before Landing 16) named a blocked task's decision so.
-const UNMARKED_BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
+/// Kernels before the work rename named a blocked task's decision so. A stored one loads under
+/// this kernel's id, its operation subject with it, so recovery reopens that card and the
+/// stale-card sweep can withdraw it, instead of a second card opening beside it.
+const PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
+
+fn rename_stored_blocked_task_decision(record: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in ["id", "kernel_operation_id"] {
+        if let Some(serde_json::Value::String(value)) = record.get_mut(key) {
+            if let Some(rest) = value.strip_prefix(PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX) {
+                *value = format!("{BLOCKED_TASK_DECISION_PREFIX}{rest}");
+            }
+        }
+    }
+}
 
 /// Every card payment decision's id starts with this.
 pub(crate) const VAULT_PAYMENT_DECISION_PREFIX: &str = "vault-card-";
@@ -340,7 +352,7 @@ impl RuntimeInteractionPresentation {
                 record.contains_key("secret_request"),
                 record.contains_key("view"),
             ))
-        } else if id.starts_with(UNMARKED_BLOCKED_TASK_DECISION_PREFIX) {
+        } else if is_blocked_task_decision(id) {
             // As `agent_task_owner_interactions` opens it: an interrupted task's is pane status.
             if record.get("level").and_then(serde_json::Value::as_str) == Some("critical") {
                 Self::PaneStatus
@@ -522,6 +534,7 @@ impl<'de> Deserialize<'de> for RuntimeInteraction {
         use serde::de::Error;
         let mut record = serde_json::Value::deserialize(deserializer)?;
         if let Some(fields) = record.as_object_mut() {
+            rename_stored_blocked_task_decision(fields);
             if !fields.contains_key("surface") {
                 let presentation = RuntimeInteractionPresentation::of_unmarked(fields);
                 if let serde_json::Value::Object(marked) =
