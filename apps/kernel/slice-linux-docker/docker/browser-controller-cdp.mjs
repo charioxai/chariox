@@ -1052,7 +1052,7 @@ export class BrowserCdpClient {
     this.webBotAuthTargets.delete(tabId);
   }
 
-  async closePageTarget(connection, targetId, { signal } = {}) {
+  async closePageTarget(connection, targetId, { signal, shouldClose } = {}) {
     const previous = this.pageCloseQueue;
     let release;
     this.pageCloseQueue = new Promise((resolve) => { release = resolve; });
@@ -1061,6 +1061,10 @@ export class BrowserCdpClient {
       assertNotCancelled(signal);
       const { targetInfos = [] } = await connection.send("Target.getTargets");
       const pages = targetInfos.filter((target) => target?.type === "page");
+      assertNotCancelled(signal);
+      if (typeof shouldClose === "function" && !(await shouldClose())) {
+        return { aborted: true };
+      }
       assertNotCancelled(signal);
       if (pages.some((target) => target.targetId === targetId) && pages.length === 1) {
         // Headed Chromium exits with its last window. Create the replacement

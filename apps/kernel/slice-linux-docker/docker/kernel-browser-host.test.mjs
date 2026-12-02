@@ -4274,3 +4274,56 @@ test('history moveWatch dispatches history traversal and leaves stored document_
   assert.equal(host.tabs.get(tab.tab_id).title, 'Previous Page');
   reconcileGate.resolve();
 }, { realCdp: true }));
+
+test('queued dropSpareTarget rechecks activation at close boundary and createTab survives concurrent spare retirement', () => using(async ({ host, connection, handlers, sent }) => {
+  await host.request({ op: 'open', url: 'https://example.com/one' });
+  let workerEpoch = 1;
+  const activated = new Set();
+  let gateResolve = null;
+  host.tabGroups = {
+    get workerEpoch() { return workerEpoch; },
+    active: async () => null,
+    cachedActive: () => null,
+    wasActivated: async tid => {
+      if (gateResolve) {
+        const p = new Promise(r => { const prev = gateResolve; gateResolve = null; prev(r); });
+        await p;
+      }
+      return activated.has(tid);
+    },
+  };
+  // Case 1: activation occurs while closePageTarget is queued behind another close -> Target.closeTarget must NOT fire.
+  await host.warmSpareTarget();
+  const spare1 = host.spareTarget.targetId;
+  let releaseQueue;
+  host.browser.pageCloseQueue = new Promise(r => { releaseQueue = r; });
+  host.dropSpareTarget();
+  await new Promise(r => setTimeout(r, 15));
+  activated.add(spare1);
+  releaseQueue();
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare1), false, 'queued spare close must abort when activated before close dispatch');
+
+  // Case 2: concurrent navigation clears this.spareTarget while createTab awaits wasSpareActivated -> open() still creates a fresh tab without throwing.
+  await host.warmSpareTarget();
+  const spare2 = host.spareTarget.targetId;
+  let resumeActivation;
+  gateResolve = r => { resumeActivation = r; };
+  const openP = host.request({ op: 'open', url: 'https://example.com/two' });
+  await new Promise(r => setTimeout(r, 15));
+  for (const h of [...handlers]) h({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: spare2, type: 'page', url: 'https://user-typed.example/' } } });
+  activated.add(spare2);
+  resumeActivation?.();
+  const opened = await openP;
+  assert.ok(opened.tab_id, 'open must succeed when spare retires during pending activation check');
+  assert.notEqual(host.tabs.get(opened.tab_id).target_id, spare2);
+
+  // Case 3: extension worker reload invalidates activation history -> fail closed (retire spare without closing).
+  await host.warmSpareTarget();
+  const spare3 = host.spareTarget.targetId;
+  workerEpoch++;
+  const opened3 = await host.request({ op: 'open', url: 'https://example.com/three' });
+  assert.notEqual(host.tabs.get(opened3.tab_id).target_id, spare3, 'unknown activation history after worker reload must retire spare');
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare3), false, 'unknown activation history must not close spare');
+  await host.reconcile();
+}, { realCdp: true }));

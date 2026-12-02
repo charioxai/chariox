@@ -27,7 +27,7 @@ const keepActivated = (info, before) => {
   tab.initial = false;
   if (Date.now() - tab.at < 1500 && tab.opener !== undefined && before !== undefined && before !== info.tabId && (tab.agent || tab.opener !== before)) chrome.tabs.update(before, { active: true }).catch(() => {});
 };
-for (const [kind, event] of [['activated', chrome.tabs.onActivated], ['removed', chrome.tabs.onRemoved], ['windowRemoved', chrome.windows.onRemoved]]) event?.addListener?.(info => { if (kind === 'activated' && info) { activatedTabs.add(info.tabId); while (activatedTabs.size > 256) activatedTabs.delete(activatedTabs.values().next().value); const before = shown.get(info.windowId); shown.set(info.windowId, info.tabId); keepActivated(info, before); } else if (kind === 'removed' && info !== undefined) { activatedTabs.delete(typeof info === 'number' ? info : info.tabId); } invalidateNativeState(kind)(); });
+for (const [kind, event] of [['activated', chrome.tabs.onActivated], ['removed', chrome.tabs.onRemoved], ['windowRemoved', chrome.windows.onRemoved]]) event?.addListener?.(info => { if (kind === 'activated' && info) { activatedTabs.add(info.tabId); const before = shown.get(info.windowId); shown.set(info.windowId, info.tabId); keepActivated(info, before); } else if (kind === 'removed' && info !== undefined) { activatedTabs.delete(typeof info === 'number' ? info : info.tabId); } invalidateNativeState(kind)(); });
 // Chrome also reports the zoom it applies to a newly committed page; only a changed factor can change the layout.
 chrome.tabs.onZoomChange?.addListener?.(info => invalidateNativeState(typeof info?.oldZoomFactor === 'number' && info.oldZoomFactor === info.newZoomFactor ? 'zoomsame' : 'zoom')());
 chrome.windows.onBoundsChanged?.addListener?.(invalidateNativeState(${JSON.stringify(nativeBoundsPayload)}));
@@ -119,7 +119,7 @@ const favicon = async target => {
   }
 };
 globalThis.charioxTabs = {
-  revision: 10,
+  revision: 11,
   favicon,
   // Physical Chrome input and show_tab announce the person's choice before dispatch.
   personSelection() { selectionEpoch++; for (const tab of made.values()) { tab.initial = false; tab.agent = false; } agentOpeners.clear(); },
@@ -177,7 +177,7 @@ const colors = ["blue", "red", "yellow", "green", "pink", "purple", "cyan", "ora
 const colorOf = label => colors[[...label].reduce((sum, c) => (sum * 31 + c.codePointAt(0)) >>> 0, 7) % colors.length];
 
 export class ChromeTabGroups {
-  constructor(connection, onChange) { this.connection = connection; this.session = null; this.signature = "[]"; this.agentOpeners = new Map(); this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange); }
+  constructor(connection, onChange) { this.connection = connection; this.session = null; this.workerEpoch = 0; this.signature = "[]"; this.agentOpeners = new Map(); this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange); }
   async load(directory) {
     const { id } = await this.connection.send("Extensions.loadUnpacked", { path: directory });
     if (id !== TAB_GROUPS_EXTENSION_ID) throw new Error("MP-11: unexpected kernel tab-groups extension id");
@@ -210,9 +210,10 @@ export class ChromeTabGroups {
       for(let attempt=0;attempt<2;attempt++){
         const {sessionId}=await this.connection.send("Target.attachToTarget",{targetId:worker.targetId,flatten:true});
         await this.nativeState.attach(sessionId);
-        const {result}=await this.connection.send("Runtime.evaluate",{expression:"charioxTabs.revision === 10",returnByValue:true},sessionId);
+        const {result}=await this.connection.send("Runtime.evaluate",{expression:"charioxTabs.revision === 11",returnByValue:true},sessionId);
         if(result?.value===true){
           if(this.keepaliveTarget)await this.connection.send("Runtime.evaluate",{expression:`charioxTabs.keepalive(${JSON.stringify(this.keepaliveTarget)})`,awaitPromise:true},sessionId);
+          this.workerEpoch++;
           this.session=sessionId;return sessionId;
         }
         this.nativeState.detach();this.signature="[]";

@@ -948,28 +948,56 @@ export class KernelBrowserHost {
     }
     return retired;
   }
-  async wasSpareActivated(targetId) {
+  // Fail closed whenever Chrome's tab-groups worker reloaded or activation history cannot be read,
+  // so a person's tab is never reused or closed on unknown ownership.
+  async wasSpareActivated(targetId, expectedWorkerEpoch = undefined) {
     if (!targetId || !this.tabGroups) return false;
+    if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
     if (typeof this.tabGroups.wasActivated === "function") {
-      try { if (await this.tabGroups.wasActivated(targetId)) return true; } catch { /* ignore extension read error */ }
+      try {
+        const result = await this.tabGroups.wasActivated(targetId);
+        return result !== false;
+      } catch {
+        return true;
+      }
     }
     if (typeof this.tabGroups.active === "function") {
-      try { if ((await this.tabGroups.active()) === targetId) return true; } catch { /* ignore extension read error */ }
+      try {
+        return (await this.tabGroups.active()) === targetId;
+      } catch {
+        return true;
+      }
     }
-    return false;
+    return true;
   }
   async checkSpareActivation() {
     this.retireSpareIfTouched();
-    const targets = [this.spareWarmTarget?.targetId, this.spareTarget?.targetId].filter(Boolean);
-    for (const targetId of targets) {
-      if (await this.wasSpareActivated(targetId)) this.retireSpareIfTouched(targetId);
+    for (const entry of [this.spareWarmTarget, this.spareTarget]) {
+      if (entry && await this.wasSpareActivated(entry.targetId, entry.workerEpoch)) {
+        this.retireSpareIfTouched(entry.targetId);
+      }
     }
   }
   async verifySpareUntouched(warmEntry) {
     this.retireSpareIfTouched();
-    if (!warmEntry || this.spareWarmTarget !== warmEntry || warmEntry.aborted) return false;
-    if (await this.wasSpareActivated(warmEntry.targetId)) this.retireSpareIfTouched(warmEntry.targetId);
-    return Boolean(this.spareWarmTarget === warmEntry && !warmEntry.aborted && warmEntry.browser === this.browser && warmEntry.browser.spareTargetId === warmEntry.targetId);
+    if (!warmEntry || warmEntry.touched || this.spareWarmTarget !== warmEntry || warmEntry.aborted) return false;
+    if (await this.wasSpareActivated(warmEntry.targetId, warmEntry.workerEpoch)) this.retireSpareIfTouched(warmEntry.targetId);
+    return Boolean(!warmEntry.touched && this.spareWarmTarget === warmEntry && !warmEntry.aborted && warmEntry.browser === this.browser && warmEntry.browser.spareTargetId === warmEntry.targetId);
+  }
+  async closeSpareIfUntouched(entry) {
+    if (!entry) return;
+    entry.closing = true;
+    try {
+      if (entry.touched || await this.wasSpareActivated(entry.targetId, entry.workerEpoch)) return;
+      if (entry.browser?.closePageTarget && entry.connection?.isOpen?.() !== false) {
+        await entry.browser.closePageTarget(entry.connection, entry.targetId, {
+          shouldClose: async () => !entry.touched && !(await this.wasSpareActivated(entry.targetId, entry.workerEpoch)),
+        }).catch(() => {});
+      }
+    } finally {
+      entry.closing = false;
+      entry.off?.(); entry.off = null;
+    }
   }
   dropSpareTarget() {
     clearTimeout(this.spareTimer);
@@ -981,15 +1009,8 @@ export class KernelBrowserHost {
     const spare = this.spareTarget;
     this.spareTarget = null;
     if (spare) {
-      spare.off?.(); spare.off = null;
       if (spare.browser?.spareTargetId === spare.targetId) spare.browser.spareTargetId = null;
-      const closeIfNotActive = async () => {
-        if (await this.wasSpareActivated(spare.targetId)) return;
-        if (spare.browser?.closePageTarget && spare.connection?.isOpen?.() !== false) {
-          await spare.browser.closePageTarget(spare.connection, spare.targetId).catch(() => {});
-        }
-      };
-      void closeIfNotActive();
+      void this.closeSpareIfUntouched(spare);
     }
   }
   scheduleSpareTarget(delayMs = 150) {
@@ -1007,31 +1028,33 @@ export class KernelBrowserHost {
     const browser = this.browser;
     this.spareWarming = true;
     let targetId = null, connection = null, warmEntry = null;
-    const detachWarm = () => { if (warmEntry?.off) { warmEntry.off(); warmEntry.off = null; } };
+    const detachWarm = () => { if (warmEntry?.off && !warmEntry.closing) { warmEntry.off(); warmEntry.off = null; } };
     try {
       connection = await browser.ensureConnection();
       if (browser !== this.browser || this.restoring || this.tabs.size >= TAB_LIMIT) return;
+      const workerEpoch = this.tabGroups ? this.tabGroups.workerEpoch : undefined;
       const created = await connection.send("Target.createTarget", { url: "about:blank", background: true });
       targetId = created?.targetId;
       if (typeof targetId !== "string" || !targetId) return;
       browser.spareTargetId = targetId;
-      warmEntry = { targetId, browser, warmupUrl: url, navigated: false, expectedLoaderId: null, sessionId: null, aborted: false, off: null };
+      warmEntry = { targetId, connection, browser, warmupUrl: url, url: "about:blank", committedUrl: "about:blank", navigated: false, expectedLoaderId: null, sessionId: null, aborted: false, touched: false, closing: false, workerEpoch, off: null };
       this.spareWarmTarget = warmEntry;
-      // Watch target/frame navigation events from creation onward so any user navigation retires spare ownership immediately.
+      // Watch target/frame navigation events through warmup, idle reserve, and queued close so user activity always retires ownership.
       if (typeof connection.subscribe === "function") {
         warmEntry.off = connection.subscribe(msg => {
-          const activeWarm = this.spareWarmTarget === warmEntry ? warmEntry : null;
-          const activeSpare = this.spareTarget?.targetId === targetId ? this.spareTarget : null;
+          const activeWarm = (this.spareWarmTarget === warmEntry || warmEntry.closing) ? warmEntry : null;
+          const activeSpare = (this.spareTarget?.targetId === targetId) ? this.spareTarget : (warmEntry.promoted?.closing ? warmEntry.promoted : null);
           if (!activeWarm && !activeSpare) return;
           if (msg?.method === "Target.targetInfoChanged" && msg.params?.targetInfo?.targetId === targetId) {
             const infoUrl = msg.params.targetInfo.url;
             if (activeWarm && !activeWarm.navigated && typeof infoUrl === "string" && infoUrl && infoUrl !== "about:blank") {
-              this.spareWarmTarget = null;
+              activeWarm.touched = true;
+              if (this.spareWarmTarget === activeWarm) this.spareWarmTarget = null;
               if (browser.spareTargetId === targetId) browser.spareTargetId = null;
               detachWarm();
             } else if (activeSpare && typeof infoUrl === "string" && infoUrl && infoUrl !== activeSpare.url && infoUrl !== activeSpare.committedUrl) {
-              activeSpare.off?.(); activeSpare.off = null;
-              this.spareTarget = null;
+              activeSpare.touched = true;
+              if (this.spareTarget === activeSpare) { activeSpare.off?.(); activeSpare.off = null; this.spareTarget = null; }
               if (browser.spareTargetId === targetId) browser.spareTargetId = null;
             }
           } else if (msg?.method === "Page.frameNavigated" && !msg.params?.frame?.parentId) {
@@ -1044,13 +1067,14 @@ export class KernelBrowserHost {
                 ? (typeof frame?.url === "string" && frame.url && frame.url !== "about:blank")
                 : (expected ? frame?.loaderId !== expected : (typeof frame?.url === "string" && frame.url !== activeWarm.warmupUrl));
               if (isUnexpected) {
-                this.spareWarmTarget = null;
+                activeWarm.touched = true;
+                if (this.spareWarmTarget === activeWarm) this.spareWarmTarget = null;
                 if (browser.spareTargetId === targetId) browser.spareTargetId = null;
                 detachWarm();
               }
             } else if (activeSpare && typeof frame?.url === "string" && frame.url && frame.url !== activeSpare.url && frame.url !== activeSpare.committedUrl) {
-              activeSpare.off?.(); activeSpare.off = null;
-              this.spareTarget = null;
+              activeSpare.touched = true;
+              if (this.spareTarget === activeSpare) { activeSpare.off?.(); activeSpare.off = null; this.spareTarget = null; }
               if (browser.spareTargetId === targetId) browser.spareTargetId = null;
             }
           }
@@ -1096,10 +1120,9 @@ export class KernelBrowserHost {
       const nowKey = nowLayout ? `${nowLayout.width}x${nowLayout.height}` : '';
       if (this.restoring || this.tabs.size >= TAB_LIMIT || nowKey !== layoutKey || connection.isOpen?.() === false) {
         if (await this.verifySpareUntouched(warmEntry)) {
-          detachWarm();
           this.spareWarmTarget = null;
           if (browser.spareTargetId === targetId) browser.spareTargetId = null;
-          if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
+          await this.closeSpareIfUntouched(warmEntry);
         }
         return;
       }
@@ -1107,20 +1130,21 @@ export class KernelBrowserHost {
       const off = warmEntry.off;
       warmEntry.off = null;
       this.spareWarmTarget = null;
-      this.spareTarget = { targetId, sessionId, connection, browser, layoutKey, initialLayout, url: spareUrl, committedUrl, off };
+      const promoted = { targetId, sessionId, connection, browser, layoutKey, initialLayout, url: spareUrl, committedUrl, workerEpoch, touched: false, closing: false, off };
+      warmEntry.promoted = promoted;
+      this.spareTarget = promoted;
       if (spareUrl !== "about:blank") {
         const live = browser.currentPageFrame?.(targetId);
         if (live?.frame?.loaderId) this.mirror?.v2?.prewarmOpen?.({ target_id: targetId, document_id: live.frame.loaderId });
       }
     } catch {
       const stillUntouched = Boolean(targetId && warmEntry && await this.verifySpareUntouched(warmEntry));
-      detachWarm();
       if (this.spareWarmTarget === warmEntry) this.spareWarmTarget = null;
       if (stillUntouched) {
         if (browser?.spareTargetId === targetId) browser.spareTargetId = null;
-        if (browser?.closePageTarget && connection?.isOpen?.() !== false) {
-          await browser.closePageTarget(connection, targetId).catch(() => {});
-        }
+        await this.closeSpareIfUntouched(warmEntry);
+      } else {
+        detachWarm();
       }
     } finally {
       if (this.spareWarmTarget === warmEntry) { detachWarm(); this.spareWarmTarget = null; }
@@ -1171,9 +1195,13 @@ export class KernelBrowserHost {
     if (!background && targetUrl === "https://www.google.com/" && !deferredRestore && !this.restoring) {
       this.spareHomeUrl = targetUrl;
     }
-    if (this.spareTarget) {
-      if (await this.wasSpareActivated(this.spareTarget.targetId)) this.retireSpareIfTouched(this.spareTarget.targetId);
-      else this.retireSpareIfTouched();
+    const candidate = this.spareTarget;
+    if (candidate) {
+      const touched = await this.wasSpareActivated(candidate.targetId, candidate.workerEpoch);
+      if (this.spareTarget === candidate) {
+        if (touched) this.retireSpareIfTouched(candidate.targetId);
+        else this.retireSpareIfTouched();
+      }
     }
     let spare = null;
     const spareCompatible = this.spareTarget && (this.spareTarget.url === targetUrl || this.spareTarget.url === "about:blank");
