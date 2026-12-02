@@ -316,12 +316,15 @@ pub enum AppTabCutoverBarrierAction {
     Begin,
     Verify,
     Abort,
+    Resolve,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppTabCutoverBarrierRequest {
     pub action: AppTabCutoverBarrierAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

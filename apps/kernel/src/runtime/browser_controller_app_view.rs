@@ -78,6 +78,9 @@ pub(crate) enum BrowserAppViewRequest {
     CutoverBegin,
     CutoverVerify,
     CutoverAbort,
+    CutoverResolve {
+        resolution: Value,
+    },
 }
 
 /// Only a person can project a Room App Tab; an agent names its own authority.
@@ -143,11 +146,15 @@ impl BrowserAppViewRequest {
             Self::CutoverBegin => "browser.app.cutover.begin",
             Self::CutoverVerify => "browser.app.cutover.verify",
             Self::CutoverAbort => "browser.app.cutover.abort",
+            Self::CutoverResolve { .. } => "browser.app.cutover.resolve",
         }
     }
 
     /// Controller params: the request without its `op` tag.
     pub(crate) fn params(&self) -> Value {
+        if let Self::CutoverResolve { resolution } = self {
+            return resolution.clone();
+        }
         let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Some(object) = value.as_object_mut() {
             object.remove("op");

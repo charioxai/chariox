@@ -404,7 +404,7 @@ struct KernelRuntimeOwnedState {
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
     >,
     app_grant_epochs: Arc<capability_grant_runtime::AppGrantEpochs>,
-    app_tab_cutover_active: Arc<std::sync::atomic::AtomicBool>,
+    app_tab_cutover_lease: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     browser_controller_processes:
         crate::runtime::browser_controller_process::BrowserControllerProcessStore,
     browser_import_admission: crate::runtime::browser_import_admission::BrowserImportAdmission,
@@ -1386,7 +1386,7 @@ impl KernelRuntimeState {
                 leased_computer_changes: Default::default(),
                 leased_computer_grants: Default::default(),
                 app_grant_epochs: Arc::default(),
-                app_tab_cutover_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                app_tab_cutover_lease: Arc::new(std::sync::Mutex::new(None)),
                 browser_controller_processes:
                     crate::runtime::browser_controller_process::BrowserControllerProcessStore::from_environment(),
                 browser_import_admission:

@@ -1844,6 +1844,15 @@ impl BrowserControllerProcessStore {
         Ok(())
     }
 
+    pub(crate) fn local_leased_session_id(&self) -> Option<String> {
+        let ownership = self.ownership.as_ref()?;
+        let guard = ownership.lock().ok()?;
+        guard
+            .leased
+            .then(|| guard.owner_session_id.clone())
+            .flatten()
+    }
+
     pub(crate) fn protect_observation_values(
         &self,
         room: &str,

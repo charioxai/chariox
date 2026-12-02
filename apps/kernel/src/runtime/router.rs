@@ -116,6 +116,13 @@ pub(crate) struct CommandRouter {
 }
 
 #[cfg(test)]
+impl CommandRouter {
+    pub(crate) fn runtime_state_for_tests(&self) -> &KernelRuntimeState {
+        &self.runtime_state
+    }
+}
+
+#[cfg(test)]
 mod tests {
     mod agent_deadline_owner;
     mod agent_parent_owner;

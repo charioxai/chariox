@@ -107,6 +107,16 @@ export async function sweepBrowserHomes(base, {owner=0, removeTree=removeBrowser
   }
   return {removed};
 }
+export function resolveColdProfileDir(
+  root,
+  { platform = process.platform, uid = process.getuid?.(), base = '/var/lib/chariox-browser' } = {},
+) {
+  if (platform === 'linux' && uid === 0) {
+    return path.join(base, rootDigest(root), 'profile');
+  }
+  return path.join(root, 'profile');
+}
+
 export class LinuxBrowserUser {
   constructor(root, identity, base = '/var/lib/chariox-browser', {owner=0, group=owner}={}) {
     this.uid=identity.uid; this.gid=identity.gid; this.base=base; this.owner=owner; this.group=group;

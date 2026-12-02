@@ -22,6 +22,10 @@ impl KernelRuntimeState {
                 request: crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Calls
                     | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Respond { .. }
                     | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::Agent { .. }
+                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverBegin
+                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverVerify
+                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverAbort
+                    | crate::runtime::browser_controller_app_view::BrowserAppViewRequest::CutoverResolve { .. }
             }
         ) {
             self.owned.slice_store.check_shared_environment_use(
@@ -198,5 +202,20 @@ mod app_agent_peer_tests {
             super::require_room_feature_worker_protocol(Some(239), "App view agent actions")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn app_cutover_worker_refuses_pre_460_peer_before_dispatch() {
+        let minimum = crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION;
+        assert!(minimum >= 460);
+        assert!(
+            super::require_room_feature_worker_protocol(Some(459), "App Tab cutover barrier")
+                .is_err()
+        );
+        assert!(super::require_room_feature_worker_protocol(
+            Some(minimum),
+            "App Tab cutover barrier"
+        )
+        .is_ok());
     }
 }

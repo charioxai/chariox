@@ -16,6 +16,8 @@ function fakeConnection(targets = []) {
     targets,
     windowState: "normal",
     created: 0,
+    navSeq: 0,
+    navigatedSessions: new Set(),
     subscribe(fn) { listener = fn; return () => { listener = null; }; },
     async send(method, params, sessionId) {
       sent.push({ method, params, sessionId });
@@ -24,6 +26,32 @@ function fakeConnection(targets = []) {
       if (method === "Browser.getWindowBounds") return { bounds: { windowState: this.windowState } };
       if (method === "Browser.setWindowBounds") this.windowState = params.bounds.windowState;
       if (method === "Page.getFrameTree") return { frameTree: { frame: { loaderId: this.loaderId } } };
+      if (method === "Runtime.evaluate" && String(params?.expression ?? "").includes("__charioxCutoverProtectOutgoing")) {
+        return { result: { value: { ok: true, hookInstalled: true, dirty: false } } };
+      }
+      if (method === "Page.navigate") {
+        const isReplacement = this.navigatedSessions.has(sessionId);
+        this.navigatedSessions.add(sessionId);
+        if (isReplacement) {
+          const nextLoader = `nav-${++this.navSeq}`;
+          queueMicrotask(() => listener?.({
+            method: "Page.frameNavigated",
+            sessionId,
+            params: { frame: { id: "f", loaderId: nextLoader } },
+          }));
+          return { frameId: "f", loaderId: nextLoader };
+        }
+        return {};
+      }
+      if (method === "Page.reload") {
+        const nextLoader = `nav-${++this.navSeq}`;
+        queueMicrotask(() => listener?.({
+          method: "Page.frameNavigated",
+          sessionId,
+          params: { frame: { id: "f", loaderId: nextLoader } },
+        }));
+        return {};
+      }
       return method === "Target.createTarget" ? { targetId: `t${++this.created}` } : {};
     },
     async emit(message) { listener?.(message); await new Promise((r) => setImmediate(r)); },

@@ -262,8 +262,13 @@ impl KernelBrowserHost {
 
     /// L17 predecessor App Tab cutover barrier fan-out across every live user browser host
     /// and every cold on-disk predecessor profile (without launching Chromium).
-    pub(crate) fn cutover_barrier(&self, method: &str) -> Result<Vec<(String, Value)>, String> {
+    pub(crate) fn cutover_barrier(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Vec<(String, Value)>, String> {
         let is_abort = method == "browser.app.cutover.abort";
+        let is_resolve = method == "browser.app.cutover.resolve";
         let all_profile_keys = self.profile_keys()?;
         let (targets, cold_to_stop) = {
             let mut state = self
@@ -284,6 +289,7 @@ impl KernelBrowserHost {
                 .keys()
                 .map(|user| Self::profile_key(user))
                 .collect();
+            let mut transient_cold = BTreeMap::new();
             for profile_key in all_profile_keys {
                 if live_keys.contains(&profile_key) {
                     continue;
@@ -313,15 +319,19 @@ impl KernelBrowserHost {
                 )
                 .for_host();
                 let backend = Arc::new(Mutex::new(backend));
-                state
-                    .cold_cutover_backends
-                    .insert(profile_key.clone(), backend.clone());
+                if is_resolve {
+                    transient_cold.insert(profile_key.clone(), backend.clone());
+                } else {
+                    state
+                        .cold_cutover_backends
+                        .insert(profile_key.clone(), backend.clone());
+                }
                 targets.push((format!("profile:{profile_key}"), backend));
             }
             let cold_to_stop = if is_abort {
                 std::mem::take(&mut state.cold_cutover_backends)
             } else {
-                BTreeMap::new()
+                transient_cold
             };
             (targets, cold_to_stop)
         };
@@ -337,11 +347,24 @@ impl KernelBrowserHost {
                     backend.start()?;
                 }
                 backend
-                    .host_request_classified(method, serde_json::json!({}))
+                    .host_request_classified(method, params.clone())
                     .map_err(|error| error.to_string())
             })();
             match call {
                 Ok(value) => results.push((scope, value)),
+                Err(error)
+                    if is_resolve
+                        && (error.contains("app_cutover_unknown_item")
+                            || error.contains("Unknown cutover item")) =>
+                {
+                    results.push((
+                        scope,
+                        serde_json::json!({
+                            "matched": false,
+                            "code": "app_cutover_unknown_item",
+                        }),
+                    ));
+                }
                 Err(error) => {
                     first_error.get_or_insert(format!("{scope}: {error}"));
                 }

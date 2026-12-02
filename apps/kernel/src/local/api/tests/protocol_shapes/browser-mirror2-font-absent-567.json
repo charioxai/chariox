@@ -5,7 +5,7 @@
     "MP-11"
   ],
   "local_protocol": 1023,
-  "peer_protocol": 459,
+  "peer_protocol": 460,
   "allocation": "coordinator-allocated 567/175: additive fonts-op field absent",
   "subscribe": {
     "KernelBrowser": {

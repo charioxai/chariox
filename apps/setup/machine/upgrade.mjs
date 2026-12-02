@@ -56,43 +56,43 @@ export async function upgradeRelease({ root, markerPath, marker, r, image, manif
         abort: () => invoke(["--owner-managed-cutover-abort"]),
       }
       let previousIdentity = null
-      let barrierStarted = false
-      if (offline) {
-        await assertServiceStopped(serviceManager, service)
-      } else {
-        previousIdentity = await invoke(["--owner-managed-ready"])
-        if (!previousIdentity?.connected) fail("current kernel must be ready before upgrade")
-        if (previousIdentity.appTabCutoverBarrier !== true) {
-          fail("cannot run automatic in-place upgrade from an unattested pre-L17 host without the App Tab cutover barrier (admission fencing, edit fencing, and background-Tab idle protection); save and close open Apps, stop the service, then run Setup with --upgrade --offline-upgrade or clean stop and re-provision onto L17")
-        }
-        try {
+      let barrierAttempted = false
+      const journalPath = join(root, "upgrade.json")
+      const destination = join(root, "releases", r.releaseDigest.slice(7))
+      const previous = marker
+      try {
+        if (offline) {
+          await assertServiceStopped(serviceManager, service)
+        } else {
+          previousIdentity = await invoke(["--owner-managed-ready"])
+          if (!previousIdentity?.connected) fail("current kernel must be ready before upgrade")
+          if (previousIdentity.appTabCutoverBarrier !== true) {
+            fail("cannot run automatic in-place upgrade from an unattested pre-L17 host without the App Tab cutover barrier (admission fencing, edit fencing, and background-Tab idle protection); save and close open Apps, stop the service, then run Setup with --upgrade --offline-upgrade or clean stop and re-provision onto L17")
+          }
+          // Mark attempted before dispatching Begin: the kernel fences admission before replying,
+          // so a lost or timed-out Begin reply must still trigger Abort cleanup.
+          barrierAttempted = true
           await barrier.begin()
-          barrierStarted = true
           const verification = await barrier.verify()
           if (!verification?.ready) {
-            await barrier.abort().catch(() => {})
-            barrierStarted = false
             const summary = (verification?.blockers ?? []).map(b => b.message ?? b.kind).filter(Boolean).join("; ")
             fail(`App Tab cutover barrier held upgrade before stopping the host${summary ? `: ${summary}` : ""}`)
           }
-        } catch (error) {
-          if (barrierStarted) {
-            await barrier.abort().catch(() => {})
-            barrierStarted = false
-          }
-          throw error
         }
+        if (await metadata(destination)) await verify(destination, r.releaseDigest, root, stage)
+        else await rename(image, destination)
+        await writeFile(
+          journalPath,
+          JSON.stringify({ previous, target: r.releaseDigest, ...(offline ? { predecessorStopped: true } : {}) }),
+          { flag: "wx", mode: 0o600 },
+        )
+      } catch (error) {
+        if (barrierAttempted) {
+          await barrier.abort().catch(() => {})
+          barrierAttempted = false
+        }
+        throw error
       }
-      const journalPath = join(root, "upgrade.json")
-      const destination = join(root, "releases", r.releaseDigest.slice(7))
-      if (await metadata(destination)) await verify(destination, r.releaseDigest, root, stage)
-      else await rename(image, destination)
-      const previous = marker
-      await writeFile(
-        journalPath,
-        JSON.stringify({ previous, target: r.releaseDigest, ...(offline ? { predecessorStopped: true } : {}) }),
-        { flag: "wx", mode: 0o600 },
-      )
       try {
         await serviceManager(["disable", "--now", service])
         await activate(root, r.releaseDigest)
@@ -109,7 +109,7 @@ export async function upgradeRelease({ root, markerPath, marker, r, image, manif
         await replaceMarker(markerPath, previous)
         if (!offline) await serviceManager(["enable", "--now", service])
         await rm(journalPath)
-        if (barrierStarted) await barrier.abort().catch(() => {})
+        if (barrierAttempted) await barrier.abort().catch(() => {})
         throw error
       }
 

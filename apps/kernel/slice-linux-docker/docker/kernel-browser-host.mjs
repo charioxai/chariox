@@ -1766,7 +1766,7 @@ export class KernelBrowserHost {
           return await handleBrowserControllerRequest(request, { browser: this.browser, signal });
         }
         // Cold predecessor profile inspection without launching Chromium or initializing any legacy App view.
-        const profileDir = this.chromium.profileDir ?? path.join(this.chromium.filesRoot ?? this.root, "profile");
+        const profileDir = this.chromium.resolveColdProfileDir();
         const recoveryDir = path.join(this.root, "cutover-recovery");
         this.coldCutover ??= new AppCutoverBarrier({ profileDir, recoveryDir });
         const emptyTabs = { apps: new Map() };
@@ -1774,7 +1774,7 @@ export class KernelBrowserHost {
           return { id: request.id, ok: true, result: await this.coldCutover.begin(emptyTabs, request.params ?? {}) };
         }
         if (request.method === "browser.app.cutover.resolve") {
-          return { id: request.id, ok: true, result: await this.coldCutover.resolveItem(request.params ?? {}) };
+          return { id: request.id, ok: true, result: await this.coldCutover.resolveItem(request.params ?? {}, emptyTabs) };
         }
         if (request.method === "browser.app.cutover.verify") {
           return { id: request.id, ok: true, result: this.coldCutover.verify(emptyTabs) };

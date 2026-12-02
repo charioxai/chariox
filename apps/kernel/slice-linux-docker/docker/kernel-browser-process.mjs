@@ -16,7 +16,7 @@ import { writePolicyLayer } from './kernel-browser-policy.mjs';
 import { browserLaunchFailureReason } from './kernel-browser-error-label.mjs';
 import { isOwnedAlive, validOwnedPid } from './linux-owned-process.mjs';
 import { requireBrowserMemory } from './browser-memory.mjs';
-import { rootBrowserUser } from './linux-browser-user.mjs';
+import { rootBrowserUser, resolveColdProfileDir } from './linux-browser-user.mjs';
 import { readBrowserMajor, headlessIdentityArguments } from './kernel-browser-identity.mjs';
 
 function platformPolicy(platform) {
@@ -150,6 +150,9 @@ export class HostChromium {
       watch.timer = setTimeout(check, interval); watch.timer.unref?.();
     };
     watch.timer = setTimeout(check, interval); watch.timer.unref?.();
+  }
+  resolveColdProfileDir(options) {
+    return this.profileDir ?? resolveColdProfileDir(this.root, options);
   }
   async start({ preserveDesktop = false } = {}) {
     const keepDesktop = preserveDesktop && this.desktop?.isLive?.() === true;

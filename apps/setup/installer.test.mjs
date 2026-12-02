@@ -648,3 +648,79 @@ test("L17 runSetup --upgrade --offline-upgrade works on macOS launchdManager and
   assert.equal(recoveredUpgrade.status, "upgraded")
   assert.equal(await readlink(join(hLin.root, "current")), `releases/${nextLin.digest.slice(7)}`)
 })
+
+test("L17 upgrade aborts cutover barrier on lost Begin reply and on pre-stop journal write failure", async t => {
+  // 1. Lost / timed-out Begin reply must still call Abort because the kernel fences before replying.
+  const h1 = await harness(t); await installLocal(h1.options)
+  const nextDir1 = join(h1.dir, "next-1"); await mkdir(nextDir1)
+  const next1 = await setupFixture(nextDir1, { version: "0.5.0", keys: h1.f.keys }); await h1.serve(next1)
+  const commands1 = []
+  await assert.rejects(
+    installLocal({
+      ...h1.options,
+      version: next1.version,
+      action: "upgrade",
+      kernelCommand: async args => {
+        commands1.push(args[0])
+        if (args[0] === "--owner-managed-ready") {
+          return { connected: true, appTabCutoverBarrier: true, kernelId: "k1", machineId: "m1", userId: "u1", publicKeyThumbprint: "t1" }
+        }
+        if (args[0] === "--owner-managed-cutover-begin") {
+          throw new Error("lost Begin reply after kernel closed admission")
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          return { ready: true, blockers: [], state: { admissionClosed: false } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }),
+    /lost Begin reply/,
+  )
+  assert.deepEqual(commands1, ["--owner-managed-ready", "--owner-managed-cutover-begin", "--owner-managed-cutover-abort"])
+
+  // 2. Failure writing upgrade.json after Verify succeeded must abort barrier and never stop service.
+  const h2 = await harness(t); await installLocal(h2.options)
+  const nextDir2 = join(h2.dir, "next-2"); await mkdir(nextDir2)
+  const next2 = await setupFixture(nextDir2, { version: "0.5.1", keys: h2.f.keys }); await h2.serve(next2)
+  // Pre-create a conflicting directory at upgrade.json AFTER recoverUpgrade runs? Even simpler:
+  // make upgrade.json fail wx by creating an existing file during verify()!
+  const commands2 = []
+  const stops2 = []
+  await assert.rejects(
+    installLocal({
+      ...h2.options,
+      version: next2.version,
+      action: "upgrade",
+      serviceManager: async args => {
+        if (args[0] === "disable") stops2.push(args)
+        return h2.options.serviceManager(args)
+      },
+      kernelCommand: async args => {
+        commands2.push(args[0])
+        if (args[0] === "--owner-managed-ready") {
+          return { connected: true, appTabCutoverBarrier: true, kernelId: "k2", machineId: "m2", userId: "u2", publicKeyThumbprint: "t2" }
+        }
+        if (args[0] === "--owner-managed-cutover-begin") {
+          return { ready: true, blockers: [], state: { admissionClosed: true } }
+        }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          // Simulate concurrent journal creation / write conflict after Verify passed.
+          await writeFile(join(h2.root, "upgrade.json"), "{}\n", { mode: 0o600 })
+          return { ready: true, blockers: [], state: { admissionClosed: true } }
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          return { ready: true, blockers: [], state: { admissionClosed: false } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }),
+    /EEXIST/,
+  )
+  assert.deepEqual(commands2, [
+    "--owner-managed-ready",
+    "--owner-managed-cutover-begin",
+    "--owner-managed-cutover-verify",
+    "--owner-managed-cutover-abort",
+  ])
+  assert.equal(stops2.length, 0, "service must never be stopped when pre-stop journal write fails")
+})

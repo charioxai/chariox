@@ -54,9 +54,14 @@ async function handleBrowserControllerRequestInner(
   // Installed on the first request so the connection hook exists before any
   // command (not only App commands) reconnects the browser.
   if (browser && typeof browser === "object") {
-    const profileDir = process.env.CHARIOX_BROWSER_PROFILE_DIR ?? process.env.CHROME_PROFILE ?? null;
+    const profileDir = process.env.CHARIOX_BROWSER_PROFILE_DIR
+      ?? process.env.CHARIOX_SLICE_CHROME_PROFILE
+      ?? process.env.CHROME_PROFILE
+      ?? (process.env.HOME ? path.join(process.env.HOME, ".chariox/browser/chromium") : null);
     const recoveryDir = process.env.CHARIOX_APP_CUTOVER_RECOVERY_DIR
-      ?? (profileDir ? path.join(path.dirname(profileDir), "cutover-recovery") : null);
+      ?? (process.env.CHARIOX_SLICE_PRIVATE_ROOT
+        ? path.join(process.env.CHARIOX_SLICE_PRIVATE_ROOT, "runtime/app-cutover-recovery")
+        : (profileDir ? path.join(path.dirname(profileDir), "cutover-recovery") : null));
     browser.appTabs ??= new AppTabs(browser, { cutover: { profileDir, recoveryDir } });
   }
   if (!request || !Number.isSafeInteger(request.id) || request.id <= 0) {

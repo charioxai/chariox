@@ -338,6 +338,135 @@ function parseAppOriginLabel(origin) {
  * Never launches or initializes any legacy App view. Throws on unreadable
  * profile directories or corrupt LevelDB/JSON records so cutover holds.
  */
+/**
+ * Decodes a real Chromium IndexedDB LevelDB ObjectStoreDataKey string key.
+ * Chromium encodes ObjectStoreDataKey as:
+ *   keyPrefix(databaseId, objectStoreId, indexId=1) + encodedIDBKey
+ * where an IDBKey string is: type=0x02 + varint(utf16CodeUnitCount) + UTF-16BE bytes.
+ * Returns the decoded string if this key is an ObjectStoreDataKey with a string IDBKey,
+ * or null for metadata / non-string keys.
+ */
+export function decodeChromiumIdbStringKey(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 5) return null;
+  // Chromium KeyPrefix header byte: bits 5..7 = db_id_bytes-1, bits 2..4 = os_id_bytes-1, bits 0..1 = idx_id_bytes-1.
+  const first = buf[0];
+  const dbBytes = ((first >> 5) & 0x07) + 1;
+  const osBytes = ((first >> 2) & 0x07) + 1;
+  const idxBytes = (first & 0x03) + 1;
+  const prefixLen = 1 + dbBytes + osBytes + idxBytes;
+  if (prefixLen < buf.length && dbBytes <= 8 && osBytes <= 8 && idxBytes <= 4) {
+    let idxId = 0n;
+    for (let i = 0; i < idxBytes; i++) {
+      idxId = (idxId << 8n) | BigInt(buf[1 + dbBytes + osBytes + i]);
+    }
+    // ObjectStoreDataIndexId === 1 in Chromium indexed_db_leveldb_coding.h.
+    if (idxId === 1n && buf[prefixLen] === 0x02) {
+      let pos = prefixLen + 1;
+      const lenInfo = readVarint(buf, pos);
+      if (lenInfo) {
+        pos = lenInfo.next;
+        const byteLen = lenInfo.value * 2;
+        if (pos + byteLen === buf.length) {
+          const out = new Uint16Array(lenInfo.value);
+          for (let i = 0; i < lenInfo.value; i++) {
+            out[i] = (buf[pos + i * 2] << 8) | buf[pos + i * 2 + 1];
+          }
+          return String.fromCharCode(...out);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Decodes a Chromium IndexedDB ObjectStoreDataValue containing:
+ *   varint(version) + optional Blink envelope (0xFF <blinkVersion>) + V8 ValueSerializer (0xFF <v8Version> ...)
+ * Supports plain JS objects/strings/primitives produced by `browser-app-drafts.mjs`
+ * (including cleared empty `{}` tombstones encoded as `'o'` `'{'` 0x00).
+ * Throws on truncated or corrupt wire bytes so cutover fails closed.
+ */
+export function decodeBlinkSerializedValue(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) {
+    throw new Error("corrupt predecessor IndexedDB value: truncated header");
+  }
+  const ver = readVarint(buf, 0);
+  if (!ver) throw new Error("corrupt predecessor IndexedDB value: invalid version varint");
+  let pos = ver.next;
+  let headerCount = 0;
+  while (pos + 1 < buf.length && buf[pos] === 0xff && headerCount < 2) {
+    pos += 2;
+    headerCount += 1;
+  }
+  if (headerCount === 0 || pos >= buf.length) {
+    throw new Error("corrupt predecessor IndexedDB value: missing Blink/V8 serialization header");
+  }
+  const readValue = () => {
+    if (pos >= buf.length) throw new Error("corrupt predecessor IndexedDB value: unexpected EOF");
+    const tag = buf[pos++];
+    if (tag === 0x30) return undefined; // '0' Undefined
+    if (tag === 0x5f) return null; // '_' Null
+    if (tag === 0x54) return true; // 'T' True
+    if (tag === 0x46) return false; // 'F' False
+    if (tag === 0x49) { // 'I' Int32 (zigzag varint)
+      const v = readVarint(buf, pos);
+      if (!v) throw new Error("corrupt predecessor IndexedDB value: invalid Int32");
+      pos = v.next;
+      return (v.value >>> 1) ^ -(v.value & 1);
+    }
+    if (tag === 0x4e) { // 'N' Double (8-byte LE)
+      if (pos + 8 > buf.length) throw new Error("corrupt predecessor IndexedDB value: truncated Double");
+      const num = buf.readDoubleLE(pos);
+      pos += 8;
+      return num;
+    }
+    if (tag === 0x22) { // '"' OneByteString
+      const len = readVarint(buf, pos);
+      if (!len) throw new Error("corrupt predecessor IndexedDB value: invalid OneByteString length");
+      pos = len.next;
+      if (pos + len.value > buf.length) {
+        throw new Error("corrupt predecessor IndexedDB value: truncated OneByteString");
+      }
+      const str = buf.subarray(pos, pos + len.value).toString("latin1");
+      pos += len.value;
+      return str;
+    }
+    if (tag === 0x63) { // 'c' TwoByteString (UTF-16LE)
+      const len = readVarint(buf, pos);
+      if (!len) throw new Error("corrupt predecessor IndexedDB value: invalid TwoByteString length");
+      pos = len.next;
+      if (pos + len.value > buf.length || len.value % 2 !== 0) {
+        throw new Error("corrupt predecessor IndexedDB value: truncated TwoByteString");
+      }
+      const str = buf.subarray(pos, pos + len.value).toString("utf16le");
+      pos += len.value;
+      return str;
+    }
+    if (tag === 0x6f) { // 'o' BeginJSObject
+      const obj = {};
+      let count = 0;
+      while (pos < buf.length && buf[pos] !== 0x7b) {
+        const key = readValue();
+        const val = readValue();
+        obj[String(key)] = val;
+        count += 1;
+      }
+      if (pos >= buf.length || buf[pos] !== 0x7b) {
+        throw new Error("corrupt predecessor IndexedDB value: unterminated JSObject");
+      }
+      pos += 1; // '{' EndJSObject
+      const declared = readVarint(buf, pos);
+      if (!declared || declared.value !== count) {
+        throw new Error("corrupt predecessor IndexedDB value: JSObject property count mismatch");
+      }
+      pos = declared.next;
+      return obj;
+    }
+    throw new Error(`corrupt predecessor IndexedDB value: unsupported V8 tag 0x${tag.toString(16)}`);
+  };
+  return readValue();
+}
+
 export async function readProfileDraftsFromDisk(profileDir) {
   if (!profileDir) return [];
   try {
@@ -407,40 +536,28 @@ export async function readProfileDraftsFromDisk(profileDir) {
       const origin = `https://app.${label}.invalid`;
       const live = await readLevelDbLiveEntries(join(idbRoot, entry.name));
       if (!live || live.size === 0) continue;
-      // Extract live IndexedDB records associated with chariox form drafts (or non-metadata object store values).
-      const rawRecords = [];
+      const decodedRecords = [];
       for (const { key, value } of live.values()) {
-        const keyUtf8 = key.toString("latin1");
-        const valUtf8 = value.toString("latin1");
-        const looksFormDraft = keyUtf8.includes("chariox.form-draft.v1:")
-          || keyUtf8.includes("chariox-form-drafts")
-          || valUtf8.includes("chariox.form-draft.v1:");
-        if (!looksFormDraft) continue;
-        // Skip empty draft tombstones (empty object `{}` with no field entries).
-        const cleaned = value.toString("utf8").replace(/\0/g, "");
-        if (cleaned.trim() === "{}" || cleaned.trim() === "") continue;
-        // For Blink SerializedScriptValue of `{}` (empty JS object), the payload contains no property strings
-        // besides the version/object header (typically <= 16 bytes with no printable field key).
-        const printable = value.toString("latin1").replace(/[^\x20-\x7e]+/g, " ").trim();
-        if (keyUtf8.includes("chariox.form-draft.v1:") && printable.length === 0) continue;
-        rawRecords.push({
-          keyHex: key.toString("hex"),
-          keyText: keyUtf8.replace(/[^\x20-\x7e]+/g, " ").trim(),
-          valueBase64: value.toString("base64"),
-          printable,
-        });
+        const decodedKey = decodeChromiumIdbStringKey(key);
+        if (!decodedKey || !decodedKey.startsWith("chariox.form-draft.v1:")) continue;
+        // Decode Blink/V8 structured-clone payload (fails closed on corrupt bytes).
+        const decodedVal = decodeBlinkSerializedValue(value);
+        if (!decodedVal || typeof decodedVal !== "object" || Array.isArray(decodedVal)) {
+          throw new Error(`corrupt predecessor IndexedDB form draft value for ${decodedKey}`);
+        }
+        // Real Chromium cleared-draft tombstones decode to `{}` (zero properties).
+        if (Object.keys(decodedVal).length === 0) continue;
+        decodedRecords.push({ key: decodedKey, fields: decodedVal });
       }
-      // Keep only actual data records (not just database metadata naming "chariox-form-drafts").
-      const formDraftRecords = rawRecords.filter(r => r.keyText.includes("chariox.form-draft.v1:") || r.printable.length > 0);
-      const hasData = formDraftRecords.some(r => r.keyText.includes("chariox.form-draft.v1:"));
-      if (hasData) {
+      if (decodedRecords.length > 0) {
+        decodedRecords.sort((a, b) => a.key.localeCompare(b.key));
         const normalized = normalizeDraftRecord({
           dirty: true,
           entityId: `indexeddb:${label}:chariox-form-drafts`,
           origin,
           installation: label,
           storageKey: "chariox-form-drafts",
-          payload: { store: "chariox-form-drafts", records: formDraftRecords },
+          payload: { store: "chariox-form-drafts", records: decodedRecords },
         }, { entityId: `indexeddb:${label}`, origin, installation: label });
         if (normalized?.dirty) drafts.push(normalized);
       }
@@ -489,7 +606,62 @@ export class AppCutoverBarrier {
     this.inflightOpens = new Set();
     this.outgoingFences = new Map(); // targetId -> { documentId, reason }
     this.outgoingCopies = new Map(); // id -> RecoveryItem (persists across navigations until resolved)
+    this.verifiedSaveReceipts = new Map(); // receiptId -> { targetId, receiptId, revision, sha256 }
+    this.persistedResolutions = new Map(); // `${itemId}:${sha256}` -> Resolution
     this.active = null;
+  }
+
+  /**
+   * Records a verified backend save receipt emitted by the controller/kernel when an App
+   * save call actually completes. Callers cannot forge save receipts with arbitrary strings.
+   */
+  recordSaveReceipt({ targetId = null, receiptId, revision, sha256 }) {
+    if (typeof receiptId !== "string" || !receiptId.trim()) return;
+    if (revision === null || revision === undefined || !String(revision).trim()) return;
+    if (typeof sha256 !== "string" || !sha256.trim()) return;
+    this.verifiedSaveReceipts.set(receiptId, {
+      targetId,
+      receiptId,
+      revision: String(revision).trim(),
+      sha256,
+    });
+  }
+
+  resolutionStorePath(recoveryDir = this.recoveryDir) {
+    if (!recoveryDir || typeof recoveryDir !== "string" || !isAbsolute(recoveryDir)) return null;
+    return join(recoveryDir, "verified-resolutions.json");
+  }
+
+  async loadPersistedResolutions(recoveryDir = this.recoveryDir) {
+    const storePath = this.resolutionStorePath(recoveryDir);
+    if (!storePath) return;
+    let raw;
+    try {
+      raw = await readFile(storePath, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") return;
+      throw error;
+    }
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && parsed.resolutions && typeof parsed.resolutions === "object") {
+      for (const [key, res] of Object.entries(parsed.resolutions)) {
+        this.persistedResolutions.set(key, res);
+      }
+    }
+  }
+
+  async savePersistedResolutions(recoveryDir = this.recoveryDir) {
+    const storePath = this.resolutionStorePath(recoveryDir);
+    if (!storePath) return;
+    const serialized = JSON.stringify({
+      schema: "chariox.app-cutover-resolutions.v1",
+      resolutions: Object.fromEntries(this.persistedResolutions.entries()),
+    }, null, 2);
+    await atomicWriteFsyncAndVerify(storePath, serialized);
+  }
+
+  resolutionKey(itemId, sha256) {
+    return `${itemId}:${sha256 ?? "uncaptured"}`;
   }
 
   /** Tracks every in-flight AppTabs.open() from entry (before target creation/registration). */
@@ -582,7 +754,7 @@ export class AppCutoverBarrier {
     try {
       reply = await Promise.race([
         tabs.connection.send("Runtime.evaluate", {
-          expression: `globalThis.__charioxCutoverProtectOutgoing?.(${JSON.stringify(reason)}, ${JSON.stringify(timeoutMs)}) ?? { dirty: false }`,
+          expression: `globalThis.__charioxCutoverProtectOutgoing?.(${JSON.stringify(reason)}, ${JSON.stringify(timeoutMs)})`,
           awaitPromise: true,
           returnByValue: true,
         }, sessionId, { timeoutMs }),
@@ -600,7 +772,13 @@ export class AppCutoverBarrier {
       );
     }
     const raw = reply?.result?.value;
-    if (raw && raw.ok === false) {
+    if (!raw || typeof raw !== "object" || raw.hookInstalled !== true) {
+      throw new BrowserControllerError(
+        "app_cutover_hook_absent",
+        "App Tab cutover capture hook is absent or did not install the read-only fence",
+      );
+    }
+    if (raw.ok === false) {
       throw new BrowserControllerError(
         raw.code || "app_cutover_capture_failed",
         raw.message || "Outgoing App draft producer failed before navigation/reload",
@@ -724,6 +902,7 @@ export class AppCutoverBarrier {
     await Promise.allSettled([...this.inflightOpens]);
 
     const cutoverId = `cutover-${randomUUID()}`;
+    await this.loadPersistedResolutions(recoveryDir);
     const state = {
       id: cutoverId,
       recoveryDir,
@@ -810,6 +989,17 @@ export class AppCutoverBarrier {
       }
     }
 
+    // Hydrate previously persisted verified resolutions that still match the exact (itemId, sha256)
+    // so an owner who resolves a held draft after Abort and retries Setup --upgrade succeeds cleanly.
+    const hydrateResolved = (item) => {
+      if (!item) return;
+      const saved = this.persistedResolutions.get(this.resolutionKey(item.id, item.sha256));
+      if (saved) state.resolutions.set(item.id, saved);
+    };
+    for (const tab of state.trackedTabs.values()) hydrateResolved(tab);
+    for (const copy of state.outgoingCopies.values()) hydrateResolved(copy);
+    for (const draft of state.profileDrafts.values()) hydrateResolved(draft);
+
     const verification = this.verify(tabs);
     return {
       cutoverId,
@@ -826,11 +1016,14 @@ export class AppCutoverBarrier {
 
   /**
    * Records a verified resolution for a tracked item (live Tab, outgoing copy,
-   * or predecessor-profile draft):
-   * - `saved`: requires non-empty `saveReceiptId`, `savedRevision`, and exact `sha256` match.
+   * or predecessor-profile draft) and persists it under recoveryDir so it survives
+   * Abort + retry Begin for the exact same (itemId, sha256):
+   * - `saved`: requires a controller-recorded backend save receipt (never forgeable by
+   *   arbitrary strings) matching saveReceiptId, savedRevision, and item.sha256.
    * - `exported`: requires an absolute `exportPath` whose on-disk bytes match `item.sha256`.
-   * - `discarded`: requires owner `confirmedBy`, exact `confirmedItemId === itemId`, and either
-   *   exact `(revision, sha256)` match for captured drafts or explicit `acknowledgeCaptureFailure`
+   * - `discarded`: requires kernel-authenticated `_authenticatedOwner` (never trusting
+   *   caller-only `confirmedBy`), exact `confirmedItemId === itemId`, and either exact
+   *   `(revision, sha256)` match for captured drafts or explicit `acknowledgeCaptureFailure`
    *   + `confirmedReason` for uncaptured items.
    */
   async resolveItem({
@@ -842,14 +1035,55 @@ export class AppCutoverBarrier {
     savedRevision = null,
     exportPath = null,
     confirmedBy = null,
+    _authenticatedOwner = null,
     confirmedItemId = null,
     acknowledgeCaptureFailure = false,
     confirmedReason = null,
-  }) {
-    if (!this.active) {
-      throw new BrowserControllerError("app_cutover_inactive", "No active cutover barrier");
+    recoveryDir = this.recoveryDir,
+    profileDir = this.profileDir,
+    profileDraftReader = this.profileDraftReader,
+  }, tabs = null) {
+    await this.loadPersistedResolutions(recoveryDir);
+    let item = this.findTrackedItem(itemId);
+    // Allow owner resolution even after Abort (when this.active is null) by locating
+    // outgoing copies, predecessor profile drafts, or live tabs directly.
+    if (!item && this.outgoingCopies.has(itemId)) {
+      item = this.outgoingCopies.get(itemId);
     }
-    const item = this.findTrackedItem(itemId);
+    if (!item && !this.active) {
+      const reader = profileDraftReader ?? (profileDir ? () => readProfileDraftsFromDisk(profileDir) : null);
+      if (reader) {
+        const rawDrafts = await reader().catch(() => []);
+        for (const raw of rawDrafts ?? []) {
+          const normalized = raw?.payloadBytes ? raw : normalizeDraftRecord(raw, { entityId: raw?.entityId ?? "profile-draft" });
+          if (!normalized?.dirty) continue;
+          const id = `profile-draft:${normalized.installation || "app"}:${normalized.entityId}:${normalized.sha256.slice(0, 16)}`;
+          if (id === itemId) {
+            item = { id, kind: "profile-draft", baseRevision: normalized.baseRevision, sha256: normalized.sha256, captureError: null };
+            break;
+          }
+        }
+      }
+      if (!item && tabs?.apps && typeof itemId === "string" && itemId.startsWith("tab:")) {
+        const targetId = itemId.slice(4);
+        for (const [sessionId, app] of tabs.apps.entries()) {
+          if (app.targetId !== targetId) continue;
+          try {
+            const draft = await this.captureLiveDraft(tabs, sessionId, app, { reason: "resolve" });
+            if (draft?.dirty) {
+              item = { id: itemId, kind: "live-tab", targetId, baseRevision: draft.baseRevision, sha256: draft.sha256, captureError: null };
+            }
+          } catch (error) {
+            item = { id: itemId, kind: "live-tab", targetId, baseRevision: null, sha256: null, captureError: String(error?.message ?? error) };
+          } finally {
+            if (!this.admissionClosed && !this.outgoingFences.has(targetId)) {
+              await this.setPageFence(tabs, sessionId, false, "resolve-done").catch(() => {});
+            }
+          }
+          break;
+        }
+      }
+    }
     if (!item) {
       throw new BrowserControllerError("app_cutover_unknown_item", `Unknown cutover item: ${itemId}`);
     }
@@ -863,8 +1097,20 @@ export class AppCutoverBarrier {
     const suppliedRevision = revision === null || revision === undefined ? null : String(revision);
 
     if (kind === "discarded") {
-      if (typeof confirmedBy !== "string" || !confirmedBy.trim()) {
-        throw new BrowserControllerError("app_cutover_discard_unconfirmed", "Explicit owner identity (confirmedBy) is required to discard a draft");
+      const authenticatedOwner = typeof _authenticatedOwner === "string" && _authenticatedOwner.trim()
+        ? _authenticatedOwner.trim()
+        : null;
+      if (!authenticatedOwner) {
+        throw new BrowserControllerError(
+          "app_cutover_discard_unconfirmed",
+          "Discard confirmation requires a kernel-authenticated owner identity",
+        );
+      }
+      if (confirmedBy !== null && confirmedBy !== undefined && String(confirmedBy).trim() !== authenticatedOwner) {
+        throw new BrowserControllerError(
+          "app_cutover_discard_unconfirmed",
+          "Discard confirmedBy does not match the kernel-authenticated owner identity",
+        );
       }
       if (confirmedItemId !== item.id) {
         throw new BrowserControllerError("app_cutover_resolution_mismatch", "Discard confirmation must explicitly bind to confirmedItemId");
@@ -901,7 +1147,6 @@ export class AppCutoverBarrier {
       const actualSha = sha256Hex(exportedBytes);
       let verified = actualSha === item.sha256;
       if (!verified) {
-        // Also accept a verified cutover recovery envelope whose decoded payload matches item.sha256.
         try {
           const parsed = JSON.parse(exportedBytes.toString("utf8"));
           if (parsed?.schema === "chariox.app-cutover-recovery.v1" && typeof parsed.payloadBase64 === "string") {
@@ -919,7 +1164,7 @@ export class AppCutoverBarrier {
       if (typeof saveReceiptId !== "string" || !saveReceiptId.trim()) {
         throw new BrowserControllerError(
           "app_cutover_save_unverified",
-          "Saved resolution requires a non-empty saveReceiptId from the verified backend save",
+          "Saved resolution requires a verified backend saveReceiptId",
         );
       }
       const committedRevision = savedRevision === null || savedRevision === undefined ? null : String(savedRevision).trim();
@@ -935,6 +1180,16 @@ export class AppCutoverBarrier {
           "Saved resolution must match the exact captured draft sha256",
         );
       }
+      const recorded = this.verifiedSaveReceipts.get(saveReceiptId.trim());
+      if (!recorded
+        || recorded.revision !== committedRevision
+        || recorded.sha256 !== item.sha256
+        || (recorded.targetId && item.targetId && recorded.targetId !== item.targetId)) {
+        throw new BrowserControllerError(
+          "app_cutover_save_unverified",
+          "Saved resolution does not match a controller-verified backend save receipt for this exact capture",
+        );
+      }
     }
 
     const resolution = {
@@ -943,13 +1198,17 @@ export class AppCutoverBarrier {
       revision: suppliedRevision,
       savedRevision: savedRevision === null || savedRevision === undefined ? null : String(savedRevision),
       saveReceiptId,
-      sha256,
+      sha256: item.sha256 ?? sha256,
       exportPath,
-      confirmedBy,
+      confirmedBy: kind === "discarded" ? String(_authenticatedOwner).trim() : confirmedBy,
       confirmedItemId,
     };
-    this.active.resolutions.set(itemId, resolution);
-    if (item.targetId) this.active.missingTargets.delete(item.targetId);
+    if (this.active) {
+      this.active.resolutions.set(itemId, resolution);
+      if (item.targetId) this.active.missingTargets.delete(item.targetId);
+    }
+    this.persistedResolutions.set(this.resolutionKey(item.id, item.sha256), resolution);
+    await this.savePersistedResolutions(recoveryDir);
     if (this.outgoingCopies.has(itemId)) this.outgoingCopies.delete(itemId);
     return resolution;
   }

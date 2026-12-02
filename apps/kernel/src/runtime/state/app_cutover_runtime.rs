@@ -1,5 +1,6 @@
 //! Host-wide L17 predecessor App Tab cutover barrier orchestration.
-use std::sync::atomic::Ordering;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -11,20 +12,44 @@ use crate::transport::room_browser_controller::{
     RoomBrowserControllerCommand, RoomBrowserControllerResult,
 };
 
+/// Bounded Begin lease TTL so an abrupt Setup crash or lost reply cannot wedge
+/// App Tab admission on a live host indefinitely.
+const APP_TAB_CUTOVER_LEASE_TTL: Duration = Duration::from_secs(300);
+
 impl KernelRuntimeState {
+    pub(crate) fn local_owner_user_id(&self) -> String {
+        self.owned.config_projection.local_owner_user_id()
+    }
+
     pub(crate) fn is_app_tab_cutover_active(&self) -> bool {
-        self.owned.app_tab_cutover_active.load(Ordering::SeqCst)
+        let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() else {
+            return false;
+        };
+        match *guard {
+            Some(expires_at) if Instant::now() < expires_at => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn set_app_tab_cutover_lease(&self, expires_at: Option<Instant>) {
+        if let Ok(mut guard) = self.owned.app_tab_cutover_lease.lock() {
+            *guard = expires_at;
+        }
     }
 
     pub(crate) async fn execute_app_tab_cutover_barrier(
         &self,
         action: AppTabCutoverBarrierAction,
+        resolution: Option<Value>,
+        authenticated_owner: String,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let request = match action {
             AppTabCutoverBarrierAction::Begin => {
-                self.owned
-                    .app_tab_cutover_active
-                    .store(true, Ordering::SeqCst);
+                self.set_app_tab_cutover_lease(Some(Instant::now() + APP_TAB_CUTOVER_LEASE_TTL));
                 BrowserAppViewRequest::CutoverBegin
             }
             AppTabCutoverBarrierAction::Verify => {
@@ -33,7 +58,7 @@ impl KernelRuntimeState {
                         ready: false,
                         blockers: vec![json!({
                             "kind": "cutover_not_started",
-                            "message": "App Tab cutover barrier has not been started on this kernel",
+                            "message": "App Tab cutover barrier has not been started or its lease expired on this kernel",
                         })],
                         state: json!({
                             "action": "verify",
@@ -42,24 +67,65 @@ impl KernelRuntimeState {
                         }),
                     });
                 }
+                self.set_app_tab_cutover_lease(Some(Instant::now() + APP_TAB_CUTOVER_LEASE_TTL));
                 BrowserAppViewRequest::CutoverVerify
             }
             AppTabCutoverBarrierAction::Abort => BrowserAppViewRequest::CutoverAbort,
+            AppTabCutoverBarrierAction::Resolve => {
+                let mut map = match resolution {
+                    Some(Value::Object(map)) => map,
+                    _ => {
+                        return Err(DaemonError::MachineRequest {
+                            code: "invalid_request".into(),
+                            message:
+                                "App Tab cutover resolve requires a JSON object resolution payload"
+                                    .into(),
+                        });
+                    }
+                };
+                // Never trust caller-supplied internal owner fields; stamp the kernel-authenticated owner.
+                map.remove("_authenticatedOwner");
+                map.remove("_authenticated_owner");
+                map.insert(
+                    "_authenticatedOwner".into(),
+                    Value::String(authenticated_owner),
+                );
+                BrowserAppViewRequest::CutoverResolve {
+                    resolution: Value::Object(map),
+                }
+            }
         };
 
         let mut blockers: Vec<Value> = Vec::new();
         let mut hosts: Vec<Value> = Vec::new();
+        let mut resolve_matched = 0usize;
 
         // 1. User-domain kernel browser hosts (both live and cold on-disk profiles).
         let browser_host = self.owned.kernel_browser_host.clone();
         let method = request.method();
-        match tokio::task::spawn_blocking(move || browser_host.cutover_barrier(method)).await {
+        let params = request.params();
+        match tokio::task::spawn_blocking(move || browser_host.cutover_barrier(method, params))
+            .await
+        {
             Ok(Ok(results)) => {
                 for (scope, result) in results {
-                    collect_host_cutover_outcome(scope, result, &mut blockers, &mut hosts);
+                    if action == AppTabCutoverBarrierAction::Resolve {
+                        if result.get("matched") != Some(&Value::Bool(false)) {
+                            resolve_matched += 1;
+                            hosts.push(json!({ "scope": scope, "result": result }));
+                        }
+                    } else {
+                        collect_host_cutover_outcome(scope, result, &mut blockers, &mut hosts);
+                    }
                 }
             }
             Ok(Err(error)) => {
+                if action == AppTabCutoverBarrierAction::Resolve {
+                    return Err(DaemonError::MachineRequest {
+                        code: "app_cutover_resolve_failed".into(),
+                        message: format!("kernel browser host cutover resolution failed: {error}"),
+                    });
+                }
                 blockers.push(json!({
                     "kind": "host_unreachable",
                     "scope": "kernel_browser_host",
@@ -67,6 +133,14 @@ impl KernelRuntimeState {
                 }));
             }
             Err(error) => {
+                if action == AppTabCutoverBarrierAction::Resolve {
+                    return Err(DaemonError::MachineRequest {
+                        code: "app_cutover_resolve_failed".into(),
+                        message: format!(
+                            "kernel browser host cutover resolution task failed: {error}"
+                        ),
+                    });
+                }
                 blockers.push(json!({
                     "kind": "host_unreachable",
                     "scope": "kernel_browser_host",
@@ -75,8 +149,9 @@ impl KernelRuntimeState {
             }
         }
 
-        // 2. Active Room browser controllers (running environment slices).
-        let running_rooms: Vec<String> = self
+        // 2. Active Room browser controllers: BOTH running environment slices AND any
+        // locally leased Room browser controller that has no environment-slice record.
+        let mut room_sessions: BTreeSet<String> = self
             .owned
             .session_store
             .list_all_sessions()
@@ -87,8 +162,23 @@ impl KernelRuntimeState {
                     .then(|| session.id().to_string())
             })
             .collect();
+        if self
+            .owned
+            .config_projection
+            .snapshot()
+            .room_environment_worker_binding
+            .is_none()
+        {
+            if let Some(local_session_id) = self
+                .owned
+                .browser_controller_processes
+                .local_leased_session_id()
+            {
+                room_sessions.insert(local_session_id);
+            }
+        }
 
-        for session_id in running_rooms {
+        for session_id in room_sessions {
             let scope = format!("room:{session_id}");
             match Box::pin(self.room_browser_controller_command(
                 &session_id,
@@ -101,41 +191,74 @@ impl KernelRuntimeState {
                 Ok(RoomBrowserControllerResult::AppView {
                     result: Some(value),
                 }) => {
-                    collect_host_cutover_outcome(scope, value, &mut blockers, &mut hosts);
+                    if action == AppTabCutoverBarrierAction::Resolve {
+                        resolve_matched += 1;
+                        hosts.push(json!({ "scope": scope, "result": value }));
+                    } else {
+                        collect_host_cutover_outcome(scope, value, &mut blockers, &mut hosts);
+                    }
                 }
                 Ok(_) => {
-                    blockers.push(json!({
-                        "kind": "host_unreachable",
-                        "scope": scope,
-                        "message": "Room browser controller returned no cutover barrier state",
-                    }));
+                    if action != AppTabCutoverBarrierAction::Resolve {
+                        blockers.push(json!({
+                            "kind": "host_unreachable",
+                            "scope": scope,
+                            "message": "Room browser controller returned no cutover barrier state",
+                        }));
+                    }
                 }
                 Err(error) => {
-                    blockers.push(json!({
-                        "kind": "host_unreachable",
-                        "scope": scope,
-                        "message": format!("Room browser controller cutover barrier failed: {error}"),
-                    }));
+                    let message = error.to_string();
+                    if action == AppTabCutoverBarrierAction::Resolve {
+                        if !message.contains("app_cutover_unknown_item")
+                            && !message.contains("Unknown cutover item")
+                        {
+                            return Err(DaemonError::MachineRequest {
+                                code: "app_cutover_resolve_failed".into(),
+                                message: format!("Room browser controller cutover resolution failed ({scope}): {message}"),
+                            });
+                        }
+                    } else {
+                        blockers.push(json!({
+                            "kind": "host_unreachable",
+                            "scope": scope,
+                            "message": format!("Room browser controller cutover barrier failed: {message}"),
+                        }));
+                    }
                 }
             }
         }
 
+        if action == AppTabCutoverBarrierAction::Resolve {
+            if resolve_matched == 0 {
+                return Err(DaemonError::MachineRequest {
+                    code: "app_cutover_unknown_item".into(),
+                    message: "No browser host owns the requested cutover item".into(),
+                });
+            }
+            return Ok(LocalDaemonResponse::AppTabCutoverBarrier {
+                ready: true,
+                blockers: Vec::new(),
+                state: json!({
+                    "action": "resolve",
+                    "admissionClosed": self.is_app_tab_cutover_active(),
+                    "resolved": resolve_matched,
+                    "hosts": hosts,
+                }),
+            });
+        }
+
         if action == AppTabCutoverBarrierAction::Abort {
-            self.owned
-                .app_tab_cutover_active
-                .store(false, Ordering::SeqCst);
+            self.set_app_tab_cutover_lease(None);
         }
 
         let action_label = match action {
             AppTabCutoverBarrierAction::Begin => "begin",
             AppTabCutoverBarrierAction::Verify => "verify",
             AppTabCutoverBarrierAction::Abort => "abort",
+            AppTabCutoverBarrierAction::Resolve => "resolve",
         };
-        let ready = match action {
-            AppTabCutoverBarrierAction::Verify => blockers.is_empty(),
-            AppTabCutoverBarrierAction::Begin => blockers.is_empty(),
-            AppTabCutoverBarrierAction::Abort => blockers.is_empty(),
-        };
+        let ready = blockers.is_empty();
 
         Ok(LocalDaemonResponse::AppTabCutoverBarrier {
             ready,
@@ -180,6 +303,7 @@ fn collect_host_cutover_outcome(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use tokio::sync::Mutex;
 
@@ -201,6 +325,7 @@ mod tests {
         // Non-owner terminal must be refused.
         let verify_req = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
             action: AppTabCutoverBarrierAction::Verify,
+            resolution: None,
         });
         let mut stranger_cmd =
             KernelCommand::from_local_request("cutover-stranger", None, None, &verify_req);
@@ -242,6 +367,7 @@ mod tests {
         // Begin -> admission fenced -> Verify ready (no hosts/tabs) -> Abort releases fence.
         let begin_req = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
             action: AppTabCutoverBarrierAction::Begin,
+            resolution: None,
         });
         let mut host_begin =
             KernelCommand::from_local_request("cutover-host-begin", None, None, &begin_req);
@@ -262,7 +388,10 @@ mod tests {
         host_verify_2.caller = host_verify_2
             .caller
             .with_connection_class(KernelConnectionClass::Host);
-        let verified = router.dispatch(host_verify_2, verify_req).await.unwrap();
+        let verified = router
+            .dispatch(host_verify_2, verify_req.clone())
+            .await
+            .unwrap();
         match verified {
             LocalDaemonResponse::AppTabCutoverBarrier {
                 ready, blockers, ..
@@ -273,8 +402,83 @@ mod tests {
             other => panic!("unexpected response: {other:?}"),
         }
 
+        // Expiring the Begin lease automatically reopens admission and makes Verify fail closed.
+        router
+            .runtime_state_for_tests()
+            .set_app_tab_cutover_lease(Some(Instant::now() - Duration::from_secs(1)));
+        assert!(
+            !router.runtime_state_for_tests().is_app_tab_cutover_active(),
+            "expired cutover lease must automatically reopen admission"
+        );
+        let mut host_verify_expired =
+            KernelCommand::from_local_request("cutover-host-verify-exp", None, None, &verify_req);
+        host_verify_expired.caller = host_verify_expired
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+        let after_expiry = router
+            .dispatch(host_verify_expired, verify_req)
+            .await
+            .unwrap();
+        match after_expiry {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready, blockers, ..
+            } => {
+                assert!(!ready);
+                assert_eq!(blockers[0]["kind"], json!("cutover_not_started"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Resolve without payload fails with invalid_request; Resolve with unknown item fails cleanly.
+        let bad_resolve_req =
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Resolve,
+                resolution: None,
+            });
+        let mut host_bad_resolve = KernelCommand::from_local_request(
+            "cutover-host-resolve-bad",
+            None,
+            None,
+            &bad_resolve_req,
+        );
+        host_bad_resolve.caller = host_bad_resolve
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+        assert!(router
+            .dispatch(host_bad_resolve, bad_resolve_req)
+            .await
+            .is_err());
+
+        let unknown_resolve_req =
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Resolve,
+                resolution: Some(json!({
+                    "itemId": "profile-draft:missing:id:0000",
+                    "kind": "discarded",
+                    "_authenticatedOwner": "spoofed-attacker"
+                })),
+            });
+        let mut host_unknown_resolve = KernelCommand::from_local_request(
+            "cutover-host-resolve-unknown",
+            None,
+            None,
+            &unknown_resolve_req,
+        );
+        host_unknown_resolve.caller = host_unknown_resolve
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+        let unknown_err = router
+            .dispatch(host_unknown_resolve, unknown_resolve_req)
+            .await
+            .unwrap_err();
+        assert!(
+            unknown_err.to_string().contains("No browser host owns"),
+            "unexpected resolve error: {unknown_err}"
+        );
+
         let abort_req = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
             action: AppTabCutoverBarrierAction::Abort,
+            resolution: None,
         });
         let mut host_abort =
             KernelCommand::from_local_request("cutover-host-abort", None, None, &abort_req);

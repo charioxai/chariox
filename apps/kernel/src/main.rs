@@ -100,6 +100,7 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         | kernel_arguments::Command::OwnerManagedCutoverBegin
         | kernel_arguments::Command::OwnerManagedCutoverVerify
         | kernel_arguments::Command::OwnerManagedCutoverAbort
+        | kernel_arguments::Command::OwnerManagedCutoverResolve
         | kernel_arguments::Command::OwnerManagedSelfEnroll
         | kernel_arguments::Command::OwnerManagedDeviceEnroll) => {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -140,6 +141,10 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
                             chariox_kernel::local::AppTabCutoverBarrierAction::Abort,
                         )
                         .await
+                    }
+                    kernel_arguments::Command::OwnerManagedCutoverResolve => {
+                        chariox_kernel::owner_managed_bootstrap::run_cutover_resolve_from_stdin()
+                            .await
                     }
                     _ => unreachable!(),
                 }

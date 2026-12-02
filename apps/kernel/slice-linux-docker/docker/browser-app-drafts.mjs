@@ -3,7 +3,7 @@
 export function installAppDrafts() {
   if (typeof document === 'undefined' || typeof location === 'undefined') return;
   const key = 'chariox.form-draft.v1:' + location.pathname;
-  const eligible = field => field.form && !field.disabled && !field.readOnly
+  const eligible = field => field.form && (!field.disabled || field.hasAttribute?.('data-chariox-cutover-disabled')) && !field.readOnly
     && (field.id || field.name)
     && /^(?:INPUT|TEXTAREA|SELECT)$/.test(field.tagName)
     && (field.tagName !== 'INPUT' || /^(?:text|search|url|email|tel|number|date|datetime-local|time)$/.test(field.type))
@@ -103,6 +103,18 @@ export function installAppDrafts() {
     if (unsaved) { if (latest && !queued) enqueue(latest); }
     else await pending;
     restore(); return true;
+  } });
+  // Strict cutover capture: commits the live in-memory form snapshot durably and
+  // propagates any IndexedDB failure so navigation/reload holds closed instead of dropping edits.
+  Object.defineProperty(globalThis, '__charioxAppDraftCaptureStrict', { value: async () => {
+    await ready;
+    if (!loaded) await read();
+    const current = snapshot();
+    await commit(current);
+    saved = current;
+    latest = null;
+    setUnsaved(false);
+    return { key, fields: current, dirty: Object.keys(current).length > 0 };
   } });
   for (const event of ['input', 'change']) document.addEventListener(event, e => { if (eligible(e.target)) { edited.add(e.target); save(); } }, true);
   // reset fires before the browser applies default values, including App-driven resets.

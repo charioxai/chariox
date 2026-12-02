@@ -1169,12 +1169,24 @@ fn app_tab_cutover_barrier_request_and_response_have_exact_protocol_shapes() {
     );
     let begin = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
         action: AppTabCutoverBarrierAction::Begin,
+        resolution: None,
     });
     let verify = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
         action: AppTabCutoverBarrierAction::Verify,
+        resolution: None,
     });
     let abort = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
         action: AppTabCutoverBarrierAction::Abort,
+        resolution: None,
+    });
+    let resolve = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+        action: AppTabCutoverBarrierAction::Resolve,
+        resolution: Some(serde_json::json!({
+            "itemId": "tab:t1",
+            "kind": "exported",
+            "exportPath": "/tmp/draft.json",
+            "sha256": "abc"
+        })),
     });
     assert_eq!(
         serde_json::to_value(&begin).unwrap(),
@@ -1188,7 +1200,21 @@ fn app_tab_cutover_barrier_request_and_response_have_exact_protocol_shapes() {
         serde_json::to_value(&abort).unwrap(),
         serde_json::json!({ "AppTabCutoverBarrier": { "action": "abort" } })
     );
-    for req in [&begin, &verify, &abort] {
+    assert_eq!(
+        serde_json::to_value(&resolve).unwrap(),
+        serde_json::json!({
+            "AppTabCutoverBarrier": {
+                "action": "resolve",
+                "resolution": {
+                    "itemId": "tab:t1",
+                    "kind": "exported",
+                    "exportPath": "/tmp/draft.json",
+                    "sha256": "abc"
+                }
+            }
+        })
+    );
+    for req in [&begin, &verify, &abort, &resolve] {
         let encoded = serde_json::to_vec(req).unwrap();
         assert_eq!(
             serde_json::from_slice::<LocalDaemonRequest>(&encoded).unwrap(),

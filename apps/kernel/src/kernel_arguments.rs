@@ -15,6 +15,7 @@ pub enum Command {
     OwnerManagedCutoverBegin,
     OwnerManagedCutoverVerify,
     OwnerManagedCutoverAbort,
+    OwnerManagedCutoverResolve,
     OwnerManagedSelfEnroll,
     OwnerManagedDeviceEnroll,
 }
@@ -54,6 +55,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         ("--owner-managed-cutover-begin", 1) => Ok(Command::OwnerManagedCutoverBegin),
         ("--owner-managed-cutover-verify", 1) => Ok(Command::OwnerManagedCutoverVerify),
         ("--owner-managed-cutover-abort", 1) => Ok(Command::OwnerManagedCutoverAbort),
+        ("--owner-managed-cutover-resolve-stdin", 1) => Ok(Command::OwnerManagedCutoverResolve),
         ("--owner-managed-self-enroll-stdin", 1) => Ok(Command::OwnerManagedSelfEnroll),
         ("--owner-managed-device-enroll-stdin", 1) => Ok(Command::OwnerManagedDeviceEnroll),
         ("--prepare-protected-slice-identity", 2) => {
@@ -105,6 +107,10 @@ mod tests {
             parse(vec!["--owner-managed-cutover-abort".into()]),
             Ok(Command::OwnerManagedCutoverAbort)
         ));
+        assert!(matches!(
+            parse(vec!["--owner-managed-cutover-resolve-stdin".into()]),
+            Ok(Command::OwnerManagedCutoverResolve)
+        ));
     }
 
     #[test]
@@ -131,6 +137,7 @@ mod tests {
             "--owner-managed-cutover-begin",
             "--owner-managed-cutover-verify",
             "--owner-managed-cutover-abort",
+            "--owner-managed-cutover-resolve-stdin",
             "--owner-managed-self-enroll-stdin",
             "--owner-managed-device-enroll-stdin",
         ] {

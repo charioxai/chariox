@@ -416,12 +416,52 @@ async fn ready_once_on_stream(
 pub async fn run_cutover_barrier(
     action: crate::local::AppTabCutoverBarrierAction,
 ) -> Result<(), DaemonError> {
+    run_cutover_barrier_with_resolution(action, None).await
+}
+
+pub async fn run_cutover_resolve_from_stdin() -> Result<(), DaemonError> {
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(65_537)
+        .read_to_end(&mut raw)
+        .map_err(|_| DaemonError::LocalTransport {
+            operation: "owner-managed cutover resolve",
+            message: "failed to read cutover resolution payload from stdin".into(),
+        })?;
+    if raw.len() > 65_536 {
+        return Err(DaemonError::LocalTransport {
+            operation: "owner-managed cutover resolve",
+            message: "cutover resolution payload exceeds 64 KiB limit".into(),
+        });
+    }
+    let resolution: Value =
+        serde_json::from_slice(&raw).map_err(|_| DaemonError::LocalTransport {
+            operation: "owner-managed cutover resolve",
+            message: "cutover resolution payload must be valid JSON".into(),
+        })?;
+    if !resolution.is_object() {
+        return Err(DaemonError::LocalTransport {
+            operation: "owner-managed cutover resolve",
+            message: "cutover resolution payload must be a JSON object".into(),
+        });
+    }
+    run_cutover_barrier_with_resolution(
+        crate::local::AppTabCutoverBarrierAction::Resolve,
+        Some(resolution),
+    )
+    .await
+}
+
+async fn run_cutover_barrier_with_resolution(
+    action: crate::local::AppTabCutoverBarrierAction,
+    resolution: Option<Value>,
+) -> Result<(), DaemonError> {
     require_explicit_root()?;
     let config = DaemonConfig::load_from_env()?;
     let _ = public_identity(&config)?;
     let payload = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        cutover_barrier_once(&config, action),
+        cutover_barrier_once(&config, action, resolution),
     )
     .await
     .map_err(|_| DaemonError::LocalTransport {
@@ -435,9 +475,10 @@ pub async fn run_cutover_barrier(
 async fn cutover_barrier_once(
     config: &DaemonConfig,
     action: crate::local::AppTabCutoverBarrierAction,
+    resolution: Option<Value>,
 ) -> Result<Value, DaemonError> {
     let ws = connect_local_ws(config).await?;
-    cutover_barrier_on_stream(ws, action).await
+    cutover_barrier_on_stream(ws, action, resolution).await
 }
 
 async fn cutover_barrier_on_stream(
@@ -445,10 +486,11 @@ async fn cutover_barrier_on_stream(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     action: crate::local::AppTabCutoverBarrierAction,
+    resolution: Option<Value>,
 ) -> Result<Value, DaemonError> {
     let request_id = format!("byom-cutover-{:016x}", rand::random::<u64>());
     let request = crate::local::LocalDaemonRequest::AppTabCutoverBarrier(
-        crate::local::AppTabCutoverBarrierRequest { action },
+        crate::local::AppTabCutoverBarrierRequest { action, resolution },
     );
     ws.send(Message::Text(
         json!({"type":"request","request_id":request_id,"request":request})
@@ -599,9 +641,9 @@ mod tests {
         );
         let listener = server_pre.await.unwrap();
 
-        // 2. L17 running kernel (advertises app_tab_cutover_barrier_v1) -> true, then cutover Verify roundtrip
+        // 2. L17 running kernel (advertises app_tab_cutover_barrier_v1) -> true, then Verify & Resolve roundtrips
         let server_l17 = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                 if let Some(Ok(Message::Text(text))) = ws.next().await {
@@ -620,8 +662,7 @@ mod tests {
                                 }
                             }
                         })
-                    } else {
-                        assert_eq!(req["request"]["AppTabCutoverBarrier"]["action"], "verify");
+                    } else if req["request"]["AppTabCutoverBarrier"]["action"] == "verify" {
                         json!({
                             "request_id": req["request_id"],
                             "response": {
@@ -629,6 +670,22 @@ mod tests {
                                     "ready": false,
                                     "blockers": [{"kind": "dirty_tab", "message": "Dirty background App Tab"}],
                                     "state": {"action": "verify", "admissionClosed": true, "hosts": []}
+                                }
+                            }
+                        })
+                    } else {
+                        assert_eq!(req["request"]["AppTabCutoverBarrier"]["action"], "resolve");
+                        assert_eq!(
+                            req["request"]["AppTabCutoverBarrier"]["resolution"]["itemId"],
+                            "tab:t1"
+                        );
+                        json!({
+                            "request_id": req["request_id"],
+                            "response": {
+                                "AppTabCutoverBarrier": {
+                                    "ready": true,
+                                    "blockers": [],
+                                    "state": {"action": "resolve", "admissionClosed": false, "resolved": 1, "hosts": []}
                                 }
                             }
                         })
@@ -648,11 +705,22 @@ mod tests {
             .await
             .unwrap();
         let verify =
-            cutover_barrier_on_stream(ws, crate::local::AppTabCutoverBarrierAction::Verify)
+            cutover_barrier_on_stream(ws, crate::local::AppTabCutoverBarrierAction::Verify, None)
                 .await
                 .unwrap();
         assert_eq!(verify["ready"], json!(false));
         assert_eq!(verify["blockers"][0]["kind"], json!("dirty_tab"));
+        let ws = connect_local_ws_with_token(&config, "test-token")
+            .await
+            .unwrap();
+        let resolved = cutover_barrier_on_stream(
+            ws,
+            crate::local::AppTabCutoverBarrierAction::Resolve,
+            Some(json!({ "itemId": "tab:t1", "kind": "exported", "exportPath": "/tmp/a.json", "sha256": "abc" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved["ready"], json!(true));
         server_l17.await.unwrap();
     }
 }
