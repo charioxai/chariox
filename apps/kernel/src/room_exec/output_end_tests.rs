@@ -353,3 +353,66 @@ fn a_reloaded_job_ends_with_its_outcome_while_the_holder_search_cannot_run() {
     );
     service.close("room", "search-blocked").unwrap();
 }
+
+/// After a reload, cancelling a job ends its whole group at once: the
+/// adopted job carries its group, recorded from the leader this program
+/// inherited unreaped.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_cancelled_reloaded_job_ends_its_group() {
+    let directory = super::queue_tests::TempDir::new();
+    let service = RoomExecService::default();
+    let (_, member) = reloaded(
+        &service,
+        directory.path(),
+        "reloaded-cancel",
+        "sleep 300 & echo $!; wait",
+        false,
+    );
+    service.cancel("room", "reloaded-cancel").unwrap();
+    let (_, _, outcome) =
+        tokio::time::timeout(Duration::from_secs(3), collect(&service, "reloaded-cancel"))
+            .await
+            .expect("the cancelled job must end at once, its leader with its group");
+    assert!(
+        matches!(outcome, ExecOutcome::Signaled { signal: 9 }),
+        "{outcome:?}"
+    );
+    assert!(
+        gone(member).await,
+        "the member of the job's group must end with it"
+    );
+    service.close("room", "reloaded-cancel").unwrap();
+}
+
+/// A leader that exited while the reload ran is still unreaped, so its
+/// group is still known: what it left there ends with the job.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_job_whose_leader_exited_during_the_reload_ends_its_group() {
+    let directory = super::queue_tests::TempDir::new();
+    let service = RoomExecService::default();
+    let script = "sleep 300 & echo $!; exit 4";
+    let (_, member) = reloaded(&service, directory.path(), "reloaded-exited", script, true);
+    let ended = stopped(&service, "reloaded-exited").await;
+    let alive = !gone(member).await;
+    // SAFETY: the positive PID the test's own command printed; never a group.
+    unsafe { libc::kill(member as i32, libc::SIGKILL) };
+    let (_, outcome) = ended.expect("the job must end with its leader");
+    assert_eq!(outcome, ExecOutcome::Exited { code: 4 });
+    assert!(!alive, "the member of the job's group must end with it");
+    service.close("room", "reloaded-exited").unwrap();
+}
+
+/// Whether `pid` is gone within 5 s.
+#[cfg(target_os = "macos")]
+async fn gone(pid: u32) -> bool {
+    for _ in 0..200 {
+        // SAFETY: signal 0 only checks that the positive PID exists.
+        if unsafe { libc::kill(pid as i32, 0) } != 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
