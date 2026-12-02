@@ -301,11 +301,11 @@ impl BrowserControllerProcessStdioBackend {
     }
 
     fn spawn(&mut self) -> Result<(), String> {
-        #[allow(
-            unused_mut,
-            reason = "only a native-display Linux kernel probes its codec"
-        )]
+        // Only a native-display Linux kernel probes its codec.
+        #[cfg(all(feature = "native-display", target_os = "linux"))]
         let mut codec_unavailable: Option<NativeCodecUnavailable> = None;
+        #[cfg(not(all(feature = "native-display", target_os = "linux")))]
+        let codec_unavailable: Option<NativeCodecUnavailable> = None;
         let mut command = crate::process_spawn::command(&self.command);
         command
             .args(&self.args)
@@ -1341,6 +1341,7 @@ pub(crate) fn is_native_display_diagnostic(code: &str) -> bool {
 /// Row 497: the native worker loads the FFmpeg major this kernel was built with; on a host that has another one it
 /// encodes nothing. The kernel asks its own worker once per controller start: a refusal naming a codec library is
 /// logged and reported in health. A missing OpenH264 is not one (the controller installs it on first use).
+#[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
 fn check_native_codec(
     probe: impl FnOnce() -> std::io::Result<std::process::Output>,
 ) -> Option<NativeCodecUnavailable> {
@@ -1426,6 +1427,7 @@ pub(crate) fn native_codecs_unavailable() -> usize {
 /// Held by a controller's child process for as long as it runs without its native codec.
 struct NativeCodecUnavailable;
 
+#[cfg(any(test, all(feature = "native-display", target_os = "linux")))]
 impl NativeCodecUnavailable {
     fn new() -> Self {
         NATIVE_CODECS_UNAVAILABLE.fetch_add(1, Ordering::SeqCst);
