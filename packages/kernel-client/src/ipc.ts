@@ -1206,18 +1206,16 @@ export class LocalIpcClient {
           duplicateAnswerSettled = true
           retryUntilMs = Math.max(retryUntilMs, Date.now() + this.duplicateAnswerRetryMs)
         }
-        if (
-          !admittedSocket
+        const rotatedToLiveReplacement = !admittedSocket
           && lane === "control"
           && replayAfterWrite
+          && !waitsForAuthorization
+          && !isSkillsV2Request(request)
           && error instanceof LocalIpcError
           && error.retryable
+          && (error.code === "connection_closed" || error.code === "write_failed" || error.code === "request_timeout" || error.code === "target_not_connected")
           && this.canRecheckCapabilityOnReplacement(socket, rotatedRetries)
-        ) {
-          rotatedRetries++
-          continue
-        }
-        if (admittedSocket || !this.shouldReplayWebSocketRequest(error, lane, retryUntilMs)) {
+        if (!rotatedToLiveReplacement && (admittedSocket || !this.shouldReplayWebSocketRequest(error, lane, retryUntilMs))) {
           throw error
         }
         // A fresh caller binding needs a fresh observation receipt; a responsive
@@ -1227,6 +1225,10 @@ export class LocalIpcClient {
           && (resultWindowClosed || (error instanceof LocalIpcError && error.code === "request_timeout"
             && this.socketResponsiveness.isResponsive(socket, this.kernelPingIntervalMs * this.kernelMaxMissedPongs)))
         if (!responsiveTimeout && isBrowserObservation(request)) requestId = randomUUID()
+        if (rotatedToLiveReplacement) {
+          rotatedRetries++
+          continue
+        }
         if (current === socket && !responsiveTimeout) {
           this.destroyWebSocket(lane, "kernel websocket reset", "request_replay", {
             code: error instanceof LocalIpcError ? error.code : null,

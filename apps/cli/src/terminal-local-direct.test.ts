@@ -1741,3 +1741,204 @@ test("in-flight relay auth renewal survives promotion when superseded relay expi
   await runCase("relay token has been revoked")
   void t
 })
+
+test("pending RequestKernelSudo is never replayed on replacement when retiring relay closes", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-sudo-no-replay-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let allowLocalGrant = false
+  let initialRelayControlSocket: WebSocket | null = null
+  let sudoCountOnRelay = 0
+  let sudoCountOnDirect = 0
+  const reply = (socket: WebSocket, requestId: string, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: requestId, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: "c-sudo" }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: "grant-sudo", challenge: "c-sudo" })) }))
+      } else if (frame.kind === "client_request") {
+        const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+        const body = parsed.request ?? parsed
+        if (body.RequestKernelSudo) {
+          sudoCountOnDirect++
+          reply(socket, frame.request_id, { KernelSudoGranted: { ok: true } })
+        } else {
+          reply(socket, frame.request_id, { Sessions: ["direct-healthy"] })
+        }
+      }
+    })
+  })
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        if (!allowLocalGrant) {
+          socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: null,
+            error: { code: "temporarily_unavailable", message: "wait for relay open", retryable: false } }))
+        } else {
+          reply(socket, frame.request_id, { LocalTerminalConnectIssued: {
+            endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: "grant-sudo", kernel_id: "home-1",
+            endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+        }
+      } else if (body.RequestKernelSudo) {
+        initialRelayControlSocket = socket
+        sudoCountOnRelay++
+      } else if (body.local_terminal_renew) {
+        reply(socket, frame.request_id, { LocalTerminalLeaseRenewed: {
+          expires_at_ms: Date.now() + 30_000, next_sequence: body.local_terminal_renew.sequence + 1 } })
+      }
+    }
+  }))
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, controlRequestRetryDeadlineMs: 2_000, reconnectJitterMs: 0 })
+  t.after(async () => {
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const sudoPromise = client.send({ RequestKernelSudo: { session_id: "s-1", reason: "drill" } })
+  for (let i = 0; i < 40 && sudoCountOnRelay === 0; i++) await sleep(15)
+  assert.equal(sudoCountOnRelay, 1)
+
+  // Promote control to direct while RequestKernelSudo is waiting on relay.
+  allowLocalGrant = true
+  const tld = (client as unknown as {
+    terminalLocalDirect: { cooldownUntil: number; stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
+  }).terminalLocalDirect
+  tld.cooldownUntil = 0
+  tld.stageRemoteInBackground("control", daemon.publicKeyBase64, false)
+  for (let i = 0; i < 40 && !client.isLocalDirectTransport(); i++) await sleep(20)
+  assert.equal(client.isLocalDirectTransport(), true)
+
+  // Retiring relay expires/closes before sudo reply arrives -> MUST reject, never replay!
+  initialRelayControlSocket!.send(JSON.stringify({ kind: "close", reason: "relay token expired" }))
+  initialRelayControlSocket!.close()
+
+  await assert.rejects(sudoPromise, /expired|closed/i, "pending sudo request must reject rather than replay on replacement")
+  assert.equal(sudoCountOnRelay, 1)
+  assert.equal(sudoCountOnDirect, 0, "RequestKernelSudo must NEVER be replayed on the replacement carrier")
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-healthy"] })
+})
+
+test("pending browser observation crossing carrier rotation gets a fresh request ID on the replacement", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-browser-obs-id-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let allowLocalGrant = false
+  let initialRelayControlSocket: WebSocket | null = null
+  let relayObsRequestId: string | null = null
+  let directObsRequestId: string | null = null
+  const reply = (socket: WebSocket, requestId: string, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: requestId, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: "c-obs" }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: "grant-obs", challenge: "c-obs" })) }))
+      } else if (frame.kind === "client_request") {
+        const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+        const body = parsed.request ?? parsed
+        if (body.KernelBrowser?.command?.op === "snapshot") {
+          directObsRequestId = frame.request_id
+          reply(socket, frame.request_id, { KernelBrowser: { ok: true, receipt_id: frame.request_id } })
+        }
+      }
+    })
+  })
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        if (!allowLocalGrant) {
+          socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: null,
+            error: { code: "temporarily_unavailable", message: "wait for relay open", retryable: false } }))
+        } else {
+          reply(socket, frame.request_id, { LocalTerminalConnectIssued: {
+            endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: "grant-obs", kernel_id: "home-1",
+            endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+        }
+      } else if (body.KernelBrowser?.command?.op === "snapshot") {
+        initialRelayControlSocket = socket
+        relayObsRequestId = frame.request_id
+      } else if (body.local_terminal_renew) {
+        reply(socket, frame.request_id, { LocalTerminalLeaseRenewed: {
+          expires_at_ms: Date.now() + 30_000, next_sequence: body.local_terminal_renew.sequence + 1 } })
+      }
+    }
+  }))
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, controlRequestRetryDeadlineMs: 0, reconnectJitterMs: 0 })
+  t.after(async () => {
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const obsPromise = client.send({ KernelBrowser: { session_id: "s-1", command: { op: "snapshot" } } })
+  for (let i = 0; i < 40 && !relayObsRequestId; i++) await sleep(15)
+  assert.ok(relayObsRequestId, "initial browser observation must hit relay")
+
+  // Promote control to direct while browser observation is draining on relay.
+  allowLocalGrant = true
+  const tld = (client as unknown as {
+    terminalLocalDirect: { cooldownUntil: number; stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
+  }).terminalLocalDirect
+  tld.cooldownUntil = 0
+  tld.stageRemoteInBackground("control", daemon.publicKeyBase64, false)
+  for (let i = 0; i < 40 && !client.isLocalDirectTransport(); i++) await sleep(20)
+  assert.equal(client.isLocalDirectTransport(), true)
+
+  // Expire/close retiring relay before observation reply arrives -> must retry on direct with a FRESH requestId!
+  initialRelayControlSocket!.send(JSON.stringify({ kind: "close", reason: "relay token expired" }))
+  initialRelayControlSocket!.close()
+
+  const result = await obsPromise as { KernelBrowser?: { ok?: boolean; receipt_id?: string } }
+  assert.equal(result.KernelBrowser?.ok, true)
+  assert.ok(directObsRequestId, "browser observation must retry on live direct replacement")
+  assert.notEqual(directObsRequestId, relayObsRequestId, "browser observation crossing carrier rotation MUST receive a fresh request ID")
+  assert.equal(result.KernelBrowser?.receipt_id, directObsRequestId)
+})
