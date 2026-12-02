@@ -665,30 +665,22 @@ impl DaemonApp {
         launch_result
     }
 
-    /// Makes a launched run the Room's active run while the Room still names `named` (what it
-    /// named when the launch made its last change to it), no run, or one of `older_launches`
-    /// (launches still in their handshake when this one started, which went live first). Its
-    /// handshake ran without the app, so another launch in the Room (another agent's recovery) may
-    /// have taken the Room over meanwhile: a newer launch, or a run chosen since, keeps it, in one
-    /// step under the session lock it publishes with.
+    /// Makes a launched run the Room's active run unless a newer launch or a run chosen since
+    /// holds the Room. Its handshake ran without the app, so another launch in the Room (another
+    /// agent's recovery) or a person's focus may have taken the Room meanwhile; see
+    /// [`crate::session::SessionService::publish_launched_provider_run`].
     fn publish_launched_run(
         &mut self,
         run: &RuntimeProviderRun,
         named: Option<&str>,
         older_launches: &[String],
     ) -> Result<(), DaemonError> {
-        for from in [named, None]
-            .into_iter()
-            .chain(older_launches.iter().map(|id| Some(id.as_str())))
-        {
-            if self.sessions.hand_back_active_provider_run(
-                run.session_id(),
-                from,
-                Some(run.id().to_owned()),
-            )? {
-                break;
-            }
-        }
+        self.sessions.publish_launched_provider_run(
+            run.session_id(),
+            run.id(),
+            named,
+            older_launches,
+        )?;
         Ok(())
     }
 

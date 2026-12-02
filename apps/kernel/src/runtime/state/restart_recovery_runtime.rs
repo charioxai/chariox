@@ -5774,81 +5774,130 @@ mod tests {
         );
     }
 
-    /// Review P2 on #1854: two ordinary turns of one Room with no active run relaunch after a
-    /// restart, and both handshakes are held. Whichever answers first, the Room ends on the
-    /// newer launch's run, and both turns reach their providers.
+    /// Two ordinary turns of one Room with no active run relaunch after a restart while both
+    /// handshakes are held; with `focus_older`, the person then focuses the agent whose launch
+    /// started first. The handshakes answer, the newer one first with `newer_first`, and both
+    /// turns reach their providers. Returns the Room's active run then, and the older and newer
+    /// launches' runs.
+    async fn relaunch_two_held_ordinary_turns(
+        newer_first: bool,
+        focus_older: bool,
+    ) -> (Option<String>, String, String) {
+        let (runtime, session_id, agents) = runtime_with_accepted_prompts(2, false);
+        let holds: Vec<_> = agents
+            .iter()
+            .map(|agent| {
+                crate::provider::ProviderInitializationHold::install(
+                    agent,
+                    std::time::Duration::from_secs(10),
+                )
+            })
+            .collect();
+        let recovery = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.recover_durable_runtime_after_restart().await })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !holds.iter().all(|hold| hold.holding()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            holds.iter().all(|hold| hold.holding()),
+            "both launches should wait in their handshakes"
+        );
+        let mut launches: Vec<(usize, crate::provider::RuntimeProviderRun)> = agents
+            .iter()
+            .enumerate()
+            .map(|(index, agent)| {
+                let run = runtime
+                    .owned
+                    .provider_store
+                    .get_latest_run_for_agent(&session_id, agent)
+                    .expect("each agent has a launched run");
+                (index, run)
+            })
+            .collect();
+        launches.sort_by(|(_, left), (_, right)| left.start_order().cmp(&right.start_order()));
+        let ((older, older_run), (newer, newer_run)) = (&launches[0], &launches[1]);
+        let active_run = || {
+            runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .unwrap()
+                .active_provider_run_id()
+                .map(str::to_owned)
+        };
+        if focus_older {
+            runtime
+                .focus_agent(
+                    &session_id,
+                    &agents[*older],
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                )
+                .await
+                .expect("the person focuses the older launch's agent");
+            assert_eq!(
+                active_run().as_deref(),
+                Some(older_run.id()),
+                "the focus names the older launch's run"
+            );
+        }
+        let (first, first_run, last) = if newer_first {
+            (*newer, newer_run, *older)
+        } else {
+            (*older, older_run, *newer)
+        };
+        let state_of = |run: &str| runtime.owned.provider_store.get_run(run).unwrap().state();
+        holds[first].release();
+        while state_of(first_run.id()) != crate::provider::ProviderRunState::Running
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state_of(first_run.id()),
+            crate::provider::ProviderRunState::Running,
+            "newer first {newer_first}: the first released launch goes live"
+        );
+        holds[last].release();
+        let summary = recovery.await.expect("recovery should finish");
+        assert_eq!(
+            summary.accepted_local_redispatched, 2,
+            "newer first {newer_first}: {summary:?}"
+        );
+        (
+            active_run(),
+            older_run.id().to_owned(),
+            newer_run.id().to_owned(),
+        )
+    }
+
+    /// Review P2 on #1854: of two ordinary launches recovering in a Room with no active run,
+    /// whichever handshake answers first, the Room ends on the newer launch's run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_newer_of_two_ordinary_launches_keeps_the_room_whichever_answers_first() {
         for newer_first in [false, true] {
-            let (runtime, session_id, agents) = runtime_with_accepted_prompts(2, false);
-            let holds: Vec<_> = agents
-                .iter()
-                .map(|agent| {
-                    crate::provider::ProviderInitializationHold::install(
-                        agent,
-                        std::time::Duration::from_secs(10),
-                    )
-                })
-                .collect();
-            let recovery = {
-                let runtime = runtime.clone();
-                tokio::spawn(async move { runtime.recover_durable_runtime_after_restart().await })
-            };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !holds.iter().all(|hold| hold.holding()) && std::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            assert!(
-                holds.iter().all(|hold| hold.holding()),
-                "both launches should wait in their handshakes"
-            );
-            let mut launches: Vec<(usize, crate::provider::RuntimeProviderRun)> = agents
-                .iter()
-                .enumerate()
-                .map(|(index, agent)| {
-                    let run = runtime
-                        .owned
-                        .provider_store
-                        .get_latest_run_for_agent(&session_id, agent)
-                        .expect("each agent has a launched run");
-                    (index, run)
-                })
-                .collect();
-            launches.sort_by(|(_, left), (_, right)| left.start_order().cmp(&right.start_order()));
-            let ((older, older_run), (newer, newer_run)) = (&launches[0], &launches[1]);
-            let (first, first_run, last) = if newer_first {
-                (*newer, newer_run, *older)
-            } else {
-                (*older, older_run, *newer)
-            };
-            let state_of = |run: &str| runtime.owned.provider_store.get_run(run).unwrap().state();
-            holds[first].release();
-            while state_of(first_run.id()) != crate::provider::ProviderRunState::Running
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+            let (active, _, newer) = relaunch_two_held_ordinary_turns(newer_first, false).await;
             assert_eq!(
-                state_of(first_run.id()),
-                crate::provider::ProviderRunState::Running,
-                "newer first {newer_first}: the first released launch goes live"
-            );
-            holds[last].release();
-            let summary = recovery.await.expect("recovery should finish");
-
-            assert_eq!(
-                summary.accepted_local_redispatched, 2,
-                "newer first {newer_first}: {summary:?}"
-            );
-            assert_eq!(
-                runtime
-                    .owned
-                    .session_store
-                    .get_session(&session_id)
-                    .unwrap()
-                    .active_provider_run_id(),
-                Some(newer_run.id()),
+                active,
+                Some(newer),
                 "newer first {newer_first}: a request naming no run reaches the newer launch"
+            );
+        }
+    }
+
+    /// Review P2 on #1854: the person focuses the agent whose launch started first while both
+    /// handshakes are pending. Whichever answers first, the newer launch leaves the Room to the
+    /// person's choice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_focus_during_two_pending_launches_keeps_the_room_whichever_answers_first() {
+        for newer_first in [false, true] {
+            let (active, older, _) = relaunch_two_held_ordinary_turns(newer_first, true).await;
+            assert_eq!(
+                active,
+                Some(older),
+                "newer first {newer_first}: a request naming no run reaches the focused agent"
             );
         }
     }

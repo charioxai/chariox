@@ -232,6 +232,7 @@ impl SessionService {
         session_id: &str,
         provider_run_id: Option<String>,
     ) -> Result<RuntimeSession, DaemonError> {
+        self.launch_claims.remove(session_id);
         let session = self.get_session_mut_for_operation(session_id, "set active provider run")?;
 
         session.set_active_provider_run(provider_run_id);
@@ -263,6 +264,35 @@ impl SessionService {
         }
         self.set_active_provider_run(session_id, to)?;
         Ok(true)
+    }
+
+    /// Makes `run_id`, a launch that just went live, the session's active run while the session
+    /// still names no run, `named` (what it named when the launch made its last change to it), or
+    /// a run of `older_launches` (launches still in their handshake when this one started) that
+    /// its own launch made active on going live. A run chosen any other way since (a person's
+    /// focus) keeps the session. Returns whether the launch took it.
+    pub fn publish_launched_provider_run(
+        &mut self,
+        session_id: &str,
+        run_id: &str,
+        named: Option<&str>,
+        older_launches: &[String],
+    ) -> Result<bool, DaemonError> {
+        let session = self.get_session(session_id)?;
+        let takes = match session.active_provider_run_id() {
+            None => true,
+            current if current == named => true,
+            Some(current) => {
+                self.launch_claims.get(session_id).map(String::as_str) == Some(current)
+                    && older_launches.iter().any(|older| older == current)
+            }
+        };
+        if takes {
+            self.set_active_provider_run(session_id, Some(run_id.to_owned()))?;
+            self.launch_claims
+                .insert(session_id.to_owned(), run_id.to_owned());
+        }
+        Ok(takes)
     }
 
     pub fn set_focused_agent(
