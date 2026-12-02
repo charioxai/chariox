@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
 mod harvest_route;
+mod rejection_settlement;
 
 #[derive(Clone)]
 struct ClaimTestRelayLifecycleProbe {
@@ -6560,7 +6561,7 @@ mod dispatch_settlement {
             .attachment_change_sequence(&session_id, &source_attachment_id);
 
         assert!(matches!(
-            runtime.owned.settle_remote_dispatch_if_current(&dispatch, Some("old-worker-run")).unwrap(),
+            runtime.owned.settle_remote_dispatch_if_current(&dispatch, Ok("old-worker-run")).unwrap(),
             RemotePromptDispatchSettlement::BindingChanged(ref prompt)
                 if prompt.id() == prompt_id && prompt.delivery_pending()
         ));

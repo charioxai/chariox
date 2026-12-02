@@ -201,7 +201,7 @@ impl KernelRuntimeOwnedState {
                         session_id,
                         workflow_run_id,
                         dispatch.node_run.id(),
-                        &error,
+                        &error.to_string(),
                     );
                 }
             }
@@ -214,7 +214,7 @@ impl KernelRuntimeOwnedState {
         session_id: &str,
         workflow_run_id: &str,
         workflow_node_run_id: &str,
-        error: &DaemonError,
+        error: &str,
     ) {
         let activity_mutation = self.begin_managed_activity_mutation();
         self.workflow_record_failure(

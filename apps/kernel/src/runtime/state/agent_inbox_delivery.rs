@@ -964,13 +964,30 @@ impl KernelRuntimeState {
         worker_run: Option<&str>,
         state: &str,
     ) {
-        let (room, agent) = (&dispatch.session_id, &dispatch.agent_id);
+        self.record_leased_prompt_event_receipt(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+            &dispatch.leased_agent_id,
+            worker_run,
+            state,
+        );
+    }
+
+    pub(super) fn record_leased_prompt_event_receipt(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+        leased_agent_id: &str,
+        worker_run: Option<&str>,
+        state: &str,
+    ) {
         let result = (|| {
-            let Some(event) = self.owned.durable_state_store.agent_event_for_prompt(
-                room,
-                agent,
-                &dispatch.prompt_id,
-            )?
+            let Some(event) = self
+                .owned
+                .durable_state_store
+                .agent_event_for_prompt(room, agent, prompt)?
             else {
                 return Ok(());
             };
@@ -981,14 +998,14 @@ impl KernelRuntimeState {
                 self.owned
                     .durable_state_store
                     .agent_lifecycle(Operation::BindSubmission {
-                        room: room.clone(),
-                        agent: agent.clone(),
+                        room: room.to_string(),
+                        agent: agent.to_string(),
                         sequence: event.sequence,
-                        prompt: dispatch.prompt_id.clone(),
+                        prompt: prompt.to_string(),
                         // Leased delivery never steers an active turn.
                         target: None,
                         run: crate::provider::projected_leased_provider_run_id(
-                            &dispatch.leased_agent_id,
+                            leased_agent_id,
                             run,
                         ),
                         submit_epoch: 0,
