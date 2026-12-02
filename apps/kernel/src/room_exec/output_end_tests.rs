@@ -294,6 +294,14 @@ async fn a_reloaded_job_ends_although_a_member_of_its_group_holds_its_output() {
     service.close("room", "reloaded-member").unwrap();
 }
 
+/// A pipe no child of another test inherits (close-on-exec): a child spawned
+/// while the test runs (the tests run in parallel) would keep the read end
+/// open past the output's end, as the macOS drill saw.
+fn close_on_exec_pipe() -> (std::os::fd::OwnedFd, std::io::PipeWriter) {
+    let (read, write) = std::io::pipe().unwrap();
+    (read.into(), write)
+}
+
 /// The holder search runs off the job's completion path: when it cannot
 /// start (every blocking thread busy), the job still ends with its own
 /// outcome and the bytes it left, and the holder is unknown. The queued
@@ -302,7 +310,7 @@ async fn a_reloaded_job_ends_although_a_member_of_its_group_holds_its_output() {
 #[test]
 fn a_reloaded_job_ends_with_its_outcome_while_the_holder_search_cannot_run() {
     use std::io::Write as _;
-    use std::os::fd::{FromRawFd as _, IntoRawFd as _, OwnedFd};
+    use std::os::fd::IntoRawFd as _;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -317,11 +325,7 @@ fn a_reloaded_job_ends_with_its_outcome_while_the_holder_search_cannot_run() {
     busy.recv().unwrap();
     let directory = super::queue_tests::TempDir::new();
     let service = RoomExecService::default();
-    let mut fds = [0; 2];
-    // SAFETY: pipe writes two descriptors this test then owns.
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    let mut write = std::fs::File::from(write);
+    let (read, mut write) = close_on_exec_pipe();
     write.write_all(b"before the reload\n").unwrap();
     let ended = runtime.block_on(async {
         restore(
@@ -369,6 +373,79 @@ fn a_reloaded_job_ends_with_its_outcome_while_the_holder_search_cannot_run() {
         "a queued holder search kept the ended output's pipe open"
     );
     service.close("room", "search-blocked").unwrap();
+}
+
+/// A holder search already running when the output ends holds no copy of
+/// the pipe, only its identity: an outside writer sees the read end close
+/// with the output's end while the search still runs.
+#[test]
+fn a_running_holder_search_keeps_no_copy_of_the_pipe_past_the_outputs_end() {
+    use std::io::Write as _;
+    use std::os::fd::{AsFd as _, IntoRawFd as _};
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let directory = super::queue_tests::TempDir::new();
+    let service = RoomExecService::default();
+    let (read, mut write) = close_on_exec_pipe();
+    let (started, running) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    *super::pipe_holders::HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+        super::pipe_holders::identity(read.as_fd()).unwrap(),
+        started,
+        released,
+    ));
+    write.write_all(b"before the reload\n").unwrap();
+    let ended = runtime.block_on(async {
+        restore(
+            &service,
+            directory.path(),
+            "search-running",
+            "true",
+            serde_json::json!({
+                "child": {"Ended": {
+                    "outcome": ExecOutcome::Exited { code: 3 },
+                    "oom": null,
+                }},
+                "stdout": read.into_raw_fd(),
+                "stderr": null,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(20), collect(&service, "search-running"))
+            .await
+            .ok()
+    });
+    let search_ran = running.try_recv().is_ok();
+    let read_end_closed = runtime.block_on(async {
+        for _ in 0..200 {
+            match write.write(b"x") {
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return true,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        false
+    });
+    drop(write);
+    let _ = release.send(());
+    super::pipe_holders::HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let (stdout, _, outcome) = ended.expect("the job must end while its holder search runs");
+    assert!(
+        search_ran,
+        "the holder search was not running across the output's end"
+    );
+    assert_eq!(outcome, ExecOutcome::Exited { code: 3 });
+    assert_eq!(stdout, b"before the reload\n");
+    assert!(
+        read_end_closed,
+        "a running holder search kept the ended output's pipe open"
+    );
+    service.close("room", "search-running").unwrap();
 }
 
 /// After a reload, cancelling a job ends its whole group at once: the

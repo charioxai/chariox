@@ -86,42 +86,26 @@ impl Ending {
 }
 
 /// The search for a pipe's writers. It only names them, off the command's
-/// completion path: one that fails to start (no descriptor left), fails, or
-/// has not finished when the grace ends leaves the holders unknown, never the
-/// command's outcome. A search still queued (the blocking pool busy) when the
-/// output ends is cancelled and its copy of the pipe closed, so no copy keeps
-/// the pipe readable after its output ended.
+/// completion path: one that fails, has not started (the blocking pool busy)
+/// or has not finished when the grace ends leaves the holders unknown, never
+/// the command's outcome. It holds the pipe's identity, never a descriptor:
+/// once the output ends nothing of the search keeps the pipe readable.
 struct Search {
     found: Option<tokio::sync::oneshot::Receiver<io::Result<Vec<Writer>>>>,
-    /// The search's copy of the pipe until the search starts and takes it.
-    #[cfg(unix)]
-    queued: std::sync::Arc<std::sync::Mutex<Option<std::os::fd::OwnedFd>>>,
 }
 
 impl Search {
     #[cfg(unix)]
     fn start(pipe: &impl Pipe, run_group: Option<u32>) -> Self {
-        let Ok(owned) = pipe.as_fd().try_clone_to_owned() else {
-            return Self {
-                found: None,
-                queued: Default::default(),
-            };
+        let Ok(pipe) = super::pipe_holders::identity(pipe.as_fd()) else {
+            return Self { found: None };
         };
-        let queued = std::sync::Arc::new(std::sync::Mutex::new(Some(owned)));
         let (found, receiver) = tokio::sync::oneshot::channel();
-        let pipe = queued.clone();
         tokio::task::spawn_blocking(move || {
-            let pipe = pipe
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(pipe) = pipe {
-                let _ = found.send(super::pipe_holders::writers(&pipe, run_group));
-            }
+            let _ = found.send(super::pipe_holders::writers(pipe, run_group));
         });
         Self {
             found: Some(receiver),
-            queued,
         }
     }
 
@@ -136,16 +120,6 @@ impl Search {
             .and_then(|mut receiver| receiver.try_recv().ok())
             .and_then(Result::ok)
             .filter(|writers| !writers.is_empty())
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Search {
-    fn drop(&mut self) {
-        self.queued
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
     }
 }
 

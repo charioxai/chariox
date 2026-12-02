@@ -2,27 +2,81 @@
 //! pipe itself: a process that left the run's group, or one the pipe was
 //! handed to, is no descendant the run's records can name.
 use std::io;
-use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::fd::BorrowedFd;
 
 use super::output_end::Writer;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Default)]
-struct Writers(Vec<Writer>);
+/// What names a pipe, read once from its read end, so a search for its
+/// writers holds no descriptor of it: its inode (Linux), or the handle its
+/// write end carries (macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PipeId(u64);
 
-/// The writers of the pipe whose read end is `pipe`; `run_group` is the
-/// group the run's leader led. Processes this kernel may not inspect (another
-/// user's) are not found.
+/// A search a test holds once it started, for the pipe it names: it sends on
+/// the first channel when it starts and goes on when the second one ends.
+#[cfg(test)]
+pub(super) static HOLD: std::sync::Mutex<Option<Hold>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) type Hold = (
+    PipeId,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+#[cfg(test)]
+fn held(pipe: PipeId) {
+    let mut hold = HOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if hold.as_ref().is_some_and(|(held, _, _)| *held == pipe) {
+        let (_, started, release) = hold.take().expect("checked above");
+        drop(hold);
+        let _ = started.send(());
+        let _ = release.recv();
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub(super) fn writers(pipe: &OwnedFd, run_group: Option<u32>) -> io::Result<Vec<Writer>> {
+pub(super) fn identity(pipe: BorrowedFd<'_>) -> io::Result<PipeId> {
     use std::os::fd::AsRawFd;
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: fstat writes one stat through a valid pointer.
     if unsafe { libc::fstat(pipe.as_raw_fd(), &mut stat) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(PipeId(stat.st_ino))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn identity(pipe: BorrowedFd<'_>) -> io::Result<PipeId> {
+    use std::os::fd::AsRawFd;
+    Ok(PipeId(
+        pipe_info(std::process::id(), pipe.as_raw_fd())?.pipe_peerhandle,
+    ))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(super) fn identity(_pipe: BorrowedFd<'_>) -> io::Result<PipeId> {
+    Err(io::Error::other(
+        "pipe holders are found on Linux and macOS",
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct Writers(Vec<Writer>);
+
+/// The writers of the pipe `pipe` names; `run_group` is the group the run's
+/// leader led. Processes this kernel may not inspect (another user's) are not
+/// found.
+#[cfg(target_os = "linux")]
+pub(super) fn writers(pipe: PipeId, run_group: Option<u32>) -> io::Result<Vec<Writer>> {
+    #[cfg(test)]
+    held(pipe);
     // Both ends of a pipe link to the same name; only a writable one holds it open.
-    let name = format!("pipe:[{}]", stat.st_ino);
+    let name = format!("pipe:[{}]", pipe.0);
     let mut found = Writers::default();
     for entry in std::fs::read_dir("/proc")? {
         let Some(pid) = entry?
@@ -75,10 +129,11 @@ fn group(pid: u32) -> Option<u32> {
 /// handle (`proc_pidfdinfo` PROC_PIDFDPIPEINFO): a writer's end has the
 /// handle that this read end names as its peer.
 #[cfg(target_os = "macos")]
-pub(super) fn writers(pipe: &OwnedFd, run_group: Option<u32>) -> io::Result<Vec<Writer>> {
-    use std::os::fd::AsRawFd;
+pub(super) fn writers(pipe: PipeId, run_group: Option<u32>) -> io::Result<Vec<Writer>> {
+    #[cfg(test)]
+    held(pipe);
     let own = std::process::id();
-    let peer = pipe_info(own, pipe.as_raw_fd())?.pipe_peerhandle;
+    let peer = pipe.0;
     let mut found = Writers::default();
     for pid in crate::runtime::containment::all_processes()? {
         if pid == own {
@@ -171,7 +226,7 @@ fn open_files(pid: u32) -> io::Result<Vec<libc::proc_fdinfo>> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn writers(_pipe: &OwnedFd, _run_group: Option<u32>) -> io::Result<Vec<Writer>> {
+pub(super) fn writers(_pipe: PipeId, _run_group: Option<u32>) -> io::Result<Vec<Writer>> {
     Err(io::Error::other(
         "pipe holders are found on Linux and macOS",
     ))
