@@ -40,10 +40,6 @@ impl LeasedTurnWaitingForCapacity {
         &self.leased_agent_id
     }
 
-    pub(crate) fn provider_run_id(&self) -> &str {
-        &self.dispatch.provider_run_id
-    }
-
     fn is_turn(&self, session_id: &str, agent_id: &str, prompt_id: &str) -> bool {
         self.dispatch.session_id == session_id
             && self.dispatch.agent_id == agent_id

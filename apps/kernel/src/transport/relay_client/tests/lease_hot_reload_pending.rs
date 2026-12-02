@@ -18,6 +18,10 @@ fn worker_config(remote_lease_capacity: Option<usize>) -> DaemonConfig {
 }
 
 fn leased_agent(app: &mut DaemonApp, home_agent_id: &str) -> LeasedAgent {
+    leased_agent_on(app, home_agent_id, "managed-dev-stub")
+}
+
+fn leased_agent_on(app: &mut DaemonApp, home_agent_id: &str, provider: &str) -> LeasedAgent {
     let lease = RemoteLeaseRuntime::new(app)
         .create_execution_lease(
             "home-kernel",
@@ -29,16 +33,7 @@ fn leased_agent(app: &mut DaemonApp, home_agent_id: &str) -> LeasedAgent {
         .expect("execution lease should be created");
     RemoteLeaseRuntime::new(app)
         .create_leased_agent(
-            &lease.id,
-            "managed-dev-stub",
-            "default",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            &lease.id, provider, "default", None, None, None, None, None, None, None,
         )
         .expect("leased agent should be created")
 }
@@ -167,12 +162,71 @@ fn a_drain_reply_lost_before_the_hot_reload_is_answered_again_after_it() {
         drop(app);
         let mut app = next_program(&config, swap);
         let again = drain(&mut app, &leased, &run, 0);
+        // As restart recovery does when it ends: the leased agent's reserved run is let go.
+        crate::hot_reload::end_unclaimed_providers();
         app.teardown_provider_processes(Some("managed-dev-stub"), true)
             .expect("clean the fixture's provider processes");
         assert_eq!(
             again,
             Some(first),
             "the home's retry gets the projection the lost reply carried, under the same number"
+        );
+    });
+}
+
+#[test]
+fn a_running_turn_whose_process_does_not_go_over_completes_under_the_homes_run() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-running-turn", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let config = worker_config(None);
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        // A provider whose process a hot reload does not hand over (only Codex and Claude go
+        // over), and whose turn restart recovery continues, as an OpenCode turn.
+        let leased = leased_agent_on(&mut app, "agent-home-1", "dev-stub");
+        // The run the home's receipt names for the running turn.
+        let run = submit(&mut app, &leased, "running turn\n", "home-prompt-1", None);
+
+        let swap = stop_for_hot_reload(&mut app, &[]);
+        drop(app);
+        let app = Arc::new(Mutex::new(next_program(&config, swap)));
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::clone(&app),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        );
+        let _recovery = router.runtime_state().spawn_durable_restart_recovery();
+
+        // The home completes the turn under its receipt's run once recovery started its provider.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let completed =
+            loop {
+                let completed = RemoteLeaseRuntime::new(&mut *app.lock().await)
+                    .complete_leased_prompt(&leased.id, "home-prompt-1", &run);
+                if completed.is_ok() || Instant::now() >= deadline {
+                    break completed;
+                }
+                sleep(Duration::from_millis(50)).await;
+            };
+        let again = RemoteLeaseRuntime::new(&mut *app.lock().await).complete_leased_prompt(
+            &leased.id,
+            "home-prompt-1",
+            &run,
+        );
+        app.lock()
+            .await
+            .teardown_provider_processes(Some("dev-stub"), true)
+            .expect("clean the fixture's provider processes");
+        let completed = completed.unwrap_or_else(|error| {
+            panic!("the running turn goes on under the home's run `{run}` after the hot reload: {error}")
+        });
+        assert_eq!(
+            completed.completed.status(),
+            crate::session::PromptStatus::Completed,
+            "the turn completes, not ended by the hot reload"
+        );
+        assert!(
+            again.is_err(),
+            "the turn completes once at the home: {again:?}"
         );
     });
 }
@@ -237,7 +291,7 @@ fn a_remote_workflow_turn_sends_its_output_home_after_the_hot_reload() {
         drop(app);
         let app = Arc::new(Mutex::new(next_program(&config, swap)));
         let after = send_workflow_output(&app, &token).await;
-        crate::hot_reload::forget_unclaimed_run_for_test(&run);
+        crate::hot_reload::end_unclaimed_providers();
         app.lock()
             .await
             .teardown_provider_processes(Some("managed-dev-stub"), true)
