@@ -1346,15 +1346,49 @@ impl KernelRuntimeOwnedState {
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
     ) -> Result<bool, DaemonError> {
-        let batch = self.durable_state_store.agent_events_for_prompt(
+        self.prompt_withdrawn(
             &dispatch.session_id,
             &dispatch.agent_id,
             &dispatch.prompt_id,
-        )?;
+        )
+    }
+
+    fn prompt_withdrawn(&self, room: &str, agent: &str, prompt: &str) -> Result<bool, DaemonError> {
+        let batch = self
+            .durable_state_store
+            .agent_events_for_prompt(room, agent, prompt)?;
         Ok(!batch.is_empty()
             && batch
                 .iter()
                 .all(|e| e.state == "expired" && e.is_retired_fire()))
+    }
+
+    /// The leased send boundary, immediately before the home relays the prompt to the worker:
+    /// returns whether the prompt was withdrawn because it carries only fires their timers'
+    /// cancels retired (row 619). The worker then gets nothing; the caller ends the prompt.
+    pub(super) fn withdraw_retired_relay(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+    ) -> Result<bool, DaemonError> {
+        let (room, agent, prompt) = (
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            &dispatch.prompt_id,
+        );
+        let Some(event) = self
+            .durable_state_store
+            .agent_event_for_prompt(room, agent, prompt)?
+        else {
+            return Ok(false);
+        };
+        self.durable_state_store
+            .agent_lifecycle(Operation::WithdrawRetiredSend {
+                room: room.clone(),
+                agent: agent.clone(),
+                sequence: event.sequence,
+                prompt: prompt.clone(),
+            })?;
+        self.prompt_withdrawn(room, agent, prompt)
     }
 }
 #[cfg(test)]

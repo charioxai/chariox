@@ -1840,6 +1840,7 @@ impl KernelRuntimeState {
         remote_prompt_worker_submission_runtime::submit_remote_prompt_to_worker_with_binding_refresh(
             self, dispatch, dispatch.prompt.clone(), Vec::new(),
         ).await
+        .map(|run| run.expect("the prompt was relayed"))
     }
 }
 

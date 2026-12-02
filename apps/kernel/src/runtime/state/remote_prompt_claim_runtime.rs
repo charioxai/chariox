@@ -658,7 +658,9 @@ impl KernelRuntimeState {
             )
             .await;
             match result {
-                Ok(provider_run_id) => {
+                // The send boundary withdrew the prompt and ended it; nothing reached the worker.
+                Ok(None) => return Ok(()),
+                Ok(Some(provider_run_id)) => {
                     self.finish_stale_remote_prompt_recovery(
                         session_id,
                         agent_id,

@@ -430,6 +430,16 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             Ok(Outcome::Event(e))
         }
+        Operation::WithdrawRetiredSend {
+            room,
+            agent,
+            sequence,
+            prompt,
+        } => {
+            let e = get_event(tx, &room, &agent, sequence)?;
+            withdraw_retired_send(tx, &e, &prompt)?;
+            Ok(Outcome::Event(get_event(tx, &room, &agent, sequence)?))
+        }
         Operation::Receipt {
             room,
             agent,

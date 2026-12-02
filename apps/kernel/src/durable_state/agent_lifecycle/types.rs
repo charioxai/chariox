@@ -669,6 +669,14 @@ pub(crate) enum Operation {
         /// the worker already sent.
         before_send: bool,
     },
+    /// The send boundary of a leased agent's prompt: the home is about to relay it to the
+    /// worker. A prompt its timers' cancels emptied is withdrawn, as at the local bind.
+    WithdrawRetiredSend {
+        room: String,
+        agent: String,
+        sequence: u64,
+        prompt: String,
+    },
     Receipt {
         room: String,
         agent: String,

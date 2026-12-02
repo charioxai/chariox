@@ -11,22 +11,28 @@ const REMOTE_PROMPT_RECEIPT_QUERY_TIMEOUT: std::time::Duration = std::time::Dura
 #[derive(Debug)]
 enum RemotePromptSubmissionOutcome {
     Accepted(String),
+    /// The send boundary withdrew the prompt: nothing was relayed.
+    Withdrawn,
     DefinitelyPreSend(DaemonError),
     RejectedBeforeAdmission(DaemonError),
     Indeterminate(DaemonError),
 }
 
 struct RemotePromptSubmissionAttempt {
-    result: Result<String, DaemonError>,
+    /// `Ok(None)`: the send boundary withdrew the prompt before the relay request.
+    result: Result<Option<String>, DaemonError>,
     request_transport_started: bool,
 }
 
+/// Relays the prompt to its worker and returns the worker's run. `None`: the send boundary
+/// withdrew the prompt (its timers' cancels retired every fire it carried); nothing reached the
+/// worker and the prompt has ended here.
 pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
     state: &KernelRuntimeState,
     dispatch: &mut crate::app::KernelRemotePromptDispatch,
     prompt: String,
     attachments: Vec<crate::transport::relay_peer::RelayPromptAttachment>,
-) -> Result<String, DaemonError> {
+) -> Result<Option<String>, DaemonError> {
     #[cfg(test)]
     super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
         &dispatch.prompt_id,
@@ -96,7 +102,11 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
                 // The worker accepted this exact lease; retries must not replay its history.
                 state.owned.clear_accepted_remote_lease_context(dispatch);
                 // Dispatch settlement clears the hold only after its durable ACK write.
-                return Ok(provider_run_id);
+                return Ok(Some(provider_run_id));
+            }
+            RemotePromptSubmissionOutcome::Withdrawn => {
+                state.end_withdrawn_remote_prompt(dispatch)?;
+                return Ok(None);
             }
             RemotePromptSubmissionOutcome::RejectedBeforeAdmission(error)
                 if super::provider_turn_admission::provider_memory_wait_reason(&error)
@@ -214,7 +224,10 @@ pub(super) async fn submit_remote_prompt_to_worker_with_binding_refresh(
                         "transport_error": error.to_string(),
                     }),
                 );
-                return state.reconcile_remote_prompt_worker_receipt(dispatch).await;
+                return state
+                    .reconcile_remote_prompt_worker_receipt(dispatch)
+                    .await
+                    .map(Some);
             }
         }
     }
@@ -686,11 +699,12 @@ pub(super) fn remote_prompt_transport_retry_window_expired(elapsed: std::time::D
 }
 
 fn classify_remote_prompt_submission_outcome(
-    result: Result<String, DaemonError>,
+    result: Result<Option<String>, DaemonError>,
     request_transport_started: bool,
 ) -> RemotePromptSubmissionOutcome {
     match result {
-        Ok(provider_run_id) => RemotePromptSubmissionOutcome::Accepted(provider_run_id),
+        Ok(Some(provider_run_id)) => RemotePromptSubmissionOutcome::Accepted(provider_run_id),
+        Ok(None) => RemotePromptSubmissionOutcome::Withdrawn,
         Err(error) if remote_prompt_error_is_known_pre_admission_rejection(&error) => {
             RemotePromptSubmissionOutcome::RejectedBeforeAdmission(error)
         }
@@ -815,7 +829,7 @@ impl KernelRuntimeState {
         prompt: String,
         attachments: Vec<crate::transport::relay_peer::RelayPromptAttachment>,
         unexpected_response_message: &'static str,
-    ) -> Result<String, DaemonError> {
+    ) -> Result<Option<String>, DaemonError> {
         let attempt = self
             .submit_remote_prompt_attempt_raw(
                 dispatch,
@@ -893,6 +907,7 @@ impl KernelRuntimeState {
         let workflow_context = dispatch.workflow_context.clone();
         let git_context = remote_git_turn_context(dispatch);
         let callback_state = self.clone();
+        let send_dispatch = dispatch.clone();
         let transport_started = std::sync::Arc::new(AtomicBool::new(false));
         let mark_transport_started = std::sync::Arc::clone(&transport_started);
         #[cfg(test)]
@@ -1016,6 +1031,12 @@ impl KernelRuntimeState {
                     }
                     None => (hidden_system_context, Default::default()),
                 };
+                // The send boundary: a timer's cancel that retired every fire this prompt
+                // carries is read before the request leaves (row 619). A request already sent
+                // is settled by the worker's receipt.
+                if callback_state.owned.withdraw_retired_relay(&send_dispatch)? {
+                    return Ok(None);
+                }
                 let request = RelayPeerRequest::SubmitLeasedPrompt {
                     leased_agent_id: remote_execution.leased_agent_id,
                     expected_profile:
@@ -1044,12 +1065,13 @@ impl KernelRuntimeState {
                     &closure_prompt_id,
                     "worker_request_enqueued",
                 );
-                Ok(waiter)
+                Ok(Some(waiter))
             },
         )
         .await;
         let result = match result {
-            Ok(waiter) => {
+            Ok(None) => Ok(None),
+            Ok(Some(waiter)) => {
                 #[cfg(test)]
                 super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
                     &prompt_id,
@@ -1058,7 +1080,7 @@ impl KernelRuntimeState {
                 let result = match waiter.wait().await {
                     Ok(RelayPeerResponse::LeasedPromptSubmitted {
                         provider_run_id, ..
-                    }) => Ok(provider_run_id),
+                    }) => Ok(Some(provider_run_id)),
                     Ok(other) => Err(DaemonError::LocalTransport {
                         operation: "submit remote prepared prompt",
                         message: format!("{unexpected_response_message}: {other:?}"),

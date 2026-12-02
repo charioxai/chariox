@@ -454,3 +454,172 @@ async fn a_cancelled_fire_the_delivery_sweep_counts_as_taken_is_never_sent() {
     )
     .await;
 }
+
+/// Row 12 of the #1889 cancel-path table: the child is a leased agent, so its fire's turn is
+/// relayed to the worker. The relay waits for the leased agent's lane, and the person cancels
+/// the schedule meanwhile. When the lane opens the home relays nothing: the worker gets no
+/// prompt, the fire is retired, no turn starts or acknowledges it, and the agent is left idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leased_fire_the_person_cancels_before_its_relay_never_reaches_the_worker() {
+    const RELAY_URL: &str = "ws://127.0.0.1:43181";
+    let team = team_with("recurring-cancel-before-relay", None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_end_turn(&team, now, &[]).await;
+    let worker = crate::config::DaemonConfig::for_tests();
+    let leased = "leased-recurring-cancel-before-relay";
+    team.runtime
+        .owned
+        .agent_store
+        .bind_remote_execution(
+            &team.child,
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: worker.daemon_id.clone(),
+                worker_machine_id: worker.host_machine_id.clone(),
+                execution_lease_id: "lease-recurring-cancel-before-relay".into(),
+                leased_agent_id: leased.into(),
+                // A live worker run: the relay needs no account step first.
+                active_worker_provider_run_id: Some("worker-run-before-relay".into()),
+                relay_url: Some(RELAY_URL.into()),
+                relay_token: Some("recurring-cancel-before-relay-token".into()),
+                relay_peer_protocol_version: Some(
+                    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                ),
+                worker_worktree_id: None,
+            },
+        )
+        .unwrap();
+    let (outgoing, mut peer_requests, _events) =
+        crate::transport::relay_client::RelayOutgoingSender::channel(8);
+    {
+        let mut relay = team.runtime.owned.relay_state.write().await;
+        relay.test_set_connected_sender(outgoing, RELAY_URL);
+        relay.remember_peer_public_key(&worker.daemon_id, worker.relay_public_key.clone());
+    }
+    let lane = team.runtime.leased_agent_operations.lock(leased).await;
+    store
+        .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
+        .unwrap();
+    Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+        .await
+        .unwrap();
+    let fire = store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.source_id == wake.id)
+        .expect("the fire was admitted");
+    let prompt = fire
+        .prompt_id
+        .clone()
+        .expect("the fire has its turn's prompt");
+    let stages = || {
+        crate::runtime::state::remote_prompt_dispatch_execution_runtime::remote_prompt_dispatch_test_stages(
+            &prompt,
+        )
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !stages().contains("leased_agent_lane_wait_started") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the relay waits for the leased agent's lane: stages {}; events {:?}",
+            stages(),
+            inbox_summary(&team)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        (fire.state.as_str(), fire.submit_epoch),
+        ("submitting", None),
+        "admitted, not yet relayed: {fire:?}"
+    );
+    store
+        .agent_lifecycle(Operation::CancelOwnerWake {
+            id: wake.id.clone(),
+            room: team.room.clone(),
+            owner: team.task.owner_user_id.clone(),
+        })
+        .unwrap();
+    drop(lane);
+
+    let relayed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Some(envelope) = peer_requests.recv().await {
+            let chariox_relay::protocol::RelayEnvelope::DaemonPeerRequest {
+                encrypted_request, ..
+            } = envelope
+            else {
+                continue;
+            };
+            let request: crate::transport::relay_peer::RelayPeerRequest = serde_json::from_slice(
+                &crate::transport::relay_crypto::decrypt_payload_for_private_key(
+                    &worker.relay_private_key,
+                    &encrypted_request,
+                )
+                .unwrap()
+                .plaintext,
+            )
+            .unwrap();
+            if matches!(
+                request,
+                crate::transport::relay_peer::RelayPeerRequest::SubmitLeasedPrompt { .. }
+            ) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !relayed,
+        "the cancelled fire's turn was relayed to the worker: stages {}",
+        stages()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let active = || {
+        let session = team
+            .runtime
+            .owned
+            .session_store
+            .get_session(&team.room)
+            .unwrap();
+        team.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &team.child)
+            .map(|p| (p.id().to_string(), p.status()))
+    };
+    while active().is_some() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let after = store
+        .agent_inbox_event(fire.sequence)
+        .unwrap()
+        .expect("the fire stays recorded")
+        .0;
+    assert_eq!(
+        (after.state.as_str(), after.submit_epoch),
+        ("expired", None),
+        "the cancelled fire was never relayed: {:?}; stages {}",
+        inbox_summary(&team),
+        stages()
+    );
+    let started: Vec<_> = store
+        .agent_tasks(Some(&team.room), Some(&team.child))
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.task_id != team.task.task_id)
+        .map(|t| (t.task_id, t.state))
+        .collect();
+    assert!(
+        started.is_empty(),
+        "the cancelled fire starts no turn: {started:?}; events {:?}",
+        inbox_summary(&team)
+    );
+    assert_eq!(
+        active(),
+        None,
+        "the agent is left idle; stages {}",
+        stages()
+    );
+}
