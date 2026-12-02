@@ -23,7 +23,9 @@ use std::time::Instant;
 
 /// A recall that names no room searches every room's history. So does an agent-mode semantic
 /// recall: its room only picks the focused agent that runs the search, whose candidates come
-/// from every room.
+/// from every room. The semantic recall utility is the same search run directly: its room
+/// picks the agent, and its input scopes the candidates, which stay in that room only when
+/// the input names it.
 pub(crate) fn recall_across_rooms(request: &LocalDaemonRequest) -> bool {
     match request {
         LocalDaemonRequest::QueryRecall(recall) => recall.session_id.is_none(),
@@ -32,6 +34,11 @@ pub(crate) fn recall_across_rooms(request: &LocalDaemonRequest) -> bool {
             recall.session_id.is_none()
                 || recall.mode.unwrap_or_default() == SemanticSearchRecallMode::Agent
         }
+        LocalDaemonRequest::RunAgentUtility(RunAgentUtilityRequest {
+            session_id,
+            input: AgentUtilityInput::SemanticRecallSearch(search),
+            ..
+        }) => search.session_id.as_ref() != Some(session_id),
         _ => false,
     }
 }

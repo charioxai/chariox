@@ -491,6 +491,10 @@ async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_ru
             serde_json::json!({"SemanticSearchRecall": {
                 "query": "deploy", "mode": "agent", "session_id": room.session_id,
             }}),
+            // The same search run directly as an agent utility: its Room picks the agent,
+            // its input scopes the candidates (every Room, or the one it names).
+            semantic_recall_utility(room, None),
+            semantic_recall_utility(room, Some(&other.session_id)),
         ] {
             let recalled = request(
                 &mut socket,
@@ -554,6 +558,17 @@ async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_ru
         .expect("an ended job must lose its open connection");
         kernel.stop().await;
     }
+}
+
+/// A direct semantic recall utility run by the Room's agent, its candidates scoped to
+/// `candidates_room` (every Room when `None`).
+fn semantic_recall_utility(room: &AgentRoom, candidates_room: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"RunAgentUtility": {
+        "session_id": room.session_id,
+        "agent_id": room.agent_id,
+        "kind": "SemanticRecallSearch",
+        "input": {"SemanticRecallSearch": {"query": "deploy", "session_id": candidates_room}},
+    }})
 }
 
 /// Row 614: a job belongs to the run that accepted it. One that waited to start while
