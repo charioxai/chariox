@@ -830,9 +830,9 @@ impl KernelRuntimeState {
         let user_config = self.owned.config_projection.snapshot().user_config;
         let vault_config = user_config.credential_vault;
         if vault_config.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
-            let status = crate::secret::chariox_encrypted_vault_status(expand_vault_path(
+            let status = crate::secret::process_memory_vault_status(expand_vault_path(
                 &vault_config.path,
-            ))?;
+            ));
             return Ok(VaultManaged::done(status, "not_required".to_string()));
         }
         let vault_path = expand_vault_path(&vault_config.path);

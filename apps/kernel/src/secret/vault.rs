@@ -332,7 +332,7 @@ pub(crate) fn vault_store_for_config(
                 Ok(Arc::new(ProcessMemoryCredentialVaultStore))
             } else {
                 Err(secret_error(
-                    "credential_vault.backend=process_memory is volatile and is only allowed inside Chariox slices or with CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT=1".to_string(),
+                    "credential_vault.backend=process_memory is volatile and is only allowed inside Chariox slices, offload workers, or with CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT=1".to_string(),
                 ))
             }
         }
@@ -743,6 +743,16 @@ pub(crate) fn chariox_vault_held_for_another(
                 .as_deref()
                 .is_some_and(|held_by| Some(held_by) != holder)
     }))
+}
+
+pub fn process_memory_vault_status(_path: impl AsRef<Path>) -> CharioxVaultUnlockStatus {
+    CharioxVaultUnlockStatus {
+        path: PathBuf::new(),
+        unlocked: true,
+        awaiting_passphrase: false,
+        expires_at_ms: None,
+        single_use: false,
+    }
 }
 
 pub fn chariox_encrypted_vault_status(
@@ -1959,6 +1969,7 @@ fn process_memory_vault_backend_allowed() -> bool {
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
         || std::env::var_os("CHARIOX_SLICE_MACHINE_ID").is_some()
+        || crate::managed_bootstrap::offload_worker_vault_default_enabled()
 }
 
 fn process_memory_vault() -> &'static Mutex<BTreeMap<(String, String), Zeroizing<String>>> {
