@@ -247,8 +247,7 @@ impl KernelRuntimeState {
 
     /// The refused prompt is gone with its record: this run shows the refusal to the attached
     /// clients and writes its history even when none is captured, then finishes the record
-    /// (receipt, task, workflow node). What fails here finishes on the receipt's retry or at the
-    /// next restart.
+    /// (receipt, task, workflow node). What fails here is retried from the record.
     async fn end_rejected_remote_dispatch(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
@@ -270,9 +269,15 @@ impl KernelRuntimeState {
             Err(error) => Err(error),
         };
         if let Err(error) = finished {
+            #[cfg(test)]
+            super::remote_prompt_dispatch_execution_runtime::record_remote_prompt_dispatch_test_stage(
+                &format!("{}/{}", dispatch.session_id, dispatch.prompt_id),
+                "rejected_ending_unfinished",
+            );
+            self.retry_remote_prompt_settlement(&settlement.session_id, settlement.prompt.id());
             crate::logging::warn_with_fields(
                 "daemon.remote_prompt_dispatch",
-                "a refused dispatch is committed but its ending is not finished yet; it stays recorded",
+                "a refused dispatch is committed but its ending is not finished yet; it stays recorded and is retried",
                 serde_json::json!({
                     "session_id": settlement.session_id,
                     "agent_id": settlement.agent_id,

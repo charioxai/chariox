@@ -96,9 +96,10 @@ impl KernelRuntimeState {
                 .resume_remote_prompt_settlement(&context_session_id, ended.id())
                 .await
             {
+                self.retry_remote_prompt_settlement(&context_session_id, ended.id());
                 crate::logging::warn_with_fields(
                     "daemon.remote_prompt_dispatch",
-                    "a forwarded workflow turn ended but its settlement is not finished yet; it resumes at the next restart",
+                    "a forwarded workflow turn ended but its settlement is not finished yet; it is retried",
                     serde_json::json!({
                         "session_id": context_session_id,
                         "prompt_id": ended.id(),
