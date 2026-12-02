@@ -2947,7 +2947,7 @@ fn a_watched_process_still_wakes_its_agent_after_a_hot_reload() {
             "watch",
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": "chariox.events.process", "arguments": {
-                    "task_id": turn, "origin_prompt_id": turn,
+                    "work_id": turn, "origin_prompt_id": turn,
                     "label": "build", "argv": ["sh", "-c", "echo before; sleep 20; echo after; exit 7"]}}}),
         )
         .await;
@@ -2992,7 +2992,7 @@ fn a_watched_process_still_wakes_its_agent_after_a_hot_reload() {
                 &format!("wakes-{round}"),
                 json!({"jsonrpc": "2.0", "id": 100 + round, "method": "tools/call",
                     "params": {"name": "chariox.events.wakes",
-                        "arguments": {"task_id": turn, "origin_prompt_id": turn}}}),
+                        "arguments": {"work_id": turn, "origin_prompt_id": turn}}}),
             )
             .await;
             let text = listed["result"]["content"][0]["text"].as_str().unwrap_or_default();
