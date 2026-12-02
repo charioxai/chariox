@@ -36,8 +36,9 @@ export async function referenceSource(name, buildDirectory) {
   return { schema: 'chariox.app-view-source.v1', rootId: name === 'excalidraw' ? 'root' : 'app', script, style };
 }
 
-export async function signReference(name, buildDirectory, output, adapt = script => script) {
-  const manifest = JSON.parse(await readFile(join(repositoryRoot, 'examples/apps', name, 'app.json'), 'utf8'));
+export async function signReference(name, buildDirectory, output, adapt = script => script, appRoot) {
+  const manifestRoot = appRoot ?? join(process.env.CHARIOX_APPS_ROOT ?? resolve(repositoryRoot, '..'), `chariox-app-${name}`);
+  const manifest = JSON.parse(await readFile(join(manifestRoot, 'app.json'), 'utf8'));
   const source = await referenceSource(name, buildDirectory);
   source.script = adapt(source.script);
   const key = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);

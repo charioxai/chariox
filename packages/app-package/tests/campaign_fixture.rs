@@ -7,34 +7,34 @@ use serde_json::{json, Value};
 #[test]
 fn campaign_fixture_is_a_verified_joint_release_with_declared_data_access() {
     let mut value: Value =
-        serde_json::from_str(include_str!("../../../examples/apps/campaign/app.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/campaign/app.json")).unwrap();
     // Public, deterministic test identity only. No developer credential is read.
     value["publisher"] = json!({"id":"com.example","keyId":"fixture","name":"Fixture"});
     let manifest: Manifest = serde_json::from_value(value).unwrap();
     let files: BTreeMap<String, Vec<u8>> = [
         (
             "runtime/main.mjs",
-            include_bytes!("../../../examples/apps/campaign/bundle/runtime/main.mjs").as_slice(),
+            include_bytes!("fixtures/campaign/bundle/runtime/main.mjs").as_slice(),
         ),
         (
             "schemas/tools.json",
-            include_bytes!("../../../examples/apps/campaign/bundle/schemas/tools.json").as_slice(),
+            include_bytes!("fixtures/campaign/bundle/schemas/tools.json").as_slice(),
         ),
         (
             "schemas/events.json",
-            include_bytes!("../../../examples/apps/campaign/bundle/schemas/events.json").as_slice(),
+            include_bytes!("fixtures/campaign/bundle/schemas/events.json").as_slice(),
         ),
         (
             "ui/index.html",
-            include_bytes!("../../../examples/apps/campaign/bundle/ui/index.html").as_slice(),
+            include_bytes!("fixtures/campaign/bundle/ui/index.html").as_slice(),
         ),
         (
             "ui/app.mjs",
-            include_bytes!("../../../examples/apps/campaign/bundle/ui/app.mjs").as_slice(),
+            include_bytes!("fixtures/campaign/bundle/ui/app.mjs").as_slice(),
         ),
         (
             "ui/style.css",
-            include_bytes!("../../../examples/apps/campaign/bundle/ui/style.css").as_slice(),
+            include_bytes!("fixtures/campaign/bundle/ui/style.css").as_slice(),
         ),
     ]
     .into_iter()

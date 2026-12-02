@@ -5,7 +5,7 @@ import test from 'node:test';
 import { FontSubsets, SUBSET_MIN_BYTES, subsetCodePoints } from './kernel-browser-font-subset.mjs';
 import { Mirror2 } from './kernel-browser-mirror2.mjs';
 
-const liberation = readFileSync(new URL('../../../../examples/apps/excalidraw/assets/LiberationSans-Regular.woff2', import.meta.url));
+const liberation = readFileSync(new URL('./fixtures/fonts/LiberationSans-Regular.woff2', import.meta.url));
 const text = string => [...string].map(char => char.codePointAt(0));
 const id = bytes => createHash('sha256').update(bytes).digest('hex');
 

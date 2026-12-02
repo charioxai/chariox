@@ -19,7 +19,7 @@ V2 uses its own verifier and signing subject, including signed UI declarations
 and component admission. The same held-directory, key-inode exclusion and
 no-overwrite rules apply. `create`, `manifest` and `inspect` retain their v1
 contracts; v2 sources use the SDK templates, as in
-[the Excalidraw reference App](../../examples/apps/excalidraw/README.md).
+the standalone Excalidraw reference App (`charioxai/chariox-app-excalidraw`).
 
 Build the small helper explicitly when working from source:
 
