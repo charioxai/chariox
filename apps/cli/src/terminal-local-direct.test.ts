@@ -846,10 +846,11 @@ test("event carrier rotation retires an in-flight subscribe ACK and binds immedi
     terminalLocalDirect: { stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
   }).terminalLocalDirect
   tld.stageRemoteInBackground("event", daemon.publicKeyBase64, true)
-  // The stale subscribe attempt on direct-conn-1 must reject promptly rather than stalling until timeout.
-  await assert.rejects(subPromise, /event carrier rotated|closed/)
-  for (let i = 0; i < 40 && !conn2SubId; i++) await sleep(20)
-  assert.equal(subscribedOnConn.includes(2), true, "replacement event socket must immediately send a fresh subscribe")
+  // The public subscribeToKernelEvents promise must seamlessly follow the rotation
+  // and RESOLVE once the replacement socket ACKs the rebind!
+  await subPromise
+  assert.deepEqual(subscribedOnConn, [1, 2], "replacement event socket must immediately send a fresh subscribe")
+  assert.ok(conn2SubId, "replacement subscription id must be established")
 
   // Push a live event on direct-conn-2 and confirm immediate delivery!
   conn2Socket!.send(JSON.stringify({
@@ -900,4 +901,210 @@ test("TerminalRtcSocket.close gives the dialer bounded graceful shutdown for TUR
   const elapsedMs = Date.now() - startedAt
   assert.equal(hungSignal, "SIGTERM", "hung dialer must be forcibly terminated after grace timeout")
   assert.ok(elapsedMs >= 70 && elapsedMs < 2_000, `bounded grace timeout expected (~100ms), got ${elapsedMs}ms`)
+})
+
+test("replacement control socket reset preserves draining protected command on retiring carrier", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-reset-drain-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let directSeq = 0
+  let releaseProtected: (() => void) | null = null
+  let conn2StalledSeen = false
+  let conn2Closed = false
+  const reply = (socket: WebSocket, requestId: string, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: requestId, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    const connId = ++directSeq
+    socket.on("close", () => { if (connId === 2) conn2Closed = true })
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: `c-${connId}` }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: `grant-${connId}`, challenge: `c-${connId}` })) }))
+      } else if (frame.kind === "client_request") {
+        const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+        const body = parsed.request ?? parsed
+        if (connId === 1 && body.ControlAppWorker) {
+          releaseProtected = () => reply(socket, frame.request_id, { AppWorkerControlled: { ok: true } })
+        } else if (connId === 2 && body.ListSessions) {
+          // Stall on replacement direct-conn-2 so controlResponseStallMs triggers destroyWebSocket("control")!
+          conn2StalledSeen = true
+        } else {
+          reply(socket, frame.request_id, { Sessions: [`direct-conn-${connId}`] })
+        }
+      }
+    })
+  })
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        reply(socket, frame.request_id, { LocalTerminalConnectIssued: {
+          endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: `grant-${directSeq + 1}`, kernel_id: "home-1",
+          endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+      } else if (body.local_terminal_renew) {
+        reply(socket, frame.request_id, { LocalTerminalLeaseRenewed: {
+          expires_at_ms: Date.now() + 30_000, next_sequence: body.local_terminal_renew.sequence + 1 } })
+      } else {
+        reply(socket, frame.request_id, { Sessions: ["via-relay-after-reset"] })
+      }
+    }
+  }))
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, controlResponseStallMs: 80, controlRequestRetryDeadlineMs: 2_000, reconnectJitterMs: 0 })
+  t.after(async () => {
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-conn-1"] })
+  const protectedPromise = client.send({ ControlAppWorker: { app_id: "app-1", action: "stop" } })
+  for (let i = 0; i < 40 && !releaseProtected; i++) await sleep(15)
+  assert.ok(releaseProtected, "protected command must reach direct-conn-1")
+
+  // Rotate to direct-conn-2 while protected command drains on direct-conn-1.
+  const tld = (client as unknown as {
+    terminalLocalDirect: { stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
+  }).terminalLocalDirect
+  tld.stageRemoteInBackground("control", daemon.publicKeyBase64, true)
+  for (let i = 0; i < 40 && directSeq < 2; i++) await sleep(20)
+  await sleep(30)
+
+  // Send a command on direct-conn-2 that STALLS -> triggers destroyWebSocket("control") and replays on relay!
+  const replayedResult = await client.send({ ListSessions: {} })
+  assert.equal(conn2StalledSeen, true, "command must hit stalled replacement direct-conn-2 first")
+  assert.equal(conn2Closed, true, "stalled replacement direct-conn-2 must be reset via destroyWebSocket")
+  assert.deepEqual(replayedResult, { Sessions: ["via-relay-after-reset"] })
+
+  // Now deliver the protected command's reply on draining direct-conn-1: it MUST STILL SUCCEED!
+  releaseProtected!()
+  assert.deepEqual(await protectedPromise, { AppWorkerControlled: { ok: true } },
+    "resetting stalled replacement socket must NEVER kill a healthy draining socket's protected command")
+})
+
+test("socket-owned response lookup and progress tracking prevent cross-carrier interference during drain", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-socket-owner-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let directSeq = 0
+  let conn1Socket: WebSocket | null = null
+  let releaseHold1: (() => void) | null = null
+  let conn2ReqId: string | null = null
+  let releaseConn2: (() => void) | null = null
+  const reply = (socket: WebSocket, requestId: string, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: requestId, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    const connId = ++directSeq
+    if (connId === 1) conn1Socket = socket
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: `c-${connId}` }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: `grant-${connId}`, challenge: `c-${connId}` })) }))
+      } else if (frame.kind === "client_request") {
+        const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+        const body = parsed.request ?? parsed
+        if (connId === 1 && body.ControlAppWorker) {
+          releaseHold1 = () => reply(socket, frame.request_id, { AppWorkerControlled: { ok: true } })
+        } else if (connId === 2 && body.GetDaemonHealth !== undefined) {
+          conn2ReqId = frame.request_id
+          releaseConn2 = () => reply(socket, frame.request_id, { DaemonHealth: { ok: true, from: "conn-2" } })
+        } else {
+          reply(socket, frame.request_id, { Sessions: [`direct-conn-${connId}`] })
+        }
+      }
+    })
+  })
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        reply(socket, frame.request_id, { LocalTerminalConnectIssued: {
+          endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: `grant-${directSeq + 1}`, kernel_id: "home-1",
+          endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+      }
+    }
+  }))
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, controlRequestRetryDeadlineMs: 0 })
+  t.after(async () => {
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-conn-1"] })
+  const hold1 = client.send({ ControlAppWorker: { app_id: "app-1", action: "stop" } })
+  for (let i = 0; i < 40 && !releaseHold1; i++) await sleep(15)
+
+  const tld = (client as unknown as {
+    terminalLocalDirect: { stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
+  }).terminalLocalDirect
+  tld.stageRemoteInBackground("control", daemon.publicKeyBase64, true)
+  for (let i = 0; i < 40 && directSeq < 2; i++) await sleep(20)
+  await sleep(30)
+
+  // Start a request on replacement direct-conn-2 and hold its real reply.
+  const conn2Promise = client.send({ GetDaemonHealth: null })
+  for (let i = 0; i < 40 && !conn2ReqId; i++) await sleep(15)
+  assert.ok(conn2ReqId)
+
+  // Inject a late ERROR frame on draining direct-conn-1 reusing conn2ReqId!
+  // It MUST be ignored because conn2ReqId is owned by direct-conn-2, not direct-conn-1.
+  conn1Socket!.send(JSON.stringify({
+    kind: "client_response",
+    request_id: conn2ReqId,
+    encrypted_response: null,
+    error: { code: "stale_attempt_error", message: "late error from old carrier", retryable: false },
+  }))
+  await sleep(30)
+
+  // Now deliver the REAL reply on direct-conn-2 -> must succeed!
+  releaseConn2!()
+  assert.deepEqual(await conn2Promise, { DaemonHealth: { ok: true, from: "conn-2" } },
+    "late error on draining socket must not steal or settle replacement socket's pending request")
+
+  releaseHold1!()
+  assert.deepEqual(await hold1, { AppWorkerControlled: { ok: true } })
 })

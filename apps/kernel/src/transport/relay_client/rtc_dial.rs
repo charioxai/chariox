@@ -54,6 +54,62 @@ pub(crate) struct RtcPathState {
     pub turn_expires_at_ms: Option<u64>,
 }
 
+/// Tracks TURN dependence strictly from str0m's nominated outbound DTLS/SCTP
+/// transmissions (`Output::Transmit` with RFC 7983 non-STUN payload), never
+/// from raw unvalidated inbound UDP datagrams on former candidates.
+struct IcePathTracker {
+    turn_relayed_addr: Option<SocketAddr>,
+    turn_expires_at_ms: Option<u64>,
+    is_open: bool,
+    active_via_turn: bool,
+    reported_via_turn: Option<bool>,
+}
+
+impl IcePathTracker {
+    fn new(turn_relayed_addr: Option<SocketAddr>, turn_expires_at_ms: Option<u64>) -> Self {
+        Self {
+            turn_relayed_addr,
+            turn_expires_at_ms,
+            is_open: false,
+            active_via_turn: false,
+            reported_via_turn: None,
+        }
+    }
+
+    fn current_state(&self) -> RtcPathState {
+        RtcPathState {
+            uses_turn: self.active_via_turn,
+            turn_expires_at_ms: if self.active_via_turn {
+                self.turn_expires_at_ms
+            } else {
+                None
+            },
+        }
+    }
+
+    fn record_outbound(&mut self, source: SocketAddr, contents: &[u8]) -> Option<RtcPathState> {
+        // RFC 7983 demux: STUN connectivity checks use 0..=3; DTLS/SCTP uses >= 20
+        // and is emitted strictly on str0m's nominated local candidate.
+        if !contents.first().is_some_and(|&b| b >= 20) {
+            return None;
+        }
+        self.active_via_turn = self
+            .turn_relayed_addr
+            .is_some_and(|relayed| source == relayed);
+        if self.is_open && self.reported_via_turn != Some(self.active_via_turn) {
+            self.reported_via_turn = Some(self.active_via_turn);
+            return Some(self.current_state());
+        }
+        None
+    }
+
+    fn on_channel_open(&mut self) -> RtcPathState {
+        self.is_open = true;
+        self.reported_via_turn = Some(self.active_via_turn);
+        self.current_state()
+    }
+}
+
 pub(crate) struct PendingRtcDial {
     rtc: Rtc,
     pending_offer: SdpPendingOffer,
@@ -71,7 +127,7 @@ impl PendingRtcDial {
 
     pub(crate) async fn close_gracefully(mut self) {
         if let Some(ref mut turn) = self.turn {
-            turn.refresh(0).await;
+            let _ = turn.close_allocation(Duration::from_millis(400)).await;
         }
     }
 
@@ -367,9 +423,10 @@ async fn drive_dialer(
     connect_timeout: Duration,
 ) {
     let mut open_tx = Some(open_tx);
-    let turn_expires_at_ms = turn.as_ref().and_then(|tc| tc.credential_expires_at_ms());
-    let mut active_via_turn = false;
-    let mut reported_via_turn: Option<bool> = None;
+    let mut path_tracker = IcePathTracker::new(
+        turn.as_ref().map(|tc| tc.relayed_addr()),
+        turn.as_ref().and_then(|tc| tc.credential_expires_at_ms()),
+    );
     let (udp_tx, mut udp_rx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr, bool)>(256);
     let mut reader_tasks = Vec::with_capacity(sockets.len() + usize::from(turn.is_some()));
     for socket in &sockets {
@@ -459,24 +516,14 @@ async fn drive_dialer(
                     break;
                 }
                 Output::Transmit(transmit) => {
-                    let is_dtls_or_media = transmit.contents.first().is_some_and(|&b| b >= 20);
+                    if let Some(changed) =
+                        path_tracker.record_outbound(transmit.source, &transmit.contents)
+                    {
+                        let _ = path_tx.send(changed);
+                    }
                     let via_turn = turn
                         .as_ref()
                         .is_some_and(|tc| transmit.source == tc.relayed_addr());
-                    if is_dtls_or_media {
-                        active_via_turn = via_turn;
-                        if is_open && reported_via_turn != Some(active_via_turn) {
-                            reported_via_turn = Some(active_via_turn);
-                            let _ = path_tx.send(RtcPathState {
-                                uses_turn: active_via_turn,
-                                turn_expires_at_ms: if active_via_turn {
-                                    turn_expires_at_ms
-                                } else {
-                                    None
-                                },
-                            });
-                        }
-                    }
                     if via_turn {
                         if let Some(ref mut tc) = turn {
                             tc.send_to_peer(transmit.destination, &transmit.contents).await;
@@ -507,15 +554,7 @@ async fn drive_dialer(
                         if let Some(mut ch) = rtc.channel(channel_id) {
                             ch.set_buffered_amount_low_threshold(SEND_BUFFER_HIGH / 2);
                         }
-                        let initial = RtcPathState {
-                            uses_turn: active_via_turn,
-                            turn_expires_at_ms: if active_via_turn {
-                                turn_expires_at_ms
-                            } else {
-                                None
-                            },
-                        };
-                        reported_via_turn = Some(active_via_turn);
+                        let initial = path_tracker.on_channel_open();
                         if let Some(tx) = open_tx.take() {
                             let _ = tx.send(Ok(initial));
                         }
@@ -645,21 +684,6 @@ async fn drive_dialer(
                         Some((bytes, src, dst))
                     };
                     if let Some((payload, real_src, real_dst)) = packet {
-                        if payload.first().is_some_and(|&b| b >= 20) {
-                            let via_turn = from_turn && turn.is_some();
-                            active_via_turn = via_turn;
-                            if is_open && reported_via_turn != Some(active_via_turn) {
-                                reported_via_turn = Some(active_via_turn);
-                                let _ = path_tx.send(RtcPathState {
-                                    uses_turn: active_via_turn,
-                                    turn_expires_at_ms: if active_via_turn {
-                                        turn_expires_at_ms
-                                    } else {
-                                        None
-                                    },
-                                });
-                            }
-                        }
                         if let Ok(contents) = payload.as_slice().try_into() {
                             let _ = rtc.handle_input(Input::Receive(
                                 rx_now,
@@ -710,17 +734,20 @@ async fn drive_dialer(
         }
     };
 
+    // Stop reader tasks FIRST so `close_allocation` owns the TURN UDP socket
+    // exclusively and can receive the correlated RefreshSuccess / 438 reply.
+    for task in reader_tasks {
+        task.abort();
+        let _ = task.await;
+    }
     if let Some(ref mut tc) = turn {
-        tc.refresh(0).await;
+        let _ = tc.close_allocation(Duration::from_millis(400)).await;
     }
     if let Some(tx) = open_tx.take() {
         let _ = tx.send(Err(close_reason));
     }
     for (_, waiter) in ping_waiters {
         let _ = waiter.send(None);
-    }
-    for task in reader_tasks {
-        task.abort();
     }
 }
 
@@ -943,4 +970,238 @@ pub async fn run_cli_rtc_dial() -> Result<(), String> {
         let _ = write_event(&StdioEvent::Close { reason });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ice_path_tracker_tracks_nominated_outbound_dtls_across_path_changes() {
+        let host: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+        let relayed: SocketAddr = "198.51.100.2:55000".parse().unwrap();
+        let exp = 1_900_000_000_000_u64;
+        let mut tracker = IcePathTracker::new(Some(relayed), Some(exp));
+
+        // STUN connectivity checks (first byte 0x00/0x01) must never flip path state.
+        assert_eq!(tracker.record_outbound(relayed, &[0x00, 0x01, 0x00, 0x00]), None);
+        assert_eq!(tracker.current_state().uses_turn, false);
+
+        // Nominated DTLS handshake (first byte 0x16 = 22) emitted via TURN relay.
+        assert_eq!(tracker.record_outbound(relayed, &[0x16, 0xfe, 0xfd]), None);
+        assert_eq!(
+            tracker.on_channel_open(),
+            RtcPathState {
+                uses_turn: true,
+                turn_expires_at_ms: Some(exp),
+            }
+        );
+
+        // ICE promotes host pair -> outbound DTLS switches to host -> emits non-TURN path.
+        assert_eq!(
+            tracker.record_outbound(host, &[0x17, 0xfe, 0xfd]),
+            Some(RtcPathState {
+                uses_turn: false,
+                turn_expires_at_ms: None,
+            })
+        );
+        // STUN keepalive on old relayed candidate does NOT overwrite nominated host pair.
+        assert_eq!(tracker.record_outbound(relayed, &[0x00, 0x01]), None);
+        assert_eq!(tracker.current_state().uses_turn, false);
+
+        // ICE falls back to TURN relay -> emits TURN path with exact allocation expiry.
+        assert_eq!(
+            tracker.record_outbound(relayed, &[0x17, 0xfe, 0xfd]),
+            Some(RtcPathState {
+                uses_turn: true,
+                turn_expires_at_ms: Some(exp),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn rtc_dial_ignores_late_inbound_traffic_on_unused_turn_path_and_confirms_release_on_close() {
+        use chariox_relay::auth::RelayRevocationRegistry;
+        use chariox_relay::meter::UsageMeter;
+        use chariox_relay::turn::{serve, TurnConfig, TurnService};
+        use str0m::change::SdpOffer;
+
+        let turn_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let turn_addr = turn_sock.local_addr().unwrap();
+        let turn = TurnService::new(
+            TurnConfig {
+                public_host: Some("127.0.0.1".into()),
+                stun_port: turn_addr.port(),
+                bind_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                external_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                port_range: (53700, 53799),
+                allow_loopback_peers: true,
+            },
+            UsageMeter::default(),
+            RelayRevocationRegistry::new(),
+        );
+        let turn_task = tokio::spawn(serve(turn_sock, Arc::clone(&turn)));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ice_servers = turn.admit_session(
+            "realm-dial",
+            Some("k1"),
+            "127.0.0.1:48100".parse().unwrap(),
+            "cli-dial",
+            None,
+            None,
+            now_ms + 60_000,
+            false,
+        );
+        let peer_ice = turn.admit_session(
+            "realm-dial",
+            Some("k1"),
+            "127.0.0.1:48101".parse().unwrap(),
+            "k1",
+            None,
+            None,
+            now_ms + 60_000,
+            true,
+        );
+
+        let pending = create_offer(RtcDialOptions {
+            ice_servers,
+            connect_timeout: Duration::from_secs(5),
+            ..RtcDialOptions::default()
+        })
+        .await
+        .expect("offer with live TURN allocation must succeed");
+        let relayed_addr = pending
+            .turn
+            .as_ref()
+            .expect("TURN allocation must be present")
+            .relayed_addr();
+        let client_turn_sock = pending.turn.as_ref().unwrap().socket();
+        let (client_turn_user, client_turn_pass, client_turn_nonce, client_turn_key) = {
+            let t = pending.turn.as_ref().unwrap();
+            (
+                t.username().to_string(),
+                t.realm().to_string(),
+                t.nonce().to_string(),
+                t.key(),
+            )
+        };
+
+        // In-process str0m answerer bound on loopback host UDP (preferred over TURN relay).
+        let ans_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let ans_addr = ans_sock.local_addr().unwrap();
+        let mut ans_rtc = RtcConfig::new()
+            .set_crypto_provider(crypto_provider())
+            .build(Instant::now());
+        ans_rtc.add_local_candidate(Candidate::host(ans_addr, "udp").unwrap());
+        let offer = SdpOffer::from_sdp_string(pending.offer_sdp()).unwrap();
+        let answer = ans_rtc.sdp_api().accept_offer(offer).unwrap();
+        let answer_sdp = answer.to_sdp_string();
+
+        // Also allocate peer on TURN so our late-packet injector is an admitted peer.
+        let mut peer_turn = TurnClient::allocate(&peer_ice, None, Duration::from_secs(2))
+            .await
+            .expect("peer TURN allocation");
+
+        let ans_sock_drive = Arc::clone(&ans_sock);
+        let ans_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 2048];
+            loop {
+                let next_timeout = loop {
+                    match ans_rtc.poll_output() {
+                        Ok(Output::Timeout(t)) => break t,
+                        Ok(Output::Transmit(tx)) => {
+                            let _ = ans_sock_drive.send_to(&tx.contents, tx.destination).await;
+                        }
+                        Ok(Output::Event(_)) => {}
+                        Err(_) => return,
+                    }
+                };
+                if !ans_rtc.is_alive() {
+                    return;
+                }
+                let wait = next_timeout.saturating_duration_since(Instant::now());
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {
+                        let _ = ans_rtc.handle_input(Input::Timeout(Instant::now()));
+                    }
+                    Ok((n, src)) = ans_sock_drive.recv_from(&mut buf) => {
+                        if let Ok(contents) = buf[..n].try_into() {
+                            let _ = ans_rtc.handle_input(Input::Receive(
+                                Instant::now(),
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source: src,
+                                    destination: ans_addr,
+                                    contents,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut handle = pending
+            .connect(&answer_sdp)
+            .await
+            .expect("host WebRTC channel must open");
+        assert_eq!(
+            handle.initial_path.uses_turn, false,
+            "host-nominated WebRTC channel must NOT report uses_turn even when TURN is allocated"
+        );
+        assert_eq!(handle.initial_path.turn_expires_at_ms, None);
+
+        // Inject a late/spurious DTLS-like datagram (first byte 0x16 >= 20) from the
+        // peer's TURN socket straight into the dialer's unused TURN relayed address!
+        peer_turn
+            .send_to_peer(relayed_addr, &[0x16, 0xfe, 0xfd, 0x00, 0x00, 0x00])
+            .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            handle.path_rx.try_recv().is_err(),
+            "late inbound datagram on unused TURN candidate must not flip reported path to TURN"
+        );
+
+        // Graceful shutdown must confirm TURN Refresh(0) and remove the relay allocation.
+        handle.close_gracefully(Duration::from_millis(800)).await;
+        // Prove the REAL relay deleted the dialer's allocation: a Refresh(300)
+        // from the dialer's TURN socket must now receive 437 Allocation Mismatch!
+        {
+            use chariox_relay::turn::{
+                parse_attrs, parse_stun_header, StunBuilder, ATTR_LIFETIME, ATTR_NONCE,
+                ATTR_REALM, ATTR_USERNAME, MSG_REFRESH_ERROR, MSG_REFRESH_REQUEST,
+            };
+            let tx = *b"dial-gone-01";
+            let mut req = StunBuilder::new(MSG_REFRESH_REQUEST, tx);
+            req.add_u32(ATTR_LIFETIME, 300);
+            req.add_attr(ATTR_USERNAME, client_turn_user.as_bytes());
+            req.add_attr(ATTR_REALM, client_turn_pass.as_bytes());
+            req.add_attr(ATTR_NONCE, client_turn_nonce.as_bytes());
+            client_turn_sock
+                .send_to(&req.finish_signed(&client_turn_key), turn_addr)
+                .await
+                .unwrap();
+            let mut buf = [0_u8; 1024];
+            let (n, _) = timeout(Duration::from_secs(1), client_turn_sock.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (kind, rx_tx, body) = parse_stun_header(&buf[..n]).unwrap();
+            assert_eq!(kind, MSG_REFRESH_ERROR);
+            assert_eq!(
+                parse_attrs(body, &rx_tx).error_code,
+                Some(437),
+                "dialer close_gracefully must remove the TURN allocation on the relay"
+            );
+        }
+        assert!(
+            peer_turn.close_allocation(Duration::from_millis(500)).await,
+            "peer TURN release must confirm"
+        );
+        ans_task.abort();
+        turn_task.abort();
+    }
 }

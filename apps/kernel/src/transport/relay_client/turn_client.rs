@@ -100,6 +100,26 @@ impl TurnClient {
         self.credential_expires_at_ms
     }
 
+    #[cfg(test)]
+    pub(crate) fn username(&self) -> &str {
+        &self.username
+    }
+
+    #[cfg(test)]
+    pub(crate) fn realm(&self) -> &str {
+        &self.realm
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> [u8; 16] {
+        self.key
+    }
+
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -282,6 +302,76 @@ impl TurnClient {
     /// Sends a TURN `Refresh` request (`lifetime_secs = 0` releases the allocation).
     pub(crate) async fn refresh(&mut self, lifetime_secs: u32) {
         self.send_refresh(lifetime_secs, 0).await;
+    }
+
+    /// Releases the TURN allocation by sending `Refresh(lifetime=0)` and
+    /// waiting up to `budget` for a correlated `RefreshSuccess` (or `437
+    /// Allocation Mismatch`), retrying on UDP loss and rotating nonce on `438
+    /// Stale Nonce`. Caller must stop any other reader task on `self.socket()`
+    /// before invoking this method.
+    pub(crate) async fn close_allocation(&mut self, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        let mut buf = [0_u8; 2048];
+        for attempt in 0..4 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let mut tx = [0_u8; 12];
+            rand::rngs::OsRng.fill_bytes(&mut tx);
+            let mut b = StunBuilder::new(MSG_REFRESH_REQUEST, tx);
+            b.add_u32(ATTR_LIFETIME, 0);
+            b.add_attr(ATTR_USERNAME, self.username.as_bytes());
+            b.add_attr(ATTR_REALM, self.realm.as_bytes());
+            b.add_attr(ATTR_NONCE, self.nonce.as_bytes());
+            let pkt = b.finish_signed(&self.key);
+            if self.socket.send_to(&pkt, self.server_addr).await.is_err() {
+                return false;
+            }
+            let step_budget = rem.min(Duration::from_millis(if attempt == 0 { 120 } else { 150 }));
+            let step_deadline = Instant::now() + step_budget;
+            loop {
+                let step_rem = step_deadline.saturating_duration_since(Instant::now());
+                if step_rem.is_zero() {
+                    break;
+                }
+                match timeout(step_rem, self.socket.recv_from(&mut buf)).await {
+                    Ok(Ok((n, src))) if src == self.server_addr => {
+                        let Some((kind, rx_tx, body)) = parse_stun_header(&buf[..n]) else {
+                            continue;
+                        };
+                        if rx_tx != tx {
+                            continue;
+                        }
+                        if kind == MSG_REFRESH_SUCCESS {
+                            return true;
+                        }
+                        if kind == MSG_REFRESH_ERROR {
+                            let attrs = parse_attrs(body, &rx_tx);
+                            match attrs.error_code {
+                                Some(437) => return true,
+                                Some(438) => {
+                                    if let Some(fresh_nonce) = attrs.nonce {
+                                        self.nonce = fresh_nonce.to_string();
+                                        if let Some(fresh_realm) = attrs.realm {
+                                            if fresh_realm != self.realm {
+                                                self.realm = fresh_realm.to_string();
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    return false;
+                                }
+                                _ => return false,
+                            }
+                        }
+                    }
+                    Ok(Ok(_)) => continue,
+                    _ => break,
+                }
+            }
+        }
+        false
     }
 
     fn build_create_permission(&self, peer_ip: IpAddr) -> ([u8; 12], Vec<u8>) {
@@ -595,5 +685,130 @@ mod tests {
         let ok_ref = StunBuilder::new(MSG_REFRESH_SUCCESS, tx4).finish_signed(&key);
         assert!(tc.handle_packet(&ok_ref).await.is_none());
         assert!(tc.pending_ops.is_empty());
+    }
+
+    #[tokio::test]
+    async fn turn_client_close_allocation_retries_on_drop_and_438_stale_nonce() {
+        let mock_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = mock_server.local_addr().unwrap();
+        let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = client_sock.local_addr().unwrap();
+        let key = long_term_key("u-rel", TURN_REALM, "c-rel");
+        let mut tc = TurnClient {
+            socket: client_sock,
+            local_addr,
+            server_addr,
+            relayed_addr: server_addr,
+            mapped_addr: None,
+            username: "u-rel".to_string(),
+            realm: TURN_REALM.to_string(),
+            nonce: "stale-close-nonce".to_string(),
+            key,
+            lifetime_secs: 600,
+            credential_expires_at_ms: None,
+            permitted_ips: HashMap::new(),
+            pending_perm_sent: HashMap::new(),
+            pending_ops: HashMap::new(),
+        };
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 1500];
+            // Attempt 1: drop packet silently (simulate UDP loss)
+            let (n1, from1) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (k1, tx1, body1) = parse_stun_header(&buf[..n1]).unwrap();
+            assert_eq!(k1, MSG_REFRESH_REQUEST);
+            assert_eq!(parse_attrs(body1, &tx1).lifetime, Some(0));
+
+            // Attempt 2: reply 438 Stale Nonce with fresh nonce
+            let (n2, from2) = mock_server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(from1, from2);
+            let (k2, tx2, body2) = parse_stun_header(&buf[..n2]).unwrap();
+            assert_eq!(k2, MSG_REFRESH_REQUEST);
+            assert_eq!(parse_attrs(body2, &tx2).nonce, Some("stale-close-nonce"));
+            let err_438 = build_438(MSG_REFRESH_ERROR, tx2, "fresh-close-nonce");
+            mock_server.send_to(&err_438, from2).await.unwrap();
+
+            // Attempt 3: must carry fresh-close-nonce and lifetime=0 -> answer RefreshSuccess
+            let (n3, from3) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (k3, tx3, body3) = parse_stun_header(&buf[..n3]).unwrap();
+            assert_eq!(k3, MSG_REFRESH_REQUEST);
+            let a3 = parse_attrs(body3, &tx3);
+            assert_eq!(a3.lifetime, Some(0));
+            assert_eq!(a3.nonce, Some("fresh-close-nonce"));
+            let mut ok = StunBuilder::new(MSG_REFRESH_SUCCESS, tx3);
+            ok.add_u32(ATTR_LIFETIME, 0);
+            mock_server.send_to(&ok.finish_signed(&key), from3).await.unwrap();
+        });
+
+        let released = tc.close_allocation(Duration::from_millis(800)).await;
+        server_task.await.unwrap();
+        assert!(released, "close_allocation must confirm RefreshSuccess after drop + 438");
+        assert_eq!(tc.nonce, "fresh-close-nonce");
+    }
+
+    #[tokio::test]
+    async fn turn_client_close_allocation_removes_live_allocation_on_real_relay() {
+        use chariox_relay::auth::RelayRevocationRegistry;
+        use chariox_relay::meter::UsageMeter;
+        use chariox_relay::turn::{serve, TurnConfig, TurnService};
+
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let turn = TurnService::new(
+            TurnConfig {
+                public_host: Some("127.0.0.1".into()),
+                stun_port: server_addr.port(),
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                external_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                port_range: (53600, 53699),
+                allow_loopback_peers: true,
+            },
+            UsageMeter::default(),
+            RelayRevocationRegistry::new(),
+        );
+        let task = tokio::spawn(serve(server_sock, Arc::clone(&turn)));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ice = turn.admit_session(
+            "realm-close",
+            Some("k1"),
+            "127.0.0.1:48001".parse().unwrap(),
+            "cli-close",
+            None,
+            None,
+            now_ms + 60_000,
+            false,
+        );
+        let mut tc = TurnClient::allocate(&ice, None, Duration::from_secs(2))
+            .await
+            .expect("TURN allocation must succeed");
+        assert!(tc.credential_expires_at_ms().is_some());
+
+        // Confirmed release removes the allocation on the real relay.
+        assert!(tc.close_allocation(Duration::from_millis(600)).await);
+
+        // Sending a follow-up Refresh(300) from the same socket MUST receive 437 Allocation Mismatch!
+        let tx = *b"after-rel-01";
+        let mut req = StunBuilder::new(MSG_REFRESH_REQUEST, tx);
+        req.add_u32(ATTR_LIFETIME, 300);
+        req.add_attr(ATTR_USERNAME, tc.username.as_bytes());
+        req.add_attr(ATTR_REALM, tc.realm.as_bytes());
+        req.add_attr(ATTR_NONCE, tc.nonce.as_bytes());
+        tc.socket.send_to(&req.finish_signed(&tc.key), server_addr).await.unwrap();
+        let mut buf = [0_u8; 1024];
+        let (n, _) = timeout(Duration::from_secs(1), tc.socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (kind, rx_tx, body) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(kind, MSG_REFRESH_ERROR);
+        assert_eq!(
+            parse_attrs(body, &rx_tx).error_code,
+            Some(437),
+            "relay must have deleted the allocation on close_allocation"
+        );
+        task.abort();
     }
 }

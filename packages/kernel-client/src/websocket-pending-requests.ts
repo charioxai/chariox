@@ -65,11 +65,16 @@ export class KernelPendingRequestRegistry {
   }
 
   // MP-08 / MP-10 / MP-11: chunks precede encrypted request correlation.
-  // Validated progress refreshes only this socket lane's stall timers, never
-  // the absolute request deadline or kernel-owned authorization waits.
-  noteTransportProgress(lane: KernelSocketLane): void {
+  // Validated progress refreshes only this socket's stall timers (never
+  // another concurrent/draining carrier's), never the absolute request
+  // deadline or kernel-owned authorization waits.
+  noteTransportProgress(lane: KernelSocketLane, socket?: object): void {
     for (const [requestId, pending] of this.pending) {
-      if (pending.lane === lane && pending.stallTimeoutMs !== 0) {
+      if (
+        pending.lane === lane
+        && pending.stallTimeoutMs !== 0
+        && (!socket || !pending.socket || pending.socket === socket)
+      ) {
         if (pending.timeout) clearTimeout(pending.timeout)
         this.armTimeout(requestId, pending)
       }
@@ -85,9 +90,12 @@ export class KernelPendingRequestRegistry {
     }, Math.min(pending.stallTimeoutMs, remainingMs))
   }
 
-  take(requestId: string): PendingKernelRequest | null {
+  take(requestId: string, socket?: object): PendingKernelRequest | null {
     const pending = this.pending.get(requestId)
     if (!pending) {
+      return null
+    }
+    if (socket !== undefined && pending.socket !== undefined && pending.socket !== socket) {
       return null
     }
     if (pending.timeout) clearTimeout(pending.timeout)
@@ -109,7 +117,7 @@ export class KernelPendingRequestRegistry {
     return false
   }
 
-  rejectForSocket(socket: object, message: string): void {
+  rejectForSocket(socket: object, message: string, code = "connection_closed"): void {
     const pendingEntries = Array.from(this.pending.entries())
       .filter(([, pending]) => pending.socket === socket)
     for (const [requestId] of pendingEntries) {
@@ -117,7 +125,7 @@ export class KernelPendingRequestRegistry {
     }
     for (const [, pending] of pendingEntries) {
       if (pending.timeout) clearTimeout(pending.timeout)
-      pending.reject(new LocalIpcError("kernel websocket", message, "connection_closed", true))
+      pending.reject(new LocalIpcError("kernel websocket", message, code, true))
     }
   }
 
