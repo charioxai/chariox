@@ -1,5 +1,6 @@
 //! MD-2: protocol 461 sessionless host-browser snapshots.
 use super::*;
+use crate::local::api::KernelBrowserOpenMirror;
 use crate::local::{
     KernelBrowserCommand as Command, KernelBrowserInput as Input, KernelBrowserRequest,
 };
@@ -59,8 +60,48 @@ fn kernel_browser_protocol_443_request_snapshots() {
         (
             Command::Open {
                 url: "https://example.com".into(),
+                mirror_subscribe: None,
             },
             serde_json::json!({"op":"open","url":"https://example.com"}),
+        ),
+        (
+            Command::Open {
+                url: "https://example.com".into(),
+                mirror_subscribe: Some(KernelBrowserOpenMirror {
+                    device_scale_factor: 1,
+                    wire: Some(2),
+                    navigation_preview: Some(true),
+                    font_requirements: Some(true),
+                    font_absent: Some(true),
+                    viewport_first: Some(true),
+                    visited_links: Some(true),
+                    layout_delta: Some(true),
+                    layout_width: Some(1280),
+                    layout_height: Some(800),
+                    inline_initial_packet: Some(true),
+                    known_sheets: vec!["0123456789abcdef01234567".into()],
+                    known_fonts: vec!["fedcba9876543210fedcba98".into()],
+                }),
+            },
+            serde_json::json!({
+                "op":"open",
+                "url":"https://example.com",
+                "mirror_subscribe":{
+                    "device_scale_factor":1,
+                    "wire":2,
+                    "navigation_preview":true,
+                    "font_requirements":true,
+                    "font_absent":true,
+                    "viewport_first":true,
+                    "visited_links":true,
+                    "layout_delta":true,
+                    "layout_width":1280,
+                    "layout_height":800,
+                    "inline_initial_packet":true,
+                    "known_sheets":["0123456789abcdef01234567"],
+                    "known_fonts":["fedcba9876543210fedcba98"]
+                }
+            }),
         ),
         (
             Command::Close {

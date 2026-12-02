@@ -796,8 +796,14 @@ pub(super) fn run() -> Result<(), String> {
             if let Some(slot) = slots.iter_mut().find(|s| s.available()) {
                 let at = epoch();
                 last = Instant::now();
-                let changed =
-                    unsafe { ffi::cx_capture_read(capture.0, slot.pixels, bounds.as_mut_ptr()) };
+                let fast_leased = !refresh && locked_direct(&direct).leased(at).is_some();
+                let changed = if fast_leased {
+                    unsafe {
+                        ffi::cx_capture_read_fast(capture.0, slot.pixels, bounds.as_mut_ptr())
+                    }
+                } else {
+                    unsafe { ffi::cx_capture_read(capture.0, slot.pixels, bounds.as_mut_ptr()) }
+                };
                 if changed < 0 {
                     return Err("MP-11: native window retired".into());
                 }
@@ -816,43 +822,60 @@ pub(super) fn run() -> Result<(), String> {
                         .ok_or("MP-11: native serial overflow")?;
                     slot.serial = Some(serial);
                     slot.bounds = bounds;
-                    let mut tile_bounds = [0i32; 512];
-                    let count =
-                        unsafe { ffi::cx_capture_tiles(capture.0, tile_bounds.as_mut_ptr()) };
-                    slot.tiles = if changed > 0 && (1..=128).contains(&count) {
-                        Some(
-                            tile_bounds[..count as usize * 4]
-                                .chunks_exact(4)
-                                .map(|r| [r[0], r[1], r[2], r[3]])
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
-                    let tile_headers = slot.tiles.clone();
-                    let adjacent_count = unsafe {
-                        ffi::cx_capture_adjacent_tiles(capture.0, tile_bounds.as_mut_ptr())
-                    };
-                    slot.adjacent = if changed > 0 && (1..=128).contains(&adjacent_count) {
-                        Some(
-                            tile_bounds[..adjacent_count as usize * 4]
-                                .chunks_exact(4)
-                                .map(|r| [r[0], r[1], r[2], r[3]])
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
-                    let adjacent_headers = slot.adjacent.clone();
-                    slot.shift = raster::Shift::read(capture.0);
-                    slot.base = admitted;
-                    let shift_header = slot.shift.clone();
-                    let motion_height = unsafe { ffi::cx_capture_motion_height(capture.0) };
+                    let (tile_headers, adjacent_headers, shift_header, motion_height, cpu) =
+                        if fast_leased {
+                            slot.tiles = None;
+                            slot.adjacent = None;
+                            slot.shift = None;
+                            slot.base = admitted;
+                            (None, None, None, h, [0f64; 3])
+                        } else {
+                            let mut tile_bounds = [0i32; 512];
+                            let count = unsafe {
+                                ffi::cx_capture_tiles(capture.0, tile_bounds.as_mut_ptr())
+                            };
+                            slot.tiles = if changed > 0 && (1..=128).contains(&count) {
+                                Some(
+                                    tile_bounds[..count as usize * 4]
+                                        .chunks_exact(4)
+                                        .map(|r| [r[0], r[1], r[2], r[3]])
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            };
+                            let tile_headers = slot.tiles.clone();
+                            let adjacent_count = unsafe {
+                                ffi::cx_capture_adjacent_tiles(capture.0, tile_bounds.as_mut_ptr())
+                            };
+                            slot.adjacent = if changed > 0 && (1..=128).contains(&adjacent_count) {
+                                Some(
+                                    tile_bounds[..adjacent_count as usize * 4]
+                                        .chunks_exact(4)
+                                        .map(|r| [r[0], r[1], r[2], r[3]])
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            };
+                            let adjacent_headers = slot.adjacent.clone();
+                            slot.shift = raster::Shift::read(capture.0);
+                            slot.base = admitted;
+                            let shift_header = slot.shift.clone();
+                            let motion_height = unsafe { ffi::cx_capture_motion_height(capture.0) };
+                            let mut cpu = [0f64; 3];
+                            unsafe {
+                                ffi::cx_capture_cpu(capture.0, cpu.as_mut_ptr());
+                            }
+                            (
+                                tile_headers,
+                                adjacent_headers,
+                                shift_header,
+                                motion_height,
+                                cpu,
+                            )
+                        };
                     let index = slots.iter().position(|s| s.serial == Some(serial)).unwrap();
-                    let mut cpu = [0f64; 3];
-                    unsafe {
-                        ffi::cx_capture_cpu(capture.0, cpu.as_mut_ptr());
-                    }
                     // A full codec queue leaves this readback to Node's request.
                     let (job, leased) = {
                         let mut d = locked_direct(&direct);

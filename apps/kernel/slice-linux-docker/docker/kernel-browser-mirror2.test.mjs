@@ -234,7 +234,7 @@ test('MP-10: queued credits wait one period each after their predecessor (one he
   assert.ok(Date.now() - started >= 290);
 });
 
-test('MP-10: resources travel in 4-aligned slices within the packet budget (64 KB during input, 256 KB when quiet) and reassemble exactly', async () => {
+test('MP-10: resources travel in 4-aligned slices within the packet budget (24 KB during input, 256 KB when quiet) and reassemble exactly', async () => {
   const png = size => Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(size - 8, 7)]);
   const bodies = { 'https://x/a.png': png(150_000), 'https://x/b.png': png(150_000), 'https://x/big.png': png(400_000) };
   const world = { connection: { send: async (method, params) => method === 'Page.getResourceTree' ? { frameTree: { frame: { id: 'f' }, resources: Object.keys(bodies).map(url => ({ url })) } } : { base64Encoded: true, content: bodies[params.url].toString('base64') } }, sessionId: 's', ref: 'm', frame: { id: 'f' } };
@@ -253,7 +253,8 @@ test('MP-10: resources travel in 4-aligned slices within the packet budget (64 K
       whole.set(r.key, (whole.get(r.key) ?? '') + r.data_base64);
     }
   }
-  assert.ok(packets.filter(p => p.input).every(p => p.bytes <= 64 * 1024 && p.bytes > 0), JSON.stringify(packets));
+  assert.ok(packets.filter(p => p.input).every(p => p.bytes <= 24 * 1024 && p.bytes > 0), JSON.stringify(packets));
+  assert.ok(packets.filter(p => !p.input).some(p => p.bytes > 64 * 1024), 'quiet backfill uses full 256 KB packet budget');
   assert.ok(packets.every(p => p.bytes <= 256 * 1024), JSON.stringify(packets));
   for (const [key, url] of [['r1', 'https://x/a.png'], ['r2', 'https://x/b.png'], ['r3', 'https://x/big.png']]) assert.equal(whole.get(key), bodies[url].toString('base64'), key);
 });

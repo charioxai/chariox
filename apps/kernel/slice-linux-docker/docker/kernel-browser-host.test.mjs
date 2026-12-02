@@ -4175,3 +4175,58 @@ test('history moveWatch dispatches history traversal and leaves stored document_
   assert.equal(host.tabs.get(tab.tab_id).title, 'Previous Page');
   reconcileGate.resolve();
 }, { realCdp: true }));
+
+test('BrowserHeaderState exposes sanitized cross-document back_url/forward_url and open() returns inline mirror_subscription', () => using(async ({ host, connection }) => {
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  const subscribed = [], dropped = [];
+  host.mirror.subscribe = async (cmd, scope) => {
+    subscribed.push({ cmd, scope });
+    return { subscription_id: 'sub-inline-1', generation: cmd.generation, tab_id: cmd.tab_id, initial_packet: { wire: 2, sequence: 1 } };
+  };
+  host.mirror.drop = id => { dropped.push(id); };
+  try {
+    process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '0';
+    const disabled = await host.request({
+      op: 'open',
+      url: 'https://example.com/disabled',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.equal(disabled.mirror_subscription, undefined, 'mirror_subscribe is ignored when CHARIOX_KERNEL_BROWSER_MIRROR is disabled');
+    assert.equal(subscribed.length, 0);
+
+    process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
+    const opened = await host.request({
+      op: 'open',
+      url: 'https://example.com/page-2',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.equal(opened.mirror_subscription?.subscription_id, 'sub-inline-1');
+    assert.equal(opened.mirror_subscription?.tab_id, opened.tab_id);
+    assert.equal(subscribed.length, 1);
+
+    const tab = host.tabs.get(opened.tab_id);
+    const origSend = connection.send.bind(connection);
+    connection.send = async (method, params, session) => {
+      if (method === 'Page.getNavigationHistory') {
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 101, url: 'https://example.com/page-1' },
+            { id: 102, url: 'https://example.com/page-2' },
+            { id: 103, url: 'https://example.com/page-2#section' },
+          ],
+        };
+      }
+      return origSend(method, params, session);
+    };
+    host.header.update([tab], tab.tab_id, host.browser, host.tabGroups);
+    await host.header.history(tab.tab_id);
+    const state = host.tabState();
+    const entry = state.tabs.find(t => t.tab_id === tab.tab_id);
+    assert.equal(entry.back_url, 'https://example.com/page-1', 'cross-document back_url is published');
+    assert.equal(entry.forward_url, null, 'same-document hash forward_url is omitted');
+  } finally {
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+}, { realCdp: true }));

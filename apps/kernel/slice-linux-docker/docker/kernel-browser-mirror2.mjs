@@ -61,15 +61,13 @@ async function pageTakesWheel(world) {
 }
 const MOVED = Symbol('document moved');
 // An idle viewer parks one credit this long: the answer to a quiet page is one heartbeat per wait.
-// Keep resource packets bounded to 32 KB (24 KB during active input) so background image backfill never
-// queues an interactive click or navigation echo for >32 ms on an 8 Mbit/s WAN link.
-const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 32 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000;
+const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000;
 // Stills (base64 PNG) in one packet; with its resources and body the packet stays under one relay reply (MAX_REPLY_BYTES,
 // 1 MiB): a larger reply is refused on every retry and the viewer stays on its old frame (vimeo, browserfidelity r3).
 const STILL_PACKET_BYTES = 512 * 1024;
 // Protocol 489: resource bytes travel in slices (base64 characters, a multiple
-// of 4) of at most a packet budget, smaller while the viewer is typing or
-// clicking so an echo never waits behind more than one slice on the socket.
+// of 4) of at most a packet budget; during recent input keep resource slices under
+// BULK_PACKET_BYTES (24 KB) so clicks/keys never queue behind a large image slice.
 const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024;
 // Protocol 489: a body from this size travels deflated in the subscription's
 // context (sync flush per packet, a fresh context per reset); smaller ones

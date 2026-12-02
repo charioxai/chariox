@@ -572,8 +572,7 @@ test('BrowserBack returns target history_url on cross-document navigation and om
     ],
   }]]);
   const backRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserBack' });
-  assert.equal(backRes?.history_url, 'https://developer.mozilla.org/en-US/docs/Web/JavaScript');
-  await backRes?.ack;
+  assert.deepEqual(backRes, { history_url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript' });
 
   browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
     documentId: wikiTab.document_id,
@@ -589,34 +588,9 @@ test('BrowserBack returns target history_url on cross-document navigation and om
   assert.equal(hashRes, undefined, 'same-document hash traversal must not emit history_url');
 });
 
-test('cross-document BrowserForward returns history_url without waiting for slow Page.navigateToHistoryEntry and retries only invalid cached entry', async () => {
-  // 1. Slow renderer unload on Page.navigateToHistoryEntry must not delay history_url return.
-  const f = fixture();
-  const { connection } = await f.browser.resolvePageTarget();
-  const origSend = connection.send;
-  const navGate = Promise.withResolvers();
-  let navDispatched = 0;
-  connection.send = async (method, params) => {
-    if (method === 'Page.navigateToHistoryEntry') { navDispatched++; await navGate.promise; return {}; }
-    return origSend(method, params);
-  };
+test('cross-document BrowserForward propagates CDP failure and retries stale cached entry with live URL', async () => {
   const wikiTab = { ...tab, url: 'https://en.wikipedia.org/wiki/Web_browser' };
-  f.browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
-    documentId: wikiTab.document_id,
-    revision: 0,
-    currentIndex: 0,
-    entries: [
-      { id: 10, url: 'https://en.wikipedia.org/wiki/Web_browser' },
-      { id: 20, url: 'https://en.wikipedia.org/wiki/Application_software' },
-    ],
-  }]]);
-  const res = await inputHostTab(f.browser, wikiTab, { kind: 'key', key: 'BrowserForward' });
-  assert.equal(res?.history_url, 'https://en.wikipedia.org/wiki/Application_software');
-  assert.equal(navDispatched, 1, 'Page.navigateToHistoryEntry is dispatched immediately before returning');
-  navGate.resolve();
-  await res?.ack;
-
-  // 2. Rejected stale cached entryId retries once from live Page.getNavigationHistory.
+  // 1. Stale cached entryId rejected -> retries once live and returns the live entry's URL.
   const r = fixture();
   const { connection: rConn } = await r.browser.resolvePageTarget();
   const rSend = rConn.send;
@@ -628,7 +602,7 @@ test('cross-document BrowserForward returns history_url without waiting for slow
       return {};
     }
     if (method === 'Page.getNavigationHistory') {
-      return { currentIndex: 0, entries: [{ id: 10, url: 'https://en.wikipedia.org/wiki/Web_browser' }, { id: 99, url: 'https://en.wikipedia.org/wiki/Application_software' }] };
+      return { currentIndex: 0, entries: [{ id: 10, url: 'https://en.wikipedia.org/wiki/Web_browser' }, { id: 99, url: 'https://en.wikipedia.org/wiki/Updated_dest' }] };
     }
     return rSend(method, params);
   };
@@ -642,8 +616,27 @@ test('cross-document BrowserForward returns history_url without waiting for slow
     ],
   }]]);
   const rRes = await inputHostTab(r.browser, wikiTab, { kind: 'key', key: 'BrowserForward' });
-  await rRes?.ack;
   assert.deepEqual(navIds, [20, 99], 'invalid cached entryId falls back once to live history entry');
+  assert.deepEqual(rRes, { history_url: 'https://en.wikipedia.org/wiki/Updated_dest' });
+
+  // 2. Rejected cross-document traversal with real URLs propagates the error (never returns fake history_url).
+  const f = fixture();
+  const { connection: fConn } = await f.browser.resolvePageTarget();
+  const fSend = fConn.send;
+  fConn.send = async (method, params) => {
+    if (method === 'Page.navigateToHistoryEntry') throw Object.assign(new Error('timeout'), { code: 'browser_cdp_timeout' });
+    return fSend(method, params);
+  };
+  f.browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
+    documentId: wikiTab.document_id,
+    revision: 0,
+    currentIndex: 0,
+    entries: [
+      { id: 10, url: 'https://en.wikipedia.org/wiki/Web_browser' },
+      { id: 20, url: 'https://en.wikipedia.org/wiki/Application_software' },
+    ],
+  }]]);
+  await assert.rejects(inputHostTab(f.browser, wikiTab, { kind: 'key', key: 'BrowserForward' }), { code: 'browser_cdp_timeout' });
 });
 
 test('mirrored BrowserBack preserves resolved guard, stale revision reads live, and timeout never double-traverses', async () => {

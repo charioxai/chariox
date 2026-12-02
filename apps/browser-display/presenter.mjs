@@ -494,12 +494,9 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   // WAN round trip. Bound outstanding requests and coalesce only at that bound.
   const document=presenter.canvas.ownerDocument;
   let ackInFlight=0, queuedAck=null, timedAcks=false;
-  let sustainedStreak=0, lastPresentedAt=-Infinity, coalescedCount=0, pendingAckSeq=null, coalesceTimer=null;
-  const clearCoalesce=()=>{if(coalesceTimer!==null){clearTimeout(coalesceTimer);coalesceTimer=null;}pendingAckSeq=null;coalescedCount=0;};
   const receiptTimes=new Map();
   const ack = (sequence, lost = false) => {
     if (closed) return;
-    clearCoalesce();
     const candidate={sequence:Math.max(sequence,queuedAck?.sequence??sequence),lost:lost||queuedAck?.lost||false};
     if (ackInFlight>=8) { queuedAck=candidate;return; }
     queuedAck=null;ackInFlight++;ackedAt=performance.now();
@@ -512,23 +509,6 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
         ackInFlight--;
         if(!closed&&!failure&&queuedAck){const latest=queuedAck;queuedAck=null;ack(latest.sequence,latest.lost);}
       });
-  };
-  // During sustained >45fps timed-ACK streaming (frame interval < 22ms), coalesce one intermediate ACK
-  // (flushing every 2nd frame at ~16.7ms or via a 22ms end-of-motion timer) to halve encrypted display_ack
-  // round trips while 30fps and sparse/interactive frames still ACK immediately with zero added delay.
-  const ackPresented = sequence => {
-    const now=performance.now();
-    if(now-lastPresentedAt<22)sustainedStreak++; else sustainedStreak=0;
-    lastPresentedAt=now;
-    if(timedAcks&&!recovering&&!paused&&sustainedStreak>=4&&coalescedCount<1){
-      coalescedCount++;
-      pendingAckSeq=sequence;
-      if(coalesceTimer===null){
-        coalesceTimer=setTimeout(()=>{coalesceTimer=null;if(!closed&&!paused&&pendingAckSeq!==null)ack(pendingAckSeq);},22);
-      }
-      return;
-    }
-    ack(sequence);
   };
   const visibilityChanged=()=>{if(!document.hidden&&!paused)ack(presenter.sequence,queuedAck?.lost??false)};
   document?.addEventListener('visibilitychange',visibilityChanged);
@@ -554,7 +534,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       onTiming('client_present_total', at);
       options.onAccepted?.(frame);
       if (presenter.wasDrawn(frame) !== false) options.onPresented?.(frame,presenter.outcomes.get(frame));
-      ackPresented(frame.sequence);
+      ack(frame.sequence);
       unread.push(frame); if (unread.length > 64) unread.shift();
       for (const wake of waiters) wake();
     }).catch(fail);
@@ -605,7 +585,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       .then(reply => { if (reply?.push !== 'running') fail(Error('MD-DISPLAY: push pump ' + (reply?.push ?? 'unavailable'))); }, fail);
   };
   const halt = () => {
-    paused = true; clearCoalesce(); clearTimeout(gapTimer); gapTimer = null; held.clear(); heldBytes = 0; queuedAck = null;
+    paused = true; clearTimeout(gapTimer); gapTimer = null; held.clear(); heldBytes = 0; queuedAck = null;
     if (pauseTimer === null) { pauseKernel(); pauseTimer = setInterval(pauseKernel, options.pauseKeepaliveMs ?? 20_000); }
   };
   const resume = () => { if (paused && options.watched?.value !== false) { paused = false; clearInterval(pauseTimer); pauseTimer = null; resync = true; keyRequestedAt = -Infinity; recover(); } };
@@ -632,6 +612,6 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
     takeover: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('takeover'));},
     release: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('release'));},
     actors: () => request(actorCommand('actors')),
-    async close(closeOptions) { closed = true; running = false; clearCoalesce(); queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
+    async close(closeOptions) { closed = true; running = false; queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
   };
 }

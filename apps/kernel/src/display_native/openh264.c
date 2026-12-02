@@ -49,7 +49,7 @@ void cx_openh264_close(void *encoder) {
     if (h) {(*h->e)->Uninitialize(h->e);destroy_encoder(h->e);free(h->previous);free(h);}
 }
 #define CX_QP_MIN 20
-#define CX_MOTION_QP_MIN 26
+#define CX_MOTION_QP_MIN 30
 #define CX_QP_MAX 51
 #define CX_IDR_FRAMES 5
 /* A refinement frame (nothing changed) lowers the QP this much while the VBV has room. */
@@ -181,7 +181,7 @@ int cx_openh264_encode(void *encoder,uint8_t *const planes[3],const int strides[
          * frame's QP falls by one per frame. */
         qp=intra?CX_QP_MIN:h->qp-1<qp_min?qp_min:h->qp-1;
         while (qp<h->max_qp&&rate*busy*scale(qp)>h->fill) qp++;
-        if (h->motion>4&&qp<h->qp&&qp>qp_min&&h->qp-qp<2) qp=h->qp;
+        if (h->motion>4&&qp>qp_min&&qp<h->max_qp&&abs(qp-h->qp)<2) qp=h->qp;
     }
     if (qp>h->max_qp) qp=h->max_qp;
     if (qp!=h->qp) {

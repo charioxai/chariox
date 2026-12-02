@@ -1284,15 +1284,39 @@ export class KernelBrowserHost {
     if (agentRequest && ["open", "navigate"].includes(command.op) && extensionManagementUrl(command.url)) throw new Error(EXTENSIONS_REFUSED);
     // Only the person changes the visible Tab: an agent's new Tab opens behind it.
     if (command.op === "open") {
-      const opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background: Boolean(agentRequest) });
+      let opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background: Boolean(agentRequest) });
       if (!this.chromeWindows?.bound?.tabbed?.isCurrent?.()) {
         const hasChromeDisplay = [...this.displays.values()].some(d => ['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(d.regionTarget?.kind));
         if (hasChromeDisplay) await this.rebindWindows();
         else void this.rebindWindows().catch(() => {});
       }
-      const tab = agentRequest ? this.tabs.get(opened.tab_id) : null;
-      if (tab) await this.holdBackground(tab).catch(() => {});
-      return this.observe(opened, null, scope);
+      const tab = this.tabs.get(opened.tab_id);
+      if (agentRequest && tab) await this.holdBackground(tab).catch(() => {});
+      let mirrorSubscription = null;
+      if (!agentRequest && tab && command.mirror_subscribe && typeof command.mirror_subscribe === "object" && featureOn("CHARIOX_KERNEL_BROWSER_MIRROR")) {
+        if (this.browser === browserAtStart && this.tabs.get(tab.tab_id) === tab && !signal?.aborted) {
+          try {
+            // Attach the Mirror2 subscription immediately without stalling open() on a slow destination
+            // network commit or synchronous snapshot wait: stream.early starts in parallel on the kernel
+            // while the viewer skips the second mirror_subscribe round trip.
+            const { inline_initial_packet, ...subscribeOpts } = command.mirror_subscribe;
+            mirrorSubscription = await this.mirror.subscribe({
+              ...subscribeOpts,
+              ...(navigationUrl(command.url) === "about:blank" && inline_initial_packet === true ? { inline_initial_packet: true } : {}),
+              op: "mirror_subscribe",
+              tab_id: tab.tab_id,
+              generation: this.generation,
+            }, scope);
+            if (signal?.aborted && mirrorSubscription?.subscription_id) {
+              this.mirror.drop(mirrorSubscription.subscription_id);
+              mirrorSubscription = null;
+            }
+          } catch { mirrorSubscription = null; }
+        }
+      }
+      assertNotCancelled(signal);
+      const observed = this.observe(opened, null, scope);
+      return mirrorSubscription ? { ...observed, mirror_subscription: mirrorSubscription } : observed;
     }
     for (const stream of this.displays.values()) if (Date.now() > stream.expires) await this.removeDisplay(stream);
     if(['display_suspend','display_resume'].includes(command.op)){

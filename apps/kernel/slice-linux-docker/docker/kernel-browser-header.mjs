@@ -1,5 +1,14 @@
 // MP-08/MP-10: presentation hints only; these reads never admit input or pixels.
-const empty = () => ({ can_go_back: null, can_go_forward: null, favicon_png_base64: null });
+const empty = () => ({ can_go_back: null, can_go_forward: null, back_url: null, forward_url: null, favicon_png_base64: null });
+const crossDocumentHistoryUrl = (candidate, current) => {
+  if (typeof candidate !== 'string' || !candidate || candidate.length > 8192) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return null;
+  } catch { return null; }
+  if (typeof current === 'string' && candidate.split('#')[0] === current.split('#')[0]) return null;
+  return candidate;
+};
 export class BrowserHeaderState {
   constructor(changed) { this.changed = changed; this.tabs = new Map(); }
   clear() { this.tabs.clear(); }
@@ -34,8 +43,14 @@ export class BrowserHeaderState {
             entry.checked = -Infinity;
           }
         }
-        this.commit(tab.tab_id, entry, { can_go_back: known ? h.currentIndex > 0 : null, can_go_forward: known ? h.currentIndex + 1 < h.entries.length : null });
-      }, () => this.commit(tab.tab_id, entry, { can_go_back: null, can_go_forward: null }));
+        const curUrl = known ? h.entries[h.currentIndex]?.url ?? tab.url : null;
+        this.commit(tab.tab_id, entry, {
+          can_go_back: known ? h.currentIndex > 0 : null,
+          can_go_forward: known ? h.currentIndex + 1 < h.entries.length : null,
+          back_url: known && h.currentIndex > 0 ? crossDocumentHistoryUrl(h.entries[h.currentIndex - 1]?.url, curUrl) : null,
+          forward_url: known && h.currentIndex + 1 < h.entries.length ? crossDocumentHistoryUrl(h.entries[h.currentIndex + 1]?.url, curUrl) : null,
+        });
+      }, () => this.commit(tab.tab_id, entry, { can_go_back: null, can_go_forward: null, back_url: null, forward_url: null }));
       const icon = Promise.resolve().then(() => groups?.favicon?.(tab.target_id) ?? null).then(value => this.commit(tab.tab_id, entry, { favicon_png_base64: value }), () => {});
       void Promise.allSettled([entry.history, icon]).finally(() => { entry.pending = false; });
     }

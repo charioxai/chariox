@@ -125,6 +125,7 @@ async fn mdnotes_two_local_connections_child() {
                 "MD-N5-a-open",
                 Browser::Open {
                     url: "https://fixture.test/d1".into(),
+                    mirror_subscribe: None,
                 },
             )
             .await,
