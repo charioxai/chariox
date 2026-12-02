@@ -745,14 +745,21 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let mut buf = [0_u8; 1500];
+            let step_timeout = Duration::from_secs(1);
             // Attempt 1: drop packet silently (simulate UDP loss)
-            let (n1, from1) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (n1, from1) = timeout(step_timeout, mock_server.recv_from(&mut buf))
+                .await
+                .expect("missing attempt 1 Refresh(0) packet")
+                .unwrap();
             let (k1, tx1, body1) = parse_stun_header(&buf[..n1]).unwrap();
             assert_eq!(k1, MSG_REFRESH_REQUEST);
             assert_eq!(parse_attrs(body1, &tx1).lifetime, Some(0));
 
             // Attempt 2: reply 438 Stale Nonce with fresh nonce
-            let (n2, from2) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (n2, from2) = timeout(step_timeout, mock_server.recv_from(&mut buf))
+                .await
+                .expect("missing attempt 2 retransmit Refresh(0) packet")
+                .unwrap();
             assert_eq!(from1, from2);
             let (k2, tx2, body2) = parse_stun_header(&buf[..n2]).unwrap();
             assert_eq!(k2, MSG_REFRESH_REQUEST);
@@ -761,7 +768,10 @@ mod tests {
             mock_server.send_to(&err_438, from2).await.unwrap();
 
             // Attempt 3: must carry fresh-close-nonce and lifetime=0 -> answer RefreshSuccess
-            let (n3, from3) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (n3, from3) = timeout(step_timeout, mock_server.recv_from(&mut buf))
+                .await
+                .expect("missing attempt 3 fresh-nonce Refresh(0) packet after 438")
+                .unwrap();
             let (k3, tx3, body3) = parse_stun_header(&buf[..n3]).unwrap();
             assert_eq!(k3, MSG_REFRESH_REQUEST);
             let a3 = parse_attrs(body3, &tx3);
@@ -773,7 +783,10 @@ mod tests {
         });
 
         let released = tc.close_allocation(Duration::from_millis(800)).await;
-        server_task.await.unwrap();
+        timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("mock TURN server task timed out")
+            .unwrap();
         assert!(released, "close_allocation must confirm RefreshSuccess after drop + 438");
         assert_eq!(tc.nonce, "fresh-close-nonce");
     }
@@ -804,14 +817,21 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let mut buf = [0_u8; 1500];
+            let step_timeout = Duration::from_secs(1);
             // Receive attempt 1 (tx1), do NOT reply immediately (simulating a 170ms RTT
             // that exceeds the 120ms first retry interval).
-            let (n1, from1) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (n1, from1) = timeout(step_timeout, mock_server.recv_from(&mut buf))
+                .await
+                .expect("missing attempt 1 Refresh(0) packet")
+                .unwrap();
             let (k1, tx1, _) = parse_stun_header(&buf[..n1]).unwrap();
             assert_eq!(k1, MSG_REFRESH_REQUEST);
 
             // Receive timeout retransmit attempt 2: MUST carry the exact same tx1!
-            let (n2, from2) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (n2, from2) = timeout(step_timeout, mock_server.recv_from(&mut buf))
+                .await
+                .expect("missing attempt 2 timeout retransmit Refresh(0) packet")
+                .unwrap();
             let (k2, tx2, _) = parse_stun_header(&buf[..n2]).unwrap();
             assert_eq!(k2, MSG_REFRESH_REQUEST);
             assert_eq!(tx2, tx1, "timeout retransmit must keep the same transaction id");
@@ -822,7 +842,10 @@ mod tests {
             let _ = from2;
 
             // Client must accept the delayed 438, rotate nonce, start a NEW tx3, and resend Refresh(0)!
-            let (n3, from3) = mock_server.recv_from(&mut buf).await.unwrap();
+            let (n3, from3) = timeout(step_timeout, mock_server.recv_from(&mut buf))
+                .await
+                .expect("missing attempt 3 fresh-nonce Refresh(0) packet after delayed 438")
+                .unwrap();
             let (k3, tx3, body3) = parse_stun_header(&buf[..n3]).unwrap();
             assert_eq!(k3, MSG_REFRESH_REQUEST);
             assert_ne!(tx3, tx1, "fresh-nonce retry after 438 must use a new transaction id");
@@ -835,7 +858,10 @@ mod tests {
         });
 
         let released = tc.close_allocation(Duration::from_millis(500)).await;
-        server_task.await.unwrap();
+        timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("mock TURN server task timed out")
+            .unwrap();
         assert!(released, "delayed 438 reply arriving during retransmit must succeed within budget");
         assert_eq!(tc.nonce, "fresh-delayed-nonce");
     }

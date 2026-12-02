@@ -341,6 +341,7 @@ export class LocalIpcClient {
   private eventWebsocketConnectPromise: Promise<WebSocket> | null = null
   private readonly pendingRequests = new KernelPendingRequestRegistry(IPC_TIMEOUT_MS)
   private readonly drainingControlSockets = new Set<WebSocket>()
+  private readonly rotatedControlSockets = new WeakSet<WebSocket>()
   private readonly requestLifetime = new KernelRequestLifetime()
   private readonly requestKinds = new Map<string, number>()
   private readonly requestTimeline: Array<[string, number]> = []
@@ -747,6 +748,9 @@ export class LocalIpcClient {
       }
     })
     detachStandbyError?.()
+    if (lane === "control") {
+      this.rotatedControlSockets.add(previousSocket)
+    }
     if (lane === "control" && this.pendingRequests.hasPendingForSocket(previousSocket) && previousSocket.readyState === WebSocket.OPEN) {
       // Keep the retiring carrier open ONLY to receive replies for requests
       // already written to it; all new commands go to the adopted replacement.
@@ -814,13 +818,30 @@ export class LocalIpcClient {
 
   async send<TResponse>(request: unknown): Promise<TResponse> {
     request = captureKernelCatalogRead(request)
-    let admittedSocket: WebSocket | undefined
-    await requireKernelControlCapability(async query => {
-      admittedSocket = await this.ensureWebSocket("control")
-      return this.sendWebSocket(query, "control", admittedSocket, { kernel: this.requestRoute.kernel })
-    }, request)
-    if (admittedSocket) return this.sendWebSocket<TResponse>(request, "control", admittedSocket)
-    return this.catalogReads.run(request, this.socketPath, () => this.sendUnchecked<TResponse>(request))
+    for (let rotations = 0; ; rotations++) {
+      let admittedSocket: WebSocket | undefined
+      await requireKernelControlCapability(async query => {
+        admittedSocket = await this.ensureWebSocket("control")
+        return this.sendWebSocket(query, "control", admittedSocket, { kernel: this.requestRoute.kernel })
+      }, request)
+      if (!admittedSocket) {
+        return this.catalogReads.run(request, this.socketPath, () => this.sendUnchecked<TResponse>(request))
+      }
+      // If a voluntary carrier promotion/rotation swapped the control socket
+      // while the read-only capability query was in flight, recheck capability
+      // on the live replacement before writing the command once.
+      const activeSocket = this.getWebSocket("control")
+      if (
+        activeSocket !== null
+        && activeSocket !== admittedSocket
+        && activeSocket.readyState === WebSocket.OPEN
+        && this.rotatedControlSockets.has(admittedSocket)
+        && rotations < 4
+      ) {
+        continue
+      }
+      return this.sendWebSocket<TResponse>(request, "control", admittedSocket)
+    }
   }
 
   private sendUnchecked<TResponse>(request: unknown): Promise<TResponse> {
@@ -1829,6 +1850,21 @@ export class LocalIpcClient {
         || frame.reason === "relay authorization renewal changed identity or reduced permissions"
       if (this.relayRenewal && authorizationRefused) {
         this.refuseRelayAuthorization()
+        return
+      }
+      // A superseded draining relay socket can close or expire under its old
+      // grant after the active session promoted to direct or renewed. Scope
+      // non-revocation closes strictly to the draining socket so the healthy
+      // replacement stays live.
+      if (
+        lane === "control"
+        && sourceSocket !== undefined
+        && this.drainingControlSockets.has(sourceSocket)
+        && !authorizationRefused
+        && !/relay token (?:is |has been )?revoked/i.test(frame.reason)
+      ) {
+        this.pendingRequests.rejectForSocket(sourceSocket, frame.reason)
+        this.finishDrainingControlSocket(sourceSocket)
         return
       }
       if (this.handleRelayTokenRefusal(frame.reason)) return

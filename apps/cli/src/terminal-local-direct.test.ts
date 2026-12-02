@@ -1214,3 +1214,230 @@ test("initial relay-to-direct event promotion keeps pending public subscribeToKe
   assert.equal(received.some((e) => (e as { event?: string }).event === "runtime_notices"), true,
     "events must arrive immediately on the promoted direct event socket")
 })
+
+test("exact prompt cancellation survives initial control promotion while capability query is in flight and reaches kernel once", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-cancel-promo-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let allowLocalGrant = false
+  let releaseRelayStatus: (() => void) | null = null
+  let directRelayStatusCount = 0
+  let cancelCountOnRelay = 0
+  let cancelCountOnDirect = 0
+  const statusPayload = {
+    RelayStatus: {
+      status: {
+        daemon_id: "home-1",
+        machine_id: "machine-1",
+        capabilities: ["exact_prompt_cancellation_v499"],
+      },
+    },
+  }
+  const reply = (socket: WebSocket, requestId: string, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: requestId, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: "c-cap" }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: "grant-cap", challenge: "c-cap" })) }))
+      } else if (frame.kind === "client_request") {
+        const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+        const body = parsed.request ?? parsed
+        if (body.RelayStatus !== undefined) {
+          directRelayStatusCount++
+          reply(socket, frame.request_id, statusPayload)
+        } else if (body.CancelActivePrompt) {
+          cancelCountOnDirect++
+          reply(socket, frame.request_id, { PromptCancelled: { prompt_id: body.CancelActivePrompt.expected_prompt_id } })
+        }
+      }
+    })
+  })
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        if (!allowLocalGrant) {
+          socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: null,
+            error: { code: "temporarily_unavailable", message: "wait for relay open", retryable: false } }))
+        } else {
+          reply(socket, frame.request_id, { LocalTerminalConnectIssued: {
+            endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: "grant-cap", kernel_id: "home-1",
+            endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+        }
+      } else if (body.RelayStatus !== undefined) {
+        // Hold the capability reply on the initial relay control socket!
+        releaseRelayStatus = () => reply(socket, frame.request_id, statusPayload)
+      } else if (body.CancelActivePrompt) {
+        cancelCountOnRelay++
+        reply(socket, frame.request_id, { PromptCancelled: { prompt_id: body.CancelActivePrompt.expected_prompt_id } })
+      } else if (body.local_terminal_renew) {
+        reply(socket, frame.request_id, { LocalTerminalLeaseRenewed: {
+          expires_at_ms: Date.now() + 30_000, next_sequence: body.local_terminal_renew.sequence + 1 } })
+      }
+    }
+  }))
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, controlRequestRetryDeadlineMs: 0 })
+  t.after(async () => {
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  // Start exact prompt cancellation on relay -> holds on RelayStatus capability query!
+  const cancelPromise = client.send({
+    CancelActivePrompt: { session_id: "s-1", attachment_id: "a-1", expected_prompt_id: "prompt-42" },
+  })
+  for (let i = 0; i < 40 && !releaseRelayStatus; i++) await sleep(15)
+  assert.ok(releaseRelayStatus, "RelayStatus capability query must reach the initial relay socket")
+
+  // Promote control to direct while RelayStatus is still pending on relay!
+  allowLocalGrant = true
+  const tld = (client as unknown as {
+    terminalLocalDirect: { cooldownUntil: number; stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
+  }).terminalLocalDirect
+  tld.cooldownUntil = 0
+  tld.stageRemoteInBackground("control", daemon.publicKeyBase64, false)
+  for (let i = 0; i < 40 && !client.isLocalDirectTransport(); i++) await sleep(20)
+  assert.equal(client.isLocalDirectTransport(), true, "control must promote to direct while RelayStatus drains")
+
+  // Release RelayStatus on the draining relay socket -> send() rechecks capability
+  // on direct and sends CancelActivePrompt ONCE on direct!
+  releaseRelayStatus!()
+  assert.deepEqual(await cancelPromise, { PromptCancelled: { prompt_id: "prompt-42" } })
+  assert.equal(directRelayStatusCount, 1, "capability must be rechecked on the promoted direct socket")
+  assert.equal(cancelCountOnRelay, 0, "cancellation must never be written to the retired relay socket")
+  assert.equal(cancelCountOnDirect, 1, "exact prompt cancellation must reach the kernel exactly once")
+})
+
+test("expired draining relay socket after renewal does not end replacement direct session", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-draining-expire-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let allowLocalGrant = false
+  let initialRelayControlSocket: WebSocket | null = null
+  let relayHeldReqSeen = false
+  const reply = (socket: WebSocket, requestId: string, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: requestId, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: "c-exp" }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: "grant-exp", challenge: "c-exp" })) }))
+      } else if (frame.kind === "client_request") {
+        const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+        const body = parsed.request ?? parsed
+        if (body.GetDaemonHealth !== undefined) {
+          reply(socket, frame.request_id, { DaemonHealth: { ok: true, carrier: "direct" } })
+        } else {
+          reply(socket, frame.request_id, { Sessions: ["direct-still-alive"] })
+        }
+      }
+    })
+  })
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        if (!allowLocalGrant) {
+          socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, encrypted_response: null,
+            error: { code: "temporarily_unavailable", message: "wait for relay open", retryable: false } }))
+        } else {
+          reply(socket, frame.request_id, { LocalTerminalConnectIssued: {
+            endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: "grant-exp", kernel_id: "home-1",
+            endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+        }
+      } else if (body.GetDaemonHealth !== undefined) {
+        // Hold this reply on the initial relay socket so it enters drainingControlSockets!
+        initialRelayControlSocket = socket
+        relayHeldReqSeen = true
+      } else if (body.local_terminal_renew) {
+        reply(socket, frame.request_id, { LocalTerminalLeaseRenewed: {
+          expires_at_ms: Date.now() + 30_000, next_sequence: body.local_terminal_renew.sequence + 1 } })
+      }
+    }
+  }))
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok-old", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, controlRequestRetryDeadlineMs: 2_000, reconnectJitterMs: 0 })
+  t.after(async () => {
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const transportClosedEvents: unknown[] = []
+  client.onKernelEvent((ev) => {
+    if ((ev as { event?: string }).event === "transport_closed") transportClosedEvents.push(ev)
+  })
+
+  // 1. Start a request on the initial relay socket and hold its reply.
+  const drainingReq = client.send({ GetDaemonHealth: null })
+  for (let i = 0; i < 40 && !relayHeldReqSeen; i++) await sleep(15)
+  assert.ok(initialRelayControlSocket, "request must be in-flight on initial relay socket")
+
+  // 2. Promote control to direct while the old relay socket stays draining!
+  allowLocalGrant = true
+  const tld = (client as unknown as {
+    terminalLocalDirect: { cooldownUntil: number; stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
+  }).terminalLocalDirect
+  tld.cooldownUntil = 0
+  tld.stageRemoteInBackground("control", daemon.publicKeyBase64, false)
+  for (let i = 0; i < 40 && !client.isLocalDirectTransport(); i++) await sleep(20)
+  assert.equal(client.isLocalDirectTransport(), true)
+
+  // 3. Simulate a successful token renewal updating the client's active relay token,
+  //    followed by the old draining relay socket expiring under its old grant!
+  await (client as unknown as { applyRenewedRelayAuthorization(tok: string): Promise<void> }).applyRenewedRelayAuthorization("tok-fresh")
+  initialRelayControlSocket!.send(JSON.stringify({ kind: "close", reason: "relay token expired" }))
+  initialRelayControlSocket!.close()
+
+  // The pending request from the expired draining relay socket replays cleanly on direct,
+  // zero transport_closed/authorization_denied teardown occurs, and direct stays completely live!
+  assert.deepEqual(await drainingReq, { DaemonHealth: { ok: true, carrier: "direct" } })
+  assert.equal(client.isLocalDirectTransport(), true, "healthy direct carrier must stay live after superseded relay expires")
+  assert.deepEqual(transportClosedEvents, [], "superseded draining relay expiry must not emit transport_closed")
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-still-alive"] })
+})
