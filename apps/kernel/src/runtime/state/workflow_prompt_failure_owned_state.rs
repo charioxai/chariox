@@ -1764,21 +1764,7 @@ mod tests {
         let agent_id = fixture.prompt.target_agent_id().to_string();
         let (prompt_id, next_id, run_id) =
             step_dispatched_onto_gone_codex_thread(&fixture, true).await;
-        let connection = rusqlite::Connection::open(owned.durable_state_store.path())
-            .expect("durable database should open for failure injection");
-        connection
-            .execute_batch(&format!(
-                "CREATE TRIGGER fail_turn_removal_append
-                 BEFORE INSERT ON durable_state_events
-                 WHEN NEW.kind = '{}'
-                   AND json_extract(NEW.payload_json, '$.agent_id') = '{agent_id}'
-                   AND json_type(NEW.payload_json, '$.active_prompt') = 'null'
-                 BEGIN
-                   SELECT RAISE(FAIL, 'injected turn removal append');
-                 END;",
-                crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND
-            ))
-            .expect("turn removal failure trigger should install");
+        let connection = install_turn_removal_failure(&fixture, &agent_id);
         push_resume_refusal(&fixture, &run_id, &prompt_id);
         let first = owned.reap_structured_prompt_jobs();
         assert_eq!(
@@ -1855,6 +1841,135 @@ mod tests {
             stored.payload["queued_prompts"][0]["id"].as_str(),
             next_id.as_deref(),
             "the accepted prompt waits for that promotion"
+        );
+    }
+
+    /// Fails every append that takes `agent_id`'s turn off the Room (its stored prompt state
+    /// with no active prompt) until the returned connection drops the trigger.
+    fn install_turn_removal_failure(
+        fixture: &WorkflowFailureFixture,
+        agent_id: &str,
+    ) -> rusqlite::Connection {
+        let connection =
+            rusqlite::Connection::open(fixture.runtime.owned.durable_state_store.path())
+                .expect("durable database should open for failure injection");
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_turn_removal_append
+                 BEFORE INSERT ON durable_state_events
+                 WHEN NEW.kind = '{}'
+                   AND json_extract(NEW.payload_json, '$.agent_id') = '{agent_id}'
+                   AND json_type(NEW.payload_json, '$.active_prompt') = 'null'
+                 BEGIN
+                   SELECT RAISE(FAIL, 'injected turn removal append');
+                 END;",
+                crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND
+            ))
+            .expect("turn removal failure trigger should install");
+        connection
+    }
+
+    // #1849 (lead, after r8x): the refused step's failure commits and releases its workspace
+    // claim in the first pass, whose turn removal then fails. A second workflow refused for that
+    // claim starts through the kernel's contended-claim wake, and the retried settlement still
+    // ends the turn.
+    #[tokio::test]
+    async fn a_workflow_blocked_on_a_refused_steps_claim_starts_when_its_settlement_is_retried() {
+        let fixture = running_workflow_fixture("refusal-removal-blocked").await;
+        let owned = &fixture.runtime.owned;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, _, run_id) = step_dispatched_onto_gone_codex_thread(&fixture, false).await;
+        let (workflow_id, endpoint_id) = {
+            let mut app = fixture.runtime.app.lock().await;
+            // Another agent on the step's worktree, so its node needs the step's claim.
+            let waiting_agent = crate::app::KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    crate::agent::CreateAgentRequest::new(&fixture.session_id, "dev-stub")
+                        .with_alias("waits-for-the-worktree")
+                        .with_worktree(fixture._worktree.0.to_string_lossy().into_owned()),
+                )
+                .expect("a second agent on the worktree should spawn");
+            let workflow = app
+                .sessions_mut()
+                .create_workflow(&fixture.session_id, Some("blocked-behind".to_string()))
+                .expect("the second workflow should create");
+            let node = app
+                .sessions_mut()
+                .add_workflow_node(&fixture.session_id, workflow.id(), waiting_agent.id())
+                .expect("its node should create");
+            let endpoint = app
+                .sessions_mut()
+                .create_workflow_endpoint(
+                    &fixture.session_id,
+                    workflow.id(),
+                    node.id(),
+                    Some("entry".to_string()),
+                )
+                .expect("its endpoint should create");
+            (workflow.id().to_string(), endpoint.id().to_string())
+        };
+        let (outcome, _) = owned
+            .workflow_enqueue_prompt_and_maybe_start(
+                &fixture.session_id,
+                &workflow_id,
+                &endpoint_id,
+                Some("waits for the step's worktree".to_string()),
+                None,
+                None,
+            )
+            .expect("the second workflow is accepted");
+        let crate::app::workflow_runtime::WorkflowLaunchOutcome::Started {
+            workflow_run: blocked_run,
+            ..
+        } = outcome
+        else {
+            panic!("the second workflow should start its run")
+        };
+        assert_eq!(
+            blocked_run.node_runs()[0].status(),
+            crate::session::WorkflowNodeRunStatus::BlockedOnWorkspaceClaim,
+            "the second workflow waits for the step's claim"
+        );
+        let retries = tokio::spawn({
+            let runtime = fixture.runtime.clone();
+            async move { runtime.run_contended_claim_retries().await }
+        });
+
+        let connection = install_turn_removal_failure(&fixture, &agent_id);
+        push_resume_refusal(&fixture, &run_id, &prompt_id);
+        owned.reap_structured_prompt_jobs();
+        assert!(
+            !owned.prompt_workspace_claims.contains(&fixture.claim_id),
+            "the committed step failure released the claim"
+        );
+        assert_eq!(
+            admitted_step(&fixture).id(),
+            prompt_id,
+            "the turn is still held"
+        );
+        connection
+            .execute_batch("DROP TRIGGER fail_turn_removal_append;")
+            .expect("turn removal failure trigger should clear");
+        retry_settlement_until_turn_ends(&fixture, &agent_id).await;
+        let started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !owned
+                .workflow_entry_intent(&fixture.session_id, blocked_run.id())
+                .unwrap()
+                .is_some_and(|intent| intent.submitted)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        retries.abort();
+        assert!(
+            started.is_ok(),
+            "the workflow blocked on the step's claim starts once that claim is released"
+        );
+        assert_refused_workflow_step_failed(
+            &fixture,
+            &agent_id,
+            "no rollout found for thread id stale-thread",
         );
     }
 
