@@ -133,6 +133,12 @@ struct TurnSessionGrant {
     /// immediately terminates the grant.
     renewed_token_ids: Vec<String>,
     daemon_id: Option<String>,
+    /// Immutable deadline for opening NEW TURN allocations (`Allocate`).
+    /// Never extended by renewals so an old credential cannot mint fresh
+    /// allocations after its original lifetime.
+    allocate_expires_at_ms: u64,
+    /// Live authority deadline for maintaining an EXISTING allocation (extended
+    /// only via same-connection renewal while that allocation is live).
     expires_at_ms: u64,
     is_daemon: bool,
     ws_peer: SocketAddr,
@@ -371,6 +377,7 @@ impl TurnService {
                     token_id,
                     renewed_token_ids: Vec::new(),
                     daemon_id: daemon_id_owned,
+                    allocate_expires_at_ms: expires_at_ms,
                     expires_at_ms,
                     is_daemon,
                     ws_peer,
@@ -439,6 +446,7 @@ impl TurnService {
             }
             grant.ws_detached = true;
             if !active_client_usernames.contains(username) {
+                grant.allocate_expires_at_ms = grant.allocate_expires_at_ms.min(grace_deadline_ms);
                 grant.expires_at_ms = grant.expires_at_ms.min(grace_deadline_ms);
             }
             grant.expires_at_ms > now_ms
@@ -521,11 +529,48 @@ impl TurnService {
         sig == expected
     }
 
+    /// Returns true if the daemon connection `ws_peer` has no fresh TURN
+    /// credential with at least `lead_ms` remaining on its `Allocate` deadline
+    /// (bounded by `identity_expires_at_ms`, or an active allocation nearing its
+    /// authority deadline). Used by `DaemonHeartbeat` to refresh TURN
+    /// credentials before the 10-minute cap without redundant mints.
+    pub fn needs_daemon_refresh(
+        &self,
+        ws_peer: SocketAddr,
+        lead_ms: u64,
+        identity_expires_at_ms: u64,
+    ) -> bool {
+        let now_ms = unix_epoch_ms();
+        if identity_expires_at_ms <= now_ms {
+            return false;
+        }
+        let threshold_ms = now_ms.saturating_add(lead_ms).min(identity_expires_at_ms);
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let has_fresh_alloc_cred = inner.sessions.values().any(|s| {
+            s.is_daemon
+                && !s.ws_detached
+                && s.ws_peer == ws_peer
+                && s.allocate_expires_at_ms >= threshold_ms
+                && !self.is_grant_revoked(s, now_ms)
+        });
+        if !has_fresh_alloc_cred {
+            return true;
+        }
+        inner.allocations.values().any(|alloc| {
+            let g = alloc.lock().unwrap_or_else(|e| e.into_inner());
+            g.grant.is_daemon
+                && !g.grant.ws_detached
+                && g.grant.ws_peer == ws_peer
+                && g.grant.expires_at_ms < threshold_ms
+        })
+    }
+
     fn verify_session_and_integrity(
         &self,
         packet: &[u8],
         attrs: &ParsedAttrs<'_>,
         client: SocketAddr,
+        for_allocate: bool,
     ) -> Result<TurnSessionGrant, u16> {
         let Some(username) = attrs.username else {
             return Err(401);
@@ -551,7 +596,12 @@ impl TurnService {
             inner.sessions.get(username).cloned()
         }
         .ok_or(401u16)?;
-        if grant.expires_at_ms <= now_ms {
+        let deadline_ms = if for_allocate {
+            grant.allocate_expires_at_ms
+        } else {
+            grant.expires_at_ms
+        };
+        if deadline_ms <= now_ms {
             return Err(401);
         }
         if self.is_grant_revoked(&grant, now_ms) {
@@ -837,18 +887,25 @@ impl TurnService {
                 }
             });
             for (client_addr, relay_addr, abort) in expired {
-                inner.client_endpoints.remove(&client_addr);
+                let removed_user = inner.client_endpoints.remove(&client_addr);
                 inner.relay_addrs.remove(&relay_addr);
                 abort.abort();
+                if let Some(username) = removed_user {
+                    if !inner.client_endpoints.values().any(|u| u == &username) {
+                        if let Some(session) = inner.sessions.get_mut(&username) {
+                            session.expires_at_ms = session.allocate_expires_at_ms;
+                        }
+                    }
+                }
             }
         }
     }
 
     fn remove_allocation(&self, client: SocketAddr) {
-        let removed = {
+        let (removed, removed_user) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.client_endpoints.remove(&client);
-            inner.allocations.remove(&client)
+            let u = inner.client_endpoints.remove(&client);
+            (inner.allocations.remove(&client), u)
         };
         if let Some(alloc) = removed {
             let guard = alloc.lock().unwrap_or_else(|e| e.into_inner());
@@ -857,6 +914,13 @@ impl TurnService {
             drop(guard);
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.relay_addrs.remove(&relay_addr);
+            if let Some(username) = removed_user {
+                if !inner.client_endpoints.values().any(|u| u == &username) {
+                    if let Some(session) = inner.sessions.get_mut(&username) {
+                        session.expires_at_ms = session.allocate_expires_at_ms;
+                    }
+                }
+            }
         }
     }
 }
@@ -926,7 +990,7 @@ async fn handle_allocate(
     attrs: &ParsedAttrs<'_>,
     source: SocketAddr,
 ) {
-    let grant = match turn.verify_session_and_integrity(packet, attrs, source) {
+    let grant = match turn.verify_session_and_integrity(packet, attrs, source, true) {
         Ok(g) => g,
         Err(code) => {
             let nonce = turn.issue_nonce(source);
@@ -1105,7 +1169,7 @@ async fn handle_refresh(
     attrs: &ParsedAttrs<'_>,
     source: SocketAddr,
 ) {
-    let grant = match turn.verify_session_and_integrity(packet, attrs, source) {
+    let grant = match turn.verify_session_and_integrity(packet, attrs, source, false) {
         Ok(g) => g,
         Err(code) => {
             let nonce = turn.issue_nonce(source);
@@ -1133,31 +1197,31 @@ async fn handle_refresh(
         let _ = main_socket.send_to(&resp, source).await;
         return;
     };
+    // Verify allocation ownership BEFORE mutating or tearing down (including lifetime=0).
+    let wrong_owner = {
+        let g = alloc.lock().unwrap_or_else(|e| e.into_inner());
+        g.grant.username != grant.username
+    };
+    if wrong_owner {
+        let resp = build_error_response(MSG_REFRESH_ERROR, tx, 441, "Wrong Credentials", None, None);
+        let _ = main_socket.send_to(&resp, source).await;
+        return;
+    }
     let requested = attrs.lifetime.unwrap_or(DEFAULT_ALLOCATION_LIFETIME_SECS);
     let granted = if requested == 0 {
         turn.remove_allocation(source);
         0
     } else {
         let secs = requested.min(MAX_ALLOCATION_LIFETIME_SECS);
-        let wrong_creds = {
+        {
             let mut g = alloc.lock().unwrap_or_else(|e| e.into_inner());
-            if g.grant.username != grant.username {
-                true
-            } else {
-                g.grant.expires_at_ms = g.grant.expires_at_ms.max(grant.expires_at_ms);
-                for tid in &grant.renewed_token_ids {
-                    if !g.grant.renewed_token_ids.iter().any(|t| t == tid) {
-                        g.grant.renewed_token_ids.push(tid.clone());
-                    }
+            g.grant.expires_at_ms = g.grant.expires_at_ms.max(grant.expires_at_ms);
+            for tid in &grant.renewed_token_ids {
+                if !g.grant.renewed_token_ids.iter().any(|t| t == tid) {
+                    g.grant.renewed_token_ids.push(tid.clone());
                 }
-                g.expires_at = Instant::now() + Duration::from_secs(u64::from(secs));
-                false
             }
-        };
-        if wrong_creds {
-            let resp = build_error_response(MSG_REFRESH_ERROR, tx, 441, "Wrong Credentials", None, None);
-            let _ = main_socket.send_to(&resp, source).await;
-            return;
+            g.expires_at = Instant::now() + Duration::from_secs(u64::from(secs));
         }
         secs
     };
@@ -1176,7 +1240,7 @@ async fn handle_create_permission(
     attrs: &ParsedAttrs<'_>,
     source: SocketAddr,
 ) {
-    let grant = match turn.verify_session_and_integrity(packet, attrs, source) {
+    let grant = match turn.verify_session_and_integrity(packet, attrs, source, false) {
         Ok(g) => g,
         Err(code) => {
             let nonce = turn.issue_nonce(source);
@@ -1204,6 +1268,15 @@ async fn handle_create_permission(
         let _ = main_socket.send_to(&resp, source).await;
         return;
     };
+    let wrong_owner = {
+        let g = alloc.lock().unwrap_or_else(|e| e.into_inner());
+        g.grant.username != grant.username
+    };
+    if wrong_owner {
+        let resp = build_error_response(MSG_CREATE_PERMISSION_ERROR, tx, 441, "Wrong Credentials", None, None);
+        let _ = main_socket.send_to(&resp, source).await;
+        return;
+    }
     if attrs.peer_addrs.is_empty() {
         let resp = build_error_response(MSG_CREATE_PERMISSION_ERROR, tx, 400, "Bad Request", None, None);
         let _ = main_socket.send_to(&resp, source).await;
@@ -1243,7 +1316,7 @@ async fn handle_channel_bind(
     attrs: &ParsedAttrs<'_>,
     source: SocketAddr,
 ) {
-    let grant = match turn.verify_session_and_integrity(packet, attrs, source) {
+    let grant = match turn.verify_session_and_integrity(packet, attrs, source, false) {
         Ok(g) => g,
         Err(code) => {
             let nonce = turn.issue_nonce(source);
@@ -1271,6 +1344,15 @@ async fn handle_channel_bind(
         let _ = main_socket.send_to(&resp, source).await;
         return;
     };
+    let wrong_owner = {
+        let g = alloc.lock().unwrap_or_else(|e| e.into_inner());
+        g.grant.username != grant.username
+    };
+    if wrong_owner {
+        let resp = build_error_response(MSG_CHANNEL_BIND_ERROR, tx, 441, "Wrong Credentials", None, None);
+        let _ = main_socket.send_to(&resp, source).await;
+        return;
+    }
     let (Some(channel), Some(peer)) = (attrs.channel_number, attrs.peer_addrs.first().copied()) else {
         let resp = build_error_response(MSG_CHANNEL_BIND_ERROR, tx, 400, "Bad Request", None, None);
         let _ = main_socket.send_to(&resp, source).await;
@@ -2372,6 +2454,33 @@ mod tests {
         assert_eq!(kind, MSG_DATA_INDICATION);
         assert_eq!(parse_attrs(body, &tx_in).data, Some(&b"alive-after-renewal"[..]));
 
+        // Meanwhile, attempting a NEW Allocate with the SAME original credential
+        // from a fresh UDP socket past its original `allocate_expires_at_ms` MUST
+        // be refused with 401 Unauthorized (renewal stays scoped to the existing allocation)!
+        let sock_new = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut req_probe = StunBuilder::new(MSG_ALLOCATE_REQUEST, *b"alc-prb-0005");
+        req_probe.add_attr(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
+        sock_new.send_to(&req_probe.finish(), server_addr).await.unwrap();
+        let (n, _) = sock_new.recv_from(&mut buf).await.unwrap();
+        let (k_p, tx_p, body_p) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(k_p, MSG_ALLOCATE_ERROR);
+        let nonce_new = parse_attrs(body_p, &tx_p).nonce.unwrap().to_string();
+
+        let mut req_new_alloc = StunBuilder::new(MSG_ALLOCATE_REQUEST, *b"alc-exp-0006");
+        req_new_alloc.add_attr(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
+        req_new_alloc.add_attr(ATTR_USERNAME, u_c.as_bytes());
+        req_new_alloc.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req_new_alloc.add_attr(ATTR_NONCE, nonce_new.as_bytes());
+        sock_new.send_to(&req_new_alloc.finish_signed(&key_c), server_addr).await.unwrap();
+        let (n, _) = sock_new.recv_from(&mut buf).await.unwrap();
+        let (k_e, tx_e, body_e) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(k_e, MSG_ALLOCATE_ERROR);
+        assert_eq!(
+            parse_attrs(body_e, &tx_e).error_code,
+            Some(401),
+            "original credential must not open new allocations after its immutable allocate deadline"
+        );
+
         task.abort();
     }
 
@@ -2558,7 +2667,9 @@ mod tests {
         let (n, _) = sock_c.recv_from(&mut buf).await.unwrap();
         assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
 
-        // Conflicting allocation ownership from another session on the SAME active UDP port -> 437 rejected!
+        // Conflicting ownership from another session on the SAME active UDP port
+        // MUST be rejected across Allocate (437), Refresh(0) (441), CreatePermission (441),
+        // and ChannelBind (441) without modifying or removing D's allocation!
         let key_other = long_term_key(&u_other, TURN_REALM, &p_other);
         let mut req_conflict = StunBuilder::new(MSG_ALLOCATE_REQUEST, *b"alc-cnf-0001");
         req_conflict.add_attr(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
@@ -2570,6 +2681,43 @@ mod tests {
         let (kind, tx_c, body_c) = parse_stun_header(&buf[..n]).unwrap();
         assert_eq!(kind, MSG_ALLOCATE_ERROR);
         assert_eq!(parse_attrs(body_c, &tx_c).error_code, Some(437));
+
+        let mut req_steal_rel = StunBuilder::new(MSG_REFRESH_REQUEST, *b"rel-cnf-0002");
+        req_steal_rel.add_u32(ATTR_LIFETIME, 0);
+        req_steal_rel.add_attr(ATTR_USERNAME, u_other.as_bytes());
+        req_steal_rel.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req_steal_rel.add_attr(ATTR_NONCE, nonce_d.as_bytes());
+        sock_d.send_to(&req_steal_rel.finish_signed(&key_other), server_addr).await.unwrap();
+        let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
+        let (kind, tx_c, body_c) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(kind, MSG_REFRESH_ERROR);
+        assert_eq!(parse_attrs(body_c, &tx_c).error_code, Some(441));
+
+        let mut req_steal_perm = StunBuilder::new(MSG_CREATE_PERMISSION_REQUEST, *b"prm-cnf-0003");
+        req_steal_perm.add_xor_addr(ATTR_XOR_PEER_ADDRESS, SocketAddr::new(relay_c.ip(), 0));
+        req_steal_perm.add_attr(ATTR_USERNAME, u_other.as_bytes());
+        req_steal_perm.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req_steal_perm.add_attr(ATTR_NONCE, nonce_d.as_bytes());
+        sock_d.send_to(&req_steal_perm.finish_signed(&key_other), server_addr).await.unwrap();
+        let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
+        let (kind, tx_c, body_c) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(kind, MSG_CREATE_PERMISSION_ERROR);
+        assert_eq!(parse_attrs(body_c, &tx_c).error_code, Some(441));
+
+        let mut req_steal_bind = StunBuilder::new(MSG_CHANNEL_BIND_REQUEST, *b"bnd-cnf-0004");
+        req_steal_bind.add_attr(ATTR_CHANNEL_NUMBER, &[0x40, 0x05, 0, 0]);
+        req_steal_bind.add_xor_addr(ATTR_XOR_PEER_ADDRESS, relay_c);
+        req_steal_bind.add_attr(ATTR_USERNAME, u_other.as_bytes());
+        req_steal_bind.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req_steal_bind.add_attr(ATTR_NONCE, nonce_d.as_bytes());
+        sock_d.send_to(&req_steal_bind.finish_signed(&key_other), server_addr).await.unwrap();
+        let (n, _) = sock_d.recv_from(&mut buf).await.unwrap();
+        let (kind, tx_c, body_c) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(kind, MSG_CHANNEL_BIND_ERROR);
+        assert_eq!(parse_attrs(body_c, &tx_c).error_code, Some(441));
+
+        // D's allocation MUST still be intact and owned by D!
+        assert!(turn.inner.lock().unwrap().allocations.contains_key(&d_direct));
 
         // Release D's allocation (`Refresh(lifetime = 0)`) while D's session stays admitted!
         let mut req_rel = StunBuilder::new(MSG_REFRESH_REQUEST, *b"rel-ret-0001");

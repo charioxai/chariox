@@ -14,6 +14,7 @@ export type RelayIceServer = {
   readonly urls: readonly string[]
   readonly username?: string
   readonly credential?: string
+  readonly expires_at_ms?: number
 }
 
 export type TerminalRtcOffer = {

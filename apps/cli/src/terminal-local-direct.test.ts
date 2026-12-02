@@ -506,3 +506,112 @@ test("admitted replacement relay socket error during pending direct drain keeps 
   assert.deepEqual(await inflight, { DaemonHealth: { ok: true } })
   assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-healthy"] })
 })
+
+test("CLI rotates a TURN-backed direct carrier make-before-break when lease renewal receives fresh ICE credentials", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-turn-rotate-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let directSeq = 0
+  let directCloses = 0
+  const reply = (socket: WebSocket, frame: { request_id: string }, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    const connId = ++directSeq
+    socket.on("close", () => { directCloses++ })
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: `c-${connId}` }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: `grant-${connId}`, challenge: `c-${connId}` })) }))
+      } else if (frame.kind === "client_request") {
+        reply(socket, frame, { Sessions: [`direct-conn-${connId}`] })
+      }
+    })
+  })
+  let connectSeq = 0
+  let freshIceExpiry = Date.now() + 600_000
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      connectSeq++
+      socket.send(JSON.stringify({
+        kind: "client_connected",
+        target: frame.target,
+        daemon_public_key: daemon.publicKeyBase64,
+        ice_servers: [{
+          urls: ["turn:127.0.0.1:3478?transport=udp"],
+          username: `u-${connectSeq}`,
+          credential: `c-${connectSeq}`,
+          expires_at_ms: freshIceExpiry,
+        }],
+      }))
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        reply(socket, frame, { LocalTerminalConnectIssued: {
+          endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: `grant-${directSeq + 1}`, kernel_id: "home-1",
+          endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+      } else if (body.local_terminal_renew) {
+        reply(socket, frame, { LocalTerminalLeaseRenewed: {
+          expires_at_ms: Date.now() + 30_000, next_sequence: body.local_terminal_renew.sequence + 1 } })
+      } else {
+        reply(socket, frame, { Sessions: ["via-relay"] })
+      }
+    }
+  }))
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, controlRequestRetryDeadlineMs: 0 })
+  t.after(async () => {
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-conn-1"] })
+  assert.equal(client.isLocalDirectTransport(), true)
+
+  const tld = (client as unknown as {
+    terminalLocalDirect: {
+      leases: Set<{ rtcSocket: unknown; turnExpiresAtMs: number | null; socket: WebSocket }>
+      latestIceServers: Array<{ username?: string; expires_at_ms?: number }>
+      renew(retrying: boolean): Promise<void>
+    }
+  }).terminalLocalDirect
+  const firstLease = [...tld.leases][0]!
+  const firstSocket = firstLease.socket
+  // Mark active lease as TURN-backed with credential nearing expiry (30s left < 60s rotation lead).
+  firstLease.rtcSocket = { measureRttMs: async () => 5 }
+  firstLease.turnExpiresAtMs = Date.now() + 30_000
+  freshIceExpiry = Date.now() + 600_000
+
+  // Trigger real renewal over a separate short-lived relay connection -> receives fresh ice_servers
+  // and rotates make-before-break onto a brand-new direct connection!
+  await tld.renew(false)
+  for (let i = 0; i < 40 && (client as unknown as { controlWebsocket: WebSocket }).controlWebsocket === firstSocket; i++) {
+    await sleep(25)
+  }
+
+  assert.notEqual((client as unknown as { controlWebsocket: WebSocket }).controlWebsocket, firstSocket,
+    "CLI must rotate onto a newly proven direct carrier before the detached TURN credential expires")
+  assert.equal(client.isLocalDirectTransport(), true)
+  assert.equal(directCloses, 1, "old direct socket must be closed after replacement is live")
+  assert.equal(tld.latestIceServers[0]?.expires_at_ms, freshIceExpiry, "renewal must refresh ICE servers")
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-conn-2"] })
+})

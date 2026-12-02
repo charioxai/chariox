@@ -452,11 +452,11 @@ export class LocalIpcClient {
         identity: this.relayIdentity,
         eligible: () => this.localDirectEligible(this.relayTarget!),
         remoteEligible: () => this.remoteDirectEligible(this.relayTarget!),
-        retryCarrier: (lane?: KernelSocketLane) => {
+        retryCarrier: (lane?: KernelSocketLane, allowDirectRotation = false) => {
           const lanes: KernelSocketLane[] = lane ? [lane] : ["control", "event"]
           for (const targetLane of lanes) {
             if (!this.terminalLocalDirect?.hasStaged(targetLane)) continue
-            this.retryCarrierUpgrade(targetLane)
+            this.retryCarrierUpgrade(targetLane, allowDirectRotation)
           }
         },
         onCooldownExpired: () => {
@@ -476,15 +476,29 @@ export class LocalIpcClient {
 
   protected localDirectEligible(_target: RelayTarget): boolean { return false }
 
-  private retryCarrierUpgrade(lane: KernelSocketLane = "control"): void {
+  private retryCarrierUpgrade(lane: KernelSocketLane = "control", allowDirectRotation = false): void {
     const socket = this.getWebSocket(lane)
-    if (!socket || this.terminalLocalDirect?.isLocal(socket)) return
+    if (!socket) return
+    const currentlyDirect = this.terminalLocalDirect?.isLocal(socket) === true
+    if (currentlyDirect && !allowDirectRotation) return
     if (!this.terminalLocalDirect?.hasStaged(lane)) return
     if (lane === "control" && this.pendingRequests.hasPending("control")) {
       const timer = setTimeout(() => {
-        if (this.terminalLocalDirect?.hasStaged("control")) this.retryCarrierUpgrade("control")
+        if (this.terminalLocalDirect?.hasStaged("control")) {
+          this.retryCarrierUpgrade("control", allowDirectRotation)
+        }
       }, 25)
       timer.unref()
+      return
+    }
+    if (currentlyDirect && allowDirectRotation) {
+      const expectedKey = this.getRelayDaemonPublicKey(lane)
+      const replacement = expectedKey ? this.terminalLocalDirect?.takeStaged(lane, expectedKey) : null
+      if (!replacement || !expectedKey) return
+      this.adoptReplacementRelaySocket(lane, socket, replacement, new RelayFrameReceiver(), expectedKey)
+      if (lane === "event" && this.activeKernelSubscription) {
+        this.scheduleReconnect()
+      }
       return
     }
     this.destroyWebSocket(lane, "upgrading to direct terminal carrier")
@@ -724,7 +738,9 @@ export class LocalIpcClient {
     })
     detachStandbyError?.()
     previousSocket.terminate()
-    this.startRelayAuthorizationRenewal()
+    if (!this.terminalLocalDirect?.isLocal(socket)) {
+      this.startRelayAuthorizationRenewal()
+    }
   }
 
   /** Remote id-addressed kernels (not alias-only) automatically upgrade to WebRTC direct in the background when faster than the relay. */

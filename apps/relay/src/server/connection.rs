@@ -831,12 +831,67 @@ pub(crate) async fn handle_connection_with_turn(
                                 }
                                 if let Some(peer) = guard.peers.get_mut(&peer_addr) {
                                     peer.realm_id = Some(identity.realm_id.clone());
-                                    peer.identity = Some(identity.into());
+                                    peer.identity = Some(identity.clone().into());
                                     peer.allowed_actions = allowed_actions;
                                     peer.allowed_targets = allowed_targets;
                                     peer.daemon_registration = Some(registration.clone());
                                 }
-                                guard.daemons.insert(current_daemon_key, registration);
+                                guard.daemons.insert(current_daemon_key.clone(), registration);
+                                drop(guard);
+                                if let Some(turn_service) = turn.as_ref() {
+                                    let ice_servers = turn_service.admit_session(
+                                        &identity.realm_id,
+                                        Some(&current_daemon_key.daemon_id),
+                                        peer_addr,
+                                        &identity.subject,
+                                        identity.account_id.clone(),
+                                        identity.token_id.clone(),
+                                        identity.expires_at_ms,
+                                        true,
+                                    );
+                                    if !ice_servers.is_empty() {
+                                        let _ = send_envelope(
+                                            &outgoing_tx,
+                                            &RelayEnvelope::DaemonIceServers { ice_servers },
+                                        );
+                                    }
+                                }
+                            } else if let (Some(turn_service), Some(identity)) =
+                                (turn.as_ref(), verified_identity.as_ref())
+                            {
+                                // Long-lived daemon tokens still hit the 10-minute TURN
+                                // credential cap; refresh before expiry on plain heartbeats
+                                // only while this socket is still the active daemon peer.
+                                let is_active_peer = registry
+                                    .read()
+                                    .await
+                                    .daemon_peers
+                                    .get(&current_daemon_key)
+                                    == Some(&peer_addr);
+                                if is_active_peer
+                                    && turn_service.needs_daemon_refresh(
+                                        peer_addr,
+                                        120_000,
+                                        identity.expires_at_ms,
+                                    )
+                                {
+                                    let ice_servers = turn_service.admit_session(
+                                        &identity.realm_id,
+                                        Some(&current_daemon_key.daemon_id),
+                                        peer_addr,
+                                        &identity.subject,
+                                        identity.account_id.clone(),
+                                        identity.token_id.clone(),
+                                        identity.expires_at_ms,
+                                        true,
+                                    );
+                                    if !ice_servers.is_empty() {
+                                        let _ = send_envelope(
+                                            &outgoing_tx,
+                                            &RelayEnvelope::DaemonIceServers { ice_servers },
+                                        );
+                                    }
+                                }
                             }
                         }
                         envelope @ (RelayEnvelope::ClientConnect { .. } | RelayEnvelope::ClientConnectDisplayResume { .. }) => {

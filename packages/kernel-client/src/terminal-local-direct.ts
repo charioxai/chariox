@@ -27,12 +27,14 @@ type AnyGrant = {
   paired_origin: string; expires_at_ms: number
 }
 type Lease = {
+  lane: "control" | "event"
   socket: WebSocket
   rtcSocket: TerminalRtcSocket | null
   grant: AnyGrant
   sequence: number
   key: string
   consecutiveSlowChecks: number
+  turnExpiresAtMs: number | null
 }
 type LeaseDiagnostic = { cause: "lease_response_refused" | "lease_transport_failed";
   retrying?: boolean; sequenceMatches?: boolean; expired?: boolean }
@@ -45,6 +47,18 @@ const demoteMarginMs = 15
 const severeDemoteRatio = 2
 const severeDemoteMarginMs = 50
 const speedDemotionCooldownMs = 15_000
+const turnRotationLeadMs = 60_000
+const turnDemoteLeadMs = 15_000
+
+function earliestTurnExpiryMs(servers: readonly RelayIceServer[]): number | null {
+  let earliest: number | null = null
+  for (const server of servers) {
+    if (!server.username || typeof server.expires_at_ms !== "number" || !Number.isFinite(server.expires_at_ms)) continue
+    if (!server.urls.some(u => u.startsWith("turn:") || u.startsWith("turns:"))) continue
+    earliest = earliest === null ? server.expires_at_ms : Math.min(earliest, server.expires_at_ms)
+  }
+  return earliest
+}
 
 export class TerminalLocalDirect {
   private readonly leases = new Set<Lease>()
@@ -66,7 +80,7 @@ export class TerminalLocalDirect {
     relayUrl: string; token(): string; target: RelayTarget; identity: RelayClientIdentity
     eligible(): boolean
     remoteEligible?(): boolean
-    retryCarrier(lane?: "control" | "event"): void
+    retryCarrier(lane?: "control" | "event", allowDirectRotation?: boolean): void
     onCooldownExpired?(): void
     onVoluntaryDemote?(socket: WebSocket): void
     onDiagnostic?(diagnostic: LeaseDiagnostic): void
@@ -109,16 +123,16 @@ export class TerminalLocalDirect {
    * in the background while the relay keeps carrying the lane untouched.
    * Calls `retryCarrier(lane)` ONLY once a replacement is actually staged and open.
    */
-  stageRemoteInBackground(lane: "control" | "event", expectedKey: string): void {
-    if (this.closed || Date.now() < this.cooldownUntil) return
+  stageRemoteInBackground(lane: "control" | "event", expectedKey: string, forceRotation = false): void {
+    if (this.closed || (!forceRotation && Date.now() < this.cooldownUntil)) return
     if (this.staged.has(lane) || this.stagingInFlight.has(lane)) return
     const wantLoopback = this.input.eligible()
     const wantRemote = !wantLoopback && this.input.remoteEligible?.() === true
     if (!wantLoopback && !wantRemote) return
     this.stagingInFlight.add(lane)
     const attempt = wantLoopback
-      ? this.openLoopbackWs(expectedKey)
-      : this.openRemoteRtc(expectedKey)
+      ? this.openLoopbackWs(expectedKey, lane)
+      : this.openRemoteRtc(expectedKey, lane)
     void attempt.then((socket) => {
       this.stagingInFlight.delete(lane)
       if (!socket) return
@@ -132,24 +146,24 @@ export class TerminalLocalDirect {
       socket.once("close", () => {
         if (this.staged.get(lane)?.socket === socket) this.staged.delete(lane)
       })
-      this.input.retryCarrier(lane)
+      this.input.retryCarrier(lane, forceRotation)
     }).catch(() => {
       this.stagingInFlight.delete(lane)
     })
   }
 
-  async open(expectedKey: string, lane = "control"): Promise<WebSocket | null> {
+  async open(expectedKey: string, lane: "control" | "event" = "control"): Promise<WebSocket | null> {
     if (this.closed) return null
     const staged = this.takeStaged(lane, expectedKey)
     if (staged) return staged
     if (Date.now() < this.cooldownUntil) return null
     if (this.input.eligible()) {
-      return this.openLoopbackWs(expectedKey)
+      return this.openLoopbackWs(expectedKey, lane)
     }
     return null
   }
 
-  private async openLoopbackWs(expectedKey: string): Promise<WebSocket | null> {
+  private async openLoopbackWs(expectedKey: string, lane: "control" | "event"): Promise<WebSocket | null> {
     const epoch = this.epoch
     try {
       const { bodies: [body] } = await this.authorize([{ local_terminal_connect: {} }], expectedKey)
@@ -160,16 +174,17 @@ export class TerminalLocalDirect {
       validatePairedOrigin(grant.paired_origin)
       const socket = await this.proveWs(grant, expectedKey)
       if (this.closed || this.epoch !== epoch || !this.input.eligible()) { socket.terminate(); return null }
-      this.registerLease(socket, null, grant, expectedKey)
+      this.registerLease(lane, socket, null, grant, expectedKey, null)
       return socket
     } catch { if (!this.closed) this.cooldown(); return null }
   }
 
-  private async openRemoteRtc(expectedKey: string): Promise<WebSocket | null> {
+  private async openRemoteRtc(expectedKey: string, lane: "control" | "event"): Promise<WebSocket | null> {
     const epoch = this.epoch
     let offer: TerminalRtcOffer | null = null
     try {
       const stunUrls = relayStunUrls(this.input.relayUrl)
+      const turnExpiresAtMs = earliestTurnExpiryMs(this.latestIceServers)
       offer = await createTerminalRtcOffer(stunUrls, 4_000, this.latestIceServers, this.input.relayUrl)
       if (!offer) return null
       this.pendingOffers.add(offer)
@@ -201,7 +216,7 @@ export class TerminalLocalDirect {
         this.cooldown(speedDemotionCooldownMs)
         return null
       }
-      this.registerLease(socket, rtcSocket, grant, expectedKey)
+      this.registerLease(lane, socket, rtcSocket, grant, expectedKey, turnExpiresAtMs)
       return socket
     } catch {
       if (offer) {
@@ -213,8 +228,15 @@ export class TerminalLocalDirect {
     }
   }
 
-  private registerLease(socket: WebSocket, rtcSocket: TerminalRtcSocket | null, grant: AnyGrant, expectedKey: string): void {
-    const lease: Lease = { socket, rtcSocket, grant, sequence: 1, key: expectedKey, consecutiveSlowChecks: 0 }
+  private registerLease(
+    lane: "control" | "event",
+    socket: WebSocket,
+    rtcSocket: TerminalRtcSocket | null,
+    grant: AnyGrant,
+    expectedKey: string,
+    turnExpiresAtMs: number | null,
+  ): void {
+    const lease: Lease = { lane, socket, rtcSocket, grant, sequence: 1, key: expectedKey, consecutiveSlowChecks: 0, turnExpiresAtMs }
     this.leases.add(lease)
     this.sockets.add(socket)
     socket.once("close", () => {
@@ -285,6 +307,24 @@ export class TerminalLocalDirect {
             expired: !reply?.expires_at_ms || reply.expires_at_ms <= Date.now() })
           lease.socket.terminate()
           continue
+        }
+        // Proactive make-before-break rotation for TURN-backed WebRTC leases
+        // before their detached TURN credential expires (using the fresh
+        // `ice_servers` just captured from `client_connected` above).
+        if (lease.rtcSocket && lease.turnExpiresAtMs !== null && lease.socket.readyState === WebSocket.OPEN) {
+          const remainingMs = lease.turnExpiresAtMs - Date.now()
+          if (remainingMs <= turnDemoteLeadMs) {
+            if (this.input.onVoluntaryDemote) {
+              this.input.onVoluntaryDemote(lease.socket)
+            } else {
+              lease.socket.terminate()
+            }
+            continue
+          }
+          if (remainingMs <= turnRotationLeadMs) {
+            this.stageRemoteInBackground(lease.lane, lease.key, true)
+            continue
+          }
         }
         // Mid-session speed re-check for remote WebRTC leases: measure a clean
         // relay probe and voluntarily demote make-before-break if direct is slower.
