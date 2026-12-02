@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCellCarrierRecord, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, resolveTrialPlan, selectPostLayoutResizeSample, validateResizeTransition } from './probe-cells.mjs';
+import { buildBenchmarkKernelEnv, buildCellCarrierRecord, buildChildEnv, captureSettledReference, clampPhysicalRoi, compareCell, CELL_SPECS, classifyCharioxCarrier, createCarrierObserver, directKernelStateDir, evaluateResizeSample, isMirrorPageSettled, parseSelkiesStreamResolution, resolveTrialPlan, selectPostLayoutResizeSample, validateResizeTransition } from './probe-cells.mjs';
 
 const tabClose = CELL_SPECS.find(c => c.id === 'C5c_tab_close');
 
@@ -878,4 +878,63 @@ print(json.dumps({'changes': changes, 'intervals': intervals}))
     'interrupted match from pixel-probe.py must be rejected at presentedAfterConfirmAt inside the gap',
   );
   assert.equal(selectPostLayoutResizeSample(changes, 1000, { confirmed: true, confirmedAt: 1120 }), 135);
+});
+
+test('direct benchmark kernel setup seeds per-kernel state dir and strips inherited relay env overrides', () => {
+  const kernelHome = '/tmp/bench-run/state/chariox-home';
+  const daemonId = 'kernel-direct-abcdef123456';
+  assert.equal(
+    directKernelStateDir(kernelHome, daemonId),
+    '/tmp/bench-run/state/chariox-home/kernels/kernel-direct-abcdef123456',
+    'direct cloud-relay.json resolves beside default_durable_state_path under kernels/<daemon-id>',
+  );
+
+  const parentEnv = {
+    PATH: '/usr/bin',
+    CHARIOX_RELAY_URL: 'wss://other-relay.example.com',
+    CHARIOX_RELAY_TOKEN: 'leaked-parent-token',
+    LD_LIBRARY_PATH: '/opt/lib',
+  };
+  const directEnv = buildBenchmarkKernelEnv(parentEnv, {
+    stateDir: '/tmp/bench-run/state',
+    kernelHome,
+    logsDir: '/tmp/bench-run/logs',
+    kernelPort: 39001,
+    mcpPort: 39002,
+    codexPort: 39003,
+    opencodePort: 39004,
+    useScopedDirect: true,
+    directDaemonId: daemonId,
+    relayPort: 39005,
+    relayToken: 'ignored-static-token',
+    runIndex: 1,
+    chromePath: '/usr/lib/chromium/chromium',
+    gpu: false,
+    openh264Path: '/usr/lib/libopenh264.so.8',
+  });
+  assert.equal('CHARIOX_RELAY_URL' in directEnv, false, 'direct arm deletes inherited CHARIOX_RELAY_URL');
+  assert.equal('CHARIOX_RELAY_TOKEN' in directEnv, false, 'direct arm deletes inherited CHARIOX_RELAY_TOKEN');
+  assert.equal(directEnv.CHARIOX_DAEMON_ID, daemonId);
+  assert.equal(directEnv.CHARIOX_HOME, kernelHome);
+
+  const relayEnv = buildBenchmarkKernelEnv(parentEnv, {
+    stateDir: '/tmp/bench-run/state',
+    kernelHome,
+    logsDir: '/tmp/bench-run/logs',
+    kernelPort: 39001,
+    mcpPort: 39002,
+    codexPort: 39003,
+    opencodePort: 39004,
+    useScopedDirect: false,
+    relayPort: 39005,
+    relayToken: 'static-bench-token',
+    runIndex: 1,
+  });
+  assert.equal(relayEnv.CHARIOX_RELAY_URL, 'ws://127.0.0.1:39005');
+  assert.equal(relayEnv.CHARIOX_RELAY_TOKEN, 'static-bench-token');
+
+  const cleaned = buildChildEnv({ A: '1', B: '2' }, { A: undefined, C: '3' });
+  assert.equal('A' in cleaned, false);
+  assert.equal(cleaned.B, '2');
+  assert.equal(cleaned.C, '3');
 });

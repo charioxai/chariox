@@ -12,8 +12,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OwnedDisplay } from './viewer-display.mjs';
 import {
+  buildBenchmarkKernelEnv,
+  buildChildEnv,
   CELL_SPECS,
   compareCell,
+  directKernelStateDir,
   generateLocalhostCert,
   percentile,
   renderGapTable,
@@ -177,9 +180,10 @@ async function runCharioxArm(runIndex, runDir) {
   const relayPublicWss = `wss://127.0.0.1:${tlsRelay.port}`;
 
   const children = [];
-  const spawnLogged = (bin, args, env, name) => {
+  const spawnLogged = (bin, args, env, name, { replaceEnv = false } = {}) => {
     const fd = openSync(path.join(logsDir, `${name}.log`), 'a');
-    const c = spawn(bin, args, { env: { ...process.env, ...env }, stdio: ['ignore', fd, fd] });
+    const childEnv = replaceEnv ? env : buildChildEnv(process.env, env);
+    const c = spawn(bin, args, { env: childEnv, stdio: ['ignore', fd, fd] });
     c.once('exit', () => { try { closeSync(fd); } catch {} });
     children.push(c);
     return c;
@@ -204,7 +208,7 @@ async function runCharioxArm(runIndex, runDir) {
     await mkdir(kernelHome, { recursive: true, mode: 0o700 });
     const directDaemonId = useScopedDirect ? `kernel-direct-${randomBytes(6).toString('hex')}` : null;
     if (useScopedDirect) {
-      const kernelStateDir = path.join(kernelHome, 'state');
+      const kernelStateDir = directKernelStateDir(kernelHome, directDaemonId);
       await mkdir(kernelStateDir, { recursive: true, mode: 0o700 });
       const kernelJwt = signScopedKernelToken({
         issuer: scopedIssuer,
@@ -232,31 +236,27 @@ async function runCharioxArm(runIndex, runDir) {
         relay_token: kernelJwt,
       }, null, 2), { mode: 0o600 });
     }
-    const kernelChild = spawnLogged(suite.kernelBin, [], {
-      ...(suite.preserveHome ? {} : { HOME: path.join(stateDir, 'home') }),
-      CHARIOX_HOME: kernelHome,
-      CHARIOX_LOG_DIR: logsDir,
-      CHARIOX_KERNEL_HOST: '127.0.0.1',
-      CHARIOX_KERNEL_PORT: String(kernelPort),
-      CHARIOX_MCP_PORT: String(mcpPort),
-      CHARIOX_CODEX_PORT: String(codexPort),
-      CHARIOX_OPENCODE_PORT: String(opencodePort),
-      ...(useScopedDirect ? {
-        CHARIOX_DAEMON_ID: directDaemonId,
-      } : {
-        CHARIOX_RELAY_URL: `ws://127.0.0.1:${relayPort}`,
-        CHARIOX_RELAY_TOKEN: relayToken,
-      }),
-      CHARIOX_DAEMON_ALIAS: `bench-r${runIndex}`,
-      CHARIOX_KERNEL_BROWSER_EXECUTABLE: suite.chromePath ?? '/usr/bin/google-chrome',
-      CHARIOX_KERNEL_BROWSER_HEADLESS: '0',
-      CHARIOX_KERNEL_BROWSER_DISPLAY: '1',
-      CHARIOX_KERNEL_BROWSER_MIRROR: '1',
-      CHARIOX_BROWSER_DISPLAY_SOFTWARE: gpu ? '0' : '1',
-      CHARIOX_BROWSER_DISPLAY_OPENH264: suite.openh264Path,
-      ...(suite.kernelBrowserScript ? { CHARIOX_KERNEL_BROWSER_SCRIPT: suite.kernelBrowserScript } : {}),
-      LD_LIBRARY_PATH: suite.ldLibraryPath ?? process.env.LD_LIBRARY_PATH ?? '',
-    }, 'kernel');
+    const kernelEnv = buildBenchmarkKernelEnv(process.env, {
+      preserveHome: Boolean(suite.preserveHome),
+      stateDir,
+      kernelHome,
+      logsDir,
+      kernelPort,
+      mcpPort,
+      codexPort,
+      opencodePort,
+      useScopedDirect,
+      directDaemonId,
+      relayPort,
+      relayToken,
+      runIndex,
+      chromePath: suite.chromePath ?? '/usr/bin/google-chrome',
+      gpu,
+      openh264Path: suite.openh264Path,
+      kernelBrowserScript: suite.kernelBrowserScript,
+      ldLibraryPath: suite.ldLibraryPath,
+    });
+    const kernelChild = spawnLogged(suite.kernelBin, [], kernelEnv, 'kernel', { replaceEnv: true });
 
     // Wait for kernel active registry file or daemon config
     let daemonId = null;
@@ -288,6 +288,27 @@ async function runCharioxArm(runIndex, runDir) {
       if (!daemonId) await new Promise(r => setTimeout(r, 250));
     }
     if (!daemonId) throw new Error('chariox-kernel did not register active kernel within 25s');
+
+    if (useScopedDirect) {
+      const regDeadline = Date.now() + 15000;
+      let registered = false;
+      const { readdir } = await import('node:fs/promises');
+      while (Date.now() < regDeadline && !registered) {
+        try {
+          const files = await readdir(logsDir);
+          for (const f of files) {
+            if (!f.endsWith('.ndjson')) continue;
+            const text = await readFile(path.join(logsDir, f), 'utf8');
+            if (text.includes('relay registration accepted') && text.includes('"cloud_profile_present":true')) {
+              registered = true;
+              break;
+            }
+          }
+        } catch {}
+        if (!registered) await new Promise(r => setTimeout(r, 150));
+      }
+      if (!registered) throw new Error('direct-arm chariox-kernel did not load cloud-relay.json and complete scoped relay registration within 15s');
+    }
 
     let machineId = 'local-dev-machine';
     try {
@@ -388,9 +409,10 @@ async function runSelkiesArm(runIndex, runDir, { resizeMode = false } = {}) {
 
   const display = new OwnedDisplay(stateDir, { width: sourceW, height: sourceH });
   const children = [];
-  const spawnLogged = (bin, args, env, name) => {
+  const spawnLogged = (bin, args, env, name, { replaceEnv = false } = {}) => {
     const fd = openSync(path.join(logsDir, `${name}.log`), 'a');
-    const c = spawn(bin, args, { env: { ...process.env, ...env }, stdio: ['ignore', fd, fd] });
+    const childEnv = replaceEnv ? env : buildChildEnv(process.env, env);
+    const c = spawn(bin, args, { env: childEnv, stdio: ['ignore', fd, fd] });
     c.once('exit', () => { try { closeSync(fd); } catch {} });
     children.push(c);
     return c;

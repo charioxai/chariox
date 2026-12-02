@@ -1163,3 +1163,68 @@ export async function startFixtureServer() {
     },
   };
 }
+
+/** Merge overrides onto a parent env, deleting any key explicitly set to undefined. */
+export function buildChildEnv(parentEnv, overrides = {}) {
+  const merged = { ...parentEnv };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete merged[key];
+    else merged[key] = value;
+  }
+  return merged;
+}
+
+/** Canonical per-kernel state directory where chariox-kernel resolves cloud-relay.json beside state.db. */
+export function directKernelStateDir(kernelHome, daemonId) {
+  return path.join(kernelHome, 'kernels', daemonId);
+}
+
+/** Build the child environment for the benchmark kernel, clearing inherited relay overrides on direct runs. */
+export function buildBenchmarkKernelEnv(parentEnv, {
+  preserveHome = false,
+  stateDir,
+  kernelHome,
+  logsDir,
+  kernelPort,
+  mcpPort,
+  codexPort,
+  opencodePort,
+  useScopedDirect = false,
+  directDaemonId = null,
+  relayPort,
+  relayToken,
+  runIndex,
+  chromePath = '/usr/bin/google-chrome',
+  gpu = false,
+  openh264Path,
+  kernelBrowserScript,
+  ldLibraryPath,
+}) {
+  return buildChildEnv(parentEnv, {
+    ...(preserveHome ? {} : { HOME: path.join(stateDir, 'home') }),
+    CHARIOX_HOME: kernelHome,
+    CHARIOX_LOG_DIR: logsDir,
+    CHARIOX_KERNEL_HOST: '127.0.0.1',
+    CHARIOX_KERNEL_PORT: String(kernelPort),
+    CHARIOX_MCP_PORT: String(mcpPort),
+    CHARIOX_CODEX_PORT: String(codexPort),
+    CHARIOX_OPENCODE_PORT: String(opencodePort),
+    ...(useScopedDirect ? {
+      CHARIOX_DAEMON_ID: directDaemonId,
+      CHARIOX_RELAY_URL: undefined,
+      CHARIOX_RELAY_TOKEN: undefined,
+    } : {
+      CHARIOX_RELAY_URL: `ws://127.0.0.1:${relayPort}`,
+      CHARIOX_RELAY_TOKEN: relayToken,
+    }),
+    CHARIOX_DAEMON_ALIAS: `bench-r${runIndex}`,
+    CHARIOX_KERNEL_BROWSER_EXECUTABLE: chromePath,
+    CHARIOX_KERNEL_BROWSER_HEADLESS: '0',
+    CHARIOX_KERNEL_BROWSER_DISPLAY: '1',
+    CHARIOX_KERNEL_BROWSER_MIRROR: '1',
+    CHARIOX_BROWSER_DISPLAY_SOFTWARE: gpu ? '0' : '1',
+    ...(openh264Path !== undefined ? { CHARIOX_BROWSER_DISPLAY_OPENH264: openh264Path } : {}),
+    ...(kernelBrowserScript ? { CHARIOX_KERNEL_BROWSER_SCRIPT: kernelBrowserScript } : {}),
+    LD_LIBRARY_PATH: ldLibraryPath ?? parentEnv.LD_LIBRARY_PATH ?? '',
+  });
+}
