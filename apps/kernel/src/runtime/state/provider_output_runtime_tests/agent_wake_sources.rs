@@ -2187,10 +2187,7 @@ async fn waitprior_adopts_two_retained_watches_and_keeps_one_receipt_each() {
     for wake in &retained {
         let earlier = f.task(&wake.task_id);
         assert!(earlier.wait.is_none() && earlier.obligations.is_empty());
-        assert_eq!(
-            earlier.reason,
-            format!("adopted by work {}", task.task_id)
-        );
+        assert_eq!(earlier.reason, format!("adopted by work {}", task.task_id));
         assert_eq!(
             f.store().agent_wake(&wake.id).unwrap().unwrap().task_id,
             task.task_id
