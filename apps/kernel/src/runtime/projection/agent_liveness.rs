@@ -407,10 +407,18 @@ pub(crate) fn annotate_worker_waits(
             .liveness
             .waiting_events
             .sort_by(|a, b| a.since_ms.cmp(&b.since_ms).then_with(|| a.id.cmp(&b.id)));
-        if activity.liveness.waiting_on.as_ref().is_none_or(|on| {
-            matches!(on.kind, AgentWaitKind::Provider | AgentWaitKind::Tool)
-                || wait.since_ms < on.since_ms
-        }) {
+        // A held or paused command stays the reason the person sees: the pane shows its resource
+        // only while it is `waiting_on`, and the worker is still listed in `waiting_events`.
+        if activity
+            .liveness
+            .waiting_on
+            .as_ref()
+            .is_none_or(|on| match on.kind {
+                AgentWaitKind::CommandHeld | AgentWaitKind::CommandPaused => false,
+                AgentWaitKind::Provider | AgentWaitKind::Tool => true,
+                _ => wait.since_ms < on.since_ms,
+            })
+        {
             activity.liveness.waiting_on = Some(AgentWaitingOn {
                 kind: AgentWaitKind::Source,
                 detail: label,
@@ -880,6 +888,48 @@ mod tests {
         assert_eq!(waiting.resource, Some(WaitReason::Memory));
         assert_eq!(waiting.detail, "cargo build");
         assert_eq!(waiting.since_ms, 5_000);
+    }
+
+    #[test]
+    fn a_held_or_paused_command_stays_the_reason_beside_an_older_worker_wait() {
+        let mut activity = BTreeMap::from([
+            ("a".to_string(), idle_activity()),
+            ("b".to_string(), idle_activity()),
+        ]);
+        let held = match paused_since(5_000) {
+            SessionProcessState::Paused(waiting) => SessionProcessState::Held(waiting),
+            other => other,
+        };
+        let processes = [row("a", paused_since(5_000)), row("b", held)];
+        annotate_waits(
+            &mut activity,
+            &processes,
+            &YieldedSources::default(),
+            &SourceLabels::default(),
+        );
+        let worker = |caller: &str| AwaitedWorker {
+            caller: caller.into(),
+            worker: format!("{caller}-w1"),
+            name: "w1".into(),
+            since_ms: 1_000,
+        };
+        annotate_worker_waits(&mut activity, &[worker("a"), worker("b")]);
+        for (agent, kind) in [
+            ("a", AgentWaitKind::CommandPaused),
+            ("b", AgentWaitKind::CommandHeld),
+        ] {
+            let liveness = &activity[agent].liveness;
+            let waiting = liveness.waiting_on.clone().unwrap();
+            assert_eq!(waiting.kind, kind, "{agent}");
+            assert_eq!(waiting.since_ms, 5_000, "{agent}");
+            assert!(
+                liveness
+                    .waiting_events
+                    .iter()
+                    .any(|event| event.label == "sub-agent w1"),
+                "{agent}: the worker is still listed"
+            );
+        }
     }
 
     fn task(agent: &str, id: &str, state: &str) -> AgentTaskExecution {
