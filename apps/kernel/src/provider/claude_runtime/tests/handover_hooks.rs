@@ -312,3 +312,49 @@ fn a_claude_turn_the_previous_release_hands_over_gets_its_context_after_the_swap
     let (_, own_turn, asked) = finish_the_turn_and_run_claudes_own_turn(&next);
     assert_claudes_own_turn_answered(&own_turn, asked);
 }
+
+#[test]
+fn a_claimed_claude_run_under_managed_isolation_mounts_the_hook_files_it_names() {
+    crate::test_support::isolated_env_test!();
+    let (_stub, request) = stub_claude();
+    let (run, _first_program_watch) = hand_over_a_running_turn(&request, |_, _| {}, |_| {});
+
+    // The next program confines what it starts: /tmp is masked, and only the directories the
+    // launch binds are reachable. A process the run starts in place of the handed-over one (after
+    // an abort, a stall or a model change) runs these arguments.
+    let provider_home = TestWorktree::new("claude-handover-managed-home");
+    let workspace = TestWorktree::new("claude-handover-managed-workspace");
+    std::env::set_var(crate::provider::MANAGED_PROVIDER_ISOLATION_ENV, "1");
+    std::env::set_var("CHARIOX_MANAGED_PROVIDER_HOME", provider_home.path());
+    let request = request
+        .with_working_directory(workspace.path().to_path_buf())
+        .with_workspace_live_sync_roots(vec![workspace.path().to_path_buf()]);
+    let next = claim_in_the_next_program(request, &run);
+    std::env::remove_var(crate::provider::MANAGED_PROVIDER_ISOLATION_ENV);
+
+    let args = next.pty_args();
+    let settings = &args[args
+        .iter()
+        .rposition(|arg| arg == "--settings")
+        .expect("the run names its settings")
+        + 1];
+    assert_eq!(
+        settings,
+        &run.pty_env()["CHARIOX_CLAUDE_SETTINGS_FILE"],
+        "the run reads the handed-over process's settings"
+    );
+    let hook_files = std::path::Path::new(settings)
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .display()
+        .to_string();
+    assert!(
+        args.windows(3)
+            .any(|bind| bind[0] == "--bind" && bind[1] == hook_files && bind[2] == hook_files),
+        "the directory of the settings and hook files the run names is not mounted: {args:?}"
+    );
+    let binding = initialize_claude_runtime(&next).unwrap();
+    binding.state.child.stop();
+}

@@ -943,8 +943,9 @@ impl RuntimeProviderRun {
 
     /// A handed-over Claude process keeps the files its launch laid out in `root` (its hooks
     /// write and read them, its settings name them): the run names those in place of the ones its
-    /// own launch laid out under the same names in another directory, in its environment and the
-    /// arguments that name the same files.
+    /// own launch laid out under the same names in another directory, in its environment and its
+    /// arguments, the confinement's mounts among them, so a process the run starts again in place
+    /// of the handed-over one reaches them too.
     #[cfg(unix)]
     pub(crate) fn adopt_handed_over_hook_files(&mut self, root: &Path) {
         let Some(planned) = self
@@ -955,18 +956,18 @@ impl RuntimeProviderRun {
         else {
             return;
         };
-        for value in self.pty_env.values_mut() {
-            let Some(handed_over) = rebased(value, &planned, root) else {
-                continue;
-            };
-            for argument in self
-                .pty_args
-                .iter_mut()
-                .filter(|arg| arg.as_str() == value.as_str())
+        // A confined launch mounts the directory by its resolved path.
+        let mut moves = vec![(planned.clone(), root.to_path_buf())];
+        if let (Ok(planned), Ok(root)) = (planned.canonicalize(), root.canonicalize()) {
+            moves.push((planned, root));
+        }
+        for value in self.pty_env.values_mut().chain(self.pty_args.iter_mut()) {
+            if let Some(handed_over) = moves
+                .iter()
+                .find_map(|(planned, root)| rebased(value, planned, root))
             {
-                argument.clone_from(&handed_over);
+                *value = handed_over;
             }
-            *value = handed_over;
         }
     }
 
