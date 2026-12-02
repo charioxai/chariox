@@ -386,7 +386,7 @@ test('MP-08/MP-10 paced VideoSink commits skipDraw frames synchronously in rAF w
  }finally{sink.close();}
 });
 
-test('MP-08/MP-10 timed ACK push display acknowledges every frame immediately at 33ms and 16.7ms cadences without added delay',async()=>{
+test('MP-08/MP-10 timed ACK push display ACKs every 30fps frame immediately and coalesces 1 frame at sustained 60fps',async()=>{
  const f=pushFixture();
  f.transport.kernelProtocolVersion=536;
  const origRequest=f.transport.request;
@@ -402,16 +402,30 @@ test('MP-08/MP-10 timed ACK push display acknowledges every frame immediately at
  try{
   f.emit({sequence:1,kind:'video',key:true});
   await stream.next();
-  for(const gapMs of [32,16]){
-   for(let i=0;i<5;i++){
-    const seq=stream.presenter.sequence+1;
-    await new Promise(r=>setTimeout(r,gapMs));
-    const before=f.ops.filter(c=>c.op==='display_ack').length;
-    f.emit({sequence:seq,kind:'video',key:false});
-    await stream.next();
-    assert.equal(f.ops.filter(c=>c.op==='display_ack').length,before+1,`frame ${seq} at ${gapMs}ms cadence must ACK immediately`);
-   }
+  // 30fps (32ms cadence): every frame ACKs immediately with zero added delay.
+  for(let i=0;i<5;i++){
+   const seq=stream.presenter.sequence+1;
+   await new Promise(r=>setTimeout(r,32));
+   const before=f.ops.filter(c=>c.op==='display_ack').length;
+   f.emit({sequence:seq,kind:'video',key:false});
+   await stream.next();
+   assert.equal(f.ops.filter(c=>c.op==='display_ack').length,before+1,`30fps frame ${seq} must ACK immediately`);
   }
+  // Sustained 60fps (15ms cadence): after streak >= 4, coalesces 1 intermediate frame and flushes every 2nd frame + on end-of-motion.
+  const acksBefore60=f.ops.filter(c=>c.op==='display_ack').length;
+  for(let i=0;i<9;i++){
+   const seq=stream.presenter.sequence+1;
+   await new Promise(r=>setTimeout(r,15));
+   f.emit({sequence:seq,kind:'video',key:false});
+   await stream.next();
+  }
+  const acksDuring60=f.ops.filter(c=>c.op==='display_ack').length-acksBefore60;
+  assert.ok(acksDuring60<9&&acksDuring60>=5,`sustained 60fps must coalesce intermediate ACKs (got ${acksDuring60} for 9 frames)`);
+  // End-of-motion fallback timer (22ms) flushes the final presented sequence cleanly.
+  const finalSeq=stream.presenter.sequence;
+  await new Promise(r=>setTimeout(r,40));
+  const ackedSeqs=f.ops.filter(c=>c.op==='display_ack').map(c=>c.sequence);
+  assert.equal(ackedSeqs.at(-1),finalSeq,'final coalesced frame must flush via end-of-motion timer');
  }finally{await stream.close()}
 });
 

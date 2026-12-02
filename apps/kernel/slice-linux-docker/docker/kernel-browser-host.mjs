@@ -173,9 +173,6 @@ export class KernelBrowserHost {
     this.windowLayout = null;
     // The windowLayout whose every step (all Tab layouts, stream geometry, window re-bind) completed.
     this.resizeSettled = null;
-    this.spareTarget = null;
-    this.spareTimer = null;
-    this.spareWarming = false;
     this.inputEpochs = new Map();this.inputChangedAt=new Map();
     this.scrolling = new Map();
     this.sampleLanes = new Map();
@@ -303,7 +300,6 @@ export class KernelBrowserHost {
     await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
     await Promise.all(this.displayTeardowns);
     await this.closeCompositors();
-    this.dropSpareTarget();
     this.foreground.reset();
     this.sampleLanes.clear();this.inputChangedAt.clear();this.scrolling.clear();
 
@@ -685,7 +681,6 @@ export class KernelBrowserHost {
     this.lockdownOff?.(); this.lockdownOff = null;
     this.stateSignal.notify();
     await this.closeCompositors();
-    this.dropSpareTarget();
     this.sampleLanes.clear();
 
     this.nativeAccessibility.clear();
@@ -784,7 +779,6 @@ export class KernelBrowserHost {
   async reconcile({readOnly=false}={}) {
     const browser = this.browser, generation = this.generation;
     const observation = ++this.observations;
-    await this.checkSpareActivation();
     const stateOptions = await nativeStateObservationOptions(this, readOnly);
     let state;
     // MP-08/MP-10/MP-11 (BROWSER-UX-14): the kernel's Tabs keep their window's native tab
@@ -906,300 +900,9 @@ export class KernelBrowserHost {
     }
     return { cachedNative, initialLayout };
   }
-  // Retire spare ownership without closing the target if the person selected or navigated it in Chrome's native strip
-  // (covering both an already-warmed spare and a spare still in session setup or warmup).
-  retireSpareIfTouched(nativeActive = null) {
-    let retired = false;
-    const activeNow = nativeActive ?? this.tabGroups?.cachedActive?.() ?? null;
-    const warm = this.spareWarmTarget;
-    if (warm) {
-      const browser = warm.browser;
-      const liveFrame = browser?.currentPageFrame?.(warm.targetId)?.frame ?? null;
-      const liveUrl = liveFrame?.url ?? null;
-      const liveLoader = liveFrame?.loaderId ?? null;
-      const selected = activeNow === warm.targetId || this.activeTarget === warm.targetId;
-      let navigated = false;
-      if (!warm.navigated) {
-        navigated = typeof liveUrl === "string" && liveUrl.length > 0 && liveUrl !== "about:blank";
-      } else if (warm.expectedLoaderId && liveLoader && liveLoader !== warm.expectedLoaderId) {
-        navigated = true;
-      } else if (typeof liveUrl === "string" && liveUrl.length > 0 && liveUrl !== "about:blank" && !warm.expectedLoaderId && liveUrl !== warm.warmupUrl) {
-        navigated = true;
-      }
-      if (selected || navigated) {
-        warm.off?.(); warm.off = null;
-        this.spareWarmTarget = null;
-        if (browser?.spareTargetId === warm.targetId) browser.spareTargetId = null;
-        retired = true;
-      }
-    }
-    const spare = this.spareTarget;
-    if (spare) {
-      const browser = spare.browser;
-      const liveUrl = browser?.currentPageFrame?.(spare.targetId)?.frame?.url ?? null;
-      const selected = activeNow === spare.targetId || this.activeTarget === spare.targetId;
-      const navigated = typeof liveUrl === "string" && liveUrl.length > 0 && liveUrl !== spare.url && liveUrl !== spare.committedUrl && !(spare.url === "about:blank" && liveUrl === "about:blank");
-      if (selected || navigated) {
-        spare.off?.(); spare.off = null;
-        this.spareTarget = null;
-        if (browser?.spareTargetId === spare.targetId) browser.spareTargetId = null;
-        retired = true;
-      }
-    }
-    return retired;
-  }
-  spareExpectedUrls(entry) {
-    const urls = new Set(["about:blank", ""]);
-    if (typeof entry?.url === "string" && entry.url) urls.add(entry.url);
-    if (typeof entry?.committedUrl === "string" && entry.committedUrl) urls.add(entry.committedUrl);
-    if (entry?.navigated && typeof entry?.warmupUrl === "string" && entry.warmupUrl) urls.add(entry.warmupUrl);
-    return [...urls];
-  }
-  // Fail closed whenever Chrome's tab-groups worker reloaded (before OR during the read) or activation history
-  // cannot be read. During fresh Target.createTarget warmup, retry transient 'unmapped' debugger inventory within
-  // the same worker epoch; concurrent reconcile() calls keep the warmup reservation while mappingPending is set.
-  async wasSpareActivated(targetId, expectedWorkerEpoch = undefined, { allowUnmappedRetry = false, ignoreUnmapped = false } = {}) {
-    if (!targetId) return false;
-    if (!this.tabGroups) return Boolean(this.chromium?.desktop || this.chromium?.policy === "managed");
-    if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
-    if (typeof this.tabGroups.wasActivated === "function") {
-      for (let attempt = 0; attempt < (allowUnmappedRetry ? 4 : 1); attempt++) {
-        try {
-          const result = await this.tabGroups.wasActivated(targetId);
-          if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
-          if (result === "unmapped") {
-            if (allowUnmappedRetry && attempt < 3) {
-              await new Promise(resolve => setTimeout(resolve, 30));
-              continue;
-            }
-            return ignoreUnmapped ? false : true;
-          }
-          return result !== false;
-        } catch {
-          return true;
-        }
-      }
-      return true;
-    }
-    if (typeof this.tabGroups.active === "function") {
-      try {
-        const active = await this.tabGroups.active();
-        if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
-        return active === targetId;
-      } catch {
-        return true;
-      }
-    }
-    return true;
-  }
-  async checkSpareActivation() {
-    this.retireSpareIfTouched();
-    for (const entry of [this.spareWarmTarget, this.spareTarget]) {
-      if (!entry) continue;
-      const ignoreUnmapped = entry === this.spareWarmTarget && entry.mappingPending === true;
-      if (await this.wasSpareActivated(entry.targetId, entry.workerEpoch, { ignoreUnmapped })) {
-        this.retireSpareIfTouched(entry.targetId);
-      }
-    }
-  }
-  async verifySpareUntouched(warmEntry, { allowUnmappedRetry = false } = {}) {
-    this.retireSpareIfTouched();
-    if (!warmEntry || warmEntry.touched || this.spareWarmTarget !== warmEntry || warmEntry.aborted) return false;
-    if (await this.wasSpareActivated(warmEntry.targetId, warmEntry.workerEpoch, { allowUnmappedRetry })) this.retireSpareIfTouched(warmEntry.targetId);
-    return Boolean(!warmEntry.touched && this.spareWarmTarget === warmEntry && !warmEntry.aborted && warmEntry.browser === this.browser && warmEntry.browser.spareTargetId === warmEntry.targetId);
-  }
-  async closeSpareIfUntouched(entry) {
-    if (!entry) return;
-    entry.closing = true;
-    try {
-      if (entry.touched) return;
-      // When Chrome exposes a native strip via tabGroups, serialize close with tab activation inside the browser-side
-      // extension worker rather than dispatching Target.closeTarget after an async host check.
-      if (this.tabGroups) {
-        if (entry.workerEpoch !== undefined && this.tabGroups.workerEpoch !== entry.workerEpoch) return;
-        if (typeof this.tabGroups.spareClose !== "function") return;
-        await this.tabGroups.spareClose(entry.targetId, this.spareExpectedUrls(entry)).catch(() => false);
-        return;
-      }
-      if (this.chromium?.desktop || this.chromium?.policy === "managed") return;
-      if (entry.browser?.closePageTarget && entry.connection?.isOpen?.() !== false) {
-        await entry.browser.closePageTarget(entry.connection, entry.targetId, {
-          shouldClose: async () => !entry.touched,
-        }).catch(() => {});
-      }
-    } finally {
-      entry.closing = false;
-      entry.off?.(); entry.off = null;
-    }
-  }
-  dropSpareTarget() {
-    clearTimeout(this.spareTimer);
-    this.spareTimer = null;
-    this.retireSpareIfTouched();
-    if (this.spareWarmTarget) {
-      this.spareWarmTarget.aborted = true;
-    }
-    const spare = this.spareTarget;
-    this.spareTarget = null;
-    if (spare) {
-      if (spare.browser?.spareTargetId === spare.targetId) spare.browser.spareTargetId = null;
-      void this.closeSpareIfUntouched(spare);
-    }
-  }
-  scheduleSpareTarget(delayMs = 150) {
-    if (this.spareTimer || this.spareTarget || this.spareWarming || this.restoring || this.tabs.size >= TAB_LIMIT) return;
-    if (!this.isBrowserLive() || this.chromium?.child?.exitCode !== null) return;
-    this.spareTimer = setTimeout(() => {
-      this.spareTimer = null;
-      void this.warmSpareTarget().catch(() => {});
-    }, delayMs);
-    this.spareTimer.unref?.();
-  }
-  async warmSpareTarget(url = this.spareHomeUrl || "about:blank") {
-    if (this.spareTarget || this.spareWarming || this.restoring || this.tabs.size >= TAB_LIMIT) return;
-    if (!this.isBrowserLive()) return;
-    // When running headed/managed Chrome with a native tab strip, require live tabGroups with browser-side spare claim/close.
-    if ((this.chromium?.desktop || this.chromium?.policy === "managed") && !this.tabGroups) return;
-    if (this.tabGroups && (typeof this.tabGroups.spareClaim !== "function" || typeof this.tabGroups.spareClose !== "function")) return;
-    const browser = this.browser;
-    this.spareWarming = true;
-    let targetId = null, connection = null, warmEntry = null;
-    const detachWarm = () => { if (warmEntry?.off && !warmEntry.closing) { warmEntry.off(); warmEntry.off = null; } };
-    try {
-      connection = await browser.ensureConnection();
-      if (browser !== this.browser || this.restoring || this.tabs.size >= TAB_LIMIT) return;
-      const workerEpoch = this.tabGroups ? this.tabGroups.workerEpoch : undefined;
-      const created = await connection.send("Target.createTarget", { url: "about:blank", background: true });
-      targetId = created?.targetId;
-      if (typeof targetId !== "string" || !targetId) return;
-      browser.spareTargetId = targetId;
-      warmEntry = { targetId, connection, browser, warmupUrl: url, url: "about:blank", committedUrl: "about:blank", navigated: false, expectedLoaderId: null, sessionId: null, aborted: false, touched: false, closing: false, mappingPending: true, workerEpoch, off: null };
-      this.spareWarmTarget = warmEntry;
-      // Watch target/frame navigation events through warmup, idle reserve, and queued close so user activity always retires ownership.
-      if (typeof connection.subscribe === "function") {
-        warmEntry.off = connection.subscribe(msg => {
-          const activeWarm = (this.spareWarmTarget === warmEntry || warmEntry.closing) ? warmEntry : null;
-          const activeSpare = (this.spareTarget?.targetId === targetId) ? this.spareTarget : (warmEntry.promoted?.closing ? warmEntry.promoted : null);
-          if (!activeWarm && !activeSpare) return;
-          if (msg?.method === "Target.targetInfoChanged" && msg.params?.targetInfo?.targetId === targetId) {
-            const infoUrl = msg.params.targetInfo.url;
-            if (activeWarm && !activeWarm.navigated && typeof infoUrl === "string" && infoUrl && infoUrl !== "about:blank") {
-              activeWarm.touched = true;
-              if (this.spareWarmTarget === activeWarm) this.spareWarmTarget = null;
-              if (browser.spareTargetId === targetId) browser.spareTargetId = null;
-              detachWarm();
-            } else if (activeSpare && typeof infoUrl === "string" && infoUrl && infoUrl !== activeSpare.url && infoUrl !== activeSpare.committedUrl) {
-              activeSpare.touched = true;
-              if (this.spareTarget === activeSpare) { activeSpare.off?.(); activeSpare.off = null; this.spareTarget = null; }
-              if (browser.spareTargetId === targetId) browser.spareTargetId = null;
-            }
-          } else if (msg?.method === "Page.frameNavigated" && !msg.params?.frame?.parentId) {
-            const sid = activeWarm?.sessionId ?? activeSpare?.sessionId;
-            if (!sid || msg.sessionId !== sid) return;
-            const frame = msg.params.frame;
-            if (activeWarm) {
-              const expected = activeWarm.expectedLoaderId;
-              const isUnexpected = !activeWarm.navigated
-                ? (typeof frame?.url === "string" && frame.url && frame.url !== "about:blank")
-                : (expected ? frame?.loaderId !== expected : (typeof frame?.url === "string" && frame.url !== activeWarm.warmupUrl));
-              if (isUnexpected) {
-                activeWarm.touched = true;
-                if (this.spareWarmTarget === activeWarm) this.spareWarmTarget = null;
-                if (browser.spareTargetId === targetId) browser.spareTargetId = null;
-                detachWarm();
-              }
-            } else if (activeSpare && typeof frame?.url === "string" && frame.url && frame.url !== activeSpare.url && frame.url !== activeSpare.committedUrl) {
-              activeSpare.touched = true;
-              if (this.spareTarget === activeSpare) { activeSpare.off?.(); activeSpare.off = null; this.spareTarget = null; }
-              if (browser.spareTargetId === targetId) browser.spareTargetId = null;
-            }
-          }
-        });
-      }
-      const mappedOk = await this.verifySpareUntouched(warmEntry, { allowUnmappedRetry: true });
-      warmEntry.mappingPending = false;
-      if (!mappedOk) return;
-      const { initialLayout } = this.computeInitialLayout(browser, targetId);
-      const layoutKey = initialLayout ? `${initialLayout.width}x${initialLayout.height}` : '';
-      const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: true, initialLayout, runObserverImmediately: url === "about:blank" });
-      warmEntry.sessionId = sessionId;
-      if (!await this.verifySpareUntouched(warmEntry)) return;
-      let spareUrl = "about:blank";
-      if (url !== "about:blank") {
-        warmEntry.navigated = true;
-        if (this.tabGroups) {
-          const started = await this.tabGroups.spareClaim(targetId, { expectedUrls: ["about:blank", ""], navigateUrl: url, activate: false }).catch(() => false);
-          if (started !== true || this.tabGroups.workerEpoch !== workerEpoch || !await this.verifySpareUntouched(warmEntry)) {
-            this.retireSpareIfTouched(targetId);
-            return;
-          }
-        } else {
-          const navReply = await connection.send("Page.navigate", { url }, sessionId).catch(() => null);
-          if (typeof navReply?.loaderId === "string" && navReply.loaderId) warmEntry.expectedLoaderId = navReply.loaderId;
-        }
-        const deadline = Date.now() + 2500;
-        while (Date.now() < deadline && await this.verifySpareUntouched(warmEntry) && !this.restoring && connection.isOpen?.() !== false) {
-          const live = browser.currentPageFrame?.(targetId);
-          if (live?.frame?.loaderId && typeof live.frame.url === "string" && live.frame.url.startsWith("http")) {
-            if (!warmEntry.expectedLoaderId || live.frame.loaderId === warmEntry.expectedLoaderId) {
-              const ready = await connection.send("Runtime.evaluate", { expression: "document.readyState === 'complete'", returnByValue: true }, sessionId).catch(() => null);
-              if (!await this.verifySpareUntouched(warmEntry)) return;
-              if (ready?.result?.value === true) { spareUrl = url; break; }
-            }
-          }
-          await new Promise(resolve => setTimeout(resolve, 40));
-        }
-        if (!await this.verifySpareUntouched(warmEntry)) return;
-        if (spareUrl === "about:blank") {
-          const live = browser.currentPageFrame?.(targetId);
-          if (live?.frame?.loaderId && (!warmEntry.expectedLoaderId || live.frame.loaderId === warmEntry.expectedLoaderId) && typeof live.frame.url === "string" && live.frame.url.startsWith("http")) spareUrl = url;
-        }
-      }
-      if (!await this.verifySpareUntouched(warmEntry)) return;
-      if (!browser.currentPageFrame?.(targetId) && browser.seedPageFrame) {
-        const tree = await connection.send("Page.getFrameTree", {}, sessionId).catch(() => null);
-        if (!await this.verifySpareUntouched(warmEntry)) return;
-        if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame);
-      }
-      if (!await this.verifySpareUntouched(warmEntry)) return;
-      const nowLayout = this.computeInitialLayout(browser, targetId).initialLayout;
-      const nowKey = nowLayout ? `${nowLayout.width}x${nowLayout.height}` : '';
-      if (this.restoring || this.tabs.size >= TAB_LIMIT || nowKey !== layoutKey || connection.isOpen?.() === false) {
-        if (await this.verifySpareUntouched(warmEntry)) {
-          this.spareWarmTarget = null;
-          if (browser.spareTargetId === targetId) browser.spareTargetId = null;
-          await this.closeSpareIfUntouched(warmEntry);
-        }
-        return;
-      }
-      const committedUrl = spareUrl === "about:blank" ? "about:blank" : (browser.currentPageFrame?.(targetId)?.frame?.url ?? spareUrl);
-      const off = warmEntry.off;
-      warmEntry.off = null;
-      this.spareWarmTarget = null;
-      const promoted = { targetId, sessionId, connection, browser, layoutKey, initialLayout, url: spareUrl, committedUrl, workerEpoch, touched: false, closing: false, off };
-      warmEntry.promoted = promoted;
-      this.spareTarget = promoted;
-      if (spareUrl !== "about:blank") {
-        const live = browser.currentPageFrame?.(targetId);
-        if (live?.frame?.loaderId) this.mirror?.v2?.prewarmOpen?.({ target_id: targetId, document_id: live.frame.loaderId });
-      }
-    } catch {
-      const stillUntouched = Boolean(targetId && warmEntry && await this.verifySpareUntouched(warmEntry));
-      if (this.spareWarmTarget === warmEntry) this.spareWarmTarget = null;
-      if (stillUntouched) {
-        if (browser?.spareTargetId === targetId) browser.spareTargetId = null;
-        await this.closeSpareIfUntouched(warmEntry);
-      } else {
-        detachWarm();
-      }
-    } finally {
-      if (this.spareWarmTarget === warmEntry) { detachWarm(); this.spareWarmTarget = null; }
-      this.spareWarming = false;
-    }
-  }
   async open(url, tabId = `host-tab-${randomUUID()}`, { signal, downloadSession, background = false } = {}) {
     // A background Tab leaves the shown Tab, and the native claim on it, as they are.
-    // Foreground open detaches any parked compositor asynchronously (tracked in displayTeardowns) so claiming a spare target returns immediately.
+    // Foreground open detaches any parked compositor asynchronously (tracked in displayTeardowns) so open() returns without stalling on teardown.
     if (!background) {
       void this.closeCompositors(undefined, { detachOnly: true });
       this.foreground.reset();
@@ -1219,12 +922,10 @@ export class KernelBrowserHost {
       this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
       const state = this.tabState();
       if (!background) this.mirror?.v2?.prewarmOpen?.(tab);
-      this.scheduleSpareTarget();
       void this.save().catch(() => {});
       return { ...state, tab_id: tabId };
     }
     const state = await this.reconcile();
-    this.scheduleSpareTarget();
     return { ...state, tab_id: tabId };
   }
   async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, webBotAuthProjectId } = {}) {
@@ -1236,58 +937,7 @@ export class KernelBrowserHost {
     assertNotCancelled(signal);
     const deferredRestore = typeof deferredWebBotAuthRestoreUrl === "string" ? navigationUrl(deferredWebBotAuthRestoreUrl) : null;
     const targetUrl = deferredRestore ? "about:blank" : navigationUrl(url);
-    const desired = this.computeInitialLayout(browser, null);
-    const desiredKey = desired.initialLayout ? `${desired.initialLayout.width}x${desired.initialLayout.height}` : '';
-    if (!background && targetUrl === "https://www.google.com/" && !deferredRestore && !this.restoring) {
-      this.spareHomeUrl = targetUrl;
-    }
-    const candidate = this.spareTarget;
-    let spare = null;
-    let spareClaimedInBrowser = false;
-    const spareCompatible = Boolean(
-      candidate
-      && !candidate.touched
-      && (candidate.url === targetUrl || candidate.url === "about:blank")
-      && candidate.browser === browser
-      && candidate.connection === connection
-      && candidate.layoutKey === desiredKey
-      && !this.restoring
-      && (!this.windowLayout || browser.viewportByTarget?.has?.(candidate.targetId))
-      && Boolean(browser.currentPageFrame?.(candidate.targetId))
-      && browser.webBotAuth?.byTab?.has?.(tabId) !== true
-    );
-    if (spareCompatible) {
-      if (this.tabGroups) {
-        const epochOk = candidate.workerEpoch === undefined || this.tabGroups.workerEpoch === candidate.workerEpoch;
-        const claimed = epochOk && typeof this.tabGroups.spareClaim === "function"
-          ? await this.tabGroups.spareClaim(candidate.targetId, {
-            expectedUrls: this.spareExpectedUrls(candidate),
-            navigateUrl: candidate.url !== targetUrl && targetUrl !== "about:blank" ? targetUrl : null,
-            activate: !background,
-          }).catch(() => false)
-          : false;
-        const epochStillOk = candidate.workerEpoch === undefined || this.tabGroups.workerEpoch === candidate.workerEpoch;
-        if (claimed === true && epochStillOk && !candidate.touched && this.spareTarget === candidate) {
-          spare = candidate;
-          spareClaimedInBrowser = true;
-          spare.off?.(); spare.off = null;
-          this.spareTarget = null;
-          if (browser.spareTargetId === spare.targetId) browser.spareTargetId = null;
-        } else if (this.spareTarget === candidate) {
-          this.retireSpareIfTouched(candidate.targetId);
-        }
-      } else if (!this.chromium?.desktop && this.chromium?.policy !== "managed") {
-        spare = candidate;
-        spare.off?.(); spare.off = null;
-        this.spareTarget = null;
-        if (browser.spareTargetId === spare.targetId) browser.spareTargetId = null;
-      } else {
-        this.retireSpareIfTouched(candidate.targetId);
-      }
-    } else if (candidate && this.spareTarget === candidate && (candidate.browser !== browser || candidate.connection !== connection || candidate.layoutKey !== desiredKey || (candidate.url !== targetUrl && candidate.url !== "about:blank"))) {
-      this.dropSpareTarget();
-    }
-    const targetId = spare ? spare.targetId : (await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) })).targetId;
+    const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
     this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "" });
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
@@ -1296,28 +946,27 @@ export class KernelBrowserHost {
     try {
       // The page session is configured (no scrollbar gutter, window layout, signed first request) before the first
       // document loads: a setting that arrives after the first layout leaves that document as it was.
-      const { cachedNative, initialLayout } = spare ? { cachedNative: null, initialLayout: spare.initialLayout } : this.computeInitialLayout(browser, targetId);
-      const nativeVp = !spare && !initialLayout && this.windowLayout && !this.restoring && this.chromium.desktop
+      const { cachedNative, initialLayout } = this.computeInitialLayout(browser, targetId);
+      const nativeVp = !initialLayout && this.windowLayout && !this.restoring && this.chromium.desktop
         ? (cachedNative ? Promise.resolve(cachedNative) : Promise.resolve(browser.nativeViewport?.(targetId)).catch(() => null))
         : null;
-      const sessionId = spare ? spare.sessionId : await browser.ensureTargetSession(connection, targetId, { seedFrame: !this.restoring, initialLayout, runObserverImmediately: targetUrl === "about:blank" });
-      if (spare && !spareClaimedInBrowser && !background) connection.send("Target.activateTarget", { targetId }).catch(() => {});
+      const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: !this.restoring, initialLayout, runObserverImmediately: targetUrl === "about:blank" });
       let layoutDone = null;
       if (initialLayout && browser.viewportByTarget?.has?.(targetId)) {
         const before = this.pageSize(tabId);
         this.layouts.set(tabId, { ...initialLayout, subscriptionId: 'resize' });
         this.noteLayout(tabId, before);
-      } else if (this.windowLayout && !this.restoring && !spareClaimedInBrowser) {
+      } else if (this.windowLayout && !this.restoring) {
         layoutDone = this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout, nativeVp).catch(() => {});
       }
-      const frameDone = !this.restoring && !spareClaimedInBrowser && !browser.currentPageFrame?.(targetId) && browser.seedPageFrame
+      const frameDone = !this.restoring && !browser.currentPageFrame?.(targetId) && browser.seedPageFrame
         ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})
         : null;
       if (layoutDone || frameDone) await Promise.all([layoutDone, frameDone]);
-      if (!spareClaimedInBrowser && browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
+      if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       // Open answers once the Tab exists, as it did when Chrome created the target at its URL: a slow or failing load
       // shows in the Tab's state, never as a failed open.
-      if (!spareClaimedInBrowser && targetUrl !== "about:blank" && spare?.url !== targetUrl) connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
+      if (targetUrl !== "about:blank") connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
     } catch (error) {
       this.tabs.delete(tabId);
       if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});

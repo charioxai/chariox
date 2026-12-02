@@ -178,11 +178,31 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           continue;
         }
         assertNotCancelled(signal);
+        const sameDocument = typeof entry.url === "string" && typeof currentUrl === "string"
+          && entry.url.split("#")[0] === currentUrl.split("#")[0];
+        const crossDocUrl = !sameDocument && typeof entry.url === "string" && entry.url ? entry.url : null;
+        // Cross-document history navigation commits asynchronously in the renderer (100+ ms on large pages like Wikipedia).
+        // Dispatch Page.navigateToHistoryEntry immediately and return history_url so the viewer reveals its warm BFCache
+        // frame on the first RTT; if a cached entryId is rejected as non-existent before any newer revision, retry once live.
+        if (crossDocUrl) {
+          const nav = dispatch(entry.id).catch(async error => {
+            const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
+            if (!invalidEntry || (revisions.get(tab.target_id) ?? 0) !== claimedRevision) return;
+            try {
+              assertNotCancelled(signal);
+              const refreshed = await readLive();
+              if (!refreshed?.entry || (revisions.get(tab.target_id) ?? 0) !== claimedRevision) return;
+              await admitInput();
+              if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) return;
+              assertNotCancelled(signal);
+              await dispatch(refreshed.entry.id);
+            } catch { /* navigation failure surfaces through page/reconcile state */ }
+          });
+          return { history_url: crossDocUrl, ack: nav };
+        }
         try {
           await dispatch(entry.id);
-          const sameDocument = typeof entry.url === "string" && typeof currentUrl === "string"
-            && entry.url.split("#")[0] === currentUrl.split("#")[0];
-          return sameDocument || typeof entry.url !== "string" || !entry.url ? undefined : { history_url: entry.url };
+          return undefined;
         } catch (error) {
           // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
           const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");

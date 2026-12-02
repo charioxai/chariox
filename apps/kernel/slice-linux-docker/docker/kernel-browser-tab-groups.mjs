@@ -17,7 +17,7 @@ const invalidateNativeState = payload => () => globalThis[${JSON.stringify(nativ
 // The payload only names the event kind (diagnostics); every kind but bounds retires the guards.
 // Only the person changes the shown Tab: the Tab each window shows is tracked so a page opened by a Tab nobody
 // is looking at never takes the view. Agent input also keeps popups behind a shown opener.
-const shown = new Map(), made = new Map(), agentOpeners = new Map(), activatedTabs = new Set();
+const shown = new Map(), made = new Map(), agentOpeners = new Map();
 // Chrome may report a page's new Tab as created inactive and activate it a moment later: a Tab activated right after its
 // creation by an opener that was not the shown Tab is put back behind it, like one created active.
 const keepActivated = (info, before) => {
@@ -27,7 +27,7 @@ const keepActivated = (info, before) => {
   tab.initial = false;
   if (Date.now() - tab.at < 1500 && tab.opener !== undefined && before !== undefined && before !== info.tabId && (tab.agent || tab.opener !== before)) chrome.tabs.update(before, { active: true }).catch(() => {});
 };
-for (const [kind, event] of [['activated', chrome.tabs.onActivated], ['removed', chrome.tabs.onRemoved], ['windowRemoved', chrome.windows.onRemoved]]) event?.addListener?.(info => { if (kind === 'activated' && info) { activatedTabs.add(info.tabId); const before = shown.get(info.windowId); shown.set(info.windowId, info.tabId); keepActivated(info, before); } else if (kind === 'removed' && info !== undefined) { activatedTabs.delete(typeof info === 'number' ? info : info.tabId); } invalidateNativeState(kind)(); });
+for (const [kind, event] of [['activated', chrome.tabs.onActivated], ['removed', chrome.tabs.onRemoved], ['windowRemoved', chrome.windows.onRemoved]]) event?.addListener?.(info => { if (kind === 'activated' && info) { const before = shown.get(info.windowId); shown.set(info.windowId, info.tabId); keepActivated(info, before); } invalidateNativeState(kind)(); });
 // Chrome also reports the zoom it applies to a newly committed page; only a changed factor can change the layout.
 chrome.tabs.onZoomChange?.addListener?.(info => invalidateNativeState(typeof info?.oldZoomFactor === 'number' && info.oldZoomFactor === info.newZoomFactor ? 'zoomsame' : 'zoom')());
 chrome.windows.onBoundsChanged?.addListener?.(invalidateNativeState(${JSON.stringify(nativeBoundsPayload)}));
@@ -119,7 +119,7 @@ const favicon = async target => {
   }
 };
 globalThis.charioxTabs = {
-  revision: 12,
+  revision: 10,
   favicon,
   // Physical Chrome input and show_tab announce the person's choice before dispatch.
   personSelection() { selectionEpoch++; for (const tab of made.values()) { tab.initial = false; tab.agent = false; } agentOpeners.clear(); },
@@ -140,43 +140,6 @@ globalThis.charioxTabs = {
     return {target_id: target, width: tab.width, height: tab.height};
   },
   async active() { return (await activeViewport())?.target_id ?? null; },
-  async wasActivated(target) {
-    const id = (await targetTabs()).get(target);
-    if (id === undefined) return 'unmapped';
-    if (activatedTabs.has(id)) return true;
-    const isActive = (await activeViewport())?.target_id === target;
-    return isActive || activatedTabs.has(id);
-  },
-  async spareClose(target, expectedUrls = []) {
-    const id = (await targetTabs()).get(target);
-    if (id === undefined) return 'unmapped';
-    if (activatedTabs.has(id)) return false;
-    const tab = await chrome.tabs.get(id).catch(() => null);
-    if (!tab || tab.active || activatedTabs.has(id)) return false;
-    const url = typeof tab.url === 'string' ? tab.url : '';
-    const pendingUrl = typeof tab.pendingUrl === 'string' ? tab.pendingUrl : '';
-    if (expectedUrls.length && (!expectedUrls.includes(url) || (pendingUrl && !expectedUrls.includes(pendingUrl)))) return false;
-    await chrome.tabs.remove(id);
-    return true;
-  },
-  async spareClaim(target, options = {}) {
-    const expectedUrls = Array.isArray(options?.expectedUrls) ? options.expectedUrls : [];
-    const navigateUrl = typeof options?.navigateUrl === 'string' && options.navigateUrl ? options.navigateUrl : null;
-    const activate = options?.activate === true;
-    const id = (await targetTabs()).get(target);
-    if (id === undefined) return 'unmapped';
-    if (activatedTabs.has(id)) return false;
-    const tab = await chrome.tabs.get(id).catch(() => null);
-    if (!tab || tab.active || activatedTabs.has(id)) return false;
-    const url = typeof tab.url === 'string' ? tab.url : '';
-    const pendingUrl = typeof tab.pendingUrl === 'string' ? tab.pendingUrl : '';
-    if (expectedUrls.length && (!expectedUrls.includes(url) || (pendingUrl && !expectedUrls.includes(pendingUrl)))) return false;
-    const patch = {};
-    if (navigateUrl && url !== navigateUrl) patch.url = navigateUrl;
-    if (activate) patch.active = true;
-    if (Object.keys(patch).length) await chrome.tabs.update(id, patch);
-    return true;
-  },
   async sync(groups) {
     const ids = await targetTabs(), grouped = new Set();
     for (const { target_ids, title, color } of groups) {
@@ -210,7 +173,7 @@ const colors = ["blue", "red", "yellow", "green", "pink", "purple", "cyan", "ora
 const colorOf = label => colors[[...label].reduce((sum, c) => (sum * 31 + c.codePointAt(0)) >>> 0, 7) % colors.length];
 
 export class ChromeTabGroups {
-  constructor(connection, onChange) { this.connection = connection; this.session = null; this.workerEpoch = 0; this.signature = "[]"; this.agentOpeners = new Map(); this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange); }
+  constructor(connection, onChange) { this.connection = connection; this.session = null; this.signature = "[]"; this.agentOpeners = new Map(); this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange); }
   async load(directory) {
     const { id } = await this.connection.send("Extensions.loadUnpacked", { path: directory });
     if (id !== TAB_GROUPS_EXTENSION_ID) throw new Error("MP-11: unexpected kernel tab-groups extension id");
@@ -243,10 +206,9 @@ export class ChromeTabGroups {
       for(let attempt=0;attempt<2;attempt++){
         const {sessionId}=await this.connection.send("Target.attachToTarget",{targetId:worker.targetId,flatten:true});
         await this.nativeState.attach(sessionId);
-        const {result}=await this.connection.send("Runtime.evaluate",{expression:"charioxTabs.revision === 12",returnByValue:true},sessionId);
+        const {result}=await this.connection.send("Runtime.evaluate",{expression:"charioxTabs.revision === 10",returnByValue:true},sessionId);
         if(result?.value===true){
           if(this.keepaliveTarget)await this.connection.send("Runtime.evaluate",{expression:`charioxTabs.keepalive(${JSON.stringify(this.keepaliveTarget)})`,awaitPromise:true},sessionId);
-          this.workerEpoch++;
           this.session=sessionId;return sessionId;
         }
         this.nativeState.detach();this.signature="[]";
@@ -284,9 +246,6 @@ export class ChromeTabGroups {
   }
   favicon(target){return this.evaluate(`charioxTabs.favicon(${JSON.stringify(target)})`);}
   keepalive(target){this.keepaliveTarget=target;return this.evaluate(`charioxTabs.keepalive(${JSON.stringify(target)})`);}
-  wasActivated(target){return this.evaluate(`charioxTabs.wasActivated(${JSON.stringify(target)})`);}
-  spareClose(target,expectedUrls=[]){return this.evaluate(`charioxTabs.spareClose(${JSON.stringify(target)},${JSON.stringify(expectedUrls)})`);}
-  spareClaim(target,options={}){return this.evaluate(`charioxTabs.spareClaim(${JSON.stringify(target)},${JSON.stringify(options)})`);}
   /** A target-specific read is geometry only, never active-Tab authority. */
   viewport(target){return this.evaluate(`charioxTabs.viewport(${JSON.stringify(target)})`,target===undefined?'viewport':undefined);}
   nativeStateSupported(){return this.nativeState.supported;}

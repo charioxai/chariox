@@ -32,7 +32,7 @@ test("MP-08 one native group per agent label; unchanged groups are not re-sent",
   await groups.load("/k/tab-groups-extension");
   assert.equal(await groups.sync([{ label: "Mara", target_ids: ["t2", "t1"] }]), true);
   assert.equal(await groups.sync([{ label: "Mara", target_ids: ["t1", "t2"] }]), false, "same groups, no evaluate");
-  const evaluated = sent.filter(call => call.method === "Runtime.evaluate"&&call.params.expression!=='chrome.runtime.reload()'&&call.params.expression!=='charioxTabs.revision === 12').map(call => call.params.expression);
+  const evaluated = sent.filter(call => call.method === "Runtime.evaluate"&&call.params.expression!=='chrome.runtime.reload()'&&call.params.expression!=='charioxTabs.revision === 10').map(call => call.params.expression);
   assert.equal(evaluated.length, 1);
   assert.match(evaluated[0], /^charioxTabs\.sync\(\[\{"target_ids":\["t1","t2"\],"title":"Mara","color":"[a-z]+"\}\]\)$/);
   await assert.rejects(new ChromeTabGroups({ send: async () => ({ id: "other" }) }).load("/k"), /unexpected kernel tab-groups extension id/);
@@ -46,7 +46,7 @@ test("MP-08/MP-11 a removed tab-groups extension is loaded again; until then it 
     if (method === "Target.getTargets") return { targetInfos: installed ? [{ type: "service_worker", targetId: "sw-"+worker, url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] : [] };
     if (method === "Target.attachToTarget") return { sessionId: "s" };
     if (method === "Extensions.uninstall") { uninstalls++; if (!installed) throw new Error("not installed"); installed = false; return {}; }
-    if (method === "Runtime.evaluate") {if(params.expression==='charioxTabs.revision === 12')return{result:{value:true}};if(params.expression==='chrome.runtime.reload()')worker++; if (!installed) throw new Error("No session with given id"); return { result: { value: "target-b" } }; }
+    if (method === "Runtime.evaluate") {if(params.expression==='charioxTabs.revision === 10')return{result:{value:true}};if(params.expression==='chrome.runtime.reload()')worker++; if (!installed) throw new Error("No session with given id"); return { result: { value: "target-b" } }; }
     return {};
   } };
   const groups = new ChromeTabGroups(connection);
@@ -153,22 +153,15 @@ test('restored groups use their tab window while a popup is focused',async()=>{
 });
 
 test('loading the component replaces a cached older worker',async()=>{
- let installed=true,rev=11,worker=0;
+ let installed=true,current='old-target',worker=0;
  const connection={send:async(method,params)=>{
   if(method==='Extensions.uninstall'){installed=false;return{}}
-  if(method==='Extensions.loadUnpacked'){if(!installed)rev=12;installed=true;return{id:TAB_GROUPS_EXTENSION_ID}}
+  if(method==='Extensions.loadUnpacked'){if(!installed)current='new-target';installed=true;return{id:TAB_GROUPS_EXTENSION_ID}}
   if(method==='Target.getTargets')return{targetInfos:[{type:'service_worker',targetId:'worker-'+worker,url:`chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js`}]};
   if(method==='Target.attachToTarget')return{sessionId:'session'};
-  if(method==='Runtime.evaluate'){
-   if(params.expression==='charioxTabs.revision === 12')return{result:{value:rev===12}};
-   if(params.expression==='chrome.runtime.reload()'){rev=12;worker++;return{result:{value:undefined}}}
-   if(params.expression.startsWith('charioxTabs.wasActivated('))return{result:{value:rev>=12?'unmapped':true}};
-   return{result:{value:rev>=12?'new-target':'old-target'}};
-  }return{};
+  if(method==='Runtime.evaluate'){if(params.expression==='charioxTabs.revision === 10')return{result:{value:current==='new-target'}};if(params.expression==='chrome.runtime.reload()'){current='new-target';worker++}return{result:{value:current}};}return{};
  }};
- const groups=new ChromeTabGroups(connection);await groups.load('/owned/component');
- assert.equal(await groups.active(),'new-target');
- assert.equal(await groups.wasActivated('fresh-target'),'unmapped','reloaded revision-12 worker returns unmapped instead of cached rev-11 true');
+ const groups=new ChromeTabGroups(connection);await groups.load('/owned/component');assert.equal(await groups.active(),'new-target');
 });
 
 // MP-08/MP-10: never restart a fresh worker during first viewer attachment.
@@ -440,7 +433,7 @@ test('openingInput skips extension evaluate for person input unless an agent rec
       if (method === 'Target.getTargets') return { targetInfos: [{ type: 'service_worker', targetId: 'w1', url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }] };
       if (method === 'Target.attachToTarget') return { sessionId: 's1' };
       if (method === 'Runtime.evaluate') {
-        if (params.expression === 'charioxTabs.revision === 12') return { result: { value: true } };
+        if (params.expression === 'charioxTabs.revision === 10') return { result: { value: true } };
         evals.push(params.expression);
         return { result: { value: undefined } };
       }
@@ -455,63 +448,4 @@ test('openingInput skips extension evaluate for person input unless an agent rec
   assert.deepEqual(evals, ['charioxTabs.openingInput("t1",true)', 'charioxTabs.openingInput("t1",false)']);
   await groups.openingInput('t1', false);
   assert.equal(evals.length, 2, 'subsequent person input after clearing agent opener skips extension evaluate');
-});
-
-test('wasActivated distinguishes unmapped fresh targets from mapped inactive and previously activated tabs', async () => {
-  const tabs = new Map([[1, { id: 1, windowId: 10 }], [2, { id: 2, windowId: 10 }]]);
-  const { listeners, worker } = await activation({ tabs, shown: [[10, 1]], windows: [{ id: 10, type: 'normal' }] });
-  assert.equal(await worker.charioxTabs.wasActivated('target-unmapped'), 'unmapped');
-  assert.equal(await worker.charioxTabs.wasActivated('target-2'), false);
-  listeners.activated({ tabId: 2, windowId: 10 });
-  listeners.activated({ tabId: 1, windowId: 10 });
-  assert.equal(await worker.charioxTabs.wasActivated('target-2'), true);
-});
-
-test('spareClose and spareClaim serialize ownership with activation and URL state inside the extension worker', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-spare-atomic-'));
-  try {
-    const source = await readFile(path.join(await writeTabGroupsExtension(root), 'sw.js'), 'utf8');
-    const removed = [], updated = [], listeners = {};
-    const tabs = new Map([
-      [1, { id: 1, windowId: 10, active: true, url: 'https://example.com/' }],
-      [2, { id: 2, windowId: 10, active: false, url: 'about:blank' }],
-      [3, { id: 3, windowId: 10, active: false, url: 'about:blank', pendingUrl: 'https://user-typed.example/' }],
-      [4, { id: 4, windowId: 10, active: false, url: 'about:blank' }],
-      [5, { id: 5, windowId: 10, active: false, url: 'about:blank' }],
-    ]);
-    const chrome = {
-      runtime: { getPlatformInfo() {} },
-      windows: { getAll: async () => [{ id: 10, type: 'normal' }] },
-      debugger: { getTargets: async () => [...tabs.keys()].map(id => ({ id: `target-${id}`, tabId: id })) },
-      tabs: {
-        onCreated: { addListener() {} },
-        onAttached: { addListener() {} },
-        onActivated: { addListener: fn => { listeners.activated = fn; } },
-        query: async () => [...tabs.values()].filter(t => t.active),
-        get: async id => tabs.get(id),
-        remove: async id => { removed.push(id); tabs.delete(id); },
-        update: async (id, patch) => { updated.push([id, patch]); Object.assign(tabs.get(id), patch); },
-      },
-    };
-    const worker = {};
-    new Function('chrome', 'setInterval', 'setTimeout', 'globalThis', source)(chrome, () => {}, queueMicrotask, worker);
-    assert.equal(worker.charioxTabs.revision, 12);
-    // Unmapped target refuses close/claim.
-    assert.equal(await worker.charioxTabs.spareClose('target-missing', ['about:blank']), 'unmapped');
-    assert.equal(await worker.charioxTabs.spareClaim('target-missing', { expectedUrls: ['about:blank'], activate: true }), 'unmapped');
-    // Pending user navigation refuses both claim and close.
-    assert.equal(await worker.charioxTabs.spareClaim('target-3', { expectedUrls: ['about:blank'], navigateUrl: 'https://www.google.com/', activate: true }), false);
-    assert.equal(await worker.charioxTabs.spareClose('target-3', ['about:blank']), false);
-    // Once activated (even after switching away), spareClose and spareClaim both refuse atomically.
-    listeners.activated({ tabId: 4, windowId: 10 });
-    listeners.activated({ tabId: 1, windowId: 10 });
-    assert.equal(await worker.charioxTabs.spareClaim('target-4', { expectedUrls: ['about:blank'], navigateUrl: 'https://www.google.com/', activate: true }), false);
-    assert.equal(await worker.charioxTabs.spareClose('target-4', ['about:blank']), false);
-    // Untouched background spare claims and updates atomically inside sw.js.
-    assert.equal(await worker.charioxTabs.spareClaim('target-2', { expectedUrls: ['about:blank'], navigateUrl: 'https://www.google.com/', activate: true }), true);
-    assert.deepEqual(updated, [[2, { url: 'https://www.google.com/', active: true }]]);
-    // Untouched background spare closes atomically inside sw.js.
-    assert.equal(await worker.charioxTabs.spareClose('target-5', ['about:blank']), true);
-    assert.deepEqual(removed, [5]);
-  } finally { await rm(root, { recursive: true, force: true }); }
 });

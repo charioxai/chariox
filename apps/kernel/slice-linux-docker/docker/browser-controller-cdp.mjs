@@ -217,17 +217,15 @@ export class BrowserCdpClient {
     const connection = await this.ensureConnection();
     try {
       const { targetInfos = [] } = await connection.send("Target.getTargets");
-      const spareId = this.spareTargetId;
-      const allPages = targetInfos.filter(
+      const pages = targetInfos.filter(
         (target) => target?.type === "page" && typeof target.targetId === "string",
       );
-      const pages = spareId ? allPages.filter((target) => target.targetId !== spareId) : allPages;
       const writerTargets = targetInfos.filter(
         (target) => PERSISTENT_COOKIE_WRITER_TARGET_TYPES.has(target?.type)
           && typeof target.targetId === "string",
       );
       const persistentTargetIds = new Set(
-        [...allPages, ...writerTargets].map((target) => target.targetId),
+        [...pages, ...writerTargets].map((target) => target.targetId),
       );
       for (const targetId of this.sessionsByTarget.keys()) {
         if (!persistentTargetIds.has(targetId)) await this.forgetTarget(targetId);
@@ -1052,7 +1050,7 @@ export class BrowserCdpClient {
     this.webBotAuthTargets.delete(tabId);
   }
 
-  async closePageTarget(connection, targetId, { signal, shouldClose } = {}) {
+  async closePageTarget(connection, targetId, { signal } = {}) {
     const previous = this.pageCloseQueue;
     let release;
     this.pageCloseQueue = new Promise((resolve) => { release = resolve; });
@@ -1066,10 +1064,6 @@ export class BrowserCdpClient {
         // Headed Chromium exits with its last window. Create the replacement
         // before closing; if creation fails, leave the original page open.
         await connection.send("Target.createTarget", { url: "about:blank" });
-      }
-      assertNotCancelled(signal);
-      if (typeof shouldClose === "function" && !(await shouldClose())) {
-        return { aborted: true };
       }
       assertNotCancelled(signal);
       return await connection.send("Target.closeTarget", { targetId });
