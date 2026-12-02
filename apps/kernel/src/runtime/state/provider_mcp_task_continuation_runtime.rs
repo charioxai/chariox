@@ -90,9 +90,62 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Restart recovery retired the loader prompt of a task bound to its continuation, and the
-    /// agent's queue moved up. The continuation the first scan could not queue behind that prompt
-    /// goes on now.
+    /// The task whose continuation retires this loader prompt, still active after a restart: the
+    /// task was bound to the continuation, which proves the loader turn ended, or a retirement
+    /// already admitted the continuation. An owner's cancellation of a turn that was only bound
+    /// stays a cancellation.
+    pub(super) fn catalog_task_retiring_its_loader(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Option<crate::durable_state::agent_lifecycle::AgentTaskExecution> {
+        let tasks = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))
+            .ok()?;
+        tasks
+            .into_iter()
+            .find(|task| match OwedCatalogContinuation::of(task) {
+                Some(OwedCatalogContinuation::Admitted(source)) => source == prompt.id(),
+                Some(OwedCatalogContinuation::Bound(source)) => {
+                    source == prompt.id()
+                        && prompt.status() != crate::session::PromptStatus::Cancelling
+                }
+                None => false,
+            })
+    }
+
+    /// Retires the loader prompt of `task` after a restart, without resuming it on the provider,
+    /// and lets the continuation go on. The task takes the continuation as its turn first: from
+    /// that write on, a stop anywhere in the retirement is still known as this retirement by the
+    /// next recovery, and never as an owner's cancellation of the loader prompt.
+    pub(super) async fn retire_catalog_loader_after_restart(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &crate::session::PromptQueueItem,
+        task: &crate::durable_state::agent_lifecycle::AgentTaskExecution,
+    ) -> Result<(), DaemonError> {
+        if let Some(OwedCatalogContinuation::Bound(source)) = OwedCatalogContinuation::of(task) {
+            self.owned.durable_state_store.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::BeginContinuation {
+                    task: task.task_id.clone(),
+                    room: room.into(),
+                    agent: agent.into(),
+                    prompt: format!("task-catalog:{source}"),
+                    run: None,
+                    now: crate::session::unix_epoch_ms(),
+                },
+            )?;
+        }
+        self.end_handed_off_local_prompt_after_restart(room, agent, prompt)
+            .await
+    }
+
+    /// Restart recovery retired the loader prompt of a task bound to its continuation. The
+    /// continuation, which waited for that prompt to leave, goes on now.
     pub(super) async fn continue_catalog_task_of_retired_loader(
         &self,
         room: &str,
@@ -147,6 +200,13 @@ impl KernelRuntimeState {
         let source = owed.source_prompt();
         let continuation_id = format!("task-catalog:{source}");
         let session = self.owned.session_store.get_session(&task.room_id)?;
+        // The loader prompt is still active: this recovery retires it first, then continues.
+        if session
+            .active_prompt_for_agent(&task.agent_id)
+            .is_some_and(|prompt| prompt.id() == source)
+        {
+            return Ok(());
+        }
         // Already a prompt of the Room: restart recovery carries it like any other.
         if session
             .active_prompt_for_agent(&task.agent_id)

@@ -383,10 +383,9 @@ impl KernelRuntimeState {
 
     /// MP-08/MP-09/MP-10 G13: no provider turn is owed for this prompt, because its turn yielded
     /// or its task settled before the kernel stopped, or because the task went on under a
-    /// continuation prompt (the ledger names that one now, or binds it after a tool load). The
-    /// ledger refuses to redispatch the prompt, and retrying that for the whole recovery window
-    /// held the task's fired wakes for minutes and then ended it with a failure card for a turn
-    /// that had gone on.
+    /// continuation prompt (the ledger names that one now). The ledger refuses to redispatch the
+    /// prompt, and retrying that for the whole recovery window held the task's fired wakes for
+    /// minutes and then ended it with a failure card for a turn that had gone on.
     fn local_prompt_task_handed_off(
         &self,
         room: &str,
@@ -414,22 +413,14 @@ impl KernelRuntimeState {
                         || continued_task == Some(task.task_id.as_str()))
                         && task.prompt_id != prompt_id
                         && task.pending_prompt_id.as_deref() != Some(prompt_id);
-                    // Settlement binds the task to the continuation of a tool-loader turn only
-                    // after that turn ended; the restart caught its prompt before completion.
-                    let catalog_bound = task.prompt_id == prompt_id
-                        && task.wait.is_none()
-                        && task.state
-                            == crate::durable_state::agent_lifecycle::ExecutionState::Working
-                        && task.pending_prompt_id.as_deref()
-                            == Some(format!("task-catalog:{prompt_id}").as_str());
-                    settled || continued || catalog_bound
+                    settled || continued
                 })
             })
     }
 
     /// Ends the prompt without touching its task, which keeps its wait or outcome, and delivers
     /// what the task's inbox already holds.
-    async fn end_handed_off_local_prompt_after_restart(
+    pub(super) async fn end_handed_off_local_prompt_after_restart(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -473,7 +464,7 @@ impl KernelRuntimeState {
             Box::pin(self.advance_project_queued_prompt_after_settlement(session_id, agent_id))
                 .await;
         }
-        // A full queue behind the loader prompt refused its continuation before; it has room now.
+        // A retired loader prompt's continuation goes on behind it.
         Box::pin(self.continue_catalog_task_of_retired_loader(session_id, agent_id, prompt.id()))
             .await;
         Box::pin(self.deliver_agent_inbox(session_id, agent_id)).await
@@ -888,6 +879,28 @@ impl KernelRuntimeState {
                         agent_id.to_string(),
                         prompt.id().to_string(),
                     ));
+                    continue;
+                }
+                // Checked before an owner's cancellation: the retirement itself writes the
+                // prompt `Cancelling`, and a stop right after that must still finish it.
+                if let Some(task) =
+                    self.catalog_task_retiring_its_loader(session.id(), agent_id, &prompt)
+                {
+                    match self
+                        .retire_catalog_loader_after_restart(session.id(), agent_id, &prompt, &task)
+                        .await
+                    {
+                        Ok(()) => summary.handed_off_local_prompts_ended += 1,
+                        Err(error) => {
+                            summary.failed_reconciliations += 1;
+                            log_restart_recovery_failure(
+                                session.id(),
+                                agent_id,
+                                prompt.id(),
+                                &error,
+                            );
+                        }
+                    }
                     continue;
                 }
                 if prompt.status() == crate::session::PromptStatus::Cancelling {

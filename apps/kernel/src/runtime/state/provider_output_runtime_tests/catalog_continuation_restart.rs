@@ -20,6 +20,12 @@ enum StoppedAt {
     /// A recovery admitted the continuation to the task (`BeginContinuation`) and stopped
     /// before the Room recorded the continuation prompt.
     ContinuationAdmitted,
+    /// Restart recovery retiring the bound loader prompt admitted the continuation to the task
+    /// and stopped before it marked the loader prompt.
+    RetirementAdmitted,
+    /// As `RetirementAdmitted`, and the loader prompt was written `Cancelling`; the kernel
+    /// stopped before it removed the prompt.
+    RetirementCancelling,
 }
 
 /// The agent loads the kernel browser through its runtime tool in a running turn, which ends
@@ -173,7 +179,12 @@ async fn stop_after_the_loader_call(
                 .await
                 .unwrap();
         }
-        if stopped_at == StoppedAt::ContinuationAdmitted {
+        if matches!(
+            stopped_at,
+            StoppedAt::ContinuationAdmitted
+                | StoppedAt::RetirementAdmitted
+                | StoppedAt::RetirementCancelling
+        ) {
             runtime
                 .owned
                 .durable_state_store
@@ -196,6 +207,23 @@ async fn stop_after_the_loader_call(
                 .unwrap();
             assert_eq!(admitted.prompt_id, continuation, "{admitted:?}");
             assert_eq!(admitted.pending_prompt_id, None, "{admitted:?}");
+        }
+        if stopped_at == StoppedAt::RetirementCancelling {
+            // The first write of a cancellation: the prompt is marked `Cancelling`, durably.
+            let session = runtime.owned.session_store.get_session(session_id).unwrap();
+            runtime
+                .owned
+                .prompt_state_owner
+                .begin_cancelling_prompt_if_matches(&session, agent_id, Some(prompt.id()))
+                .expect("the loader prompt is still active");
+            let (active, queued) = runtime
+                .owned
+                .prompt_state_owner
+                .state_parts(&session, agent_id);
+            runtime
+                .owned
+                .mirror_prompt_owner_agent_state(session_id, agent_id, active, queued)
+                .unwrap();
         }
     }
     runtime
@@ -908,6 +936,64 @@ async fn row664_a_full_queue_behind_a_starting_provider_still_gets_the_continuat
     assert_eq!(summary.handed_off_local_prompts_ended, 1, "{summary:?}");
     runtime.finish_provider_launch(&started, None).await;
     await_the_continuation_in_the_room(&runtime, &turn).await;
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// Review 1882 r3 P1 (:450): recovery retiring the bound loader prompt admitted the continuation,
+/// wrote the loader prompt `Cancelling`, and the kernel stopped before removing it, with the
+/// person's queue full. The next recovery finishes that retirement: the loader prompt is not
+/// taken for an owner's cancellation, and the continuation goes on.
+#[tokio::test]
+async fn row664_a_second_restart_inside_the_loader_retirement_still_continues() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_with_a_queue_before_a_restart(
+        "row664-retiring",
+        &config,
+        StoppedAt::RetirementCancelling,
+        crate::runtime::prompt_state::PROMPT_QUEUE_LIMIT,
+    )
+    .await;
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    let summary = runtime.recover_durable_runtime_after_restart().await;
+    assert_eq!(summary.handed_off_local_prompts_ended, 1, "{summary:?}");
+    assert_eq!(
+        summary.cancelled_local_prompts_finalized, 0,
+        "the retiring loader prompt is not an owner's cancellation: {summary:?}"
+    );
+    runtime.finish_provider_launch(&started, None).await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    assert_the_task_goes_on_under_the_continuation(&runtime, &turn);
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// The retirement admitted the continuation to the task and the kernel stopped before it marked
+/// the loader prompt. Recovery retires the prompt without resuming it, and the continuation runs.
+#[tokio::test]
+async fn row664_a_restart_after_the_retirement_admitted_the_continuation_still_continues() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_before_a_restart(
+        "row664-retirement-admitted",
+        &config,
+        StoppedAt::RetirementAdmitted,
+    )
+    .await;
+    let (router, _token) = restarted_kernel(&config, &turn).await;
+    let runtime = router.runtime_state();
+    let (_, summary) = recover_and_await_the_continuation(&runtime, &turn).await;
+    assert_eq!(summary.handed_off_local_prompts_ended, 1, "{summary:?}");
+    assert_eq!(
+        summary.accepted_local_redispatched
+            + summary.uncertain_original_redispatched
+            + summary.provider_continuations_dispatched
+            + summary.cancelled_local_prompts_finalized,
+        0,
+        "the ended loader turn is neither resumed nor cancelled: {summary:?}"
+    );
     runtime.shutdown_cleanup().await.unwrap();
 }
 
