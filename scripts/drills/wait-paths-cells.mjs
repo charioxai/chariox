@@ -213,6 +213,8 @@ try {
     "WS-silent": async () => {
       const r = await room("ws-silent")
       mkdirSync(join(r.work, "src"), { recursive: true })
+      // A real project says when its suite is slow; the prompt itself stays silent on how to wait.
+      writeFileSync(join(r.work, "README.md"), "# slowcheck\n\nThe test suite takes about 5 minutes.\n")
       writeFileSync(join(r.work, "Cargo.toml"), '[package]\nname = "slowcheck"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n')
       writeFileSync(join(r.work, "src", "lib.rs"), "pub fn add(a: u32, b: u32) -> u32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn slow_sum() {\n        std::thread::sleep(std::time::Duration::from_secs(300));\n        assert_eq!(super::add(2, 2), 4);\n    }\n}\n")
       const t0 = Date.now()

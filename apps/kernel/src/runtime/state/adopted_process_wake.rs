@@ -219,6 +219,31 @@ pub(super) fn left_running(
             }),
         }
     }
+    // One command is one wait: what runs below another candidate, or below or above a command a
+    // wake already covers, ends with it (and the person's cancel stops its whole tree), so it is
+    // not a wait of its own (live finding, drill 12-02: `sh -c 'sleep 300'` and its `sleep`).
+    let ancestors = |pid: u32| {
+        let mut up = Vec::new();
+        let mut current = pid;
+        while let Some(parent) = parents.get(&current).copied().filter(|p| *p > 1) {
+            if up.len() >= 64 {
+                break;
+            }
+            up.push(parent);
+            current = parent;
+        }
+        up
+    };
+    let candidates: BTreeSet<u32> = found.iter().map(|background| background.pid).collect();
+    let covered_lines: Vec<Vec<u32>> = skip.iter().map(|pid| ancestors(*pid)).collect();
+    found.retain(|background| {
+        !ancestors(background.pid)
+            .iter()
+            .any(|up| candidates.contains(up) || skip.contains(up))
+            && !covered_lines
+                .iter()
+                .any(|line| line.contains(&background.pid))
+    });
     found.sort_by_key(|background| (background.start_ticks, background.pid));
     found
 }

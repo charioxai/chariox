@@ -293,6 +293,75 @@ async fn path_4_a_command_below_the_providers_shell_is_adopted_and_its_servers_a
             .any(|background| background.pid == provider_pid),
         "the provider process itself is never adopted"
     );
-    let _ = provider.kill();
+    // The stand-in's command shell and server outlive it: end the whole tree, by identity.
+    let start = crate::runtime::state::adopted_process_wake::identity::stat(provider_pid)
+        .unwrap()
+        .start_ticks;
+    crate::runtime::state::adopted_process_wake::identity::signal_tree(
+        provider_pid,
+        start,
+        libc::SIGKILL,
+    );
     let _ = provider.wait();
+}
+
+/// Live finding (drill 12-02, WC-2 and WC-4): `nohup sh -c 'sleep 300' &` left `sh` and its
+/// `sleep` behind, and the net made each a wait; the person's cancel stopped both, and the
+/// child's own "end" then started a turn. A left-behind tree is one wait, and nothing below a
+/// command a wake covers is a wait of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_4_a_left_behind_tree_is_one_wait_and_a_covered_commands_children_are_none() {
+    let team = team_with("row868-net-tree", None, false).await;
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("nohup sh -c 'sleep 60; :' >/dev/null 2>&1 & echo $!")
+        .env("CHARIOX_PROVIDER_RUN_ID", &team.child_run)
+        .envs(
+            crate::provider::process_owner::current_marker()
+                .map(|owner| (crate::provider::process_owner::OWNER_ENV, owner)),
+        )
+        .output()
+        .expect("sh starts");
+    let top: u32 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("the shell prints the command's pid");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let owner = crate::provider::process_owner::current_marker();
+    let found = adopted::left_running(
+        &team.child_run,
+        owner.as_deref(),
+        "claude",
+        &Default::default(),
+        &Default::default(),
+    );
+    // Run ids repeat across fixtures of one test process: only this tree counts.
+    let identity = |pid: u32| crate::runtime::state::adopted_process_wake::identity::stat(pid);
+    let ours: Vec<u32> = found
+        .iter()
+        .map(|background| background.pid)
+        .filter(|pid| *pid == top || identity(*pid).is_some_and(|stat| stat.parent == top))
+        .collect();
+    assert_eq!(
+        ours,
+        vec![top],
+        "path 4: the tree is one wait, its top: {found:?}"
+    );
+    let covered = adopted::left_running(
+        &team.child_run,
+        owner.as_deref(),
+        "claude",
+        &Default::default(),
+        &std::collections::BTreeSet::from([top]),
+    );
+    assert!(
+        !covered.iter().any(|background| background.pid == top
+            || identity(background.pid).is_some_and(|stat| stat.parent == top)),
+        "path 4: nothing below a covered command is adopted: {covered:?}"
+    );
+    let start = crate::runtime::state::adopted_process_wake::identity::stat(top)
+        .unwrap()
+        .start_ticks;
+    crate::runtime::state::adopted_process_wake::identity::signal_tree(top, start, libc::SIGKILL);
 }

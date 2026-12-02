@@ -1710,13 +1710,13 @@ mod tests {
                 .unwrap()
                 .hidden_base;
             assert_eq!(
-                base.matches("Long work").count(),
+                base.matches("chariox.events.process").count(),
                 1,
                 "sub_agent={sub_agent}: one long-work line"
             );
-            for expected in ["`chariox.events.process`", "PID", "end your turn", "poll"] {
+            for expected in ["over a minute", "pid", "end your turn"] {
                 assert!(
-                    base.contains(expected),
+                    base.to_lowercase().contains(expected),
                     "sub_agent={sub_agent}: missing {expected}"
                 );
             }
