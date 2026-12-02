@@ -1656,6 +1656,7 @@ impl KernelRuntimeState {
                                     &crate::app::StartedProviderLaunch {
                                         run: launch_run,
                                         previous_active_run_id: None,
+                                        older_launches: Vec::new(),
                                         provider_credential_env,
                                     },
                                     &error,
@@ -1706,6 +1707,7 @@ impl KernelRuntimeState {
                         let started = crate::app::StartedProviderLaunch {
                             run,
                             previous_active_run_id: None,
+                            older_launches: Vec::new(),
                             provider_credential_env,
                         };
                         state.fail_provider_launch(&started, &error).await;
@@ -1716,6 +1718,7 @@ impl KernelRuntimeState {
             let started = crate::app::StartedProviderLaunch {
                 run: run.clone(),
                 previous_active_run_id: None,
+                older_launches: Vec::new(),
                 provider_credential_env,
             };
             // A target still retiring is waited for, bounded; a launch it outlasts fails while
@@ -3143,6 +3146,7 @@ pub(in crate::runtime::state) mod tests {
                 &crate::app::StartedProviderLaunch {
                     run: provider_run,
                     previous_active_run_id: None,
+                    older_launches: Vec::new(),
                     provider_credential_env: Default::default(),
                 },
                 &DaemonError::LocalTransport {

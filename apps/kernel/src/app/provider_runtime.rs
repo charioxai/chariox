@@ -413,7 +413,7 @@ impl DaemonApp {
     ) -> Result<RuntimeProviderRun, DaemonError> {
         let run = self.providers.mark_run_running(run.id())?;
         // The launch made its run the Room's active run when it started.
-        self.publish_launched_run(&run, Some(run.id()))?;
+        self.publish_launched_run(&run, Some(run.id()), &[])?;
         crate::app::KernelSessionReadService::new(self).session_snapshot(run.session_id())?;
         crate::logging::info_with_fields(
             "daemon.app",
@@ -566,6 +566,16 @@ impl DaemonApp {
             );
         }
         let provider_credential_env = std::mem::take(&mut request.provider_credential_env);
+        let older_launches = self
+            .providers
+            .list_runs()
+            .into_iter()
+            .filter(|run| {
+                run.session_id() == request.session_id
+                    && run.state() == crate::provider::ProviderRunState::Starting
+            })
+            .map(|run| run.id().to_owned())
+            .collect();
         let initial_run = self.providers.start_run_provider_only(request)?.into_run();
         let spawned = (|| {
             let mut run = initial_run.clone();
@@ -585,6 +595,7 @@ impl DaemonApp {
                 // The run becomes the Room's active run once its handshake succeeds, unless a
                 // later launch took the Room over from this one meanwhile.
                 previous_active_run_id: session.active_provider_run_id().map(str::to_owned),
+                older_launches,
                 provider_credential_env,
             }),
             Err(error) => {
@@ -619,7 +630,11 @@ impl DaemonApp {
             // A native checkpoint is imported by runtime initialization.
             // Keep admission in Starting until that binding has been applied.
             let run = self.providers.mark_run_running(started.run.id())?;
-            self.publish_launched_run(&run, started.previous_active_run_id.as_deref())?;
+            self.publish_launched_run(
+                &run,
+                started.previous_active_run_id.as_deref(),
+                &started.older_launches,
+            )?;
             let _ = self.providers.record_run_activity(run.id());
             // A substitute run reruns one turn; it never becomes the agent's profile.
             if let Some(agent_id) = run
@@ -651,15 +666,21 @@ impl DaemonApp {
     }
 
     /// Makes a launched run the Room's active run while the Room still names `named` (what it
-    /// named when the launch made its last change to it) or no run. Its handshake ran without the
-    /// app, so another launch in the Room (another agent's recovery) may have taken the Room over
-    /// meanwhile: that newer launch keeps it, in one step under the session lock it publishes with.
+    /// named when the launch made its last change to it), no run, or one of `older_launches`
+    /// (launches still in their handshake when this one started, which went live first). Its
+    /// handshake ran without the app, so another launch in the Room (another agent's recovery) may
+    /// have taken the Room over meanwhile: a newer launch, or a run chosen since, keeps it, in one
+    /// step under the session lock it publishes with.
     fn publish_launched_run(
         &mut self,
         run: &RuntimeProviderRun,
         named: Option<&str>,
+        older_launches: &[String],
     ) -> Result<(), DaemonError> {
-        for from in [named, None] {
+        for from in [named, None]
+            .into_iter()
+            .chain(older_launches.iter().map(|id| Some(id.as_str())))
+        {
             if self.sessions.hand_back_active_provider_run(
                 run.session_id(),
                 from,
@@ -675,6 +696,7 @@ impl DaemonApp {
         let started = StartedProviderLaunch {
             run: self.providers.get_run(run.id()).unwrap_or(run),
             previous_active_run_id: None,
+            older_launches: Vec::new(),
             provider_credential_env: Default::default(),
         };
         self.fail_provider_launch(&started, error);

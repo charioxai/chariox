@@ -181,6 +181,7 @@ impl KernelRuntimeOwnedState {
         Ok(crate::app::StartedProviderLaunch {
             run: outcome.into_run(),
             previous_active_run_id,
+            older_launches: Vec::new(),
             provider_credential_env,
         })
     }

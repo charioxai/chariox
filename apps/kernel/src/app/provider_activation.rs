@@ -10,6 +10,9 @@ use super::provider_liveness::clear_active_provider_run_session_pointer;
 pub(crate) struct StartedProviderLaunch {
     pub(crate) run: RuntimeProviderRun,
     pub(crate) previous_active_run_id: Option<String>,
+    /// A detached launch's Room launches still in their handshake when it started: they are
+    /// older, so this launch takes the Room from one of them that went live first.
+    pub(crate) older_launches: Vec<String>,
     pub(crate) provider_credential_env: crate::provider::ProviderCredentialEnvironment,
 }
 
@@ -171,6 +174,7 @@ impl ProviderRunActivationState {
         Ok(StartedProviderLaunch {
             run: outcome.into_run(),
             previous_active_run_id,
+            older_launches: Vec::new(),
             provider_credential_env,
         })
     }

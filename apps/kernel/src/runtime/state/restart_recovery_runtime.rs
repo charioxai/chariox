@@ -5573,6 +5573,15 @@ mod tests {
 
     /// Agents of one Room, each with an accepted workflow node turn lost by a restart.
     fn runtime_with_workflow_prompts(count: usize) -> (KernelRuntimeState, String, Vec<String>) {
+        runtime_with_accepted_prompts(count, true)
+    }
+
+    /// `count` agents of one Room, each with an accepted turn (a workflow node's or, without
+    /// `workflow`, an ordinary one) and no run, as after a restart.
+    fn runtime_with_accepted_prompts(
+        count: usize,
+        workflow: bool,
+    ) -> (KernelRuntimeState, String, Vec<String>) {
         let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
         let workspace = std::env::current_dir().expect("test workspace should resolve");
         let (session, first) = KernelSessionService::new(&mut app)
@@ -5595,7 +5604,7 @@ mod tests {
         let mut session_with_agents = app.sessions().get_session(session.id()).unwrap();
         session_with_agents.set_agents(agents.clone());
         app.sessions_mut().restore_session(session_with_agents);
-        let _attachment = KernelSessionService::new(&mut app)
+        let attachment = KernelSessionService::new(&mut app)
             .attach(AttachRequest::new(
                 session.id(),
                 "attachment-restart-prompt-queue",
@@ -5603,16 +5612,28 @@ mod tests {
             ))
             .expect("attachment should attach");
         for (index, agent) in agents.iter().enumerate() {
-            let (workflow_run_id, node_run_id) =
-                start_restart_workflow_node(&mut app, session.id(), agent, false);
-            let prompt = PromptQueueItem::new(
-                format!("pending-restart-workflow-{index}"),
-                crate::scheduler::runtime::workflow_prompt_source_attachment_id(&workflow_run_id),
-                agent.id(),
-                "resume queued work",
-                PromptStatus::Queued,
-            )
-            .with_workflow_context(&workflow_run_id, &node_run_id)
+            let prompt = if workflow {
+                let (workflow_run_id, node_run_id) =
+                    start_restart_workflow_node(&mut app, session.id(), agent, false);
+                PromptQueueItem::new(
+                    format!("pending-restart-workflow-{index}"),
+                    crate::scheduler::runtime::workflow_prompt_source_attachment_id(
+                        &workflow_run_id,
+                    ),
+                    agent.id(),
+                    "resume queued work",
+                    PromptStatus::Queued,
+                )
+                .with_workflow_context(&workflow_run_id, &node_run_id)
+            } else {
+                PromptQueueItem::new(
+                    format!("pending-restart-turn-{index}"),
+                    attachment.id(),
+                    agent.id(),
+                    "resume queued work",
+                    PromptStatus::Queued,
+                )
+            }
             .with_durable_operation(
                 format!("workflow-restart-{index}"),
                 format!("workflow-restart-{index}"),
@@ -5751,6 +5772,85 @@ mod tests {
             Some(newer_run.id()),
             "a request naming no run reaches the newer launch"
         );
+    }
+
+    /// Review P2 on #1854: two ordinary turns of one Room with no active run relaunch after a
+    /// restart, and both handshakes are held. Whichever answers first, the Room ends on the
+    /// newer launch's run, and both turns reach their providers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_newer_of_two_ordinary_launches_keeps_the_room_whichever_answers_first() {
+        for newer_first in [false, true] {
+            let (runtime, session_id, agents) = runtime_with_accepted_prompts(2, false);
+            let holds: Vec<_> = agents
+                .iter()
+                .map(|agent| {
+                    crate::provider::ProviderInitializationHold::install(
+                        agent,
+                        std::time::Duration::from_secs(10),
+                    )
+                })
+                .collect();
+            let recovery = {
+                let runtime = runtime.clone();
+                tokio::spawn(async move { runtime.recover_durable_runtime_after_restart().await })
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !holds.iter().all(|hold| hold.holding()) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                holds.iter().all(|hold| hold.holding()),
+                "both launches should wait in their handshakes"
+            );
+            let mut launches: Vec<(usize, crate::provider::RuntimeProviderRun)> = agents
+                .iter()
+                .enumerate()
+                .map(|(index, agent)| {
+                    let run = runtime
+                        .owned
+                        .provider_store
+                        .get_latest_run_for_agent(&session_id, agent)
+                        .expect("each agent has a launched run");
+                    (index, run)
+                })
+                .collect();
+            launches.sort_by(|(_, left), (_, right)| left.start_order().cmp(&right.start_order()));
+            let ((older, older_run), (newer, newer_run)) = (&launches[0], &launches[1]);
+            let (first, first_run, last) = if newer_first {
+                (*newer, newer_run, *older)
+            } else {
+                (*older, older_run, *newer)
+            };
+            let state_of = |run: &str| runtime.owned.provider_store.get_run(run).unwrap().state();
+            holds[first].release();
+            while state_of(first_run.id()) != crate::provider::ProviderRunState::Running
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                state_of(first_run.id()),
+                crate::provider::ProviderRunState::Running,
+                "newer first {newer_first}: the first released launch goes live"
+            );
+            holds[last].release();
+            let summary = recovery.await.expect("recovery should finish");
+
+            assert_eq!(
+                summary.accepted_local_redispatched, 2,
+                "newer first {newer_first}: {summary:?}"
+            );
+            assert_eq!(
+                runtime
+                    .owned
+                    .session_store
+                    .get_session(&session_id)
+                    .unwrap()
+                    .active_provider_run_id(),
+                Some(newer_run.id()),
+                "newer first {newer_first}: a request naming no run reaches the newer launch"
+            );
+        }
     }
 
     /// Review P1 on #1854: three workflow agents of one Room relaunch after a restart while their
