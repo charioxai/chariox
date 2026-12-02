@@ -158,7 +158,7 @@ impl KernelRuntimeState {
     }
 
     /// The target is gone, so the agent returns to the route and workspace it had before binding.
-    async fn restore_agent_move_source_route(
+    pub(super) async fn restore_agent_move_source_route(
         &self,
         operation: &crate::agent_move::HomeMoveOperation,
     ) -> Result<(), DaemonError> {

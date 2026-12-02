@@ -12,7 +12,10 @@ impl KernelRuntimeState {
         let session = self
             .owned
             .agent_moves
-            .execution_session(&self.owned.session_store.get_session(session_id)?, agent_id)?;
+            .execution_session_for_return_source(
+                &self.owned.session_store.get_session(session_id)?,
+                agent_id,
+            )?;
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         if self
             .owned
@@ -77,7 +80,7 @@ impl KernelRuntimeState {
                 if let Some(target) = self
                     .owned
                     .agent_moves
-                    .target_for_agent(session_id, agent_id)
+                    .target_for_return_source(session_id, agent_id)
                 {
                     if let Some(binding) = target.capture.checkpoint_binding {
                         return Ok(Some(binding.move_compatibility()));

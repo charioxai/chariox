@@ -19,6 +19,70 @@ fn move_claim_conflict_error(kind: crate::agent_move::MoveClaimKind) -> DaemonEr
     }
 }
 
+fn is_leased_agent_not_found(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::LeasedAgentNotFound { .. } => true,
+        DaemonError::RelayTransport { code, .. } => code == "leased_agent_not_found",
+        _ => false,
+    }
+}
+
+fn missing_worker_lease_recovery_error(remote: &crate::agent::RemoteAgentBinding) -> DaemonError {
+    let workspace_note = match remote.worker_worktree_id.as_deref() {
+        Some(path) if !path.trim().is_empty() => format!(
+            " Its retained worker workspace at `{path}` on machine `{}` has NOT been deleted or treated as disposable.",
+            remote.worker_machine_id
+        ),
+        _ => format!(
+            " Its retained worker workspace on machine `{}` has NOT been deleted or treated as disposable.",
+            remote.worker_machine_id
+        ),
+    };
+    move_error(format!(
+        "Worker kernel `{}` on machine `{}` no longer has leased agent `{}` and has no durable Move backing to reconcile automatically.{workspace_note} This agent's home binding and conversation history were left intact. To recover safely without losing work, inspect or copy the retained files from machine `{}` (or run a turn on the worker to renew its lease in that workspace) before detaching or retrying Return.",
+        remote.worker_kernel_id,
+        remote.worker_machine_id,
+        remote.leased_agent_id,
+        remote.worker_machine_id,
+    ))
+}
+
+fn is_missing_retained_workspace_error(error: &DaemonError) -> bool {
+    let text = error.to_string();
+    text.contains("retained workspace directory") && text.contains("missing or unmounted")
+}
+
+fn is_retired_before_activation_error(error: &DaemonError) -> bool {
+    error
+        .to_string()
+        .contains("expired before activation and was retired")
+}
+
+fn format_move_source_probe_error(
+    remote: &crate::agent::RemoteAgentBinding,
+    error: DaemonError,
+) -> DaemonError {
+    if is_leased_agent_not_found(&error) {
+        return missing_worker_lease_recovery_error(remote);
+    }
+    if is_missing_retained_workspace_error(&error) {
+        return error;
+    }
+    move_error(format!(
+        "Move source compatibility could not be verified: {error}. Update/restart both selected kernels before retrying"
+    ))
+}
+
+fn format_move_source_prepare_error(
+    remote: &crate::agent::RemoteAgentBinding,
+    error: DaemonError,
+) -> DaemonError {
+    if is_leased_agent_not_found(&error) {
+        return missing_worker_lease_recovery_error(remote);
+    }
+    error
+}
+
 impl KernelRuntimeState {
     pub(super) async fn recover_agent_moves_after_restart(&self) -> usize {
         self.clear_stale_agent_move_statuses().await;
@@ -469,7 +533,8 @@ impl KernelRuntimeState {
                             context,
                         },
                     )
-                    .await.map_err(|error| move_error(format!("Move source compatibility could not be verified: {error}. Update/restart both selected kernels before retrying")))?;
+                    .await
+                    .map_err(|error| format_move_source_probe_error(remote, error))?;
                 let Response::SourceCompatible {
                     native,
                     relay_peer_protocol_version,
@@ -575,7 +640,8 @@ impl KernelRuntimeState {
                                     context,
                                 },
                             )
-                            .await?;
+                            .await
+                            .map_err(|error| format_move_source_prepare_error(remote, error))?;
                         let Response::SourcePrepared { capture } = response else {
                             return Err(move_error(
                                 "Source did not return a durable checkpoint and Project capture",
@@ -732,7 +798,7 @@ impl KernelRuntimeState {
                 HomeMovePhase::Committed { receipt } => {
                     let readiness = operation.composition.readiness.clone().ok_or_else(|| move_error("Committed Move readiness is missing; reconcile the original generation"))?;
                     let commit = if operation.target_ref.is_some() {
-                        let response = self
+                        let response = match self
                             .move_peer_target(
                                 &operation,
                                 Request::ActivateTarget {
@@ -740,7 +806,35 @@ impl KernelRuntimeState {
                                     readiness: Box::new(readiness.clone()),
                                 },
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(response) => response,
+                            Err(error) if is_retired_before_activation_error(&error) => {
+                                // Worker lease expired before activation; verify via AbortTarget
+                                // that the target never activated before rolling back to source.
+                                let aborted = self
+                                    .move_peer_target(
+                                        &operation,
+                                        Request::AbortTarget {
+                                            identity: operation.identity.clone(),
+                                        },
+                                    )
+                                    .await?;
+                                if aborted != Response::TargetAborted {
+                                    return Err(move_error(
+                                        "Target cancellation is uncertain; reconnect and retry this Move",
+                                    ));
+                                }
+                                self.restore_agent_move_source_route(&operation).await?;
+                                operation.phase = HomeMovePhase::Cancelling;
+                                let operation = self.owned.agent_moves.save_home(operation)?;
+                                self.finish_agent_move_abort(operation).await?;
+                                return Err(move_error(
+                                    "The target lease expired before activation; this Move was safely rolled back to its source and the agent is ready to use again",
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        };
                         let Response::Activated { receipt: commit } = response else {
                             return Err(move_error(
                                 "Target activation is uncertain; query this Move generation",

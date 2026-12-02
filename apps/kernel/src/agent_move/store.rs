@@ -24,6 +24,16 @@ pub(crate) struct AgentMoveStore {
     status_generations: Arc<Mutex<BTreeMap<String, u64>>>,
     next_status_generation: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) waiting: super::waiting::WaitingMoves,
+    #[cfg(test)]
+    activation_pause: Arc<ActivationPauseForTest>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ActivationPauseForTest {
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 
 impl AgentMoveStore {
@@ -38,6 +48,8 @@ impl AgentMoveStore {
             status_generations: Default::default(),
             next_status_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             waiting: Default::default(),
+            #[cfg(test)]
+            activation_pause: Arc::new(ActivationPauseForTest::default()),
         };
         let mut records = store.lock();
         for entry in fs::read_dir(&store.root)
@@ -286,6 +298,8 @@ impl AgentMoveStore {
                 old.capture != target.capture
                     || old.destination_root != target.destination_root
                     || (old.retired && !target.retired)
+                    || (old.active && !target.active)
+                    || (old.composition.commit.is_some() && target.composition.commit.is_none())
             })
         {
             return Err(error(
@@ -405,6 +419,26 @@ impl AgentMoveStore {
             .values()
             .filter(|target| {
                 !target.retired
+                    && target.backing_session_id.as_deref() == Some(session)
+                    && target.backing_agent_id.as_deref() == Some(agent)
+            })
+            .max_by_key(|target| target.capture.identity.generation)
+            .cloned()
+    }
+
+    /// Looks up the Move target for a Return-to-local source preflight/capture, allowing a
+    /// validated committed backing whose execution lease expired (`ready && active && lease_expired`)
+    /// so retained native checkpoints stay reachable for Return without re-enabling execution admission.
+    pub(crate) fn target_for_return_source(
+        &self,
+        session: &str,
+        agent: &str,
+    ) -> Option<MoveTarget> {
+        self.lock()
+            .targets
+            .values()
+            .filter(|target| {
+                (!target.retired || (target.ready && target.active && target.lease_expired))
                     && target.backing_session_id.as_deref() == Some(session)
                     && target.backing_agent_id.as_deref() == Some(agent)
             })
@@ -536,7 +570,26 @@ impl AgentMoveStore {
         session: &crate::session::RuntimeSession,
         agent: &str,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        let Some(target) = self.target_for_agent(session.id(), agent) else {
+        self.execution_session_with_target(session, self.target_for_agent(session.id(), agent))
+    }
+
+    pub(crate) fn execution_session_for_return_source(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent: &str,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.execution_session_with_target(
+            session,
+            self.target_for_return_source(session.id(), agent),
+        )
+    }
+
+    fn execution_session_with_target(
+        &self,
+        session: &crate::session::RuntimeSession,
+        target: Option<MoveTarget>,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        let Some(target) = target else {
             return Ok(session.clone());
         };
         let receipt = target.receipt.ok_or_else(|| {
@@ -585,15 +638,108 @@ impl AgentMoveStore {
         self.lock().targets.values().cloned().collect()
     }
 
+    pub(crate) fn commit_target_activation(
+        &self,
+        identity: &AgentMoveIdentity,
+        readiness: &AgentMoveReadiness,
+        committed_at_ms: u64,
+    ) -> Result<AgentMoveCommitReceipt, DaemonError> {
+        let operation_id = identity.operation_id.clone();
+        let (commit, newly_activated) = {
+            let mut records = self.lock();
+            let target = records
+                .targets
+                .get(&operation_id)
+                .ok_or_else(|| error("Move target is not prepared"))?;
+            if target.capture.identity != *identity {
+                return Err(error("Move target generation changed"));
+            }
+            if target.composition.readiness.as_ref() != Some(readiness)
+                || &readiness.identity != identity
+            {
+                return Err(error(
+                    "Move activation requires its exact verified readiness receipt",
+                ));
+            }
+            if target.retired {
+                if target.active && target.lease_expired {
+                    if let Some(receipt) = target.composition.commit.clone() {
+                        // Replay the exact durable commit receipt for an activated target whose
+                        // lease later expired so Home can finish settling and allow Return-to-local
+                        // without reopening execution admission.
+                        return Ok(receipt);
+                    }
+                }
+                if !target.active && target.composition.commit.is_none() {
+                    return Err(error(
+                        "Move target lease expired before activation and was retired",
+                    ));
+                }
+                return Err(error(
+                    "This Move target was cancelled; start a new generation",
+                ));
+            }
+            if let Some(receipt) = target.composition.commit.clone() {
+                return Ok(receipt);
+            }
+            if !target.ready
+                || (identity.home_kernel_id != identity.target_kernel_id
+                    && target.backing.is_none())
+            {
+                return Err(error(
+                    "Move target is not attached; finish resource preparation before committing",
+                ));
+            }
+            let commit = AgentMoveCommitReceipt {
+                readiness: readiness.clone(),
+                committed_at_ms,
+            };
+            let mut updated = target.clone();
+            updated.active = true;
+            updated.composition.commit = Some(commit.clone());
+            atomic_save(&self.record_path(&operation_id, "target"), &updated)?;
+            records.targets.insert(operation_id.clone(), updated);
+            (commit, true)
+        };
+        if newly_activated {
+            #[cfg(test)]
+            self.crash_at_named_boundary_for_test("target:active");
+            self.remove_workspace_archive(&operation_id)?;
+        }
+        Ok(commit)
+    }
+
     pub(crate) fn retire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
-        for mut target in self.targets().into_iter().filter(|target| {
-            target
-                .backing
-                .as_ref()
-                .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
-        }) {
-            target.retired = true;
-            self.save_target(target)?;
+        let mut cleanup = Vec::new();
+        {
+            let mut records = self.lock();
+            let ids: Vec<String> = records
+                .targets
+                .iter()
+                .filter(|(_, target)| {
+                    target
+                        .backing
+                        .as_ref()
+                        .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if let Some(mut updated) = records.targets.get(&id).cloned() {
+                    updated.retired = true;
+                    updated.lease_expired = false;
+                    atomic_save(&self.record_path(&id, "target"), &updated)?;
+                    records.targets.insert(id.clone(), updated);
+                    cleanup.push(id);
+                }
+            }
+        }
+        #[cfg(test)]
+        if !cleanup.is_empty() {
+            self.crash_at_named_boundary_for_test("target:retired");
+        }
+        for id in cleanup {
+            self.remove_workspace_archive(&id)?;
         }
         Ok(())
     }
@@ -631,10 +777,143 @@ impl AgentMoveStore {
             generations.remove(agent_id);
         }
     }
+
+    pub(crate) fn expire_backing(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
+        let mut cleanup = Vec::new();
+        {
+            let mut records = self.lock();
+            let ids: Vec<String> = records
+                .targets
+                .iter()
+                .filter(|(_, target)| {
+                    !target.retired
+                        && target
+                            .backing
+                            .as_ref()
+                            .is_some_and(|backing| backing.leased_agent.id == leased_agent_id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if let Some(mut updated) = records.targets.get(&id).cloned() {
+                    updated.retired = true;
+                    // Only committed (ready && active) targets may be reconciled through
+                    // Return-to-local. Unactivated prepared targets stay permanently retired so
+                    // worker restart never reinstates an expired execution lease or its caller
+                    // bindings. Evaluated against the live record under the store mutex so
+                    // expiry can never overwrite a concurrent activation with a stale clone.
+                    updated.lease_expired = updated.ready && updated.active;
+                    atomic_save(&self.record_path(&id, "target"), &updated)?;
+                    records.targets.insert(id.clone(), updated);
+                    cleanup.push(id);
+                }
+            }
+        }
+        #[cfg(test)]
+        if !cleanup.is_empty() {
+            self.crash_at_named_boundary_for_test("target:retired");
+        }
+        for id in cleanup {
+            self.remove_workspace_archive(&id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire_backing_for_agent(
+        &self,
+        backing_session_id: &str,
+        backing_agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        let mut cleanup = Vec::new();
+        {
+            let mut records = self.lock();
+            let ids: Vec<String> = records
+                .targets
+                .iter()
+                .filter(|(_, target)| {
+                    target.backing_session_id.as_deref() == Some(backing_session_id)
+                        && target.backing_agent_id.as_deref() == Some(backing_agent_id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if let Some(mut updated) = records.targets.get(&id).cloned() {
+                    updated.retired = true;
+                    updated.lease_expired = false;
+                    atomic_save(&self.record_path(&id, "target"), &updated)?;
+                    records.targets.insert(id.clone(), updated);
+                    cleanup.push(id);
+                }
+            }
+        }
+        #[cfg(test)]
+        if !cleanup.is_empty() {
+            self.crash_at_named_boundary_for_test("target:retired");
+        }
+        for id in cleanup {
+            self.remove_workspace_archive(&id)?;
+        }
+        Ok(())
+    }
+
+    /// Public caller identity from a reconcilable Move backing whose live lease
+    /// was lost or expired. Proves who may reconcile a Return-to-local; never
+    /// resurrects prompt execution authority.
+    pub(crate) fn reconcilable_backing_caller(
+        &self,
+        leased_agent_id: &str,
+    ) -> Option<crate::app::LeaseCallerBinding> {
+        self.targets().into_iter().find_map(|target| {
+            if !target.ready || !target.active || (target.retired && !target.lease_expired) {
+                return None;
+            }
+            let backing = target.backing?;
+            (backing.leased_agent.id == leased_agent_id)
+                .then_some(backing.agent_caller)
+                .flatten()
+        })
+    }
 }
 
 #[cfg(test)]
 impl AgentMoveStore {
+    pub(crate) fn arm_activation_pause_for_test(&self) {
+        self.activation_pause
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) async fn wait_activation_entered_for_test(&self) {
+        self.activation_pause.entered.notified().await;
+    }
+
+    pub(crate) fn resume_activation_for_test(&self) {
+        self.activation_pause.resume.notify_one();
+    }
+
+    pub(crate) async fn maybe_pause_activation_for_test(&self) {
+        if self
+            .activation_pause
+            .armed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.activation_pause.entered.notify_one();
+            self.activation_pause.resume.notified().await;
+        }
+    }
+
+    pub(crate) fn replace_target_for_test(&self, target: MoveTarget) -> Result<(), DaemonError> {
+        let mut records = self.lock();
+        atomic_save(
+            &self.record_path(&target.capture.identity.operation_id, "target"),
+            &target,
+        )?;
+        records
+            .targets
+            .insert(target.capture.identity.operation_id.clone(), target);
+        Ok(())
+    }
+
     fn crash_at_boundary_for_test(&self, phase: &HomeMovePhase) {
         let name = match phase {
             HomeMovePhase::Fenced => "fenced",

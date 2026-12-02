@@ -2913,3 +2913,901 @@ async fn mk03_abort_partial_upload_releases_source_while_target_is_offline() {
     dispatch_move_value(&fixture, cancel).await.unwrap();
     assert_no_workspace_archives(&fixture).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_return_reconciles_expired_and_restarted_worker_lease_preserving_files_without_resurrecting_execution_lease() {
+    let (mut fixture, session, _) = crash_fixture().await;
+    move_request(&fixture, &session, true).await;
+    let worker_workspace = {
+        let worker = fixture.workers[0].lock().await;
+        let home = fixture.home.lock().await;
+        let moved = home.agents().get_agent(&fixture.agent_id).unwrap();
+        let remote = moved.remote_execution().unwrap();
+        let lease = worker.leased_agents.get(&remote.leased_agent_id).unwrap();
+        let backing = worker.agents().get_agent(&lease.backing_agent_id).unwrap();
+        let backing_session = worker.sessions().get_session(backing.session_id()).unwrap();
+        PathBuf::from(backing.worktree_id().unwrap_or(backing_session.worktree_id()))
+    };
+    std::fs::write(
+        worker_workspace.join("remote-work.txt"),
+        "preserved across lease loss\n",
+    )
+    .unwrap();
+
+    // Expire the worker execution lease (as happens after the 1h max lifetime ceiling)
+    // and restart the worker so volatile lease records and caller maps are completely gone.
+    {
+        let mut worker = fixture.workers[0].lock().await;
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1, "worker execution lease must expire");
+        assert!(worker.leased_agents.is_empty());
+        assert!(worker.execution_leases.is_empty());
+    }
+    reboot_worker(&mut fixture).await;
+    {
+        let worker = fixture.workers[0].lock().await;
+        assert!(
+            worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+            "worker restart must not resurrect an expired execution lease"
+        );
+    }
+
+    // Normal Return-to-local reconciles the lost lease record from the durable Move backing
+    // and returns the retained workspace files home without resurrecting execution leases.
+    move_request(&fixture, &session, false).await;
+
+    let returned_path = {
+        let home = fixture.home.lock().await;
+        let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+        assert!(
+            agent.remote_execution().is_none(),
+            "returned agent must now be bound locally"
+        );
+        let home_session = home.sessions().get_session(&session).unwrap();
+        PathBuf::from(agent.worktree_id().unwrap_or(home_session.worktree_id()))
+    };
+    assert_eq!(
+        std::fs::read_to_string(returned_path.join("remote-work.txt")).unwrap(),
+        "preserved across lease loss\n",
+        "Return must preserve work written in the retained worker workspace"
+    );
+    let worker = fixture.workers[0].lock().await;
+    assert!(
+        worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+        "reconciling Return must never resurrect expired worker execution leases"
+    );
+    assert!(
+        worker
+            .agent_moves
+            .targets()
+            .iter()
+            .all(|target| target.retired && !target.lease_expired),
+        "committed Return must permanently retire the reconciled Move backing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_reconcile_enforces_caller_ownership_retirement_and_retained_workspace() {
+    let (fixture, session, _) = crash_fixture().await;
+    move_request(&fixture, &session, true).await;
+    let (identity, context, worker_workspace) = {
+        let home = fixture.home.lock().await;
+        let worker = fixture.workers[0].lock().await;
+        let moved = home.agents().get_agent(&fixture.agent_id).unwrap();
+        let remote = moved.remote_execution().unwrap();
+        let leased_agent = worker.leased_agents.get(&remote.leased_agent_id).unwrap();
+        let backing = worker
+            .agents()
+            .get_agent(&leased_agent.backing_agent_id)
+            .unwrap();
+        let backing_session = worker.sessions().get_session(backing.session_id()).unwrap();
+        let path = PathBuf::from(backing.worktree_id().unwrap_or(backing_session.worktree_id()));
+        let thumb = crate::runtime::terminal_pairings::public_key_thumbprint;
+        let identity = crate::agent_move::AgentMoveIdentity {
+            operation_id: "row804m-check".into(),
+            generation: 2,
+            home_kernel_id: home.config.daemon_id.clone(),
+            home_session_id: session.clone(),
+            home_agent_id: fixture.agent_id.clone(),
+            owner_user_id: moved.owner_user_id().into(),
+            source_kernel_id: worker.config.daemon_id.clone(),
+            target_kernel_id: home.config.daemon_id.clone(),
+            home_key_thumbprint: thumb(&home.config.relay_public_key),
+            source_key_thumbprint: thumb(&worker.config.relay_public_key),
+            target_key_thumbprint: thumb(&home.config.relay_public_key),
+            target_public_key: home.config.relay_public_key.clone(),
+        };
+        let context = crate::transport::relay_peer::RemoteSkillSyncContext {
+            home_kernel_id: home.config.daemon_id.clone(),
+            home_session_id: session.clone(),
+            home_agent_id: fixture.agent_id.clone(),
+            leased_agent_id: remote.leased_agent_id.clone(),
+        };
+        (identity, context, path)
+    };
+    {
+        let mut worker = fixture.workers[0].lock().await;
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+
+        // 1. Foreign caller is rejected even when the backing is reconcilable.
+        let foreign_caller = crate::app::LeaseCallerBinding {
+            home_kernel_id: "foreign-kernel".into(),
+            authenticated_machine_id: "foreign-machine".into(),
+            owner_user_id: identity.owner_user_id.clone(),
+            realm_id: "foreign-realm".into(),
+            public_key_thumbprint: "foreign-key".into(),
+        };
+        assert!(matches!(
+            worker.reconcile_move_source_backing(&identity, &context, Some(&foreign_caller)),
+            Err(DaemonError::LeaseCallerUnauthorized { .. })
+        ));
+    }
+
+    // 2. If the matching backing exists but its retained workspace directory is missing on disk,
+    // reconciliation returns a distinct missing-workspace error (not missing-backing) naming the
+    // exact worker path to restore or remount, and end-to-end Return surfaces that guidance cleanly.
+    let saved_copy = worker_workspace.with_extension("moved-aside");
+    std::fs::rename(&worker_workspace, &saved_copy).unwrap();
+    let missing_path = worker_workspace.display().to_string();
+    {
+        let mut worker = fixture.workers[0].lock().await;
+        let direct_err = worker
+            .reconcile_move_source_backing(&identity, &context, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            direct_err.contains(&missing_path)
+                && direct_err.contains("missing or unmounted")
+                && direct_err.contains("Restore or remount"),
+            "missing workspace must report distinct restore/remount guidance: {direct_err}"
+        );
+    }
+    let e2e_err = dispatch_move_value(
+        &fixture,
+        serde_json::json!({"MoveAgentToLocal": {"session_id": session, "agent_ref": fixture.agent_id}}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e2e_err.contains(&missing_path)
+            && e2e_err.contains("missing or unmounted")
+            && e2e_err.contains("Restore or remount"),
+        "Return must tell the owner which worker path to restore/remount: {e2e_err}"
+    );
+    assert!(
+        !e2e_err.contains("no durable Move backing")
+            && !e2e_err.contains("NOT been deleted")
+            && !e2e_err.contains("Update/restart"),
+        "missing workspace must not be misreported as missing backing or preservation guarantee: {e2e_err}"
+    );
+    std::fs::rename(&saved_copy, &worker_workspace).unwrap();
+
+    // 3. Permanently retired backing cannot be resurrected even when workspace exists.
+    let mut worker = fixture.workers[0].lock().await;
+    worker
+        .agent_moves
+        .retire_backing(&context.leased_agent_id)
+        .unwrap();
+    assert!(
+        worker
+            .reconcile_move_source_backing(&identity, &context, None)
+            .unwrap()
+            .is_none(),
+        "explicitly retired backing must never be reconciled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_return_without_move_backing_gives_safe_recovery_step_preserving_workspace_and_binding() {
+    let (fixture, session, _) = crash_fixture().await;
+    let retained_dir = fixture.workspace_root.join("worker-direct-retained");
+    std::fs::create_dir_all(&retained_dir).unwrap();
+    let retained_file = retained_dir.join("work.txt");
+    std::fs::write(&retained_file, "uncommitted work\n").unwrap();
+    let retained_path = retained_dir.display().to_string();
+
+    let (worker_kernel_id, worker_machine_id, leased_agent_id) = {
+        let home = fixture.home.lock().await;
+        let mut worker = fixture.workers[0].lock().await;
+        let binding = crate::agent::RemoteAgentBinding {
+            worker_kernel_id: worker.config.daemon_id.clone(),
+            worker_machine_id: worker.config.host_machine_id.clone(),
+            execution_lease_id: "lease-lost-direct".into(),
+            leased_agent_id: "leased-lost-direct".into(),
+            active_worker_provider_run_id: None,
+            relay_url: None,
+            relay_token: None,
+            relay_peer_protocol_version: Some(
+                crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+            ),
+            worker_worktree_id: Some(retained_path.clone()),
+        };
+        home.agents()
+            .bind_remote_execution(&fixture.agent_id, binding)
+            .unwrap();
+        crate::app::RemoteLeaseRuntime::new(&mut worker).forget_live_leases_for_test();
+        (
+            worker.config.daemon_id.clone(),
+            worker.config.host_machine_id.clone(),
+            "leased-lost-direct".to_string(),
+        )
+    };
+
+    let error = dispatch_move_value(
+        &fixture,
+        serde_json::json!({"MoveAgentToLocal": {"session_id": session, "agent_ref": fixture.agent_id}}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(&worker_kernel_id)
+            && error.contains(&worker_machine_id)
+            && error.contains(&leased_agent_id)
+            && error.contains(&retained_path),
+        "recovery error must identify worker, lease, and retained workspace path: {error}"
+    );
+    assert!(
+        error.contains("NOT been deleted") && error.contains("left intact"),
+        "recovery error must confirm workspace and home history are preserved: {error}"
+    );
+    assert!(
+        !error.contains("Update/restart"),
+        "must not mislead the owner to restart kernels when the lease record is gone: {error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&retained_file).unwrap(),
+        "uncommitted work\n",
+        "retained worker workspace must remain untouched"
+    );
+    let home = fixture.home.lock().await;
+    let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+    assert_eq!(
+        agent
+            .remote_execution()
+            .map(|b| b.leased_agent_id.as_str()),
+        Some(leased_agent_id.as_str()),
+        "home agent binding must remain intact after safe refusal"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_prepared_unactivated_move_expiry_does_not_resurrect_on_restart_or_reconcile_return()
+{
+    let (mut fixture, session, _) = crash_fixture().await;
+    // Interrupt on home right after `HomeMovePhase::Committed` — after `AttachTarget` persisted
+    // the worker's durable Move backing (`ready = true`, `backing = Some(...)`) and BEFORE
+    // `ActivateTarget` sets `active = true`.
+    interrupt_public_move(&fixture, &session, "committed").await;
+
+    let leased_agent_id = {
+        let mut worker = fixture.workers[0].lock().await;
+        let targets = worker.agent_moves.targets();
+        assert_eq!(targets.len(), 1);
+        assert!(
+            targets[0].backing.is_some()
+                && targets[0].ready
+                && !targets[0].active
+                && !targets[0].retired,
+            "prepared unactivated target must hold a ready backing on disk before activation"
+        );
+        let leased_id = targets[0]
+            .backing
+            .as_ref()
+            .unwrap()
+            .leased_agent
+            .id
+            .clone();
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1, "prepared unactivated lease must expire");
+        let after = worker.agent_moves.targets();
+        assert!(
+            after[0].retired && !after[0].lease_expired,
+            "expired unactivated target must be permanently retired and ineligible for Return"
+        );
+        leased_id
+    };
+
+    reboot_worker(&mut fixture).await;
+
+    {
+        let worker = fixture.workers[0].lock().await;
+        assert!(
+            worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+            "worker restart must not reinstate an expired unactivated Move lease"
+        );
+        assert!(
+            worker
+                .agent_moves
+                .reconcilable_backing_caller(&leased_agent_id)
+                .is_none(),
+            "unactivated expired target must not expose caller bindings for Return reconciliation"
+        );
+    }
+
+    // Retry from the home kernel: ActivateTarget reports expiry before activation, AbortTarget
+    // proves the target never activated, and home rolls back cleanly so the agent is unfenced,
+    // restored at home, and immediately usable again (including a fresh Move generation).
+    let rollback_err = dispatch_move_value(
+        &fixture,
+        serde_json::json!({
+            "MoveAgentToRemote": {
+                "session_id": session,
+                "agent_ref": fixture.agent_id,
+                "machine_ref": fixture.presences[0].machine_id,
+            }
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        rollback_err.contains("expired before activation") && rollback_err.contains("rolled back"),
+        "expected verified rollback error after pre-activation lease expiry: {rollback_err}"
+    );
+    {
+        let home = fixture.home.lock().await;
+        let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+        assert!(
+            agent.remote_execution().is_none(),
+            "verified rollback must restore agent to home execution"
+        );
+        assert!(
+            agent.agent_move().is_none(),
+            "verified rollback must clear unsettled Move status"
+        );
+        assert!(
+            !home
+                .agent_moves
+                .dispatch_fenced(&session, &fixture.agent_id),
+            "verified rollback must release the home dispatch fence so the agent is usable again"
+        );
+    }
+
+    // Fresh Move generation succeeds cleanly now that the stalled generation rolled back.
+    let moved = dispatch_move_value(
+        &fixture,
+        serde_json::json!({
+            "MoveAgentToRemote": {
+                "session_id": session,
+                "agent_ref": fixture.agent_id,
+                "machine_ref": fixture.presences[1].machine_id,
+            }
+        }),
+    )
+    .await
+    .expect("fresh Move generation succeeds after verified rollback");
+    assert!(matches!(
+        moved,
+        crate::local::LocalDaemonResponse::AgentMovedToRemote { .. }
+    ));
+    {
+        let home = fixture.home.lock().await;
+        assert!(
+            home.agents()
+                .get_agent(&fixture.agent_id)
+                .unwrap()
+                .remote_execution()
+                .is_some(),
+            "agent can be moved cleanly after verified rollback of expired committed Move"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_expired_backing_retains_native_checkpoint_for_return_without_execution_admission() {
+    use sha2::{Digest, Sha256};
+
+    let (mut fixture, session, _) = crash_fixture().await;
+    move_request(&fixture, &session, true).await;
+
+    let session_uuid = "00000000-0000-0000-0000-000000000804";
+    let checkpoint_contents = b"retained codex native session bytes\n".to_vec();
+    let artifact_sha256 = format!("{:x}", Sha256::digest(&checkpoint_contents));
+    let checkpoint: crate::provider::ProviderNativeCheckpoint = serde_json::from_value(
+        serde_json::json!({
+            "format": "codex-jsonl-v1",
+            "relative_path": format!(
+                "sessions/2026/12/01/rollout-2026-12-01T00-00-00-{session_uuid}.jsonl"
+            ),
+            "binding": {
+                "provider": "codex",
+                "session_id": session_uuid,
+                "account_sha256": "a".repeat(64),
+                "model": "gpt-6-luna",
+                "variant": "low",
+                "cli_version": "codex-cli 0.159.3",
+                "source_os": "linux",
+                "artifact_sha256": artifact_sha256,
+            },
+            "contents": checkpoint_contents,
+        }),
+    )
+    .expect("construct native checkpoint");
+
+    let (identity, context, backing_session_id, backing_agent_id, expected_caller) = {
+        let operation = move_journal(&fixture, &session).await;
+        let op_id = operation["identity"]["operation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let home = fixture.home.lock().await;
+        let moved = home.agents().get_agent(&fixture.agent_id).unwrap();
+        let remote = moved.remote_execution().unwrap().clone();
+        let mut worker = fixture.workers[0].lock().await;
+
+        // Attach the retained native checkpoint artifact and required native resume state
+        // to the worker's Move target (as happens when moving an imported Codex agent that
+        // never ran a turn on the worker).
+        let native_bytes = serde_json::to_vec(&checkpoint).unwrap();
+        let native_sha = format!("{:x}", Sha256::digest(&native_bytes));
+        let native_path = worker
+            .agent_moves
+            .artifact_path(&op_id, crate::agent_move::AgentMoveArtifactKind::Native);
+        std::fs::create_dir_all(native_path.parent().unwrap()).unwrap();
+        std::fs::write(&native_path, &native_bytes).unwrap();
+
+        let mut target = worker.agent_moves.target(&op_id).unwrap();
+        target.capture.native = Some(crate::agent_move::AgentMoveArtifact {
+            size_bytes: native_bytes.len() as u64,
+            sha256: native_sha,
+        });
+        target.capture.checkpoint_binding = Some(checkpoint.binding().clone());
+        let caller = target
+            .backing
+            .as_ref()
+            .and_then(|b| b.agent_caller.clone());
+        worker.agent_moves.replace_target_for_test(target).unwrap();
+
+        let lease = worker.leased_agents.get(&remote.leased_agent_id).unwrap();
+        let backing_session_id = lease.backing_session_id.clone();
+        let backing_agent_id = lease.backing_agent_id.clone();
+        let mut backing_agent = worker.agents().get_agent(&backing_agent_id).unwrap();
+        backing_agent.set_provider_resume_state(
+            crate::provider::ProviderResumeState::from_codex_thread_id(session_uuid)
+                .requiring_native_session("codex", session_uuid, Some(checkpoint.binding().clone())),
+        );
+        worker.agents().restore_agent(backing_agent);
+        worker
+            .retain_agent_move_backing(&op_id, &remote.leased_agent_id)
+            .unwrap();
+
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1);
+
+        let thumb = crate::runtime::terminal_pairings::public_key_thumbprint;
+        let identity = crate::agent_move::AgentMoveIdentity {
+            operation_id: "row804m-return-native".into(),
+            generation: 2,
+            home_kernel_id: home.config.daemon_id.clone(),
+            home_session_id: session.clone(),
+            home_agent_id: fixture.agent_id.clone(),
+            owner_user_id: moved.owner_user_id().into(),
+            source_kernel_id: worker.config.daemon_id.clone(),
+            target_kernel_id: home.config.daemon_id.clone(),
+            home_key_thumbprint: thumb(&home.config.relay_public_key),
+            source_key_thumbprint: thumb(&worker.config.relay_public_key),
+            target_key_thumbprint: thumb(&home.config.relay_public_key),
+            target_public_key: home.config.relay_public_key.clone(),
+        };
+        let context = crate::transport::relay_peer::RemoteSkillSyncContext {
+            home_kernel_id: home.config.daemon_id.clone(),
+            home_session_id: session.clone(),
+            home_agent_id: fixture.agent_id.clone(),
+            leased_agent_id: remote.leased_agent_id.clone(),
+        };
+        (
+            identity,
+            context,
+            backing_session_id,
+            backing_agent_id,
+            caller,
+        )
+    };
+
+    reboot_worker(&mut fixture).await;
+
+    {
+        let worker = fixture.workers[0].lock().await;
+        assert!(
+            worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+            "expired worker lease stays absent after reboot"
+        );
+        assert!(
+            worker
+                .agent_moves
+                .target_for_agent(&backing_session_id, &backing_agent_id)
+                .is_none(),
+            "expired Move target must remain excluded from execution admission"
+        );
+        assert!(
+            worker
+                .agent_moves
+                .target_for_return_source(&backing_session_id, &backing_agent_id)
+                .is_some(),
+            "validated expired Move target remains reachable for Return checkpoint lookup"
+        );
+    }
+
+    // Peer ProbeSource reconciles the expired backing and exposes the retained Codex checkpoint
+    // compatibility instead of failing with "source provider run is unavailable after restart".
+    let worker_router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(fixture.workers[0].clone(), 8);
+    let probe = worker_router
+        .runtime_state()
+        .agent_move_peer_request(
+            crate::agent_move::peer::AgentMovePeerRequest::ProbeSource {
+                identity: identity.clone(),
+                context: context.clone(),
+            },
+            expected_caller.clone(),
+        )
+        .await
+        .expect("ProbeSource must succeed using retained native checkpoint after expiry and restart");
+    match probe {
+        crate::agent_move::peer::AgentMovePeerResponse::SourceCompatible { native, .. } => {
+            assert_eq!(
+                native,
+                Some(checkpoint.binding().move_compatibility()),
+                "ProbeSource must return compatibility from the retained checkpoint"
+            );
+        }
+        other => panic!("expected SourceCompatible, got {other:?}"),
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let prepared = worker_router
+            .runtime_state()
+            .agent_move_peer_request(
+                crate::agent_move::peer::AgentMovePeerRequest::PrepareSource {
+                    identity,
+                    context,
+                },
+                expected_caller,
+            )
+            .await
+            .expect("PrepareSource must capture the retained verified native checkpoint after expiry and restart");
+        match prepared {
+            crate::agent_move::peer::AgentMovePeerResponse::SourcePrepared { capture } => {
+                assert_eq!(
+                    capture.checkpoint_binding.as_ref(),
+                    Some(checkpoint.binding()),
+                    "PrepareSource capture must carry the retained native checkpoint binding"
+                );
+                assert!(
+                    capture.native.is_some(),
+                    "PrepareSource capture must include the retained native checkpoint artifact"
+                );
+            }
+            other => panic!("expected SourcePrepared, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_lost_activation_reply_then_lease_expiry_recovers_home_and_allows_return() {
+    let (mut fixture, session, original) = crash_fixture().await;
+    let journal = fixture.workers[0]
+        .lock()
+        .await
+        .config
+        .private_runtime_state_root()
+        .join("agent-moves");
+    std::fs::create_dir_all(&journal).unwrap();
+    let marker = journal.join("crash-after-phase-for-test");
+    std::fs::write(&marker, "target:active").unwrap();
+
+    let request = crate::local::LocalDaemonRequest::MoveAgentToRemote(
+        crate::local::MoveAgentToRemoteRequest {
+            session_id: session.clone(),
+            agent_ref: fixture.agent_id.clone(),
+            machine_ref: fixture.presences[0].machine_id.clone(),
+        },
+    );
+    let home = fixture.home.clone();
+    let task = tokio::spawn(async move {
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity(home, 8);
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "row804m-lost-activate",
+            None,
+            None,
+            &request,
+        );
+        router.dispatch(command, request).await
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while marker.exists() {
+            assert!(
+                !task.is_finished(),
+                "Move ended before worker persisted target:active"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker must reach target:active boundary");
+    task.abort();
+    let _ = task.await;
+
+    // Home never received the activation acknowledgement (stays Committed), while the worker
+    // already persisted active=true and its commit receipt.
+    reboot_app(&fixture.home).await;
+    reboot_worker(&mut fixture).await;
+    fixture
+        .home
+        .lock()
+        .await
+        .remote_relay_inventory_projection_store()
+        .update(Default::default(), fixture.presences.clone());
+
+    let retained_workspace = {
+        let mut worker = fixture.workers[0].lock().await;
+        let targets = worker.agent_moves.targets();
+        assert_eq!(targets.len(), 1);
+        assert!(
+            targets[0].ready && targets[0].active && targets[0].composition.commit.is_some(),
+            "worker must have persisted activation before reply loss"
+        );
+        let backing = targets[0].backing.as_ref().unwrap();
+        let workspace = PathBuf::from(
+            backing
+                .agent
+                .worktree_id()
+                .unwrap_or(backing.session.worktree_id()),
+        );
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1, "activated worker lease must expire");
+        let after = worker.agent_moves.targets();
+        assert!(
+            after[0].retired
+                && after[0].active
+                && after[0].lease_expired
+                && after[0].composition.commit.is_some(),
+            "expiry after activation must retain active commit receipt and Return eligibility"
+        );
+        workspace
+    };
+    reboot_worker(&mut fixture).await;
+    std::fs::write(
+        retained_workspace.join("input"),
+        b"survived lost activation reply and expiry\n",
+    )
+    .unwrap();
+
+    // Home retries the unsettled Committed Move: ActivateTarget replays the durable commit
+    // receipt WITHOUT reopening execution admission on the expired worker lease.
+    move_request(&fixture, &session, true).await;
+    {
+        let worker = fixture.workers[0].lock().await;
+        assert!(
+            worker.leased_agents.is_empty() && worker.execution_leases.is_empty(),
+            "replaying durable commit receipt must not reopen execution admission on expired lease"
+        );
+    }
+    let settled = move_journal(&fixture, &session).await;
+    assert_eq!(settled["phase"]["phase"], "complete");
+
+    // Return-to-local now succeeds cleanly and recovers the retained workspace files.
+    let returned = move_request(&fixture, &session, false).await;
+    assert!(matches!(
+        returned,
+        crate::local::LocalDaemonResponse::AgentMovedToLocal { .. }
+    ));
+    let home = fixture.home.lock().await;
+    let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+    assert!(agent.remote_execution().is_none());
+    let returned_path = PathBuf::from(agent.worktree_id().unwrap());
+    assert_ne!(returned_path, original);
+    assert_eq!(
+        std::fs::read(returned_path.join("input")).unwrap(),
+        b"survived lost activation reply and expiry\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_activation_and_expiry_boundary_preserves_both_orderings_atomically() {
+    // Ordering A: activation commits first, then concurrent expiry runs (and stale pre-activation
+    // clone cannot overwrite activation).
+    {
+        let (fixture, session, _) = crash_fixture().await;
+        interrupt_public_move(&fixture, &session, "committed").await;
+        let worker = fixture.workers[0].lock().await;
+        let pre_activation = worker.agent_moves.targets()[0].clone();
+        assert!(pre_activation.ready && !pre_activation.active && !pre_activation.retired);
+        let identity = pre_activation.capture.identity.clone();
+        let readiness = pre_activation.composition.readiness.clone().unwrap();
+        let leased_id = pre_activation
+            .backing
+            .as_ref()
+            .unwrap()
+            .leased_agent
+            .id
+            .clone();
+
+        let committed = worker
+            .agent_moves
+            .commit_target_activation(&identity, &readiness, 12_345)
+            .expect("activation commits atomically");
+        assert_eq!(committed.committed_at_ms, 12_345);
+
+        let mut stale_expired = pre_activation.clone();
+        stale_expired.retired = true;
+        stale_expired.lease_expired = false;
+        assert!(
+            worker.agent_moves.save_target(stale_expired).is_err(),
+            "stale pre-activation clone must never overwrite a committed activation"
+        );
+
+        worker
+            .agent_moves
+            .expire_backing(&leased_id)
+            .expect("expiry evaluates live target under store mutex");
+        let after = worker.agent_moves.target(&identity.operation_id).unwrap();
+        assert!(
+            after.retired
+                && after.active
+                && after.lease_expired
+                && after.composition.commit.as_ref() == Some(&committed),
+            "expiry after activation preserves active commit receipt and Return eligibility"
+        );
+        let replayed = worker
+            .agent_moves
+            .commit_target_activation(&identity, &readiness, 99_999)
+            .expect("replaying activation returns exact durable commit receipt");
+        assert_eq!(replayed, committed);
+        assert!(
+            worker
+                .agent_moves
+                .reconcilable_backing_caller(&leased_id)
+                .is_some(),
+            "activated target retired by expiry remains Return-reconcilable"
+        );
+    }
+
+    // Ordering B: expiry wins first, then concurrent activation runs and fails with pre-activation
+    // expiry error without resurrecting activation or Return eligibility.
+    {
+        let (fixture, session, _) = crash_fixture().await;
+        interrupt_public_move(&fixture, &session, "committed").await;
+        let worker = fixture.workers[0].lock().await;
+        let pre_activation = worker.agent_moves.targets()[0].clone();
+        let identity = pre_activation.capture.identity.clone();
+        let readiness = pre_activation.composition.readiness.clone().unwrap();
+        let leased_id = pre_activation
+            .backing
+            .as_ref()
+            .unwrap()
+            .leased_agent
+            .id
+            .clone();
+
+        worker
+            .agent_moves
+            .expire_backing(&leased_id)
+            .expect("expiry wins before activation");
+        let err = worker
+            .agent_moves
+            .commit_target_activation(&identity, &readiness, 12_345)
+            .expect_err("activation after pre-activation expiry must fail")
+            .to_string();
+        assert!(
+            err.contains("expired before activation and was retired"),
+            "unexpected error: {err}"
+        );
+        let after = worker.agent_moves.target(&identity.operation_id).unwrap();
+        assert!(
+            after.retired
+                && !after.active
+                && !after.lease_expired
+                && after.composition.commit.is_none(),
+            "pre-activation expiry stays permanently retired with no commit or Return eligibility"
+        );
+        assert!(
+            worker
+                .agent_moves
+                .reconcilable_backing_caller(&leased_id)
+                .is_none(),
+            "unactivated expired target exposes no Return caller bindings"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row804m_expiry_during_public_activate_target_rolls_back_on_same_attempt() {
+    let (fixture, session, _) = crash_fixture().await;
+    interrupt_public_move(&fixture, &session, "committed").await;
+
+    // Arm the worker activation pause so the public ActivateTarget call passes its initial target
+    // read and pauses right before `prepare_agent_move_capabilities`; expire the lease while it is
+    // mid-activation and resume so the SAME Home retry rolls back cleanly.
+    let worker_moves = {
+        let worker = fixture.workers[0].lock().await;
+        worker.agent_moves.arm_activation_pause_for_test();
+        worker.agent_moves.clone()
+    };
+    let entered_fut = worker_moves.wait_activation_entered_for_test();
+    tokio::pin!(entered_fut);
+
+    let home = fixture.home.clone();
+    let agent_id = fixture.agent_id.clone();
+    let machine_id = fixture.presences[0].machine_id.clone();
+    let retry_session = session.clone();
+    let retry_task = tokio::spawn(async move {
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity(home, 8);
+        let request = crate::local::LocalDaemonRequest::MoveAgentToRemote(
+            crate::local::MoveAgentToRemoteRequest {
+                session_id: retry_session,
+                agent_ref: agent_id,
+                machine_ref: machine_id,
+            },
+        );
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "row804m-mid-activate-expiry",
+            None,
+            None,
+            &request,
+        );
+        router.dispatch(command, request).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(15), entered_fut)
+        .await
+        .expect("public ActivateTarget must reach capability check after initial target read");
+
+    {
+        let mut worker = fixture.workers[0].lock().await;
+        let prev_role = worker.config.kernel_runtime_role;
+        worker.config.kernel_runtime_role = crate::config::KernelRuntimeRole::RemoteLeaseWorker;
+        let expired = crate::app::RemoteLeaseRuntime::new(&mut worker)
+            .reconcile_expired_execution_leases(u64::MAX)
+            .unwrap();
+        worker.config.kernel_runtime_role = prev_role;
+        assert_eq!(expired.len(), 1, "unactivated lease must expire mid-activation");
+    }
+    worker_moves.resume_activation_for_test();
+
+    let rollback_err = tokio::time::timeout(Duration::from_secs(15), retry_task)
+        .await
+        .expect("same-attempt retry must complete rollback without hanging")
+        .unwrap()
+        .expect_err("mid-activation expiry must roll back on that same attempt")
+        .to_string();
+    assert!(
+        rollback_err.contains("expired before activation") && rollback_err.contains("rolled back"),
+        "expected verified rollback error on the same attempt: {rollback_err}"
+    );
+    let home = fixture.home.lock().await;
+    let agent = home.agents().get_agent(&fixture.agent_id).unwrap();
+    assert!(agent.remote_execution().is_none());
+    assert!(agent.agent_move().is_none());
+    assert!(!home
+        .agent_moves
+        .dispatch_fenced(&session, &fixture.agent_id));
+}

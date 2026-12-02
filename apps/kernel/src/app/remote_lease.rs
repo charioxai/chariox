@@ -319,6 +319,15 @@ impl<'a> RemoteLeaseRuntime<'a> {
         };
         let owner = owner
             .or_else(|| {
+                (!self.app.leased_agents.contains_key(leased_agent_id))
+                    .then(|| {
+                        self.app
+                            .agent_moves
+                            .reconcilable_backing_caller(leased_agent_id)
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
                 self.app
                     .worker_steer_receipts
                     .caller_for_leased_agent(leased_agent_id)
@@ -426,6 +435,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 
     pub(crate) fn destroy_execution_lease(&mut self, lease_id: &str) -> Result<(), DaemonError> {
+        self.destroy_execution_lease_inner(lease_id, false)
+    }
+
+    fn destroy_execution_lease_inner(
+        &mut self,
+        lease_id: &str,
+        expired: bool,
+    ) -> Result<(), DaemonError> {
         if !self.app.execution_leases.contains_key(lease_id) {
             return if self
                 .app
@@ -448,7 +465,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .map(|agent| agent.id.clone())
             .collect::<Vec<_>>();
         for agent_id in agent_ids {
-            self.destroy_leased_agent(&agent_id)?;
+            self.destroy_leased_agent_inner(&agent_id, expired)?;
         }
         self.app.execution_leases.remove(lease_id);
         if let Some(caller) = self.app.execution_lease_callers.remove(lease_id) {
@@ -483,7 +500,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .map(|lease| lease.id.clone())
             .collect::<Vec<_>>();
         for lease_id in &expired_lease_ids {
-            self.destroy_execution_lease(lease_id)?;
+            self.destroy_execution_lease_inner(lease_id, true)?;
         }
         Ok(expired_lease_ids)
     }
@@ -969,6 +986,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
         &mut self,
         leased_agent_id: &str,
     ) -> Result<(), DaemonError> {
+        self.destroy_leased_agent_inner(leased_agent_id, false)
+    }
+
+    fn destroy_leased_agent_inner(
+        &mut self,
+        leased_agent_id: &str,
+        expired: bool,
+    ) -> Result<(), DaemonError> {
         let Some(agent) = self.app.leased_agents.get(leased_agent_id).cloned() else {
             return if self
                 .app
@@ -987,7 +1012,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
             candidate.id != leased_agent_id
                 && candidate.backing_session_id == agent.backing_session_id
         });
-        self.app.agent_moves.retire_backing(leased_agent_id)?;
+        if expired {
+            self.app.agent_moves.expire_backing(leased_agent_id)?;
+        } else {
+            self.app.agent_moves.retire_backing(leased_agent_id)?;
+        }
         let mut phase = self
             .app
             .leased_agent_cleanup_phases
