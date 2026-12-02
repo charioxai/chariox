@@ -487,6 +487,10 @@ async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_ru
             serde_json::json!({"QueryRecall": {}}),
             serde_json::json!({"SearchRecall": {"query": "deploy"}}),
             serde_json::json!({"SemanticSearchRecall": {"query": "deploy"}}),
+            // Agent mode's Room picks the agent that searches; its candidates span every Room.
+            serde_json::json!({"SemanticSearchRecall": {
+                "query": "deploy", "mode": "agent", "session_id": room.session_id,
+            }}),
         ] {
             let recalled = request(
                 &mut socket,
@@ -495,7 +499,7 @@ async fn a_placed_job_gets_a_credential_of_its_own_exec_for_its_room_while_it_ru
             .await;
             assert_eq!(
                 recalled["error"]["code"], "kernel_access_denied",
-                "room agent tools {room_agent_tools}: recall without a Room as {recall}: {recalled}"
+                "room agent tools {room_agent_tools}: recall across Rooms as {recall}: {recalled}"
             );
         }
         let own_recall = request(

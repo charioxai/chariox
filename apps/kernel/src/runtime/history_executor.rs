@@ -21,12 +21,17 @@ use crate::runtime::projection::DaemonConfigProjectionStore;
 use crate::runtime::state::KernelRuntimeState;
 use std::time::Instant;
 
-/// A recall that names no room searches every room's history.
+/// A recall that names no room searches every room's history. So does an agent-mode semantic
+/// recall: its room only picks the focused agent that runs the search, whose candidates come
+/// from every room.
 pub(crate) fn recall_across_rooms(request: &LocalDaemonRequest) -> bool {
     match request {
         LocalDaemonRequest::QueryRecall(recall) => recall.session_id.is_none(),
         LocalDaemonRequest::SearchRecall(recall) => recall.session_id.is_none(),
-        LocalDaemonRequest::SemanticSearchRecall(recall) => recall.session_id.is_none(),
+        LocalDaemonRequest::SemanticSearchRecall(recall) => {
+            recall.session_id.is_none()
+                || recall.mode.unwrap_or_default() == SemanticSearchRecallMode::Agent
+        }
         _ => false,
     }
 }
@@ -34,7 +39,7 @@ pub(crate) fn recall_across_rooms(request: &LocalDaemonRequest) -> bool {
 /// MP-08 / MP-11: an agent's history is its trace, so a room member reads only the agents the
 /// room shows them the trace of (`can_view_agent_trace_owned_by`). An outline keeps the visible
 /// agents (a view lists every agent of the room); blob content of a hidden agent is refused.
-/// Recall without a room searches every room's history, so only the kernel's owner may.
+/// Recall across rooms searches every room's history, so only the kernel's owner may.
 pub(crate) async fn authorize_history_request(
     runtime_state: &KernelRuntimeState,
     caller_user_id: &str,
@@ -45,7 +50,7 @@ pub(crate) async fn authorize_history_request(
             user_id: caller_user_id.to_string(),
             owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
             resource: "every room's history".into(),
-            operation: "recall without a room",
+            operation: "recall across rooms",
         });
     }
     let session_id = match &request {
