@@ -24,6 +24,14 @@
 //           Select all four with --only WT-5.
 //   WT-10   a declared wait, then a person's message: a turn runs, the agent is idle, the declared wake is cancelled unfired.
 //   SC-5    nothing armed: stop_ends empty, and Stop answers at once without error.
+//   WT-7    runs last, alone: a watched process, a command the net adopted and a declared wait, each in its own Room, then a cold
+//           restart of the drill kernel. Within 30 s each Room settles on an allowed outcome (watched: lost and not waiting, or
+//           re-adopted and waiting; adopted: waiting on the same process, or lost; declared: still waiting), and no Room is ever
+//           waiting without a live wake.
+//   WT-9    a declared wait (60 s) fires once; after its check-in turn the agent is idle, or waiting on a new declared wait.
+//   WT-11   the agent runs one short sub-agent with chariox.agents.run: while it runs the parent is working (inline) or waiting
+//           with stop_ends naming the sub-agent; after its result the parent is idle, and it is never waiting with an empty list.
+//   SC-1b   a terminal wait and a watched process: stop_ends names a terminal and a command; Stop ends both and the agent is idle.
 //   WT-12   a sampler reads every agent of every drill Room every 2 s; no agent is waiting without a live wake or a waiting task.
 // Run: node scripts/drills/wait-paths-cells.mjs --kernel-binary <path> --token-file <file>
 //   --state-root /root/.chariox/dev/<lane>/state --evidence-dir <dir> [--provider claude|codex|opencode] [--link-profile <dir>]
@@ -51,6 +59,7 @@ const only = flags.get("--only")?.split(",").filter(Boolean).map(id => partOf[id
 const parallel = Math.max(1, Number(flags.get("--parallel") ?? 3))
 const SHELL = provider === "claude" ? "the Bash tool" : "your shell tool"
 const NO_WAIT = "Do NOT call events_yield, and do not wait, poll or sleep."
+const IDS = "Pass this turn's task_id and origin_prompt_id to every chariox tool you call."
 const WOKEN = " If you are later woken because it ended, reply with RESULT exit=<its exit code> and nothing else."
 const passEnv = Object.fromEntries(["RUSTUP_HOME", "CARGO_HOME"].filter(key => process.env[key]).map(key => [key, process.env[key]]))
 const k = await startDrillKernel({ label: "waits868", binary: need("--kernel-binary"), stateRoot: need("--state-root"), evidence, extraEnv: { CHARIOX_ROOM_AGENT_TOOLS: "1", ...passEnv } })
@@ -388,6 +397,113 @@ try {
       await keep("SC-5", r)
       cell("SC-5", !!(answered && before.ms !== null && !before.stop_ends.length && !stopped.error && stopped.ms < 3000 && after.word === "idle"), { before, stop: stopped, after })
     },
+    "WT-9": async () => {
+      const r = await room("wt-9")
+      const wake = await arm(r, `${IDS} ${declare("WT9 check-in", 60000)} When a wake for it arrives later, reply with the single word CHECKED and end your turn.`, isDeclared)
+      const waiting = wake && await waitingSeen(r, "declared")
+      const fired = waiting && await until(async () => { const w = await wakeById(r, wake.id); return w?.fire_count >= 1 ? w : null }, "the declared wait fires", 180000).catch(() => null)
+      const checked = !!fired && await turnsSettle(r, 2)
+      const after = checked ? await becomes(r, s => idleBoth(s) || (s.word === "waiting" && s.live_wakes.length > 0), 10000) : null
+      // Declaring again after the check-in is the agent's choice: then it waits on the new wait, never on the fired one.
+      const again = after?.word === "waiting" && (await wakesOf(r)).some(w => live(w) && isDeclared(w) && w.id !== wake.id)
+      const final = wake && await wakeById(r, wake.id)
+      await keep("WT-9", r)
+      cell("WT-9", !!(checked && after.ms !== null && (again || idleBoth(after)) && final?.fire_count === 1 && !live(final)), { wake: brief(wake), waiting, fired: brief(fired), after, declared_again: again, final: brief(final) })
+    },
+    "WT-11": async () => {
+      const r = await room("wt-11")
+      await prompt(r, `${IDS} Start one helper agent with the chariox.agents.run tool: one worker named "helper" whose brief is "Reply with the single word DONE and nothing else." Then end your turn without waiting for it. ${NO_WAIT} When the helper's answer reaches you, reply with the single word GOT-DONE and end your turn.`)
+      // The parent read every 500 ms from the prompt until the child has answered, its result reached the parent and the parent is idle.
+      const samples = [], t0 = Date.now()
+      let kid = null, kidDone = false, final = null
+      while (!final && Date.now() - t0 < 360000) {
+        const s = await statusOf(r)
+        kid ??= await k.rpc(listDescendantsRequest(r.R, r.agent)).then(x => x.AgentTree.tree.nodes.find(n => n.agent_id !== r.agent)?.agent_id ?? null, () => null)
+        if (kid && !kidDone) kidDone = done(await turnsOf({ R: r.R, agent: kid })).length >= 1
+        samples.push({ t: Date.now() - t0, kid_running: !!kid && !kidDone, ...s })
+        const turns = await turnsOf(r)
+        if (kidDone && idleBoth(s) && turns.length && turns.every(turn => turn.lifecycle === "completed") && turns.some(turn => whole(turn).includes("GOT-DONE"))) final = s
+        else await delay(500)
+      }
+      save("WT-11-reads.json", samples)
+      if (kid) save("WT-11-kid-turns.json", await turnsOf({ R: r.R, agent: kid }))
+      await keep("WT-11", r)
+      const during = samples.filter(s => s.kid_running)
+      const waited = during.filter(s => s.word === "waiting")
+      const mode = waited.length ? "waited" : during.length ? "inline" : "unseen"
+      const empty = samples.filter(s => s.word === "waiting" && !s.stop_ends.length)
+      const named = waited.every(s => s.stop_ends.some(e => e.kind === "sub_agent"))
+      const pass = !!(kid && kidDone && final && !empty.length && named)
+      cell("WT-11", pass && mode === "unseen" ? null : pass, { kid, kid_done: kidDone, mode, while_running: during.slice(0, 3), waiting_unnamed: waited.filter(s => !s.stop_ends.some(e => e.kind === "sub_agent")).slice(0, 3), waiting_empty: empty.slice(0, 3), final })
+    },
+    "SC-1b": async () => {
+      const r = await room("sc-1b")
+      const proc = await arm(r, `${IDS} Do these four steps in order. 1) Call the chariox.terminal_open tool to open a terminal. 2) Call the chariox.terminal_send tool with its terminal_id, text "sleep 300" and enter true. 3) Call the chariox.events.terminal tool with that terminal_id, until ["finished"], the after_offset terminal_send returned, and label "SC1b terminal". 4) Call the chariox.events.process tool with argv ["sleep","300"] and label "SC1b command". ${NO_WAIT} Then end your turn at once with the single word ARMED. If you are later woken, reply with the single word WOKEN.`, w => isProcess(w) && w.label === "SC1b command")
+      const term = proc && await until(async () => (await wakesOf(r)).find(w => live(w) && w.kind === "terminal"), "the terminal wait is armed", 30000).catch(() => null)
+      const waiting = term && await waitingSeen(r, "background_command")
+      const armed = waiting ? await becomes(r, s => s.stop_ends.some(e => e.kind === "terminal") && s.stop_ends.some(e => e.kind === "command"), 10000) : null
+      if (!armed || armed.ms === null) { await keep("SC-1b", r); return cell("SC-1b", false, { why: "stop_ends never named a terminal and a command", process: brief(proc), terminal: brief(term), read: armed }) }
+      const stopped = await stopAgent(r)
+      const pid = pidOf(proc)
+      const after = await becomes(r, s => idleBoth(s) && !s.stop_ends.length && !s.live_wakes.length && (!pid || gone(pid)), 5000)
+      const terminalAfter = await wakeById(r, term.id)
+      await keep("SC-1b", r)
+      cell("SC-1b", !stopped.error && after.ms !== null && !!terminalAfter && !live(terminalAfter), { stop_ends: armed.stop_ends, stop: stopped, pid, pid_gone: !pid || gone(pid), terminal_after: brief(terminalAfter), after })
+    },
+    // Three waits, then a cold restart of the kernel (killed, started again on its state; the Vault is unlocked and every
+    // Room attached again, as a client does). Each Room is read every 500 ms for 30 s.
+    "WT-7": async () => {
+      const noted = " If you are later woken or told about it, do not start anything again: reply with the single word NOTED and end your turn."
+      const trio = await Promise.all(["wt-7p", "wt-7n", "wt-7d"].map(room))
+      const armed = await Promise.all([
+        arm(trio[0], `${IDS} ${kernelStarted("WT7p", "sleep 600")}${noted}`, w => isProcess(w) && w.label === "WT7p"),
+        arm(trio[1], `${IDS} ${leaveRunning("sleep 600")}${noted}`, adopted("left_running", "below_provider")),
+        arm(trio[2], `${IDS} ${declare("WT7d", 600000)}${noted}`, isDeclared),
+      ])
+      const pids = armed.map(pidOf)
+      // Only the exact processes the drill saw (start time), and a zombie counts as gone.
+      const same = pid => { const stat = pid > 1 && procStat(pid); return !!stat && stat[0] !== "Z" && stat[19] === seen.get(pid) }
+      const cleanup = () => { for (const pid of pids) if (same(pid)) try { process.kill(pid, "SIGKILL") } catch {} }
+      if (armed.some(w => !w)) {
+        for (const [i, r] of trio.entries()) await keep(`WT-7${"pnd"[i]}`, r)
+        cleanup()
+        return cell("WT-7", false, { why: "a wait was never armed", armed: armed.map(brief) })
+      }
+      const before = await Promise.all(trio.map(statusOf))
+      const kernelPid = await k.coldRestart("SIGKILL")
+      await k.rpc({ UnlockCredentialVault: { passphrase, duration: { kind: "until_kernel_stops" }, surface: "terminal" } })
+      for (const r of trio) await reattach(r)
+      k.note("wt7-restarted", { pid: kernelPid })
+      // The armed wake, or the live wake that holds the same process after the restart.
+      const wakeFor = (wakes, orig, pid) => wakes.find(w => w.id === orig.id && live(w)) ?? wakes.find(w => live(w) && pid && pidOf(w) === pid) ?? wakes.find(w => w.id === orig.id) ?? null
+      const outcomeOf = (i, s, w, pid) => {
+        if (i === 2) return w && live(w) && s.word === "waiting" ? "waiting" : null
+        if (w?.state === "lost" && s.word !== "waiting" && s.tree !== "waiting") return "lost"
+        if (w && live(w) && same(pid) && s.word === "waiting") return i === 0 ? "re-adopted" : "waiting"
+        return null
+      }
+      const watch = async (r, i) => {
+        const orig = armed[i], pid = pids[i], reads = [], t0 = Date.now()
+        let settled = null
+        while (Date.now() - t0 < 30000) {
+          const s = await statusOf(r).catch(error => ({ error: String(error.message ?? error).slice(0, 200) }))
+          const w = s.error ? null : wakeFor(await wakesOf(r), orig, pid)
+          reads.push({ t: Date.now() - t0, ...s, wake: brief(w), process_alive: pid ? same(pid) : null })
+          const outcome = s.error ? null : outcomeOf(i, s, w, pid)
+          if (outcome && !settled) settled = { outcome, ms: Date.now() - t0, word: s.word, tree: s.tree, wake: brief(w) }
+          await delay(500)
+        }
+        // Waiting is only true while a wake can end it.
+        const offences = reads.filter(s => (s.word === "waiting" || s.tree === "waiting") && !s.live_wakes?.length)
+        return { room: r.alias, settled, offences: offences.length, first_offence: offences[0] ?? null, last: reads.at(-1), reads }
+      }
+      const seenAfter = await Promise.all(trio.map(watch))
+      save("WT-7-reads.json", seenAfter.map(({ room, reads }) => ({ room, reads })))
+      for (const [i, r] of trio.entries()) await keep(`WT-7${"pnd"[i]}`, r)
+      cleanup()
+      const report = seenAfter.map(({ reads, ...rest }) => rest)
+      cell("WT-7", report.every(x => x.settled && !x.offences), { kernel_pid: kernelPid, armed: armed.map(brief), before, after: report })
+    },
   }
 
   const chosen = Object.keys(cells).filter(id => !only || only.includes(id))
@@ -417,13 +533,17 @@ try {
       await delay(2000)
     }
   })()
-  const queue = [...chosen]
+  // A cold restart reaches every Room: the cells that restart run after all others have finished.
+  const restarts = ["WT-7"]
+  const queue = chosen.filter(id => !restarts.includes(id))
   const worker = async () => {
     for (let id = queue.shift(); id; id = queue.shift()) {
       try { await cells[id]() } catch (error) { cell(id, false, { refused: String(error.message ?? error).slice(0, 400) }) }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(parallel, chosen.length) }, worker))
+  await Promise.all(Array.from({ length: Math.min(parallel, queue.length) }, worker))
+  queue.push(...chosen.filter(id => restarts.includes(id)))
+  await worker()
   sweeping = false
   await sampler
   if (!only || only.includes("WT-12")) cell("WT-12", sweep.samples > 0 && sweep.offences === 0, { rooms: rooms.length, ...sweep })
