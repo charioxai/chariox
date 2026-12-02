@@ -1330,8 +1330,7 @@ try {
           const smo = surface ? new MutationObserver(() => sample()) : null;
           smo?.observe(surface, { childList: true, attributes: true, attributeFilter: ['data-paint-mode', 'data-display-sub-id', 'inert'] });
           globalThis.__cxC10bStop = (cutoffMs = Date.now()) => {
-            sample(cutoffMs);
-            if (activeBinding) { activeBinding.endMs = cutoffMs; activeBinding = null; }
+            if (activeBinding) { activeBinding.endMs = Math.max(activeBinding.startMs, cutoffMs); activeBinding = null; }
             stageMo?.disconnect();
             ancestorMo?.disconnect();
             canvasMo?.disconnect();

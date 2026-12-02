@@ -385,3 +385,43 @@ test('MP-08/MP-10 paced VideoSink commits skipDraw frames synchronously in rAF w
   assert.equal((await second).drawn,true);
  }finally{sink.close();}
 });
+
+test('MP-08/MP-10 timed ACK coalescing never delays 33ms streams and flushes 16.7ms tail within 12ms',async()=>{
+ const f=pushFixture();
+ f.transport.kernelProtocolVersion=536;
+ const origRequest=f.transport.request;
+ f.transport.request=async req=>{
+  const r=await origRequest(req);
+  if(req?.KernelBrowser?.command?.op==='display_ack'){
+   return {KernelBrowser:{result:{...(r?.KernelBrowser?.result??{}),ack_timing:true}}};
+  }
+  return r;
+ };
+ const stream=await attachBrowserDisplay({width:1,height:1},f.transport,{tab_id:'t',generation:1},{idleMs:200,heartbeatMs:5000});
+ stream.presenter.present=async frame=>{stream.presenter.sequence=frame.sequence;return true};
+ try{
+  // Enable timedAcks via first frame.
+  f.emit({sequence:1,kind:'video',key:true});
+  await stream.next();
+  await new Promise(r=>setTimeout(r,30));
+  // 33ms cadence must emit an immediate ACK for every frame (no coalescing delay).
+  for(let seq=2;seq<=6;seq++){
+   await new Promise(r=>setTimeout(r,32));
+   const before=f.ops.filter(c=>c.op==='display_ack').length;
+   f.emit({sequence:seq,kind:'video',key:false});
+   await stream.next();
+   assert.equal(f.ops.filter(c=>c.op==='display_ack').length,before+1,`33ms frame ${seq} must ACK immediately`);
+  }
+  // Rapid sustained <24ms cadence coalesces intermediate ACKs and flushes any held tail within ~12ms.
+  for(let seq=7;seq<=14;seq++){
+   await new Promise(r=>setTimeout(r,3));
+   f.emit({sequence:seq,kind:'video',key:false});
+   await stream.next();
+  }
+  const ackedBeforeFlush=f.ops.filter(c=>c.op==='display_ack').map(c=>c.sequence);
+  assert.ok(ackedBeforeFlush.length<14,`sustained <24ms stream should coalesce intermediate ACKs (got ${ackedBeforeFlush.length})`);
+  await new Promise(r=>setTimeout(r,25));
+  const lastAck=f.ops.filter(c=>c.op==='display_ack').at(-1);
+  assert.equal(lastAck?.sequence,14,'coalesced tail ACK must flush promptly via 12ms timer');
+ }finally{await stream.close()}
+});

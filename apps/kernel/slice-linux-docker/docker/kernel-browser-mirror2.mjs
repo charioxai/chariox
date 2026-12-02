@@ -1579,17 +1579,12 @@ export class Mirror2 {
       }
       const pt = { x: at.x, y: at.y };
       const visible = !entry && at.visible === true;
-      // When inputCapture already holds the session lease (active mirror), inputCapture.run() performs no
-      // CDP focus-emulation transition between point() and mouse dispatch; point() just verified live(id)
-      // and viewport bounds, so avoid a redundant second Runtime.evaluate(hitCheck) round trip.
-      const heldNoTransition = !entry && this.host.browser.inputCapture?.isHeld?.(world.sessionId) === true;
       let checked = false;
       // MP-11: re-validated after focus emulation, immediately before the first
       // physical event; release stays paired even if the page reacts.
       const guard = async () => {
         assertEpoch(); assertNotCancelled(signal); if (checked) return;
         if (entry) { for (const [depth, level] of chain.entries()) await onHost(level, `${m}.hitCheck(${JSON.stringify(depth ? hostPoints[depth] : pt)},${JSON.stringify(ownerOf(level))})`); await inFrame(entry, `${m}.hitCheck(${JSON.stringify(local)},${JSON.stringify(localId(action.node_id))})`); }
-        else if (heldNoTransition) { await assertDoc(); }
         else await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`);
         checked = true;
       };

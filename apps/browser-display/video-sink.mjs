@@ -3,20 +3,23 @@
 // No producer or protection-policy changes.
 const SUSTAINED_FRAMES=8,SUSTAINED_MS=250,SUSTAINED_WAITING=3,FIRST_PRESENT_MS=250;
 export class VideoSink {
- constructor(canvas,onTiming,{direct=false,paced=false,skipDraw=false,sinkWritable=null}={}){
-  this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.skipDraw=Boolean(skipDraw);this.sinkWritable=sinkWritable??null;this.externalSink=false;this.skippedDraw=false;this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
+ constructor(canvas,onTiming,{direct=false,paced=false,skipDraw=false,sinkWritable=null,sinkFactory=null}={}){
+  this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.skipDraw=Boolean(skipDraw);this.sinkWritable=sinkWritable??null;this.sinkFactory=typeof sinkFactory==='function'?sinkFactory:null;this.externalSink=false;this.canvasFull=false;this.skippedDraw=false;this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
   this.visibility=()=>{if(canvas.ownerDocument?.hidden){if(this.raf!==undefined)this.cancelRaf?.(this.raf);this.endFrame();this.commitPending(false);}};
   canvas.ownerDocument?.addEventListener?.('visibilitychange',this.visibility);
  }
  setup(decoder){
   if(this.decoder===decoder)return Boolean(this.track||this.externalSink);
   this.freeze();this.stopTrack();this.decoder=decoder;
-  if(this.sinkWritable){
-   const writable=this.sinkWritable;this.sinkWritable=null;this.externalSink=true;
+  const writable=this.sinkFactory?this.sinkFactory():this.sinkWritable;
+  if(!this.sinkFactory)this.sinkWritable=null;
+  if(writable){
+   this.externalSink=true;
    decoder.setSink(writable);
    if(this.canvas.dataset)this.canvas.dataset.displaySink='worker-track';
    return true;
   }
+  this.externalSink=false;
   const document=this.canvas.ownerDocument,parent=this.canvas.parentElement;
   if(!document?.createElement||!parent)return false;
   let track;
@@ -93,6 +96,7 @@ export class VideoSink {
   if(this.closed)return {drawn:false};
   const decodedAt=result.decodedAt??performance.timeOrigin+performance.now();
   if(result.writtenAt!==undefined){
+   this.canvasFull=false;
    if(image)this.remember(image);
    else{this.last?.close();this.last=null;}
    if(this.awaitingFirst&&this.video?.requestVideoFrameCallback){
@@ -174,6 +178,7 @@ export class VideoSink {
    if(target.height!==frame.height)target.height=frame.height;
    if(this.skipDraw){this.skippedDraw=target===this.canvas;}
    else{target.getContext('2d').drawImage(image,0,0,frame.width,frame.height);if(target===this.canvas)this.skippedDraw=false;}
+   this.canvasFull=false;
    // Row 487: the first frame of a new sink canvas is drawn now but composited on a later frame (desynchronized): the overlay
    // (the frozen previous picture) retires two animation frames later, or FIRST_PRESENT_MS after this draw at most.
    if(this.awaitingFirst&&target!==this.canvas){
@@ -186,9 +191,10 @@ export class VideoSink {
   const committedAt=visible?performance.timeOrigin+performance.now():undefined;
   for(const job of jobs){const drawn=!this.closed&&visible&&job===latest;job.resolve({drawn,decodedAt:job.decodedAt,committedAt});if(!drawn&&!this.closed)this.onTiming('client_present_drop',job.decodedAt);}
  }
+ ensureExternalSink(getDecoder){if(!this.closed&&!this.externalSink&&(this.sinkFactory||this.sinkWritable)&&typeof getDecoder==='function')this.setup(getDecoder());}
  writeExternalFrame(frame){if(!this.closed&&this.externalSink&&this.decoder?.writeSink)this.decoder.writeSink(frame);else frame?.close?.();}
  async syncLast(){
-  if(this.closed||!this.externalSink||this.last||!this.decoder?.lastSinkFrame)return;
+  if(this.closed||!this.externalSink||this.canvasFull||this.last||!this.decoder?.lastSinkFrame)return;
   const frame=await this.decoder.lastSinkFrame();
   if(this.closed){frame?.close?.();return;}
   if(frame){this.last?.close();this.last=frame;}
@@ -206,11 +212,12 @@ export class VideoSink {
   if(!this.video&&!this.track){
    if(this.skippedDraw||this.externalSink){
     this.skippedDraw=false;
-    if(partial&&this.last){
+    if(partial&&this.last&&!this.canvasFull){
      if(this.canvas.width!==frame.width)this.canvas.width=frame.width;
      if(this.canvas.height!==frame.height)this.canvas.height=frame.height;
      this.canvas.getContext('2d').drawImage(this.last,0,0,frame.width,frame.height);
     }
+    this.canvasFull=true;
    }
    return;
   }
@@ -224,14 +231,22 @@ export class VideoSink {
   }
  }
  snapshot(context){
-  if((this.video||this.track||this.skippedDraw||this.externalSink)&&this.last){context.globalCompositeOperation='copy';context.drawImage(this.last,0,0,this.canvas.width,this.canvas.height);context.globalCompositeOperation='source-over';}
-  if((!this.video&&!this.track&&!this.skippedDraw&&!this.externalSink)||this.overlayActive)context.drawImage(this.canvas,0,0);
+  if(this.externalSink&&this.canvasFull){
+   context.globalCompositeOperation='copy';
+   context.drawImage(this.canvas,0,0,this.canvas.width,this.canvas.height);
+   context.globalCompositeOperation='source-over';
+   return true;
+  }
+  let drew=false;
+  if((this.video||this.track||this.skippedDraw||this.externalSink)&&this.last){context.globalCompositeOperation='copy';context.drawImage(this.last,0,0,this.canvas.width,this.canvas.height);context.globalCompositeOperation='source-over';drew=true;}
+  if((!this.video&&!this.track&&!this.skippedDraw&&!this.externalSink)||this.overlayActive){context.drawImage(this.canvas,0,0);drew=true;}
+  return drew;
  }
  freeze(){
-  if((this.video||this.track||this.skippedDraw||this.externalSink)&&this.last){
+  if((this.video||this.track||this.skippedDraw||this.externalSink)&&this.last&&!this.canvasFull){
    const copy=new OffscreenCanvas(this.canvas.width,this.canvas.height);this.snapshot(copy.getContext('2d'));
    this.canvas.getContext('2d').drawImage(copy,0,0);copy.width=1;copy.height=1;
-   this.skippedDraw=false;
+   this.skippedDraw=false;this.canvasFull=true;
   }
  }
  close({preserveFrame=false}={}){

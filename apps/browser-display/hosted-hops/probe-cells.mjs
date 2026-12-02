@@ -530,13 +530,13 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
         if (pf.eventId !== null) {
           for (let i = displayEvents.length - 1; i >= 0; i--) {
             const ev = displayEvents[i];
-            if (ev.subId === pf.subId && ev.eventId === pf.eventId) { idx = i; break; }
+            if (ev.subId === pf.subId && ev.eventId === pf.eventId && ev.at <= pf.at) { idx = i; break; }
           }
         }
         if (idx < 0 && pf.sequence !== null) {
           for (let i = displayEvents.length - 1; i >= 0; i--) {
             const ev = displayEvents[i];
-            if (ev.subId === pf.subId && ev.sequence === pf.sequence) { idx = i; break; }
+            if (ev.subId === pf.subId && ev.sequence === pf.sequence && ev.at <= pf.at) { idx = i; break; }
           }
         }
         if (idx >= 0 && !counted.has(idx)) {

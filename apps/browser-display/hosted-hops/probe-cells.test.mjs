@@ -783,6 +783,23 @@ test('C10b displayWindow isolates measured stage traffic to the exact pixel inte
   const failedWin = buildCellCarrierRecord(start, end, { mirrorUsed: false, displayUsed: true, displaySubIds: ['sub-stage'], displayWindow: null, requireDisplayWindow: true });
   assert.equal(failedWin.displayRoute, 'missing', 'failed displayWindow read must not fall back to cumulative counters');
   assert.equal(failedWin.directDisplayFrames, 0);
+
+  // Inbound wire events arriving after pf.at must not be joined to an earlier presented frame even if sequence/eventId match.
+  const lateEventWin = buildCellCarrierRecord(start, end, {
+    mirrorUsed: false,
+    displayUsed: true,
+    displaySubIds: ['sub-stage'],
+    requireDisplayWindow: true,
+    displayWindow: {
+      startMs: 1000,
+      endMs: 1200,
+      displayEvents: [{ at: 1150, subId: 'sub-stage', eventId: 'ev-1', sequence: 9, transport: 'direct' }],
+      presentedFrames: [{ at: 1100, subId: 'sub-stage', eventId: 'ev-1', sequence: 9 }],
+      displaySubs: [],
+    },
+  });
+  assert.equal(lateEventWin.directDisplayFrames, 0, 'events arriving after presentation timestamp must be ignored');
+  assert.equal(lateEventWin.displayRoute, 'missing');
 });
 
 test('pixel-probe.py target_matches suppresses held intermediate crop and sub-threshold flicker while emitting distinct final paint', async () => {

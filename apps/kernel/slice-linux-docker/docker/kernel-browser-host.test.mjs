@@ -4161,3 +4161,26 @@ test('closing the active tab activates an adjacent remaining user tab before Tar
   await host.request({ op: 'close', tab_id: second.tab_id, generation: second.generation });
   assert.deepEqual(order, [['manageTab', 'close', secondTarget, true]], 'Target.activateTarget(firstTarget) must precede manageTab(close, secondTarget)');
 }));
+
+test('retires spare ownership without closing or overwriting when the person selects it in Chrome native strip', () => using(async ({ host, connection }) => {
+  await host.request({ op: 'open', url: 'https://example.com/one' });
+  await host.warmSpareTarget();
+  const spareId = host.spareTarget.targetId;
+  // Simulate the person selecting the spare target in Chrome's native tab strip.
+  host.tabGroups = { active: async () => spareId, cachedActive: () => spareId };
+  const closed = [];
+  const origClose = host.browser.closePageTarget.bind(host.browser);
+  host.browser.closePageTarget = async (conn, tid) => { closed.push(tid); return origClose(conn, tid); };
+  let created = 0;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Target.createTarget') created++;
+    return origSend(method, params, session);
+  };
+  const opened = await host.request({ op: 'open', url: 'https://example.com/two' });
+  assert.equal(host.spareTarget, null);
+  assert.equal(host.browser.spareTargetId, null);
+  assert.equal(closed.includes(spareId), false, 'selected spare target must never be closed');
+  assert.notEqual(host.tabs.get(opened.tab_id).target_id, spareId, 'subsequent open must create a fresh tab instead of overwriting the person-selected spare');
+  assert.ok(created >= 1, 'subsequent open creates a new CDP target');
+}, { realCdp: true }));

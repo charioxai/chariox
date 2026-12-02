@@ -191,9 +191,11 @@ export class BrowserDisplayPresenter {
       this.prediction?.restore();
       const presented = performance.timeOrigin + performance.now();
       if(patch){if(frame.kind==='tiles')await this.videoSink.syncLast?.();this.videoSink.overlay(frame,true);}
+      if(!isVideoFrame&&globalThis.Worker)this.videoSink.ensureExternalSink?.(()=>this.getWorkerDecoder());
       if (stripes){
         if(this.canvas.width!==frame.width)this.canvas.width=frame.width;
         if(this.canvas.height!==frame.height)this.canvas.height=frame.height;
+        this.videoSink.overlay(frame);
         this.stripeDecoder.commit(stripes,this.canvas.getContext('2d'));
       }else if (patch) {
         // All patches are decoded and validated before this synchronous commit.
@@ -510,17 +512,17 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
         if(!closed&&!failure&&queuedAck){const latest=queuedAck;queuedAck=null;ack(latest.sequence,latest.lost);}
       });
   };
-  // During sustained 60fps timed-ACK streaming, coalesce up to 2 intermediate ACKs (flush every 3rd frame or within 25 ms)
-  // to cut encrypted WebSocket + relay + kernel ACK round trips by 67% while sparse/interactive frames still ACK immediately.
+  // During sustained >40fps (16.7ms) timed-ACK streaming, coalesce up to 2 intermediate ACKs with a 12ms flush bound
+  // so 33ms (30fps) streams never delay ACKs and 60fps ACKs stay within the 105ms age budget (<=102ms on 90ms wire delay).
   const ackPresented = sequence => {
     const now=performance.now();
-    if(now-lastPresentedAt<40)sustainedStreak++; else sustainedStreak=0;
+    if(now-lastPresentedAt<24)sustainedStreak++; else sustainedStreak=0;
     lastPresentedAt=now;
-    if(timedAcks&&!recovering&&sustainedStreak>=4&&coalescedCount<2&&now-ackedAt<40){
+    if(timedAcks&&!recovering&&sustainedStreak>=4&&coalescedCount<2&&now-ackedAt<34){
       coalescedCount++;
       pendingAckSeq=sequence;
       if(coalesceTimer===null){
-        coalesceTimer=setTimeout(()=>{coalesceTimer=null;if(!closed&&pendingAckSeq!==null)ack(pendingAckSeq);},25);
+        coalesceTimer=setTimeout(()=>{coalesceTimer=null;if(!closed&&pendingAckSeq!==null)ack(pendingAckSeq);},12);
       }
       return;
     }

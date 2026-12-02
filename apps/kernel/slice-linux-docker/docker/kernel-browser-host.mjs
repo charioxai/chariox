@@ -784,6 +784,8 @@ export class KernelBrowserHost {
   async reconcile({readOnly=false}={}) {
     const browser = this.browser, generation = this.generation;
     const observation = ++this.observations;
+    const preNativeActive = this.spareTarget ? (await this.tabGroups?.active?.().catch(() => null) ?? null) : null;
+    this.retireSpareIfTouched(preNativeActive);
     const stateOptions = await nativeStateObservationOptions(this, readOnly);
     let state;
     // MP-08/MP-10/MP-11 (BROWSER-UX-14): the kernel's Tabs keep their window's native tab
@@ -905,9 +907,24 @@ export class KernelBrowserHost {
     }
     return { cachedNative, initialLayout };
   }
+  // Retire spare ownership without closing the target if the person selected or navigated it in Chrome's native strip.
+  retireSpareIfTouched(nativeActive = null) {
+    const spare = this.spareTarget;
+    if (!spare) return false;
+    const browser = spare.browser;
+    const liveUrl = browser?.currentPageFrame?.(spare.targetId)?.frame?.url ?? browser?.pageFramesByTarget?.get?.(spare.targetId)?.url ?? null;
+    const activeNow = nativeActive ?? this.tabGroups?.cachedActive?.() ?? null;
+    const selected = activeNow === spare.targetId || this.activeTarget === spare.targetId;
+    const navigated = typeof liveUrl === "string" && liveUrl.length > 0 && liveUrl !== spare.url && liveUrl !== spare.committedUrl && !(spare.url === "about:blank" && liveUrl === "about:blank");
+    if (!selected && !navigated) return false;
+    this.spareTarget = null;
+    if (browser?.spareTargetId === spare.targetId) browser.spareTargetId = null;
+    return true;
+  }
   dropSpareTarget() {
     clearTimeout(this.spareTimer);
     this.spareTimer = null;
+    if (this.retireSpareIfTouched()) return;
     const spare = this.spareTarget;
     this.spareTarget = null;
     if (spare) {
@@ -970,7 +987,7 @@ export class KernelBrowserHost {
         if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
         return;
       }
-      this.spareTarget = { targetId, sessionId, connection, browser, layoutKey, initialLayout, url: spareUrl };
+      this.spareTarget = { targetId, sessionId, connection, browser, layoutKey, initialLayout, url: spareUrl, committedUrl: browser.currentPageFrame?.(targetId)?.frame?.url ?? spareUrl };
       if (spareUrl !== "about:blank") {
         const live = browser.currentPageFrame?.(targetId);
         if (live?.frame?.loaderId) this.mirror?.v2?.prewarmOpen?.({ target_id: targetId, document_id: live.frame.loaderId });
@@ -1027,6 +1044,10 @@ export class KernelBrowserHost {
     const desiredKey = desired.initialLayout ? `${desired.initialLayout.width}x${desired.initialLayout.height}` : '';
     if (!background && targetUrl === "https://www.google.com/" && !deferredRestore && !this.restoring) {
       this.spareHomeUrl = targetUrl;
+    }
+    if (this.spareTarget) {
+      const nativeNow = await this.tabGroups?.active?.().catch(() => null) ?? null;
+      this.retireSpareIfTouched(nativeNow);
     }
     let spare = null;
     const spareCompatible = this.spareTarget && (this.spareTarget.url === targetUrl || this.spareTarget.url === "about:blank");
@@ -1718,21 +1739,32 @@ export class KernelBrowserHost {
         return this.observe(this.tabState(), null, scope);
       }
       // History navigation navigates in-place and commits asynchronously; return history_url immediately
-      // so the viewer can reveal a warm BFCache iframe instead of blocking behind all-tab reconcile.
+      // so the viewer can reveal a warm BFCache iframe, and trigger a full metadata reconcile immediately on commit.
       if (historyKey && !agentRequest && !uploadResult) {
         const prevDoc = tab.document_id;
         const moveWatch = this.browser?.whenDocumentMoves?.(tab.target_id, prevDoc);
-        if (moveWatch) {
-          void moveWatch.promise.then(() => {
-            const liveTab = this.tabs.get(tab.tab_id);
-            const liveDoc = this.browser?.documentIdsByTarget?.get(tab.target_id);
-            if (liveTab && liveDoc && liveDoc !== prevDoc) liveTab.document_id = liveDoc;
-            const activeId = [...this.tabs.values()].find(t => t.target_id === this.activeTarget)?.tab_id ?? null;
-            this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
-          }, () => {});
-        }
         const timer = setTimeout(() => { void this.reconcile().catch(() => {}); }, 100);
         timer.unref?.();
+        if (moveWatch) {
+          const watchExpire = setTimeout(() => moveWatch.cancel(), 1500);
+          watchExpire.unref?.();
+          void moveWatch.promise.then(() => {
+            clearTimeout(watchExpire);
+            clearTimeout(timer);
+            const liveTab = this.tabs.get(tab.tab_id);
+            const liveDoc = this.browser?.documentIdsByTarget?.get(tab.target_id);
+            const committedFrame = this.browser?.pageFramesByTarget?.get(tab.target_id);
+            if (liveTab && liveDoc && liveDoc !== prevDoc) {
+              liveTab.document_id = liveDoc;
+              if (committedFrame?.loaderId === liveDoc && typeof committedFrame.url === 'string' && committedFrame.url) {
+                liveTab.url = committedFrame.url;
+              }
+            }
+            const activeId = [...this.tabs.values()].find(t => t.target_id === this.activeTarget)?.tab_id ?? null;
+            this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
+            void this.reconcile().catch(() => {});
+          }, () => { clearTimeout(watchExpire); });
+        }
         return this.observe({ ...this.tabState(), ...(historyUrl ? { history_url: historyUrl } : {}) }, null, scope);
       }
       // A human mirror/display click without file upload does not block mirror2's echo drain behind a synchronous

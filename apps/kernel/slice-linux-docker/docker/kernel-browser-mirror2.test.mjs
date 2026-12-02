@@ -2659,10 +2659,11 @@ test('MP-08/MP-10/MP-11 protocol 1024 inline_initial_packet returns early reset 
   }
 });
 
-test('MP-08/MP-11 mirror click skips duplicate hitCheck evaluate when inputCapture lease is already held', async () => {
+test('MP-08/MP-11 mirror click retains live hitCheck fence even when inputCapture lease is held', async () => {
   const { BrowserInputCapture } = await import('./browser-controller-input.mjs');
   const { MirrorService } = await import('./kernel-browser-mirror.mjs');
   const evals = [];
+  let nodeRemoved = false;
   const capture = new BrowserInputCapture();
   const connection = {
     isOpen: () => true,
@@ -2671,7 +2672,10 @@ test('MP-08/MP-11 mirror click skips duplicate hitCheck evaluate when inputCaptu
         evals.push(params.expression);
         if (params.expression === "document.visibilityState === 'visible'") return { result: { value: true } };
         if (params.expression.includes('.point(')) return { result: { value: { x: 40, y: 20, visible: true } } };
-        if (params.expression.includes('.hitCheck(')) return { result: { value: true } };
+        if (params.expression.includes('.hitCheck(')) {
+          if (nodeRemoved) return { exceptionDetails: { exception: { description: 'Error: mirror2 stale node' } } };
+          return { result: { value: true } };
+        }
       }
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'T', loaderId: 'D' } } };
       return {};
@@ -2712,21 +2716,12 @@ test('MP-08/MP-11 mirror click skips duplicate hitCheck evaluate when inputCaptu
       { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } },
       'owner',
     );
-    await resolved.guard();
+    // Simulate DOM removing the clicked node between point() resolution and physical dispatch while lease is held.
+    nodeRemoved = true;
+    await assert.rejects(resolved.guard(), /mirror observation unavailable|changed mirror input target|stale/i, 'held lease must still run live hitCheck and refuse removed node');
     assert.equal(evals.filter(e => e.includes('.point(')).length, 1);
-    assert.equal(evals.filter(e => e.includes('.hitCheck(')).length, 0, 'held lease skips redundant hitCheck evaluate');
-
+    assert.equal(evals.filter(e => e.includes('.hitCheck(')).length, 1, 'held lease still runs hitCheck evaluate');
     await release();
-    assert.equal(capture.isHeld('s1'), false);
-    evals.length = 0;
-    const unheld = await service.v2.resolveInput(
-      stream,
-      { tab_id: 't1', target_id: 'T', document_id: 'D' },
-      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } },
-      'owner',
-    );
-    await unheld.guard();
-    assert.equal(evals.filter(e => e.includes('.hitCheck(')).length, 1, 'unheld session still runs hitCheck evaluate');
   } finally {
     service.clear();
     clearInterval(service.expiry);
