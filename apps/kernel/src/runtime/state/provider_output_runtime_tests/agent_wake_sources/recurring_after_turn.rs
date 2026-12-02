@@ -1,13 +1,12 @@
 //! Row 619: an agent that arms "every N" has made a schedule on itself. After the turn that armed
 //! it ends, each fire wakes the agent and the schedule stays armed for the next one.
-use super::super::child_finished::team_with;
+use super::super::child_finished::{team_with, Team};
 use super::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_recurring_timer_fire_after_the_turn_wakes_the_agent_and_stays_scheduled() {
-    let team = team_with("recurring-after-turn", None, false).await;
+/// Arms a recurring check-in every minute in the child's turn; `before_end` fires it at those
+/// times while the turn still runs. Then the turn ends normally.
+async fn arm_and_end_turn(team: &Team, now: u64, before_end: &[u64]) -> AgentWake {
     let store = &team.runtime.owned.durable_state_store;
-    let now = crate::session::unix_epoch_ms();
     let mut wake = crate::runtime::state::tool_dispatch::agent_wakes::new_wake(
         &team.task,
         "timer",
@@ -18,6 +17,14 @@ async fn a_recurring_timer_fire_after_the_turn_wakes_the_agent_and_stays_schedul
     wake.next_due_ms = Some(now + 60_000);
     wake.interval_ms = Some(60_000);
     team.runtime.arm_wake_source(&team.task, &wake).unwrap();
+    for at in before_end {
+        store
+            .agent_lifecycle(Operation::FireWakes { now: now + at })
+            .unwrap();
+        Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+            .await
+            .unwrap();
+    }
     team.runtime
         .apply_owned_structured_output_batch(
             &team.room,
@@ -52,6 +59,52 @@ async fn a_recurring_timer_fire_after_the_turn_wakes_the_agent_and_stays_schedul
             false,
         )
         .expect("the turn end is accepted");
+    wake
+}
+
+fn timer_turns(
+    team: &Team,
+    wake: &AgentWake,
+) -> Vec<crate::durable_state::agent_lifecycle::InboxEvent> {
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.source_id == wake.id
+                && e.prompt_id
+                    .as_deref()
+                    .is_some_and(|prompt| prompt != team.child_prompt.id())
+        })
+        .collect()
+}
+
+async fn wait_for_timer_turn(team: &Team, wake: &AgentWake) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while timer_turns(team, wake).is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+fn inbox_summary(team: &Team) -> Vec<(String, String, Option<String>, serde_json::Value)> {
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&team.room, &team.child, 0)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.kind, e.state, e.prompt_id, e.payload))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recurring_timer_fire_after_the_turn_wakes_the_agent_and_stays_scheduled() {
+    let team = team_with("recurring-after-turn", None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_end_turn(&team, now, &[]).await;
 
     store
         .agent_lifecycle(Operation::FireWakes { now: now + 60_000 })
@@ -59,21 +112,9 @@ async fn a_recurring_timer_fire_after_the_turn_wakes_the_agent_and_stays_schedul
     Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
         .await
         .unwrap();
-
-    let woke = || {
-        store
-            .agent_inbox(&team.room, &team.child, 0)
-            .unwrap()
-            .iter()
-            .any(|e| e.source_id == wake.id && e.prompt_id.is_some())
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !woke() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let events = store.agent_inbox(&team.room, &team.child, 0).unwrap();
+    wait_for_timer_turn(&team, &wake).await;
     assert!(
-        woke(),
+        !timer_turns(&team, &wake).is_empty(),
         "the fire after the turn starts the agent's turn: tasks {:?}; events {:?}",
         store
             .agent_tasks(Some(&team.room), Some(&team.child))
@@ -81,20 +122,47 @@ async fn a_recurring_timer_fire_after_the_turn_wakes_the_agent_and_stays_schedul
             .iter()
             .map(|t| (t.task_id.clone(), t.state.clone()))
             .collect::<Vec<_>>(),
-        events
-            .iter()
-            .map(|e| (
-                e.kind.clone(),
-                e.state.clone(),
-                e.prompt_id.clone(),
-                e.payload.clone()
-            ))
-            .collect::<Vec<_>>()
+        inbox_summary(&team)
     );
     let armed = store.agent_wake(&wake.id).unwrap().unwrap();
     assert_eq!(
         (armed.state.as_str(), armed.next_due_ms),
         ("scheduled", Some(now + 120_000)),
         "the schedule stays armed for its next fire: {armed:?}"
+    );
+}
+
+/// Review of #1889: the timer fires while the turn that armed it still runs (no wait), and the
+/// next interval counts on that queued fire. When the turn ends normally, the queued fire wakes
+/// the agent with its count; it is not retired with the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recurring_fire_queued_during_its_turn_wakes_the_agent_after_the_turn() {
+    let team = team_with("recurring-mid-turn", None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_end_turn(&team, now, &[60_000, 120_500]).await;
+
+    Box::pin(team.runtime.deliver_agent_inbox(&team.room, &team.child))
+        .await
+        .unwrap();
+    wait_for_timer_turn(&team, &wake).await;
+    let turns = timer_turns(&team, &wake);
+    assert_eq!(
+        turns.len(),
+        1,
+        "the fire queued during the turn wakes the agent once: {:?}",
+        inbox_summary(&team)
+    );
+    assert_eq!(turns[0].payload["missed_fires"], 1, "{:?}", turns[0]);
+    let armed = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_wake(&wake.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (armed.state.as_str(), armed.next_due_ms),
+        ("scheduled", Some(now + 180_000)),
+        "{armed:?}"
     );
 }

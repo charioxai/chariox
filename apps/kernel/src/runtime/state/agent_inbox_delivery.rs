@@ -51,6 +51,23 @@ fn wake_disposition(
     if event.kind == "peer_event" || event.payload["after_turn"] == true {
         return WakeDisposition::Deliver;
     }
+    // A recurring timer the ended turn left armed wakes the agent (row 619), with the fire that
+    // was queued while that turn still ran too: it is the agent's, not the turn's.
+    if event.kind == "timer_fired"
+        && event.payload["task_id"].as_str().is_some_and(|armed_by| {
+            tasks.iter().any(|task| {
+                task.task_id == armed_by
+                    && task.state == ExecutionState::Done
+                    && task.obligations.iter().any(|o| {
+                        event.payload["wake_id"].as_str() == Some(o.id.as_str())
+                            && o.outlives_turn()
+                            && o.dispatch_state != "cancel_requested"
+                    })
+            })
+        })
+    {
+        return WakeDisposition::Deliver;
+    }
     let mut ids = Vec::new();
     if let Some(id) = event.payload["task_id"].as_str() {
         ids.push(id);
