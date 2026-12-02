@@ -1560,14 +1560,13 @@ mod tests {
         .expect("the settlement's retry ends the turn without a Stop or restart")
     }
 
-    /// A running workflow step dispatched onto Codex's gone thread `stale-thread` (with one prompt
-    /// accepted behind it when `queue_next`). Codex refuses the resume while every append of the
-    /// step's failure fails, so the first settlement cannot be written. Returns the step's prompt
-    /// id, the queued prompt's id and the trigger's connection.
-    async fn refused_resume_whose_step_failure_cannot_be_written(
+    /// Admits a running workflow step (with one prompt accepted behind it when `queue_next`) and
+    /// durably dispatches it onto Codex's gone thread `stale-thread`. Returns the step's prompt
+    /// id, the queued prompt's id and the run's id.
+    async fn step_dispatched_onto_gone_codex_thread(
         fixture: &WorkflowFailureFixture,
         queue_next: bool,
-    ) -> (String, Option<String>, rusqlite::Connection) {
+    ) -> (String, Option<String>, String) {
         let owned = &fixture.runtime.owned;
         let agent_id = fixture.prompt.target_agent_id().to_string();
         let run_id = format!("provider-run-{}", fixture.prompt.id());
@@ -1626,19 +1625,40 @@ mod tests {
                 Some("stale-thread".to_string()),
             )
             .expect("the dispatch is durable");
-        let connection =
-            install_workflow_append_failure(fixture, "workflow_provider_prompt_failed");
-        owned
+        (prompt_id, next_id, run_id)
+    }
+
+    /// Codex refuses the resume of the step's dispatch on `run_id`; the job waits for the reaper.
+    fn push_resume_refusal(fixture: &WorkflowFailureFixture, run_id: &str, prompt_id: &str) {
+        fixture
+            .runtime
+            .owned
             .provider_store
             .push_finished_structured_prompt_submit_for_test(
                 fixture.session_id.clone(),
-                run_id.clone(),
-                agent_id.clone(),
-                prompt_id.clone(),
+                run_id.to_string(),
+                fixture.prompt.target_agent_id().to_string(),
+                prompt_id.to_string(),
                 Err(crate::error::DaemonError::ProviderRefusal {
                     message: "no rollout found for thread id stale-thread".to_string(),
                 }),
             );
+    }
+
+    /// A step dispatched onto Codex's gone thread (`step_dispatched_onto_gone_codex_thread`).
+    /// Codex refuses the resume while every append of the step's failure fails, so the first
+    /// settlement cannot be written. Returns the step's prompt id, the queued prompt's id and the
+    /// trigger's connection.
+    async fn refused_resume_whose_step_failure_cannot_be_written(
+        fixture: &WorkflowFailureFixture,
+        queue_next: bool,
+    ) -> (String, Option<String>, rusqlite::Connection) {
+        let owned = &fixture.runtime.owned;
+        let (prompt_id, next_id, run_id) =
+            step_dispatched_onto_gone_codex_thread(fixture, queue_next).await;
+        let connection =
+            install_workflow_append_failure(fixture, "workflow_provider_prompt_failed");
+        push_resume_refusal(fixture, &run_id, &prompt_id);
         let first = owned.reap_structured_prompt_jobs();
         let held = admitted_step(fixture);
         assert_eq!(
@@ -1729,6 +1749,111 @@ mod tests {
                 .peek_next_queued_prompt(&session, &agent_id)
                 .map(|prompt| prompt.id().to_string()),
             next_id,
+            "the accepted prompt waits for that promotion"
+        );
+    }
+
+    // Review P1 on #1849 (r8x, second pass): the refused step's failure commits, but the append
+    // that takes the turn off the Room fails. The turn stays with its owner and nothing announces
+    // its end; once the append works the settlement's retry removes it durably, ends it failed
+    // and promotes the prompt accepted behind it, with no Stop or restart.
+    #[tokio::test]
+    async fn a_refused_turn_whose_removal_cannot_be_written_is_ended_by_its_retry() {
+        let fixture = running_workflow_fixture("refusal-removal-retry").await;
+        let owned = &fixture.runtime.owned;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, run_id) =
+            step_dispatched_onto_gone_codex_thread(&fixture, true).await;
+        let connection = rusqlite::Connection::open(owned.durable_state_store.path())
+            .expect("durable database should open for failure injection");
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_turn_removal_append
+                 BEFORE INSERT ON durable_state_events
+                 WHEN NEW.kind = '{}'
+                   AND json_extract(NEW.payload_json, '$.agent_id') = '{agent_id}'
+                   AND json_type(NEW.payload_json, '$.active_prompt') = 'null'
+                 BEGIN
+                   SELECT RAISE(FAIL, 'injected turn removal append');
+                 END;",
+                crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND
+            ))
+            .expect("turn removal failure trigger should install");
+        push_resume_refusal(&fixture, &run_id, &prompt_id);
+        let first = owned.reap_structured_prompt_jobs();
+        assert_eq!(
+            workflow_step_status(&fixture),
+            Some(crate::session::WorkflowNodeRunStatus::Failed),
+            "the step's failure commits"
+        );
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            Some(prompt_id.clone()),
+            "the turn stays with its owner while its removal cannot be written"
+        );
+        assert_eq!(
+            session
+                .active_prompt_for_agent(&agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            Some(prompt_id.clone()),
+            "the Room still shows the turn"
+        );
+        assert!(
+            owned
+                .operational_history_store
+                .load_prompt_settlement_event(&fixture.session_id, &agent_id, &prompt_id)
+                .unwrap()
+                .is_none(),
+            "nothing announces the turn's end before its removal is durable"
+        );
+        assert!(
+            first.project_queue_promotions.is_empty(),
+            "nothing is promoted behind a turn that is still held"
+        );
+
+        connection
+            .execute_batch("DROP TRIGGER fail_turn_removal_append;")
+            .expect("turn removal failure trigger should clear");
+        let follow_ups = retry_settlement_until_turn_ends(&fixture, &agent_id).await;
+        assert_refused_workflow_step_failed(
+            &fixture,
+            &agent_id,
+            "no rollout found for thread id stale-thread",
+        );
+        assert_eq!(
+            recorded_settlement_status(&fixture, &agent_id, &prompt_id)
+                .await
+                .as_deref(),
+            Some(crate::git_observer::CompletedTurnSettlementStatus::Failed.as_str()),
+            "the retried settlement ends the turn with the refusal"
+        );
+        assert_eq!(
+            follow_ups.project_queue_promotions,
+            vec![(fixture.session_id.clone(), agent_id.clone())],
+            "the ended turn's queue is promoted once"
+        );
+        let stored = owned
+            .durable_state_store
+            .load_events_by_kind(crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|event| event.payload["agent_id"] == agent_id.as_str())
+            .expect("the agent's prompt state is stored");
+        assert!(
+            stored.payload["active_prompt"].is_null(),
+            "the turn's removal is durable"
+        );
+        assert_eq!(
+            stored.payload["queued_prompts"][0]["id"].as_str(),
+            next_id.as_deref(),
             "the accepted prompt waits for that promotion"
         );
     }

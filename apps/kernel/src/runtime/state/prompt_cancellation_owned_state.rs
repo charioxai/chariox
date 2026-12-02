@@ -112,7 +112,8 @@ impl KernelRuntimeOwnedState {
 
     /// Takes the active prompt whatever its status, once a Cancelling workflow turn's step
     /// outcome is durable. With a `failure` the turn settles as failed and keeps that reason;
-    /// without one it settles as cancelled.
+    /// without one it settles as cancelled. A removal that cannot be written leaves the turn
+    /// with its owner, so the caller's retry ends it.
     pub(super) fn end_active_prompt_only_for_provider_run(
         &self,
         session_id: &str,
@@ -129,12 +130,44 @@ impl KernelRuntimeOwnedState {
         }
         self.settle_workflow_step_before_ending_turn(session_id, agent_id, None, None)?;
         let session = self.session_store.get_session(session_id)?;
+        let held = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id);
         let cancelled = self
             .prompt_state_owner
             .cancel_active_prompt_only(&session, agent_id)
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
+        let (active_prompt, queued_prompts) =
+            self.prompt_state_owner.state_parts(&session, agent_id);
+        if let Err(error) = self.mirror_prompt_owner_agent_state(
+            session_id,
+            agent_id,
+            active_prompt,
+            queued_prompts.clone(),
+        ) {
+            // The removal is not durable: the turn goes back to its owner, so the caller's retry
+            // still finds it and settles it, and nothing has announced its end yet.
+            if let Some(held) = held.filter(|held| held.id() == cancelled.id()) {
+                self.prompt_state_owner
+                    .restore_reserved_prompt_if_unclaimed(
+                        &session,
+                        agent_id,
+                        held,
+                        &queued_prompts,
+                    );
+            }
+            let (active_prompt, queued_prompts) =
+                self.prompt_state_owner.state_parts(&session, agent_id);
+            self.session_store.mirror_agent_prompt_state(
+                session_id,
+                agent_id,
+                active_prompt,
+                queued_prompts,
+            )?;
+            return Err(error);
+        }
         let provider_run_id = provider_run_id.map(str::to_string).or_else(|| {
             self.provider_store
                 .get_run_for_agent(session_id, agent_id)
@@ -155,9 +188,9 @@ impl KernelRuntimeOwnedState {
                 provider_run_id.as_deref(),
             ),
         }
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
+        // The outcome is recorded only once the removal is durable; publish again so the idle
+        // state names the turn it ended.
+        let _ = self.session_snapshot(session_id);
         Ok(cancelled)
     }
 
