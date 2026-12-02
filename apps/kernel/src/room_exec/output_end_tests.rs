@@ -174,6 +174,8 @@ async fn a_stopped_command_ends_although_a_member_that_left_its_run_holds_its_ou
 /// leader of its own session, still this process's unreaped child, with
 /// stdout and stderr read through pipes. The PID of the member it started
 /// in its group. With `exited`, the leader has exited before the handover.
+// The restored job's supervisor reaps the leader by its PID, as after a reload.
+#[allow(clippy::zombie_processes)]
 fn reloaded(
     service: &RoomExecService,
     cwd: &Path,
