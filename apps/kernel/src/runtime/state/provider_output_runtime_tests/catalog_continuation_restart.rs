@@ -30,6 +30,17 @@ async fn loader_turn_before_a_restart(
     config: &crate::config::DaemonConfig,
     stopped_at: StoppedAt,
 ) -> LoaderTurn {
+    loader_turn_with_a_queue_before_a_restart(name, config, stopped_at, 0).await
+}
+
+/// As [`loader_turn_before_a_restart`], with `queued` of the person's prompts waiting behind the
+/// loader turn when the kernel stops.
+async fn loader_turn_with_a_queue_before_a_restart(
+    name: &str,
+    config: &crate::config::DaemonConfig,
+    stopped_at: StoppedAt,
+    queued: usize,
+) -> LoaderTurn {
     let worktree = crate::test_support::TestWorktree::new(name);
     let mut app = crate::test_support::bootstrap_authenticated_app(config.clone()).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
@@ -78,6 +89,24 @@ async fn loader_turn_before_a_restart(
     else {
         panic!("the loader turn must start");
     };
+    for index in 0..queued {
+        let outcome = app
+            .submit_prompt(
+                session.id(),
+                source.id(),
+                Some(agent.id()),
+                &format!("queued request {index}"),
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                crate::session::PromptSubmissionOutcome::Queued { .. }
+            ),
+            "the request waits behind the loader turn"
+        );
+    }
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
         Arc::new(Mutex::new(app)),
         crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
@@ -133,7 +162,10 @@ async fn stop_after_the_loader_call(
             Some(continuation.as_str()),
             "the task names the continuation it was promised: {task:?}"
         );
-        if stopped_at != StoppedAt::TaskBound {
+        if matches!(
+            stopped_at,
+            StoppedAt::TurnEnded | StoppedAt::ContinuationAdmitted
+        ) {
             runtime
                 .with_app_side_effect(|app| {
                     app.complete_active_prompt(session_id, agent_id, Some(run.id()))
@@ -248,6 +280,39 @@ async fn restarted_kernel_with_a_queue(
     }
     drop(runtime);
     (router, token)
+}
+
+/// The restarted kernel, whose provider for the agent is still starting when restart recovery
+/// runs. The caller completes the launch.
+async fn restarted_kernel_with_a_starting_provider(
+    config: &crate::config::DaemonConfig,
+    turn: &LoaderTurn,
+) -> (
+    crate::runtime::router::CommandRouter,
+    crate::app::StartedProviderLaunch,
+) {
+    let mut app = crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await;
+    let started = app
+        .start_provider_launch(
+            crate::provider::LaunchProviderRequest::new(
+                &turn.session_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(&turn.agent_id),
+        )
+        .unwrap();
+    assert_eq!(
+        started.run.state(),
+        crate::provider::ProviderRunState::Starting
+    );
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(Mutex::new(app)),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    (router, started)
 }
 
 fn room_agent_tools() -> crate::config::DaemonConfig {
@@ -440,8 +505,8 @@ async fn await_the_continuation_in_the_room(runtime: &KernelRuntimeState, turn: 
 }
 
 /// Review 1882 r2 P1 (:92): the person's queue behind the loader turn is full when restart
-/// recovery runs. Recovery first finds no room for the continuation; once it retires the
-/// loader prompt and the queue moves up, the continuation takes the freed place.
+/// recovery runs. The continuation still reaches the Room: it takes the place its loader turn
+/// left.
 #[tokio::test]
 async fn row664_a_full_queue_at_restart_still_gets_the_continuation_once_the_loader_retires() {
     crate::test_support::isolated_env_test!();
@@ -819,4 +884,94 @@ async fn row664_a_restarted_workflow_continuation_keeps_its_node_instructions_an
         "the run's output contract: {delivered}"
     );
     runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// Review 1882 r3 P1 (:477): the person's full queue was persisted behind the loader turn, and the
+/// restarted kernel's provider for the agent is still starting when recovery retires the loader
+/// prompt, so no queued prompt has left the queue yet. The continuation still reaches the Room,
+/// and the provider's readiness later starts the queue as usual.
+#[tokio::test]
+async fn row664_a_full_queue_behind_a_starting_provider_still_gets_the_continuation() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_with_a_queue_before_a_restart(
+        "row664-starting-provider",
+        &config,
+        StoppedAt::TaskBound,
+        crate::runtime::prompt_state::PROMPT_QUEUE_LIMIT,
+    )
+    .await;
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    let summary = runtime.recover_durable_runtime_after_restart().await;
+    assert_eq!(summary.handed_off_local_prompts_ended, 1, "{summary:?}");
+    runtime.finish_provider_launch(&started, None).await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// A full queue and a provider still starting at the first restart, then a second restart before
+/// that provider was ready: the continuation the first recovery owed still reaches the Room once.
+#[tokio::test]
+async fn row664_a_second_restart_before_the_queue_moved_still_gets_the_continuation() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn = loader_turn_with_a_queue_before_a_restart(
+        "row664-second-restart",
+        &config,
+        StoppedAt::TaskBound,
+        crate::runtime::prompt_state::PROMPT_QUEUE_LIMIT,
+    )
+    .await;
+    {
+        let (router, _started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+        let runtime = router.runtime_state();
+        runtime.recover_durable_runtime_after_restart().await;
+        runtime.shutdown_cleanup().await.unwrap();
+    }
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    runtime.finish_provider_launch(&started, None).await;
+    await_the_continuation_in_the_room(&runtime, &turn).await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let copies = session
+        .active_prompt_for_agent(&turn.agent_id)
+        .into_iter()
+        .chain(
+            session
+                .queued_prompts_for_agent(&turn.agent_id)
+                .into_iter()
+                .flatten(),
+        )
+        .filter(|prompt| prompt.id() == continuation_id)
+        .count();
+    assert_eq!(copies, 1, "one continuation");
+    assert_the_task_goes_on_under_the_continuation(&runtime, &turn);
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
+/// The loader turn's task is Working under its continuation prompt.
+fn assert_the_task_goes_on_under_the_continuation(runtime: &KernelRuntimeState, turn: &LoaderTurn) {
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&turn.session_id), Some(&turn.agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.prompt_id == continuation_id)
+        .expect("the task went on under its continuation");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Working,
+        "{task:?}"
+    );
 }

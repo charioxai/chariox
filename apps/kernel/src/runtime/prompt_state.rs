@@ -18,6 +18,17 @@ pub(crate) enum RemotePromptDelivery<'a> {
     Rejected,
 }
 
+/// Row 664: a tool-refresh continuation is the next turn of a task the agent already took on. It
+/// takes the place its loader turn left, so a full queue never refuses it; refused, it would have
+/// nowhere to wait.
+fn continues_catalog_task(prompt: &PromptQueueItem) -> bool {
+    prompt.id().starts_with("task-catalog:")
+        && prompt.durable_operation_id() == Some(prompt.id())
+        && prompt
+            .durable_operation_fingerprint()
+            .is_some_and(|fingerprint| fingerprint.starts_with("task:"))
+}
+
 pub(crate) fn prompt_claims_provider_run(
     prompt: &PromptQueueItem,
     provider_run_id: &str,
@@ -874,7 +885,8 @@ impl PromptStateOwner {
                 owner.next_pending_prompt_id()
             };
             let state = owner.ensure_agent_state(session, &agent_id);
-            if state.queued_prompts.len() >= PROMPT_QUEUE_LIMIT {
+            if state.queued_prompts.len() >= PROMPT_QUEUE_LIMIT && !continues_catalog_task(&prompt)
+            {
                 crate::logging::warn_with_fields(
                     "daemon.prompt_queue",
                     "agent prompt queue overloaded",
@@ -2671,6 +2683,63 @@ mod tests {
             owner.queued_prompt_count_for_agent(&session, "agent-1"),
             PROMPT_QUEUE_LIMIT
         );
+    }
+
+    /// Row 664: a tool-refresh continuation is the next turn of a task the agent already took
+    /// on. A full queue still takes it; a new request is still refused.
+    #[test]
+    fn row664_a_full_queue_still_takes_a_catalog_continuation() {
+        let owner = PromptStateOwner::default();
+        let session = RuntimeSession::new(
+            "session-1",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace-1",
+            "worktree-1",
+            "machine-1",
+            "daemon-1",
+        );
+        for index in 0..PROMPT_QUEUE_LIMIT {
+            owner
+                .submit_prepared_prompt(
+                    &session,
+                    PromptQueueItem::new(
+                        format!("prompt-{index}"),
+                        "attachment-1",
+                        "agent-1",
+                        "queued",
+                        PromptStatus::Queued,
+                    ),
+                    true,
+                )
+                .expect("prompt should fit while under queue limit");
+        }
+        let continuation = PromptQueueItem::new(
+            "task-catalog:prompt-loader",
+            "attachment-1",
+            "agent-1",
+            "open example.com in my browser",
+            PromptStatus::Queued,
+        )
+        .with_durable_operation("task-catalog:prompt-loader", "task:prompt-loader:2");
+        let outcome = owner
+            .submit_prepared_prompt(&session, continuation, true)
+            .expect("the continuation takes its place");
+        assert!(matches!(outcome, PromptSubmissionOutcome::Queued { .. }));
+        let error = owner
+            .submit_prepared_prompt(
+                &session,
+                PromptQueueItem::new(
+                    "prompt-overflow",
+                    "attachment-1",
+                    "agent-1",
+                    "overflow",
+                    PromptStatus::Queued,
+                ),
+                true,
+            )
+            .expect_err("a new request is still refused");
+        assert!(error.to_string().contains("agent prompt queue overloaded"));
     }
 
     #[test]
