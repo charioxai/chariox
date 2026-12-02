@@ -4,19 +4,17 @@
 use std::io;
 use std::os::fd::OwnedFd;
 
-/// The processes other than this kernel that can still write to the pipe.
-#[derive(Debug, Default)]
-pub(super) struct Writers {
-    /// Members of the run's group: killed with the run and still exiting.
-    pub(super) in_run: bool,
-    pub(super) outside: Vec<u32>,
-}
+use super::output_end::Writer;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct Writers(Vec<Writer>);
 
 /// The writers of the pipe whose read end is `pipe`; `run_group` is the
 /// group the run's leader led. Processes this kernel may not inspect (another
 /// user's) are not found.
 #[cfg(target_os = "linux")]
-pub(super) fn writers(pipe: &OwnedFd, run_group: Option<u32>) -> io::Result<Writers> {
+pub(super) fn writers(pipe: &OwnedFd, run_group: Option<u32>) -> io::Result<Vec<Writer>> {
     use std::os::fd::AsRawFd;
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: fstat writes one stat through a valid pointer.
@@ -46,7 +44,7 @@ pub(super) fn writers(pipe: &OwnedFd, run_group: Option<u32>) -> io::Result<Writ
             found.add(pid, group(pid), run_group);
         }
     }
-    Ok(found)
+    Ok(found.0)
 }
 
 #[cfg(target_os = "linux")]
@@ -77,7 +75,7 @@ fn group(pid: u32) -> Option<u32> {
 /// handle (`proc_pidfdinfo` PROC_PIDFDPIPEINFO): a writer's end has the
 /// handle that this read end names as its peer.
 #[cfg(target_os = "macos")]
-pub(super) fn writers(pipe: &OwnedFd, run_group: Option<u32>) -> io::Result<Writers> {
+pub(super) fn writers(pipe: &OwnedFd, run_group: Option<u32>) -> io::Result<Vec<Writer>> {
     use std::os::fd::AsRawFd;
     let own = std::process::id();
     let peer = pipe_info(own, pipe.as_raw_fd())?.pipe_peerhandle;
@@ -100,7 +98,7 @@ pub(super) fn writers(pipe: &OwnedFd, run_group: Option<u32>) -> io::Result<Writ
             found.add(pid, group, run_group);
         }
     }
-    Ok(found)
+    Ok(found.0)
 }
 
 /// sys/proc_info.h; libc carries no pipe flavor.
@@ -173,19 +171,18 @@ fn open_files(pid: u32) -> io::Result<Vec<libc::proc_fdinfo>> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn writers(_pipe: &OwnedFd, _run_group: Option<u32>) -> io::Result<Writers> {
+pub(super) fn writers(_pipe: &OwnedFd, _run_group: Option<u32>) -> io::Result<Vec<Writer>> {
     Err(io::Error::other(
         "pipe holders are found on Linux and macOS",
     ))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Writers {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn add(&mut self, pid: u32, group: Option<u32>, run_group: Option<u32>) {
-        if group.is_some() && group == run_group {
-            self.in_run = true;
-        } else {
-            self.outside.push(pid);
-        }
+        self.0.push(Writer {
+            pid,
+            in_run_group: group.is_some() && group == run_group,
+        });
     }
 }

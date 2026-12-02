@@ -238,6 +238,10 @@ struct Supervisor {
     run_group: Option<u32>,
     /// Whether the pipes were read to their end after the job's run ended.
     output_settled: bool,
+    /// The pipes still open after the job's run ended, read on until their
+    /// grace has passed (`output_end`).
+    stdout_end: Option<output_end::Ending>,
+    stderr_end: Option<output_end::Ending>,
 }
 
 pub(super) fn start(
@@ -285,6 +289,8 @@ pub(super) fn start(
         outcome: None,
         run_group,
         output_settled: false,
+        stdout_end: None,
+        stderr_end: None,
     };
     tokio::spawn(supervisor.run(service, record, cancel, requests));
 }
@@ -314,6 +320,8 @@ pub(super) fn resume(
         outcome,
         run_group,
         output_settled: false,
+        stdout_end: None,
+        stderr_end: None,
     };
     tokio::spawn(supervisor.run(service, record, cancel, requests));
     Ok(())
@@ -323,6 +331,7 @@ enum Step {
     Transfer(TransferRequest),
     Cancel,
     Inspect,
+    OutputEnded,
     Stdout(io::Result<usize>),
     Stderr(io::Result<usize>),
 }
@@ -343,7 +352,7 @@ impl Supervisor {
         let outcome = loop {
             if self.child.is_none() && !self.output_settled {
                 self.output_settled = true;
-                if let Err(error) = self.settle_output(&record).await {
+                if let Err(error) = self.begin_output_end(&record) {
                     break ExecOutcome::Failed {
                         message: format!("job output pipe failed: {error}"),
                     };
@@ -356,11 +365,17 @@ impl Supervisor {
                     .expect("ended job has an outcome")
                     .notice(&record);
             }
+            let until = [&self.stdout_end, &self.stderr_end]
+                .into_iter()
+                .flatten()
+                .map(|ending| ending.until)
+                .min();
             let step = tokio::select! {
                 biased;
                 Some(request) = requests.recv() => Step::Transfer(request),
                 _ = process::cancelled(&mut cancel) => Step::Cancel,
                 _ = tick.tick(), if self.child.is_some() => Step::Inspect,
+                _ = tokio::time::sleep_until(until.unwrap_or_else(tokio::time::Instant::now)), if until.is_some() => Step::OutputEnded,
                 next = read(&mut self.stdout, &mut self.stderr, &mut stdout, &mut stderr) => next,
             };
             match step {
@@ -412,8 +427,21 @@ impl Supervisor {
                         sampled = std::time::Instant::now();
                     }
                 }
-                Step::Stdout(Ok(0)) => self.stdout = None,
-                Step::Stderr(Ok(0)) => self.stderr = None,
+                Step::OutputEnded => {
+                    if let Err(error) = self.end_output(&record) {
+                        break ExecOutcome::Failed {
+                            message: format!("job output pipe failed: {error}"),
+                        };
+                    }
+                }
+                Step::Stdout(Ok(0)) => {
+                    self.stdout = None;
+                    self.stdout_end = None;
+                }
+                Step::Stderr(Ok(0)) => {
+                    self.stderr = None;
+                    self.stderr_end = None;
+                }
                 Step::Stdout(Ok(length)) => push(&record, ExecStream::Stdout, &stdout[..length]),
                 Step::Stderr(Ok(length)) => push(&record, ExecStream::Stderr, &stderr[..length]),
                 Step::Stdout(Err(error)) | Step::Stderr(Err(error)) => {
@@ -470,22 +498,36 @@ impl Supervisor {
         })
     }
 
-    /// The job's run has ended: read its pipes to their end without waiting
-    /// for a process outside the run that still holds one (`output_end`).
-    async fn settle_output(&mut self, record: &Record) -> io::Result<()> {
-        let mut ends = Vec::new();
-        for (pipe, stream) in [
-            (&mut self.stdout, ExecStream::Stdout),
-            (&mut self.stderr, ExecStream::Stderr),
+    /// The job's run has ended: what it left in its pipes is read, and a
+    /// pipe without EOF yet is read on until its grace has passed
+    /// (`output_end`), while the supervisor still serves a cancellation or a
+    /// reload.
+    fn begin_output_end(&mut self, record: &Record) -> io::Result<()> {
+        for (pipe, ending, stream) in [
+            (&mut self.stdout, &mut self.stdout_end, ExecStream::Stdout),
+            (&mut self.stderr, &mut self.stderr_end, ExecStream::Stderr),
         ] {
             let Some(receiver) = pipe.as_ref() else {
                 continue;
             };
-            if let Some(settled) =
-                output_end::settle(receiver, record, stream, self.run_group).await?
-            {
-                *pipe = None;
-                ends.push(settled);
+            match output_end::begin(receiver, record, stream, self.run_group)? {
+                Some(begun) => *ending = Some(begun),
+                None => *pipe = None,
+            }
+        }
+        Ok(())
+    }
+
+    /// The grace has passed: the pipes end here, and whoever still held one
+    /// is named.
+    fn end_output(&mut self, record: &Record) -> io::Result<()> {
+        let mut ends = Vec::new();
+        for (pipe, ending, stream) in [
+            (&mut self.stdout, &mut self.stdout_end, ExecStream::Stdout),
+            (&mut self.stderr, &mut self.stderr_end, ExecStream::Stderr),
+        ] {
+            if let (Some(receiver), Some(ending)) = (pipe.take(), ending.take()) {
+                ends.push(ending.finish(&receiver, record, stream)?);
             }
         }
         output_end::report(record, &ends);

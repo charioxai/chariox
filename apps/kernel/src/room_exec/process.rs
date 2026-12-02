@@ -183,7 +183,8 @@ enum OutputEnd {
 }
 
 /// Reads one output pipe until EOF, or, once `ended` says the run has ended,
-/// until it is empty (`output_end`). `run_group` is the group the leader led.
+/// until its ending's grace has passed (`output_end`). `run_group` is the
+/// group the leader led.
 async fn output(
     mut pipe: impl AsyncRead + Unpin + output_end::Pipe,
     record: Arc<Record>,
@@ -193,11 +194,17 @@ async fn output(
     run_group: u32,
 ) -> io::Result<OutputEnd> {
     let mut bytes = vec![0; PIPE_READ_BYTES];
+    let mut ending: Option<output_end::Ending> = None;
     let mut settling = true;
     loop {
+        let until = ending.as_ref().map(|ending| ending.until);
         let length = tokio::select! {
             biased;
             _ = ended.wait_for(|ended| *ended), if settling => None,
+            _ = tokio::time::sleep_until(until.unwrap_or_else(tokio::time::Instant::now)), if until.is_some() => {
+                let ending = ending.take().expect("an ending to wait for");
+                return Ok(OutputEnd::Settled(ending.finish(&pipe, &record, stream)?));
+            }
             read = pipe.read(&mut bytes) => Some(read),
             reason = cancelled(&mut cancel) => return Ok(OutputEnd::Canceled(reason)),
         };
@@ -206,10 +213,10 @@ async fn output(
             if let Some(reason) = *cancel.borrow() {
                 return Ok(OutputEnd::Canceled(reason));
             }
-            match output_end::settle(&pipe, &record, stream, Some(run_group)).await? {
-                Some(settled) => return Ok(OutputEnd::Settled(settled)),
-                // Only the run's own exiting members hold it: its EOF follows.
-                None => settling = false,
+            settling = false;
+            match output_end::begin(&pipe, &record, stream, Some(run_group))? {
+                Some(begun) => ending = Some(begun),
+                None => return Ok(OutputEnd::Settled(Settled::Eof)),
             }
             continue;
         };
@@ -328,8 +335,8 @@ pub(super) fn run(
     tokio::spawn(async move {
         let deadline = record.deadline().zip(record.intent.timeout_ms);
         let outcome = supervise(&mut process, &mut cancel, &mut permit, deadline).await;
-        // The run's processes are gone and its leader is reaped: whatever
-        // still holds an output pipe open is outside the run.
+        // The run's processes are gone or killed and its leader is reaped:
+        // its output ends at EOF or after the grace (`output_end`).
         end_run.send_replace(true);
         writer.abort();
         let _ = writer.await;

@@ -126,3 +126,230 @@ async fn a_stopped_command_ends_although_its_setsid_child_holds_its_output() {
     assert_stopped_and_named(ended, escaped);
     service.close("room", &id).unwrap();
 }
+
+/// A member of the run's group that left its cgroup is no longer stopped
+/// with the run, yet the holder search sees it in the run's group. Its pipe
+/// still ends after the grace.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_command_ends_although_a_member_that_left_its_run_holds_its_output() {
+    let directory = super::queue_tests::TempDir::new();
+    let service = RoomExecService::default();
+    let (id, member) = timed(&service, directory.path(), "sleep 300 & echo $!; wait").await;
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let own = own
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .unwrap();
+    std::fs::write(
+        format!("/sys/fs/cgroup{}/cgroup.procs", own.trim()),
+        member.to_string(),
+    )
+    .unwrap();
+    let ended = stopped(&service, &id).await;
+    // SAFETY: the positive PID the test's own command printed; never a group.
+    unsafe { libc::kill(member as i32, libc::SIGKILL) };
+    let (stderr, outcome) =
+        ended.expect("the stopped run must end although a member that left it holds its output");
+    assert!(
+        matches!(
+            outcome,
+            ExecOutcome::TimedOut {
+                timeout_ms: TIMEOUT_MS,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "held open by pid {member} (in the run's process group)"
+        )),
+        "the holder must be named: {stderr}"
+    );
+    service.close("room", &id).unwrap();
+}
+
+/// A job a hot reload handed over, as the previous program left it: the
+/// leader of its own session, still this process's unreaped child, with
+/// stdout and stderr read through pipes. The PID of the member it started
+/// in its group. With `exited`, the leader has exited before the handover.
+fn reloaded(
+    service: &RoomExecService,
+    cwd: &Path,
+    id: &str,
+    script: &str,
+    exited: bool,
+) -> (u32, u32) {
+    use std::io::Read as _;
+    use std::os::fd::{IntoRawFd as _, OwnedFd};
+    use std::os::unix::process::CommandExt as _;
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    };
+    let mut leader = command.spawn().unwrap();
+    let mut stdout = leader.stdout.take().unwrap();
+    let mut line = Vec::new();
+    let mut byte = [0u8];
+    while byte[0] != b'\n' {
+        stdout.read_exact(&mut byte).unwrap();
+        line.push(byte[0]);
+    }
+    let member = String::from_utf8(line).unwrap().trim().parse().unwrap();
+    while exited && !super::process::exited_pid(leader.id()).unwrap() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stdout = OwnedFd::from(stdout).into_raw_fd();
+    let stderr = OwnedFd::from(leader.stderr.take().unwrap()).into_raw_fd();
+    restore(
+        service,
+        cwd,
+        id,
+        script,
+        serde_json::json!({
+            "child": {"Running": {
+                "witness": crate::runtime::owned_process_signals::ProcessWitness::launched(leader.id()),
+                "domain": format!("reload-{id}"),
+                "cgroup": null,
+                "memory_stop": null,
+            }},
+            "stdout": stdout,
+            "stderr": stderr,
+        }),
+    );
+    (leader.id(), member)
+}
+
+fn restore(
+    service: &RoomExecService,
+    cwd: &Path,
+    id: &str,
+    script: &str,
+    streams: serde_json::Value,
+) {
+    let handover = serde_json::from_value(serde_json::json!({
+        "intent": {
+            "exec_id": id,
+            "session_id": "room",
+            "owner_user_id": crate::session::DEFAULT_LOCAL_USER_ID,
+            "acting_agent": null,
+            "cwd": cwd,
+            "command": ["/bin/sh", "-c", script],
+            "timeout_ms": null,
+        },
+        "streams": streams,
+        "cancel": null,
+    }))
+    .unwrap();
+    let buffer = serde_json::from_value(serde_json::json!({
+        "chunks": [], "cursor": 0, "acknowledged": 0, "issued": 0, "dropped_through": 0, "outcome": null,
+    }))
+    .unwrap();
+    service.restore_job(handover, buffer).unwrap();
+}
+
+/// After a reload the job's leader exits, and a member of its group still
+/// holds its output: here (no run of its own) nothing ended the member. The
+/// job's output still ends after the grace and names it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_reloaded_job_ends_although_a_member_of_its_group_holds_its_output() {
+    let directory = super::queue_tests::TempDir::new();
+    let service = RoomExecService::default();
+    let (leader, member) = reloaded(
+        &service,
+        directory.path(),
+        "reloaded-member",
+        "sleep 300 & echo $!; wait",
+        false,
+    );
+    // SAFETY: the positive PID of the test's own child; never a group.
+    unsafe { libc::kill(leader as i32, libc::SIGKILL) };
+    let ended = stopped(&service, "reloaded-member").await;
+    // SAFETY: the positive PID the test's own command printed; never a group.
+    unsafe { libc::kill(member as i32, libc::SIGKILL) };
+    let (stderr, outcome) =
+        ended.expect("the reloaded job must end although a member of its group holds its output");
+    assert_eq!(outcome, ExecOutcome::Signaled { signal: 9 });
+    assert!(
+        stderr.contains(&format!(
+            "held open by pid {member} (in the run's process group)"
+        )),
+        "the holder must be named: {stderr}"
+    );
+    service.close("room", "reloaded-member").unwrap();
+}
+
+/// The holder search runs off the job's completion path: when it cannot
+/// start (every blocking thread busy), the job still ends with its own
+/// outcome and the bytes it left, and the holder is unknown.
+#[test]
+fn a_reloaded_job_ends_with_its_outcome_while_the_holder_search_cannot_run() {
+    use std::io::Write as _;
+    use std::os::fd::{FromRawFd as _, IntoRawFd as _, OwnedFd};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (started, busy) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let blocker = runtime.spawn_blocking(move || {
+        started.send(()).unwrap();
+        let _ = released.recv();
+    });
+    busy.recv().unwrap();
+    let directory = super::queue_tests::TempDir::new();
+    let service = RoomExecService::default();
+    let mut fds = [0; 2];
+    // SAFETY: pipe writes two descriptors this test then owns.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let mut write = std::fs::File::from(write);
+    write.write_all(b"before the reload\n").unwrap();
+    let ended = runtime.block_on(async {
+        restore(
+            &service,
+            directory.path(),
+            "search-blocked",
+            "true",
+            serde_json::json!({
+                "child": {"Ended": {
+                    "outcome": ExecOutcome::Exited { code: 3 },
+                    "oom": null,
+                }},
+                "stdout": read.into_raw_fd(),
+                "stderr": null,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(20), collect(&service, "search-blocked"))
+            .await
+            .ok()
+    });
+    drop(write);
+    release.send(()).unwrap();
+    runtime.block_on(blocker).unwrap();
+    let (stdout, stderr, outcome) =
+        ended.expect("the job must end although its holder search cannot run");
+    assert_eq!(outcome, ExecOutcome::Exited { code: 3 });
+    assert_eq!(stdout, b"before the reload\n");
+    assert!(
+        String::from_utf8_lossy(&stderr)
+            .contains("held open by a process this kernel cannot see (unknown)"),
+        "{}",
+        String::from_utf8_lossy(&stderr)
+    );
+    service.close("room", "search-blocked").unwrap();
+}
