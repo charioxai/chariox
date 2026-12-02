@@ -1207,6 +1207,8 @@ export function buildBenchmarkKernelEnv(parentEnv, {
     CHARIOX_LOG_DIR: logsDir,
     CHARIOX_KERNEL_HOST: '127.0.0.1',
     CHARIOX_KERNEL_PORT: String(kernelPort),
+    CHARIOX_KERNEL_LOCAL_AUTH_TOKEN: undefined,
+    CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE: undefined,
     CHARIOX_MCP_PORT: String(mcpPort),
     CHARIOX_CODEX_PORT: String(codexPort),
     CHARIOX_OPENCODE_PORT: String(opencodePort),

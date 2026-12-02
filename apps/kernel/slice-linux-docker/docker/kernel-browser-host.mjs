@@ -976,17 +976,17 @@ export class KernelBrowserHost {
             current.document_id = doc;
           }
         }, () => {
-          // If the browser restarted or disconnected, retire the provisional tab immediately.
-          if (browser !== this.browser || browser.connection?.isOpen?.() === false) {
+          // If the browser restarted or its CDP connection was invalidated/replaced, retire the provisional tab immediately.
+          if (browser !== this.browser || !connection || browser.connection !== connection || connection.isOpen?.() === false) {
             browser.deferredOpenOptionsByTarget?.delete(targetId);
             const current = this.tabs.get(tabId);
             if (current && current.target_id === targetId) this.tabs.delete(tabId);
             return;
           }
           // A session-only detach (e.g. Target.detachedFromTarget during attach) leaves the page target alive in Chromium.
-          // Confirm via Target.getTargetInfo before retiring the provisional tab or dropping its unsent navigation.
-          void browser.connection.send("Target.getTargetInfo", { targetId }).then(() => {}, infoErr => {
-            if (browser === this.browser && /no target|target.*not found/i.test(infoErr?.message ?? "")) {
+          // Confirm on the same live connection via Target.getTargetInfo before retiring the provisional tab or dropping its unsent navigation.
+          void connection.send("Target.getTargetInfo", { targetId }).then(() => {}, infoErr => {
+            if (browser === this.browser && browser.connection === connection && /no target|target.*not found/i.test(infoErr?.message ?? "")) {
               browser.deferredOpenOptionsByTarget?.delete(targetId);
               const current = this.tabs.get(tabId);
               if (current && current.target_id === targetId) this.tabs.delete(tabId);

@@ -4550,3 +4550,50 @@ test('MP-08/MP-10/MP-11: header and input history reads ignore stale tab metadat
   assert.equal(host.tabState().tabs.find(t => t.tab_id === tab.tab_id).back_url, null, 'same-document entry 201 in docB is never misclassified as cross-document');
   await new Promise(resolve => setTimeout(resolve, 20));
 }, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: deferred Open retires provisional tab safely when CDP connection is invalidated before rejection handler runs', () => using(async ({ host, connection }) => {
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
+  const unhandled = [];
+  const onUnhandled = err => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+  const origHeaderUpdate = host.header.update.bind(host.header);
+  const origSend = connection.send.bind(connection);
+  try {
+    host.header.update = () => {};
+    await host.request({ op: 'open', url: 'about:blank' });
+    let rejectAttach;
+    let getTargetInfoCalls = 0;
+    connection.send = async (method, params, session) => {
+      if (method === 'Target.createTarget') return { targetId: 'target-invalidated-conn' };
+      if (method === 'Target.attachToTarget' && params?.targetId === 'target-invalidated-conn') {
+        return await new Promise((_resolve, reject) => { rejectAttach = reject; });
+      }
+      if (method === 'Target.getTargetInfo' && params?.targetId === 'target-invalidated-conn') {
+        getTargetInfoCalls++;
+        return { targetInfo: { targetId: 'target-invalidated-conn', type: 'page' } };
+      }
+      return origSend(method, params, session);
+    };
+    const opened = await host.request({
+      op: 'open',
+      url: 'https://example.com/invalidated-during-open',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.ok(host.tabs.has(opened.tab_id), 'provisional tab exists while deferred attach is pending');
+    // Simulate invalidateConnection() synchronously clearing browser.connection before the attach promise rejects.
+    host.browser.connection = null;
+    rejectAttach(new Error('CDP connection closed'));
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(unhandled.length, 0, 'invalidated connection during deferred Open must not throw unhandledRejection');
+    assert.equal(getTargetInfoCalls, 0, 'must not call Target.getTargetInfo on an invalidated connection');
+    assert.equal(host.tabs.has(opened.tab_id), false, 'provisional tab is retired cleanly when connection is invalidated');
+    assert.equal(host.browser.deferredOpenOptionsByTarget?.has('target-invalidated-conn') ?? false, false, 'deferred open options cleared');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    host.header.update = origHeaderUpdate;
+    connection.send = origSend;
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+}, { realCdp: true }));

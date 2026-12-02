@@ -636,3 +636,57 @@ test('MP-08/MP-10 push display awaits options.beforeAck before sending display_a
   assert.deepEqual(ackSeqs(),[0,1],'display_ack for frame 1 fires once beforeAck resolves');
  }finally{await stream.close();}
 });
+
+test('MP-08/MP-10 held beforeAck frame stays out of heartbeat and visibility ACKs and keeps receipt timing',async()=>{
+ const f=pushFixture();
+ f.transport.kernelProtocolVersion=1025;
+ const origRequest=f.transport.request;
+ f.transport.request=async req=>{
+  const res=await origRequest(req);
+  if(req.KernelBrowser?.command?.op==='display_ack')return{KernelBrowser:{result:{...res.KernelBrowser.result,ack_timing:true}}};
+  return res;
+ };
+ const listeners=new Map();
+ const doc={hidden:false,addEventListener(k,fn){listeners.set(k,fn);},removeEventListener(k){listeners.delete(k);}};
+ const gates=[];
+ const stream=await attachBrowserDisplay({width:1,height:1,ownerDocument:doc},f.transport,{tab_id:'t',generation:1},{
+  idleMs:20,
+  heartbeatMs:25,
+  beforeAck:frame=>new Promise(resolve=>{gates.push({seq:frame.sequence,resolve});}),
+ });
+ stream.presenter.present=async frame=>{stream.presenter.sequence=frame.sequence;return true};
+ try{
+  const acks=()=>f.ops.filter(c=>c.op==='display_ack');
+  f.emit({sequence:1,kind:'video',key:true});
+  await new Promise(r=>setTimeout(r,65));
+  listeners.get('visibilitychange')?.();
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(gates.length,1);
+  assert.ok(acks().length>=2,'heartbeat and visibility ACKs fired while frame 1 was held');
+  assert.ok(acks().every(c=>c.sequence===0),'held frame 1 must not be acknowledged by heartbeat or visibility change');
+  gates[0].resolve();
+  await stream.next();
+  const finalAck=acks().at(-1);
+  assert.equal(finalAck.sequence,1,'frame 1 acknowledged after beforeAck resolves');
+  assert.ok(typeof finalAck.held_ms==='number'&&finalAck.held_ms>=0,'receipt timing preserved for eventual timed ACK');
+ }finally{await stream.close();}
+});
+
+test('MP-08/MP-10 close() cancels an unsettled beforeAck and releases the display immediately',async()=>{
+ const f=pushFixture();
+ f.transport.kernelProtocolVersion=1025;
+ const stream=await attachBrowserDisplay({width:1,height:1},f.transport,{tab_id:'t',generation:1},{
+  idleMs:20,
+  beforeAck:()=>new Promise(()=>{}), // intentionally never resolves
+ });
+ stream.presenter.present=async frame=>{stream.presenter.sequence=frame.sequence;return true};
+ f.emit({sequence:1,kind:'video',key:true});
+ await new Promise(r=>setTimeout(r,20));
+ const closed=await Promise.race([
+  stream.close().then(()=>'closed'),
+  new Promise(r=>setTimeout(()=>r('hung'),250)),
+ ]);
+ assert.equal(closed,'closed','close() must not hang on an unsettled beforeAck');
+ assert.ok(f.ops.some(c=>c.op==='unsubscribe'),'display subscription released on close');
+ assert.deepEqual(f.ops.filter(c=>c.op==='display_ack').map(c=>c.sequence),[0],'held frame is never ACKed after close');
+});

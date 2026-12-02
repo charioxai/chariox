@@ -893,6 +893,8 @@ test('direct benchmark kernel setup seeds per-kernel state dir and strips inheri
     PATH: '/usr/bin',
     CHARIOX_RELAY_URL: 'wss://other-relay.example.com',
     CHARIOX_RELAY_TOKEN: 'leaked-parent-token',
+    CHARIOX_KERNEL_LOCAL_AUTH_TOKEN: 'inherited-host-token',
+    CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE: '/etc/chariox/host-local.token',
     LD_LIBRARY_PATH: '/opt/lib',
   };
   const directEnv = buildBenchmarkKernelEnv(parentEnv, {
@@ -914,6 +916,8 @@ test('direct benchmark kernel setup seeds per-kernel state dir and strips inheri
   });
   assert.equal('CHARIOX_RELAY_URL' in directEnv, false, 'direct arm deletes inherited CHARIOX_RELAY_URL');
   assert.equal('CHARIOX_RELAY_TOKEN' in directEnv, false, 'direct arm deletes inherited CHARIOX_RELAY_TOKEN');
+  assert.equal('CHARIOX_KERNEL_LOCAL_AUTH_TOKEN' in directEnv, false, 'direct arm strips inherited CHARIOX_KERNEL_LOCAL_AUTH_TOKEN');
+  assert.equal('CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE' in directEnv, false, 'direct arm strips inherited CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE');
   assert.equal(directEnv.CHARIOX_DAEMON_ID, daemonId);
   assert.equal(directEnv.CHARIOX_HOME, kernelHome);
 
@@ -932,6 +936,8 @@ test('direct benchmark kernel setup seeds per-kernel state dir and strips inheri
   });
   assert.equal(relayEnv.CHARIOX_RELAY_URL, 'ws://127.0.0.1:39005');
   assert.equal(relayEnv.CHARIOX_RELAY_TOKEN, 'static-bench-token');
+  assert.equal('CHARIOX_KERNEL_LOCAL_AUTH_TOKEN' in relayEnv, false, 'relay arm strips inherited host-auth token');
+  assert.equal('CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE' in relayEnv, false, 'relay arm strips inherited host-auth token file');
 
   const cleaned = buildChildEnv({ A: '1', B: '2' }, { A: undefined, C: '3' });
   assert.equal('A' in cleaned, false);

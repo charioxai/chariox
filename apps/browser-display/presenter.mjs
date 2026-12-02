@@ -487,8 +487,10 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   const {onTiming = () => {}, idleMs = 400, heartbeatMs = 1000, gapMs = Math.min(250, heartbeatMs)} = options;
   const held = new Map(), unread = [], waiters = new Set();
   const presentationQueue=new PresentationQueue(presenter,frame=>!recovering||independent(frame));
-  let nextSequence = presenter.sequence + 1, heldBytes = 0, failure = null, running = false, closed = false, ackedAt = 0, predictionEpoch = 0;
+  let nextSequence = presenter.sequence + 1, ackableSequence = presenter.sequence, heldBytes = 0, failure = null, running = false, closed = false, ackedAt = 0, predictionEpoch = 0;
   let recovering = false, keyRequestedAt = -Infinity, gapTimer = null, paused = options.watched?.value === false, resync = false;
+  let resolveClose = () => {};
+  const closeSignal = new Promise(resolve => { resolveClose = resolve; });
   const fail = error => { failure ??= error; for (const wake of waiters) wake(); };
   // MP-08/MP-10/MP-11: ACK replies must not delay delivery feedback by another
   // WAN round trip. Bound outstanding requests and coalesce only at that bound.
@@ -510,7 +512,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
         if(!closed&&!failure&&queuedAck){const latest=queuedAck;queuedAck=null;ack(latest.sequence,latest.lost);}
       });
   };
-  const visibilityChanged=()=>{if(!document.hidden&&!paused)ack(presenter.sequence,queuedAck?.lost??false)};
+  const visibilityChanged=()=>{if(!document.hidden&&!paused)ack(ackableSequence,queuedAck?.lost??false)};
   document?.addEventListener('visibilitychange',visibilityChanged);
   // MP-08/MP-10 (1.5): a lost base, decode failure or receive gap keeps the
   // canvas, asks for an independent frame and drops dependent frames until
@@ -518,7 +520,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   const independent = independentFrame;
   const recover = () => {
     recovering = true;
-    if (performance.now() - keyRequestedAt >= 1000) { keyRequestedAt = performance.now(); ack(presenter.sequence, true); }
+    if (performance.now() - keyRequestedAt >= 1000) { keyRequestedAt = performance.now(); ack(ackableSequence, true); }
   };
   const present = frame => {
     presentationQueue.submit(frame,async () => {
@@ -534,8 +536,13 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       onTiming('client_present_total', at);
       options.onAccepted?.(frame);
       if (presenter.wasDrawn(frame) !== false) options.onPresented?.(frame,presenter.outcomes.get(frame));
-      if (options.beforeAck) await options.beforeAck(frame);
+      if (options.beforeAck) {
+        const wait = Promise.resolve(options.beforeAck(frame));
+        wait.catch(() => {});
+        await Promise.race([wait, closeSignal]);
+      }
       if (failure || closed) return;
+      ackableSequence = Math.max(ackableSequence, frame.sequence);
       ack(frame.sequence);
       unread.push(frame); if (unread.length > 64) unread.shift();
       for (const wake of waiters) wake();
@@ -576,14 +583,14 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   if(options.initialEvents)options.initialEvents.length=0;
   // A stopped stream sends no heartbeats: the kernel ACK gate stops its pump.
   // While recovering, the heartbeat repeats the independent-frame request: it also lifts a kernel pause whose resume ACK was overtaken.
-  const heartbeat = setInterval(() => { if (!paused && performance.now() - ackedAt >= heartbeatMs) ack(presenter.sequence, recovering); }, heartbeatMs);
+  const heartbeat = setInterval(() => { if (!paused && performance.now() - ackedAt >= heartbeatMs) ack(ackableSequence, recovering); }, heartbeatMs);
   // A stream runs only while a person can see it. Unwatched, the kernel pump is told to pause (no capture, no frames, no
   // reprobe) and a sparse paused ACK keeps the delivery lease alive; no frames are kept here. Being watched again asks for one
   // independent frame, which also lifts the pause.
   let pauseTimer = null;
   const pauseKernel = () => {
     if (closed || failure) return;
-    request({ op: 'display_ack', subscription_id: binding.subscription_id, generation: binding.generation, sequence: presenter.sequence, lost: false, paused: true })
+    request({ op: 'display_ack', subscription_id: binding.subscription_id, generation: binding.generation, sequence: ackableSequence, lost: false, paused: true })
       .then(reply => { if (reply?.push !== 'running') fail(Error('MD-DISPLAY: push pump ' + (reply?.push ?? 'unavailable'))); }, fail);
   };
   const halt = () => {
@@ -592,7 +599,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   };
   const resume = () => { if (paused && options.watched?.value !== false) { paused = false; clearInterval(pauseTimer); pauseTimer = null; resync = true; keyRequestedAt = -Infinity; recover(); } };
   const unwatch = options.watched?.subscribe(watched => { if (watched) { if (running) resume(); } else halt(); });
-  if (paused) halt(); else ack(presenter.sequence);
+  if (paused) halt(); else ack(ackableSequence);
   const next = async () => {
     if (failure) throw failure;
     if (!unread.length) await new Promise(resolve => { const wake = () => { clearTimeout(timer); waiters.delete(wake); resolve(); }; const timer = setTimeout(wake, idleMs); waiters.add(wake); });
@@ -606,7 +613,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
     stop: async () => { running = false; halt(); await presentationQueue.tail; if (failure) throw failure; },
     get running() { return running; },
     get error() { return failure; },
-    requestKey: () => ack(presenter.sequence, true),
+    requestKey: () => ack(ackableSequence, true),
     // P1 (protocol 720): a Tab display sends nothing while parked; the Tab's next commit unparks it in the kernel,
     // so its first frame arrives without a request. Reception keeps running.
     park: parked => binding.tab_display === true ? request({ op: 'display_park', subscription_id: binding.subscription_id, generation: binding.generation, parked }) : Promise.reject(Error('MP-08: not a Tab display')),
@@ -614,6 +621,6 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
     takeover: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('takeover'));},
     release: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('release'));},
     actors: () => request(actorCommand('actors')),
-    async close(closeOptions) { closed = true; running = false; queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
+    async close(closeOptions) { closed = true; running = false; resolveClose(); queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
   };
 }
