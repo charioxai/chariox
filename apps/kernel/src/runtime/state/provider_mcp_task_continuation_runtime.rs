@@ -153,26 +153,11 @@ impl KernelRuntimeState {
         agent: &str,
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<(), DaemonError> {
-        let Some(task) = self
-            .owned
-            .durable_state_store
-            .agent_tasks(Some(room), Some(agent))?
-            .into_iter()
-            .find(|task| {
-                matches!(OwedCatalogContinuation::of(task),
-                    Some(OwedCatalogContinuation::Bound(source)) if source == prompt.id())
-            })
-        else {
-            return Ok(());
-        };
-        self.owned.durable_state_store.agent_lifecycle(
-            task.noted_cancel_initiator().cancel_task(
-                task.task_id,
-                task.owner_user_id,
-                task.revision,
-            ),
-        )?;
-        Ok(())
+        self.owned.cancel_task_owing_catalog_continuation(
+            room,
+            agent,
+            |owed| matches!(owed, OwedCatalogContinuation::Bound(source) if source == prompt.id()),
+        )
     }
 
     /// Restart recovery retired the loader prompt of a task bound to its continuation. The
@@ -337,6 +322,48 @@ impl KernelRuntimeState {
             &continuation.agent_id,
             message,
         );
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// The queued entry `prompt_id` is about to leave the Room without starting. When it is the
+    /// catalog continuation a loader turn's task is owed, the task ends with it first: an entry
+    /// that never started leaves no history row, so a task still Working would make the next
+    /// restart take the removed entry for one the Room never recorded and submit it again.
+    pub(super) fn withdraw_queued_catalog_continuation(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.cancel_task_owing_catalog_continuation(room, agent, |owed| {
+            prompt_id.strip_prefix("task-catalog:") == Some(owed.source_prompt())
+        })
+    }
+
+    /// Cancels the task of `room`'s `agent` whose owed continuation `owes` matches, as a
+    /// compare-and-set on the revision read here, by whom its turn's cancellation was noted from.
+    fn cancel_task_owing_catalog_continuation(
+        &self,
+        room: &str,
+        agent: &str,
+        owes: impl Fn(OwedCatalogContinuation<'_>) -> bool,
+    ) -> Result<(), DaemonError> {
+        let Some(task) = self
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?
+            .into_iter()
+            .find(|task| OwedCatalogContinuation::of(task).is_some_and(&owes))
+        else {
+            return Ok(());
+        };
+        self.durable_state_store
+            .agent_lifecycle(task.noted_cancel_initiator().cancel_task(
+                task.task_id,
+                task.owner_user_id,
+                task.revision,
+            ))?;
+        Ok(())
     }
 }
 

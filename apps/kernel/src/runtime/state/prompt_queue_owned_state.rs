@@ -2060,6 +2060,7 @@ impl KernelRuntimeOwnedState {
             "cancel queued prompt",
             "cancelled",
         )?;
+        self.withdraw_queued_catalog_continuation(session_id, agent_id, prompt_id)?;
         let mut prompt = self
             .prompt_state_owner
             .remove_queued_prompt(&session, agent_id, prompt_id)
