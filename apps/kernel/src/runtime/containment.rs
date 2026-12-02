@@ -387,7 +387,7 @@ mod macos {
         /// left were handed off and stay. Only while the leader is held: the
         /// members are stopped by verified PID and the table read again, at
         /// most `STOP_ROUNDS` times, so none forks past the choice; then the
-        /// stopped set and the groups its members lead are killed. A leader
+        /// stopped set is killed, by verified PID. A leader
         /// already reaped left its children to launchd: nothing descends from
         /// it any more, and nothing is chosen.
         pub(crate) fn select_tree_of(&self, pid: u32) -> BTreeSet<(u32, u64)> {
@@ -414,19 +414,9 @@ mod macos {
                     }
                 }
             }
-            // A foreground job's group is led by a chosen member: it ends
-            // whole, with whatever joined it. The leader's own group may hold
-            // a job handed off in it, so only its chosen members end.
-            for (pid, start) in &stopped {
-                let leads = *pid != leader.pid
-                    && process(*pid)
-                        .is_ok_and(|found| found.group == *pid && found.start == *start);
-                if leads {
-                    // SAFETY: a stopped member verified just now leads this group, so the
-                    // negative PID names exactly it.
-                    unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGKILL) };
-                }
-            }
+            // Only the chosen identities end, never a group a chosen member
+            // leads: a job whose parent left may share that group, and it was
+            // handed off.
             for (pid, start) in &stopped {
                 signal_verified(*pid, *start, libc::SIGKILL);
             }
@@ -761,6 +751,16 @@ mod macos_tests {
 
     /// The first PID the run's leader prints.
     fn spawn_printing(run: &Run, script: &str) -> (std::process::Child, u32) {
+        let (leader, pids) = spawn_printing_lines(run, script, 1);
+        (leader, pids[0])
+    }
+
+    /// The first `count` PIDs the run's leader prints.
+    fn spawn_printing_lines(
+        run: &Run,
+        script: &str,
+        count: usize,
+    ) -> (std::process::Child, Vec<u32>) {
         let mut command = std::process::Command::new("/bin/sh");
         command
             .args(["-c", script])
@@ -768,11 +768,12 @@ mod macos_tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut leader = crate::process_spawn::spawn_command(command, run).unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(leader.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        (leader, line.trim().parse().unwrap())
+        let lines = std::io::BufReader::new(leader.stdout.take().unwrap()).lines();
+        let pids = lines
+            .take(count)
+            .map(|line| line.unwrap().trim().parse().unwrap())
+            .collect();
+        (leader, pids)
     }
 
     /// Waits until `job`'s launcher left it to launchd: handed off.
@@ -813,6 +814,50 @@ mod macos_tests {
         assert!(
             kept,
             "a provider restart ended a job its launcher handed off"
+        );
+        assert!(!survived, "the run's Stop left the job running");
+    }
+
+    /// A restart ends the chosen identities, never the group a chosen member
+    /// leads: a job in that group whose launcher left was handed off, so it
+    /// outlives the restart, and the run's Stop ends it.
+    #[test]
+    fn a_job_handed_off_in_a_chosen_members_group_outlives_the_restart_and_ends_with_the_stop() {
+        let run = Run::new("macos-shared-group").unwrap();
+        let (mut leader, pids) = spawn_printing_lines(
+            &run,
+            "/usr/bin/perl -e 'setpgrp(0, 0); $|=1; print \"$$\\n\"; my $launcher = fork(); if ($launcher == 0) { if (fork() == 0) { print \"$$\\n\"; sleep 301; exit 0 } exit 0 } waitpid($launcher, 0); sleep 301' & wait",
+            2,
+        );
+        let (helper, job) = (pids[0], pids[1]);
+        assert_eq!(
+            process(helper).unwrap().group,
+            helper,
+            "the helper leads a group of its own"
+        );
+        assert_eq!(
+            process(job).unwrap().group,
+            helper,
+            "the job is in the helper's group"
+        );
+        handed_off(job);
+        restart(&run, leader.id());
+        assert!(
+            run.may_reap(),
+            "the restart is over: the leader may be reaped"
+        );
+        leader.wait().unwrap();
+        let helper_gone = gone_within(helper, std::time::Duration::from_secs(2));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let kept = running(job);
+        while !run.end() {}
+        let survived = !gone_within(job, std::time::Duration::from_secs(2));
+        end_own(job);
+        end_own(helper);
+        assert!(helper_gone, "the chosen helper outlived the restart");
+        assert!(
+            kept,
+            "a provider restart ended a job handed off in a chosen member's group"
         );
         assert!(!survived, "the run's Stop left the job running");
     }
