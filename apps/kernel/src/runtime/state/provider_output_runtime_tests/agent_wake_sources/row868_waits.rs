@@ -117,9 +117,8 @@ async fn path_2_a_handed_over_pid_shows_waiting_and_wakes_with_its_exit_code() {
         "path 2: the wake records the exit code"
     );
     let payload = ended_payload(&team, &wake);
-    assert_eq!(
+    assert!(
         payload.to_string().contains("\"exit_code\":4"),
-        true,
         "path 2: the agent is woken with the exit code: {payload}"
     );
     let _ = command.wait();
