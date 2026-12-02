@@ -3,6 +3,13 @@ const empty = () => ({ can_go_back: null, can_go_forward: null, back_url: null, 
 const MAX_ENTRY_DOC_TARGETS = 64;
 const MAX_ENTRY_DOCS_PER_TARGET = 128;
 
+export function liveCommittedDocumentId(browser, targetId) {
+  const doc = browser?.committedPageDocument?.(targetId)?.document_id
+    ?? browser?.currentPageFrame?.(targetId)?.frame?.loaderId
+    ?? browser?.documentIdsByTarget?.get?.(targetId);
+  return typeof doc === 'string' && doc ? doc : null;
+}
+
 export function recordHistoryEntryDocument(browser, targetId, entryId, documentId) {
   if (!browser || !targetId || !Number.isInteger(entryId) || typeof documentId !== 'string' || !documentId) return;
   const byTarget = (browser.historyEntryDocumentsByTarget ??= new Map());
@@ -56,10 +63,18 @@ export class BrowserHeaderState {
       // History is independent of a slow icon. Retired documents discard late
       // metadata; the page and its input never wait for an icon download.
       const revision = browser.historyRevisionByTarget?.get(tab.target_id) ?? 0;
+      const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
+      if (liveBefore && liveBefore !== tab.document_id) {
+        entry.pending = false;
+        entry.checked = -Infinity;
+        continue;
+      }
       entry.history = Promise.resolve().then(() => browser.resolvePageTarget(tab.target_id)).then(({ connection, sessionId }) => connection.send('Page.getNavigationHistory', {}, sessionId)).then(h => {
         if (this.tabs.get(tab.tab_id) !== entry) return;
-        // Discard results from retired revisions so stale history hints are never published to the viewer.
-        if ((browser.historyRevisionByTarget?.get(tab.target_id) ?? 0) !== revision) {
+        // Discard results from retired revisions or when CDP has committed a newer document than tab metadata.
+        const liveAfter = liveCommittedDocumentId(browser, tab.target_id);
+        if ((browser.historyRevisionByTarget?.get(tab.target_id) ?? 0) !== revision
+          || (liveAfter && liveAfter !== tab.document_id)) {
           entry.checked = -Infinity;
           return;
         }

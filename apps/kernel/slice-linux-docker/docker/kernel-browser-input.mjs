@@ -4,10 +4,14 @@ import { uploadHostFiles } from './kernel-browser-upload.mjs';
 import { AgentToolRefusal, PointerOutsideViewport, UserDomainRefusal } from "./kernel-browser-refusal.mjs";
 import { topLevelNodeId, withLiveNode } from "./kernel-browser-node-ref.mjs";
 import { BrowserActionError, assertCurrentDocument, assertNotCancelled } from "./browser-controller-actions.mjs";
-import { knownCrossDocumentHistoryUrl, recordHistoryEntryDocument } from "./kernel-browser-header.mjs";
+import { knownCrossDocumentHistoryUrl, liveCommittedDocumentId, recordHistoryEntryDocument } from "./kernel-browser-header.mjs";
 // A definitive text refusal holds no keys/buttons and needs no browser reset.
 export class TextInsertionRefused extends BrowserActionError {
   constructor() { super('stale_element_reference', 'App text target changed before insertion; observe it again and retry'); }
+}
+// History traversal holds no keys or mouse buttons; a definitive CDP refusal needs no browser reset.
+export class HistoryNavigationRefused extends BrowserActionError {
+  constructor(message = 'browser history entry could not be navigated') { super('browser_history_refused', message); }
 }
 const canonicalViewport = { css_width: geometry.width, css_height: geometry.height };
 // MP-08: Chromium uses virtual key codes for native caret/editing commands.
@@ -139,10 +143,18 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       const cache = browser.navigationHistoryByTarget;
       const revisions = (browser.historyRevisionByTarget ??= new Map());
       const readLive = async () => {
+        const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveBefore && liveBefore !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed before reading history");
+        }
         const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
+        const liveAfter = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveAfter && liveAfter !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed while reading history");
+        }
         const currentEntry = history.entries?.[history.currentIndex];
-        recordHistoryEntryDocument(browser, tab.target_id, currentEntry?.id, tab.document_id);
         return {
+          currentEntryId: currentEntry?.id,
           entry: history.entries?.[history.currentIndex + delta],
           currentUrl: currentEntry?.url ?? tab.url,
         };
@@ -160,6 +172,10 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       // guard admission or Chromium explicitly rejects a cached entryId.
       let allowCache = true;
       for (let attempt = 0; attempt < 4; attempt++) {
+        const liveBefore = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveBefore && liveBefore !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed before history traversal");
+        }
         const cached = allowCache ? cache?.get(tab.target_id) : undefined;
         const revision = revisions.get(tab.target_id) ?? 0;
         const hit = Boolean(cached && cached.documentId === tab.document_id && cached.revision === revision);
@@ -167,19 +183,30 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         const claimedRevision = revision + 1;
         revisions.set(tab.target_id, claimedRevision);
         const live = hit
-          ? { entry: cached.entries?.[cached.currentIndex + delta], currentUrl: cached.entries?.[cached.currentIndex]?.url ?? tab.url }
+          ? { currentEntryId: cached.entries?.[cached.currentIndex]?.id, entry: cached.entries?.[cached.currentIndex + delta], currentUrl: cached.entries?.[cached.currentIndex]?.url ?? tab.url }
           : await readLive();
-        if (hit) recordHistoryEntryDocument(browser, tab.target_id, cached.entries?.[cached.currentIndex]?.id, tab.document_id);
         const entry = live?.entry;
         const currentUrl = live?.currentUrl ?? tab.url;
+        if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
+          allowCache = false;
+          continue;
+        }
+        const liveAfterRead = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveAfterRead && liveAfterRead !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed during history read");
+        }
+        recordHistoryEntryDocument(browser, tab.target_id, live?.currentEntryId, tab.document_id);
         if (!entry) {
-          if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) { allowCache = false; continue; }
           return;
         }
         await admitInput();
         if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) {
           allowCache = false;
           continue;
+        }
+        const liveBeforeDispatch = liveCommittedDocumentId(browser, tab.target_id);
+        if (liveBeforeDispatch && liveBeforeDispatch !== tab.document_id) {
+          throw new BrowserActionError("stale_document_reference", "browser document changed during guard admission");
         }
         assertNotCancelled(signal);
         try {
@@ -188,9 +215,16 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           return historyUrl ? { history_url: historyUrl } : undefined;
         } catch (error) {
           // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
-          const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
-          if (!invalidEntry) throw error;
-          allowCache = false;
+          const invalidEntry = /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
+          if (hit && invalidEntry) {
+            allowCache = false;
+            continue;
+          }
+          // Definitive CDP refusal on history traversal holds no key or button; preserve the refusal without resetting Chromium.
+          if (invalidEntry || (error?.code === "browser_cdp_command_failed")) {
+            throw new HistoryNavigationRefused(error?.message);
+          }
+          throw error;
         }
       }
       throw new BrowserActionError("stale_document_reference", "browser history changed during guard admission");

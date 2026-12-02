@@ -141,6 +141,7 @@ export function redactObservation(value, protectedValues) {
 export function redactBrowserState(state, protectedValues) {
   const scrub = observationScrubber(protectedValues);
   const result = { ...state };
+  if (Object.hasOwn(result, 'history_url')) result.history_url = scrub(result.history_url);
   for (const [collection, fields] of [
     ['tabs', ['title', 'url', 'back_url', 'forward_url']],
     ['dialogs', ['message', 'default_prompt', 'origin']],

@@ -152,6 +152,8 @@ export class BrowserCdpClient {
     this.suspendedPageFrames = new Map();
     // Destination URL reported by Page.navigate before Page.frameNavigated seeds pageFramesByTarget.
     this.pendingNavigationByTarget = new Map();
+    // Unsent deferred Open session setup (retained across a failed initial attach until Page.navigate is dispatched).
+    this.deferredOpenOptionsByTarget = new Map();
     this.focusWorldsByTarget = new Map();
     this.snapshotStateByTarget = new Map();
     this.protectedValues = new Set();
@@ -419,7 +421,7 @@ export class BrowserCdpClient {
     this.downloadCancellationReasons.clear();
     this.downloadDiskCheckPending = false;
     this.downloadDiskCheckRequested = false;
-    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.pendingNavigationByTarget.clear();
+    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.pendingNavigationByTarget.clear(); this.deferredOpenOptionsByTarget.clear();
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();
@@ -580,6 +582,7 @@ export class BrowserCdpClient {
     // CDP commands on a single session execute in FIFO order: pipelining Page.navigate right after
     // viewport, scrollbar, observer, and focus-emulation setup starts the network fetch without waiting an extra RTT.
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
+      this.deferredOpenOptionsByTarget.delete(targetId);
       connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
     }
     const results = await Promise.allSettled(setupCalls);
@@ -711,7 +714,7 @@ export class BrowserCdpClient {
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
-    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId); this.deferredOpenOptionsByTarget.delete(targetId);
     this.historyEntryDocumentsByTarget?.delete(targetId);
     this.focusWorldsByTarget.delete(targetId);
     this.snapshotStateByTarget.delete(targetId);
@@ -1640,7 +1643,19 @@ export class BrowserCdpClient {
   }
 
   async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null, runObserverImmediately = true, navigateUrl = null, preholdFocus = null } = {}) {
-    return this.ensureTargetSessionFor(connection, targetId, (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, seedFrame, initialLayout, runObserverImmediately, navigateUrl, preholdFocus));
+    if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
+      this.deferredOpenOptionsByTarget.set(targetId, { seedFrame, initialLayout, runObserverImmediately, navigateUrl });
+    }
+    const deferred = !navigateUrl ? this.deferredOpenOptionsByTarget.get(targetId) : null;
+    const effectiveSeedFrame = deferred ? (seedFrame || deferred.seedFrame) : seedFrame;
+    const effectiveInitialLayout = initialLayout ?? deferred?.initialLayout ?? null;
+    const effectiveRunObserver = deferred ? deferred.runObserverImmediately : runObserverImmediately;
+    const effectiveNavigateUrl = navigateUrl ?? deferred?.navigateUrl ?? null;
+    return this.ensureTargetSessionFor(
+      connection,
+      targetId,
+      (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, effectiveSeedFrame, effectiveInitialLayout, effectiveRunObserver, effectiveNavigateUrl, preholdFocus),
+    );
   }
 
   // MP-08/MP-10/MP-11: short-lived workers can exit after Target.getTargets.

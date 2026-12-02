@@ -24,6 +24,7 @@ pub(super) fn slim_agent_reply(
     let Some(object) = payload.as_object_mut() else {
         return payload;
     };
+    object.remove("history_url");
     let Some(Value::Array(mut tabs)) = object.remove("tabs") else {
         return payload;
     };
@@ -212,6 +213,7 @@ mod tests {
         let payload = json!({
             "generation": 4,
             "state": "running",
+            "history_url": "https://site.example.com/login?token=vault-secret-top",
             "tabs": [{
                 "tab_id": "host-tab-0",
                 "document_id": "doc-2",
@@ -225,6 +227,11 @@ mod tests {
         });
         let state_out = slim_agent_reply("state", None, payload.clone(), &mut seen);
         let state_text = state_out.to_string();
+        assert!(
+            !state_text.contains("history_url"),
+            "state omits top-level history_url"
+        );
+        assert!(!state_text.contains("vault-secret-top"));
         assert!(!state_text.contains("back_url"), "state omits back_url");
         assert!(
             !state_text.contains("forward_url"),
@@ -235,6 +242,11 @@ mod tests {
 
         let action_out = slim_agent_reply("input", Some("host-tab-0"), payload, &mut seen);
         let action_text = action_out.to_string();
+        assert!(
+            !action_text.contains("history_url"),
+            "input reply omits top-level history_url"
+        );
+        assert!(!action_text.contains("vault-secret-top"));
         assert!(
             !action_text.contains("back_url"),
             "acting tab omits back_url"

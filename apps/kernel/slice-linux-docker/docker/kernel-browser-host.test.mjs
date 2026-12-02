@@ -4332,3 +4332,176 @@ test('MP-08/MP-10/MP-11: Page.navigateToHistoryEntry CDP timeout refuses without
   assert.ok(host.tabs.has(second.tab_id), 'acted tab survives history timeout');
   await new Promise(resolve => setTimeout(resolve, 20));
 }, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: agent history traversal omits history_url and redacts protected URLs at host boundary', () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: 'open', url: 'https://example.com/current' });
+  const tab = host.tabs.get(opened.tab_id);
+  const origSend = connection.send.bind(connection);
+  const secret = 'VaultHistorySecret77';
+  const protectedBackUrl = `https://example.com/login?token=${secret}`;
+  host.protection = { ...host.protection, values: [...(host.protection?.values ?? []), secret] };
+  host.browser.historyEntryDocumentsByTarget = new Map([[tab.target_id, new Map([
+    [10, 'doc-prev-secret'],
+    [20, tab.document_id],
+  ])]]);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: 1, entries: [{ id: 10, url: protectedBackUrl }, { id: 20, url: 'https://example.com/current' }] };
+    }
+    if (method === 'Page.navigateToHistoryEntry') return {};
+    return origSend(method, params, session);
+  };
+  const agentReply = await host.request({
+    op: 'input',
+    _agent_input: true,
+    tab_id: tab.tab_id,
+    generation: host.generation,
+    document_id: tab.document_id,
+    input: { kind: 'key', key: 'BrowserBack' },
+  });
+  assert.equal(agentReply.history_url, undefined, 'agent history traversal must not include top-level history_url');
+  assert.equal(JSON.stringify(agentReply).includes(secret), false, 'protected destination URL text must not appear anywhere in agent reply');
+
+  // Even on the viewer boundary, redactBrowserState scrubs top-level history_url.
+  const viewerResponse = await host.handle({
+    id: 'viewer-back-redact',
+    method: 'host.browser',
+    params: {
+      op: 'input',
+      tab_id: tab.tab_id,
+      generation: host.generation,
+      document_id: tab.document_id,
+      input: { kind: 'key', key: 'BrowserBack' },
+    },
+  });
+  assert.equal(viewerResponse.ok, true, JSON.stringify(viewerResponse.error));
+  assert.equal(viewerResponse.result.history_url, 'https://example.com/login?token=[redacted]', 'viewer history_url is redacted at the host inventory boundary');
+  assert.equal(JSON.stringify(viewerResponse.result).includes(secret), false, 'protected text never leaks through viewer host boundary');
+  await new Promise(resolve => setTimeout(resolve, 20));
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: definitive CDP refusal on uncached history traversal preserves refusal without resetting Chromium', () => using(async ({ host, connection }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/keep-open' });
+  const second = await host.request({ op: 'open', url: 'https://example.com/acted' });
+  const tab = host.tabs.get(second.tab_id);
+  const genBefore = host.generation;
+  host.browser.navigationHistoryByTarget?.delete(tab.target_id);
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: 1, entries: [{ id: 55, url: 'https://example.com/vanished' }, { id: 56, url: 'https://example.com/acted' }] };
+    }
+    if (method === 'Page.navigateToHistoryEntry') {
+      throw Object.assign(new Error('No entry with given id'), { code: 'browser_cdp_command_failed' });
+    }
+    return origSend(method, params, session);
+  };
+  await assert.rejects(
+    host.request({ op: 'input', tab_id: tab.tab_id, generation: genBefore, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } }),
+    { code: 'browser_history_refused' },
+  );
+  assert.equal(host.generation, genBefore, 'definitive history refusal must not reset Chromium generation');
+  assert.ok(host.tabs.has(first.tab_id), 'other open tab survives definitive history refusal');
+  assert.ok(host.tabs.has(second.tab_id), 'acted tab survives definitive history refusal');
+  await new Promise(resolve => setTimeout(resolve, 20));
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: deferred Open recovers unsent Page.navigate on subsequent viewer attach after initial attach failure', () => using(async ({ host, connection }) => {
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
+  await host.start({});
+  const origSend = connection.send.bind(connection);
+  const origHeaderUpdate = host.header.update.bind(host.header);
+  host.header.update = () => {};
+  let failNextAttach = true;
+  const navigatedUrls = [];
+  connection.send = async (method, params, session) => {
+    if (method === 'Target.attachToTarget' && failNextAttach) {
+      failNextAttach = false;
+      throw Object.assign(new Error('browser CDP method Target.attachToTarget timed out'), { code: 'browser_cdp_timeout' });
+    }
+    if (method === 'Page.navigate') navigatedUrls.push(params?.url);
+    return origSend(method, params, session);
+  };
+  try {
+    const opened = await host.request({
+      op: 'open',
+      url: 'https://example.com/deferred-recovery',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    assert.ok(opened.tab_id, 'deferred open returns provisional tab_id');
+    // Allow initial failed attach to settle.
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.deepEqual(navigatedUrls, [], 'failed initial attach did not dispatch Page.navigate yet');
+    const tab = host.tabs.get(opened.tab_id);
+    assert.ok(tab, 'transient attach failure keeps provisional tab for recovery');
+    // Later viewer attach / resolvePageTarget recovers the session and dispatches the unsent navigation.
+    await host.browser.resolvePageTarget(tab.target_id);
+    assert.deepEqual(navigatedUrls, ['https://example.com/deferred-recovery'], 'recovered viewer attach dispatches the still-unsent deferred navigation URL');
+    // A second resolve does not double-navigate once dispatched.
+    await host.browser.resolvePageTarget(tab.target_id);
+    assert.deepEqual(navigatedUrls, ['https://example.com/deferred-recovery'], 'unsent navigation is cleared once dispatched');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  } finally {
+    host.header.update = origHeaderUpdate;
+    connection.send = origSend;
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+}, { realCdp: true }));
+
+test('MP-08/MP-10/MP-11: header and input history reads ignore stale tab metadata when CDP already committed document B', () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: 'open', url: 'https://example.com/page-a' });
+  const tab = host.tabs.get(opened.tab_id);
+  const docA = tab.document_id;
+  const docB = `${docA}-committed-b`;
+  const origSend = connection.send.bind(connection);
+  // 1. Simulate CDP committing document B BEFORE host tab.document_id advances from A.
+  host.browser.documentIdsByTarget.set(tab.target_id, docB);
+  const frameEntry = host.browser.pageFramesByTarget.get(tab.target_id);
+  if (frameEntry?.frame) frameEntry.frame.loaderId = docB;
+  let commitDuringHistoryRead = false;
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      if (commitDuringHistoryRead) {
+        host.browser.documentIdsByTarget.set(tab.target_id, docB);
+        if (frameEntry?.frame) frameEntry.frame.loaderId = docB;
+      }
+      return {
+        currentIndex: 1,
+        entries: [
+          { id: 201, url: 'https://example.com/page-b/step-1' },
+          { id: 202, url: 'https://example.com/page-b/step-2' },
+        ],
+      };
+    }
+    if (method === 'Page.navigateToHistoryEntry') return {};
+    return origSend(method, params, session);
+  };
+  host.browser.historyEntryDocumentsByTarget?.delete(tab.target_id);
+  host.browser.navigationHistoryByTarget?.delete(tab.target_id);
+  host.header.update([tab], tab.tab_id, host.browser, host.tabGroups);
+  await host.header.history(tab.tab_id);
+  assert.equal(host.browser.historyEntryDocumentsByTarget?.get(tab.target_id)?.get(202), undefined, 'header read under stale metadata A must not record entry 202 under docA');
+  assert.equal(host.browser.navigationHistoryByTarget?.get(tab.target_id), undefined, 'header read under stale metadata A must not cache B entries under docA');
+
+  // 2. Simulate CDP committing docB MID-FLIGHT during input-side Page.getNavigationHistory while tab still holds docA.
+  host.browser.documentIdsByTarget.set(tab.target_id, docA);
+  if (frameEntry?.frame) frameEntry.frame.loaderId = docA;
+  commitDuringHistoryRead = true;
+  await assert.rejects(
+    host.request({ op: 'input', tab_id: tab.tab_id, generation: host.generation, document_id: docA, input: { kind: 'key', key: 'BrowserBack' } }),
+    { code: 'stale_document_reference' },
+  );
+  assert.equal(host.browser.historyEntryDocumentsByTarget?.get(tab.target_id)?.get(202), undefined, 'input read invalidated by mid-flight commit to docB must not bind entry 202 to docA');
+
+  // 3. Once tab metadata catches up to docB, same-document traversal between 202 and 201 must NOT be classified as cross-document.
+  commitDuringHistoryRead = false;
+  tab.document_id = docB;
+  tab.url = 'https://example.com/page-b/step-2';
+  host.browser.historyEntryDocumentsByTarget = new Map([[tab.target_id, new Map([[201, docB], [202, docB]])]]);
+  host.header.update([tab], tab.tab_id, host.browser, host.tabGroups);
+  await host.header.history(tab.tab_id);
+  assert.equal(host.tabState().tabs.find(t => t.tab_id === tab.tab_id).back_url, null, 'same-document entry 201 in docB is never misclassified as cross-document');
+  await new Promise(resolve => setTimeout(resolve, 20));
+}, { realCdp: true }));

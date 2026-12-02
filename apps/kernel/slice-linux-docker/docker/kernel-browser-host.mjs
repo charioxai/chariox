@@ -42,7 +42,7 @@ import { ChromeWindows, InputArbiter } from "./kernel-browser-chrome-window.mjs"
 import { StateSignal, stateChangingEvent } from "./kernel-browser-state-signal.mjs";
 import { redactObservation, redactSnapshot, redactBrowserState } from "./browser-controller-snapshot.mjs";
 import {resizeBrowserPage} from './kernel-browser-resize.mjs';
-import { TextInsertionRefused, inputHostTab } from "./kernel-browser-input.mjs";
+import { HistoryNavigationRefused, TextInsertionRefused, inputHostTab } from "./kernel-browser-input.mjs";
 import { publicUploadFailure } from "./kernel-browser-upload.mjs";
 import { BusyInputQueue, lateInputAck, markDispatched } from "./kernel-browser-input-queue.mjs";
 import { BrowserPopupEvidence, popupActionId } from "./kernel-browser-popup-evidence.mjs";
@@ -975,7 +975,18 @@ export class KernelBrowserHost {
           if (current && current.target_id === targetId && !current.document_id && typeof doc === "string" && doc) {
             current.document_id = doc;
           }
-        }, () => {});
+        }, error => {
+          // If the target is already gone or the browser disconnected, retire the provisional tab.
+          // Otherwise browser.deferredOpenOptionsByTarget retains the unsent navigateUrl so the next
+          // resolvePageTarget / viewer mirror_subscribe recovers the session and dispatches Page.navigate.
+          const gone = browser !== this.browser || browser.connection?.isOpen?.() === false
+            || /no target|target.*closed|session.*closed/i.test(error?.message ?? "");
+          if (gone) {
+            browser.deferredOpenOptionsByTarget?.delete(targetId);
+            const current = this.tabs.get(tabId);
+            if (current && current.target_id === targetId) this.tabs.delete(tabId);
+          }
+        });
         return { deferredSession: true };
       }
       const sessionId = await sessionPromise;
@@ -1530,6 +1541,7 @@ export class KernelBrowserHost {
       return this.observe(await withinMs(this.reconcile(), SHOW_TAB_OBSERVE_MS) ?? this.tabState(), null, scope);
     }
     if (command.op === "navigate") {
+      this.browser?.deferredOpenOptionsByTarget?.delete(tab.target_id);
       if (app) this.browser.appTabs.noteActivity(tab.target_id);
       // MP-08/MP-10/MP-11: a human navigation selects this owned desktop tab.
       // Retire native claims before physical focus can show a different page.
@@ -1669,7 +1681,7 @@ export class KernelBrowserHost {
         // refusal never resets the browser, and input that had reached the old document releases the buttons on this Tab only.
         if (error?.code === "stale_document_reference") {
           if (dispatched) await this.releaseTabInput(tab).catch(() => {});
-        } else if ((dispatched && !lateInputAck(error) && !(error instanceof TextInsertionRefused) || error?.code === "browser_action_cancelled") && this.isBrowserLive(browserAtStart)) {
+        } else if ((dispatched && !lateInputAck(error) && !(error instanceof TextInsertionRefused) && !(error instanceof HistoryNavigationRefused) || error?.code === "browser_action_cancelled") && this.isBrowserLive(browserAtStart)) {
           // Clear any dispatched key/button state before another actor can use
           // the browser. Recovery rotates generation; cancelled input never replays. A reset is a loss the
           // browser recovers from with its Tabs: only the owner's stop keeps it down.
@@ -1755,7 +1767,7 @@ export class KernelBrowserHost {
       const result = this.observe(await withinMs(observation, POST_INPUT_OBSERVE_MS) ?? this.tabState(), null, scope);
       this.timing('input_post_reconcile', post);
       if (uploadResult) result.upload = { file_count: uploadResult.file_count, total_bytes: uploadResult.total_bytes };
-      if (historyUrl) result.history_url = historyUrl;
+      if (historyUrl && !agentRequest) result.history_url = historyUrl;
       return result;
     }
     if (command.op === "screenshot") {
