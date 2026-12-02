@@ -722,6 +722,63 @@ export class AppCutoverBarrier {
     });
   }
 
+  /**
+   * Binds a real committed App save call (e.g. Univer `save_workbook` returning `{ version }`)
+   * to the exact captured draft payload for `targetId` and mints a controller-verified save receipt.
+   */
+  recordCommittedSave({ targetId, callId, method, params = {}, savedRevision }) {
+    if (!targetId || !savedRevision) return null;
+    let payloadSha = null;
+    if (typeof params?.sha256 === "string" && /^[0-9a-f]{64}$/i.test(params.sha256)) {
+      payloadSha = params.sha256.toLowerCase();
+    } else {
+      const explicitPayload = params?.payload ?? params?.snapshot ?? params?.workbook
+        ?? params?.document ?? params?.scene ?? params?.content ?? null;
+      if (explicitPayload !== null && explicitPayload !== undefined) {
+        const bytes = typeof explicitPayload === "string"
+          ? Buffer.from(explicitPayload, "utf8")
+          : Buffer.from(JSON.stringify(explicitPayload), "utf8");
+        payloadSha = sha256Hex(bytes);
+      }
+    }
+    if (!payloadSha) {
+      // Match tracked captured item for this target whose baseRevision agrees with the
+      // committed save's optimistic-concurrency version (e.g. Univer `save_workbook({ name, version })`).
+      const reqVersion = params?.version ?? params?.baseRevision ?? params?.base_revision ?? null;
+      const reqRevStr = reqVersion === null || reqVersion === undefined ? null : String(reqVersion);
+      const candidates = [];
+      const trackedTab = this.active?.trackedTabs.get(targetId);
+      if (trackedTab?.dirty && !trackedTab.captureError && trackedTab.sha256) {
+        candidates.push(trackedTab);
+      }
+      for (const copy of this.outgoingCopies.values()) {
+        if (copy.targetId === targetId && copy.sha256) candidates.push(copy);
+      }
+      const matched = candidates.find((item) => {
+        if (item.baseRevision !== null && item.baseRevision !== undefined) {
+          return reqRevStr !== null && String(item.baseRevision) === reqRevStr;
+        }
+        return reqRevStr === null;
+      });
+      if (matched) payloadSha = matched.sha256;
+    }
+    if (!payloadSha) return null;
+    const receiptId = `ctrl-save:${targetId}:${callId}:${savedRevision}`;
+    this.recordSaveReceipt({
+      targetId,
+      receiptId,
+      revision: savedRevision,
+      sha256: payloadSha,
+    });
+    return {
+      saveReceiptId: receiptId,
+      savedRevision: String(savedRevision),
+      sha256: payloadSha,
+      targetId,
+      method,
+    };
+  }
+
   resolutionStorePath(recoveryDir = this.recoveryDir) {
     if (!recoveryDir || typeof recoveryDir !== "string" || !isAbsolute(recoveryDir)) return null;
     return join(recoveryDir, "verified-resolutions.json");
@@ -1122,10 +1179,13 @@ export class AppCutoverBarrier {
       }
     }
 
-    // Hydrate previously persisted verified resolutions that still match the exact (itemId, sha256)
-    // so an owner who resolves a held draft after Abort and retries Setup --upgrade succeeds cleanly.
+    // Hydrate previously persisted verified resolutions ONLY when the exact captured
+    // content digest (64-hex sha256) matches and capture succeeded. Uncaptured failures
+    // NEVER reuse prior discard approvals across operations.
     const hydrateResolved = (item) => {
-      if (!item) return;
+      if (!item || item.captureError || typeof item.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(item.sha256)) {
+        return;
+      }
       const saved = this.persistedResolutions.get(this.resolutionKey(item.id, item.sha256));
       if (saved) state.resolutions.set(item.id, saved);
     };
@@ -1360,9 +1420,18 @@ export class AppCutoverBarrier {
     if (this.active) {
       this.active.resolutions.set(itemId, resolution);
       if (item.targetId) this.active.missingTargets.delete(item.targetId);
+    } else if (item.captureError || !item.sha256) {
+      throw new BrowserControllerError(
+        "app_cutover_not_started",
+        "Uncaptured Tab discard approval must bind to an active held cutover operation",
+      );
     }
-    this.persistedResolutions.set(this.resolutionKey(item.id, item.sha256), resolution);
-    await this.savePersistedResolutions(recoveryDir);
+    // Persist cross-attempt resolution ONLY when bound to a real captured content SHA-256.
+    // Uncaptured discards stay scoped strictly to the exact held cutover operation.
+    if (!item.captureError && typeof item.sha256 === "string" && /^[0-9a-f]{64}$/i.test(item.sha256)) {
+      this.persistedResolutions.set(this.resolutionKey(item.id, item.sha256), resolution);
+      await this.savePersistedResolutions(recoveryDir);
+    }
     if (this.outgoingCopies.has(itemId)) this.outgoingCopies.delete(itemId);
     return resolution;
   }
@@ -1482,15 +1551,27 @@ export class AppCutoverBarrier {
   }
 
   /**
-   * Aborts an active cutover barrier, records the operationId so any late Begin
-   * for the same operation is rejected, and reopens admission & page edit fences.
+   * Aborts an active cutover barrier conditionally on the operation it owns,
+   * records the operationId so any late Begin for that operation is rejected,
+   * and reopens admission & page edit fences only if this Abort owns the active barrier.
    */
   async abort(tabs, { operationId = null, operation_id = null } = {}) {
     const previous = this.active;
-    const opId = typeof (operationId ?? operation_id) === "string" && (operationId ?? operation_id).trim()
+    const suppliedOpId = typeof (operationId ?? operation_id) === "string" && (operationId ?? operation_id).trim()
       ? (operationId ?? operation_id).trim()
-      : previous?.operationId ?? null;
+      : null;
+    const opId = suppliedOpId ?? previous?.operationId ?? null;
     if (opId) this.recordAbortedOperation(opId);
+    if (suppliedOpId && previous?.operationId && suppliedOpId !== previous.operationId) {
+      return {
+        aborted: false,
+        ignored: true,
+        reason: "operation_mismatch",
+        operationId: suppliedOpId,
+        activeOperationId: previous.operationId,
+        admissionClosed: this.admissionClosed,
+      };
+    }
     this.clearLeaseTimer();
     this.admissionClosed = false;
     this.active = null;

@@ -399,17 +399,47 @@ test("cutover barrier pins foreground and background Tabs past idleMs, closes ad
     /controller-verified backend save receipt/i,
   );
 
-  // Record a real controller-verified save receipt, then resolve fg (saved) and bg (exported).
-  tabs.cutover.recordSaveReceipt({
-    targetId: fg.target_id,
-    receiptId: "rcpt-43",
-    revision: "43",
-    sha256: fgItem.sha256,
+  // Exercise the REAL production App save path (Univer-style `save_workbook` returning `{ version: "43" }`):
+  // 1. A save for a WRONG base version ("99" != "42") must NOT mint a receipt for fgItem.sha256.
+  await connection.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: fgSession,
+    params: {
+      name: "__charioxAppCall",
+      payload: JSON.stringify({ id: "call-wrong-ver", method: "save_workbook", params: { name: "sheet-fg.univer.json", version: "99" } }),
+    },
   });
+  const wrongDrained = await tabs.takeCalls();
+  assert.equal(wrongDrained.calls.length, 1);
+  const wrongResp = await tabs.respond({ target_id: fg.target_id, call_id: "call-wrong-ver", result: { version: "100" } });
+  assert.equal(wrongResp.cutoverSaveReceipt, undefined, "mismatched base version save must not mint a receipt for the captured draft");
+
+  // 2. Real committed `save_workbook` matching base version "42" and returning `{ version: "43" }`
+  //    mints a controller-verified save receipt bound to fgItem.sha256, clearing the blocker!
+  await connection.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: fgSession,
+    params: {
+      name: "__charioxAppCall",
+      payload: JSON.stringify({ id: "call-real-save", method: "save_workbook", params: { name: "sheet-fg.univer.json", version: "42" } }),
+    },
+  });
+  const drained = await tabs.takeCalls();
+  assert.equal(drained.calls.length, 1);
+  assert.equal(drained.calls[0].method, "save_workbook");
+  const saveResp = await tabs.respond({
+    target_id: fg.target_id,
+    call_id: "call-real-save",
+    result: { version: "43" },
+  });
+  assert.ok(saveResp.cutoverSaveReceipt, "real Univer-style save_workbook response { version } must mint a controller-verified save receipt");
+  assert.equal(saveResp.cutoverSaveReceipt.savedRevision, "43");
+  assert.equal(saveResp.cutoverSaveReceipt.sha256, fgItem.sha256);
+
   await tabs.resolveCutoverItem({
     itemId: fgItem.id,
     kind: "saved",
-    saveReceiptId: "rcpt-43",
+    saveReceiptId: saveResp.cutoverSaveReceipt.saveReceiptId,
     savedRevision: "43",
     revision: "42",
     sha256: fgItem.sha256,
@@ -585,28 +615,45 @@ test("BRIDGE_SOURCE __charioxCutoverProtectOutgoing blocks pointer/control edits
   assert.equal(idbFailed.hookInstalled, true);
   assert.equal(idbFailed.code, "form_draft_commit_failed");
 
-  // Scenario D: Form capture overflow (e.g. >16,384 chars or >65,536 aggregate) MUST fail closed
-  // with form_draft_overflow and MUST preserve the prior stored draft (never write `{}` tombstone!).
+  // Scenario D: Ordinary input event exceeding the 16,384-char limit MUST NOT overwrite the
+  // last durable form draft with an empty `{}` tombstone, and subsequent strict capture MUST
+  // refuse with form_draft_overflow while preserving the prior durable draft.
   const priorKey = "chariox.form-draft.v1:/";
-  const priorStored = { '["sheet-form","INPUT","title"]': "prior-good-draft" };
-  const overflowIdb = makeFakeIndexedDb({ initial: { [priorKey]: priorStored } });
-  const bigFieldAttrs1 = new Map();
-  const bigField1 = {
-    tagName: "TEXTAREA",
-    id: "big1",
-    name: "big1",
+  const overflowIdb = makeFakeIndexedDb();
+  const field1Attrs = new Map();
+  const field1 = {
+    tagName: "INPUT",
+    type: "text",
+    id: "title",
+    name: "title",
     form: mockForm,
     disabled: false,
     readOnly: false,
     defaultValue: "",
-    value: "A".repeat(16_385),
+    value: "durable-title",
     closest: () => null,
-    getAttribute: (k) => bigFieldAttrs1.get(k) ?? null,
-    setAttribute: (k, v) => bigFieldAttrs1.set(k, v),
-    removeAttribute: (k) => bigFieldAttrs1.delete(k),
-    hasAttribute: (k) => bigFieldAttrs1.has(k),
+    getAttribute: (k) => field1Attrs.get(k) ?? null,
+    setAttribute: (k, v) => field1Attrs.set(k, v),
+    removeAttribute: (k) => field1Attrs.delete(k),
+    hasAttribute: (k) => field1Attrs.has(k),
   };
-  const overflowDoc = makeMockDoc([bigField1]);
+  const field2Attrs = new Map();
+  const field2 = {
+    tagName: "TEXTAREA",
+    id: "body",
+    name: "body",
+    form: mockForm,
+    disabled: false,
+    readOnly: false,
+    defaultValue: "",
+    value: "initial-body",
+    closest: () => null,
+    getAttribute: (k) => field2Attrs.get(k) ?? null,
+    setAttribute: (k, v) => field2Attrs.set(k, v),
+    removeAttribute: (k) => field2Attrs.delete(k),
+    hasAttribute: (k) => field2Attrs.has(k),
+  };
+  const overflowDoc = makeMockDoc([field1, field2]);
   const overflowCtx = vm.createContext({
     document: overflowDoc,
     location: { pathname: "/" },
@@ -620,14 +667,34 @@ test("BRIDGE_SOURCE __charioxCutoverProtectOutgoing blocks pointer/control edits
     __charioxAppCall() {},
   });
   vm.runInContext(bridgeSource, overflowCtx);
+  // Step 1: Dispatch real `input` event on normal fields and drain the ordinary write queue.
+  const inputHandlers = overflowDoc.listeners.get("input") ?? [];
+  assert.ok(inputHandlers.length >= 2, "must have cutover fence + draft input listeners");
+  for (const fn of inputHandlers) fn({ target: field1 });
+  await overflowCtx.__charioxAppDraftFlushed();
+  const savedBeforeOverflow = { ...overflowIdb.store.get(priorKey) };
+  assert.equal(savedBeforeOverflow['["sheet-form","INPUT","title"]'], "durable-title");
+  assert.equal(savedBeforeOverflow['["sheet-form","TEXTAREA","body"]'], "initial-body");
+
+  // Step 2: Paste >16,384 chars into field2, dispatch real `input` event, and drain ordinary queue.
+  field2.value = "A".repeat(16_385);
+  for (const fn of inputHandlers) fn({ target: field2 });
+  await overflowCtx.__charioxAppDraftFlushed();
+  assert.deepEqual(
+    { ...overflowIdb.store.get(priorKey) },
+    savedBeforeOverflow,
+    "ordinary input overflow MUST keep the last durable draft instead of writing a {} tombstone",
+  );
+
+  // Step 3: Strict cutover capture must refuse with form_draft_overflow and still preserve prior draft.
   const overflowed = await overflowCtx.__charioxCutoverProtectOutgoing("cutover", 1000);
   assert.equal(overflowed.ok, false);
   assert.equal(overflowed.hookInstalled, true);
   assert.equal(overflowed.code, "form_draft_overflow");
   assert.deepEqual(
-    overflowIdb.store.get(priorKey),
-    priorStored,
-    "overflow MUST preserve prior stored draft rather than overwriting it with an empty tombstone",
+    { ...overflowIdb.store.get(priorKey) },
+    savedBeforeOverflow,
+    "strict capture overflow MUST preserve the last durable draft",
   );
 });
 
@@ -746,6 +813,34 @@ test("changed-assets open() and reload() refuse navigation when recoveryDir is m
     /closed before navigation committed/i,
   );
   assert.ok(Date.now() - startedAt < 1_000, "detach after CDP acknowledgement must reject immediately instead of hanging");
+
+  // 6. Target.detachedFromTarget arriving BEFORE Page.reload CDP reply resolves MUST NOT cause an
+  //    unhandledRejection and MUST reject reload() cleanly once the reply settles.
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  let detachBeforeAck = false;
+  const preAckFixture = fakeCutoverBrowser({
+    suppressAutoNavigated: true,
+    async onSend({ method, sessionId, connection }) {
+      if (method === "Page.reload" && detachBeforeAck) {
+        await connection.emit({ method: "Target.detachedFromTarget", params: { sessionId } });
+        await new Promise((r) => setTimeout(r, 15));
+        return {};
+      }
+      return undefined;
+    },
+  });
+  const tabsPreAck = new AppTabs(preAckFixture.browser, { cutover: { recoveryDir }, navigationCommitTimeoutMs: 5_000 });
+  const openedPreAck = await tabsPreAck.open({ origin_label: "univer", installation_id: "univer", assets: [asset("index.html", "<p>v1</p>")] });
+  detachBeforeAck = true;
+  await assert.rejects(
+    tabsPreAck.reload({ target_id: openedPreAck.target_id, entry: "v2.html", assets: [asset("v2.html", "<p>v2</p>")] }),
+    /closed before navigation committed/i,
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(unhandled.length, 0, "detach before CDP acknowledgement must never trigger unhandledRejection");
 });
 
 test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & Snappy .ldb) and IndexedDB form drafts without opening any App view, and holds on corrupt stores", async (t) => {
@@ -883,6 +978,13 @@ test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & S
     confirmedReason: "owner verified external copy",
   });
   assert.equal(tabsUncaptured.verifyCutover().ready, true);
+
+  // Uncaptured discard MUST NOT persist across Abort + retry Begin: after editing reopens,
+  // a subsequent capture failure on the same target MUST require fresh owner approval.
+  await tabsUncaptured.abortCutover();
+  const brokenRetry = await tabsUncaptured.beginCutover();
+  assert.equal(brokenRetry.status, "holding", "uncaptured discard approval must never carry over after Abort");
+  assert.ok(brokenRetry.blockers.some((b) => b.kind === "uncaptured_tab"));
 });
 
 test("cold KernelBrowserHost resolves root-managed Linux profile dir without launching Chromium and supports post-Abort resolve + retry Begin", async (t) => {
@@ -963,6 +1065,15 @@ test("abandoned cutover Begin expires controller admission and page fences autom
   assert.equal(started.status, "holding");
   assert.equal(started.operationId, "op-abandoned");
   assert.equal(pageState.get(liveSession).fenced, true, "live page must be fenced during active lease");
+
+  // Abort for a DIFFERENT operation MUST NOT release the active fence or clear active cutover!
+  const wrongAbort = await tabs.abortCutover({ operationId: "op-foreign" });
+  assert.equal(wrongAbort.aborted, false);
+  assert.equal(wrongAbort.ignored, true);
+  assert.equal(wrongAbort.reason, "operation_mismatch");
+  assert.equal(pageState.get(liveSession).fenced, true, "foreign Abort must leave active page fence intact");
+  assert.equal(tabs.cutover.admissionClosed, true, "foreign Abort must leave admission closed");
+
   await assert.rejects(
     tabs.open({ origin_label: "other", installation_id: "other", assets: [asset("index.html", "x")] }),
     /admission is closed/i,

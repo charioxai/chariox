@@ -51,6 +51,13 @@ impl KernelRuntimeState {
         resolution: Option<Value>,
         authenticated_owner: String,
     ) -> Result<LocalDaemonResponse, DaemonError> {
+        // Serialize Begin / Verify / Abort operation transitions so an overlapping
+        // Abort cannot release a controller mid-Verify and let Verify report ready: true.
+        let _op_guard = if action != AppTabCutoverBarrierAction::Resolve {
+            Some(self.owned.app_tab_cutover_op_lock.lock().await)
+        } else {
+            None
+        };
         let lease_ttl_ms = APP_TAB_CUTOVER_LEASE_TTL.as_millis() as u64;
         let (request, operation_id) = match action {
             AppTabCutoverBarrierAction::Begin => {
@@ -292,13 +299,32 @@ impl KernelRuntimeState {
             self.set_app_tab_cutover_lease(None);
         }
 
+        let admission_closed = self.is_app_tab_cutover_active();
+        if action == AppTabCutoverBarrierAction::Verify {
+            let still_same_operation = operation_id.as_deref().is_some_and(|op| {
+                self.active_app_tab_cutover_operation_id().as_deref() == Some(op)
+            });
+            let any_host_unfenced = hosts
+                .iter()
+                .any(|h| h["result"].get("admissionClosed") == Some(&Value::Bool(false)));
+            if !admission_closed || !still_same_operation || any_host_unfenced {
+                blockers.push(json!({
+                    "kind": "cutover_lease_lost",
+                    "message": "Cutover barrier lost its active lease or fence before verification completed",
+                }));
+            }
+        }
+
         let action_label = match action {
             AppTabCutoverBarrierAction::Begin => "begin",
             AppTabCutoverBarrierAction::Verify => "verify",
             AppTabCutoverBarrierAction::Abort => "abort",
             AppTabCutoverBarrierAction::Resolve => "resolve",
         };
-        let ready = blockers.is_empty();
+        let ready = match action {
+            AppTabCutoverBarrierAction::Verify => blockers.is_empty() && admission_closed,
+            _ => blockers.is_empty(),
+        };
 
         Ok(LocalDaemonResponse::AppTabCutoverBarrier {
             ready,
@@ -306,7 +332,7 @@ impl KernelRuntimeState {
             state: json!({
                 "action": action_label,
                 "operationId": operation_id,
-                "admissionClosed": self.is_app_tab_cutover_active(),
+                "admissionClosed": admission_closed,
                 "hosts": hosts,
             }),
         })
@@ -551,6 +577,68 @@ mod tests {
             LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
                 assert!(ready);
                 assert_eq!(state["admissionClosed"], json!(false));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Overlapping / delayed Verify with an intervening Abort: Verify MUST NEVER report
+        // ready: true when admissionClosed is false!
+        let begin_req_2 = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+            action: AppTabCutoverBarrierAction::Begin,
+            resolution: None,
+        });
+        let mut host_begin_2 =
+            KernelCommand::from_local_request("cutover-host-begin-2", None, None, &begin_req_2);
+        host_begin_2.caller = host_begin_2
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+        router.dispatch(host_begin_2, begin_req_2).await.unwrap();
+
+        let abort_req_2 = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+            action: AppTabCutoverBarrierAction::Abort,
+            resolution: None,
+        });
+        let mut host_abort_2 =
+            KernelCommand::from_local_request("cutover-host-abort-2", None, None, &abort_req_2);
+        host_abort_2.caller = host_abort_2
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+        let verify_req_2 = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+            action: AppTabCutoverBarrierAction::Verify,
+            resolution: None,
+        });
+        let mut host_verify_race = KernelCommand::from_local_request(
+            "cutover-host-verify-race",
+            None,
+            None,
+            &verify_req_2,
+        );
+        host_verify_race.caller = host_verify_race
+            .caller
+            .with_connection_class(KernelConnectionClass::Host);
+
+        // Hold the op lock briefly while both Abort and Verify queue behind it, simulating
+        // a delayed Verify arriving with an intervening Abort.
+        let lock = router
+            .runtime_state_for_tests()
+            .owned
+            .app_tab_cutover_op_lock
+            .clone();
+        let held = lock.lock().await;
+        let abort_fut = router.dispatch(host_abort_2, abort_req_2);
+        let verify_fut = router.dispatch(host_verify_race, verify_req_2);
+        drop(held);
+        let (abort_res, verify_res) = tokio::join!(abort_fut, verify_fut);
+        abort_res.unwrap();
+        match verify_res.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier { ready, state, .. } => {
+                // Whether Verify ran before or after Abort, it can NEVER report ready=true with admissionClosed=false.
+                if state["admissionClosed"] == json!(false) {
+                    assert!(
+                        !ready,
+                        "Verify must never report ready=true when admissionClosed=false"
+                    );
+                }
             }
             other => panic!("unexpected response: {other:?}"),
         }

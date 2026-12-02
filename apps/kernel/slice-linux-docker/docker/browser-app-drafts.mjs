@@ -94,8 +94,14 @@ export function installAppDrafts() {
       try {
         // A retained draft that could not be read is never replaced: read it again first.
         if (!loaded) await read();
-        saved = draft.value ?? snapshot();
-        draft.value = saved;
+        const detail = draft.detail ?? snapshotDetailed();
+        draft.detail = detail;
+        if (detail.overflow) {
+          // Never overwrite the last durable form draft with an empty tombstone on overflow.
+          if (latest === draft) setUnsaved(true);
+          return;
+        }
+        saved = detail.fields;
         await commit(saved);
         if (latest === draft) { latest = null; setUnsaved(false); }
       } catch { setUnsaved(true); }
@@ -103,7 +109,7 @@ export function installAppDrafts() {
     });
   };
   const save = () => {
-    latest = {value: loaded ? snapshot() : null};
+    latest = { detail: loaded ? snapshotDetailed() : null };
     enqueue(latest);
   };
   // Keep strict durability before normal publication. After a storage failure,

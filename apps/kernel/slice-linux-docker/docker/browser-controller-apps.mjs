@@ -61,6 +61,10 @@ export const APP_PERMISSIONS_POLICY = [
   "xr-spatial-tracking", "storage-access", "browsing-topics", "attribution-reporting",
 ].map((feature) => `${feature}=()`).join(", ");
 
+const ALLOWED_SAVE_METHODS = new Set([
+  "save", "save_draft", "save_document", "save_scene", "save_workbook",
+]);
+
 // Installed before any App script runs. The binding carries only JSON strings;
 // the kernel binds every call to this tab's installation, never to page data.
 const BRIDGE_SOURCE = `(() => {
@@ -414,6 +418,9 @@ export class AppTabs {
       resolveCommit = resolve;
       rejectCommit = reject;
     });
+    // Attach a no-op rejection handler at creation so Target.detachedFromTarget arriving
+    // before CDP acknowledges Page.navigate/Page.reload never triggers unhandledRejection.
+    promise.catch(() => {});
     const waiter = {
       app,
       kind,
@@ -909,7 +916,15 @@ export class AppTabs {
     // Calls the kernel may answer for this document; a new one clears them.
     app.lastActivity = this.now();
     app.pending.add(call.id);
-    if (app.pending.size > MAX_ANSWERABLE_CALLS) app.pending.delete(app.pending.values().next().value);
+    if (ALLOWED_SAVE_METHODS.has(call.method)) {
+      app.pendingSaveCalls ??= new Map();
+      app.pendingSaveCalls.set(call.id, { method: call.method, params: call.params ?? {}, documentId });
+    }
+    if (app.pending.size > MAX_ANSWERABLE_CALLS) {
+      const evicted = app.pending.values().next().value;
+      app.pending.delete(evicted);
+      app.pendingSaveCalls?.delete(evicted);
+    }
     this.calls.push({ installation_id: app.installation, target_id: app.targetId,
       document_id: documentId, call_id: call.id,
       method: call.method, params: call.params ?? {}, ...(actor ? { actor } : {}) });
@@ -1069,24 +1084,48 @@ export class AppTabs {
     if (!entry || typeof params.call_id !== "string") throw invalid("unknown App tab or call");
     const [sessionId, app] = entry;
     // The calling document is gone: its answer must not reach the next one.
+    const pendingSave = app.pendingSaveCalls?.get(params.call_id) ?? null;
+    app.pendingSaveCalls?.delete(params.call_id);
     if (!app.pending.delete(params.call_id)) return { delivered: false };
     app.lastActivity = this.now();
     const ok = params.error == null;
+    let cutoverSaveReceipt = null;
     if (ok && params.result && typeof params.result === "object") {
-      const receipt = params.result._cutover_save_receipt ?? params.result;
-      if (typeof receipt.saveReceiptId === "string"
-        && receipt.savedRevision !== undefined && receipt.savedRevision !== null
-        && typeof receipt.sha256 === "string") {
+      const explicit = params.result._cutover_save_receipt ?? params.result;
+      if (typeof explicit.saveReceiptId === "string"
+        && explicit.savedRevision !== undefined && explicit.savedRevision !== null
+        && typeof explicit.sha256 === "string") {
         this.cutover.recordSaveReceipt({
           targetId: app.targetId,
-          receiptId: receipt.saveReceiptId,
-          revision: receipt.savedRevision,
-          sha256: receipt.sha256,
+          receiptId: explicit.saveReceiptId,
+          revision: explicit.savedRevision,
+          sha256: explicit.sha256,
         });
+        cutoverSaveReceipt = {
+          saveReceiptId: explicit.saveReceiptId,
+          savedRevision: String(explicit.savedRevision),
+          sha256: explicit.sha256,
+          targetId: app.targetId,
+        };
+      } else if (pendingSave) {
+        const committedRev = params.result.savedRevision
+          ?? params.result.saved_revision
+          ?? params.result.version
+          ?? params.result.revision
+          ?? null;
+        if (committedRev !== null && committedRev !== undefined && String(committedRev).trim()) {
+          cutoverSaveReceipt = this.cutover.recordCommittedSave({
+            targetId: app.targetId,
+            callId: params.call_id,
+            method: pendingSave.method,
+            params: pendingSave.params,
+            savedRevision: String(committedRev).trim(),
+          });
+        }
       }
     }
     const value = ok ? params.result ?? null : { code: String(params.error.code ?? "APP_ERROR"), message: String(params.error.message ?? "App call failed") };
     await this.resolve(sessionId, params.call_id, ok, value);
-    return { delivered: true };
+    return cutoverSaveReceipt ? { delivered: true, cutoverSaveReceipt } : { delivered: true };
   }
 }

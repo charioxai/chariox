@@ -69,9 +69,9 @@ test("MP-07 explicit upgrade is atomic, verifies original pins and rolls back fa
   const before = await readFile(join(h.root, "install.json")), state = join(h.home, ".chariox/dev/machines/local/sentinel"); await writeFile(state, "private state stays")
   let readyCalls = 0
   const cleanCutover = args => {
-    if (args[0] === "--owner-managed-cutover-begin") return { status: "ready", blockers: [] }
-    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [] }
-    if (args[0] === "--owner-managed-cutover-abort") return { aborted: true }
+    if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-1" } }
+    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-1" } }
+    if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-1" } }
     return null
   }
   const upgrade = { ...h.options, version: next.version, action: "upgrade", kernelCommand: async args => { const cut = cleanCutover(args); if (cut) return cut; if (++readyCalls === 1) return { connected: true, appTabCutoverBarrier: true }; throw new Error("relay unavailable") } }
@@ -107,9 +107,9 @@ for (const cached of [false, true]) {
       }
       const upgrade = installLocal({ ...h.options, version: next.version, action: "upgrade",
         kernelCommand: async args => {
-          if (args[0] === "--owner-managed-cutover-begin") return { status: "ready", blockers: [] }
-          if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [] }
-          if (args[0] === "--owner-managed-cutover-abort") return { aborted: true }
+          if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-delay" } }
+          if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-delay" } }
+          if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-delay" } }
           await held(++readiness === 1)
           if (rollback && readiness === 2) throw new Error("synthetic readiness failure")
           return { connected: true, appTabCutoverBarrier: true, kernelId: "kernel", machineId: "machine", userId: "owner", publicKeyThumbprint: "pin" }
@@ -186,9 +186,9 @@ test("MP-07 interrupted activation rolls back its signed journal before repair a
   // Retain a verified target from a failed upgrade, then reproduce the post-activation/pre-marker seam.
   let attempts = 0
   await assert.rejects(installLocal({ ...h.options, version: next.version, action: "upgrade", kernelCommand: async args => {
-    if (args[0] === "--owner-managed-cutover-begin") return { status: "ready", blockers: [] }
-    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [] }
-    if (args[0] === "--owner-managed-cutover-abort") return { aborted: true }
+    if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-int" } }
+    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-int" } }
+    if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-int" } }
     if (++attempts === 1) return { connected: true, appTabCutoverBarrier: true }
     throw new Error("interrupted readiness")
   } }))
@@ -504,8 +504,8 @@ test("L17 attested upgrade runs cutover barrier before stopping host, aborts cle
       return h.options.serviceManager(args)
     },
     cutoverBarrier: {
-      begin: async () => { events.push("begin") },
-      verify: async () => { events.push("verify"); return { ready: true, blockers: [] } },
+      begin: async () => { events.push("begin"); return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-2" } } },
+      verify: async () => { events.push("verify"); return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-2" } } },
       abort: async () => { events.push("abort") },
     },
   })
@@ -723,4 +723,93 @@ test("L17 upgrade aborts cutover barrier on lost Begin reply and on pre-stop jou
     "--owner-managed-cutover-abort",
   ])
   assert.equal(stops2.length, 0, "service must never be stopped when pre-stop journal write fails")
+
+  // 3. Recovery after pre-stop upgrade.json + lease expiry + new dirty edit MUST NOT stop the live
+  //    predecessor; it must run a fresh cutover barrier, hold on the new dirty edit, and abort.
+  const h3 = await harness(t); await installLocal(h3.options)
+  const previous3 = JSON.parse(await readFile(join(h3.root, "install.json")))
+  const nextDir3 = join(h3.dir, "next-3"); await mkdir(nextDir3)
+  const next3 = await setupFixture(nextDir3, { version: "0.5.2", keys: h3.f.keys }); await h3.serve(next3)
+  // Simulate Setup exiting right after writing upgrade.json (before stopping predecessor),
+  // followed by lease expiry and the owner making a new dirty edit on the live predecessor.
+  await writeFile(join(h3.root, "upgrade.json"), JSON.stringify({ previous: previous3, target: next3.digest }), { mode: 0o600 })
+  const stops3 = []
+  const commands3 = []
+  await assert.rejects(
+    installLocal({
+      ...h3.options,
+      version: next3.version,
+      action: "upgrade",
+      serviceManager: async args => {
+        if (args[0] === "show" && args.includes("--property=ActiveState")) {
+          return "LoadState=loaded\nActiveState=active\n"
+        }
+        if (args[0] === "disable") stops3.push(args)
+        return h3.options.serviceManager(args)
+      },
+      kernelCommand: async args => {
+        commands3.push(args[0])
+        if (args[0] === "--owner-managed-ready") {
+          return { connected: true, appTabCutoverBarrier: true, kernelId: "k3", machineId: "m3", userId: "u3", publicKeyThumbprint: "t3" }
+        }
+        if (args[0] === "--owner-managed-cutover-begin") {
+          return { ready: false, blockers: [{ kind: "dirty_tab", message: "new dirty edit after lease expiry" }], state: { admissionClosed: true, operationId: "op-rec-1" } }
+        }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          return { ready: false, blockers: [{ kind: "dirty_tab", message: "new dirty edit after lease expiry" }], state: { admissionClosed: true, operationId: "op-rec-1" } }
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-rec-1" } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }),
+    /new dirty edit after lease expiry/,
+  )
+  assert.equal(stops3.length, 0, "recovery of pre-stop journal MUST NOT stop live predecessor without a fresh verified fence")
+  assert.deepEqual(commands3, [
+    "--owner-managed-ready",
+    "--owner-managed-cutover-begin",
+    "--owner-managed-cutover-verify",
+    "--owner-managed-cutover-abort",
+  ])
+
+  // 4. Verify returning ready=true with admissionClosed=false MUST be refused and aborted without stopping host.
+  const stops4 = []
+  const commands4 = []
+  await assert.rejects(
+    installLocal({
+      ...h3.options,
+      version: next3.version,
+      action: "upgrade",
+      serviceManager: async args => {
+        if (args[0] === "disable") stops4.push(args)
+        return h3.options.serviceManager(args)
+      },
+      kernelCommand: async args => {
+        commands4.push(args[0])
+        if (args[0] === "--owner-managed-ready") {
+          return { connected: true, appTabCutoverBarrier: true, kernelId: "k3", machineId: "m3", userId: "u3", publicKeyThumbprint: "t3" }
+        }
+        if (args[0] === "--owner-managed-cutover-begin") {
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-rec-2" } }
+        }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-rec-2" } }
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-rec-2" } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }),
+    /cutover barrier held upgrade/i,
+  )
+  assert.equal(stops4.length, 0, "Setup must refuse to stop host when Verify reports admissionClosed=false")
+  assert.deepEqual(commands4, [
+    "--owner-managed-ready",
+    "--owner-managed-cutover-begin",
+    "--owner-managed-cutover-verify",
+    "--owner-managed-cutover-abort",
+  ])
 })
