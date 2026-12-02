@@ -173,6 +173,9 @@ export class KernelBrowserHost {
     this.windowLayout = null;
     // The windowLayout whose every step (all Tab layouts, stream geometry, window re-bind) completed.
     this.resizeSettled = null;
+    this.spareTarget = null;
+    this.spareTimer = null;
+    this.spareWarming = false;
     this.inputEpochs = new Map();this.inputChangedAt=new Map();
     this.scrolling = new Map();
     this.sampleLanes = new Map();
@@ -300,6 +303,7 @@ export class KernelBrowserHost {
     await Promise.all([...this.displays.values()].map(stream=>this.removeDisplay(stream)));
     await Promise.all(this.displayTeardowns);
     await this.closeCompositors();
+    this.dropSpareTarget();
     this.foreground.reset();
     this.sampleLanes.clear();this.inputChangedAt.clear();this.scrolling.clear();
 
@@ -538,13 +542,16 @@ export class KernelBrowserHost {
     const tab=this.tabs.get(tabId);if(!tab||this.windowLayout)return;
     try{await this.browser.clearViewport(tab.target_id);}catch{}
   }
-  async closeCompositors(tabId) {
+  async closeCompositors(tabId, { detachOnly = false } = {}) {
     const entries=[];
     for(const [id,entry] of this.compositors)if(tabId===undefined||id===tabId){this.compositors.delete(id);entries.push(entry);}
-    await Promise.all(entries.map(async entry=>{
+    if(!entries.length)return;
+    const closing=Promise.all(entries.map(async entry=>{
       await entry.ready.catch(()=>null);
       await entry.source?.close().catch(error=>{this.displayTeardownErrors.push(error);this.timing('display_teardown_failed',timestamp());});
-    }));
+    })).finally(()=>this.displayTeardowns.delete(closing));
+    this.displayTeardowns.add(closing);
+    if(!detachOnly)await closing;
   }
   // MP-08/MP-10: one fixed-label diagnostic per change of native refusal scope.
   nativeScope(reason){if(this.nativeScopeReason!==reason){this.nativeScopeReason=reason;if(reason)this.timing('native_unavailable_scope '+reason,timestamp());}}
@@ -603,6 +610,7 @@ export class KernelBrowserHost {
         const holder=this.foreground.tab;
         if(holder&&holder!==tab.tab_id&&[...this.displays.values()].some(s=>s.tab_id===holder&&s.expires>Date.now())&&this.compositors.get(holder)?.source instanceof LinuxCapture){this.nativeScope('foreground_busy');throw Error('native foreground busy');}
         for(const id of [...this.compositors.keys()])if(id!==tab.tab_id&&this.compositors.get(id)?.source instanceof LinuxCapture)await this.closeCompositors(id);
+        if(this.displayTeardowns.size)await Promise.all([...this.displayTeardowns]);
         const claim=this.foreground.claim(tab.tab_id);
         this.nativeScope(null);
         const layoutRevision=this.layoutRevision(tab.tab_id),windowLayout=this.windowLayout;
@@ -677,6 +685,7 @@ export class KernelBrowserHost {
     this.lockdownOff?.(); this.lockdownOff = null;
     this.stateSignal.notify();
     await this.closeCompositors();
+    this.dropSpareTarget();
     this.sampleLanes.clear();
 
     this.nativeAccessibility.clear();
@@ -883,11 +892,106 @@ export class KernelBrowserHost {
       for (const [id, entry] of [...this.compositors]) if (entry.source instanceof LinuxCapture && !kept(id)) await this.closeCompositors(id);
     });
   }
+  computeInitialLayout(browser, targetId) {
+    const tabbed = this.chromium.desktop ? (this.chromeWindows?.bound?.tabbed ?? null) : null;
+    const cachedNative = tabbed?.page_rect?.width > 0 && tabbed?.page_rect?.height > 0 && tabbed?.scale > 0
+      ? { target_id: targetId, width: Math.floor(tabbed.page_rect.width / tabbed.scale), height: Math.floor(tabbed.page_rect.height / tabbed.scale) }
+      : null;
+    let initialLayout = null;
+    if (this.windowLayout && !this.restoring && (!this.chromium.desktop || cachedNative) && browser.canonical && !browser.applyCanonicalDisplay) {
+      initialLayout = cachedNative
+        ? { width: Math.min(this.windowLayout.width, 2 * Math.floor(cachedNative.width / 2)), height: Math.min(this.windowLayout.height, 2 * Math.floor(cachedNative.height / 2)) }
+        : { width: this.windowLayout.width, height: this.windowLayout.height };
+    }
+    return { cachedNative, initialLayout };
+  }
+  dropSpareTarget() {
+    clearTimeout(this.spareTimer);
+    this.spareTimer = null;
+    const spare = this.spareTarget;
+    this.spareTarget = null;
+    if (spare) {
+      if (spare.browser?.spareTargetId === spare.targetId) spare.browser.spareTargetId = null;
+      if (spare.browser?.closePageTarget && spare.connection?.isOpen?.() !== false) {
+        void spare.browser.closePageTarget(spare.connection, spare.targetId).catch(() => {});
+      }
+    }
+  }
+  scheduleSpareTarget(delayMs = 150) {
+    if (this.spareTimer || this.spareTarget || this.spareWarming || this.restoring || this.tabs.size >= TAB_LIMIT) return;
+    if (!this.isBrowserLive() || this.chromium?.child?.exitCode !== null) return;
+    this.spareTimer = setTimeout(() => {
+      this.spareTimer = null;
+      void this.warmSpareTarget().catch(() => {});
+    }, delayMs);
+    this.spareTimer.unref?.();
+  }
+  async warmSpareTarget(url = this.spareHomeUrl || "about:blank") {
+    if (this.spareTarget || this.spareWarming || this.restoring || this.tabs.size >= TAB_LIMIT) return;
+    if (!this.isBrowserLive()) return;
+    const browser = this.browser;
+    this.spareWarming = true;
+    let targetId = null, connection = null;
+    try {
+      connection = await browser.ensureConnection();
+      if (browser !== this.browser || this.restoring || this.tabs.size >= TAB_LIMIT) return;
+      const created = await connection.send("Target.createTarget", { url: "about:blank", background: true });
+      targetId = created?.targetId;
+      if (typeof targetId !== "string" || !targetId) return;
+      browser.spareTargetId = targetId;
+      const { initialLayout } = this.computeInitialLayout(browser, targetId);
+      const layoutKey = initialLayout ? `${initialLayout.width}x${initialLayout.height}` : '';
+      const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: true, initialLayout, runObserverImmediately: url === "about:blank" });
+      let spareUrl = "about:blank";
+      if (url !== "about:blank") {
+        await connection.send("Page.navigate", { url }, sessionId).catch(() => {});
+        const deadline = Date.now() + 2500;
+        while (Date.now() < deadline && browser === this.browser && !this.restoring && connection.isOpen?.() !== false) {
+          const live = browser.currentPageFrame?.(targetId);
+          if (live?.frame?.loaderId && typeof live.frame.url === "string" && live.frame.url.startsWith("http")) {
+            const ready = await connection.send("Runtime.evaluate", { expression: "document.readyState === 'complete'", returnByValue: true }, sessionId).catch(() => null);
+            if (ready?.result?.value === true) { spareUrl = url; break; }
+          }
+          await new Promise(resolve => setTimeout(resolve, 40));
+        }
+        if (spareUrl === "about:blank") {
+          const live = browser.currentPageFrame?.(targetId);
+          if (live?.frame?.loaderId && typeof live.frame.url === "string" && live.frame.url.startsWith("http")) spareUrl = url;
+        }
+      }
+      if (!browser.currentPageFrame?.(targetId) && browser.seedPageFrame) {
+        const tree = await connection.send("Page.getFrameTree", {}, sessionId).catch(() => null);
+        if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame);
+      }
+      const nowLayout = this.computeInitialLayout(browser, targetId).initialLayout;
+      const nowKey = nowLayout ? `${nowLayout.width}x${nowLayout.height}` : '';
+      if (browser !== this.browser || this.restoring || this.tabs.size >= TAB_LIMIT || nowKey !== layoutKey || connection.isOpen?.() === false) {
+        if (browser.spareTargetId === targetId) browser.spareTargetId = null;
+        if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
+        return;
+      }
+      this.spareTarget = { targetId, sessionId, connection, browser, layoutKey, initialLayout, url: spareUrl };
+      if (spareUrl !== "about:blank") {
+        const live = browser.currentPageFrame?.(targetId);
+        if (live?.frame?.loaderId) this.mirror?.v2?.prewarmOpen?.({ target_id: targetId, document_id: live.frame.loaderId });
+      }
+    } catch {
+      if (targetId && browser?.spareTargetId === targetId) browser.spareTargetId = null;
+      if (targetId && browser?.closePageTarget && connection?.isOpen?.() !== false) {
+        await browser.closePageTarget(connection, targetId).catch(() => {});
+      }
+    } finally {
+      this.spareWarming = false;
+    }
+  }
   async open(url, tabId = `host-tab-${randomUUID()}`, { signal, downloadSession, background = false } = {}) {
     // A background Tab leaves the shown Tab, and the native claim on it, as they are.
-    const closing = !background ? this.closeCompositors() : null;
-    if (!background) this.foreground.reset();
-    await Promise.all([closing, this.createTab(url, tabId, { signal, downloadSession, background })]);
+    // Foreground open detaches any parked compositor asynchronously (tracked in displayTeardowns) so claiming a spare target returns immediately.
+    if (!background) {
+      void this.closeCompositors(undefined, { detachOnly: true });
+      this.foreground.reset();
+    }
+    await this.createTab(url, tabId, { signal, downloadSession, background });
     const tab = this.tabs.get(tabId);
     // Only after an admitted foreground open succeeds—and never while App recovery or rebinding is pending—
     // supersede stale human-input pendingActive so open() can take the fast path.
@@ -902,10 +1006,12 @@ export class KernelBrowserHost {
       this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
       const state = this.tabState();
       if (!background) this.mirror?.v2?.prewarmOpen?.(tab);
+      this.scheduleSpareTarget();
       void this.save().catch(() => {});
       return { ...state, tab_id: tabId };
     }
     const state = await this.reconcile();
+    this.scheduleSpareTarget();
     return { ...state, tab_id: tabId };
   }
   async createTab(url, tabId, { signal, background = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, webBotAuthProjectId } = {}) {
@@ -917,7 +1023,21 @@ export class KernelBrowserHost {
     assertNotCancelled(signal);
     const deferredRestore = typeof deferredWebBotAuthRestoreUrl === "string" ? navigationUrl(deferredWebBotAuthRestoreUrl) : null;
     const targetUrl = deferredRestore ? "about:blank" : navigationUrl(url);
-    const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
+    const desired = this.computeInitialLayout(browser, null);
+    const desiredKey = desired.initialLayout ? `${desired.initialLayout.width}x${desired.initialLayout.height}` : '';
+    if (!background && targetUrl === "https://www.google.com/" && !deferredRestore && !this.restoring) {
+      this.spareHomeUrl = targetUrl;
+    }
+    let spare = null;
+    const spareCompatible = this.spareTarget && (this.spareTarget.url === targetUrl || this.spareTarget.url === "about:blank");
+    if (spareCompatible && this.spareTarget.browser === browser && this.spareTarget.connection === connection && this.spareTarget.layoutKey === desiredKey && !this.restoring) {
+      spare = this.spareTarget;
+      this.spareTarget = null;
+      if (browser.spareTargetId === spare.targetId) browser.spareTargetId = null;
+    } else if (this.spareTarget && (!spareCompatible || this.spareTarget.browser !== browser || this.spareTarget.connection !== connection || this.spareTarget.layoutKey !== desiredKey)) {
+      this.dropSpareTarget();
+    }
+    const targetId = spare ? spare.targetId : (await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) })).targetId;
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
     this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "" });
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
@@ -926,20 +1046,12 @@ export class KernelBrowserHost {
     try {
       // The page session is configured (no scrollbar gutter, window layout, signed first request) before the first
       // document loads: a setting that arrives after the first layout leaves that document as it was.
-      const tabbed = this.chromium.desktop && this.chromeWindows?.bound?.tabbed?.isCurrent?.() ? this.chromeWindows.bound.tabbed : null;
-      const cachedNative = tabbed?.page_rect?.width > 0 && tabbed?.page_rect?.height > 0 && tabbed?.scale > 0
-        ? { target_id: targetId, width: Math.floor(tabbed.page_rect.width / tabbed.scale), height: Math.floor(tabbed.page_rect.height / tabbed.scale) }
-        : null;
-      let initialLayout = null;
-      if (this.windowLayout && !this.restoring && (!this.chromium.desktop || cachedNative) && browser.canonical && !browser.applyCanonicalDisplay) {
-        initialLayout = cachedNative
-          ? { width: Math.min(this.windowLayout.width, 2 * Math.floor(cachedNative.width / 2)), height: Math.min(this.windowLayout.height, 2 * Math.floor(cachedNative.height / 2)) }
-          : { width: this.windowLayout.width, height: this.windowLayout.height };
-      }
-      const nativeVp = !initialLayout && this.windowLayout && !this.restoring && this.chromium.desktop
+      const { cachedNative, initialLayout } = spare ? { cachedNative: null, initialLayout: spare.initialLayout } : this.computeInitialLayout(browser, targetId);
+      const nativeVp = !spare && !initialLayout && this.windowLayout && !this.restoring && this.chromium.desktop
         ? (cachedNative ? Promise.resolve(cachedNative) : Promise.resolve(browser.nativeViewport?.(targetId)).catch(() => null))
         : null;
-      const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: !this.restoring, initialLayout });
+      const sessionId = spare ? spare.sessionId : await browser.ensureTargetSession(connection, targetId, { seedFrame: !this.restoring, initialLayout, runObserverImmediately: targetUrl === "about:blank" });
+      if (spare && !background) connection.send("Target.activateTarget", { targetId }).catch(() => {});
       let layoutDone = null;
       if (initialLayout && browser.viewportByTarget?.has?.(targetId)) {
         const before = this.pageSize(tabId);
@@ -955,7 +1067,7 @@ export class KernelBrowserHost {
       if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       // Open answers once the Tab exists, as it did when Chrome created the target at its URL: a slow or failing load
       // shows in the Tab's state, never as a failed open.
-      if (targetUrl !== "about:blank") connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
+      if (targetUrl !== "about:blank" && spare?.url !== targetUrl) connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
     } catch (error) {
       this.tabs.delete(tabId);
       if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
@@ -1274,7 +1386,11 @@ export class KernelBrowserHost {
     // Only the person changes the visible Tab: an agent's new Tab opens behind it.
     if (command.op === "open") {
       const opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background: Boolean(agentRequest) });
-      if (!this.chromeWindows?.bound?.tabbed?.isCurrent?.()) await this.rebindWindows();
+      if (!this.chromeWindows?.bound?.tabbed?.isCurrent?.()) {
+        const hasChromeDisplay = [...this.displays.values()].some(d => ['browser_chrome', 'browser_auxiliary', 'browser_window'].includes(d.regionTarget?.kind));
+        if (hasChromeDisplay) await this.rebindWindows();
+        else void this.rebindWindows().catch(() => {});
+      }
       const tab = agentRequest ? this.tabs.get(opened.tab_id) : null;
       if (tab) await this.holdBackground(tab).catch(() => {});
       return this.observe(opened, null, scope);
@@ -1396,6 +1512,15 @@ export class KernelBrowserHost {
       this.scrolling.delete(tab.tab_id);
       this.personInputAt.delete(tab.tab_id);
       this.releaseBackground(tab.target_id);
+      if (this.tabs.size > 1 && (this.activeTarget === tab.target_id || !this.activeTarget)) {
+        const list = [...this.tabs.values()];
+        const idx = list.findIndex(t => t.tab_id === tab.tab_id);
+        const fallback = idx > 0 ? list[idx - 1] : list[idx + 1];
+        if (fallback?.target_id && fallback.target_id !== tab.target_id) {
+          const connection = await this.browser.ensureConnection().catch(() => null);
+          if (connection?.isOpen?.() !== false) await connection?.send("Target.activateTarget", { targetId: fallback.target_id }).catch(() => {});
+        }
+      }
       await this.browser.manageTab({ ...binding, action: "close" }, { signal });
       await this.browser.clearWebBotAuth?.(tab.tab_id);
       this.webBotAuthProjects.delete(tab.tab_id);
@@ -1473,7 +1598,7 @@ export class KernelBrowserHost {
       const observed = command.document_id ?? (command.focused_agent ? null : toolbarHistoryKey ? tab.document_id : this.observedDocuments.get(scope)?.get(tab.tab_id));
       if (!observed || observed !== tab.document_id) throw new UserDomainRefusal("stale_reference");
       const at = timestamp();
-      let dispatched = false, uploadResult;
+      let dispatched = false, uploadResult, historyUrl = null;
       // MD-DISPLAY-02/04: input retires exact verification through its epoch.
       // MP-08/MP-10: all physical input keeps bounded video dependencies.
       // Retiring an encoded row on each key forces an IDR and can delay echo
@@ -1515,7 +1640,7 @@ export class KernelBrowserHost {
         // MP-08/MP-10/MP-11: a preview handover flush must follow actual CDP input ACKs, not an asynchronous XTest receipt.
         const kind=command.input?.kind;
         const handoverOrdered=[...this.mirror.streams.values()].some(s=>s.tab_id===tab.tab_id&&s.scope===scope&&s.navigationPreview);
-        const candidate=handoverOrdered?null:(nativeDisplay?visiblePageInputSource(this,nativeDisplay,tab,scope):this.compositors.get(tab.tab_id)?.source);
+        const candidate=handoverOrdered||kind==='mirror'||historyKey?null:(nativeDisplay?visiblePageInputSource(this,nativeDisplay,tab,scope):this.compositors.get(tab.tab_id)?.source);
         const refusedBy=handoverOrdered?'handover':!candidate?.attested?'attested':!viewerActive()?'viewer':
           !await slowMark(this.timing,'input_wait native_front',this.nativeFront(tab,{cached:['click','key','scroll'].includes(kind)}))?'front':null;
         const owned=refusedBy?null:candidate;
@@ -1540,12 +1665,13 @@ export class KernelBrowserHost {
           const dispatch = async (inputTimestamp, inputToken) => {
             await this.paymentActions.beforeInput(this.browser, tab, command);
             if (command.input.kind !== "scroll") await this.tabGroups?.openingInput?.(tab.target_id, Boolean(agentRequest));
-            return this.popupEvidence.capture(this.browser, tab, popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal) }));
+            return this.popupEvidence.capture(this.browser, tab, historyKey ? null : popupActionId(command), beginDispatch => inputHostTab(this.browser, tab, command.input, { uploadRoots: command._upload_roots, signal, inputTimestamp, inputToken, inputGuard, documentCurrent, chromeFocused: () => Boolean(this.arbiter?.chromeFocus), slow: (name, operation) => slowMark(this.timing, `input_wait ${name}`, operation), onDispatch: () => { onDispatch(); return beginDispatch(); }, viewport:{css_width:this.pageSize(tab.tab_id).width,css_height:this.pageSize(tab.tab_id).height}, asyncScroll: ()=>viewerActive()&&(handoverOrdered||owned?.attested&&typeof owned.valid==='function'&&owned.valid()), nativeWheel, nativeClick, nativeKey, resolveMirror: input => this.mirror.resolveInput(tab,input,scope,signal) }));
           };
           const result = app && agentRequest
             ? await this.browser.appTabs.input(app, scope.startsWith('agent:') ? scope.slice(6) : null, dispatch)
             : await dispatch();
           if (command.input.kind === 'upload') uploadResult = result;
+          if (historyKey && typeof result?.history_url === 'string' && result.history_url) historyUrl = result.history_url;
           rememberSelection();
           return result;
         });
@@ -1579,9 +1705,9 @@ export class KernelBrowserHost {
       if (['scroll', 'key'].includes(command.input.kind) && command._display_input === true) return this.observe(this.tabState(), null, scope);
       // B3-perf: a hover move cannot open, close or retarget a Tab either (up to one per frame while the pointer moves).
       if (hoverMove(command)) return this.observe(this.tabState(), null, scope);
-      // Mirror inputs and history keys on the already-active native Tab do not need a synchronous all-tab reconcile
-      // blocking the input lane (mirror_input only returns { accepted: true }; target/frame events update state).
-      const activeMirrorFront = !agentRequest && !uploadResult && this.activeTarget === tab.target_id && this.tabGroups?.cachedActive?.() === tab.target_id;
+      // Mirror inputs on a Tab confirmed to be in front by the cached native active snapshot do not need
+      // a synchronous all-tab reconcile blocking the input lane (target/frame events update state).
+      const activeMirrorFront = !agentRequest && !uploadResult && typeof this.tabGroups?.cachedActive === 'function' && this.activeTarget === tab.target_id && this.tabGroups.cachedActive() === tab.target_id;
       if (command.input.kind === 'mirror' && activeMirrorFront) {
         const actionKind = command.input.action?.kind;
         if (['key', 'text', 'composition', 'set', 'scroll', 'scroll_to', 'selection', 'move', 'leave', 'focus', 'blur'].includes(actionKind)) {
@@ -1591,11 +1717,23 @@ export class KernelBrowserHost {
         timer.unref?.();
         return this.observe(this.tabState(), null, scope);
       }
-      // History navigation commits asynchronously; don't hammer CDP with all-tab reconcile while BFCache restores.
-      if (historyKey && activeMirrorFront) {
+      // History navigation navigates in-place and commits asynchronously; return history_url immediately
+      // so the viewer can reveal a warm BFCache iframe instead of blocking behind all-tab reconcile.
+      if (historyKey && !agentRequest && !uploadResult) {
+        const prevDoc = tab.document_id;
+        const moveWatch = this.browser?.whenDocumentMoves?.(tab.target_id, prevDoc);
+        if (moveWatch) {
+          void moveWatch.promise.then(() => {
+            const liveTab = this.tabs.get(tab.tab_id);
+            const liveDoc = this.browser?.documentIdsByTarget?.get(tab.target_id);
+            if (liveTab && liveDoc && liveDoc !== prevDoc) liveTab.document_id = liveDoc;
+            const activeId = [...this.tabs.values()].find(t => t.target_id === this.activeTarget)?.tab_id ?? null;
+            this.header?.update?.([...this.tabs.values()], activeId, this.browser, this.tabGroups);
+          }, () => {});
+        }
         const timer = setTimeout(() => { void this.reconcile().catch(() => {}); }, 100);
         timer.unref?.();
-        return this.observe(this.tabState(), null, scope);
+        return this.observe({ ...this.tabState(), ...(historyUrl ? { history_url: historyUrl } : {}) }, null, scope);
       }
       // A human mirror/display click without file upload does not block mirror2's echo drain behind a synchronous
       // Tab-list reconcile: target creation/destruction events and a short background reconcile update state_wait.
@@ -1612,6 +1750,7 @@ export class KernelBrowserHost {
       const result = this.observe(await withinMs(observation, POST_INPUT_OBSERVE_MS) ?? this.tabState(), null, scope);
       this.timing('input_post_reconcile', post);
       if (uploadResult) result.upload = { file_count: uploadResult.file_count, total_bytes: uploadResult.total_bytes };
+      if (historyUrl) result.history_url = historyUrl;
       return result;
     }
     if (command.op === "screenshot") {

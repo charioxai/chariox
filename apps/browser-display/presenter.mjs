@@ -94,15 +94,15 @@ export class BrowserDisplayPresenter {
       const decoder=this.getWorkerDecoder();this.videoSink.setup(decoder);
       const payload=bytes(frame.data),receivedAt=frame[Symbol.for('chariox.display.receivedAt')];
       if(Number.isFinite(receivedAt))this.onTiming('client_receive',receivedAt,{sequence:frame.sequence,receivedAt,decodeSubmittedAt:performance.timeOrigin+performance.now()});
-      const result=await decoder.decode(frame,payload,8,true);
-      if(this.closed){result.image.close();throw Error('MD-DISPLAY: presenter closed');}
+      const result=await decoder.decode(frame,payload,8,true,this.videoSink.externalSink);
+      if(this.closed){result.image?.close();throw Error('MD-DISPLAY: presenter closed');}
       try{
         // MP-08/MP-10/MP-11: an opaque consumer copies this detached canvas
         // at the ordered cursor. Decode-ahead must not replace its pixels first.
-        if(this.canvas.isConnected===false)this.deferredVideo.set(frame,{decodedAt:result.decodedAt});
+        if(this.canvas.isConnected===false)this.deferredVideo.set(frame,{decodedAt:result.decodedAt,...(result.writtenAt!==undefined?{writtenAt:result.writtenAt}:{}),...(result.timestamp!==undefined?{timestamp:result.timestamp}:{})});
         else await this.commitVideo(result,frame);
         return result.image;
-      }catch(error){result.image.close();throw error;}
+      }catch(error){result.image?.close();throw error;}
     };
     const output=prepare();output.catch(()=>{});this.prepared.set(frame,output);
   }
@@ -177,19 +177,20 @@ export class BrowserDisplayPresenter {
             this.decoded={resolve,reject};
             this.decoder.decode(new EncodedVideoChunk({type:frame.key?'key':'delta',timestamp:frame.sequence*33333,data:bytes(frame.data)}));
           });
-          if (!((output.displayWidth === frame.width && output.displayHeight === frame.height) || (output.displayWidth === frame.css_width && output.displayHeight === frame.css_height) || (frame.css_width===1920 && frame.css_height===1080 && output.displayWidth===1280 && output.displayHeight===720))) throw Error('MD-DISPLAY: decoded geometry');
+          if (output && !((output.displayWidth === frame.width && output.displayHeight === frame.height) || (output.displayWidth === frame.css_width && output.displayHeight === frame.css_height) || (frame.css_width===1920 && frame.css_height===1080 && output.displayWidth===1280 && output.displayHeight===720))) throw Error('MD-DISPLAY: decoded geometry');
           videoFrame=output;output=null;this.videoSequence=frame.sequence;
         } finally { clearTimeout(timer); this.decoded=null; output?.close(); }
       } else throw new Error('MD-DISPLAY: unsupported frame');
       if (this.closed) return false;
-      if(!globalThis.Worker||!videoFrame)this.onTiming('client_decode', at);
+      const isVideoFrame = frame.kind === 'video';
+      if(!globalThis.Worker||!isVideoFrame)this.onTiming('client_decode', at);
       // Every accepted sequence is a possible base for the next tile packet,
       // even if a newer video is queued or arrives after this decode finishes.
       // Keep actual canvas pixels aligned with the logical recovery cursor.
       this.didDraw=this.outcomes.get(frame)?.drawn??true;
       this.prediction?.restore();
       const presented = performance.timeOrigin + performance.now();
-      if(patch)this.videoSink.overlay(frame,true);
+      if(patch){if(frame.kind==='tiles')await this.videoSink.syncLast?.();this.videoSink.overlay(frame,true);}
       if (stripes){
         if(this.canvas.width!==frame.width)this.canvas.width=frame.width;
         if(this.canvas.height!==frame.height)this.canvas.height=frame.height;
@@ -209,16 +210,16 @@ export class BrowserDisplayPresenter {
       } else {
         if(this.canvas.width !== frame.width)this.canvas.width=frame.width;
         if(this.canvas.height !== frame.height)this.canvas.height=frame.height;
-        if(videoFrame&&(!globalThis.Worker||this.deferredVideo.has(frame))){
+        if(isVideoFrame&&(!globalThis.Worker||this.deferredVideo.has(frame))){
           const deferred=this.deferredVideo.get(frame);this.deferredVideo.delete(frame);
           const outcome=deferred?await this.commitVideo({image:videoFrame,...deferred},frame):await this.videoSink.commit(videoFrame,frame);
           this.outcomes.set(frame,outcome);this.didDraw=outcome.drawn;
         }
-        else if(!videoFrame){this.videoSink.overlay(frame);this.canvas.getContext('2d').drawImage(back, 0, 0);}
+        else if(!isVideoFrame){this.videoSink.overlay(frame);this.canvas.getContext('2d').drawImage(back, 0, 0);}
       }
       this.sequence = frame.sequence; this.documentId = frame.document_id;
-      if(!videoFrame){this.decodeSequence=frame.sequence;this.decodeDocumentId=frame.document_id;}
-      if(!globalThis.Worker||!videoFrame)this.onTiming('client_present', presented);
+      if(!isVideoFrame){this.decodeSequence=frame.sequence;this.decodeDocumentId=frame.document_id;}
+      if(!globalThis.Worker||!isVideoFrame)this.onTiming('client_present', presented);
       return true;
     } finally { for(const row of stripes??[])row.output.close();videoFrame?.close();for(const bitmap of bitmaps)bitmap?.close(); this.busy = false; }
   }
@@ -323,7 +324,8 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
     {direct:!options.desktop&&(Boolean(options.tabDisplay)||binding.source_kind==='region'||['region','browser_chrome','browser_auxiliary'].includes(options.target?.kind)),
      // The Chrome UI band keeps its immediate draw (keyboard echo); only the page crop is paced.
      paced:!options.desktop&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
-     skipDraw:options.skipDraw===true});
+     skipDraw:options.skipDraw===true,
+     ...(options.sinkWritable?{sinkWritable:options.sinkWritable}:{})});
   if(options.scrollPredictionRegion)presenter.prediction=new ScrollPrediction(canvas,options.scrollPredictionRegion,context=>presenter.videoSink.snapshot(context));
   let pending = null, stopped = false, creditOutstanding = false, predictionEpoch=0;
   let running = false, failure = null, active = new Set();
@@ -489,9 +491,12 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   // WAN round trip. Bound outstanding requests and coalesce only at that bound.
   const document=presenter.canvas.ownerDocument;
   let ackInFlight=0, queuedAck=null, timedAcks=false;
+  let sustainedStreak=0, lastPresentedAt=-Infinity, coalescedCount=0, pendingAckSeq=null, coalesceTimer=null;
+  const clearCoalesce=()=>{if(coalesceTimer!==null){clearTimeout(coalesceTimer);coalesceTimer=null;}pendingAckSeq=null;coalescedCount=0;};
   const receiptTimes=new Map();
   const ack = (sequence, lost = false) => {
     if (closed) return;
+    clearCoalesce();
     const candidate={sequence:Math.max(sequence,queuedAck?.sequence??sequence),lost:lost||queuedAck?.lost||false};
     if (ackInFlight>=8) { queuedAck=candidate;return; }
     queuedAck=null;ackInFlight++;ackedAt=performance.now();
@@ -504,6 +509,22 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
         ackInFlight--;
         if(!closed&&!failure&&queuedAck){const latest=queuedAck;queuedAck=null;ack(latest.sequence,latest.lost);}
       });
+  };
+  // During sustained 60fps timed-ACK streaming, coalesce up to 2 intermediate ACKs (flush every 3rd frame or within 25 ms)
+  // to cut encrypted WebSocket + relay + kernel ACK round trips by 67% while sparse/interactive frames still ACK immediately.
+  const ackPresented = sequence => {
+    const now=performance.now();
+    if(now-lastPresentedAt<40)sustainedStreak++; else sustainedStreak=0;
+    lastPresentedAt=now;
+    if(timedAcks&&!recovering&&sustainedStreak>=4&&coalescedCount<2&&now-ackedAt<40){
+      coalescedCount++;
+      pendingAckSeq=sequence;
+      if(coalesceTimer===null){
+        coalesceTimer=setTimeout(()=>{coalesceTimer=null;if(!closed&&pendingAckSeq!==null)ack(pendingAckSeq);},25);
+      }
+      return;
+    }
+    ack(sequence);
   };
   const visibilityChanged=()=>{if(!document.hidden&&!paused)ack(presenter.sequence,queuedAck?.lost??false)};
   document?.addEventListener('visibilitychange',visibilityChanged);
@@ -529,7 +550,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       onTiming('client_present_total', at);
       options.onAccepted?.(frame);
       if (presenter.wasDrawn(frame) !== false) options.onPresented?.(frame,presenter.outcomes.get(frame));
-      ack(frame.sequence);
+      ackPresented(frame.sequence);
       unread.push(frame); if (unread.length > 64) unread.shift();
       for (const wake of waiters) wake();
     }).catch(fail);
@@ -580,7 +601,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       .then(reply => { if (reply?.push !== 'running') fail(Error('MD-DISPLAY: push pump ' + (reply?.push ?? 'unavailable'))); }, fail);
   };
   const halt = () => {
-    paused = true; clearTimeout(gapTimer); gapTimer = null; held.clear(); heldBytes = 0; queuedAck = null;
+    paused = true; clearCoalesce(); clearTimeout(gapTimer); gapTimer = null; held.clear(); heldBytes = 0; queuedAck = null;
     if (pauseTimer === null) { pauseKernel(); pauseTimer = setInterval(pauseKernel, options.pauseKeepaliveMs ?? 20_000); }
   };
   const resume = () => { if (paused && options.watched?.value !== false) { paused = false; clearInterval(pauseTimer); pauseTimer = null; resync = true; keyRequestedAt = -Infinity; recover(); } };
@@ -607,6 +628,6 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
     takeover: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('takeover'));},
     release: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('release'));},
     actors: () => request(actorCommand('actors')),
-    async close(closeOptions) { closed = true; running = false; queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
+    async close(closeOptions) { closed = true; running = false; clearCoalesce(); queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
   };
 }

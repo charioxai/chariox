@@ -217,15 +217,17 @@ export class BrowserCdpClient {
     const connection = await this.ensureConnection();
     try {
       const { targetInfos = [] } = await connection.send("Target.getTargets");
-      const pages = targetInfos.filter(
+      const spareId = this.spareTargetId;
+      const allPages = targetInfos.filter(
         (target) => target?.type === "page" && typeof target.targetId === "string",
       );
+      const pages = spareId ? allPages.filter((target) => target.targetId !== spareId) : allPages;
       const writerTargets = targetInfos.filter(
         (target) => PERSISTENT_COOKIE_WRITER_TARGET_TYPES.has(target?.type)
           && typeof target.targetId === "string",
       );
       const persistentTargetIds = new Set(
-        [...pages, ...writerTargets].map((target) => target.targetId),
+        [...allPages, ...writerTargets].map((target) => target.targetId),
       );
       for (const targetId of this.sessionsByTarget.keys()) {
         if (!persistentTargetIds.has(targetId)) await this.forgetTarget(targetId);
@@ -534,7 +536,7 @@ export class BrowserCdpClient {
       && (connection === undefined || connection.isOpen());
   }
 
-  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null) {
+  async configurePageTargetSession(connection, sessionId, targetId, seedFrame = false, initialLayout = null, runObserverImmediately = true) {
     let layoutOp = null;
     if (initialLayout && targetId && this.canonical && !this.applyCanonicalDisplay) {
       this.layoutByTarget.set(targetId, { width: initialLayout.width, height: initialLayout.height });
@@ -548,7 +550,7 @@ export class BrowserCdpClient {
     }
     const results = await Promise.allSettled([
       ...(this.focusWorldSource ? [connection.send("Page.addScriptToEvaluateOnNewDocument", {
-        source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: true,
+        source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: runObserverImmediately,
       }, sessionId)] : []),
       connection.send("Page.enable", {}, sessionId),
       connection.send("Page.setLifecycleEventsEnabled", { enabled: true }, sessionId),
@@ -1622,8 +1624,8 @@ export class BrowserCdpClient {
     };
   }
 
-  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null } = {}) {
-    return this.ensureTargetSessionFor(connection, targetId, (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, seedFrame, initialLayout));
+  async ensureTargetSession(connection, targetId, { seedFrame = false, initialLayout = null, runObserverImmediately = true } = {}) {
+    return this.ensureTargetSessionFor(connection, targetId, (conn, sid, tid) => this.configurePageTargetSession(conn, sid, tid, seedFrame, initialLayout, runObserverImmediately));
   }
 
   // MP-08/MP-10/MP-11: short-lived workers can exit after Target.getTargets.

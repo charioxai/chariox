@@ -49,7 +49,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     if (input.kind === 'upload') return uploadHostFiles(browser, tab, input, { uploadRoots, signal, inputGuard, onDispatch });
     // MP-08/MP-11 protocol498: CDP bits Alt=1, Control=2, Meta=4, Shift=8.
     if (input.kind === 'key' && input.modifiers !== undefined && (!Number.isInteger(input.modifiers) || input.modifiers < 0 || input.modifiers > 15)) throw new Error('MP-11: invalid key modifiers');
-    const { connection, sessionId } = await slow('page_target', browser.resolvePageTarget(tab.target_id));
+    const cachedTarget = !browser.rendererRecovery?.crashed?.has?.(tab.target_id) ? browser.committedPageDocument?.(tab.target_id) : null;
+    const { connection, sessionId } = cachedTarget ?? await slow('page_target', browser.resolvePageTarget(tab.target_id));
     const cachedDocument = () => {
       if (!documentCurrent()) throw new BrowserActionError("stale_document_reference", "browser document retired before native input");
     };
@@ -138,7 +139,10 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       const revisions = (browser.historyRevisionByTarget ??= new Map());
       const readLive = async () => {
         const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
-        return history.entries?.[history.currentIndex + delta];
+        return {
+          entry: history.entries?.[history.currentIndex + delta],
+          currentUrl: history.entries?.[history.currentIndex]?.url ?? tab.url,
+        };
       };
       const dispatch = async entryId => {
         const endDispatch = onDispatch?.();
@@ -159,7 +163,11 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         if (cached) cache.delete(tab.target_id);
         const claimedRevision = revision + 1;
         revisions.set(tab.target_id, claimedRevision);
-        const entry = hit ? cached.entries?.[cached.currentIndex + delta] : await readLive();
+        const live = hit
+          ? { entry: cached.entries?.[cached.currentIndex + delta], currentUrl: cached.entries?.[cached.currentIndex]?.url ?? tab.url }
+          : await readLive();
+        const entry = live?.entry;
+        const currentUrl = live?.currentUrl ?? tab.url;
         if (!entry) {
           if ((revisions.get(tab.target_id) ?? 0) !== claimedRevision) { allowCache = false; continue; }
           return;
@@ -172,7 +180,9 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         assertNotCancelled(signal);
         try {
           await dispatch(entry.id);
-          return;
+          const sameDocument = typeof entry.url === "string" && typeof currentUrl === "string"
+            && entry.url.split("#")[0] === currentUrl.split("#")[0];
+          return sameDocument || typeof entry.url !== "string" || !entry.url ? undefined : { history_url: entry.url };
         } catch (error) {
           // Only re-read live history when Chromium explicitly rejected a cached entryId as non-existent.
           const invalidEntry = hit && /no entry with given id|invalid.*entry/i.test(error?.message ?? "");
@@ -185,8 +195,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     const effective = resolved && !resolved.perform ? resolved.input : input;
     if (!resolved?.perform && effective.kind === "key" && (effective.key === "BrowserBack" || effective.key === "BrowserForward")) {
       if (resolved) mirrorGuard = guarded(inputGuard ? async () => { await inputGuard(); await resolved.guard?.(); } : resolved.guard);
-      await dispatchHistoryKey(effective.key);
-      return;
+      return await dispatchHistoryKey(effective.key);
     }
     // A wheel needs no page focus: it does not wait for the renderer to resume focus emulation.
     return browser.inputCapture.run(connection, sessionId, async () => {
@@ -380,5 +389,5 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           assertNotCancelled(signal);
         } else throw new Error("MD-2: unsupported input");
       }
-    }, { resumeFocus: input.kind !== 'scroll' });
+    }, { resumeFocus: input.kind !== 'scroll', knownVisible: resolved?.visible === true });
   }

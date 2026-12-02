@@ -1,12 +1,14 @@
 // MP-08/MP-10/MP-11: one worker, eight repair chains and a <=3 video queue.
 const inWorker=typeof WorkerGlobalScope!=='undefined'&&globalThis instanceof WorkerGlobalScope;
 if(inWorker){
- const channels=new Map();let writer=null,writing=Promise.resolve(),lastTimestamp=0;
+ const channels=new Map();let writer=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null;
  const now=()=>globalThis.performance?performance.timeOrigin+performance.now():Date.now();
  const retire=channel=>{const state=channels.get(channel);channels.delete(channel);if(state?.decoder?.state!=='closed')state?.decoder?.close();return state;};
  const fail=channel=>{const state=retire(channel);for(const job of state?.pending?.values()??[])self.postMessage({id:job.id,error:'MD-DISPLAY: worker decode failed'});};
  self.onmessage=({data})=>{
-  if(data.op==='sink'){writer=data.writable.getWriter();return;}
+  if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;writer=data.writable.getWriter();return;}
+  if(data.op==='last'){const f=lastSinkFrame?lastSinkFrame.clone():null;if(f)self.postMessage({id:data.id,frame:f},[f]);else self.postMessage({id:data.id,frame:null});return;}
+  if(data.op==='write'){const f=data.frame;if(writer&&f){writing=writing.then(async()=>{try{await writer.ready;await writer.write(f);}catch{}finally{f.close();}});}else f?.close();return;}
   const {id,codec,key,sequence,width,height,bytes}=data,channel=data.channel??0;
   if(!Number.isSafeInteger(channel)||channel<0||channel>8){self.postMessage({id,error:'MD-DISPLAY: worker channel bound'});return;}
   if(data.op==='reset'){fail(channel);return;}
@@ -30,12 +32,22 @@ if(inWorker){
       if(channels.get(channel)!==current){frame.close();return;}
       let image=frame,writtenAt;
       try{
-       if(job.sink&&writer){image=frame.clone();await writer.ready;await writer.write(frame);writtenAt=now();}
+       if(job.sink&&writer){
+        if(job.noReturn){
+         lastSinkFrame?.close();lastSinkFrame=frame.clone();
+         await writer.ready;await writer.write(frame);writtenAt=now();
+         if(channels.get(channel)!==current)return;
+         current.pending.delete(timestamp);
+         self.postMessage({id:job.id,frame:null,decodedAt,writtenAt,timestamp});
+         return;
+        }
+        image=frame.clone();await writer.ready;await writer.write(frame);writtenAt=now();
+       }
        if(channels.get(channel)!==current){image.close();return;}
        current.pending.delete(timestamp);
        self.postMessage({id:job.id,frame:image,decodedAt,writtenAt},[image]);
-      }catch{image.close();fail(channel);}
-      finally{if(image!==frame)frame.close();}
+      }catch{if(!job.noReturn||image!==frame)image.close();fail(channel);}
+      finally{if(job.noReturn||image!==frame)frame.close();}
      };
      // Track writes remain source-ordered even when writable backpressure waits.
      if(job.sink&&writer){writing=writing.then(deliver,deliver);}else void deliver();
@@ -55,16 +67,25 @@ export class WorkerVideoDecoder {
  constructor(WorkerClass=globalThis.Worker){
   this.jobs=new Map();this.channels=new Map();this.next=0;this.closed=false;
   this.worker=new WorkerClass(new URL('./decoder-worker.mjs',import.meta.url),{type:'module',name:'MD-DISPLAY decoder'});
-  this.worker.onmessage=({data})=>{const p=this.jobs.get(data.id);if(!p){data.frame?.close();return}clearTimeout(p.timer);this.jobs.delete(data.id);this.channels.set(p.channel,(this.channels.get(p.channel)??1)-1);if(data.error)p.reject(Error(data.error));else p.resolve(p.sink?{image:data.frame,decodedAt:data.decodedAt,writtenAt:data.writtenAt}:data.frame)};
+  this.worker.onmessage=({data})=>{const p=this.jobs.get(data.id);if(!p){data.frame?.close();return}clearTimeout(p.timer);this.jobs.delete(data.id);if(p.channel>=0)this.channels.set(p.channel,(this.channels.get(p.channel)??1)-1);if(data.error)p.reject(Error(data.error));else p.resolve(p.sink?{image:data.frame??null,decodedAt:data.decodedAt,writtenAt:data.writtenAt,timestamp:data.timestamp}:data.frame)};
   this.worker.onerror=()=>this.close();
  }
  setSink(writable){this.worker.postMessage({op:'sink',writable},[writable]);}
- decode(frame,bytes,channel=0,sink=false){
+ writeSink(frame){if(!this.closed)this.worker.postMessage({op:'write',frame},[frame]);else frame?.close?.();}
+ lastSinkFrame(){
+  if(this.closed)return Promise.resolve(null);
+  return new Promise(resolve=>{
+   const id=++this.next,timer=setTimeout(()=>{this.jobs.delete(id);resolve(null);},2000);
+   this.jobs.set(id,{channel:-1,sink:false,resolve:frame=>resolve(frame??null),reject:()=>resolve(null),timer});
+   try{this.worker.postMessage({op:'last',id});}catch{clearTimeout(timer);this.jobs.delete(id);resolve(null);}
+  });
+ }
+ decode(frame,bytes,channel=0,sink=false,noReturn=false){
   if(this.closed||!Number.isSafeInteger(channel)||channel<0||channel>8||(this.channels.get(channel)??0)>=(channel===8?3:1)||this.jobs.size>=11)return Promise.reject(Error('MD-DISPLAY: worker decoder unavailable/busy'));
   return new Promise((resolve,reject)=>{
    const id=++this.next,timer=setTimeout(()=>{this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(Error('MD-DISPLAY: worker decode timeout'));this.close()},5000);
    this.jobs.set(id,{channel,sink,resolve,reject,timer});this.channels.set(channel,(this.channels.get(channel)??0)+1);
-   try{this.worker.postMessage({id,channel,codec:frame.codec,key:frame.key,sequence:frame.sequence,width:frame.width,height:frame.height,cssWidth:frame.css_width,cssHeight:frame.css_height,sink,bytes},[bytes.buffer])}catch(error){clearTimeout(timer);this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(error);this.close()}
+   try{this.worker.postMessage({id,channel,codec:frame.codec,key:frame.key,sequence:frame.sequence,width:frame.width,height:frame.height,cssWidth:frame.css_width,cssHeight:frame.css_height,sink,noReturn,bytes},[bytes.buffer])}catch(error){clearTimeout(timer);this.jobs.delete(id);this.channels.set(channel,(this.channels.get(channel)??1)-1);reject(error);this.close()}
   });
  }
  reset(channel){

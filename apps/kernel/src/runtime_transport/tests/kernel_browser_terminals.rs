@@ -260,6 +260,9 @@ async fn mdnotes_two_local_connections_child() {
                     layout_delta: None,
                     layout_width: None,
                     layout_height: None,
+                    inline_initial_packet: None,
+                    known_sheets: vec![],
+                    known_fonts: vec![],
                 },
             )
             .await,
@@ -375,6 +378,9 @@ async fn mdnotes_two_local_connections_child() {
                     layout_delta: None,
                     layout_width: None,
                     layout_height: None,
+                    inline_initial_packet: None,
+                    known_sheets: vec![],
+                    known_fonts: vec![],
                 },
             )
             .await,

@@ -328,7 +328,7 @@ try {
   }
 
   async function dismissWikiBanner(waitMs = 3500) {
-    const sel = '.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button';
+    const sel = '.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #centralNotice button[aria-label*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button, .wmde-banner button[aria-label*="Close" i], .wmde-banner .close-button, .wmde-banner-close, [class*="wmde-banner"] button[title*="Close" i]';
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
       const close = await pageControl(sel);
@@ -376,8 +376,10 @@ try {
     const sleepMs = ms => page.waitForTimeout(ms);
     try {
       await navigateViaOmnibox('https://en.wikipedia.org/wiki/Web_browser', 'en.wikipedia.org');
-      await page.waitForTimeout(2000);
-      await dismissWikiBanner(4000);
+      await page.waitForTimeout(2500);
+      await dismissWikiBanner(5000);
+      await page.waitForTimeout(600);
+      await dismissWikiBanner(1000);
       const baseSurf = await surface().boundingBox();
       const smallTargetW = viewportW > 1500 ? 1440 : Math.max(900, viewportW - 320);
       const smallTargetH = viewportH > 960 ? 900 : Math.max(600, viewportH - 160);
@@ -397,15 +399,26 @@ try {
         const r = await readServerResolution();
         return r && r.seq > minSeq ? r.height : null;
       };
+      // Warm up one XRandR resize round-trip (large -> small -> large) before capturing references
+      // so initial Openbox/Chromium geometry and async Wikipedia banners are in steady state.
+      await page.setViewportSize({ width: smallTargetW, height: smallTargetH });
+      await page.waitForTimeout(2200);
+      await dismissWikiBanner(1200);
+      await page.setViewportSize({ width: viewportW, height: viewportH });
+      await page.waitForTimeout(2200);
+      await dismissWikiBanner(1200);
+      await cdpEval('window.scrollTo(0, 0)').catch(() => {});
+      await page.waitForTimeout(600);
       const largeRef = await captureSettledReference({
         readWidth: readSourceWidth,
         readAckWidth: freshServerWidth(0),
         readHeight: readSourceHeight,
         readAckHeight: freshServerHeight(0),
-        capture: () => captureTarget(roi, 'target-selkies-c9-large.png'),
+        capture: async () => { await dismissWikiBanner(400); await cdpEval('window.scrollTo(0, 0)').catch(() => {}); await page.waitForTimeout(250); return captureTarget(roi, 'target-selkies-c9-large.png'); },
         wantW: Math.floor(viewportW / 2) * 2,
         wantH: Math.floor(viewportH / 2) * 2,
         tolerancePx: 0,
+        postWaitMs: 900,
         sleep: sleepMs,
       });
       if (!largeRef) throw new Error(`C9 large reference size not settled (want=${viewportW}x${viewportH})`);
@@ -417,11 +430,12 @@ try {
         readAckWidth: freshServerWidth(seqAfterLarge),
         readHeight: readSourceHeight,
         readAckHeight: freshServerHeight(seqAfterLarge),
-        capture: () => captureTarget(roi, 'target-selkies-c9-small.png'),
+        capture: async () => { await dismissWikiBanner(400); await cdpEval('window.scrollTo(0, 0)').catch(() => {}); await page.waitForTimeout(250); return captureTarget(roi, 'target-selkies-c9-small.png'); },
         wantW: Math.floor(smallTargetW / 2) * 2,
         wantH: Math.floor(smallTargetH / 2) * 2,
         prevW: largeW,
         tolerancePx: 0,
+        postWaitMs: 1200,
         sleep: sleepMs,
       });
       if (!smallRef || Math.abs(largeW - smallRef.width) <= 100) {
@@ -445,7 +459,6 @@ try {
       if (!restoredW) {
         throw new Error(`C9 restore to large size not confirmed (large=${largeW}x${largeH})`);
       }
-      await dismissWikiBanner(500);
       await page.waitForTimeout(1000);
       for (let i = 0; i < resizeTrials; i++) {
         const small = i % 2 === 0;

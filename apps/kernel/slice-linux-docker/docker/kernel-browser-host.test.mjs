@@ -4048,3 +4048,116 @@ test('foreground open clears stale pendingActive and takes the fast path without
   assert.equal(reconciles, 0, 'foreground open must take the fast path without full reconcile');
   assert.equal(second.active_tab_id, second.tab_id);
 }, { realCdp: true }));
+
+test('pre-warmed spare target is excluded from reconcile, claimed on open without Target.createTarget, and closed on stop', () => using(async ({ host, connection }) => {
+  await host.request({ op: 'open', url: 'https://example.com/one' });
+  await host.warmSpareTarget();
+  assert.ok(host.spareTarget?.targetId, 'spare target warmed');
+  const spareId = host.spareTarget.targetId;
+  assert.equal(host.browser.spareTargetId, spareId);
+  // Reconcile must not expose the spare target as a user tab.
+  const state = await host.reconcile();
+  assert.equal(state.tabs.length, 1, 'spare target must stay hidden from reconcile');
+  assert.equal(host.browser.spareTargetId, spareId);
+  // Next open claims the spare target without creating a new CDP target.
+  let created = 0, activated = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Target.createTarget') created++;
+    if (method === 'Target.activateTarget') activated.push(params.targetId);
+    return origSend(method, params, session);
+  };
+  const opened = await host.request({ op: 'open', url: 'https://example.com/two' });
+  assert.equal(created, 0, 'open must claim the pre-warmed spare target without Target.createTarget');
+  assert.equal(host.tabs.get(opened.tab_id).target_id, spareId);
+  assert.equal(host.spareTarget, null);
+  assert.equal(host.browser.spareTargetId, null);
+  assert.deepEqual(activated, [spareId]);
+  // Warming again then stopping closes the spare target cleanly.
+  connection.send = origSend;
+  await host.warmSpareTarget();
+  assert.ok(host.spareTarget?.targetId);
+  const closed = [];
+  const origClose = host.browser.closePageTarget.bind(host.browser);
+  host.browser.closePageTarget = async (conn, tid) => { closed.push(tid); return origClose(conn, tid); };
+  const secondSpare = host.spareTarget.targetId;
+  await host.stop();
+  assert.equal(host.spareTarget, null);
+  assert.ok(closed.includes(secondSpare), 'stop must close any unused spare target');
+}, { realCdp: true }));
+
+test('BrowserHeaderState caches history entry URLs so cached BrowserBack returns history_url without a second history query', () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: 'open', url: 'https://example.com/page-2' });
+  const tabId = opened.tab_id;
+  const tab = host.tabs.get(tabId);
+  let historyCalls = 0;
+  const navigated = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      historyCalls++;
+      return {
+        currentIndex: 1,
+        entries: [
+          { id: 101, url: 'https://example.com/page-1' },
+          { id: 102, url: 'https://example.com/page-2' },
+        ],
+      };
+    }
+    if (method === 'Page.navigateToHistoryEntry') {
+      navigated.push(params.entryId);
+      return {};
+    }
+    return origSend(method, params, session);
+  };
+  host.header.update([tab], tabId, host.browser, host.tabGroups);
+  await host.header.history(tabId);
+  assert.equal(historyCalls, 1);
+  const res = await host.request({ op: 'input', tab_id: tabId, generation: opened.generation, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } });
+  assert.equal(historyCalls, 1, 'cached history entry must avoid a second Page.getNavigationHistory call');
+  assert.deepEqual(navigated, [101]);
+  assert.equal(res.history_url, 'https://example.com/page-1', 'cached history navigation must return target history_url for BFCache preview');
+}, { realCdp: true }));
+
+test('foreground open detaches parked compositors asynchronously and tracks them in displayTeardowns for stop()', () => using(async ({ host }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/one' });
+  const closeGate = Promise.withResolvers();
+  let closeStarted = false, closeFinished = false;
+  host.compositors.set(first.tab_id, {
+    ready: Promise.resolve(),
+    source: {
+      async close() {
+        closeStarted = true;
+        await closeGate.promise;
+        closeFinished = true;
+      },
+    },
+  });
+  const second = await host.request({ op: 'open', url: 'https://example.com/two' });
+  assert.ok(second.tab_id);
+  assert.equal(closeStarted, true, 'open must initiate compositor teardown');
+  assert.equal(closeFinished, false, 'open must return without awaiting slow compositor close');
+  assert.equal(host.compositors.size, 0, 'parked compositor must be detached synchronously');
+  assert.ok(host.displayTeardowns.size >= 1, 'detached teardown must be tracked in displayTeardowns');
+  const stopping = host.stop();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  closeGate.resolve();
+  await stopping;
+  assert.equal(closeFinished, true, 'stop() must await tracked detached compositor teardown');
+}, { realCdp: true }));
+
+test('closing the active tab activates an adjacent remaining user tab before Target.closeTarget', () => using(async ({ host, sent }) => {
+  const first = await host.request({ op: 'open', url: 'https://example.com/one' });
+  const second = await host.request({ op: 'open', url: 'https://example.com/two' });
+  const firstTarget = host.tabs.get(first.tab_id).target_id;
+  const secondTarget = host.tabs.get(second.tab_id).target_id;
+  const order = [];
+  const origManageTab = host.browser.manageTab.bind(host.browser);
+  host.browser.manageTab = async (args, opts) => {
+    const start = sent.length;
+    order.push(['manageTab', args.action, args.target_id, sent.some(c => c.method === 'Target.activateTarget' && c.params?.targetId === firstTarget)]);
+    return origManageTab(args, opts);
+  };
+  await host.request({ op: 'close', tab_id: second.tab_id, generation: second.generation });
+  assert.deepEqual(order, [['manageTab', 'close', secondTarget, true]], 'Target.activateTarget(firstTarget) must precede manageTab(close, secondTarget)');
+}));

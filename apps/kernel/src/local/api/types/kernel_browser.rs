@@ -86,6 +86,16 @@ pub enum KernelBrowserCommand {
         layout_width: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout_height: Option<u32>,
+        /// Protocol 1024: return the first (reset) packet inline on the subscribe reply as `initial_packet`
+        /// when ready within the bounded subscribe wait, saving one WAN round trip (needs `wire: 2`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_initial_packet: Option<bool>,
+        /// Protocol 1024: retained sheet digests passed with `inline_initial_packet` (<= 128, each 24 hex chars).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        known_sheets: Vec<String>,
+        /// Protocol 1024: retained font digests passed with `inline_initial_packet` (<= 128, each 24 hex chars).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        known_fonts: Vec<String>,
     },
     /// MP-08/MP-10: protocol 482 `wait_ms` (<= 2000) makes a v2 credit a long
     /// poll answered by the next page change; credits apply in sequence.

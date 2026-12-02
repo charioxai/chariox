@@ -200,8 +200,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // reused within a document, below the frame key slot.
     const urlKeys = new Map(), usedKeys = new Set(); let snapshotted = false;
     let selectedDoc = null; // the document whose selection changed last
-    const tileMeasuredAt = new Map();
-    let tileTimer = 0, cachedScroll = [scrollX, scrollY];
+    const tileDeferredSince = new Map();
+    let tileTimer = 0, focusCheckTimer = 0, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
     let newResources = [], pendingSheets = [], adoptedDirty = false, lastFormCheck = 0, formCursor = 0, lastStateCheck = 0, stateCursor = 0, lastHostCheck = 0, hostIterator = null, lastClosedCheck = 0, observerBornAt = performance.now(), pressedAt = -Infinity;
     const dirty = { children: new Set(), attrs: new Map(), text: new Set(), form: new Set(), state: new Set(), scroll: new Set(), replace: new Set(), sheets: new Set(), frames: new Set(), masks: new Set() };
     let waiters = [];
@@ -433,7 +433,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); clearTimeout(tileTimer); records = []; nodes.clear(); kids.clear(); wake(); return true; };
+    const dispose = () => { continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); records = []; nodes.clear(); kids.clear(); wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -481,7 +481,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); shapes.delete(id); tileMeasuredAt.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); stateNodes.delete(id); sentStates.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); reportedRequirements.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -1007,17 +1007,27 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const rootSignatures = new Map();
     const replaceNode = node => { const id = mirrored(node); if (!id) return; const parent = nodes.get(parentOf.get(id)); forget(id); if (parent) dirty.children.add(parent); };
     const insideMask = node => { for (let n = node, depth = 0; n && depth < DEPTH; depth++) { const id = mirrored(n); if (id && kindOf.get(id) === 'mask') return n; n = n.parentNode ?? n.host; } return null; };
-    const focusState = () => {
+    const focusState = (deferStyleFlush = false) => {
       let focused = document.activeElement;
       for (let i = 0; i < 128; i++) { let child = focused?.shadowRoot?.activeElement; try { child ??= focused?.localName === 'iframe' ? focused.contentDocument?.activeElement : null; } catch {} if (!child || child === focused) break; focused = child; }
       // Same-origin child documents have their own selection: the one changed last, else any observed one (top first).
       // A collapsed one is the caret: it travels only inside editable content.
+      // Reading Selection.rangeCount/isCollapsed or Element.matches(':focus-visible') immediately after a root/DOM
+      // mutation forces Blink to run a synchronous full-document style+layout recalc (55-85 ms on large pages like
+      // Wikipedia) ahead of the urgent echo; reuse the cached selection and :focus-visible state for this echo and
+      // reconcile via a zero-delay timer once Blink's own task completes.
       let selection = null;
-      for (const doc of new Set([selectedDoc, document, ...roots.values()])) {
-        const selected = doc?.nodeType === 9 ? doc.getSelection() : null;
-        if (!selected?.rangeCount || selected.isCollapsed && !selected.anchorNode?.parentElement?.isContentEditable) continue;
-        const anchor = mirrored(selected.anchorNode), focus = mirrored(selected.focusNode);
-        if (anchor && focus && kindOf.get(anchor) === 'text' && kindOf.get(focus) === 'text') { selection = { anchor_id: anchor, anchor_offset: selected.anchorOffset, focus_id: focus, focus_offset: selected.focusOffset }; break; }
+      if (deferStyleFlush) {
+        if (lastSelection && nodes.has(lastSelection.anchor_id) && nodes.has(lastSelection.focus_id)) selection = lastSelection;
+        if (!focusCheckTimer) focusCheckTimer = setTimeout(() => { focusCheckTimer = 0; const s = focusState(false); if (JSON.stringify([s.focused, s.focus_visible, s.selection, s.range]) !== reported) wake(); }, 0);
+      } else {
+        for (const doc of new Set([selectedDoc, document, ...roots.values()])) {
+          const selected = doc?.nodeType === 9 ? doc.getSelection() : null;
+          if (!selected?.rangeCount || selected.isCollapsed && !selected.anchorNode?.parentElement?.isContentEditable) continue;
+          const anchor = mirrored(selected.anchorNode), focus = mirrored(selected.focusNode);
+          if (anchor && focus && kindOf.get(anchor) === 'text' && kindOf.get(focus) === 'text') { selection = { anchor_id: anchor, anchor_offset: selected.anchorOffset, focus_id: focus, focus_offset: selected.focusOffset }; break; }
+        }
+        lastSelection = selection;
       }
       // Nothing focused (the page's body or root element) is null: the viewer blurs too (protocol 492).
       const focusId = focused && focused !== focused.ownerDocument.body && focused !== focused.ownerDocument.documentElement ? mirrored(focused) : null;
@@ -1026,7 +1036,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const shown = focusId && kindOf.get(focusId) !== 'mask' ? focusId : null;
       // Whether the page's browser draws its focus ring (:focus-visible: a key, not a mouse press, moved or followed it):
       // the viewer focuses its copy the same way instead of guessing from how the focus reached it.
-      return { focused: shown, focus_visible: shown !== null && focused.matches(':focus-visible'), selection, range };
+      let focus_visible = false;
+      if (shown !== null) {
+        if (deferStyleFlush) {
+          focus_visible = focused === lastFocusedNode ? lastFocusVisible : false;
+        } else {
+          focus_visible = focused.matches(':focus-visible');
+          lastFocusedNode = focused;
+          lastFocusVisible = focus_visible;
+        }
+      } else {
+        lastFocusedNode = null;
+        lastFocusVisible = false;
+      }
+      return { focused: shown, focus_visible, selection, range };
     };
     // MP-08/MP-10: the focus/selection state the last drain reported. A focus or selection event that leaves it
     // unchanged (focus emulation restoring the same element) does not end the long poll before the input it precedes.
@@ -1062,8 +1085,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const fontsChanged = () => [...roots].some(([id, root]) => root.nodeType === 9 && reportedRequirements.get(id) !== JSON.stringify(fontRequirements(root, fontDescriptor, sha256)));
     let reported = '', reportedComplete = false;
     const complete = () => continuation === null && document.readyState === 'complete';
-    const header = (skipScrollLayout = false) => {
-      const { focused, focus_visible, selection, range } = focusState(); reported = JSON.stringify([focused, focus_visible, selection, range]);
+    const header = (skipScrollLayout = false, deferFocusVisible = false) => {
+      const { focused, focus_visible, selection, range } = focusState(deferFocusVisible); reported = JSON.stringify([focused, focus_visible, selection, range]);
       reportedComplete = complete(); const font_failures = fontFailures(); reportedFonts = JSON.stringify(font_failures); reportedPlaying = mediaPlaying();
       if (!skipScrollLayout) cachedScroll = [scrollX, scrollY];
       return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: (deferral ? deferral.walked : continuation === null) && document.readyState !== 'loading' } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying };
@@ -1078,6 +1101,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); snapshotted = true;
+      clearTimeout(focusCheckTimer); focusCheckTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // The producer fences the old epoch before calling snapshot. Reclaim the
@@ -1244,7 +1268,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // attaching one late (a bounded rotating check, 5000 nodes per 2 s).
       for (const [id, host] of pendingHosts) if (host.shadowRoot) dirty.children.add(host);
       const hostNow = performance.now();
-      if (hostNow - lastHostCheck > 2000 && nodes.size) { lastHostCheck = hostNow; for (let i = 0; i < Math.min(5000, nodes.size); i++) { hostIterator ??= nodes.keys(); let item = hostIterator.next(); if (item.done) { hostIterator = nodes.keys(); item = hostIterator.next(); } const id = item.value, node = nodes.get(id); if (node && kindOf.get(id) === 'element') { if (node.shadowRoot && !mirrored(node.shadowRoot)) dirty.children.add(node); else if (pendingHosts.has(id) && (checkedClosed.get(node) !== node.matches(':defined') || node.matches(':defined') && hostNow - lastClosedCheck >= 2000)) closedTodo.add(node); } } }
+      if (hostNow - lastHostCheck > (urgent ? 3000 : 2000) && nodes.size) { lastHostCheck = hostNow; for (let i = 0; i < Math.min(5000, nodes.size); i++) { hostIterator ??= nodes.keys(); let item = hostIterator.next(); if (item.done) { hostIterator = nodes.keys(); item = hostIterator.next(); } const id = item.value, node = nodes.get(id); if (node && kindOf.get(id) === 'element') { if (node.shadowRoot && !mirrored(node.shadowRoot)) dirty.children.add(node); else if (pendingHosts.has(id) && (checkedClosed.get(node) !== node.matches(':defined') || node.matches(':defined') && hostNow - lastClosedCheck >= 2000)) closedTodo.add(node); } } }
+      else if (urgent && hostNow - lastHostCheck > 2000 && nodes.size && !tileTimer) tileTimer = setTimeout(() => { tileTimer = 0; wake(); }, 100);
       // A snapshot spanning tasks is never restarted by a mutation (MP-10, BROWSER-UX-09): the
       // continuation reads each node when it reaches it. Children of nodes it already left are diffed
       // now; those of a node it is still walking wait until it closes, but drop forgotten children now.
@@ -1268,19 +1293,22 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // records (a Vault-filled field toggling display, a canvas resized by CSS); a new display re-serializes.
       // Defer ordinary tile size reads during an urgent DOM echo so a root class/theme toggle does not
       // force a full-document synchronous layout in the kernel renderer before sending the echo; bound
-      // deferral to 500ms independently per tile (and measure immediately if that tile's own attributes
-      // mutated) so an active sibling cannot starve another tile's geometry update, while Vault masks
-      // always remain checked immediately.
+      // continuous deferral to 400ms independently per tile (and measure immediately if that tile's own
+      // attributes mutated or once the 100ms idle wake fires) so an active sibling cannot starve another
+      // tile's geometry update, while Vault masks always remain checked immediately.
       const tileNow = performance.now();
       for (const id of shapes.keys()) {
         const node = nodes.get(id), kind = kindOf.get(id); if (!node?.isConnected) continue;
         if (kind === 'tile') {
-          const lastMeasured = tileMeasuredAt.get(id) ?? observerBornAt;
-          if (urgent && !dirty.attrs.has(node) && tileNow - lastMeasured < 500) {
-            if (!tileTimer) tileTimer = setTimeout(() => { tileTimer = 0; wake(); }, 100);
-            continue;
+          if (urgent && !dirty.attrs.has(node)) {
+            const since = tileDeferredSince.get(id) ?? tileNow;
+            if (!tileDeferredSince.has(id)) tileDeferredSince.set(id, since);
+            if (tileNow - since < 400) {
+              if (!tileTimer) tileTimer = setTimeout(() => { tileTimer = 0; wake(); }, 100);
+              continue;
+            }
           }
-          tileMeasuredAt.set(id, tileNow);
+          tileDeferredSince.delete(id);
         }
         const size = kind === 'tile' ? tileSize(node) : layoutSize(node), display = kind === 'mask' && node.nodeType === 1 ? getComputedStyle(node).display : null, last = shapes.get(id);
         if (last && display !== last.display) { const parent = nodes.get(parentOf.get(id)); replaceNode(node); if (parent) childList(parent, out, ops); continue; }
@@ -1290,8 +1318,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Bounded reconciliation, 2000 controls per check from a rotating cursor (every control is
       // eventually sampled); unchanged controls stay silent (formOp compares with the last sent state).
       const formNow = performance.now();
-      if (formNow - lastFormCheck > 2000 && formNodes.size) { lastFormCheck = formNow; const list = [...formNodes.values()]; formCursor %= list.length; for (let i = 0; i < Math.min(2000, list.length); i++) dirty.form.add(list[(formCursor + i) % list.length]); formCursor += 2000; }
-      if (formNow - lastStateCheck > 2000 && stateNodes.size) { lastStateCheck = formNow; const list = [...stateNodes.values()]; stateCursor %= list.length; for (let i = 0; i < Math.min(2000, list.length); i++) dirty.state.add(list[(stateCursor + i) % list.length]); stateCursor += 2000; }
+      const scanInterval = urgent ? 3000 : 2000;
+      if (formNow - lastFormCheck > scanInterval && formNodes.size) { lastFormCheck = formNow; const list = [...formNodes.values()]; formCursor %= list.length; for (let i = 0; i < Math.min(2000, list.length); i++) dirty.form.add(list[(formCursor + i) % list.length]); formCursor += 2000; }
+      else if (urgent && formNow - lastFormCheck > 2000 && formNodes.size && !tileTimer) tileTimer = setTimeout(() => { tileTimer = 0; wake(); }, 100);
+      if (formNow - lastStateCheck > scanInterval && stateNodes.size) { lastStateCheck = formNow; const list = [...stateNodes.values()]; stateCursor %= list.length; for (let i = 0; i < Math.min(2000, list.length); i++) dirty.state.add(list[(stateCursor + i) % list.length]); stateCursor += 2000; }
+      else if (urgent && formNow - lastStateCheck > 2000 && stateNodes.size && !tileTimer) tileTimer = setTimeout(() => { tileTimer = 0; wake(); }, 100);
       for (const node of dirty.state) { const id = mirrored(node); if (id && kindOf.get(id) === 'element' && stateful(node)) stateOp(node, id, ops); }
       for (const node of dirty.form) { const id = mirrored(node); if (id && kindOf.get(id) === 'element' && formControl(node)) { if (secretElement(node)) { const parent = nodes.get(parentOf.get(id)); replaceNode(node); if (parent) childList(parent, out, ops); } else formOp(node, id, ops); } }
       // Live focus may change a value without input events (programmatic writes).
@@ -1320,12 +1351,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       for (const [id, last] of fragments) { const doc = nodes.get(id), now = doc ? fragmentOf(doc) : last; if (now !== last) { fragments.set(id, now); ops.push({ op: 'fragment', id, fragment: now }); } }
       const scrolled = dirty.scroll.size > 0;
+      const styleDirtied = dirty.attrs.size > 0 || dirty.children.size > 0 || dirty.sheets.size > 0 || dirty.replace.size > 0;
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // Echoes and page changes go alone for one credit; the continuation then resumes even on a busy page.
       // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
       // chunks so below-the-fold DOM never piles up behind the link ahead of echoes or navigations.
       if (!holdBulk && continuation && (yielded || !urgent && !ops.length)) { yielded = false; ops.push(...continuationOps(chunk())); } else if (!holdBulk && continuation) yielded = true;
-      return { ops: fontOps(ops), changed: rebound, ...take(), ...header(urgent && !scrolled), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() };
+      return { ops: fontOps(ops), changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() };
     };
     const topBox = node => {
       let [x, y, width, height] = hostBox(node);
@@ -1650,7 +1682,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // frames: the viewer's earlier steps moved the node, and showing it again would take them back.
       const at = clip(node, x, y, request.wheel === true);
       if (!at) throw new Error('mirror2 offscreen node');
-      return { x: Math.floor(at.x), y: Math.floor(at.y) };
+      return { x: Math.floor(at.x), y: Math.floor(at.y), visible: document.visibilityState === 'visible' };
     };
     // The viewer is scrolled ahead of the native page: bring the node into the native viewport and say where the page now is.
     const reveal = request => {

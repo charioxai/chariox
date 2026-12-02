@@ -589,22 +589,34 @@ test('C9 height validation rejects absent height when ackH is finite and rejects
   );
   // Chariox local-layout DOM mirror: when local CSS already painted the exact final settled target before
   // layout_delta arrived and the post-apply compositor frames stayed settled through end, score presentedAfterConfirmAt.
+  // Chariox local-CSS DOM mirror already pixel-identical through post-apply confirmation:
+  // requires timestamped target_intervals covering presentedAfterConfirmAt continuously through end.
   assert.equal(
     selectPostLayoutResizeSample(
       [{ at: 1075, frame_diff: 400 }],
       t0,
       { confirmed: true, confirmedAt: 1180, presentedAfterConfirmAt: 1212 },
-      { allowAlreadySettled: true, settledAtEnd: true },
+      { allowAlreadySettled: true, settledAtEnd: true, targetIntervals: [{ start: 1075, end: 1700 }] },
     ),
     212,
-    'local-CSS DOM mirror already pixel-identical through post-apply confirmation scores presentedAfterConfirmAt',
+    'local-CSS DOM mirror with unbroken target interval through presentedAfterConfirmAt and end scores presentedAfterConfirmAt',
   );
   assert.equal(
     selectPostLayoutResizeSample(
       [{ at: 1075, frame_diff: 400 }],
       t0,
       { confirmed: true, confirmedAt: 1180, presentedAfterConfirmAt: 1212 },
-      { allowAlreadySettled: true, settledAtEnd: false },
+      { allowAlreadySettled: true, settledAtEnd: true, targetIntervals: [{ start: 1075, end: 1150 }, { start: 1500, end: 1700 }] },
+    ),
+    null,
+    'interrupted match that disappeared before presentedAfterConfirmAt and reappeared later must be rejected',
+  );
+  assert.equal(
+    selectPostLayoutResizeSample(
+      [{ at: 1075, frame_diff: 400 }],
+      t0,
+      { confirmed: true, confirmedAt: 1180, presentedAfterConfirmAt: 1212 },
+      { allowAlreadySettled: true, settledAtEnd: false, targetIntervals: [{ start: 1075, end: 1300 }] },
     ),
     null,
     'must reject if target did not remain settled through end',
@@ -713,6 +725,60 @@ test('C10b displayWindow isolates measured stage traffic to the exact pixel inte
   });
   assert.equal(mixedFallback.displayRoute, 'mixed', 'single activating relay frame presented inside interval must mark C10b mixed');
 
+  // Two queued frames on different carriers: relay frame (event_id=10) arrives first, then a newer
+  // direct frame (event_id=11) arrives before the canvas presents event_id=10. Exact presentation join
+  // credits the presented relay frame (event_id=10), never the queued direct frame (event_id=11).
+  const cxr1WithId = (subscriptionId, eventId) => {
+    const hdr = enc.encode(JSON.stringify({ kind: 'client_event', subscription_id: subscriptionId, event_id: eventId, sender_public_key: 'pk', nonce: '0123456789abcdef' }));
+    const body = new Uint8Array(8 + hdr.length + 16);
+    body.set([67, 88, 82, 49]);
+    new DataView(body.buffer).setUint32(4, hdr.length);
+    body.set(hdr, 8);
+    return body.buffer;
+  };
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-q-relay', session_id: 'sub-queued', subscription_scope: 'kernel_browser_display' }), true);
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-q-direct', session_id: 'sub-queued', subscription_scope: 'kernel_browser_display' })), true);
+  clock = 2000;
+  obs.onWsFrame(relayWs, cxr1WithId('sub-q-relay', 10), false);
+  clock = 2005;
+  obs.onRtcFrame(chId, dcFrame(JSON.stringify({ kind: 'client_event', subscription_id: 'sub-q-direct', event_id: 11 })), false);
+  const queuedJoin = obs.displayWindow(1000, 5000, [
+    { subId: 'sub-stage', startMs: 1000, endMs: 2015 },
+    { subId: 'sub-queued', startMs: 2015, endMs: 2200, presentedFrames: [{ subId: 'sub-queued', eventId: 10, sequence: 10, at: 2015 }] },
+    { subId: 'sub-stage', startMs: 2200, endMs: 5000 },
+  ]);
+  assert.equal(queuedJoin.relayDisplayFrames, 1, 'presented relay frame event_id=10 must be credited even when direct event_id=11 arrived earlier in queue');
+  assert.equal(queuedJoin.directDisplayFrames, 1, 'queued unpresented direct frame event_id=11 must not be credited');
+  const mixedQueued = buildCellCarrierRecord(start, end, {
+    mirrorUsed: false,
+    displayUsed: true,
+    displaySubIds: ['sub-stage', 'sub-queued'],
+    displayWindow: queuedJoin,
+    requireDisplayWindow: true,
+  });
+  assert.equal(mixedQueued.displayRoute, 'mixed', 'presented relay frame amidst queued direct frame must mark C10b mixed');
+
+  // Reconnect negotiated before cutoff whose first frame only presents AFTER cutoff (5020 > 5000) gets 0 credit.
+  obs.onWsFrame(relayWs, JSON.stringify({ kind: 'client_subscribe', subscription_id: 'sub-late-reconn', subscription_scope: 'kernel_browser_display' }), true);
+  clock = 4995;
+  obs.onWsFrame(relayWs, cxr1WithId('sub-late-reconn', 99), false);
+  const lateReconnect = obs.displayWindow(1000, 5000, [
+    { subId: 'sub-stage', startMs: 1000, endMs: 5000 },
+    { subId: 'sub-late-reconn', startMs: 4990, endMs: 5050, presentedFrames: [{ subId: 'sub-late-reconn', eventId: 99, sequence: 1, at: 5020 }] },
+  ]);
+  assert.equal(lateReconnect.relayDisplayFrames, 0, 'reconnect negotiated before cutoff whose first frame presents after cutoff must get 0 credit');
+  assert.equal(lateReconnect.directDisplayFrames, 1);
+
+  // Short-lived relay-backed replacement stage during a same-document Mirror2 reset (sub-stage -> sub-stage-relay -> sub-stage):
+  // when observed across [2600, 3100], its relay frame at 3000 is caught even though final read sees sub-stage again.
+  const resetReplacement = obs.displayWindow(1000, 5000, [
+    { subId: 'sub-stage', startMs: 1000, endMs: 2600 },
+    { subId: 'sub-stage-relay', startMs: 2600, endMs: 3100 },
+    { subId: 'sub-stage', startMs: 3100, endMs: 5000 },
+  ]);
+  assert.equal(resetReplacement.relayDisplayFrames, 1, 'short-lived relay-backed replacement stage during Mirror2 reset must be credited');
+  assert.equal(resetReplacement.directDisplayFrames, 0);
+
   // Missing window read with requireDisplayWindow=true fails closed to displayRoute=missing instead of cumulative counters.
   const failedWin = buildCellCarrierRecord(start, end, { mirrorUsed: false, displayUsed: true, displaySubIds: ['sub-stage'], displayWindow: null, requireDisplayWindow: true });
   assert.equal(failedWin.displayRoute, 'missing', 'failed displayWindow read must not fall back to cumulative counters');
@@ -738,12 +804,12 @@ try:
     'was_target_ok': False, 'threshold': 20, 'columns': 4, 'caret_columns': 2,
     'mask': np.zeros((h, w), dtype=bool),
   }
-  def step(frame, now):
+  def step(frame, now, target_ok=True):
     changed = np.any(np.abs(frame[:,:,:3].astype(np.int16) - base[:,:,:3].astype(np.int16)) > 24, axis=2)
     diff = int(changed.sum())
     cols = np.where(changed.any(axis=0))[0]
     rows = np.where(changed.any(axis=1))[0]
-    return mod.eval_target_match(active, frame, diff, cols, rows, True, False, now)
+    return mod.eval_target_match(active, frame, diff, cols, rows, target_ok, False, now)
   f1 = base.copy(); f1[5:15, 5:15, :3] = 200
   assert step(f1, 1110.0) is True
   assert step(f1.copy(), 1115.0) is False
@@ -751,9 +817,14 @@ try:
   assert step(f2, 1122.0) is False
   f3 = f2.copy(); f3[0:8, 0:2, :3] = 250
   assert step(f3, 1126.0) is False
+  f_gone = base.copy(); f_gone[0, 0, :3] = 200
+  assert step(f_gone, 1128.0, False) is False
+  f_wobble = f1.copy(); f_wobble[0, 1, :3] = 250
+  assert step(f_wobble, 1130.0, True) is False
   f4 = f1.copy(); f4[20:30, 20:30, :3] = 220
   assert step(f4, 1135.0) is True
   changes = active['changes']
+  intervals = active['target_intervals']
 except ModuleNotFoundError:
   active = {
     'roi': [0, 0, 40, 40], 'last': 'base', 'changes': [],
@@ -768,13 +839,26 @@ except ModuleNotFoundError:
   assert active['last'] == 'f1'
   # 4. Small 2-column sub-threshold change at 1126ms -> suppressed
   assert mod.record_target_match(active, 'f3', 116, 12, 12, 16, 2, 8, True, False, 1126.0) is False
-  # 5. Distinct final paint (>=20px across >=4 columns) at 1135ms -> emitted!
+  # 5. Interrupted match + 1-pixel tolerance wobble re-entry at 1130ms -> NO fake fresh paint emitted,
+  #    and target_intervals records the discontinuity cleanly.
+  assert mod.record_target_match(active, 'f_gone', 5, 1, 1, 100, 10, 10, False, False, 1128.0) is False
+  assert mod.record_target_match(active, 'f_wobble', 101, 11, 11, 1, 1, 1, True, False, 1130.0) is False
+  # 6. Distinct final paint (>=20px across >=4 columns) at 1135ms -> emitted!
   assert mod.record_target_match(active, 'f4', 200, 20, 20, 100, 10, 10, True, False, 1135.0) is True
   changes = active['changes']
-print(json.dumps(changes))
+  intervals = active['target_intervals']
+print(json.dumps({'changes': changes, 'intervals': intervals}))
 `;
   const out = execFileSync('python3', ['-c', script], { encoding: 'utf8' }).trim();
-  const changes = JSON.parse(out);
-  assert.deepEqual(changes.map(c => c.at), [1110, 1135], 'live pixel-probe sampler must emit only initial intermediate crop and distinct final paint');
+  const parsed = JSON.parse(out);
+  const changes = parsed.changes;
+  const intervals = parsed.intervals;
+  assert.deepEqual(changes.map(c => c.at), [1110, 1135], 'live pixel-probe sampler must emit only initial intermediate crop and distinct final paint, rejecting 1px tolerance-crossing re-entry');
+  assert.equal(intervals.length, 2, 'interrupted match must split target_intervals instead of bridging across the gap');
+  assert.equal(
+    selectPostLayoutResizeSample([{ at: 1110 }], 1000, { confirmed: true, confirmedAt: 1127, presentedAfterConfirmAt: 1128 }, { allowAlreadySettled: true, settledAtEnd: true, targetIntervals: intervals }),
+    null,
+    'interrupted match from pixel-probe.py must be rejected at presentedAfterConfirmAt inside the gap',
+  );
   assert.equal(selectPostLayoutResizeSample(changes, 1000, { confirmed: true, confirmedAt: 1120 }), 135);
 });

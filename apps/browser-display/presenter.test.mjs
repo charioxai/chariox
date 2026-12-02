@@ -364,3 +364,24 @@ test('MP-08 / MP-11 repeated presenter disposal cannot reset a reused canvas',()
  old.close();canvas.width=2560;canvas.height=1600;
  old.close();assert.deepEqual([canvas.width,canvas.height],[2560,1600]);
 });
+
+test('MP-08/MP-10 paced VideoSink commits skipDraw frames synchronously in rAF without setTimeout clamping',async()=>{
+ const { VideoSink } = await import('./video-sink.mjs');
+ const rafs=[];
+ const view={requestAnimationFrame:cb=>{rafs.push(cb);return rafs.length;},cancelAnimationFrame:()=>{}};
+ const canvas={width:100,height:100,ownerDocument:{hidden:false,defaultView:view,addEventListener(){},removeEventListener(){}}};
+ const sink=new VideoSink(canvas,()=>{},{direct:true,paced:true,skipDraw:true});
+ const img=n=>({n,clone(){return {n,close(){}};},close(){}});
+ try{
+  const first=sink.commit(img(1),{width:100,height:100,sequence:1});
+  assert.equal((await first).drawn,true);
+  let secondDone=false;
+  const second=sink.commit(img(2),{width:100,height:100,sequence:2}).then(r=>{secondDone=true;return r;});
+  assert.equal(secondDone,false,'second frame waits for next vsync');
+  assert.equal(rafs.length,1);
+  // Running rAF must commit skipDraw synchronously before any setTimeout tick.
+  rafs.shift()();
+  assert.equal(sink.last?.n,2,'skipDraw commits inside rAF without setTimeout deferral');
+  assert.equal((await second).drawn,true);
+ }finally{sink.close();}
+});

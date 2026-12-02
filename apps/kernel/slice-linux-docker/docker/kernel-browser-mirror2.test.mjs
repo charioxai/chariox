@@ -2607,3 +2607,199 @@ test('observer skips synchronous scrollX/scrollY layout reads on urgent non-scro
  assert.ok(scrollReads > readsAfterSnap);
  obs.dispose();
 });
+
+test('MP-08/MP-10/MP-11 protocol 1024 inline_initial_packet returns early reset once and rejects invalid negotiation', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const connection = { isOpen: () => true, send: async method => ({ frameTree: { frame: { id: 'T', loaderId: 'D' } } }) };
+  const host = {
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    mirrorTarget: async () => ({ tab_id: 't', target_id: 'T', document_id: 'D' }),
+    browser: {
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's']]),
+      resolvePageTarget: async () => ({ connection, sessionId: 's' }),
+      inputCapture: { hold: async () => async () => {} },
+    },
+  };
+  const service = new MirrorService(host);
+  let builds = 0;
+  let seenSheets = null, seenFonts = null;
+  service.v2.packet = async (stream, command) => {
+    builds++;
+    seenSheets = [...(stream.knownSheets ?? [])];
+    seenFonts = [...(stream.knownFonts ?? [])];
+    return { wire: 2, subscription_id: stream.id, tab_id: stream.tab_id, generation: command.generation, document_id: 'D', sequence: ++stream.issued, base_sequence: null, reset: true };
+  };
+  try {
+    const digest = 'a'.repeat(24);
+    const sub = await service.subscribe({
+      tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2,
+      inline_initial_packet: true, known_sheets: [digest], known_fonts: [digest],
+    }, 'owner');
+    assert.equal(sub.initial_packet?.sequence, 1, 'inline_initial_packet returns the early reset');
+    assert.equal(sub.initial_packet?.reset, true);
+    assert.deepEqual(seenSheets, [digest]);
+    assert.deepEqual(seenFonts, [digest]);
+    assert.equal(service.streams.get(sub.subscription_id).early, null, 'consumed early packet is cleared so next credit cannot duplicate seq 1');
+    const next = await service.next({ subscription_id: sub.subscription_id, generation: 1, after_sequence: 1, wait_ms: 0 }, 'owner');
+    assert.equal(next.sequence, 2);
+    assert.equal(builds, 2);
+    const plain = await service.subscribe({ tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2 }, 'owner');
+    assert.equal('initial_packet' in plain, false);
+    await assert.rejects(service.subscribe({ tab_id: 't', generation: 1, device_scale_factor: 1, wire: 1, inline_initial_packet: true }, 'owner'), /inline-initial-packet/);
+    await assert.rejects(service.subscribe({ tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2, inline_initial_packet: false }, 'owner'), /inline-initial-packet/);
+    await assert.rejects(service.subscribe({ tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2, known_sheets: ['bad'] }, 'owner'), /invalid mirror sheet dictionary/);
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
+test('MP-08/MP-11 mirror click skips duplicate hitCheck evaluate when inputCapture lease is already held', async () => {
+  const { BrowserInputCapture } = await import('./browser-controller-input.mjs');
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const evals = [];
+  const capture = new BrowserInputCapture();
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        evals.push(params.expression);
+        if (params.expression === "document.visibilityState === 'visible'") return { result: { value: true } };
+        if (params.expression.includes('.point(')) return { result: { value: { x: 40, y: 20, visible: true } } };
+        if (params.expression.includes('.hitCheck(')) return { result: { value: true } };
+      }
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'T', loaderId: 'D' } } };
+      return {};
+    },
+  };
+  assert.equal(capture.isHeld('s1'), false);
+  const release = await capture.hold(connection, 's1');
+  assert.equal(capture.isHeld('s1'), true);
+  const host = {
+    generation: 1,
+    protection: { unknown: false, targets: [], values: [] },
+    pageSize,
+    scales: new Map(),
+    viewport: () => ({ device_scale_factor: 1, css_width: 1280, css_height: 800 }),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D']]),
+      sessionsByTarget: new Map([['T', 's1']]),
+      inputCapture: capture,
+    },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1',
+    expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  stream.document_id = 'D';
+  stream.issued = 1;
+  stream.resetAt = 1;
+  stream.world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  service.streams.set('m1', stream);
+  try {
+    evals.length = 0;
+    const resolved = await service.v2.resolveInput(
+      stream,
+      { tab_id: 't1', target_id: 'T', document_id: 'D' },
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } },
+      'owner',
+    );
+    await resolved.guard();
+    assert.equal(evals.filter(e => e.includes('.point(')).length, 1);
+    assert.equal(evals.filter(e => e.includes('.hitCheck(')).length, 0, 'held lease skips redundant hitCheck evaluate');
+
+    await release();
+    assert.equal(capture.isHeld('s1'), false);
+    evals.length = 0;
+    const unheld = await service.v2.resolveInput(
+      stream,
+      { tab_id: 't1', target_id: 'T', document_id: 'D' },
+      { kind: 'mirror', subscription_id: 'm1', sequence: 1, action: { kind: 'click', node_id: 'n1', x: 5, y: 5 } },
+      'owner',
+    );
+    await unheld.guard();
+    assert.equal(evals.filter(e => e.includes('.hitCheck(')).length, 1, 'unheld session still runs hitCheck evaluate');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
+test('observer defers getSelection and :focus-visible style flush on urgent DOM echoes and reconciles via timer', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const observers = [], timers = [];
+  class FakeMutationObserver { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  let focusVisibleCalls = 0, focusVisibleValue = false, selectionCalls = 0;
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [],
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: sel => { if (sel === ':focus-visible') { focusVisibleCalls++; return focusVisibleValue; } return false; },
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 }),
+    };
+    el.attributes = [...map.entries()].map(([name, value]) => ({ name, value }));
+    return el;
+  };
+  const html = mkEl('html', { class: 'day' }), body = mkEl('body'), radio = mkEl('input', { type: 'radio', name: 'theme' });
+  radio.type = 'radio'; radio.name = 'theme'; radio.checked = false; radio.validity = { customError: false };
+  html.childNodes.push(body); body.parentNode = html;
+  body.childNodes.push(radio); radio.parentNode = body;
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => { selectionCalls++; return null; }, getElementsByTagName: () => [html, body, radio],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of [html, body, radio]) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout: id => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  obs.snapshot([]);
+  // Click focuses radio and mutates root class in the same turn.
+  doc.activeElement = radio;
+  focusVisibleValue = true;
+  focusVisibleCalls = 0;
+  selectionCalls = 0;
+  observers[0].cb([{ type: 'attributes', target: html, attributeName: 'class' }]);
+  const urgentDelta = obs.drain(false);
+  assert.equal(selectionCalls, 0, 'urgent DOM echo must not call getSelection() synchronously');
+  assert.equal(focusVisibleCalls, 0, 'urgent DOM echo must not call matches(":focus-visible") synchronously');
+  assert.equal(urgentDelta.focus_visible, false);
+  // Scheduled zero-delay timer reconciles selection and :focus-visible once Blink finishes its task.
+  const pending = timers.filter(t => !t.cleared && t.ms === 0);
+  assert.ok(pending.length >= 1, 'deferred selection/focus-visible check is scheduled');
+  for (const t of pending) t.fn();
+  assert.ok(selectionCalls >= 1, 'deferred check reads real getSelection()');
+  assert.ok(focusVisibleCalls >= 1, 'deferred check reads real :focus-visible');
+  const reconciled = obs.drain(false);
+  assert.equal(reconciled.focus_visible, true, 'reconciled drain reports true :focus-visible');
+  obs.dispose();
+});

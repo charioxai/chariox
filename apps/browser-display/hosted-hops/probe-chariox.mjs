@@ -441,7 +441,7 @@ try {
 
   // Dismiss Wikipedia fundraising banner if present (polls briefly for late-loading CentralNotice, symmetric with Selkies).
   async function dismissWikiBanner(waitMs = 3500) {
-    const sel = '.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button';
+    const sel = '.frb-icon-close, #centralNotice .frb-close, #centralNotice button[title*="Close" i], #centralNotice a[title*="Close" i], #centralNotice button[aria-label*="Close" i], #wmde-banner-app button.wmde-b-nav-button, #WMDE-Banner-Container button.wmde-b-nav-button, .wmde-banner button[aria-label*="Close" i], .wmde-banner .close-button, .wmde-banner-close, [class*="wmde-banner"] button[title*="Close" i]';
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
       const closeBox = await boxInPage(sel);
@@ -598,20 +598,55 @@ try {
       }
       console.error('[cx] C1 boxes', JSON.stringify({ dayBox, nightBox, surf }));
       if (dayBox && nightBox) {
-        await page.mouse.click(dayBox.x + 12, dayBox.y + dayBox.height / 2);
-        await page.waitForTimeout(1200);
+        await dismissWikiBanner();
+        // Verify Wikipedia's client-preferences theme toggle is hydrated before timed trials begin.
+        for (let warm = 0; warm < 8; warm++) {
+          const cur = await readThemeBoxes();
+          if (cur.dayBox && cur.nightBox) ({ dayBox, nightBox } = cur);
+          await page.mouse.click(nightBox.x + 12, nightBox.y + nightBox.height / 2);
+          let switched = false;
+          for (let w = 0; w < 15; w++) {
+            await page.waitForTimeout(160);
+            const cls = await page.evaluate(s => document.querySelector(s)?.contentDocument?.documentElement?.className ?? '', MIRROR_SEL).catch(() => '');
+            if (cls.includes('skin-theme-clientpref-night')) { switched = true; break; }
+          }
+          if (switched) break;
+          await dismissWikiBanner();
+          await page.waitForTimeout(300);
+        }
         await dismissWikiBanner();
         const settled = await readThemeBoxes();
         if (settled.dayBox && settled.nightBox) ({ dayBox, nightBox } = settled);
-        await page.mouse.click(dayBox.x + 12, dayBox.y + dayBox.height / 2);
-        await page.waitForTimeout(500);
+        for (let initAttempt = 0; initAttempt < 2; initAttempt++) {
+          await page.mouse.click(dayBox.x + 12, dayBox.y + dayBox.height / 2);
+          let isDay = false;
+          for (let w = 0; w < 15; w++) {
+            await page.waitForTimeout(120);
+            const cls = await page.evaluate(s => document.querySelector(s)?.contentDocument?.documentElement?.className ?? '', MIRROR_SEL).catch(() => '');
+            if (cls.includes('skin-theme-clientpref-day')) { isDay = true; break; }
+          }
+          if (isDay) break;
+          await dismissWikiBanner();
+          const retryBoxes = await readThemeBoxes();
+          if (retryBoxes.dayBox && retryBoxes.nightBox) ({ dayBox, nightBox } = retryBoxes);
+        }
+        await page.waitForTimeout(350);
         const bgRoi = { x: Math.round(surf.x + 12), y: Math.round(surf.y + Math.min(520, Math.max(120, surf.height - 80))), width: 32, height: 32 };
         for (let i = 0; i < clickTrials; i++) {
-          await dismissWikiBanner();
-          const cur = await readThemeBoxes();
+          await dismissWikiBanner(500);
+          let cur = await readThemeBoxes();
           if (cur.dayBox && cur.nightBox) ({ dayBox, nightBox } = cur);
           const dark = i % 2 === 0;
-          const target = dark ? nightBox : dayBox;
+          let target = dark ? nightBox : dayBox;
+          if (target && target.y + target.height > surf.y + surf.height - 6) {
+            const dy = Math.min(360, Math.ceil(target.y + target.height - (surf.y + surf.height - 24)));
+            await page.mouse.move(surf.x + surf.width * 0.5, surf.y + surf.height * 0.5);
+            await page.mouse.wheel(0, dy);
+            await page.waitForTimeout(350);
+            cur = await readThemeBoxes();
+            if (cur.dayBox && cur.nightBox) ({ dayBox, nightBox } = cur);
+            target = dark ? nightBox : dayBox;
+          }
           const g = await armPixels(bgRoi, 'latency', { luminance: dark ? [0, 110] : [180, 255] }, 'click');
           await page.mouse.click(target.x + 12, target.y + target.height / 2);
           const res = await pixels.result();
@@ -934,23 +969,41 @@ try {
           await fwdBtn.click();
           await page.waitForTimeout(1500);
 
+          const snapshotHistoryDiag = () => page.evaluate(() => {
+            const diags = globalThis.__cxProbe?.navDiagnostics ?? [];
+            const surf = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
+            return { diagLen: diags.length, paintMode: surf?.dataset?.paintMode ?? null };
+          }).catch(() => ({ diagLen: 0, paintMode: null }));
+          const readHistoryDiag = (sinceLen) => page.evaluate((start) => {
+            const diags = (globalThis.__cxProbe?.navDiagnostics ?? []).slice(start);
+            const surf = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
+            return {
+              history_cache_hit: diags.some(d => d.stage === 'navigation_preview' && d.reason === 'bfcache'),
+              video_flash: diags.some(d => d.stage === 'navigation_preview' && d.reason === 'shown') || surf?.dataset?.paintMode === 'video',
+            };
+          }, sinceLen).catch(() => ({ history_cache_hit: false, video_flash: false }));
+
           for (let i = 0; i < historyTrials; i++) {
             const bStart = await snapshotCarrierCounts();
+            const bDiag = await snapshotHistoryDiag();
             await armPixels(headRoi, 'latency', { target_file: c6WikiTarget, threshold: 20, columns: 4 }, 'click');
             await backBtn.click();
             const bRes = await pixels.result();
             c6aCarrier.add(bStart, await snapshotCarrierCounts());
-            (report.nav_breakdown.C6a ??= []).push({ trial: i, input_at: bRes.input_at, latency_ms: bRes.latency_ms, first_change_ms: bRes.first_change_latency_ms, heading_ink_ms: bRes.target_heading_ink?.latency_ms });
+            const bInfo = await readHistoryDiag(bDiag.diagLen);
+            (report.nav_breakdown.C6a ??= []).push({ trial: i, input_at: bRes.input_at, latency_ms: bRes.latency_ms, first_change_ms: bRes.first_change_latency_ms, heading_ink_ms: bRes.target_heading_ink?.latency_ms, ...bInfo });
             if (Number.isFinite(bRes.latency_ms)) backSamples.push(bRes.latency_ms);
             else report.errors.push(`C6a trial ${i}: ${bRes.reason ?? 'null'}`);
             await page.waitForTimeout(900);
 
             const fStart = await snapshotCarrierCounts();
+            const fDiag = await snapshotHistoryDiag();
             await armPixels(headRoi, 'latency', { target_file: destTarget, threshold: 20, columns: 4 }, 'click');
             await fwdBtn.click();
             const fRes = await pixels.result();
             c6bCarrier.add(fStart, await snapshotCarrierCounts());
-            (report.nav_breakdown.C6b ??= []).push({ trial: i, input_at: fRes.input_at, latency_ms: fRes.latency_ms, first_change_ms: fRes.first_change_latency_ms, heading_ink_ms: fRes.target_heading_ink?.latency_ms });
+            const fInfo = await readHistoryDiag(fDiag.diagLen);
+            (report.nav_breakdown.C6b ??= []).push({ trial: i, input_at: fRes.input_at, latency_ms: fRes.latency_ms, first_change_ms: fRes.first_change_latency_ms, heading_ink_ms: fRes.target_heading_ink?.latency_ms, ...fInfo });
             if (Number.isFinite(fRes.latency_ms)) fwdSamples.push(fRes.latency_ms);
             else report.errors.push(`C6b trial ${i}: ${fRes.reason ?? 'null'}`);
             await page.waitForTimeout(900);
@@ -1190,11 +1243,31 @@ try {
           const bindings = [];
           let activeBinding = null;
           let lastMode = null;
+          let lastPresentedKey = null;
           const surface = document.querySelector('.kernel-browser-layer:not([inert]) .kernel-browser-page-surface');
           let observedStage = null;
           let stageMo = null;
+          let observedAncestors = [];
+          let ancestorMo = null;
           let observedCanvas = null;
           let canvasMo = null;
+          const observeAncestors = (rootDoc, stage) => {
+            const next = [];
+            if (rootDoc?.documentElement) next.push(rootDoc.documentElement);
+            if (rootDoc?.body && rootDoc.body !== rootDoc.documentElement) next.push(rootDoc.body);
+            for (let p = stage?.parentNode; p && p !== rootDoc; p = p.parentNode) {
+              if (!next.includes(p)) next.push(p);
+            }
+            const same = next.length === observedAncestors.length && next.every((n, i) => n === observedAncestors[i]);
+            if (same) return;
+            ancestorMo?.disconnect();
+            ancestorMo = null;
+            observedAncestors = next;
+            if (next.length > 0) {
+              ancestorMo = new MutationObserver(() => sample());
+              for (const n of next) ancestorMo.observe(n, { childList: true, subtree: false });
+            }
+          };
           const readState = () => {
             const paintMode = surface?.dataset?.paintMode ?? null;
             if (paintMode === 'video') {
@@ -1205,13 +1278,17 @@ try {
                 observedCanvas = canvas;
                 if (canvas) {
                   canvasMo = new MutationObserver(() => sample());
-                  canvasMo.observe(canvas, { attributes: true, attributeFilter: ['data-display-sub-id', 'data-display-presented-sequence'] });
+                  canvasMo.observe(canvas, { attributes: true, attributeFilter: ['data-display-sub-id', 'data-display-sequence', 'data-display-event-id'] });
                 }
               }
-              return { mode: 'video', subId: canvas?.dataset?.displaySubId ?? null };
+              const subId = canvas?.dataset?.displaySubId ?? null;
+              const sequence = Number.isFinite(Number(canvas?.dataset?.displaySequence)) ? Number(canvas.dataset.displaySequence) : null;
+              const eventId = Number.isFinite(Number(canvas?.dataset?.displayEventId)) ? Number(canvas.dataset.displayEventId) : null;
+              return { mode: 'video', subId, sequence, eventId };
             }
             const rootDoc = surface?.querySelector('iframe[title="Mirrored kernel browser page"]:not([inert])')?.contentDocument ?? null;
             const stage = rootDoc?.querySelector('#stage') ?? null;
+            observeAncestors(rootDoc, stage);
             if (stage !== observedStage) {
               stageMo?.disconnect();
               stageMo = null;
@@ -1221,15 +1298,30 @@ try {
                 stageMo.observe(stage, { attributes: true, attributeFilter: ['data-chariox-display-sub-id'] });
               }
             }
-            return { mode: 'region', subId: stage?.dataset?.charioxDisplaySubId ?? null };
+            return { mode: 'region', subId: stage?.dataset?.charioxDisplaySubId ?? null, sequence: null, eventId: null };
           };
           const sample = (at = Date.now(), initial = false) => {
-            const { mode, subId: id } = readState();
+            const { mode, subId: id, sequence, eventId } = readState();
+            if (mode === 'video' && id) {
+              if (!activeBinding || activeBinding.subId !== id || activeBinding.mode !== 'video') {
+                if (activeBinding) { activeBinding.endMs = at; activeBinding = null; }
+                activeBinding = { subId: id, mode: 'video', startMs: at, endMs: null, presentedFrames: [] };
+                bindings.push(activeBinding);
+                lastPresentedKey = null;
+              }
+              const key = `${id}:${eventId ?? ''}:${sequence ?? ''}`;
+              if ((eventId !== null || sequence !== null) && key !== lastPresentedKey) {
+                lastPresentedKey = key;
+                activeBinding.presentedFrames.push({ subId: id, sequence, eventId, at });
+              }
+              lastMode = mode;
+              return;
+            }
+            lastPresentedKey = null;
             if (activeBinding?.subId === id && activeBinding?.mode === mode) { lastMode = mode; return; }
             if (activeBinding) { activeBinding.endMs = at; activeBinding = null; }
             if (id) {
-              const activatedByPresentation = !initial && mode === 'video' && lastMode !== 'video';
-              activeBinding = { subId: id, mode, startMs: at, endMs: null, activatedByPresentation };
+              activeBinding = { subId: id, mode, startMs: at, endMs: null };
               bindings.push(activeBinding);
             }
             lastMode = mode;
@@ -1241,6 +1333,7 @@ try {
             sample(cutoffMs);
             if (activeBinding) { activeBinding.endMs = cutoffMs; activeBinding = null; }
             stageMo?.disconnect();
+            ancestorMo?.disconnect();
             canvasMo?.disconnect();
             smo?.disconnect();
             globalThis.__cxC10bStop = null;
@@ -1438,6 +1531,7 @@ try {
         const sample = selectPostLayoutResizeSample(res.changes, t0, reflow, {
           allowAlreadySettled: true,
           settledAtEnd: Boolean(res.settled_at_end),
+          targetIntervals: res.target_intervals,
         });
         if (sample !== null) samples.push(sample);
         else report.errors.push(`C9 trial ${i}: reflowConfirmed=${reflow.confirmed} size=${reflow.width ?? 'null'}x${reflow.height ?? 'null'} before=${beforeW}x${beforeH} matches=${res.changes?.length ?? 0} minDiff=${res.min_target_diff ?? 'null'} settledAtEnd=${Boolean(res.settled_at_end)}`);

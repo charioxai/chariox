@@ -3,14 +3,20 @@
 // No producer or protection-policy changes.
 const SUSTAINED_FRAMES=8,SUSTAINED_MS=250,SUSTAINED_WAITING=3,FIRST_PRESENT_MS=250;
 export class VideoSink {
- constructor(canvas,onTiming,{direct=false,paced=false,skipDraw=false}={}){
-  this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.skipDraw=Boolean(skipDraw);this.skippedDraw=false;this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
+ constructor(canvas,onTiming,{direct=false,paced=false,skipDraw=false,sinkWritable=null}={}){
+  this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.skipDraw=Boolean(skipDraw);this.sinkWritable=sinkWritable??null;this.externalSink=false;this.skippedDraw=false;this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
   this.visibility=()=>{if(canvas.ownerDocument?.hidden){if(this.raf!==undefined)this.cancelRaf?.(this.raf);this.endFrame();this.commitPending(false);}};
   canvas.ownerDocument?.addEventListener?.('visibilitychange',this.visibility);
  }
  setup(decoder){
-  if(this.decoder===decoder)return Boolean(this.track);
+  if(this.decoder===decoder)return Boolean(this.track||this.externalSink);
   this.freeze();this.stopTrack();this.decoder=decoder;
+  if(this.sinkWritable){
+   const writable=this.sinkWritable;this.sinkWritable=null;this.externalSink=true;
+   decoder.setSink(writable);
+   if(this.canvas.dataset)this.canvas.dataset.displaySink='worker-track';
+   return true;
+  }
   const document=this.canvas.ownerDocument,parent=this.canvas.parentElement;
   if(!document?.createElement||!parent)return false;
   let track;
@@ -87,7 +93,8 @@ export class VideoSink {
   if(this.closed)return {drawn:false};
   const decodedAt=result.decodedAt??performance.timeOrigin+performance.now();
   if(result.writtenAt!==undefined){
-   this.remember(image);
+   if(image)this.remember(image);
+   else{this.last?.close();this.last=null;}
    if(this.awaitingFirst&&this.video?.requestVideoFrameCallback){
     // The first frame of a new element: retire the overlay when it is on screen, or FIRST_PRESENT_MS after the first write at
     // most (armed once). Only what the overlay held at this write retires: a repair drawn after it is newer than this frame.
@@ -95,9 +102,10 @@ export class VideoSink {
     this.firstTimer??=setTimeout(()=>this.firstPresented(),FIRST_PRESENT_MS);
    }else this.retireOverlay();
    const outcome={decodedAt,writtenAt:result.writtenAt,drawn:true};
-   if(Number.isSafeInteger(image.timestamp)&&this.video?.requestVideoFrameCallback){
-    this.presentationJobs.set(image.timestamp,{sequence:frame.sequence,outcome});
-    this.publishPresentation(image.timestamp);
+   const ts=image?.timestamp??result.timestamp;
+   if(Number.isSafeInteger(ts)&&this.video?.requestVideoFrameCallback){
+    this.presentationJobs.set(ts,{sequence:frame.sequence,outcome});
+    this.publishPresentation(ts);
     while(this.presentationJobs.size>32)this.presentationJobs.delete(this.presentationJobs.keys().next().value);
    }
    return outcome;
@@ -144,10 +152,12 @@ export class VideoSink {
    if(ended)return;ended=true;clearTimeout(timer);
    this.frameRaf=undefined;this.frameDrawn=false;
    if(this.closed||!this.pending.length)return;
-   // The waiting frame is drawn after this frame's commit, so the next compositor frame shows it
-   // without overwriting the frame that is about to paint on this vsync (for both direct and skipDraw).
+   // The waiting frame is drawn after this frame's commit so a shared 2D canvas is not overwritten before
+   // this vsync paints; skipDraw submits an independent VideoFrame to its own MediaStreamTrack, so committing
+   // directly inside rAF avoids setTimeout(0) timer clamping and gives the compositor the full vsync budget.
    this.frameDrawn=true;this.armFrame(view);
-   setTimeout(()=>{if(!this.closed)this.commitOldest();},0);
+   if(this.skipDraw)this.commitOldest();
+   else setTimeout(()=>{if(!this.closed)this.commitOldest();},0);
   };
   this.frameRaf=view.requestAnimationFrame(end);
   timer=setTimeout(()=>{if(!ended){this.cancelFrame?.(this.frameRaf);end();}},50);
@@ -176,6 +186,13 @@ export class VideoSink {
   const committedAt=visible?performance.timeOrigin+performance.now():undefined;
   for(const job of jobs){const drawn=!this.closed&&visible&&job===latest;job.resolve({drawn,decodedAt:job.decodedAt,committedAt});if(!drawn&&!this.closed)this.onTiming('client_present_drop',job.decodedAt);}
  }
+ writeExternalFrame(frame){if(!this.closed&&this.externalSink&&this.decoder?.writeSink)this.decoder.writeSink(frame);else frame?.close?.();}
+ async syncLast(){
+  if(this.closed||!this.externalSink||this.last||!this.decoder?.lastSinkFrame)return;
+  const frame=await this.decoder.lastSinkFrame();
+  if(this.closed){frame?.close?.();return;}
+  if(frame){this.last?.close();this.last=frame;}
+ }
  remember(image){this.last?.close();this.last=image.clone?.();}
  retireOverlay(){
   if(!this.video&&!this.track)return;
@@ -187,7 +204,7 @@ export class VideoSink {
  }
  overlay(frame,partial=false){
   if(!this.video&&!this.track){
-   if(this.skippedDraw){
+   if(this.skippedDraw||this.externalSink){
     this.skippedDraw=false;
     if(partial&&this.last){
      if(this.canvas.width!==frame.width)this.canvas.width=frame.width;
@@ -207,11 +224,11 @@ export class VideoSink {
   }
  }
  snapshot(context){
-  if((this.video||this.track||this.skippedDraw)&&this.last){context.globalCompositeOperation='copy';context.drawImage(this.last,0,0,this.canvas.width,this.canvas.height);context.globalCompositeOperation='source-over';}
-  if((!this.video&&!this.track&&!this.skippedDraw)||this.overlayActive)context.drawImage(this.canvas,0,0);
+  if((this.video||this.track||this.skippedDraw||this.externalSink)&&this.last){context.globalCompositeOperation='copy';context.drawImage(this.last,0,0,this.canvas.width,this.canvas.height);context.globalCompositeOperation='source-over';}
+  if((!this.video&&!this.track&&!this.skippedDraw&&!this.externalSink)||this.overlayActive)context.drawImage(this.canvas,0,0);
  }
  freeze(){
-  if((this.video||this.track||this.skippedDraw)&&this.last){
+  if((this.video||this.track||this.skippedDraw||this.externalSink)&&this.last){
    const copy=new OffscreenCanvas(this.canvas.width,this.canvas.height);this.snapshot(copy.getContext('2d'));
    this.canvas.getContext('2d').drawImage(copy,0,0);copy.width=1;copy.height=1;
    this.skippedDraw=false;

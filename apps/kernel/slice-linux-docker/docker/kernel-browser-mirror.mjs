@@ -65,6 +65,9 @@ export class MirrorService {
     if(command.viewport_first!==undefined&&(command.viewport_first!==true||command.wire!==2))throw new Error('MP-08: mirror viewport-first negotiation');
     if(command.visited_links!==undefined&&(command.visited_links!==true||command.wire!==2))throw new Error('MP-08: mirror visited-links negotiation');
     if(command.layout_delta!==undefined&&(command.layout_delta!==true||command.wire!==2))throw new Error('MP-08: mirror layout-delta negotiation');
+    if(command.inline_initial_packet!==undefined&&(command.inline_initial_packet!==true||command.wire!==2))throw new Error('MP-08: mirror inline-initial-packet negotiation');
+    if(command.known_sheets!==undefined&&(command.wire!==2||!Array.isArray(command.known_sheets)||command.known_sheets.length>128||command.known_sheets.some(d=>typeof d!=='string'||!/^[a-f0-9]{24}$/.test(d))))throw new Error('MP-11: invalid mirror sheet dictionary');
+    if(command.known_fonts!==undefined&&(command.wire!==2||!Array.isArray(command.known_fonts)||command.known_fonts.length>128||command.known_fonts.some(d=>typeof d!=='string'||!/^[a-f0-9]{24}$/.test(d))))throw new Error('MP-11: invalid mirror font dictionary');
     // VAUDIT S3 / AU-03: only the kernel names the owner (typed client commands cannot carry it), as for the desktop.
     if(command.audience!==undefined&&command.audience!=='owner')throw new Error('MP-11: mirror audience is kernel-owned');
     const audience=command.audience==='owner'?'owner':'masked';
@@ -100,8 +103,20 @@ export class MirrorService {
       try{const initialDocument=await current();this.streams.set(subscription_id,this.v2.stream({id:subscription_id,scope,audience,tab_id:tab.tab_id,expires:Date.now()+lifetime,policy:null,releaseRender,initialDocument,density:command.device_scale_factor,fontRequirements:command.font_requirements===true,fontAbsent:command.font_absent===true,viewportFirst:command.viewport_first===true,visitedLinks:command.visited_links===true,layoutDelta:command.layout_delta===true,navigationPreview:command.navigation_preview===true&&featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY')}));}
 
       catch(error){await releaseRender().catch(()=>{});throw error;}
-      this.v2.begin(this.streams.get(subscription_id),scope,this.host.generation);
-      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{})};}
+      const stream=this.streams.get(subscription_id);
+      this.v2.begin(stream,scope,this.host.generation,{known_sheets:command.known_sheets,known_fonts:command.known_fonts});
+      let initial_packet;
+      if(command.inline_initial_packet===true&&stream.early){
+        const early=stream.early;
+        let timer;
+        const settled=await Promise.race([early.catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),250);})]);
+        clearTimeout(timer);
+        if(settled&&stream.early===early&&stream.earlyPolicy===this.host.protection&&stream.earlyLayout===this.v2.layoutKey(stream.tab_id)){
+          stream.early=null;
+          initial_packet=settled;
+        }
+      }
+      return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale,wire:2,...(command.font_requirements===true?{font_requirements:true}:{}),...(command.font_absent===true?{font_absent:true}:{}),...(command.viewport_first===true?{viewport_first:true}:{}),...(command.visited_links===true?{visited_links:true}:{}),...(command.layout_delta===true?{layout_delta:true}:{}),...(initial_packet?{initial_packet}:{})};}
     this.streams.set(subscription_id,{scope,audience,tab_id:tab.tab_id,sequence:0,epochs:[],previous:null,resources:new Map(),cache:new Map(),hasher:new MirrorTreeHasher(),fallback:new Set(),expires:Date.now()+lifetime,policy:null});
     return {subscription_id,generation:this.host.generation,tab_id:tab.tab_id,device_scale_factor:scale};
     } catch(error) {await this.host.releaseLayout?.(tab.tab_id,subscription_id);throw error;}

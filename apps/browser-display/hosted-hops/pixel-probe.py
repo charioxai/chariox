@@ -7,8 +7,12 @@ def record_target_match(active, pixels, diff, columns_count, rows_count, fdiff, 
  fresh_frame=fdiff>=active['threshold'] and fcols_count>=active['columns'] and not fcaret
  if fresh_frame:active['last']=pixels
  qualifies=diff>=active['threshold'] and columns_count>=active['columns'] and target_ok and not caret_only
+ intervals=active.setdefault('target_intervals',[])
+ if qualifies:
+  if active['was_target_ok'] and intervals:intervals[-1]['end']=now
+  else:intervals.append({'start':now,'end':now})
  emitted=False
- if qualifies and (not active['was_target_ok'] or fresh_frame):
+ if qualifies and fresh_frame:
   active['changes'].append({'at':now,'changed_pixels':diff,'frame_diff':fdiff,'frame_columns':fcols_count,'changed_columns':columns_count,'changed_rows':rows_count})
   emitted=True
  active['was_target_ok']=bool(qualifies)
@@ -94,7 +98,9 @@ def _run_main():
       emit({'kind':'armed','id':active['id'],'roi':roi,'at':active['at'],'baseline_mean':float(base[:,:,:3].mean()),'target_already_visible':bool('luminance' in active and active['luminance'][0]<=float(base[:,:,:3].mean())<=active['luminance'][1])})
      elif cmd['op']=='begin' and active and cmd['id']==active['id']:active['input']=cmd['at']
      elif cmd['op']=='end' and active and cmd['id']==active['id']:
-      changes=[v for v in active['changes'] if v['at']>=cmd['start'] and v['at']<=cmd['end']];emit({'kind':'frames','id':active['id'],'changes':changes,'fps':len(changes)/((cmd['end']-cmd['start'])/1000),'min_target_diff':active.get('min_target_diff'),'settled_at_end':bool(active.get('was_target_ok'))});active=None
+      changes=[v for v in active['changes'] if v['at']>=cmd['start'] and v['at']<=cmd['end']]
+      intervals=[{'start':max(iv['start'],cmd['start']),'end':min(iv['end'],cmd['end'])} for iv in active.get('target_intervals',[]) if iv['end']>=cmd['start'] and iv['start']<=cmd['end']]
+      emit({'kind':'frames','id':active['id'],'changes':changes,'fps':len(changes)/((cmd['end']-cmd['start'])/1000),'min_target_diff':active.get('min_target_diff'),'settled_at_end':bool(active.get('was_target_ok')),'target_intervals':intervals});active=None
      elif cmd['op']=='capture':
       pixels=grab(cmd['roi']);PILImage.fromarray(pixels[:,:,[2,1,0]]).save(cmd['file']);emit({'kind':'capture','id':cmd['id'],'roi':cmd['roi']})
      elif cmd['op']=='drag':

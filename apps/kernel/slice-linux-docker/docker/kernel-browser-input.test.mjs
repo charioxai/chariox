@@ -558,6 +558,36 @@ test('BrowserBack/BrowserForward reuse cached history without focus emulation or
   assert.equal(browser.navigationHistoryByTarget.has(tab.target_id), false, 'cache entry is consumed on navigation');
 });
 
+test('BrowserBack returns target history_url on cross-document navigation and omits it on same-document hash navigation', async () => {
+  const { browser } = fixture();
+  const wikiTab = { ...tab, url: 'https://en.wikipedia.org/wiki/Web_browser' };
+  browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
+    documentId: wikiTab.document_id,
+    revision: 0,
+    currentIndex: 1,
+    entries: [
+      { id: 10, url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript' },
+      { id: 20, url: 'https://en.wikipedia.org/wiki/Web_browser' },
+      { id: 30, url: 'https://en.wikipedia.org/wiki/Web_browser#History' },
+    ],
+  }]]);
+  const backRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserBack' });
+  assert.deepEqual(backRes, { history_url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript' });
+
+  browser.navigationHistoryByTarget = new Map([[wikiTab.target_id, {
+    documentId: wikiTab.document_id,
+    revision: 1,
+    currentIndex: 1,
+    entries: [
+      { id: 10, url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript' },
+      { id: 20, url: 'https://en.wikipedia.org/wiki/Web_browser' },
+      { id: 30, url: 'https://en.wikipedia.org/wiki/Web_browser#History' },
+    ],
+  }]]);
+  const hashRes = await inputHostTab(browser, wikiTab, { kind: 'key', key: 'BrowserForward' });
+  assert.equal(hashRes, undefined, 'same-document hash traversal must not emit history_url');
+});
+
 test('mirrored BrowserBack preserves resolved guard, stale revision reads live, and timeout never double-traverses', async () => {
   // 1. Mirrored BrowserBack key runs after resolveMirror and enforces its guard.
   const m = fixture();

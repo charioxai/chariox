@@ -41,16 +41,20 @@ export async function resizeBrowserPage(host,tab,command,signal){
  if(complete&&previous.width===width&&previous.height===height&&measured.bounds.width===measured.outer.width&&measured.bounds.height===measured.outer.height)return {width,height};
  host.chromeWindows?.retire('viewport_resize');
  // A compositor may be waiting for a fit. Drain it outside the geometry lane.
+ const hadCompositors=(host.compositors?.size??0)>0;
  await host.closeCompositors();current();
  return withWindowGeometry(connection,async()=>{
- const {windowId,outer}=await measure();
+ const {windowId,outer}=hadCompositors?await measure():measured;
  await connection.send('Browser.setWindowBounds',{windowId,bounds:outer});current();
  // Every Tab shares the one window: all of them, and Tabs opened later, are laid out at its size.
  const layout=host.windowLayout={width,height};
- for(const other of [...host.tabs.values()]){await host.setLayout(other,'resize',{width,height});current();}
+ const desktopBound=Boolean(host.chromium?.desktop?.binding?.());
+ await Promise.all([...host.tabs.values()].map(other=>desktopBound?host.setLayout(other,'resize',{width,height},Promise.resolve({target_id:other.target_id,width,height})):host.setLayout(other,'resize',{width,height})));current();
  for(const stream of host.displays.values())if(!stream.regionTarget){stream.css_width=width;stream.css_height=height;stream.invalidate(true,'resize');}
  host.stateSignal.notify();
- await host.rebindWindows();current();
+ const hasActiveDisplay=[...(host.displays?.values()??[])].some(stream=>!stream.parked);
+ if(hasActiveDisplay){await host.rebindWindows();current();}
+ else void Promise.resolve(host.rebindWindows?.()).catch(()=>{});
  // Row 487: visible pages that asked to follow a resize are admitted on the new window now; delivery waits for it.
  void rebindResizedDisplays(host);
  host.resizeSettled=layout;

@@ -283,8 +283,12 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
     if (kind === 'client_event' || kind === 'daemon_event') {
       if (outbound) return null;
       const subMatch = text.match(/"subscription_id"\s*:\s*"([^"]+)"/);
+      const evMatch = text.match(/"event_id"\s*:\s*(\d+)/);
+      const seqMatch = text.match(/"sequence"\s*:\s*(\d+)/);
       const logicalId = subMatch?.[1] ? wireToLogical.get(subMatch[1]) : null;
-      return logicalId ? { lane: 'display', subId: logicalId } : null;
+      const eventId = evMatch ? Number(evMatch[1]) : null;
+      const sequence = seqMatch ? Number(seqMatch[1]) : null;
+      return logicalId ? { lane: 'display', subId: logicalId, eventId, sequence } : null;
     }
     if (kind === 'client_request' || kind === 'client_response') {
       const m = text.match(/"request_id"\s*:\s*"([^"]+)"/);
@@ -307,7 +311,9 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
         try {
           const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + hlen)));
           const logicalId = wireToLogical.get(String(header?.subscription_id ?? ''));
-          return logicalId ? { lane: 'display', subId: logicalId } : null;
+          const eventId = Number.isFinite(Number(header?.event_id)) ? Number(header.event_id) : null;
+          const sequence = Number.isFinite(Number(header?.sequence)) ? Number(header.sequence) : null;
+          return logicalId ? { lane: 'display', subId: logicalId, eventId, sequence } : null;
         } catch {}
       }
       return null;
@@ -376,6 +382,8 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
   const bumpLane = (isRelay, isDirect, info) => {
     const lane = typeof info === 'string' ? info : info?.lane;
     const subId = typeof info === 'object' ? info?.subId : null;
+    const eventId = typeof info === 'object' && Number.isFinite(info?.eventId) ? info.eventId : null;
+    const sequence = typeof info === 'object' && Number.isFinite(info?.sequence) ? info.sequence : null;
     if (!lane) return;
     if (isRelay) {
       if (lane === 'auth') state.relayAuthFrames++;
@@ -384,7 +392,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
         state.relayDisplayFrames++;
         if (subId && pageDisplaySubs.has(subId)) {
           pageDisplaySubs.get(subId).relay++;
-          displayEvents.push({ at: now(), transport: 'relay', subId });
+          displayEvents.push({ at: now(), transport: 'relay', subId, eventId, sequence });
           if (displayEvents.length > 4096) displayEvents.shift();
         }
       }
@@ -394,7 +402,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
         state.directDisplayFrames++;
         if (subId && pageDisplaySubs.has(subId)) {
           pageDisplaySubs.get(subId).direct++;
-          displayEvents.push({ at: now(), transport: 'direct', subId });
+          displayEvents.push({ at: now(), transport: 'direct', subId, eventId, sequence });
           if (displayEvents.length > 4096) displayEvents.shift();
         }
       }
@@ -469,19 +477,34 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
     },
     displayWindow(startMs, endMs, subSpec = []) {
       const windows = [];
+      const presentedList = [];
       const prevEndBySub = new Map();
       if (Number.isFinite(startMs) && Number.isFinite(endMs) && Array.isArray(subSpec)) {
         for (const item of subSpec) {
           if (typeof item === 'string' && item) {
-            windows.push({ subId: item, lo: startMs, hi: endMs, rawStartMs: startMs, activatedByPresentation: false, prevEndMs: -Infinity });
+            windows.push({ subId: item, lo: startMs, hi: endMs, rawStartMs: startMs, activatedByPresentation: false, prevEndMs: -Infinity, exactPresentedOnly: false });
           } else if (item && typeof item === 'object' && typeof item.subId === 'string' && item.subId) {
             const rawStartMs = Number.isFinite(item.startMs) ? item.startMs : startMs;
             const rawEndMs = Number.isFinite(item.endMs) ? item.endMs : endMs;
             const prevEndMs = prevEndBySub.get(item.subId) ?? -Infinity;
             if (rawEndMs > prevEndMs) prevEndBySub.set(item.subId, rawEndMs);
+            const exactPresentedOnly = Array.isArray(item.presentedFrames);
+            if (exactPresentedOnly) {
+              for (const pf of item.presentedFrames) {
+                if (!pf || typeof pf !== 'object') continue;
+                const pfAt = Number.isFinite(pf.at) ? pf.at : rawStartMs;
+                if (pfAt < startMs || pfAt > endMs) continue;
+                presentedList.push({
+                  subId: typeof pf.subId === 'string' && pf.subId ? pf.subId : item.subId,
+                  eventId: Number.isFinite(Number(pf.eventId)) ? Number(pf.eventId) : null,
+                  sequence: Number.isFinite(Number(pf.sequence)) ? Number(pf.sequence) : null,
+                  at: pfAt,
+                });
+              }
+            }
             const lo = Math.max(startMs, rawStartMs);
             const hi = Math.min(endMs, rawEndMs);
-            if (lo <= hi) {
+            if (lo <= hi && !exactPresentedOnly) {
               windows.push({
                 subId: item.subId,
                 lo,
@@ -489,6 +512,7 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
                 rawStartMs,
                 activatedByPresentation: Boolean(item.activatedByPresentation),
                 prevEndMs,
+                exactPresentedOnly: false,
               });
             }
           }
@@ -497,8 +521,34 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
       let relayDisplayFrames = 0;
       let directDisplayFrames = 0;
       const counted = new Set();
+      // Exact presentation attribution (used by full-page fallback video): join each frame
+      // actually drawn on the canvas inside [startMs, endMs] to its inbound wire event by
+      // (subId, eventId) or (subId, sequence), so queued-for-decode frames on another carrier
+      // or negotiated-but-unpresented reconnects are never miscredited.
+      for (const pf of presentedList) {
+        let idx = -1;
+        if (pf.eventId !== null) {
+          for (let i = displayEvents.length - 1; i >= 0; i--) {
+            const ev = displayEvents[i];
+            if (ev.subId === pf.subId && ev.eventId === pf.eventId) { idx = i; break; }
+          }
+        }
+        if (idx < 0 && pf.sequence !== null) {
+          for (let i = displayEvents.length - 1; i >= 0; i--) {
+            const ev = displayEvents[i];
+            if (ev.subId === pf.subId && ev.sequence === pf.sequence) { idx = i; break; }
+          }
+        }
+        if (idx >= 0 && !counted.has(idx)) {
+          counted.add(idx);
+          const ev = displayEvents[idx];
+          if (ev.transport === 'relay') relayDisplayFrames++;
+          else if (ev.transport === 'direct') directDisplayFrames++;
+        }
+      }
       if (windows.length > 0) {
         for (let i = 0; i < displayEvents.length; i++) {
+          if (counted.has(i)) continue;
           const ev = displayEvents[i];
           if (ev.at < startMs || ev.at > endMs) continue;
           const active = windows.some(w => w.subId === ev.subId && ev.at >= w.lo && ev.at <= w.hi);
@@ -507,10 +557,6 @@ export function createCarrierObserver({ kernelPort = null, relayOrigin = null, n
           if (ev.transport === 'relay') relayDisplayFrames++;
           else if (ev.transport === 'direct') directDisplayFrames++;
         }
-        // Full-page fallback video enters paintMode="video" after presenting its first frame;
-        // when that activation occurs inside [startMs, endMs], credit the latest prior inbound
-        // frame for that subscription that triggered the presentation (and ignore frames that
-        // only present after endMs, whose interval has rawStartMs > endMs).
         for (const w of windows) {
           if (!w.activatedByPresentation || w.rawStartMs < startMs || w.rawStartMs > endMs) continue;
           for (let i = displayEvents.length - 1; i >= 0; i--) {
@@ -815,16 +861,33 @@ export function evaluateResizeSample(pixelResult, reflow) {
 // Select the first presented pixel match at or after confirmed source/acknowledged layout completion,
 // ignoring earlier intermediate crop matches without discarding valid later paints.
 // On a local-layout DOM mirror (`allowAlreadySettled: true`), if local CSS already painted the exact
-// final settled layout before the kernel layout_delta arrived and the post-apply compositor frames
-// kept that exact settled image through `end` (`settledAtEnd: true`), score the post-apply presentation time.
-export function selectPostLayoutResizeSample(matches, t0, reflow, { allowAlreadySettled = false, settledAtEnd = false } = {}) {
+// final settled layout before the kernel layout_delta arrived, require timestamped target continuity
+// (`targetIntervals`) proving the pixels continuously matched the target at `presentedAfterConfirmAt`
+// and remained unbroken through the end of the trial (`settledAtEnd: true`).
+export function selectPostLayoutResizeSample(matches, t0, reflow, { allowAlreadySettled = false, settledAtEnd = false, targetIntervals = null } = {}) {
   if (!reflow?.confirmed || !Number.isFinite(reflow?.confirmedAt) || !Number.isFinite(t0) || !Array.isArray(matches)) {
     return null;
   }
   const hit = matches.find(m => Number.isFinite(m?.at) && m.at >= reflow.confirmedAt);
   if (hit) return Math.max(0, hit.at - t0);
-  if (allowAlreadySettled && settledAtEnd && matches.length > 0 && Number.isFinite(reflow.presentedAfterConfirmAt) && reflow.presentedAfterConfirmAt >= reflow.confirmedAt) {
-    return Math.max(0, reflow.presentedAfterConfirmAt - t0);
+  if (
+    allowAlreadySettled &&
+    settledAtEnd &&
+    matches.length > 0 &&
+    Number.isFinite(reflow.presentedAfterConfirmAt) &&
+    reflow.presentedAfterConfirmAt >= reflow.confirmedAt &&
+    Array.isArray(targetIntervals) &&
+    targetIntervals.length > 0
+  ) {
+    const finalInterval = targetIntervals[targetIntervals.length - 1];
+    if (
+      Number.isFinite(finalInterval?.start) &&
+      Number.isFinite(finalInterval?.end) &&
+      finalInterval.start <= reflow.presentedAfterConfirmAt &&
+      finalInterval.end >= reflow.presentedAfterConfirmAt
+    ) {
+      return Math.max(0, reflow.presentedAfterConfirmAt - t0);
+    }
   }
   return null;
 }
