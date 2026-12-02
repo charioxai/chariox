@@ -111,8 +111,9 @@ pub(crate) fn kernel_stopping() -> io::Error {
 
 static CLOSED: AtomicBool = AtomicBool::new(false);
 
-/// The stop's start: every later spawn is refused. A spawn already handed to
-/// the owner still runs, into its run, which the stop or its deadline ends.
+/// The stop's start: every later spawn is refused, one still queued for the
+/// owner included. A spawn the owner already runs finishes, into its run,
+/// which the stop or its deadline ends.
 pub(crate) fn close() {
     CLOSED.store(true, Ordering::Release);
 }
@@ -238,7 +239,6 @@ where
         })
         .as_ref()
         .map_err(|error| io::Error::other(error.clone()))?;
-    // A spawn handed over before the close still runs; it joins its run.
     if CLOSED.load(Ordering::Acquire) {
         return Err(kernel_stopping());
     }
@@ -247,7 +247,13 @@ where
     let (reply, response) = mpsc::sync_channel(0);
     owner
         .send(Box::new(move || {
-            if let Err(mpsc::SendError(Ok(child))) = reply.send(spawn()) {
+            // Queued behind a slow spawn, it may come up after the close.
+            let spawned = if CLOSED.load(Ordering::Acquire) {
+                Err(kernel_stopping())
+            } else {
+                spawn()
+            };
+            if let Err(mpsc::SendError(Ok(child))) = reply.send(spawned) {
                 cleanup(child);
             }
         }))
