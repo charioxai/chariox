@@ -43,7 +43,12 @@ impl KernelRuntimeOwnedState {
         } else {
             crate::git_observer::CompletedTurnSettlementStatus::Completed
         };
-        self.operational_history_store.record_prompt_settlement(
+        if settlement.failed() {
+            self.agent_store
+                .mark_unexpected_provider_exit_error(agent_id, true)?;
+        }
+        // The terminal event is the durable sign that this step ran, so it is its last write.
+        self.operational_history_store.append_prompt_settlement(
             archive_enabled,
             session_id,
             agent_id,
@@ -52,7 +57,7 @@ impl KernelRuntimeOwnedState {
             *settled_at_ms,
             status.as_str(),
             settlement.failure.as_ref(),
-        );
+        )?;
         self.completed_git_turn_snapshots
             .record_prompt_settlement_with_termination(
                 session_id,
@@ -65,11 +70,6 @@ impl KernelRuntimeOwnedState {
                 settlement.termination.clone(),
                 settlement.failure.clone(),
             );
-        if settlement.failed() {
-            let _ = self
-                .agent_store
-                .mark_unexpected_provider_exit_error(agent_id, true);
-        }
         let recipient_attachment_ids = self
             .attachment_store
             .list_session_attachment_ids(session_id);
@@ -114,16 +114,20 @@ impl KernelRuntimeOwnedState {
                     == Some(merge_key.as_str())
             });
         if !error_row_written {
-            self.append_remote_dispatch_rejection_error_row(settlement, merge_key, &failure.reason);
+            self.append_remote_dispatch_rejection_error_row(
+                settlement,
+                merge_key,
+                &failure.reason,
+            )?;
         }
+        // The failed turn is the durable sign that this step ran, so it is its last write.
         self.record_failed_prompt_settlement(
             session_id,
             agent_id,
             prompt,
             prompt.durable_delivery_provider_run_id(),
             failure,
-        );
-        Ok(())
+        )
     }
 
     fn append_remote_dispatch_rejection_error_row(
@@ -131,7 +135,7 @@ impl KernelRuntimeOwnedState {
         settlement: &RemotePromptSettlement,
         merge_key: String,
         reason: &str,
-    ) {
+    ) -> Result<(), DaemonError> {
         let RemotePromptSettlement {
             session_id,
             agent_id,
@@ -149,7 +153,7 @@ impl KernelRuntimeOwnedState {
                         .map(|run| run.workflow_id().to_string())
                 })
         });
-        self.append_operational_history_entry_with_context(
+        self.write_operational_history_entry_with_context(
             &SessionHistoryEntry::provider_output(
                 session_id,
                 provider_run_id,
@@ -171,16 +175,17 @@ impl KernelRuntimeOwnedState {
                 workflow_node_id: prompt.workflow_node_run_id().map(str::to_string),
                 ..Default::default()
             },
-        );
+        )
     }
 
     /// The person's task of a refused turn waits for them (a workflow's turn has none), and its
-    /// workflow node fails with the refusal, unless the node already ended.
+    /// workflow node fails with the refusal, unless the node already ended. Returns whether the
+    /// task was blocked and the workflow's next turns.
     fn settle_remote_dispatch_rejection(
         &self,
         settlement: &RemotePromptSettlement,
         error: &str,
-    ) -> Result<bool, DaemonError> {
+    ) -> Result<(bool, WorkflowPromptDispatches), DaemonError> {
         let RemotePromptSettlement {
             session_id,
             agent_id,
@@ -188,11 +193,11 @@ impl KernelRuntimeOwnedState {
             ..
         } = settlement;
         let failure = remote_dispatch_rejection_failure(settlement);
-        self.update_metaagent_event_prompt_delivery_for_prompt(
+        self.write_metaagent_event_prompt_delivery_for_prompt(
             prompt.id(),
             crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus::Failed,
             Some(failure.reason.clone()),
-        );
+        )?;
         let task_blocked = prompt.workflow_run_id().is_none();
         if task_blocked {
             // The ledger blocks a Working task once.
@@ -204,21 +209,18 @@ impl KernelRuntimeOwnedState {
                 &failure.reason,
             )?;
         }
+        let mut dispatches = WorkflowPromptDispatches::default();
         if let (Some(run_id), Some(node_run_id)) =
             (prompt.workflow_run_id(), prompt.workflow_node_run_id())
         {
             self.release_workflow_node_workspace_claim(session_id, run_id, node_run_id);
             if !self.remote_prompt_workflow_node_ended(session_id, run_id, node_run_id)? {
-                self.workflow_fail_node_after_dispatch_error(
-                    session_id,
-                    run_id,
-                    node_run_id,
-                    error,
-                );
+                // A failed write leaves the node as it was, so the retry fails it again.
+                dispatches = self.workflow_fail_refused_prompt(session_id, prompt, error)?;
             }
         }
         let _ = self.session_snapshot(session_id);
-        Ok(task_blocked)
+        Ok((task_blocked, dispatches))
     }
 
     fn remote_prompt_workflow_node_ended(
@@ -353,11 +355,14 @@ impl KernelRuntimeState {
                     leased_agent_id,
                     None,
                     "rejected",
-                );
+                )?;
             }
-            if owned.settle_remote_dispatch_rejection(settlement, error)? {
+            let (task_blocked, dispatches) =
+                owned.settle_remote_dispatch_rejection(settlement, error)?;
+            if task_blocked {
                 self.schedule_agent_lifecycle_sweep();
             }
+            self.spawn_workflow_prompt_dispatches(dispatches);
             return owned
                 .durable_state_store
                 .finish_remote_prompt_settlement(settlement);
@@ -381,7 +386,7 @@ impl KernelRuntimeState {
                 &settlement.provider_run_id,
                 task_failure.as_ref(),
             )
-            .await;
+            .await?;
         }
         let dispatches = owned.settle_remote_prompt_ending_workflow(settlement)?;
         self.spawn_workflow_prompt_dispatches(dispatches);

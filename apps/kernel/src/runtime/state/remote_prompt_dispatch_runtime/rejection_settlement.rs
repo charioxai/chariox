@@ -12,7 +12,7 @@ fn rejection() -> DaemonError {
 }
 
 // The home stops right after the write that removed the refused prompt: the restarted home
-// records the failed turn once and blocks its task once.
+// records the failed turn once and blocks its task once, before its queued successor starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_home_stopped_after_committing_a_dispatch_rejection_blocks_its_task_once_after_restart() {
     restarted_home_finishes_the_rejection(false, false).await;
@@ -78,15 +78,106 @@ async fn a_rejection_whose_task_block_failed_is_finished_by_the_receipt_retry() 
     fixture
         .runtime
         .spawn_remote_prompt_receipt_reconciliation(fixture.dispatch.clone());
+    wait_for_the_record_to_finish(&fixture.runtime, &session_id, &prompt_id).await;
+    assert_rejection_finished(
+        &fixture.runtime,
+        &session_id,
+        &agent_id,
+        &prompt_id,
+        RefusedTurnEnd::TaskBlocked,
+    );
+}
+
+// The refusal's own run fails to write its workflow node's failure: the node stays as it was
+// with the record, and the receipt retry fails it once with the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejection_whose_node_failure_write_failed_is_finished_by_the_receipt_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake relay listener should bind");
+    let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+    let (workflow_run_id, node_run_id) = ("workflow-run-refused", "node-run-refused");
+    let fixture = make_receipt_reconciliation_fixture_with_workflow_original(
+        &relay_url,
+        "rejection-node-write",
+        workflow_run_id,
+        node_run_id,
+    )
+    .await;
+    let session_id = fixture.session_id.clone();
+    let agent_id = fixture.agent_id.clone();
+    let prompt_id = fixture.dispatch.prompt_id.clone();
+    enable_room_agent_tools(&fixture.runtime);
+    let fault = rusqlite::Connection::open(fixture.runtime.owned.durable_state_store.path())
+        .expect("durable store should open");
+    fault
+        .execute_batch(
+            "CREATE TRIGGER fail_node_failure BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = 'workflow.runtime.updated'
+             BEGIN SELECT RAISE(FAIL, 'injected workflow node write failure'); END;",
+        )
+        .expect("fault trigger should install");
+    // Whatever this run reports, the node's write failed: the retry below must finish the rest.
+    let _ = fixture
+        .runtime
+        .settle_verified_remote_prompt_rejection(&fixture.dispatch, rejection())
+        .await;
+    let owned = &fixture.runtime.owned;
+    assert!(
+        owned
+            .durable_state_store
+            .pending_remote_prompt_settlement(&session_id, &prompt_id)
+            .expect("settlement records should load")
+            .is_some(),
+        "the refusal whose node write failed keeps its record"
+    );
+    assert_ne!(
+        owned
+            .session_store
+            .get_session(&session_id)
+            .expect("home session should remain available")
+            .workflow_run(workflow_run_id)
+            .and_then(|run| run.node_runs().iter().find(|node| node.id() == node_run_id))
+            .map(|node| node.status()),
+        Some(crate::session::WorkflowNodeRunStatus::Failed),
+        "a node whose failure was not written is not failed in memory either"
+    );
+    fault
+        .execute_batch("DROP TRIGGER fail_node_failure;")
+        .expect("fault trigger should drop");
+    fixture
+        .runtime
+        .spawn_remote_prompt_receipt_reconciliation(fixture.dispatch.clone());
+    wait_for_the_record_to_finish(&fixture.runtime, &session_id, &prompt_id).await;
+    assert_rejection_finished(
+        &fixture.runtime,
+        &session_id,
+        &agent_id,
+        &prompt_id,
+        RefusedTurnEnd::NodeFailed(workflow_run_id, node_run_id),
+    );
+}
+
+/// The retry's effects commit in separate writes; the record goes last.
+async fn wait_for_the_record_to_finish(
+    runtime: &KernelRuntimeState,
+    session_id: &str,
+    prompt_id: &str,
+) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !task_blocked(&fixture.runtime, &session_id, &agent_id, &prompt_id) {
+    while runtime
+        .owned
+        .durable_state_store
+        .pending_remote_prompt_settlement(session_id, prompt_id)
+        .expect("settlement records should load")
+        .is_some()
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the receipt retry never finished the rejected dispatch"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_rejection_finished(&fixture.runtime, &session_id, &agent_id, &prompt_id, None);
 }
 
 async fn restarted_home_finishes_the_rejection(workflow_original: bool, stop_after_history: bool) {
@@ -201,13 +292,41 @@ async fn restarted_home_finishes_the_rejection(workflow_original: bool, stop_aft
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_rejection_finished(
-        &runtime,
-        &session_id,
-        &agent_id,
-        &prompt_id,
-        workflow_original.then_some((workflow_run_id, node_run_id)),
-    );
+    let end = if workflow_original {
+        RefusedTurnEnd::NodeFailed(workflow_run_id, node_run_id)
+    } else {
+        // The restarted home starts the queued successor after the record's block; that later
+        // turn supersedes the interrupted attempt. Wait for that end, not the block before it.
+        while runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&session_id), Some(&agent_id))
+            .expect("agent tasks should load")
+            .iter()
+            .any(|task| {
+                task.prompt_id == prompt_id
+                    && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+            })
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the restarted home's successor never superseded the blocked task"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        RefusedTurnEnd::TaskBlockedThenSuperseded
+    };
+    assert_rejection_finished(&runtime, &session_id, &agent_id, &prompt_id, end);
+}
+
+/// How the refused turn's task or workflow node ends.
+enum RefusedTurnEnd<'a> {
+    /// Blocked once for the person.
+    TaskBlocked,
+    /// Blocked once, then superseded by the agent's next turn.
+    TaskBlockedThenSuperseded,
+    /// The workflow run's node failed once with the refusal.
+    NodeFailed(&'a str, &'a str),
 }
 
 fn enable_room_agent_tools(runtime: &KernelRuntimeState) {
@@ -238,32 +357,14 @@ fn begin_working_task(
         .expect("the turn's task should begin");
 }
 
-fn task_blocked(
-    runtime: &KernelRuntimeState,
-    session_id: &str,
-    agent_id: &str,
-    prompt_id: &str,
-) -> bool {
-    runtime
-        .owned
-        .durable_state_store
-        .agent_tasks(Some(session_id), Some(agent_id))
-        .expect("agent tasks should load")
-        .iter()
-        .any(|task| {
-            task.prompt_id == prompt_id
-                && task.state == crate::durable_state::agent_lifecycle::ExecutionState::Blocked
-        })
-}
-
-/// One failed turn with the refusal's reason, one error row, the person's task blocked once (or
-/// the workflow node failed once), and no record left.
+/// One failed turn with the refusal's reason, one error row, the turn's task or workflow node
+/// ended as `end` says, and no record left.
 fn assert_rejection_finished(
     runtime: &KernelRuntimeState,
     session_id: &str,
     agent_id: &str,
     prompt_id: &str,
-    workflow: Option<(&str, &str)>,
+    end: RefusedTurnEnd<'_>,
 ) {
     let owned = &runtime.owned;
     let events = owned
@@ -293,8 +394,8 @@ fn assert_rejection_finished(
         })
         .count();
     assert_eq!(errors, 1, "one error row for the refusal");
-    match workflow {
-        None => {
+    match end {
+        RefusedTurnEnd::TaskBlocked | RefusedTurnEnd::TaskBlockedThenSuperseded => {
             let tasks = owned
                 .durable_state_store
                 .agent_tasks(Some(session_id), Some(agent_id))
@@ -303,17 +404,28 @@ fn assert_rejection_finished(
                 .filter(|task| task.prompt_id == prompt_id)
                 .collect::<Vec<_>>();
             assert_eq!(tasks.len(), 1, "one task for the turn: {tasks:?}");
-            assert_eq!(
-                tasks[0].state,
-                crate::durable_state::agent_lifecycle::ExecutionState::Blocked,
-                "the refused turn blocks its task for the person: {:?}",
-                tasks[0]
-            );
             // Begun at revision 1, blocked once at 2.
-            assert_eq!(tasks[0].revision, 2, "blocked once: {:?}", tasks[0]);
-            assert!(tasks[0].reason.contains(REASON), "{:?}", tasks[0]);
+            assert_eq!(tasks[0].blocked_revision, 2, "blocked once: {:?}", tasks[0]);
+            if let RefusedTurnEnd::TaskBlocked = end {
+                assert_eq!(
+                    tasks[0].state,
+                    crate::durable_state::agent_lifecycle::ExecutionState::Blocked,
+                    "the refused turn blocks its task for the person: {:?}",
+                    tasks[0]
+                );
+                assert_eq!(tasks[0].revision, 2, "blocked once: {:?}", tasks[0]);
+                assert!(tasks[0].reason.contains(REASON), "{:?}", tasks[0]);
+            } else {
+                assert_eq!(
+                    tasks[0].state,
+                    crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+                    "the next turn supersedes the blocked attempt: {:?}",
+                    tasks[0]
+                );
+                assert_eq!(tasks[0].revision, 3, "superseded once: {:?}", tasks[0]);
+            }
         }
-        Some((workflow_run_id, node_run_id)) => {
+        RefusedTurnEnd::NodeFailed(workflow_run_id, node_run_id) => {
             let session = owned
                 .session_store
                 .get_session(session_id)
@@ -329,14 +441,16 @@ fn assert_rejection_finished(
                 Some(crate::session::WorkflowNodeRunStatus::Failed),
                 "the refused turn fails its workflow node"
             );
+            let failures = run
+                .failure_events()
+                .iter()
+                .filter(|event| event.source_node_run_id() == node_run_id)
+                .collect::<Vec<_>>();
+            assert_eq!(failures.len(), 1, "the node fails once: {failures:?}");
             assert_eq!(
-                run.failure_events()
-                    .iter()
-                    .filter(|event| event.source_node_run_id() == node_run_id)
-                    .count(),
-                1,
-                "the node fails once: {:?}",
-                run.failure_events()
+                failures[0].message(),
+                rejection().to_string(),
+                "the node fails with the refusal"
             );
         }
     }

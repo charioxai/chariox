@@ -215,6 +215,28 @@ impl KernelRuntimeOwnedState {
         Ok(self.workflow_maybe_start_next_queued_prompt(session_id))
     }
 
+    /// Ends a run's step because its worker refused the turn: the step fails with the refusal
+    /// and the workflow's queue moves on. A failed write restores the run, so a retry fails the
+    /// step again; a step whose run already ended changes nothing.
+    pub(super) fn workflow_fail_refused_prompt(
+        &self,
+        session_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+        error: &str,
+    ) -> Result<WorkflowPromptDispatches, DaemonError> {
+        if prompt.workflow_run_id().is_none() || prompt.workflow_node_run_id().is_none() {
+            return Ok(WorkflowPromptDispatches::default());
+        }
+        self.workflow_fail_prompt_transition(
+            session_id,
+            prompt,
+            None,
+            crate::session::WorkflowFailureKind::TransportFailure,
+            error,
+        )?;
+        Ok(self.workflow_maybe_start_next_queued_prompt(session_id))
+    }
+
     pub(super) fn workflow_fail_provider_prompt_without_queue_advance(
         &self,
         session_id: &str,
