@@ -506,7 +506,12 @@ export class LocalIpcClient {
     const expectedKey = this.getRelayDaemonPublicKey(lane)
     if (!expectedKey) return
     // Prepare and authenticate a replacement relay socket BEFORE retiring direct.
-    let replacement: { socket: WebSocket; relayFrames: RelayFrameReceiver }
+    let replacement: {
+      socket: WebSocket
+      relayFrames: RelayFrameReceiver
+      failed: () => boolean
+      detachStandbyError: () => void
+    }
     try {
       replacement = await this.openAuthenticatedRelayReplacement(expectedKey)
     } catch {
@@ -521,6 +526,7 @@ export class LocalIpcClient {
       && this.getWebSocket("control") === directSocket
       && directSocket.readyState === WebSocket.OPEN
       && replacement.socket.readyState === WebSocket.OPEN
+      && !replacement.failed()
       && Date.now() < drainDeadline
     ) {
       await new Promise(resolve => {
@@ -531,13 +537,20 @@ export class LocalIpcClient {
     if (
       this.getWebSocket(lane) !== directSocket
       || replacement.socket.readyState !== WebSocket.OPEN
+      || replacement.failed()
       || (lane === "control" && this.pendingRequests.hasPending("control"))
     ) {
-      replacement.socket.on("error", () => {})
       replacement.socket.terminate()
       return
     }
-    this.adoptReplacementRelaySocket(lane, directSocket, replacement.socket, replacement.relayFrames, expectedKey)
+    this.adoptReplacementRelaySocket(
+      lane,
+      directSocket,
+      replacement.socket,
+      replacement.relayFrames,
+      expectedKey,
+      replacement.detachStandbyError,
+    )
     if (lane === "event" && this.activeKernelSubscription) {
       this.scheduleReconnect()
     }
@@ -545,12 +558,22 @@ export class LocalIpcClient {
 
   private relayReplacementHandshakeTimeoutMs = 10_000
 
-  private openAuthenticatedRelayReplacement(expectedKey: string): Promise<{ socket: WebSocket; relayFrames: RelayFrameReceiver }> {
+  private openAuthenticatedRelayReplacement(expectedKey: string): Promise<{
+    socket: WebSocket
+    relayFrames: RelayFrameReceiver
+    failed: () => boolean
+    detachStandbyError: () => void
+  }> {
     return new Promise((resolve, reject) => {
       const socket = this.openKernelWebSocket()
       const relayFrames = new RelayFrameReceiver()
       let settled = false
+      let standbyFailed = false
       const swallowTeardownError = () => {}
+      const onStandbyError = () => {
+        standbyFailed = true
+        socket.terminate()
+      }
       const timer = setTimeout(() => fail("relay replacement handshake timed out"), this.relayReplacementHandshakeTimeoutMs)
       timer.unref()
       const cleanup = () => {
@@ -596,8 +619,18 @@ export class LocalIpcClient {
           }
           this.terminalLocalDirect?.setIceServers((frame as { ice_servers?: unknown }).ice_servers)
           settled = true
+          // Keep an error listener installed across the entire drain window until
+          // adoptReplacementRelaySocket installs the live control/event error handler.
+          socket.on("error", onStandbyError)
           cleanup()
-          resolve({ socket, relayFrames })
+          resolve({
+            socket,
+            relayFrames,
+            failed: () => standbyFailed,
+            detachStandbyError: () => {
+              socket.off("error", onStandbyError)
+            },
+          })
           return
         }
         fail("relay replacement refused")
@@ -615,6 +648,7 @@ export class LocalIpcClient {
     socket: WebSocket,
     relayFrames: RelayFrameReceiver,
     daemonPublicKey: string,
+    detachStandbyError?: () => void,
   ): void {
     this.setSuppressNextCloseEvent(lane, true)
     this.clearKernelHeartbeat(lane)
@@ -688,6 +722,7 @@ export class LocalIpcClient {
         if (lane === "event") this.scheduleReconnect()
       }
     })
+    detachStandbyError?.()
     previousSocket.terminate()
     this.startRelayAuthorizationRenewal()
   }

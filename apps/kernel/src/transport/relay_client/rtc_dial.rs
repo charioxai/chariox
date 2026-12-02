@@ -526,7 +526,7 @@ async fn drive_dialer(
             }
         }
 
-        if let Some(ref tc) = turn {
+        if let Some(ref mut tc) = turn {
             if last_turn_refresh.elapsed() >= tc.refresh_interval() {
                 tc.refresh(600).await;
                 last_turn_refresh = now;
@@ -569,9 +569,13 @@ async fn drive_dialer(
                 let rx_now = Instant::now();
                 for (bytes, src, dst, from_turn) in batch {
                     let packet = if from_turn {
-                        turn.as_mut()
-                            .and_then(|tc| tc.unwrap_datagram(&bytes))
-                            .map(|(peer, payload)| (payload, peer, dst))
+                        if let Some(tc) = turn.as_mut() {
+                            tc.handle_packet(&bytes)
+                                .await
+                                .map(|(peer, payload)| (payload, peer, dst))
+                        } else {
+                            None
+                        }
                     } else {
                         Some((bytes, src, dst))
                     };
@@ -626,7 +630,7 @@ async fn drive_dialer(
         }
     };
 
-    if let Some(ref tc) = turn {
+    if let Some(ref mut tc) = turn {
         tc.refresh(0).await;
     }
     if let Some(tx) = open_tx.take() {

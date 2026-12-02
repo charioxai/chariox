@@ -17,7 +17,7 @@ use chariox_relay::turn::{
     ATTR_REALM, ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME, ATTR_XOR_PEER_ADDRESS,
     MSG_ALLOCATE_ERROR, MSG_ALLOCATE_REQUEST, MSG_ALLOCATE_SUCCESS,
     MSG_CREATE_PERMISSION_ERROR, MSG_CREATE_PERMISSION_REQUEST, MSG_CREATE_PERMISSION_SUCCESS,
-    MSG_DATA_INDICATION, MSG_REFRESH_ERROR, MSG_REFRESH_REQUEST, TURN_REALM,
+    MSG_DATA_INDICATION, MSG_REFRESH_ERROR, MSG_REFRESH_REQUEST, MSG_REFRESH_SUCCESS, TURN_REALM,
 };
 use rand::RngCore;
 use tokio::net::UdpSocket;
@@ -26,6 +26,14 @@ use tokio::time::timeout;
 const PROTO_UDP: u8 = 17;
 const DEFAULT_LIFETIME_SECS: u32 = 600;
 const PERMISSION_REFRESH_SECS: u64 = 240;
+const PERMISSION_RETRY_MIN_INTERVAL: Duration = Duration::from_millis(1_500);
+const PENDING_OP_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug)]
+enum PendingTurnOp {
+    CreatePermission(IpAddr),
+    Refresh(u32),
+}
 
 pub(crate) struct TurnClient {
     socket: Arc<UdpSocket>,
@@ -39,7 +47,13 @@ pub(crate) struct TurnClient {
     nonce: String,
     key: [u8; 16],
     lifetime_secs: u32,
+    /// Only populated upon `CreatePermissionSuccess` acknowledgement.
     permitted_ips: HashMap<IpAddr, Instant>,
+    /// Rate-limits unconfirmed `CreatePermission` sends while awaiting server ack.
+    pending_perm_sent: HashMap<IpAddr, Instant>,
+    /// Tracks in-flight control transactions so `438 Stale Nonce` can rotate nonce
+    /// and retry the exact failed operation automatically.
+    pending_ops: HashMap<[u8; 12], (PendingTurnOp, Instant, u8)>,
 }
 
 impl TurnClient {
@@ -102,6 +116,7 @@ impl TurnClient {
     }
 
     /// Ensures a TURN permission exists for `peer_ip` (refreshed every 240 s).
+    /// Permissions are marked confirmed ONLY after `CreatePermissionSuccess`.
     pub(crate) async fn ensure_permission(&mut self, peer_ip: IpAddr) {
         if peer_ip.is_unspecified() || peer_ip.is_multicast() {
             return;
@@ -112,9 +127,45 @@ impl TurnClient {
                 return;
             }
         }
-        self.permitted_ips.insert(peer_ip, now);
-        let pkt = self.build_create_permission(peer_ip);
+        if let Some(sent_at) = self.pending_perm_sent.get(&peer_ip) {
+            if now.duration_since(*sent_at) < PERMISSION_RETRY_MIN_INTERVAL {
+                return;
+            }
+        }
+        self.pending_perm_sent.insert(peer_ip, now);
+        self.send_create_permission(peer_ip, 0).await;
+    }
+
+    async fn send_create_permission(&mut self, peer_ip: IpAddr, retries: u8) {
+        let now = Instant::now();
+        self.prune_pending_ops(now);
+        let (tx, pkt) = self.build_create_permission(peer_ip);
+        self.pending_ops
+            .insert(tx, (PendingTurnOp::CreatePermission(peer_ip), now, retries));
         let _ = self.socket.send_to(&pkt, self.server_addr).await;
+    }
+
+    async fn send_refresh(&mut self, lifetime_secs: u32, retries: u8) {
+        let now = Instant::now();
+        self.prune_pending_ops(now);
+        let mut tx = [0_u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut tx);
+        let mut b = StunBuilder::new(MSG_REFRESH_REQUEST, tx);
+        b.add_u32(ATTR_LIFETIME, lifetime_secs);
+        b.add_attr(ATTR_USERNAME, self.username.as_bytes());
+        b.add_attr(ATTR_REALM, self.realm.as_bytes());
+        b.add_attr(ATTR_NONCE, self.nonce.as_bytes());
+        let pkt = b.finish_signed(&self.key);
+        if lifetime_secs > 0 {
+            self.pending_ops
+                .insert(tx, (PendingTurnOp::Refresh(lifetime_secs), now, retries));
+        }
+        let _ = self.socket.send_to(&pkt, self.server_addr).await;
+    }
+
+    fn prune_pending_ops(&mut self, now: Instant) {
+        self.pending_ops
+            .retain(|_, (_, at, _)| now.duration_since(*at) < PENDING_OP_TTL);
     }
 
     /// Pre-installs TURN permissions for every candidate IP in a remote SDP and
@@ -139,7 +190,7 @@ impl TurnClient {
             return;
         }
         let mut buf = [0_u8; 1500];
-        let deadline = Instant::now() + Duration::from_millis(120);
+        let deadline = Instant::now() + Duration::from_millis(200);
         let mut acks = 0usize;
         while acks < expected {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -148,18 +199,10 @@ impl TurnClient {
             }
             match timeout(rem, self.socket.recv_from(&mut buf)).await {
                 Ok(Ok((n, src))) if src == self.server_addr => {
-                    if let Some((kind, tx, body)) = parse_stun_header(&buf[..n]) {
-                        if kind == MSG_CREATE_PERMISSION_SUCCESS {
-                            acks += 1;
-                        } else if kind == MSG_CREATE_PERMISSION_ERROR {
-                            let attrs = parse_attrs(body, &tx);
-                            if attrs.error_code == Some(438) {
-                                if let Some(nonce) = attrs.nonce {
-                                    self.nonce = nonce.to_string();
-                                }
-                            }
-                            acks += 1;
-                        }
+                    let kind = parse_stun_header(&buf[..n]).map(|(k, _, _)| k);
+                    let _ = self.handle_packet(&buf[..n]).await;
+                    if kind == Some(MSG_CREATE_PERMISSION_SUCCESS) {
+                        acks += 1;
                     }
                 }
                 _ => break,
@@ -175,9 +218,12 @@ impl TurnClient {
         let _ = self.socket.send_to(&wire, self.server_addr).await;
     }
 
-    /// Unwraps an inbound TURN packet received from `self.server_addr`.
-    /// Returns `Some((peer_addr, payload))` for relayed peer datagrams.
-    pub(crate) fn unwrap_datagram(&mut self, packet: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
+    /// Processes an inbound TURN packet received from `self.server_addr`.
+    /// - Returns `Some((peer_addr, payload))` for `DataIndication` datagrams.
+    /// - Marks permissions confirmed ONLY on `CreatePermissionSuccess`.
+    /// - On `438 Stale Nonce` for `CreatePermission` or `Refresh`, rotates the
+    ///   client nonce and immediately retries the failed request.
+    pub(crate) async fn handle_packet(&mut self, packet: &[u8]) -> Option<(SocketAddr, Vec<u8>)> {
         let (kind, tx, body) = parse_stun_header(packet)?;
         match kind {
             MSG_DATA_INDICATION => {
@@ -186,12 +232,40 @@ impl TurnClient {
                 let data = attrs.data?;
                 Some((peer, data.to_vec()))
             }
+            MSG_CREATE_PERMISSION_SUCCESS => {
+                if let Some((PendingTurnOp::CreatePermission(ip), _, _)) =
+                    self.pending_ops.remove(&tx)
+                {
+                    self.permitted_ips.insert(ip, Instant::now());
+                    self.pending_perm_sent.remove(&ip);
+                }
+                None
+            }
+            MSG_REFRESH_SUCCESS => {
+                self.pending_ops.remove(&tx);
+                None
+            }
             MSG_CREATE_PERMISSION_ERROR | MSG_REFRESH_ERROR => {
                 let attrs = parse_attrs(body, &tx);
+                let pending = self.pending_ops.remove(&tx);
                 if attrs.error_code == Some(438) {
                     if let Some(nonce) = attrs.nonce {
                         self.nonce = nonce.to_string();
+                        if let Some((op, _, retries)) = pending {
+                            if retries < 2 {
+                                match op {
+                                    PendingTurnOp::CreatePermission(ip) => {
+                                        self.send_create_permission(ip, retries + 1).await;
+                                    }
+                                    PendingTurnOp::Refresh(lifetime_secs) => {
+                                        self.send_refresh(lifetime_secs, retries + 1).await;
+                                    }
+                                }
+                            }
+                        }
                     }
+                } else if let Some((PendingTurnOp::CreatePermission(ip), _, _)) = pending {
+                    self.pending_perm_sent.remove(&ip);
                 }
                 None
             }
@@ -200,19 +274,11 @@ impl TurnClient {
     }
 
     /// Sends a TURN `Refresh` request (`lifetime_secs = 0` releases the allocation).
-    pub(crate) async fn refresh(&self, lifetime_secs: u32) {
-        let mut tx = [0_u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut tx);
-        let mut b = StunBuilder::new(MSG_REFRESH_REQUEST, tx);
-        b.add_u32(ATTR_LIFETIME, lifetime_secs);
-        b.add_attr(ATTR_USERNAME, self.username.as_bytes());
-        b.add_attr(ATTR_REALM, self.realm.as_bytes());
-        b.add_attr(ATTR_NONCE, self.nonce.as_bytes());
-        let pkt = b.finish_signed(&self.key);
-        let _ = self.socket.send_to(&pkt, self.server_addr).await;
+    pub(crate) async fn refresh(&mut self, lifetime_secs: u32) {
+        self.send_refresh(lifetime_secs, 0).await;
     }
 
-    fn build_create_permission(&self, peer_ip: IpAddr) -> Vec<u8> {
+    fn build_create_permission(&self, peer_ip: IpAddr) -> ([u8; 12], Vec<u8>) {
         let mut tx = [0_u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut tx);
         let mut b = StunBuilder::new(MSG_CREATE_PERMISSION_REQUEST, tx);
@@ -220,7 +286,7 @@ impl TurnClient {
         b.add_attr(ATTR_USERNAME, self.username.as_bytes());
         b.add_attr(ATTR_REALM, self.realm.as_bytes());
         b.add_attr(ATTR_NONCE, self.nonce.as_bytes());
-        b.finish_signed(&self.key)
+        (tx, b.finish_signed(&self.key))
     }
 }
 
@@ -302,6 +368,8 @@ async fn allocate_one(
         key,
         lifetime_secs,
         permitted_ips: HashMap::new(),
+        pending_perm_sent: HashMap::new(),
+        pending_ops: HashMap::new(),
     })
 }
 
@@ -428,4 +496,96 @@ pub(crate) fn extract_sdp_candidate_ips(sdp: &str) -> Vec<IpAddr> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chariox_relay::turn::{ATTR_ERROR_CODE, MSG_CREATE_PERMISSION_ERROR, MSG_REFRESH_ERROR};
+
+    fn build_438(kind: u16, tx: [u8; 12], new_nonce: &str) -> Vec<u8> {
+        let mut b = StunBuilder::new(kind, tx);
+        let mut err = Vec::new();
+        err.extend_from_slice(&[0, 0, 4, 38]);
+        err.extend_from_slice(b"Stale Nonce");
+        b.add_attr(ATTR_ERROR_CODE, &err);
+        b.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        b.add_attr(ATTR_NONCE, new_nonce.as_bytes());
+        b.finish()
+    }
+
+    #[tokio::test]
+    async fn turn_client_rotates_stale_nonce_retries_and_confirms_permission_only_on_success() {
+        let mock_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = mock_server.local_addr().unwrap();
+        let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = client_sock.local_addr().unwrap();
+        let key = long_term_key("u1", TURN_REALM, "c1");
+        let mut tc = TurnClient {
+            socket: client_sock,
+            local_addr,
+            server_addr,
+            relayed_addr: server_addr,
+            mapped_addr: None,
+            username: "u1".to_string(),
+            realm: TURN_REALM.to_string(),
+            nonce: "expired-nonce-1".to_string(),
+            key,
+            lifetime_secs: 600,
+            permitted_ips: HashMap::new(),
+            pending_perm_sent: HashMap::new(),
+            pending_ops: HashMap::new(),
+        };
+
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        tc.ensure_permission(peer_ip).await;
+        // Must NOT be marked permitted before CreatePermissionSuccess!
+        assert!(!tc.permitted_ips.contains_key(&peer_ip));
+
+        // 1. Mock server receives initial CreatePermission with stale nonce and answers 438.
+        let mut buf = [0_u8; 1500];
+        let (n1, _) = mock_server.recv_from(&mut buf).await.unwrap();
+        let (k1, tx1, body1) = parse_stun_header(&buf[..n1]).unwrap();
+        assert_eq!(k1, MSG_CREATE_PERMISSION_REQUEST);
+        assert_eq!(parse_attrs(body1, &tx1).nonce, Some("expired-nonce-1"));
+
+        let err_438 = build_438(MSG_CREATE_PERMISSION_ERROR, tx1, "fresh-nonce-2");
+        assert!(tc.handle_packet(&err_438).await.is_none());
+        // Still NOT marked permitted on 438, nonce rotated, and retry sent automatically!
+        assert!(!tc.permitted_ips.contains_key(&peer_ip));
+        assert_eq!(tc.nonce, "fresh-nonce-2");
+
+        // 2. Mock server receives the automatic retry signed with fresh-nonce-2 and answers Success.
+        let (n2, _) = mock_server.recv_from(&mut buf).await.unwrap();
+        let (k2, tx2, body2) = parse_stun_header(&buf[..n2]).unwrap();
+        assert_eq!(k2, MSG_CREATE_PERMISSION_REQUEST);
+        assert_eq!(parse_attrs(body2, &tx2).nonce, Some("fresh-nonce-2"));
+
+        let ok_perm = StunBuilder::new(MSG_CREATE_PERMISSION_SUCCESS, tx2).finish_signed(&key);
+        assert!(tc.handle_packet(&ok_perm).await.is_none());
+        assert!(
+            tc.permitted_ips.contains_key(&peer_ip),
+            "permission must be recorded after CreatePermissionSuccess"
+        );
+
+        // 3. Refresh with stale nonce rotates nonce and retries automatically.
+        tc.refresh(600).await;
+        let (n3, _) = mock_server.recv_from(&mut buf).await.unwrap();
+        let (k3, tx3, body3) = parse_stun_header(&buf[..n3]).unwrap();
+        assert_eq!(k3, MSG_REFRESH_REQUEST);
+        assert_eq!(parse_attrs(body3, &tx3).nonce, Some("fresh-nonce-2"));
+
+        let ref_438 = build_438(MSG_REFRESH_ERROR, tx3, "fresh-nonce-3");
+        assert!(tc.handle_packet(&ref_438).await.is_none());
+        assert_eq!(tc.nonce, "fresh-nonce-3");
+
+        let (n4, _) = mock_server.recv_from(&mut buf).await.unwrap();
+        let (k4, tx4, body4) = parse_stun_header(&buf[..n4]).unwrap();
+        assert_eq!(k4, MSG_REFRESH_REQUEST);
+        assert_eq!(parse_attrs(body4, &tx4).nonce, Some("fresh-nonce-3"));
+
+        let ok_ref = StunBuilder::new(MSG_REFRESH_SUCCESS, tx4).finish_signed(&key);
+        assert!(tc.handle_packet(&ok_ref).await.is_none());
+        assert!(tc.pending_ops.is_empty());
+    }
 }

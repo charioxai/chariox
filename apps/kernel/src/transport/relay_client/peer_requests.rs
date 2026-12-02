@@ -735,52 +735,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
         );
     }
 
-    let recheck_lease_target = if matches!(
-        &request,
-        RelayPeerRequest::DestroyLeasedAgent { .. } | RelayPeerRequest::DestroyExecutionLease { .. }
-    ) {
-        None
-    } else {
-        lease_resource(&request).map(|res| match res {
-            LeaseResource::ExecutionLease(id) => (true, id.to_string()),
-            LeaseResource::LeasedAgent(id) => (false, id.to_string()),
-        })
-    };
-    let recheck_lease_caller = lease_worker_caller.clone();
-    let recheck_router = Arc::clone(router);
-    let recheck_auth = move || {
-        let target = recheck_lease_target.clone();
-        let caller = recheck_lease_caller.clone();
-        let router = Arc::clone(&recheck_router);
-        async move {
-            if let (Some((is_exec_lease, id)), Some(caller)) = (target, caller) {
-                let auth = if is_exec_lease {
-                    router
-                        .relay_authorize_execution_lease_caller(&id, caller)
-                        .await
-                } else {
-                    router
-                        .relay_authorize_leased_agent_caller(&id, caller)
-                        .await
-                };
-                if auth.is_err() {
-                    return Err(RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(relay_error(
-                            "unauthorized",
-                            "authenticated home kernel does not own the leased resource",
-                            false,
-                        )),
-                    });
-                }
-            }
-            Ok(())
-        }
-    };
-    peer_direct
-        .dedup_run_checked(dedup_key, recheck_auth, || async {
-    let router = Arc::new(
+    let peer_router = Arc::new(
         router.with_relay_peer_authority(
             crate::runtime::relay_peer_authority::RelayPeerAuthority {
                 kernel_id: stable_peer_daemon_id(from_daemon_id).to_string(),
@@ -808,8 +763,63 @@ pub(super) async fn handle_daemon_peer_request_inner(
             },
         ),
     );
-
-    let router = match router.authorize_forwarded_peer_request(&request).await {
+    let recheck_lease_target = if matches!(
+        &request,
+        RelayPeerRequest::DestroyLeasedAgent { .. } | RelayPeerRequest::DestroyExecutionLease { .. }
+    ) {
+        None
+    } else {
+        lease_resource(&request).map(|res| match res {
+            LeaseResource::ExecutionLease(id) => (true, id.to_string()),
+            LeaseResource::LeasedAgent(id) => (false, id.to_string()),
+        })
+    };
+    let recheck_lease_caller = lease_worker_caller.clone();
+    let recheck_router = Arc::clone(router);
+    let recheck_peer_router = Arc::clone(&peer_router);
+    let recheck_request = request.clone();
+    let recheck_auth = move || {
+        let target = recheck_lease_target.clone();
+        let caller = recheck_lease_caller.clone();
+        let router = Arc::clone(&recheck_router);
+        let peer_router = Arc::clone(&recheck_peer_router);
+        let req = recheck_request.clone();
+        async move {
+            if let (Some((is_exec_lease, id)), Some(caller)) = (target, caller) {
+                let auth = if is_exec_lease {
+                    router
+                        .relay_authorize_execution_lease_caller(&id, caller)
+                        .await
+                } else {
+                    router
+                        .relay_authorize_leased_agent_caller(&id, caller)
+                        .await
+                };
+                if auth.is_err() {
+                    return Err(RelayRequestOutcome {
+                        display_event: None,
+                        encrypted_response: None,
+                        error: Some(relay_error(
+                            "unauthorized",
+                            "authenticated home kernel does not own the leased resource",
+                            false,
+                        )),
+                    });
+                }
+            }
+            if let Err(error) = peer_router.authorize_forwarded_peer_request(&req).await {
+                return Err(RelayRequestOutcome {
+                    display_event: None,
+                    encrypted_response: None,
+                    error: Some(map_relay_error(&error)),
+                });
+            }
+            Ok(())
+        }
+    };
+    peer_direct
+        .dedup_run_checked(dedup_key, recheck_auth, || async {
+    let router = match peer_router.authorize_forwarded_peer_request(&request).await {
         Ok(router) => Arc::new(router),
         Err(error) => {
             return RelayRequestOutcome {
@@ -3351,6 +3361,137 @@ mod tests {
         assert!(
             matches!(response, Err(error) if error.code == "unauthorized"),
             "unrelated peer reached forwarded home dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarded_home_credential_replay_denied_after_worker_binding_removed() {
+        let home = DaemonConfig::for_tests();
+        let worker = DaemonConfig::for_tests();
+        let mut app = crate::app::DaemonApp::bootstrap(home.clone()).unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new(
+                "replay-cred",
+                "replay-cred",
+            ))
+            .unwrap();
+        let agent_id = agent.id().to_string();
+        app.agents()
+            .bind_remote_execution(
+                &agent_id,
+                crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: worker.daemon_id.clone(),
+                    worker_machine_id: "worker-machine".into(),
+                    execution_lease_id: "lease-1".into(),
+                    leased_agent_id: "leased-agent-1".into(),
+                    active_worker_provider_run_id: Some("worker-run-1".into()),
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
+                    worker_worktree_id: None,
+                },
+            )
+            .unwrap();
+        let request = RelayPeerRequest::ResolveHomeCredentialSecret {
+            context: crate::transport::relay_peer::RemoteExtensionInvocationContext {
+                home_kernel_id: home.daemon_id.clone(),
+                home_session_id: session.id().into(),
+                home_agent_id: agent_id.clone(),
+                leased_agent_id: "leased-agent-1".into(),
+                worker_kernel_id: Some(worker.daemon_id.clone()),
+                worker_machine_id: Some("worker-machine".into()),
+                worker_provider_run_id: "worker-run-1".into(),
+            },
+            credential_id: "not-registered-cred".into(),
+            injection: crate::transport::relay_peer::RemoteCredentialSecretInjection::Pty,
+        };
+        let app_handle = Arc::new(Mutex::new(app));
+        let router = Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::clone(&app_handle),
+            4,
+        ));
+        let state = Arc::new(RwLock::new(RelayClientState::default()));
+        let identity = scoped_machine_identity(
+            &worker.daemon_id,
+            Some(crate::runtime::terminal_pairings::public_key_thumbprint(
+                &worker.relay_public_key,
+            )),
+        );
+        let plaintext = serde_json::to_vec(&request).unwrap();
+        let encrypted_request = relay_crypto::encrypt_payload_for_peer(
+            &worker.relay_private_key,
+            &home.relay_public_key,
+            &plaintext,
+        )
+        .unwrap();
+
+        // Seed the dedup cache with an encrypted HomeCredentialSecretResolved reply
+        // under the exact dedup key for this request (simulating a prior authorized run).
+        let dedup_key = super::super::peer_direct::peer_request_dedup_key(
+            stable_peer_daemon_id(&worker.daemon_id),
+            &encrypted_request,
+        );
+        let cached_secret = encrypt_peer_response(
+            &home.relay_private_key,
+            &worker.relay_public_key,
+            RelayPeerResponse::HomeCredentialSecretResolved {
+                credential_id: "not-registered-cred".into(),
+                secret_input: crate::transport::relay_peer::RemoteCredentialSecretInput::new(
+                    "synthetic-secret-value".into(),
+                ),
+            },
+        );
+        let _ = state
+            .read()
+            .await
+            .peer_direct
+            .dedup_run_checked(dedup_key, || async { Ok(()) }, || async { cached_secret })
+            .await;
+
+        // While the worker binding is active, the cache hit passes forwarded home
+        // authorization and returns the cached encrypted credential response.
+        let while_bound = handle_daemon_peer_request(
+            &router,
+            &state,
+            &worker.daemon_id,
+            Some(identity.clone()),
+            encrypted_request.clone(),
+        )
+        .await;
+        assert!(
+            while_bound.error.is_none() && while_bound.encrypted_response.is_some(),
+            "bound worker should pass forwarded home authorization on cache hit: {:?}",
+            while_bound.error
+        );
+
+        // Remove the worker's remote execution binding on the home kernel.
+        app_handle
+            .lock()
+            .await
+            .agents()
+            .clear_remote_execution(&agent_id)
+            .unwrap();
+
+        // Replaying the EXACT same encrypted_request (same dedup key!) must be DENIED,
+        // never returning the cached encrypted credential secret.
+        let replayed = handle_daemon_peer_request(
+            &router,
+            &state,
+            &worker.daemon_id,
+            Some(identity),
+            encrypted_request,
+        )
+        .await;
+        assert!(
+            replayed.encrypted_response.is_none(),
+            "cached encrypted credential must never be returned after binding removal"
+        );
+        let err = replayed
+            .error
+            .expect("replay after worker binding removal must return an error");
+        assert!(
+            err.code == "unauthorized" || err.message.contains("remote-backed"),
+            "unexpected replay refusal error: {err:?}"
         );
     }
     #[test]

@@ -657,26 +657,18 @@ async fn read_turn_socket(
     socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
     relayed_addr: SocketAddr,
-    datagrams: mpsc::Sender<(SocketAddr, SocketAddr, Vec<u8>)>,
+    turn_packets: mpsc::Sender<(SocketAddr, Vec<u8>)>,
 ) {
     let mut buf = [0_u8; MAX_DATAGRAM];
     while let Ok((len, source)) = socket.recv_from(&mut buf).await {
         if source != server_addr {
             continue;
         }
-        let packet = &buf[..len];
-        let Some((kind, tx, body)) = chariox_relay::turn::parse_stun_header(packet) else {
-            continue;
-        };
-        if kind != chariox_relay::turn::MSG_DATA_INDICATION {
-            continue;
-        }
-        let attrs = chariox_relay::turn::parse_attrs(body, &tx);
-        let (Some(peer_addr), Some(data)) = (attrs.peer_addrs.first().copied(), attrs.data) else {
-            continue;
-        };
-        if datagrams
-            .send((peer_addr, relayed_addr, data.to_vec()))
+        // Forward EVERY TURN packet (DataIndication AND Refresh / CreatePermission
+        // successes and 438 Stale Nonce errors) to drive_rtc so TurnClient rotates
+        // nonces, retries failed control requests, and confirms permissions.
+        if turn_packets
+            .send((relayed_addr, buf[..len].to_vec()))
             .await
             .is_err()
         {
@@ -743,6 +735,7 @@ async fn drive(
 ) {
     let wake = Arc::new(Notify::new());
     let (datagrams_tx, mut datagrams) = mpsc::channel::<(SocketAddr, SocketAddr, Vec<u8>)>(1024);
+    let (turn_packets_tx, mut turn_packets) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
     let mut sockets: Vec<Arc<UdpSocket>> = Vec::new();
     let mut readers: HashMap<SocketAddr, tokio::task::AbortHandle> = HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -785,7 +778,7 @@ async fn drive(
                 if let Some(abort) = peer.turn_reader.take() {
                     abort.abort();
                 }
-                if let Some(turn) = peer.turn.take() {
+                if let Some(mut turn) = peer.turn.take() {
                     tokio::spawn(async move {
                         turn.refresh(0).await;
                     });
@@ -837,7 +830,7 @@ async fn drive(
                             tc.socket(),
                             tc.server_addr(),
                             tc.relayed_addr(),
-                            datagrams_tx.clone(),
+                            turn_packets_tx.clone(),
                         ));
                         (
                             Some(handle),
@@ -866,6 +859,36 @@ async fn drive(
                 }
                 None => return,
             },
+            turn_pkt = turn_packets.recv() => {
+                let Some((relayed_addr, packet)) = turn_pkt else { return };
+                if let Some(peer) = peers.iter_mut().find(|peer| {
+                    peer.turn
+                        .as_ref()
+                        .is_some_and(|tc| tc.relayed_addr() == relayed_addr)
+                }) {
+                    let data_indication = if let Some(ref mut tc) = peer.turn {
+                        tc.handle_packet(&packet).await
+                    } else {
+                        None
+                    };
+                    if let Some((source, contents)) = data_indication {
+                        if let Ok(contents) = contents.as_slice().try_into() {
+                            let input = Input::Receive(
+                                std::time::Instant::now(),
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source,
+                                    destination: relayed_addr,
+                                    contents,
+                                },
+                            );
+                            if peer.rtc.accepts(&input) && peer.rtc.handle_input(input).is_err() {
+                                peer.rtc.disconnect();
+                            }
+                        }
+                    }
+                }
+            }
             datagram = datagrams.recv() => {
                 let Some((source, destination, contents)) = datagram else { return };
                 let Ok(contents) = contents.as_slice().try_into() else { continue };
@@ -907,7 +930,7 @@ async fn poll_peer(
     wake: &Arc<Notify>,
 ) -> Option<std::time::Instant> {
     let keepalive = keep_alive(peer);
-    if let (Some(ref tc), Some(ref mut next_refresh)) = (&peer.turn, &mut peer.turn_next_refresh) {
+    if let (Some(ref mut tc), Some(ref mut next_refresh)) = (&mut peer.turn, &mut peer.turn_next_refresh) {
         let now = std::time::Instant::now();
         if now >= *next_refresh {
             tc.refresh(600).await;

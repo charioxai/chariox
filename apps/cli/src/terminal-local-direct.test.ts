@@ -398,3 +398,111 @@ test("stalled relay replacement upgrade timeout keeps CLI and direct carrier ali
   assert.equal(client.isLocalDirectTransport(), true)
   assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-still-alive"] })
 })
+
+test("admitted replacement relay socket error during pending direct drain keeps CLI and direct carrier alive", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-drain-err-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const local = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await Promise.all([once(local, "listening"), once(relay, "listening")])
+  const address = local.address(); const relayAddress = relay.address()
+  assert(address && typeof address !== "string" && relayAddress && typeof relayAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let releaseDelayed: (() => void) | null = null
+  let directCloses = 0
+  const reply = (socket: WebSocket, frame: { request_id: string }, response: unknown) => {
+    socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, error: null,
+      encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
+  }
+  local.on("connection", (socket) => {
+    socket.on("close", () => { directCloses++ })
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "epoch", challenge: "c" }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: "grant", challenge: "c" })) }))
+      } else if (frame.kind === "client_request") {
+        const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+        const body = parsed.request ?? parsed
+        if (body.GetDaemonHealth !== undefined) {
+          releaseDelayed = () => reply(socket, frame, { DaemonHealth: { ok: true } })
+        } else {
+          reply(socket, frame, { Sessions: ["direct-healthy"] })
+        }
+      }
+    })
+  })
+  relay.on("connection", (socket) => socket.on("message", (data) => {
+    const frame = JSON.parse(String(data))
+    if (frame.kind === "client_connect") {
+      socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+    } else if (frame.kind === "client_request") {
+      const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+      const body = parsed.request ?? parsed
+      if (body.local_terminal_connect) {
+        reply(socket, frame, { LocalTerminalConnectIssued: {
+          endpoint: `ws://127.0.0.1:${address.port}/v1/browser`, grant: "grant", kernel_id: "home-1",
+          endpoint_epoch: "epoch", paired_origin: "https://cloud.example.test", expires_at_ms: Date.now() + 30_000 } })
+      } else {
+        reply(socket, frame, { Sessions: ["via-relay"] })
+      }
+    }
+  }))
+
+  const uncaught: unknown[] = []
+  const onUncaught = (err: unknown) => { uncaught.push(err) }
+  process.on("uncaughtException", onUncaught)
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, controlRequestRetryDeadlineMs: 0 })
+  t.after(async () => {
+    process.off("uncaughtException", onUncaught)
+    await client.close()
+    for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-healthy"] })
+  assert.equal(client.isLocalDirectTransport(), true)
+
+  const internals = client as unknown as {
+    controlWebsocket: WebSocket
+    openAuthenticatedRelayReplacement(expectedKey: string): Promise<{ socket: WebSocket; relayFrames: unknown; failed(): boolean; detachStandbyError(): void }>
+    voluntaryDemoteToRelay(s: WebSocket): Promise<void>
+  }
+  const origOpenReplacement = internals.openAuthenticatedRelayReplacement.bind(client)
+  let admittedReplacement: WebSocket | null = null
+  internals.openAuthenticatedRelayReplacement = async (expectedKey: string) => {
+    const res = await origOpenReplacement(expectedKey)
+    admittedReplacement = res.socket
+    return res
+  }
+
+  // Start an in-flight request on direct so voluntaryDemoteToRelay enters the drain loop.
+  const inflight = client.send({ GetDaemonHealth: null })
+  while (!releaseDelayed) await sleep(10)
+
+  const directSocket = internals.controlWebsocket
+  const demotePromise = internals.voluntaryDemoteToRelay(directSocket)
+  while (!admittedReplacement) await sleep(10)
+
+  // Emit an error on the admitted replacement relay socket DURING the drain window!
+  admittedReplacement.emit("error", new Error("replacement connection reset during drain"))
+  await demotePromise
+
+  // Direct must remain healthy and complete the pending request with zero uncaught exceptions.
+  assert.deepEqual(uncaught, [], "replacement error during drain must not emit uncaught error")
+  assert.equal(directCloses, 0, "healthy direct carrier must stay open when replacement errors during drain")
+  assert.equal(client.isLocalDirectTransport(), true)
+  releaseDelayed!()
+  assert.deepEqual(await inflight, { DaemonHealth: { ok: true } })
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-healthy"] })
+})
