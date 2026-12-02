@@ -82,7 +82,7 @@ test("the offload summary says when the account's limits lower the person's own"
     return { UserConfig: { path: "settings", config: { version: 1, agents } } }
   } })
   const read = (reading: Record<string, unknown> | "refused") => executeConfigCommand(parseShellCommand("config agents-offload"), { client: client(reading) })
-  assert.match((await read(limits(true))).message ?? "", /at most 6 at the same time; no daily cap\) The account limits them: at most 2 at the same time, 3 EUR per day\.$/)
+  assert.match((await read(limits(true))).message ?? "", /at most 6 at the same time; no daily approval threshold\) The account limits them: at most 2 at the same time, 3 EUR per day\.$/)
   assert.doesNotMatch((await read(limits(false))).message ?? "", /account limits them/)
   const refused = await read("refused")
   assert.equal(refused.ok, true)
