@@ -7963,8 +7963,8 @@ mod tests {
             .migrate_effective_defaults("owner-a", &home)
             .unwrap();
 
-        assert_eq!(first.len(), 3);
-        assert_eq!(second.len(), 3);
+        assert_eq!(first.len(), SUPPORTED_PROVIDERS.len());
+        assert_eq!(second.len(), SUPPORTED_PROVIDERS.len());
         assert!(first.iter().all(|profile| profile.profile_id != "default"));
         assert!(first
             .iter()
@@ -7980,7 +7980,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert!(first.iter().all(|profile| profile.is_default));
-        for provider in ["codex", "claude", "opencode"] {
+        for provider in SUPPORTED_PROVIDERS {
             let environment = registry
                 .resolve_environment("owner-a", provider, "default")
                 .unwrap();
