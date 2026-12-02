@@ -1062,14 +1062,14 @@ export class BrowserCdpClient {
       const { targetInfos = [] } = await connection.send("Target.getTargets");
       const pages = targetInfos.filter((target) => target?.type === "page");
       assertNotCancelled(signal);
-      if (typeof shouldClose === "function" && !(await shouldClose())) {
-        return { aborted: true };
-      }
-      assertNotCancelled(signal);
       if (pages.some((target) => target.targetId === targetId) && pages.length === 1) {
         // Headed Chromium exits with its last window. Create the replacement
         // before closing; if creation fails, leave the original page open.
         await connection.send("Target.createTarget", { url: "about:blank" });
+      }
+      assertNotCancelled(signal);
+      if (typeof shouldClose === "function" && !(await shouldClose())) {
+        return { aborted: true };
       }
       assertNotCancelled(signal);
       return await connection.send("Target.closeTarget", { targetId });

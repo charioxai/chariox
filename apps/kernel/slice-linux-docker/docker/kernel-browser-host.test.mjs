@@ -4325,5 +4325,39 @@ test('queued dropSpareTarget rechecks activation at close boundary and createTab
   const opened3 = await host.request({ op: 'open', url: 'https://example.com/three' });
   assert.notEqual(host.tabs.get(opened3.tab_id).target_id, spare3, 'unknown activation history after worker reload must retire spare');
   assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare3), false, 'unknown activation history must not close spare');
+
+  // Case 4: worker reconnect increments workerEpoch DURING an outstanding wasActivated() read returning false -> fails closed.
+  await host.warmSpareTarget();
+  const spare4 = host.spareTarget.targetId;
+  let resumeEpochCheck;
+  gateResolve = r => { resumeEpochCheck = r; };
+  const open4P = host.request({ op: 'open', url: 'https://example.com/four' });
+  await new Promise(r => setTimeout(r, 15));
+  workerEpoch++;
+  resumeEpochCheck?.();
+  const opened4 = await open4P;
+  assert.notEqual(host.tabs.get(opened4.tab_id).target_id, spare4, 'worker epoch change mid-read must fail closed and retire spare');
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare4), false);
+
+  // Case 5: navigation event arrives DURING final queued-close activation read (which returns false) -> Target.closeTarget aborts.
+  await host.warmSpareTarget();
+  const spare5 = host.spareTarget.targetId;
+  let resumeNavClose;
+  let checksSeen = 0;
+  const origWasActivated = host.tabGroups.wasActivated;
+  host.tabGroups.wasActivated = async tid => {
+    checksSeen++;
+    if (tid === spare5 && checksSeen >= 2) {
+      await new Promise(r => { resumeNavClose = r; });
+      return false;
+    }
+    return origWasActivated(tid);
+  };
+  host.dropSpareTarget();
+  await new Promise(r => setTimeout(r, 20));
+  for (const h of [...handlers]) h({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: spare5, type: 'page', url: 'https://navigated-during-close.example/' } } });
+  resumeNavClose?.();
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare5), false, 'navigation during final close activation read must abort Target.closeTarget');
   await host.reconcile();
 }, { realCdp: true }));

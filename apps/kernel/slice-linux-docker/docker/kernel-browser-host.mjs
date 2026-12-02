@@ -948,14 +948,16 @@ export class KernelBrowserHost {
     }
     return retired;
   }
-  // Fail closed whenever Chrome's tab-groups worker reloaded or activation history cannot be read,
+  // Fail closed whenever Chrome's tab-groups worker reloaded (before OR during the read) or activation history cannot be read,
   // so a person's tab is never reused or closed on unknown ownership.
   async wasSpareActivated(targetId, expectedWorkerEpoch = undefined) {
-    if (!targetId || !this.tabGroups) return false;
+    if (!targetId) return false;
+    if (!this.tabGroups) return Boolean(this.chromium?.desktop || this.chromium?.policy === "managed");
     if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
     if (typeof this.tabGroups.wasActivated === "function") {
       try {
         const result = await this.tabGroups.wasActivated(targetId);
+        if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
         return result !== false;
       } catch {
         return true;
@@ -963,7 +965,9 @@ export class KernelBrowserHost {
     }
     if (typeof this.tabGroups.active === "function") {
       try {
-        return (await this.tabGroups.active()) === targetId;
+        const active = await this.tabGroups.active();
+        if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
+        return active === targetId;
       } catch {
         return true;
       }
@@ -988,10 +992,15 @@ export class KernelBrowserHost {
     if (!entry) return;
     entry.closing = true;
     try {
-      if (entry.touched || await this.wasSpareActivated(entry.targetId, entry.workerEpoch)) return;
+      if (entry.touched) return;
+      if (await this.wasSpareActivated(entry.targetId, entry.workerEpoch) || entry.touched) return;
       if (entry.browser?.closePageTarget && entry.connection?.isOpen?.() !== false) {
         await entry.browser.closePageTarget(entry.connection, entry.targetId, {
-          shouldClose: async () => !entry.touched && !(await this.wasSpareActivated(entry.targetId, entry.workerEpoch)),
+          shouldClose: async () => {
+            if (entry.touched) return false;
+            const activated = await this.wasSpareActivated(entry.targetId, entry.workerEpoch);
+            return !activated && !entry.touched;
+          },
         }).catch(() => {});
       }
     } finally {
@@ -1025,6 +1034,8 @@ export class KernelBrowserHost {
   async warmSpareTarget(url = this.spareHomeUrl || "about:blank") {
     if (this.spareTarget || this.spareWarming || this.restoring || this.tabs.size >= TAB_LIMIT) return;
     if (!this.isBrowserLive()) return;
+    // When running headed/managed Chrome with a native tab strip, require live tabGroups activation tracking before warming a spare.
+    if ((this.chromium?.desktop || this.chromium?.policy === "managed") && !this.tabGroups) return;
     const browser = this.browser;
     this.spareWarming = true;
     let targetId = null, connection = null, warmEntry = null;
@@ -1196,21 +1207,22 @@ export class KernelBrowserHost {
       this.spareHomeUrl = targetUrl;
     }
     const candidate = this.spareTarget;
+    let checkedSpare = null;
     if (candidate) {
       const touched = await this.wasSpareActivated(candidate.targetId, candidate.workerEpoch);
       if (this.spareTarget === candidate) {
         if (touched) this.retireSpareIfTouched(candidate.targetId);
-        else this.retireSpareIfTouched();
+        else if (!this.retireSpareIfTouched() && this.spareTarget === candidate) checkedSpare = candidate;
       }
     }
     let spare = null;
-    const spareCompatible = this.spareTarget && (this.spareTarget.url === targetUrl || this.spareTarget.url === "about:blank");
-    if (spareCompatible && this.spareTarget.browser === browser && this.spareTarget.connection === connection && this.spareTarget.layoutKey === desiredKey && !this.restoring) {
-      spare = this.spareTarget;
+    const spareCompatible = checkedSpare && (checkedSpare.url === targetUrl || checkedSpare.url === "about:blank");
+    if (spareCompatible && checkedSpare.browser === browser && checkedSpare.connection === connection && checkedSpare.layoutKey === desiredKey && !this.restoring && this.spareTarget === checkedSpare) {
+      spare = checkedSpare;
       spare.off?.(); spare.off = null;
       this.spareTarget = null;
       if (browser.spareTargetId === spare.targetId) browser.spareTargetId = null;
-    } else if (this.spareTarget && (!spareCompatible || this.spareTarget.browser !== browser || this.spareTarget.connection !== connection || this.spareTarget.layoutKey !== desiredKey)) {
+    } else if (checkedSpare && this.spareTarget === checkedSpare && (!spareCompatible || checkedSpare.browser !== browser || checkedSpare.connection !== connection || checkedSpare.layoutKey !== desiredKey)) {
       this.dropSpareTarget();
     }
     const targetId = spare ? spare.targetId : (await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) })).targetId;

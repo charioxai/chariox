@@ -142,7 +142,10 @@ globalThis.charioxTabs = {
   async active() { return (await activeViewport())?.target_id ?? null; },
   async wasActivated(target) {
     const id = (await targetTabs()).get(target);
-    return id !== undefined && (activatedTabs.has(id) || (await activeViewport())?.target_id === target);
+    if (id === undefined) return true;
+    if (activatedTabs.has(id)) return true;
+    const isActive = (await activeViewport())?.target_id === target;
+    return isActive || activatedTabs.has(id);
   },
   async sync(groups) {
     const ids = await targetTabs(), grouped = new Set();
