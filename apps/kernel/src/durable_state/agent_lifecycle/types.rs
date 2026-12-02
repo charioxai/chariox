@@ -200,7 +200,7 @@ fn rename_row(
 /// `child_task_id` is `child_work_id`, `task_state` is `work_state`; other keys are unchanged.
 fn work_key(key: &str) -> Option<String> {
     let words = key.split('_').collect::<Vec<_>>();
-    words.iter().any(|word| *word == "task").then(|| {
+    words.contains(&"task").then(|| {
         words
             .iter()
             .map(|word| if *word == "task" { "work" } else { word })
