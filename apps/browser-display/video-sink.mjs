@@ -191,7 +191,7 @@ export class VideoSink {
   const committedAt=visible?performance.timeOrigin+performance.now():undefined;
   for(const job of jobs){const drawn=!this.closed&&visible&&job===latest;job.resolve({drawn,decodedAt:job.decodedAt,committedAt});if(!drawn&&!this.closed)this.onTiming('client_present_drop',job.decodedAt);}
  }
- ensureExternalSink(getDecoder){if(!this.closed&&!this.externalSink&&(this.sinkFactory||this.sinkWritable)&&typeof getDecoder==='function')this.setup(getDecoder());}
+ ensureExternalSink(getDecoder){if(!this.closed&&(!this.externalSink||!this.decoder||this.decoder.closed)&&(this.sinkFactory||this.sinkWritable)&&typeof getDecoder==='function')this.setup(getDecoder());}
  writeExternalFrame(frame){if(!this.closed&&this.externalSink&&this.decoder?.writeSink)this.decoder.writeSink(frame);else frame?.close?.();}
  async syncLast(){
   if(this.closed||!this.externalSink||this.canvasFull||this.last||!this.decoder?.lastSinkFrame)return;

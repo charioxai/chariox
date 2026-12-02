@@ -479,3 +479,70 @@ test('MP-08/MP-10 attachBrowserDisplay forwards sinkFactory and rebinds fresh wr
   globalThis.Worker=prevWorker;
  }
 });
+
+test('MP-08/MP-10 PNG recovery after closed worker rebinds sinkFactory and delivers PNG plus subsequent tiles to replacement writer',async()=>{
+ const prevWorker=globalThis.Worker,prevOffscreen=globalThis.OffscreenCanvas,prevBitmap=globalThis.createImageBitmap;
+ globalThis.Worker=class{};
+ globalThis.OffscreenCanvas=class{constructor(w,h){this.width=w;this.height=h;}getContext(){return{drawImage(){},clearRect(){}};}};
+ globalThis.createImageBitmap=async()=>({width:320,height:180,close(){}});
+ const f=pushFixture();
+ f.transport.kernelProtocolVersion=536;
+ const origRequest=f.transport.request;
+ f.transport.request=async req=>{
+  const cmd=req?.KernelBrowser?.command;
+  if(cmd?.op==='display_subscribe'){
+   return {KernelBrowser:{result:{subscription_id:'s',generation:1,tab_id:'t',source_kind:'region',binding_id:'b1',document_id:'d1',sequence:1,device_scale_factor:1,css_width:320,css_height:180,region_offset:{x:0,y:0}}}};
+  }
+  return origRequest(req);
+ };
+ const attachedSinks=[],writtenTo=[];
+ let decoderGen=0;
+ const makeFakeDecoder=shouldFail=>{
+  const gen=++decoderGen;
+  return {
+   closed:false,
+   setSink(w){attachedSinks.push([gen,w.id]);},
+   writeSink(frame){if(!this.closed)writtenTo.push([gen,frame.seq]);frame?.close?.();},
+   async decode(frame){
+    if(shouldFail&&frame.sequence===2){this.closed=true;throw Error('worker decode timeout');}
+    return {writtenAt:performance.now(),decodedAt:performance.now(),timestamp:frame.sequence};
+   },
+   close(){this.closed=true;},
+  };
+ };
+ const canvas={isConnected:true,width:320,height:180,dataset:{},ownerDocument:{hidden:false,addEventListener(){},removeEventListener(){}},getContext:()=>({drawImage(){},clearRect(){}})};
+ let stream;
+ stream=await attachBrowserDisplay(canvas,f.transport,{tab_id:'t',generation:1},{
+  idleMs:50,heartbeatMs:5000,skipDraw:true,
+  target:{kind:'region',mirror_subscription_id:'m1',document_id:'d1',sequence:1,region_id:'r1'},
+  sinkFactory:()=>({id:attachedSinks.length+1}),
+  onPresented:(frame,timing)=>{if(timing?.writtenAt===undefined)stream.presenter.videoSink.writeExternalFrame({seq:frame.sequence,close(){}});},
+ });
+ try{
+  let currentDecoder=makeFakeDecoder(true);
+  stream.presenter.workerDecoder=currentDecoder;
+  stream.presenter.getWorkerDecoder=()=>{
+   if(!currentDecoder||currentDecoder.closed)currentDecoder=makeFakeDecoder(false);
+   stream.presenter.workerDecoder=currentDecoder;
+   return currentDecoder;
+  };
+  const base={subscription_id:'s',tab_id:'t',generation:1,document_id:'d1',width:320,height:180,css_width:320,css_height:180,device_scale_factor:1};
+  f.emit({...base,sequence:1,kind:'video',codec:'avc1.420033',key:true,data:new Uint8Array([1,2,3])});
+  await stream.next();
+  // Frame 2 closes worker #1 on decode failure.
+  f.emit({...base,sequence:2,kind:'video',codec:'avc1.420033',key:false,data:new Uint8Array([4,5,6])});
+  await new Promise(r=>setTimeout(r,20));
+  // Frame 3 recovers via lossless PNG -> must rebind worker #2 via sinkFactory before onPresented writes PNG.
+  f.emit({...base,sequence:3,kind:'png',data:new Uint8Array([137,80,78,71])});
+  await stream.next();
+  // Frame 4 applies tiles onto the recovered PNG base -> must also write to replacement worker #2.
+  globalThis.createImageBitmap=async()=>({width:16,height:16,close(){}});
+  f.emit({...base,sequence:4,base_sequence:3,kind:'tiles',tiles:[{x:0,y:0,width:16,height:16,format:'png',data:new Uint8Array([137,80,78,71])}]});
+  await stream.next();
+  assert.deepEqual(attachedSinks,[[1,1],[2,2]],'PNG recovery after closed worker must create replacement decoder and bind fresh sinkFactory writable');
+  assert.deepEqual(writtenTo,[[2,3],[2,4]],'both recovered PNG and subsequent tiles must write to replacement decoder #2');
+ }finally{
+  await stream.close();
+  globalThis.Worker=prevWorker;globalThis.OffscreenCanvas=prevOffscreen;globalThis.createImageBitmap=prevBitmap;
+ }
+});
