@@ -188,6 +188,7 @@ impl KernelRuntimeState {
     }
 
     /// A restart ended the child's turn; its parent reads that as an interruption it can retry.
+    /// Outside the publication claim: the task has not ended, and its own end publishes later.
     pub(super) async fn announce_child_interrupted(
         &self,
         room: &str,

@@ -388,13 +388,20 @@ impl KernelRuntimeState {
                     })?;
             }
         }
-        // The deadline ended these tasks: their parent hears of it.
+        // The deadline ended these tasks: their parent hears of it, once, whichever path
+        // publishes the task first (its turn's end and its cancellation reach it too).
         for task_id in unfinished_tasks {
             let Some(ended) = owned.durable_state_store.agent_task(&task_id)? else {
                 continue;
             };
             let answer = owned.answer_with_running_background_note(&ended, None)?;
             owned.background_holds.release(&ended.task_id);
+            if !owned
+                .durable_state_store
+                .claim_agent_task_publication(&ended)?
+            {
+                continue;
+            }
             if let Err(error) = self
                 .announce_child_finished(&ended, None, answer.as_ref())
                 .await

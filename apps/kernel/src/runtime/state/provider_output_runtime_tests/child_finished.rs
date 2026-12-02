@@ -882,6 +882,69 @@ async fn a_deadline_that_stops_a_working_child_tells_the_parent() {
     assert_missing_answer_excerpt(&team, &events[0].payload, "cancelled");
 }
 
+/// Row 816 review: a deadline that cancels a working child tells its parent, and the child's
+/// turn end then reaches the same cancelled task. The parent's blocking call takes the end
+/// once, and the parent's inbox gets no second `child_finished` for it.
+#[tokio::test]
+async fn a_deadline_cancelled_task_its_turn_end_also_reaches_is_announced_once() {
+    let team = team_with("child-finished-deadline-once", None, false).await;
+    let call = team.runtime.wait_for_worker(&team.child);
+    let deadline_ms = crate::session::unix_epoch_ms() + 30;
+    let store = &team.runtime.owned.durable_state_store;
+    store
+        .agent_lifecycle(Operation::SetDeadline {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            deadline: Some(deadline_ms),
+        })
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    team.runtime
+        .tick_agent_deadlines(crate::session::unix_epoch_ms())
+        .await
+        .unwrap();
+    let end = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("the call takes the deadline's end")
+        .unwrap();
+    assert_eq!(end.task.task_id, team.task.task_id);
+
+    // The child's turn ends after the deadline cancelled its task.
+    let Outcome::Settled { task, correction } = store
+        .agent_lifecycle(Operation::Settle {
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: team.child_prompt.id().into(),
+            run: team.child_run.clone(),
+            has_answer: false,
+            cancelled: true,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        panic!("settled")
+    };
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+    );
+    let _ = team.runtime.owned.complete_local_prompt_without_advance(
+        &team.room,
+        &team.child,
+        Some(&team.child_run),
+    );
+    team.runtime
+        .finish_agent_task_settlement(Some((task, correction)), &team.child_prompt)
+        .await
+        .unwrap();
+    team.runtime.sweep_agent_lifecycle().await.unwrap();
+    let events = child_finished(&team);
+    assert!(
+        events.is_empty(),
+        "the call took the end; the parent's inbox gets no second one: {events:?}"
+    );
+}
+
 // TL4: a parent's limit ends the parent only; the sub-agent below it keeps working.
 #[tokio::test]
 async fn a_parents_deadline_leaves_the_working_sub_agent_running() {

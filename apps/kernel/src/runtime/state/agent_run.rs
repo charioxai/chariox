@@ -65,6 +65,8 @@ impl KernelRuntimeState {
 
     /// A worker's end that no call took to its caller: the caller hears of it as of any child's
     /// end, so a call that ended before its answer was returned loses nothing.
+    /// Outside the publication claim: the claimer already published this end and a dropped call
+    /// lost it, so this is its one delivery to the parent's inbox.
     pub(crate) fn announce_undelivered_worker(&self, end: WorkerEnd) {
         let state = self.clone();
         tokio::spawn(async move {
