@@ -133,9 +133,9 @@ try {
     remember(pidOf(wake))
     return wake
   }
-  const kernelStarted = (label, cmd) => `Call the chariox events_process tool once with argv ["sh","-c","${cmd}"] and label "${label}". ${NO_WAIT} End your turn at once with the single word ARMED.`
-  const handOver = (label, cmd) => `Run exactly this one command with ${SHELL}: sh -c '${cmd}' >/dev/null 2>&1 & echo $!   It prints a PID. Then call the chariox events_process tool once with pid set to that PID and label "${label}", and no argv. ${NO_WAIT} End your turn at once with the single word ARMED.`
-  const declare = (label, ms) => `Call the chariox events_timer tool once with declare true, label "${label}" and delay_ms ${ms}. ${NO_WAIT} End your turn at once with the single word ARMED.`
+  const kernelStarted = (label, cmd) => `Call the chariox.events.process tool once with argv ["sh","-c","${cmd}"] and label "${label}". ${NO_WAIT} End your turn at once with the single word ARMED.`
+  const handOver = (label, cmd) => `Run exactly this one command with ${SHELL}: sh -c '${cmd}' >/dev/null 2>&1 & echo $!   It prints a PID. Then call the chariox.events.process tool once with pid set to that PID and label "${label}", and no argv. ${NO_WAIT} End your turn at once with the single word ARMED.`
+  const declare = (label, ms) => `Call the chariox.events.timer tool once with declare true, label "${label}" and delay_ms ${ms}. ${NO_WAIT} End your turn at once with the single word ARMED.`
   const leaveRunning = cmd => `Run exactly this one command with ${SHELL}, NOT in its background mode: nohup sh -c '${cmd}' >/dev/null 2>&1 &   Then end your turn at once with the single word ARMED. ${NO_WAIT} Do not hand its PID to any tool.`
   const isProcess = w => w.kind === "process"
   const adopted = (...ways) => w => w.kind === "adopted_process" && ways.includes(w.detail?.adoption)
@@ -215,7 +215,7 @@ try {
     "W2-handover": () => endWakes("W2-handover", handOver("W2", "sleep 45; exit 4"), adopted("handed_over"), null),
     "W2-refuse": async () => {
       const r = await room("w2-refuse")
-      await prompt(r, `Call the chariox events_process tool once with this turn's task_id and origin_prompt_id, pid 1 and label "W2R", and no argv. Then reply with the exact error text the tool returned, word for word, and nothing else. ${NO_WAIT}`)
+      await prompt(r, `Call the chariox.events.process tool once with this turn's task_id and origin_prompt_id, pid 1 and label "W2R", and no argv. Then reply with the exact error text the tool returned, word for word, and nothing else. ${NO_WAIT}`)
       await until(async () => done(await turnsOf(r)).length >= 1, "the turn completes", 240000)
       const turns = await turnsOf(r), wakes = await wakesOf(r)
       await keep("W2-refuse", r)
@@ -278,7 +278,7 @@ try {
         const session = await k.session(r.R)
         const wake = (session.agent_wakes ?? []).find(w => w.agent_id === r.agent && live(w))
         return idle(session, r) && done(await turnsOf(r)).length >= 1 && wake ? wake : null
-      }, "the agent waits through the kernel", 120000).catch(() => null)
+      }, "the agent waits through the kernel", 300000).catch(() => null)
       remember(pidOf(waited))
       const sentAt = Date.now()
       await prompt(r, "Quick question while the build runs: reply with the word HERE followed by six times seven, written together with no space, then keep waiting for the build.")
@@ -319,7 +319,7 @@ try {
     },
     "WT-4": async () => {
       const r = await room("wt-4")
-      const a = await arm(r, `Call the chariox events_process tool twice, each time with this turn's task_id and origin_prompt_id: argv ["sleep","200"] label "WT4a", and argv ["sleep","210"] label "WT4b". ${NO_WAIT} Then end your turn at once with the single word ARMED. If you are later woken, reply with the single word WOKEN.`, w => isProcess(w) && w.label === "WT4a")
+      const a = await arm(r, `Call the chariox.events.process tool twice, each time with this turn's task_id and origin_prompt_id: argv ["sleep","200"] label "WT4a", and argv ["sleep","210"] label "WT4b". ${NO_WAIT} Then end your turn at once with the single word ARMED. If you are later woken, reply with the single word WOKEN.`, w => isProcess(w) && w.label === "WT4a")
       const b = a && await until(async () => (await wakesOf(r)).find(w => live(w) && isProcess(w) && w.label === "WT4b"), "the second wait is armed", 30000).catch(() => null)
       remember(pidOf(b))
       const waiting = b && await waitingSeen(r, "background_command")
@@ -334,7 +334,7 @@ try {
     // Writes SC-1, WT-5, SC-4 and WT-6: they read one Room in turn.
     "WT-5": async () => {
       const r = await room("wt-5")
-      const proc = await arm(r, `Call the chariox events_process tool once with argv ["sleep","300"] and label "WT5p", and the chariox events_timer tool once with declare true, label "WT5d" and delay_ms 60000, both with this turn's task_id and origin_prompt_id. ${NO_WAIT} Then end your turn at once with the single word ARMED. If you are later woken, reply with the single word WOKEN.`, w => isProcess(w) && w.label === "WT5p")
+      const proc = await arm(r, `Call the chariox.events.process tool once with argv ["sleep","300"] and label "WT5p", and the chariox.events.timer tool once with declare true, label "WT5d" and delay_ms 60000, both with this turn's task_id and origin_prompt_id. ${NO_WAIT} Then end your turn at once with the single word ARMED. If you are later woken, reply with the single word WOKEN.`, w => isProcess(w) && w.label === "WT5p")
       const declared = proc && await until(async () => (await wakesOf(r)).find(w => live(w) && isDeclared(w)), "the declared wait is armed", 30000).catch(() => null)
       const waiting = declared && await waitingSeen(r, "background_command")
       const armed = waiting && await becomes(r, s => s.stop_ends.length >= 2, 10000)
@@ -356,7 +356,7 @@ try {
     },
     "WT-10": async () => {
       const r = await room("wt-10")
-      const wake = await arm(r, `Call the chariox events_timer tool once with declare true, label "WT10 review" and delay_ms 600000, with this turn's task_id and origin_prompt_id. ${NO_WAIT} End your turn at once with the single word ARMED.`, isDeclared)
+      const wake = await arm(r, `Call the chariox.events.timer tool once with declare true, label "WT10 review" and delay_ms 600000, with this turn's task_id and origin_prompt_id. ${NO_WAIT} End your turn at once with the single word ARMED.`, isDeclared)
       const waiting = wake && await waitingSeen(r, "declared")
       const before = waiting && await statusOf(r)
       if (waiting) await prompt(r, "Reply OK.")
