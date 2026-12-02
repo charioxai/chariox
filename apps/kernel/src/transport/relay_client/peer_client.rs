@@ -289,7 +289,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             &encrypted_request,
         );
     let relay_fallback = if sent_direct {
-        Some((target.clone(), encrypted_request.clone()))
+        Some((target.clone(), encrypted_request.clone(), Instant::now()))
     } else {
         None
     };
@@ -369,7 +369,15 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
                 .as_ref()
                 .is_some_and(|e| e.code == "peer_direct_disconnected");
             if is_direct_disconnect {
-                if let Some((fb_target, fb_encrypted)) = fallback.take() {
+                if let Some((fb_target, fb_encrypted, sent_at)) = fallback.take() {
+                    if sent_at.elapsed() >= super::peer_direct::PEER_DIRECT_REPLAY_WINDOW {
+                        return Err(DaemonError::RelayTransport {
+                            operation: "read relay peer response",
+                            code: "peer_direct_ambiguous_disconnect".into(),
+                            message: "direct peer link dropped past replay retention window; reconcile before retrying".into(),
+                            retryable: false,
+                        });
+                    }
                     let live_tx = {
                         let mut guard = state.write().await;
                         if let Some(tx) = guard.outgoing_tx.clone() {

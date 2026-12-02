@@ -94,9 +94,22 @@ pub(crate) struct LocalBrowserDirect {
         )>,
     >,
     rtc: rtc::RtcEndpoint,
+    ice_servers: std::sync::Mutex<Vec<chariox_relay::protocol::RelayIceServer>>,
 }
 
 impl LocalBrowserDirect {
+    pub(super) fn set_ice_servers(&self, servers: Vec<chariox_relay::protocol::RelayIceServer>) {
+        if let Ok(mut guard) = self.ice_servers.lock() {
+            *guard = servers;
+        }
+    }
+
+    pub(super) fn ice_servers(&self) -> Vec<chariox_relay::protocol::RelayIceServer> {
+        self.ice_servers
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
     pub(super) fn warm_direct_endpoint(self: &Arc<Self>, relay_url: String) {
         let direct = Arc::clone(self);
         tokio::spawn(async move {
@@ -164,6 +177,7 @@ impl LocalBrowserDirect {
             #[cfg(test)]
             frame_pause: tokio::sync::Mutex::new(None),
             rtc,
+            ice_servers: std::sync::Mutex::new(Vec::new()),
         });
         // A logout, re-pairing or key change cuts the queue before its own call returns; the poll below only backstops.
         let weak = Arc::downgrade(&direct);

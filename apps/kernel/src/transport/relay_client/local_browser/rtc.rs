@@ -32,6 +32,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, Notify};
 
 use super::super::daemon_requests::request_limits::MAX_MESSAGE_BYTES;
+use super::super::turn_client::TurnClient;
 use super::*;
 
 pub(super) const UDP_PORT_ENV: &str = "CHARIOX_KERNEL_DIRECT_UDP_PORT";
@@ -125,6 +126,7 @@ struct NewPeer {
     rtc: Rtc,
     grant: String,
     direct: std::sync::Weak<LocalBrowserDirect>,
+    turn: Option<TurnClient>,
 }
 
 impl RtcEndpoint {
@@ -161,17 +163,37 @@ impl RtcEndpoint {
         if offer.len() > MAX_OFFER_BYTES {
             return Err(invalid_offer("WebRTC offer is too large"));
         }
-        let offer = SdpOffer::from_sdp_string(offer)
+        let offer_str = offer;
+        let offer = SdpOffer::from_sdp_string(offer_str)
             .map_err(|_| invalid_offer("WebRTC offer is not valid SDP"))?;
         let bound = self.bind(&direct).await?;
         self.port_mapper.ensure_mapped(bound.addresses.clone());
-        let relay_url = direct
+        let (relay_url, ice_servers) = direct
             .upgrade()
-            .and_then(|direct| direct.router.relay_config_snapshot().relay_url);
-        let reflexive = match relay_url {
-            Some(relay_url) => self.known_reflexive(&bound, relay_url).await,
-            None => Vec::new(),
+            .map(|d| (d.router.relay_config_snapshot().relay_url, d.ice_servers()))
+            .unwrap_or((None, Vec::new()));
+        let reflexive_fut = async {
+            match relay_url.clone() {
+                Some(url) => self.known_reflexive(&bound, url).await,
+                None => Vec::new(),
+            }
         };
+        let turn_fut = async {
+            if ice_servers.is_empty() {
+                None
+            } else {
+                TurnClient::allocate(
+                    &ice_servers,
+                    relay_url.as_deref(),
+                    Duration::from_millis(300),
+                )
+                .await
+            }
+        };
+        let (reflexive, mut turn) = tokio::join!(reflexive_fut, turn_fut);
+        if let Some(ref mut tc) = turn {
+            tc.prime_permissions_from_sdp(offer_str).await;
+        }
         let mut rtc = RtcConfig::new()
             .set_crypto_provider(crypto_provider())
             .build(std::time::Instant::now());
@@ -191,6 +213,11 @@ impl RtcEndpoint {
                 rtc.add_local_candidate(candidate);
             }
         }
+        if let Some(ref tc) = turn {
+            if let Ok(candidate) = Candidate::relayed(tc.relayed_addr(), tc.local_addr(), "udp") {
+                rtc.add_local_candidate(candidate);
+            }
+        }
         let answer = rtc
             .sdp_api()
             .accept_offer(offer)
@@ -201,6 +228,7 @@ impl RtcEndpoint {
                 rtc,
                 grant: grant.to_owned(),
                 direct,
+                turn,
             })))
             .map_err(|_| unavailable("direct WebRTC endpoint is shutting down"))?;
         Ok((answer.to_sdp_string(), bound.epoch))
@@ -620,6 +648,41 @@ struct Peer {
     created: Instant,
     channel: Option<OpenChannel>,
     same_computer: Arc<std::sync::atomic::AtomicBool>,
+    turn: Option<TurnClient>,
+    turn_reader: Option<tokio::task::AbortHandle>,
+    turn_next_refresh: Option<std::time::Instant>,
+}
+
+async fn read_turn_socket(
+    socket: Arc<UdpSocket>,
+    server_addr: SocketAddr,
+    relayed_addr: SocketAddr,
+    datagrams: mpsc::Sender<(SocketAddr, SocketAddr, Vec<u8>)>,
+) {
+    let mut buf = [0_u8; MAX_DATAGRAM];
+    while let Ok((len, source)) = socket.recv_from(&mut buf).await {
+        if source != server_addr {
+            continue;
+        }
+        let packet = &buf[..len];
+        let Some((kind, tx, body)) = chariox_relay::turn::parse_stun_header(packet) else {
+            continue;
+        };
+        if kind != chariox_relay::turn::MSG_DATA_INDICATION {
+            continue;
+        }
+        let attrs = chariox_relay::turn::parse_attrs(body, &tx);
+        let (Some(peer_addr), Some(data)) = (attrs.peer_addrs.first().copied(), attrs.data) else {
+            continue;
+        };
+        if datagrams
+            .send((peer_addr, relayed_addr, data.to_vec()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
 }
 
 struct OpenChannel {
@@ -719,6 +782,14 @@ async fn drive(
                 });
             if !alive {
                 peer.rtc.disconnect();
+                if let Some(abort) = peer.turn_reader.take() {
+                    abort.abort();
+                }
+                if let Some(turn) = peer.turn.take() {
+                    tokio::spawn(async move {
+                        turn.refresh(0).await;
+                    });
+                }
                 forget_grant(peer);
             }
             alive
@@ -760,14 +831,33 @@ async fn drive(
                     while tasks.try_join_next().is_some() {}
                     sockets = current;
                 }
-                Some(Command::Peer(peer)) if draining.is_none() && peers.len() < MAX_PEERS => peers.push(Peer {
-                    rtc: peer.rtc,
-                    grant: peer.grant,
-                    direct: peer.direct,
-                    created: Instant::now(),
-                    channel: None,
-                    same_computer: Arc::default(),
-                }),
+                Some(Command::Peer(peer)) if draining.is_none() && peers.len() < MAX_PEERS => {
+                    let (turn_reader, turn_next_refresh) = if let Some(ref tc) = peer.turn {
+                        let handle = tasks.spawn(read_turn_socket(
+                            tc.socket(),
+                            tc.server_addr(),
+                            tc.relayed_addr(),
+                            datagrams_tx.clone(),
+                        ));
+                        (
+                            Some(handle),
+                            Some(std::time::Instant::now() + tc.refresh_interval()),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    peers.push(Peer {
+                        rtc: peer.rtc,
+                        grant: peer.grant,
+                        direct: peer.direct,
+                        created: Instant::now(),
+                        channel: None,
+                        same_computer: Arc::default(),
+                        turn: peer.turn,
+                        turn_reader,
+                        turn_next_refresh,
+                    });
+                }
                 Some(Command::Peer(mut peer)) => {
                     peer.rtc.disconnect();
                     if let Some(direct) = peer.direct.upgrade() {
@@ -817,6 +907,13 @@ async fn poll_peer(
     wake: &Arc<Notify>,
 ) -> Option<std::time::Instant> {
     let keepalive = keep_alive(peer);
+    if let (Some(ref tc), Some(ref mut next_refresh)) = (&peer.turn, &mut peer.turn_next_refresh) {
+        let now = std::time::Instant::now();
+        if now >= *next_refresh {
+            tc.refresh(600).await;
+            *next_refresh = now + tc.refresh_interval();
+        }
+    }
     flush_outgoing(peer);
     loop {
         let output = match peer.rtc.poll_output() {
@@ -828,9 +925,20 @@ async fn poll_peer(
         };
         match output {
             Output::Timeout(deadline) => {
-                return Some(keepalive.map_or(deadline, |keepalive| keepalive.min(deadline)))
+                let mut earliest = keepalive.map_or(deadline, |keepalive| keepalive.min(deadline));
+                if let Some(turn_refresh) = peer.turn_next_refresh {
+                    earliest = earliest.min(turn_refresh);
+                }
+                return Some(earliest);
             }
             Output::Transmit(transmit) => {
+                if let Some(ref mut tc) = peer.turn {
+                    if transmit.source == tc.relayed_addr() || transmit.source == tc.local_addr() {
+                        tc.send_to_peer(transmit.destination, &transmit.contents)
+                            .await;
+                        continue;
+                    }
+                }
                 if let Some(socket) = sockets
                     .iter()
                     .find(|socket| socket.local_addr().ok() == Some(transmit.source))

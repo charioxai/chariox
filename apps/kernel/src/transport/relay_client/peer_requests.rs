@@ -207,15 +207,28 @@ pub(super) async fn handle_daemon_peer_request_inner(
         stable_peer_daemon_id(from_daemon_id),
         &encrypted_request,
     );
-    peer_direct
-        .dedup_run(dedup_key, || async {
     if let RelayPeerRequest::RequestProviderAccountCopy { request } = request {
-        let result = match require_bound_managed_context_sender(
+        let identity = match require_bound_managed_context_sender(
             caller_identity.as_ref(),
             &encrypted_request,
         ) {
-            Ok(identity) => {
-                router
+            Ok(identity) => identity,
+            Err(_) => {
+                return encrypt_peer_response(
+                    &daemon_private_key,
+                    &requester_public_key,
+                    RelayPeerResponse::ProviderAccountCopyFailed {
+                        code: map_relay_error(&crate::provider_account_copy::failure(
+                            "provider_account_copy_unauthorized",
+                        ))
+                        .code,
+                    },
+                );
+            }
+        };
+        return peer_direct
+            .dedup_run_checked(dedup_key, || async { Ok(()) }, || async {
+                let result = router
                     .runtime_state()
                     .send_requested_provider_account_copy(
                         stable_peer_daemon_id(from_daemon_id),
@@ -223,32 +236,44 @@ pub(super) async fn handle_daemon_peer_request_inner(
                         identity,
                         request,
                     )
-                    .await
-            }
-            Err(_) => Err(crate::provider_account_copy::failure(
-                "provider_account_copy_unauthorized",
-            )),
-        };
-        let response = match result {
-            Ok(crate::provider_account_copy::ProviderAccountCopyOutcome::Installed(receipt)) => {
-                RelayPeerResponse::ProviderAccountCopyInstalled { receipt }
-            }
-            Ok(crate::provider_account_copy::ProviderAccountCopyOutcome::Waiting(wait)) => {
-                RelayPeerResponse::ProviderAccountCopyWaiting { wait }
-            }
-            Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
-                code: map_relay_error(&error).code,
-            },
-        };
-        return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
+                    .await;
+                let response = match result {
+                    Ok(crate::provider_account_copy::ProviderAccountCopyOutcome::Installed(
+                        receipt,
+                    )) => RelayPeerResponse::ProviderAccountCopyInstalled { receipt },
+                    Ok(crate::provider_account_copy::ProviderAccountCopyOutcome::Waiting(wait)) => {
+                        RelayPeerResponse::ProviderAccountCopyWaiting { wait }
+                    }
+                    Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
+                        code: map_relay_error(&error).code,
+                    },
+                };
+                encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+            })
+            .await;
     }
     if let RelayPeerRequest::ReadProviderAccountCopyReceipt { binding } = request {
-        let result = match require_bound_managed_context_sender(
+        let identity = match require_bound_managed_context_sender(
             caller_identity.as_ref(),
             &encrypted_request,
         ) {
-            Ok(identity) => {
-                router
+            Ok(identity) => identity,
+            Err(_) => {
+                return encrypt_peer_response(
+                    &daemon_private_key,
+                    &requester_public_key,
+                    RelayPeerResponse::ProviderAccountCopyFailed {
+                        code: map_relay_error(&crate::provider_account_copy::failure(
+                            "provider_account_copy_unauthorized",
+                        ))
+                        .code,
+                    },
+                );
+            }
+        };
+        return peer_direct
+            .dedup_run_checked(dedup_key, || async { Ok(()) }, || async {
+                let result = router
                     .runtime_state()
                     .read_provider_account_copy_receipt(
                         stable_peer_daemon_id(from_daemon_id),
@@ -256,19 +281,16 @@ pub(super) async fn handle_daemon_peer_request_inner(
                         identity,
                         binding,
                     )
-                    .await
-            }
-            Err(_) => Err(crate::provider_account_copy::failure(
-                "provider_account_copy_unauthorized",
-            )),
-        };
-        let response = match result {
-            Ok(response) => response,
-            Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
-                code: map_relay_error(&error).code,
-            },
-        };
-        return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
+                    .await;
+                let response = match result {
+                    Ok(response) => response,
+                    Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
+                        code: map_relay_error(&error).code,
+                    },
+                };
+                encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+            })
+            .await;
     }
     if let RelayPeerRequest::InstallProviderAccountCopy {
         binding,
@@ -276,12 +298,27 @@ pub(super) async fn handle_daemon_peer_request_inner(
         resume_after_unlock,
     } = request
     {
-        let result = match require_bound_managed_context_sender(
+        let identity = match require_bound_managed_context_sender(
             caller_identity.as_ref(),
             &encrypted_request,
         ) {
-            Ok(identity) => {
-                router
+            Ok(identity) => identity,
+            Err(_) => {
+                return encrypt_peer_response(
+                    &daemon_private_key,
+                    &requester_public_key,
+                    RelayPeerResponse::ProviderAccountCopyFailed {
+                        code: map_relay_error(&crate::provider_account_copy::failure(
+                            "provider_account_copy_unauthorized",
+                        ))
+                        .code,
+                    },
+                );
+            }
+        };
+        return peer_direct
+            .dedup_run_checked(dedup_key, || async { Ok(()) }, || async {
+                let result = router
                     .runtime_state()
                     .install_provider_account_copy(
                         stable_peer_daemon_id(from_daemon_id),
@@ -291,19 +328,16 @@ pub(super) async fn handle_daemon_peer_request_inner(
                         credential,
                         resume_after_unlock,
                     )
-                    .await
-            }
-            Err(_) => Err(crate::provider_account_copy::failure(
-                "provider_account_copy_unauthorized",
-            )),
-        };
-        let response = match result {
-            Ok(response) => response,
-            Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
-                code: map_relay_error(&error).code,
-            },
-        };
-        return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
+                    .await;
+                let response = match result {
+                    Ok(response) => response,
+                    Err(error) => RelayPeerResponse::ProviderAccountCopyFailed {
+                        code: map_relay_error(&error).code,
+                    },
+                };
+                encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+            })
+            .await;
     }
     let disposable_home_caller =
         if router.kernel_runtime_role() == crate::config::KernelRuntimeRole::RemoteLeaseWorker {
@@ -570,6 +604,34 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 )),
             };
         };
+        let is_project_env = project_environment_request(&request);
+        let is_machine_file = machine_file_request(&request);
+        let recheck_owner = || {
+            let ok = if is_project_env {
+                router.environment_peer_user_id(identity).is_some()
+            } else if is_machine_file {
+                router
+                    .machine_file_peer_user_id(identity, sender, &requester_public_key)
+                    .is_some()
+            } else {
+                router.same_owner_peer_user_id(identity).is_some()
+            };
+            async move {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(RelayRequestOutcome {
+                        display_event: None,
+                        encrypted_response: None,
+                        error: Some(relay_error(
+                            "unauthorized",
+                            "this request requires the same authenticated owner and realm",
+                            false,
+                        )),
+                    })
+                }
+            }
+        };
         if peer_agent_request(&request) {
             // The stamp names the acting agent's kernel; only the authenticated link may fill it.
             if !peer_agent_stamp_matches(&request, from_daemon_id) {
@@ -587,58 +649,70 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 stable_peer_daemon_id(from_daemon_id),
                 requester_public_key.clone(),
             );
-            let response = match router
-                .relay_peer_agent(stable_peer_daemon_id(from_daemon_id), &owner, request)
-                .await
-            {
-                Ok(response) => response,
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
-                    }
-                }
-            };
-            return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
+            return peer_direct
+                .dedup_run_checked(dedup_key, recheck_owner, || async {
+                    let response = match router
+                        .relay_peer_agent(stable_peer_daemon_id(from_daemon_id), &owner, request)
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            }
+                        }
+                    };
+                    encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+                })
+                .await;
         }
         state.write().await.remember_peer_public_key(
             stable_peer_daemon_id(from_daemon_id),
             requester_public_key.clone(),
         );
-        if machine_file_request(&request) {
-            let response = match router.relay_machine_files(sender, request).await {
-                Ok(response) => response,
-                Err(error) => {
-                    return RelayRequestOutcome {
-                        display_event: None,
-                        encrypted_response: None,
-                        error: Some(map_relay_error(&error)),
+        return peer_direct
+            .dedup_run_checked(dedup_key, recheck_owner, || async {
+                if is_machine_file {
+                    let response = match router.relay_machine_files(sender, request).await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            return RelayRequestOutcome {
+                                display_event: None,
+                                encrypted_response: None,
+                                error: Some(map_relay_error(&error)),
+                            }
+                        }
+                    };
+                    return encrypt_peer_response(
+                        &daemon_private_key,
+                        &requester_public_key,
+                        response,
+                    );
+                }
+                let outcome = if is_project_env {
+                    router.relay_project_environment(&owner, request)
+                } else {
+                    router.relay_workflow_notification(
+                        stable_peer_daemon_id(from_daemon_id),
+                        &owner,
+                        request,
+                    )
+                };
+                let response = match outcome {
+                    Ok(response) => response,
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        }
                     }
-                }
-            };
-            return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
-        }
-        let outcome = if project_environment_request(&request) {
-            router.relay_project_environment(&owner, request)
-        } else {
-            router.relay_workflow_notification(
-                stable_peer_daemon_id(from_daemon_id),
-                &owner,
-                request,
-            )
-        };
-        let response = match outcome {
-            Ok(response) => response,
-            Err(error) => {
-                return RelayRequestOutcome {
-                    display_event: None,
-                    encrypted_response: None,
-                    error: Some(map_relay_error(&error)),
-                }
-            }
-        };
-        return encrypt_peer_response(&daemon_private_key, &requester_public_key, response);
+                };
+                encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+            })
+            .await;
     }
     #[cfg(test)]
     let test_peer_request_release = {
@@ -661,6 +735,51 @@ pub(super) async fn handle_daemon_peer_request_inner(
         );
     }
 
+    let recheck_lease_target = if matches!(
+        &request,
+        RelayPeerRequest::DestroyLeasedAgent { .. } | RelayPeerRequest::DestroyExecutionLease { .. }
+    ) {
+        None
+    } else {
+        lease_resource(&request).map(|res| match res {
+            LeaseResource::ExecutionLease(id) => (true, id.to_string()),
+            LeaseResource::LeasedAgent(id) => (false, id.to_string()),
+        })
+    };
+    let recheck_lease_caller = lease_worker_caller.clone();
+    let recheck_router = Arc::clone(router);
+    let recheck_auth = move || {
+        let target = recheck_lease_target.clone();
+        let caller = recheck_lease_caller.clone();
+        let router = Arc::clone(&recheck_router);
+        async move {
+            if let (Some((is_exec_lease, id)), Some(caller)) = (target, caller) {
+                let auth = if is_exec_lease {
+                    router
+                        .relay_authorize_execution_lease_caller(&id, caller)
+                        .await
+                } else {
+                    router
+                        .relay_authorize_leased_agent_caller(&id, caller)
+                        .await
+                };
+                if auth.is_err() {
+                    return Err(RelayRequestOutcome {
+                        display_event: None,
+                        encrypted_response: None,
+                        error: Some(relay_error(
+                            "unauthorized",
+                            "authenticated home kernel does not own the leased resource",
+                            false,
+                        )),
+                    });
+                }
+            }
+            Ok(())
+        }
+    };
+    peer_direct
+        .dedup_run_checked(dedup_key, recheck_auth, || async {
     let router = Arc::new(
         router.with_relay_peer_authority(
             crate::runtime::relay_peer_authority::RelayPeerAuthority {

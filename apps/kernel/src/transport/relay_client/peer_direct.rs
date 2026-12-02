@@ -134,8 +134,9 @@ struct PeerDirectLink {
     in_flight_requests: Arc<Mutex<Vec<String>>>,
 }
 
-const PEER_DEDUP_TTL: Duration = Duration::from_secs(60);
-const PEER_DEDUP_MAX_ENTRIES: usize = 512;
+pub(super) const PEER_DEDUP_TTL: Duration = Duration::from_secs(300);
+pub(super) const PEER_DIRECT_REPLAY_WINDOW: Duration = Duration::from_secs(240);
+const PEER_DEDUP_MAX_ENTRIES: usize = 2048;
 
 enum PeerDedupEntry {
     InFlight(watch::Receiver<Option<RelayRequestOutcome>>),
@@ -195,18 +196,53 @@ impl Drop for DedupInFlightGuard<'_> {
 }
 
 impl PeerDirectManager {
-    /// Executes an authenticated peer request at most once per unique encrypted
-    /// request key so a mid-flight direct->relay fallback can safely replay the
-    /// exact same encrypted request without double-executing mutations.
-    pub(super) async fn dedup_run<F, Fut>(&self, key: String, f: F) -> RelayRequestOutcome
+    /// Executes an authorized peer operation at most once per unique encrypted
+    /// request key so mid-flight direct->relay fallback replays never double-execute
+    /// mutations.
+    ///
+    /// - `check_auth` runs BEFORE every lookup AND again before returning a
+    ///   coalesced in-flight result so revoked/expired resource access never
+    ///   receives a cached or coalesced response.
+    /// - Unexpired replay records are never evicted before `PEER_DEDUP_TTL`;
+    ///   if capacity is exhausted, retryable backpressure is returned before
+    ///   executing the operation so no mutation runs without a reserved record.
+    pub(super) async fn dedup_run_checked<A, AFut, F, Fut>(
+        &self,
+        key: String,
+        check_auth: A,
+        f: F,
+    ) -> RelayRequestOutcome
     where
+        A: Fn() -> AFut,
+        AFut: std::future::Future<Output = Result<(), RelayRequestOutcome>>,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = RelayRequestOutcome>,
+    {
+        self.dedup_run_checked_with_limit(key, PEER_DEDUP_MAX_ENTRIES, check_auth, f)
+            .await
+    }
+
+    async fn dedup_run_checked_with_limit<A, AFut, F, Fut>(
+        &self,
+        key: String,
+        max_entries: usize,
+        check_auth: A,
+        f: F,
+    ) -> RelayRequestOutcome
+    where
+        A: Fn() -> AFut,
+        AFut: std::future::Future<Output = Result<(), RelayRequestOutcome>>,
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = RelayRequestOutcome>,
     {
         loop {
+            if let Err(denied) = check_auth().await {
+                return denied;
+            }
             enum Action {
                 Cached(RelayRequestOutcome),
                 Wait(watch::Receiver<Option<RelayRequestOutcome>>),
+                Backpressure,
                 Run(watch::Sender<Option<RelayRequestOutcome>>),
             }
             let action = {
@@ -222,40 +258,47 @@ impl PeerDirectManager {
                     }
                     Some(PeerDedupEntry::InFlight(rx)) => Action::Wait(rx.clone()),
                     None => {
-                        if guard.request_dedup.len() >= PEER_DEDUP_MAX_ENTRIES {
-                            if let Some(oldest_key) = guard
+                        if guard.request_dedup.len() >= max_entries {
+                            Action::Backpressure
+                        } else {
+                            let (tx, rx) = watch::channel(None);
+                            guard
                                 .request_dedup
-                                .iter()
-                                .filter_map(|(k, v)| match v {
-                                    PeerDedupEntry::Completed { expires_at, .. } => {
-                                        Some((k.clone(), *expires_at))
-                                    }
-                                    PeerDedupEntry::InFlight(_) => None,
-                                })
-                                .min_by_key(|(_, exp)| *exp)
-                                .map(|(k, _)| k)
-                            {
-                                guard.request_dedup.remove(&oldest_key);
-                            }
+                                .insert(key.clone(), PeerDedupEntry::InFlight(rx));
+                            Action::Run(tx)
                         }
-                        let (tx, rx) = watch::channel(None);
-                        guard
-                            .request_dedup
-                            .insert(key.clone(), PeerDedupEntry::InFlight(rx));
-                        Action::Run(tx)
                     }
                 }
             };
             match action {
                 Action::Cached(outcome) => return outcome,
+                Action::Backpressure => {
+                    return RelayRequestOutcome {
+                        display_event: None,
+                        encrypted_response: None,
+                        error: Some(relay_error(
+                            "peer_dedup_capacity_exhausted",
+                            "peer replay window is at capacity; retry shortly",
+                            true,
+                        )),
+                    };
+                }
                 Action::Wait(mut rx) => {
-                    if let Some(outcome) = rx.borrow().clone() {
-                        return outcome;
-                    }
-                    if rx.changed().await.is_ok() {
-                        if let Some(outcome) = rx.borrow().clone() {
-                            return outcome;
+                    let already = rx.borrow().clone();
+                    let waited = if let Some(outcome) = already {
+                        Some(outcome)
+                    } else if rx.changed().await.is_ok() {
+                        rx.borrow().clone()
+                    } else {
+                        None
+                    };
+                    if let Some(outcome) = waited {
+                        // Revalidate caller/resource authorization after waiting in case
+                        // access ended while the original request was in flight.
+                        if let Err(denied) = check_auth().await {
+                            return denied;
                         }
+                        return outcome;
                     }
                     // Original executor cancelled without completing; loop to re-check/execute.
                     continue;
@@ -1616,7 +1659,7 @@ mod tests {
         let k1 = key.clone();
         let e1 = Arc::clone(&executions);
         let first = tokio::spawn(async move {
-            m1.dedup_run(k1, || async move {
+            m1.dedup_run_checked(k1, || async { Ok(()) }, || async move {
                 e1.fetch_add(1, Ordering::SeqCst);
                 let _ = release_rx.await;
                 RelayRequestOutcome {
@@ -1638,7 +1681,7 @@ mod tests {
         let k2 = key.clone();
         let e2 = Arc::clone(&executions);
         let second = tokio::spawn(async move {
-            m2.dedup_run(k2, || async move {
+            m2.dedup_run_checked(k2, || async { Ok(()) }, || async move {
                 e2.fetch_add(1, Ordering::SeqCst);
                 unreachable!("concurrent replay must coalesce onto in-flight execution")
             })
@@ -1660,7 +1703,7 @@ mod tests {
 
         // Post-completion relay fallback also returns cached outcome without re-executing
         let r3 = manager
-            .dedup_run(key, || async {
+            .dedup_run_checked(key, || async { Ok(()) }, || async {
                 executions.fetch_add(1, Ordering::SeqCst);
                 unreachable!("completed replay must return cached outcome")
             })
@@ -1669,6 +1712,145 @@ mod tests {
         assert_eq!(
             r3.encrypted_response.as_ref().map(|p| p.ciphertext.as_str()),
             Some("ok-once")
+        );
+    }
+
+    #[tokio::test]
+    async fn dedup_run_never_evicts_unexpired_records_and_applies_backpressure() {
+        let manager = PeerDirectManager::default();
+        let mk_key = |nonce: &str| {
+            peer_request_dedup_key(
+                "kernel-home",
+                &EncryptedRelayPayload {
+                    sender_public_key: "pk-sender".into(),
+                    nonce: nonce.into(),
+                    ciphertext: "mutation".into(),
+                },
+            )
+        };
+        let mk_ok = |tag: &str| RelayRequestOutcome {
+            display_event: None,
+            encrypted_response: Some(EncryptedRelayPayload {
+                sender_public_key: "pk-worker".into(),
+                nonce: "r".into(),
+                ciphertext: tag.into(),
+            }),
+            error: None,
+        };
+        let k1 = mk_key("n1");
+        let k2 = mk_key("n2");
+        let k3 = mk_key("n3");
+
+        let r1 = manager
+            .dedup_run_checked_with_limit(k1.clone(), 2, || async { Ok(()) }, || async { mk_ok("ok-1") })
+            .await;
+        assert_eq!(r1.encrypted_response.unwrap().ciphertext, "ok-1");
+        let r2 = manager
+            .dedup_run_checked_with_limit(k2.clone(), 2, || async { Ok(()) }, || async { mk_ok("ok-2") })
+            .await;
+        assert_eq!(r2.encrypted_response.unwrap().ciphertext, "ok-2");
+
+        // 3rd distinct request hits capacity limit -> retryable backpressure, never executes and never evicts k1/k2
+        let exec3 = AtomicUsize::new(0);
+        let r3 = manager
+            .dedup_run_checked_with_limit(k3, 2, || async { Ok(()) }, || async {
+                exec3.fetch_add(1, Ordering::SeqCst);
+                mk_ok("should-not-run")
+            })
+            .await;
+        assert_eq!(exec3.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            r3.error.as_ref().map(|e| (e.code.as_str(), e.retryable)),
+            Some(("peer_dedup_capacity_exhausted", true))
+        );
+
+        // Both k1 and k2 replay records MUST still be intact!
+        let replay1 = manager
+            .dedup_run_checked_with_limit(k1, 2, || async { Ok(()) }, || async {
+                unreachable!("k1 record must not have been evicted")
+            })
+            .await;
+        assert_eq!(replay1.encrypted_response.unwrap().ciphertext, "ok-1");
+    }
+
+    #[tokio::test]
+    async fn dedup_run_rechecks_authorization_on_cached_and_coalesced_replay() {
+        let manager = Arc::new(PeerDirectManager::default());
+        let authorized = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let key = peer_request_dedup_key(
+            "kernel-home",
+            &EncryptedRelayPayload {
+                sender_public_key: "pk-sender".into(),
+                nonce: "nonce-auth".into(),
+                ciphertext: "secret-read".into(),
+            },
+        );
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let auth_check = {
+            let authorized = Arc::clone(&authorized);
+            move || {
+                let authorized = Arc::clone(&authorized);
+                async move {
+                    if authorized.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err(RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(relay_error("unauthorized", "access revoked", false)),
+                        })
+                    }
+                }
+            }
+        };
+
+        let m1 = Arc::clone(&manager);
+        let k1 = key.clone();
+        let c1 = auth_check.clone();
+        let first = tokio::spawn(async move {
+            m1.dedup_run_checked(k1, c1, || async move {
+                let _ = release_rx.await;
+                RelayRequestOutcome {
+                    display_event: None,
+                    encrypted_response: Some(EncryptedRelayPayload {
+                        sender_public_key: "pk-worker".into(),
+                        nonce: "rn".into(),
+                        ciphertext: "sensitive-data".into(),
+                    }),
+                    error: None,
+                }
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Second caller coalesces while still authorized, then access is revoked before completion!
+        let m2 = Arc::clone(&manager);
+        let k2 = key.clone();
+        let c2 = auth_check.clone();
+        let coalesced = tokio::spawn(async move {
+            m2.dedup_run_checked(k2, c2, || async { unreachable!() }).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        authorized.store(false, Ordering::SeqCst);
+        let _ = release_tx.send(());
+
+        let _ = first.await.unwrap();
+        let coalesced_res = coalesced.await.unwrap();
+        assert!(coalesced_res.encrypted_response.is_none());
+        assert_eq!(
+            coalesced_res.error.as_ref().map(|e| e.code.as_str()),
+            Some("unauthorized")
+        );
+
+        // Subsequent completed cache hit must also be denied!
+        let cached_res = manager
+            .dedup_run_checked(key, auth_check, || async { unreachable!() })
+            .await;
+        assert!(cached_res.encrypted_response.is_none());
+        assert_eq!(
+            cached_res.error.as_ref().map(|e| e.code.as_str()),
+            Some("unauthorized")
         );
     }
 }

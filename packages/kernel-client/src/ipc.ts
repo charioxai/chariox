@@ -533,6 +533,7 @@ export class LocalIpcClient {
       || replacement.socket.readyState !== WebSocket.OPEN
       || (lane === "control" && this.pendingRequests.hasPending("control"))
     ) {
+      replacement.socket.on("error", () => {})
       replacement.socket.terminate()
       return
     }
@@ -542,12 +543,15 @@ export class LocalIpcClient {
     }
   }
 
+  private relayReplacementHandshakeTimeoutMs = 10_000
+
   private openAuthenticatedRelayReplacement(expectedKey: string): Promise<{ socket: WebSocket; relayFrames: RelayFrameReceiver }> {
     return new Promise((resolve, reject) => {
       const socket = this.openKernelWebSocket()
       const relayFrames = new RelayFrameReceiver()
       let settled = false
-      const timer = setTimeout(() => fail("relay replacement handshake timed out"), 10_000)
+      const swallowTeardownError = () => {}
+      const timer = setTimeout(() => fail("relay replacement handshake timed out"), this.relayReplacementHandshakeTimeoutMs)
       timer.unref()
       const cleanup = () => {
         clearTimeout(timer)
@@ -559,6 +563,9 @@ export class LocalIpcClient {
       const fail = (message: string) => {
         if (settled) return
         settled = true
+        // Keep an error listener installed through terminate() teardown so an
+        // async `ws` error emitted during a stalled upgrade never crashes the CLI.
+        socket.on("error", swallowTeardownError)
         cleanup()
         socket.terminate()
         reject(new Error(message))

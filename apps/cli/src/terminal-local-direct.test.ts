@@ -285,3 +285,116 @@ test("cooldown expiry probes in background without tearing down working relay la
   assert.equal(relayControlCloses, closesAfterConnect)
   assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: [] })
 })
+
+test("stalled relay replacement upgrade timeout keeps CLI and direct carrier alive", async (t) => {
+  const net = await import("node:net")
+  const root = mkdtempSync(join(tmpdir(), "chariox-terminal-stalled-upgrade-"))
+  const previous = process.env.CHARIOX_HOME
+  process.env.CHARIOX_HOME = root
+  const daemon = identity(); const terminal = identity()
+  const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const direct = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  const stalledSockets = new Set<import("node:net").Socket>()
+  const stalledServer = net.createServer((sock) => {
+    stalledSockets.add(sock)
+    sock.on("close", () => stalledSockets.delete(sock))
+    // Intentionally accept TCP and never answer the HTTP WebSocket upgrade.
+  })
+  await Promise.all([
+    once(relay, "listening"),
+    once(direct, "listening"),
+    new Promise<void>(r => stalledServer.listen(0, "127.0.0.1", r)),
+  ])
+  const relayAddress = relay.address(); const directAddress = direct.address()
+  const stalledAddress = stalledServer.address()
+  assert(relayAddress && typeof relayAddress !== "string")
+  assert(directAddress && typeof directAddress !== "string")
+  assert(stalledAddress && typeof stalledAddress !== "string")
+  const relayUrl = `ws://127.0.0.1:${relayAddress.port}`
+  const stalledUrl = `ws://127.0.0.1:${stalledAddress.port}`
+  const directUrl = `ws://127.0.0.1:${directAddress.port}/v1/browser`
+  const registry = join(root, "kernels", "active"); mkdirSync(registry, { recursive: true })
+  writeFileSync(join(registry, "kernel.json"), JSON.stringify({ schema_version: 1, kernel_id: "home-1",
+    machine_id: "machine-1", host: "127.0.0.1", port: directAddress.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
+
+  let grantSeq = 0
+  relay.on("connection", (socket) => {
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "client_connect") {
+        socket.send(JSON.stringify({ kind: "client_connected", target: frame.target, daemon_public_key: daemon.publicKeyBase64 }))
+      } else if (frame.kind === "client_request") {
+        const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
+        const body = parsed.request ?? parsed
+        if (body.local_terminal_connect) {
+          socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, error: null,
+            encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ LocalTerminalConnectIssued: {
+              endpoint: directUrl, grant: "grant-stalled", kernel_id: "home-1", endpoint_epoch: "ep-1",
+              paired_origin: "http://127.0.0.1:43118", expires_at_ms: Date.now() + 30_000 } })) }))
+        } else {
+          socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, error: null,
+            encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ Sessions: ["via-relay"] })) }))
+        }
+      }
+    })
+  })
+  let directCloses = 0
+  direct.on("connection", (socket) => {
+    socket.on("close", () => { directCloses++ })
+    socket.send(JSON.stringify({ kind: "local_challenge", kernel_id: "home-1", endpoint_epoch: "ep-1", challenge: "c" }))
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.kind === "local_connect") {
+        socket.send(JSON.stringify({ kind: "local_connected", daemon_public_key: daemon.publicKeyBase64,
+          proof: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ grant: "grant-stalled", challenge: "c" })) }))
+      } else if (frame.kind === "client_request") {
+        socket.send(JSON.stringify({ kind: "client_response", request_id: frame.request_id, error: null,
+          encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify({ Sessions: ["direct-still-alive"] })) }))
+      }
+    })
+  })
+
+  const uncaught: unknown[] = []
+  const onUncaught = (err: unknown) => { uncaught.push(err) }
+  process.on("uncaughtException", onUncaught)
+
+  const client = new LocalIpcClient(relayUrl, { relayAuthToken: "tok", targetDaemonId: "home-1", relayIdentity: terminal,
+    kernelPingIntervalMs: 60_000, controlRequestRetryDeadlineMs: 0 })
+  t.after(async () => {
+    process.off("uncaughtException", onUncaught)
+    await client.close()
+    for (const s of stalledSockets) s.destroy()
+    for (const c of relay.clients) c.terminate()
+    for (const c of direct.clients) c.terminate()
+    await Promise.all([
+      new Promise<void>(r => relay.close(() => r())),
+      new Promise<void>(r => direct.close(() => r())),
+      new Promise<void>(r => stalledServer.close(() => r())),
+    ])
+    if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-still-alive"] })
+  assert.equal(client.isLocalDirectTransport(), true)
+
+  // Point the relay URL at the stalled TCP server and shorten the handshake timeout so
+  // terminate() fires while ws is still mid-upgrade.
+  const internals = client as unknown as {
+    socketPath: string
+    relayReplacementHandshakeTimeoutMs: number
+    controlWebsocket: WebSocket
+    voluntaryDemoteToRelay(s: WebSocket): Promise<void>
+  }
+  internals.socketPath = stalledUrl
+  internals.relayReplacementHandshakeTimeoutMs = 120
+  const directSocket = internals.controlWebsocket
+
+  await internals.voluntaryDemoteToRelay(directSocket)
+  await sleep(100)
+
+  assert.deepEqual(uncaught, [], "stalled replacement upgrade timeout must not emit uncaught error")
+  assert.equal(directCloses, 0, "healthy direct carrier must stay open after replacement timeout")
+  assert.equal(client.isLocalDirectTransport(), true)
+  assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["direct-still-alive"] })
+})
