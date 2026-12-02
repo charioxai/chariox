@@ -362,6 +362,16 @@ impl Run {
             .insert(self.0.domain.path().to_path_buf(), times);
     }
 
+    /// The run's next `times` member reads fail, as a descriptor shortage
+    /// would.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn reads_fail_for_test(&self, times: usize) {
+        cgroup::UNREADABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.0.domain.path().to_path_buf(), times);
+    }
+
     /// Where the run is, for a record a later kernel life reads (`Run::adopt`).
     #[cfg(target_os = "linux")]
     pub(crate) fn path(&self) -> &std::path::Path {

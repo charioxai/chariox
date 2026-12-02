@@ -390,17 +390,26 @@ mod macos {
         /// stopped set is killed, by verified PID. A leader
         /// already reaped left its children to launchd: nothing descends from
         /// it any more, and nothing is chosen.
-        pub(crate) fn select_tree_of(&self, pid: u32) -> BTreeSet<(u32, u64)> {
+        pub(crate) fn select_tree_of(&self, pid: u32) -> Option<BTreeSet<(u32, u64)>> {
             let state = self.state();
             let Some(leader) = state
                 .leader
                 .filter(|leader| leader.pid == pid && leader.held())
             else {
-                return BTreeSet::new();
+                return Some(BTreeSet::new());
             };
             let mut stopped = BTreeSet::new();
             for _ in 0..STOP_ROUNDS {
-                let found = descendants([(leader.pid, leader.start)], &table_since(leader.start));
+                let Ok(table) = table_since(leader.start) else {
+                    // A table that could not be read may have missed a member:
+                    // what was stopped continues, nothing is chosen, and the
+                    // next tick chooses again.
+                    for (pid, start) in &stopped {
+                        signal_verified(*pid, *start, libc::SIGCONT);
+                    }
+                    return None;
+                };
+                let found = descendants([(leader.pid, leader.start)], &table);
                 let chosen: Vec<(u32, u64)> = found
                     .into_iter()
                     .filter(|member| !stopped.contains(member))
@@ -420,7 +429,7 @@ mod macos {
             for (pid, start) in &stopped {
                 signal_verified(*pid, *start, libc::SIGKILL);
             }
-            stopped
+            Some(stopped)
         }
 
         /// The leader may be reaped. While it is still held, the members of
@@ -428,30 +437,59 @@ mod macos {
         /// or that a leader exiting on its own leaves), so a later whole end
         /// still finds them once the reap frees the leader's IDs. A leader
         /// that exited with nothing asked takes its own group with it first.
-        pub(crate) fn before_reap(&self, nothing_asked: bool) {
+        /// Whether the reap may go: not while the leader or the table could
+        /// not be read, so nothing is left unnoted.
+        pub(crate) fn before_reap(&self, nothing_asked: bool) -> bool {
             let mut state = self.state();
-            let Some(leader) = state.leader.filter(Leader::held) else {
-                return;
+            let Some(leader) = state.leader else {
+                return true;
             };
-            let members = session_members(leader);
+            let exited = match process(leader.pid) {
+                Ok(found) if found.start == leader.start && found.group == leader.pid => {
+                    found.exited
+                }
+                // Reaped already: nothing of it is held to note from.
+                Ok(_) => return true,
+                Err(error) if gone(&error) => return true,
+                Err(_) => return false,
+            };
+            let Ok(table) = table_since(leader.start) else {
+                return false;
+            };
+            let members = session_members(leader, &table);
             state
                 .members
                 .extend(members.iter().map(|(pid, found)| (*pid, found.start)));
-            if nothing_asked && process(leader.pid).is_ok_and(|found| found.exited) {
+            if nothing_asked && exited {
                 // SAFETY: the held leader's PID names exactly its group.
                 unsafe { libc::kill(-(leader.pid as libc::pid_t), libc::SIGKILL) };
             }
+            true
         }
     }
 
     /// The chosen members still running with the start they were chosen
-    /// with, each signalled again.
+    /// with, each signalled again. A member leaves only once a read confirms
+    /// it exited or another process has its PID; one that could not be read
+    /// stays, unsignalled.
     pub(crate) fn still_present(chosen: &BTreeSet<(u32, u64)>) -> BTreeSet<(u32, u64)> {
         chosen
             .iter()
-            .filter(|(pid, start)| signal_verified(*pid, *start, libc::SIGKILL))
+            .filter(|(pid, start)| match process(*pid) {
+                Ok(found) if found.start != *start || found.exited => false,
+                Ok(_) => {
+                    signal_verified(*pid, *start, libc::SIGKILL);
+                    true
+                }
+                Err(error) => !gone(&error),
+            })
             .copied()
             .collect()
+    }
+
+    /// Whether a failed read of a process says it is gone (reaped).
+    fn gone(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(libc::ESRCH)
     }
 
     /// How often a selective end stops what it found and reads the table
@@ -490,14 +528,21 @@ mod macos {
         true
     }
 
-    /// Every process started since `start` that has not exited.
-    fn table_since(start: u64) -> Vec<(u32, Process)> {
-        all_processes()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|pid| Some((pid, process(pid).ok()?)))
-            .filter(|(_, found)| found.start >= start && !found.exited)
-            .collect()
+    /// Every process started since `start` that has not exited; an error
+    /// when the table or a process in it could not be read, never fewer
+    /// processes. One gone meanwhile, or another user's (never a run's, and
+    /// beyond this program's signals), is left out.
+    fn table_since(start: u64) -> io::Result<Vec<(u32, Process)>> {
+        let mut table = Vec::new();
+        for pid in all_processes()?.into_iter().filter(|pid| *pid > 1) {
+            match process(pid) {
+                Ok(found) if found.start >= start && !found.exited => table.push((pid, found)),
+                Ok(_) => {}
+                Err(error) if gone(&error) || error.raw_os_error() == Some(libc::EPERM) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(table)
     }
 
     /// The `seeds` still in `table` with their start, and every process of
@@ -528,41 +573,50 @@ mod macos {
         tree.into_iter().collect()
     }
 
-    /// The members of `leader`'s session started since it that still run.
-    fn session_members(leader: Leader) -> Vec<(u32, Process)> {
-        table_since(leader.start)
-            .into_iter()
+    /// The members of `leader`'s session in `table`.
+    fn session_members(leader: Leader, table: &[(u32, Process)]) -> Vec<(u32, Process)> {
+        table
+            .iter()
             .filter(|(pid, _)| {
                 // SAFETY: getsid only reads the process's session.
                 libc::pid_t::try_from(*pid)
                     .is_ok_and(|pid| unsafe { libc::getsid(pid) } == leader.pid as libc::pid_t)
             })
+            .copied()
             .collect()
     }
 
     /// The run's whole end (Stop, the deadline). While the leader is held:
     /// its group and the groups of its session that verified members lead,
     /// and the members are noted. Then, and after its reap, every noted
-    /// member and what it started, by verified PID. Whether none was left.
+    /// member and what it started, by verified PID. Whether none was left:
+    /// not while the table could not be read.
     fn end_whole(state: &mut State) -> bool {
         let Some(leader) = state.leader else {
             return true;
         };
         let table = table_since(leader.start);
         if leader.held() {
-            let members = session_members(leader);
             // SAFETY: the held leader's PID names exactly its group.
             unsafe { libc::kill(-(leader.pid as libc::pid_t), libc::SIGKILL) };
-            for (pid, found) in &members {
-                if found.group == *pid && *pid != leader.pid {
-                    // SAFETY: a session member read just now leads this group.
-                    unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGKILL) };
+            if let Ok(table) = &table {
+                let members = session_members(leader, table);
+                for (pid, found) in &members {
+                    if found.group == *pid && *pid != leader.pid {
+                        // SAFETY: a session member read just now leads this group.
+                        unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGKILL) };
+                    }
                 }
+                state
+                    .members
+                    .extend(members.iter().map(|(pid, found)| (*pid, found.start)));
             }
-            state
-                .members
-                .extend(members.iter().map(|(pid, found)| (*pid, found.start)));
         }
+        let Ok(table) = table else {
+            // It may have missed a member: the end is not over, and the
+            // noted members stay for the next step.
+            return false;
+        };
         let left = descendants(
             state.members.iter().map(|(pid, start)| (*pid, *start)),
             &table,

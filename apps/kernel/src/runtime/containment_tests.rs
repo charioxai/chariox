@@ -266,6 +266,60 @@ fn a_chosen_helper_that_outlives_its_kill_keeps_the_end_pending_after_the_leader
     assert!(job_gone, "the run's Stop left the job running");
 }
 
+/// A member read that fails (short of descriptors) never counts as gone. A
+/// selection whose read fails chooses and signals nothing and leaves the run
+/// thawed; a retry whose read fails keeps the chosen helper. The end is over
+/// only once a read confirms the chosen helper is gone.
+#[test]
+fn a_failed_member_read_never_reports_the_end_over_while_a_chosen_helper_runs() {
+    let run = Run::new("unreadable-members").unwrap();
+    let (mut leader, helper, job) = leader_with_helper_and_job(&run);
+    Run::withhold_kill_for_test(helper, true);
+    run.reads_fail_for_test(1);
+    let unread = run.end_tree_of(leader.id());
+    let thawed = std::fs::read_to_string(run.path().join("cgroup.freeze"))
+        .is_ok_and(|freeze| freeze.trim() == "0");
+    let untouched = running(leader.id()) && running(helper);
+    let chosen = run.poll_end();
+    let leader_gone = until(std::time::Duration::from_secs(2), || {
+        leader.try_wait().unwrap().is_some()
+    });
+    run.reads_fail_for_test(1);
+    let retried_unread = run.poll_end();
+    let helper_ran = running(helper);
+    Run::withhold_kill_for_test(helper, false);
+    let ended = until(std::time::Duration::from_secs(2), || {
+        run.poll_end() == EndPoll::Ended
+    });
+    let helper_gone = until(std::time::Duration::from_secs(2), || !running(helper));
+    let job_kept = running(job);
+    run.end();
+    assert_eq!(
+        unread,
+        EndPoll::Pending,
+        "a selection whose member read failed reported the end over"
+    );
+    assert!(thawed, "a failed selection left the run frozen");
+    assert!(untouched, "a failed selection signalled a member");
+    assert_eq!(chosen, EndPoll::Pending, "the chosen helper still runs");
+    assert!(leader_gone, "the leader was not ended");
+    assert_eq!(
+        retried_unread,
+        EndPoll::Pending,
+        "a retry whose member read failed reported the end over while a chosen helper ran"
+    );
+    assert!(
+        helper_ran,
+        "the withheld helper stands in for one still running"
+    );
+    assert!(ended, "the retry did not end the chosen helper");
+    assert!(helper_gone, "the chosen helper outlived the end");
+    assert!(
+        job_kept,
+        "a provider restart ended a job its parent detached"
+    );
+}
+
 /// Dropping a run's last hold kills what still runs there and never waits
 /// for it: a member that stays (asleep where no signal is taken) holds no
 /// caller. Its cgroup goes once it is empty, at a later run's start.

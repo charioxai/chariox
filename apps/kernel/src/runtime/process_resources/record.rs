@@ -131,7 +131,7 @@ impl RunRecord {
             || (chosen && cfg!(target_os = "linux"));
         #[cfg(target_os = "macos")]
         if allowed {
-            self.group.before_reap(end.kind.is_none());
+            return self.group.before_reap(end.kind.is_none());
         }
         allowed
     }
@@ -157,7 +157,12 @@ impl RunRecord {
                     end.phase = Phase::Signalled;
                     return end.selection.is_empty();
                 }
-                end.selection = domain.still_present(&end.selection);
+                match domain.still_present(&end.selection) {
+                    Ok(present) => end.selection = present,
+                    // A member that could not be read may still run: the
+                    // selection stays, and no PID unverified now is signalled.
+                    Err(_) => return false,
+                }
                 for (pid, _) in &end.selection {
                     // Still a member with the start it was chosen with: the
                     // same process, which a kill already reached unless it
@@ -181,7 +186,12 @@ impl RunRecord {
             }
             EndKind::Selective { leader } => {
                 if end.phase == Phase::Selecting {
-                    end.selection = self.group.select_tree_of(leader);
+                    let Some(selection) = self.group.select_tree_of(leader) else {
+                        // The table could not be read: nothing chosen or
+                        // signalled, and the next tick chooses again.
+                        return false;
+                    };
+                    end.selection = selection;
                     end.phase = Phase::Signalled;
                 }
                 end.selection = crate::runtime::containment::still_present(&end.selection);

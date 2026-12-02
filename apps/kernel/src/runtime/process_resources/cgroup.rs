@@ -131,6 +131,11 @@ impl Budget {
 #[cfg(test)]
 pub(super) static UNFREEZABLE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
+/// Runs whose member reads a test fails, as a descriptor shortage would, each
+/// with how many more reads fail.
+#[cfg(test)]
+pub(super) static UNREADABLE: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
 /// Members whose kill a test withholds, as one asleep where no signal is
 /// taken (uninterruptible I/O) stays after its kill.
 #[cfg(test)]
@@ -247,17 +252,37 @@ impl Domain {
     }
 
     /// Every process of the run, including those in cgroups below it (a kernel
-    /// an agent started keeps its own runs there).
+    /// an agent started keeps its own runs there). A read that fails (short
+    /// of descriptors) is an error, never fewer members: only a cgroup that
+    /// is gone, which the host removes only once empty, holds none.
     pub fn pids(&self) -> io::Result<Vec<u32>> {
-        let mut pids = parse_members(&std::fs::read_to_string(self.path.join("cgroup.procs"))?);
+        #[cfg(test)]
+        if let Some(failing) = UNREADABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.path)
+            .filter(|failing| **failing > 0)
+        {
+            *failing -= 1;
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+        let mut pids = Vec::new();
         let mut below = vec![self.path.clone()];
         while let Some(directory) = below.pop() {
-            let Ok(entries) = std::fs::read_dir(&directory) else {
-                continue;
+            match std::fs::read_to_string(directory.join("cgroup.procs")) {
+                Ok(procs) => pids.extend(parse_members(&procs)),
+                Err(error) if gone(&error) => continue,
+                Err(error) => return Err(error),
+            }
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if gone(&error) => continue,
+                Err(error) => return Err(error),
             };
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    pids.extend(members(&entry.path()));
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
                     below.push(entry.path());
                 }
             }
@@ -333,11 +358,29 @@ impl Domain {
             }
             return None;
         }
-        let members = self.pids().unwrap_or_default();
-        let parents: BTreeMap<u32, u32> = members
-            .iter()
-            .filter_map(|pid| Some((*pid, parent_of(*pid)?)))
-            .collect();
+        let selection = self.read_tree_of(leader);
+        if let Ok(selection) = &selection {
+            for (pid, _) in selection {
+                // A member of the frozen run, which cannot exit before this signal.
+                self.kill_member(*pid);
+            }
+        }
+        self.freeze(false);
+        // A read that failed may have missed a member: nothing is chosen or
+        // signalled, and the next tick chooses again.
+        selection.ok()
+    }
+
+    /// `leader` and the members still descending from it, each with its
+    /// start, read from the frozen run.
+    fn read_tree_of(&self, leader: u32) -> io::Result<BTreeSet<(u32, u64)>> {
+        let members = self.pids()?;
+        let mut parents = BTreeMap::new();
+        for pid in &members {
+            if let Some(parent) = parent_of(*pid)? {
+                parents.insert(*pid, parent);
+            }
+        }
         let mut tree = BTreeSet::from([leader]);
         loop {
             let before = tree.len();
@@ -350,28 +393,33 @@ impl Domain {
                 break;
             }
         }
-        let selection: BTreeSet<(u32, u64)> = tree
+        let mut selection = BTreeSet::new();
+        for pid in tree
             .into_iter()
             .filter(|pid| *pid > 1 && members.contains(pid))
-            .filter_map(|pid| Some((pid, start_of(pid)?)))
-            .collect();
-        for (pid, _) in &selection {
-            // A member of the frozen run, which cannot exit before this signal.
-            self.kill_member(*pid);
+        {
+            if let Some(start) = start_of(pid)? {
+                selection.insert((pid, start));
+            }
         }
-        self.freeze(false);
-        Some(selection)
+        Ok(selection)
     }
 
     /// The chosen members still in the run with the start they were chosen
-    /// with.
-    pub fn still_present(&self, selection: &BTreeSet<(u32, u64)>) -> BTreeSet<(u32, u64)> {
-        let members = self.pids().unwrap_or_default();
-        selection
-            .iter()
-            .filter(|(pid, start)| members.contains(pid) && start_of(*pid) == Some(*start))
-            .copied()
-            .collect()
+    /// with. A member leaves the selection only once a read confirms it is
+    /// gone or another process has its PID; a failed read is an error.
+    pub fn still_present(
+        &self,
+        selection: &BTreeSet<(u32, u64)>,
+    ) -> io::Result<BTreeSet<(u32, u64)>> {
+        let members = self.pids()?;
+        let mut present = BTreeSet::new();
+        for (pid, start) in selection {
+            if members.contains(pid) && start_of(*pid)? == Some(*start) {
+                present.insert((*pid, *start));
+            }
+        }
+        Ok(present)
     }
 
     /// SIGKILL for a member the caller just verified.
@@ -449,22 +497,30 @@ pub(super) fn populated(path: &Path) -> bool {
     }
 }
 
-/// The parent of a run's member, from its own stat line.
-fn parent_of(pid: u32) -> Option<u32> {
+/// The parent of a run's member, from its own stat line; None once it is
+/// gone.
+fn parent_of(pid: u32) -> io::Result<Option<u32>> {
     stat_field(pid, 1)
 }
 
 /// When a process started (clock ticks since boot): with its PID, which
-/// process it is.
-fn start_of(pid: u32) -> Option<u64> {
+/// process it is. None once it is gone.
+fn start_of(pid: u32) -> io::Result<Option<u64>> {
     stat_field(pid, 19)
 }
 
-/// Field `index` after the command name of a process's stat line.
-fn stat_field<T: std::str::FromStr>(pid: u32, index: usize) -> Option<T> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, rest) = stat.rsplit_once(") ")?;
-    rest.split_whitespace().nth(index)?.parse().ok()
+/// Field `index` after the command name of a process's stat line; None once
+/// the process is gone, an error when it could not be read.
+fn stat_field<T: std::str::FromStr>(pid: u32, index: usize) -> io::Result<Option<T>> {
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    stat.rsplit_once(") ")
+        .and_then(|(_, rest)| rest.split_whitespace().nth(index)?.parse().ok())
+        .map(Some)
+        .ok_or_else(|| io::Error::other("unreadable process stat"))
 }
 
 fn parse_members(procs: &str) -> Vec<u32> {
