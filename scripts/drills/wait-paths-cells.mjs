@@ -14,6 +14,17 @@
 //                            5 s, the agent gets "The person cancelled your wait" and no turn starts.
 //   WS-silent                "Build this crate and run its tests" (a test that sleeps 60 s), no instructions on how to wait: the agent
 //                            waits through the kernel, answers a mid-build message within 20 s, and is woken at the end.
+// Status cells read the agent's state twice, from agent_activity and from the agent tree. "waiting": the turn has ended
+// and liveness.waiting_on is present; "idle": no turn, no waiting_on and stop_ends empty.
+//   WT-1    a watched process exits: after the woken turn the agent is idle within 10 s and never waiting.
+//   WT-3    the person cancels the only wait (a kernel-started process): idle within 2 s, no waiting_on.
+//   WT-4    two watched processes, the person cancels one: still waiting, and only the other is named.
+//   WT-5    a watched process and a declared wait; stop_ends names both (SC-1); Stop with no expected prompt ends both
+//           within 5 s: pid gone, no live wake, idle, stop_ends empty (SC-4). WT-6: 70 s later no turn started, still idle.
+//           Select all four with --only WT-5.
+//   WT-10   a declared wait, then a person's message: a turn runs, the agent is idle, the declared wake is cancelled unfired.
+//   SC-5    nothing armed: stop_ends empty, and Stop answers at once without error.
+//   WT-12   a sampler reads every agent of every drill Room every 2 s; no agent is waiting without a live wake or a waiting task.
 // Run: node scripts/drills/wait-paths-cells.mjs --kernel-binary <path> --token-file <file>
 //   --state-root /root/.chariox/dev/<lane>/state --evidence-dir <dir> [--provider claude|codex|opencode] [--link-profile <dir>]
 //   [--model <id>] [--only W1-process,WC-1] [--parallel 3]
@@ -23,6 +34,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { cancelAgentWakeRequest, steerQueuedPromptRequest, submitPromptRequest } from "../../packages/kernel-client/dist/ipc-requests.js"
+import { listDescendantsRequest } from "../../packages/kernel-client/dist/ipc-agent-requests.js"
+import { cancelActivePromptRequest } from "../../packages/kernel-client/dist/ipc-terminal-runtime-requests.js"
 import { drillFlags, startDrillKernel, until } from "./own-kernel.mjs"
 
 const { flags, need } = drillFlags(process.argv)
@@ -33,7 +46,8 @@ if (!defaults[provider]) { console.error(`--provider must be claude, codex or op
 const model = flags.get("--model") ?? defaults[provider]
 const tokenFile = provider === "claude" ? need("--token-file") : null
 const linkProfile = provider === "claude" ? null : need("--link-profile")
-const only = flags.get("--only")?.split(",").filter(Boolean) ?? null
+const partOf = { "SC-1": "WT-5", "SC-4": "WT-5", "WT-6": "WT-5" }
+const only = flags.get("--only")?.split(",").filter(Boolean).map(id => partOf[id] ?? id) ?? null
 const parallel = Math.max(1, Number(flags.get("--parallel") ?? 3))
 const SHELL = provider === "claude" ? "the Bash tool" : "your shell tool"
 const NO_WAIT = "Do NOT call events_yield, and do not wait, poll or sleep."
@@ -59,6 +73,7 @@ const procStat = pid => { try { return readFileSync(`/proc/${pid}/stat`, "utf8")
 const gone = pid => { const stat = procStat(pid); return !stat || stat[0] === "Z" }
 const seen = new Map()
 const remember = pid => { const stat = pid > 1 && procStat(pid); if (stat) seen.set(pid, stat[19]) }
+const rooms = []
 
 try {
   const passphrase = randomBytes(32).toString("hex")
@@ -84,6 +99,7 @@ try {
     const attached = (await k.rpc({ AttachToSession: { session_id: R, client_id: `waits868-${alias}`, capability_level: "FullTerminal" } })).SessionAttached.attachment.id
     await k.client.subscribeToKernelEvents(R, attached)
     await k.rpc({ LaunchProviderRun: { session_id: R, agent_id: agent, adapter_key: provider, provider, account_profile: profile, model, variant: provider === "opencode" ? null : "low", native_tui: false } })
+    rooms.push({ R, alias })
     return { R, agent, attached, work }
   }
   const turnsOf = async r => (await k.rpc({ GetSessionHistoryOutline: { session_id: r.R, agent_ids: [r.agent], latest_prompt_count: 40, include_prefetched_content: true } })).SessionHistoryOutline.agents[0]?.turns ?? []
@@ -124,6 +140,44 @@ try {
   const isProcess = w => w.kind === "process"
   const adopted = (...ways) => w => w.kind === "adopted_process" && ways.includes(w.detail?.adoption)
   const isDeclared = w => w.kind === "timer" && w.detail?.declared === true
+
+  // The agent's state read twice: (a) agent_activity's status and liveness, (b) the agent tree. A child is read from
+  // ListDescendants of its Room's root; a root agent with the tree's own rule: an idle agent whose liveness names a wait is waiting.
+  const statusOf = async r => {
+    const state = (await k.rpc({ GetSessionState: { session_id: r.R } })).SessionState
+    const activity = state.agent_activity?.[r.agent] ?? {}
+    const l = activity.liveness ?? {}
+    const ended = !state.session.prompt_states?.[r.agent]?.active_prompt
+    const word = !ended ? "working" : l.waiting_on ? "waiting" : l.stop_ends?.length ? "unsettled" : "idle"
+    const tree = r.root && r.root !== r.agent
+      ? (await k.rpc(listDescendantsRequest(r.R, r.root))).AgentTree.tree.nodes.find(n => n.agent_id === r.agent)?.state ?? null
+      : activity.status === "idle" && l.waiting_on ? "waiting" : activity.status ?? null
+    const liveWakes = (state.session.agent_wakes ?? []).filter(w => w.agent_id === r.agent && live(w)).map(w => w.label)
+    return { word, status: activity.status ?? null, tree, waiting_on: l.waiting_on ?? null, waiting_events: (l.waiting_events ?? []).map(e => ({ kind: e.kind, label: e.label })), stop_ends: l.stop_ends ?? [], live_wakes: liveWakes }
+  }
+  // Read every 250 ms until `test` holds; `ms` is null when it never held within `limit`.
+  const becomes = async (r, test, limit) => {
+    const t0 = Date.now()
+    for (;;) {
+      const read = await statusOf(r)
+      if (await test(read)) return { ms: Date.now() - t0, ...read }
+      if (Date.now() - t0 > limit) return { ms: null, ...read }
+      await delay(250)
+    }
+  }
+  const sampleFor = async (r, limit) => {
+    const samples = [], t0 = Date.now()
+    while (Date.now() - t0 < limit) { samples.push({ t: Date.now() - t0, ...(await statusOf(r)) }); await delay(500) }
+    return samples
+  }
+  const turnsSettle = (r, n) => until(async () => { const turns = await turnsOf(r); return done(turns).length >= n && turns.at(-1).lifecycle === "completed" }, `turn ${n} completes`, 240000).then(() => true, () => false)
+  // The person's Stop, with no expected prompt: what the kernel answered (NothingToStop for an idle agent) and how fast.
+  const stopAgent = async r => {
+    const t0 = Date.now()
+    try { const answer = Object.keys(await k.rpc(cancelActivePromptRequest(r.R, r.attached, r.agent)))[0]; return { ms: Date.now() - t0, answer } }
+    catch (error) { return { ms: Date.now() - t0, error: String(error.message ?? error).slice(0, 300) } }
+  }
+  const idleBoth = s => s.word === "idle" && s.tree === "idle"
 
   // W1, W2, W4: the wait shows, the command's end is the wake, and the agent's next turn reads its exit code.
   const endWakes = async (id, ask, find, code) => {
@@ -241,11 +295,115 @@ try {
       await keep("WS-silent", r)
       cell("WS-silent", !!(waited && answered && woken), { waited_on: brief(waited), queued_at_message: !!queued, answer_s: answerS, woken, seconds: Math.round((Date.now() - t0) / 1000) })
     },
+    "WT-1": async () => {
+      const r = await room("wt-1")
+      const wake = await arm(r, kernelStarted("WT1", "sleep 30; exit 3") + WOKEN, isProcess)
+      const waiting = wake && await waitingSeen(r, "background_command")
+      const woke = !!waiting && await turnsSettle(r, 2)
+      const samples = woke ? await sampleFor(r, 10000) : []
+      save("WT-1-reads.json", samples)
+      await keep("WT-1", r)
+      const firstIdle = samples.find(idleBoth) ?? null
+      const waitingAfter = samples.filter(s => s.word === "waiting" || s.tree === "waiting")
+      cell("WT-1", !!(woke && firstIdle && !waitingAfter.length), { wake: brief(wake), waiting, woke, first_idle: firstIdle, waiting_after_wake: waitingAfter.slice(0, 3), last: samples.at(-1) ?? null })
+    },
+    "WT-3": async () => {
+      const r = await room("wt-3")
+      const wake = await arm(r, kernelStarted("WT3", "sleep 300") + " If you are later woken, reply with the single word WOKEN.", isProcess)
+      const waiting = wake && await waitingSeen(r, "background_command")
+      const before = waiting && await statusOf(r)
+      if (waiting) await k.rpc(cancelAgentWakeRequest(r.R, r.attached, wake.id))
+      const after = waiting ? await becomes(r, s => idleBoth(s) && !s.waiting_on, 2000) : null
+      await keep("WT-3", r)
+      cell("WT-3", !!(after && after.ms !== null), { wake: brief(wake), before, after })
+    },
+    "WT-4": async () => {
+      const r = await room("wt-4")
+      const a = await arm(r, `Call the chariox events_process tool twice, each time with this turn's task_id and origin_prompt_id: argv ["sleep","200"] label "WT4a", and argv ["sleep","210"] label "WT4b". ${NO_WAIT} Then end your turn at once with the single word ARMED. If you are later woken, reply with the single word WOKEN.`, w => isProcess(w) && w.label === "WT4a")
+      const b = a && await until(async () => (await wakesOf(r)).find(w => live(w) && isProcess(w) && w.label === "WT4b"), "the second wait is armed", 30000).catch(() => null)
+      remember(pidOf(b))
+      const waiting = b && await waitingSeen(r, "background_command")
+      const before = waiting && await statusOf(r)
+      if (waiting) await k.rpc(cancelAgentWakeRequest(r.R, r.attached, a.id))
+      const named = s => [...s.waiting_events, ...s.stop_ends].map(e => e.label)
+      const onlyB = s => s.word === "waiting" && s.tree === "waiting" && named(s).length > 0 && named(s).every(label => label.includes("WT4b"))
+      const after = waiting ? await becomes(r, onlyB, 5000) : null
+      await keep("WT-4", r)
+      cell("WT-4", !!(after && after.ms !== null), { a: brief(a), b: brief(b), before, after })
+    },
+    // Writes SC-1, WT-5, SC-4 and WT-6: they read one Room in turn.
+    "WT-5": async () => {
+      const r = await room("wt-5")
+      const proc = await arm(r, `Call the chariox events_process tool once with argv ["sleep","300"] and label "WT5p", and the chariox events_timer tool once with declare true, label "WT5d" and delay_ms 60000, both with this turn's task_id and origin_prompt_id. ${NO_WAIT} Then end your turn at once with the single word ARMED. If you are later woken, reply with the single word WOKEN.`, w => isProcess(w) && w.label === "WT5p")
+      const declared = proc && await until(async () => (await wakesOf(r)).find(w => live(w) && isDeclared(w)), "the declared wait is armed", 30000).catch(() => null)
+      const waiting = declared && await waitingSeen(r, "background_command")
+      const armed = waiting && await becomes(r, s => s.stop_ends.length >= 2, 10000)
+      const ends = armed?.stop_ends ?? []
+      const both = ends.some(e => e.kind === "command" && e.label === "WT5p") && ends.some(e => e.kind === "declared" && e.label === "WT5d")
+      cell("SC-1", !!(waiting && both), { stop_ends: ends, read: armed || null })
+      if (!waiting) { await keep("WT-5", r); for (const id of ["WT-5", "SC-4", "WT-6"]) cell(id, false, { why: "the waits were never armed", process: brief(proc), declared: brief(declared) }); return }
+      const turnsBefore = (await turnsOf(r)).length
+      const stopped = await stopAgent(r)
+      const pid = pidOf(proc)
+      const after = await becomes(r, s => idleBoth(s) && !s.stop_ends.length && !s.live_wakes.length && (!pid || gone(pid)), 5000)
+      const detail = { stop: stopped, pid, pid_gone: !pid || gone(pid), after, wakes: (await wakesOf(r)).map(brief) }
+      cell("WT-5", !stopped.error && after.ms !== null, detail)
+      cell("SC-4", !stopped.error && after.ms !== null, { as: "WT-5", ...detail })
+      await delay(70000)
+      const turnsAfter = (await turnsOf(r)).length, final = await statusOf(r), timer = await wakeById(r, declared.id)
+      await keep("WT-5", r)
+      cell("WT-6", turnsAfter === turnsBefore && idleBoth(final), { turns_before: turnsBefore, turns_after: turnsAfter, final, declared: brief(timer) })
+    },
+    "WT-10": async () => {
+      const r = await room("wt-10")
+      const wake = await arm(r, `Call the chariox events_timer tool once with declare true, label "WT10 review" and delay_ms 600000, with this turn's task_id and origin_prompt_id. ${NO_WAIT} End your turn at once with the single word ARMED.`, isDeclared)
+      const waiting = wake && await waitingSeen(r, "declared")
+      const before = waiting && await statusOf(r)
+      if (waiting) await prompt(r, "Reply OK.")
+      const answered = !!waiting && await turnsSettle(r, 2)
+      const after = answered ? await becomes(r, idleBoth, 10000) : null
+      const settled = answered && await until(async () => { const w = await wakeById(r, wake.id); return w?.state === "cancelled" ? w : null }, "the declared wait is cancelled", 20000).catch(() => null)
+      await keep("WT-10", r)
+      cell("WT-10", !!(answered && after?.ms !== null && settled?.fire_count === 0), { wake: brief(wake), before, answered, after, settled: brief(settled) })
+    },
+    "SC-5": async () => {
+      const r = await room("sc-5")
+      await prompt(r, "Reply OK.")
+      const answered = await turnsSettle(r, 1)
+      const before = answered ? await becomes(r, idleBoth, 10000) : null
+      const stopped = answered ? await stopAgent(r) : null
+      const after = answered ? await statusOf(r) : null
+      await keep("SC-5", r)
+      cell("SC-5", !!(answered && before.ms !== null && !before.stop_ends.length && !stopped.error && stopped.ms < 3000 && after.word === "idle"), { before, stop: stopped, after })
+    },
   }
 
   const chosen = Object.keys(cells).filter(id => !only || only.includes(id))
-  const unknown = (only ?? []).filter(id => !cells[id])
+  const unknown = (only ?? []).filter(id => !cells[id] && id !== "WT-12")
   if (unknown.length) throw new Error(`unknown cells: ${unknown.join(", ")}`)
+  // WT-12: from start to end, every 2 s, every agent of every drill Room. An agent that shows as waiting (turn ended,
+  // waiting_on present) must have a live wake or a waiting task; each sample that has neither is an offence.
+  const sweep = { samples: 0, offences: 0, first: [], errors: 0 }
+  let sweeping = true
+  const sampler = (async () => {
+    while (sweeping) {
+      for (const { R, alias } of [...rooms]) {
+        try {
+          const state = (await k.rpc({ GetSessionState: { session_id: R } })).SessionState
+          const tasks = state.agent_tasks ?? state.session.agent_tasks ?? []
+          for (const [agent, activity] of Object.entries(state.agent_activity ?? {})) {
+            sweep.samples++
+            const waiting_on = activity.liveness?.waiting_on
+            if (!waiting_on || state.session.prompt_states?.[agent]?.active_prompt) continue
+            if ((state.session.agent_wakes ?? []).some(w => w.agent_id === agent && live(w)) || tasks.some(t => t.agent_id === agent && t.state === "waiting")) continue
+            sweep.offences++
+            if (sweep.first.length < 5) sweep.first.push({ at: new Date().toISOString(), room: alias, agent, status: activity.status, waiting_on, stop_ends: activity.liveness?.stop_ends ?? [] })
+          }
+        } catch { sweep.errors++ }
+      }
+      await delay(2000)
+    }
+  })()
   const queue = [...chosen]
   const worker = async () => {
     for (let id = queue.shift(); id; id = queue.shift()) {
@@ -253,6 +411,9 @@ try {
     }
   }
   await Promise.all(Array.from({ length: Math.min(parallel, chosen.length) }, worker))
+  sweeping = false
+  await sampler
+  if (!only || only.includes("WT-12")) cell("WT-12", sweep.samples > 0 && sweep.offences === 0, { rooms: rooms.length, ...sweep })
 } catch (error) {
   k.note("error", { message: String(error.message ?? error).slice(0, 400) })
   exitCode = 1
