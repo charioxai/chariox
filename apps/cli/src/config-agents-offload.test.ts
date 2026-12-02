@@ -52,7 +52,7 @@ test("row 406: /config agents-offload manages the full no-ask offload budget and
     ["agents.offload_max_machines", "2"],
     ["agents.offload_daily_cap_micros", "5500000"],
   ])
-  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Within budget \(allowed sizes: small, medium; at most 2 at the same time; new rentals require approval once daily spend reaches 5.5 in the account's currency\)/)
+  assert.match(notices.at(-1) ?? "", /Offload and acquire machines without asking: Within budget \(allowed sizes: small, medium; at most 2 at the same time; new machines require approval once daily spend reaches 5.5 in the account's currency\)/)
 
   await runSlash("/config agents-offload classes smallest")
   await runSlash("/config agents-offload max default")
