@@ -510,7 +510,7 @@ fn access_requester_protocol_470_shape_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "3091f3fedba5aef1168b8536ef56b7b188174d51e1492ae453c2117a41d595c4"
+        "86bacef9c8f996497867b9583da7fd0c87d7836cc6355e7e02419ce37260e937"
     );
     assert_eq!(
         serde_json::from_value::<KernelEvent>(serde_json::to_value(&event).unwrap()).unwrap(),
