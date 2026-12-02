@@ -1179,6 +1179,118 @@ async fn row664_an_owner_cancellation_of_the_queued_continuation_outlasts_a_rest
     runtime.shutdown_cleanup().await.unwrap();
 }
 
+/// Review 1882 r5 P2 (:2063): the owner cancels the queued continuation and the kernel stops after
+/// the cancellation ended the task and before the Room's queue lost the entry. The restarted
+/// kernel's queue still holds it when the provider gets ready: the entry leaves as cancelled
+/// without starting, so the Room records no start of the request the owner stopped and no failed
+/// dispatch of it.
+#[tokio::test]
+async fn row664_a_restart_inside_the_queued_continuation_cancellation_never_starts_it() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let config = room_agent_tools();
+    let turn =
+        loader_turn_before_a_restart("row664-queued-cancel-stop", &config, StoppedAt::TaskBound)
+            .await;
+    let continuation_id = format!("task-catalog:{}", turn.prompt_id);
+    {
+        let (router, _started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+        let runtime = router.runtime_state();
+        runtime.recover_durable_runtime_after_restart().await;
+        await_the_continuation_in_the_room(&runtime, &turn).await;
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&turn.session_id)
+            .unwrap();
+        assert!(
+            session
+                .queued_prompts_for_agent(&turn.agent_id)
+                .is_some_and(|queued| queued.iter().any(|prompt| prompt.id() == continuation_id)),
+            "the continuation waits for the starting provider"
+        );
+        // The cancellation's task write, and the kernel stops before its queue write.
+        runtime
+            .owned
+            .withdraw_queued_catalog_continuation(
+                &turn.session_id,
+                &turn.agent_id,
+                &continuation_id,
+            )
+            .unwrap();
+        runtime.shutdown_cleanup().await.unwrap();
+    }
+    let (router, started) = restarted_kernel_with_a_starting_provider(&config, &turn).await;
+    let runtime = router.runtime_state();
+    runtime.recover_durable_runtime_after_restart().await;
+    runtime.finish_provider_launch(&started, None).await;
+    let left = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let sequence = runtime
+                .owned
+                .session_projection
+                .session_change_sequence(&turn.session_id);
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            let in_room = session
+                .active_prompt_for_agent(&turn.agent_id)
+                .is_some_and(|prompt| prompt.id() == continuation_id)
+                || session
+                    .queued_prompts_for_agent(&turn.agent_id)
+                    .is_some_and(|queued| {
+                        queued.iter().any(|prompt| prompt.id() == continuation_id)
+                    });
+            if !in_room {
+                break;
+            }
+            runtime
+                .owned
+                .session_projection
+                .wait_for_session_change_after(&turn.session_id, sequence)
+                .await;
+        }
+    })
+    .await;
+    assert!(left.is_ok(), "the cancelled continuation leaves the queue");
+    let history = runtime
+        .owned
+        .operational_history_store
+        .load_session_events(&turn.session_id, None)
+        .unwrap();
+    let of_the_continuation = history
+        .iter()
+        .filter(|event| {
+            event.prompt_id.as_deref() == Some(continuation_id.as_str())
+                || event
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.contains("dispatch failed"))
+        })
+        .map(|event| format!("{:?}: {:?}", event.kind, event.content))
+        .collect::<Vec<_>>();
+    assert!(
+        of_the_continuation.is_empty(),
+        "the cancelled continuation never starts or fails in the Room: {of_the_continuation:?}"
+    );
+    let task = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&turn.session_id), Some(&turn.agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|task| task.task_id == turn.prompt_id)
+        .expect("the loader turn's task");
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+        "{task:?}"
+    );
+    runtime.shutdown_cleanup().await.unwrap();
+}
+
 /// The loader turn's task is Working under its continuation prompt.
 fn assert_the_task_goes_on_under_the_continuation(runtime: &KernelRuntimeState, turn: &LoaderTurn) {
     let continuation_id = format!("task-catalog:{}", turn.prompt_id);

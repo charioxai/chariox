@@ -341,6 +341,29 @@ impl KernelRuntimeOwnedState {
         })
     }
 
+    /// The queued entry `prompt` is a catalog continuation whose task was cancelled: the kernel
+    /// stopped after an owner's cancellation of the entry ended its task and before the entry left
+    /// the queue. It leaves now without starting, as the owner asked.
+    pub(super) fn catalog_continuation_was_cancelled(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<bool, DaemonError> {
+        let id = prompt.id();
+        if !id.starts_with("task-catalog:") {
+            return Ok(false);
+        }
+        Ok(self
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?
+            .iter()
+            .any(|task| {
+                task.state == crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                    && (task.prompt_id == id || task.pending_prompt_id.as_deref() == Some(id))
+            }))
+    }
+
     /// Cancels the task of `room`'s `agent` whose owed continuation `owes` matches, as a
     /// compare-and-set on the revision read here, by whom its turn's cancellation was noted from.
     fn cancel_task_owing_catalog_continuation(

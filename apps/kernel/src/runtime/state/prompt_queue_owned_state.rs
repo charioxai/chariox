@@ -790,7 +790,9 @@ impl KernelRuntimeOwnedState {
                             )
                         })
                 });
-            if workflow_is_runnable {
+            if workflow_is_runnable
+                && !self.catalog_continuation_was_cancelled(session_id, agent_id, &next_prompt)?
+            {
                 break (session, next_prompt);
             }
             let removed =
