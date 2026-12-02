@@ -1,18 +1,49 @@
-// MP-08/MP-11 protocol 520: a carrier of the existing encrypted terminal
-// protocol. Discovery permits attempts; relay-bound grants and key proofs admit.
+// MP-08/MP-11 protocol 520 + remote WebRTC direct: a carrier of the existing
+// encrypted terminal protocol. Same-machine targets use loopback WebSocket;
+// remote id-addressed targets upgrade in the background to WebRTC DataChannel
+// when direct RTT is at least as fast as the relay, with zero user-visible UI.
 import WebSocket from "ws"
 import type { EncryptedRelayPayload, RelayTarget } from "./kernel-transport-frames.js"
 import type { RelayClientIdentity } from "./relay-crypto.js"
 import { buildRelayConnectFrame } from "./relay-transport.js"
+import {
+  createTerminalRtcOffer,
+  relayStunUrls,
+  TerminalRtcSocket,
+  type RelayIceServer,
+  type TerminalRtcOffer,
+} from "./terminal-rtc-socket.js"
 
-type Grant = {
+type WsGrant = {
   endpoint: string; grant: string; kernel_id: string; endpoint_epoch: string
   paired_origin: string; expires_at_ms: number
 }
-type Lease = { socket: WebSocket; grant: Grant; sequence: number; key: string }
+type RtcGrant = {
+  answer: string; grant: string; kernel_id: string; endpoint_epoch: string
+  paired_origin: string; expires_at_ms: number
+}
+type AnyGrant = {
+  grant: string; kernel_id: string; endpoint_epoch: string
+  paired_origin: string; expires_at_ms: number
+}
+type Lease = {
+  socket: WebSocket
+  rtcSocket: TerminalRtcSocket | null
+  grant: AnyGrant
+  sequence: number
+  key: string
+  consecutiveSlowChecks: number
+}
 type LeaseDiagnostic = { cause: "lease_response_refused" | "lease_transport_failed";
   retrying?: boolean; sequenceMatches?: boolean; expired?: boolean }
+
 const endpointPattern = /^ws:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/v1\/browser$/
+const promoteToleranceMs = 15
+const demoteRatio = 1.25
+const demoteMarginMs = 15
+const severeDemoteRatio = 2
+const severeDemoteMarginMs = 50
+const speedDemotionCooldownMs = 15_000
 
 export class TerminalLocalDirect {
   private readonly leases = new Set<Lease>()
@@ -22,59 +53,188 @@ export class TerminalLocalDirect {
   private closed = false
   private epoch = 0
   private readonly pending = new Set<WebSocket>()
+  private readonly pendingOffers = new Set<TerminalRtcOffer>()
   private readonly sockets = new WeakSet<WebSocket>()
+  private readonly staged = new Map<string, { socket: WebSocket; key: string }>()
+  private readonly stagingInFlight = new Set<string>()
+  private lastRelayRttMs: number | null = null
+  private latestIceServers: RelayIceServer[] = []
 
   constructor(private readonly input: {
     // The client's current relay identity; the shared relay renewal keeps it fresh.
     relayUrl: string; token(): string; target: RelayTarget; identity: RelayClientIdentity
-    eligible(): boolean; retryCarrier(): void
+    eligible(): boolean
+    remoteEligible?(): boolean
+    retryCarrier(): void
     onDiagnostic?(diagnostic: LeaseDiagnostic): void
   }) {}
 
   isLocal(socket: WebSocket | null): boolean { return socket !== null && this.sockets.has(socket) }
 
-  async open(expectedKey: string): Promise<WebSocket | null> {
-    if (this.closed || !this.input.eligible() || Date.now() < this.cooldownUntil) return null
+  setIceServers(iceServers: unknown): void {
+    if (Array.isArray(iceServers) && iceServers.length > 0) {
+      this.latestIceServers = iceServers as RelayIceServer[]
+    }
+  }
+
+  hasImmediateLocal(): boolean {
+    return !this.closed && this.input.eligible() && Date.now() >= this.cooldownUntil
+  }
+
+  canRemoteDirect(): boolean {
+    return !this.closed && this.input.remoteEligible?.() === true && Date.now() >= this.cooldownUntil
+  }
+
+  takeStaged(lane: string, expectedKey: string): WebSocket | null {
+    const entry = this.staged.get(lane)
+    if (!entry) return null
+    this.staged.delete(lane)
+    if (this.closed || entry.key !== expectedKey || entry.socket.readyState !== WebSocket.OPEN) {
+      entry.socket.terminate()
+      return null
+    }
+    return entry.socket
+  }
+
+  hasStaged(lane: string): boolean {
+    const entry = this.staged.get(lane)
+    return Boolean(!this.closed && entry && entry.socket.readyState === WebSocket.OPEN)
+  }
+
+  /**
+   * Starts proving a remote WebRTC direct channel in the background while the
+   * relay carries the lane immediately (no cold-open stall). Adopts only if
+   * measured direct RTT beats or matches relay RTT.
+   */
+  stageRemoteInBackground(lane: string, expectedKey: string): void {
+    if (!this.canRemoteDirect() || this.staged.has(lane) || this.stagingInFlight.has(lane)) return
+    this.stagingInFlight.add(lane)
+    void this.openRemoteRtc(expectedKey).then((socket) => {
+      this.stagingInFlight.delete(lane)
+      if (!socket) return
+      if (this.closed || socket.readyState !== WebSocket.OPEN) {
+        socket.terminate()
+        return
+      }
+      const existing = this.staged.get(lane)
+      if (existing) existing.socket.terminate()
+      this.staged.set(lane, { socket, key: expectedKey })
+      socket.once("close", () => {
+        if (this.staged.get(lane)?.socket === socket) this.staged.delete(lane)
+      })
+      this.input.retryCarrier()
+    }).catch(() => {
+      this.stagingInFlight.delete(lane)
+    })
+  }
+
+  async open(expectedKey: string, lane = "control"): Promise<WebSocket | null> {
+    if (this.closed) return null
+    const staged = this.takeStaged(lane, expectedKey)
+    if (staged) return staged
+    if (Date.now() < this.cooldownUntil) return null
+    if (this.input.eligible()) {
+      return this.openLoopbackWs(expectedKey)
+    }
+    return null
+  }
+
+  private async openLoopbackWs(expectedKey: string): Promise<WebSocket | null> {
     const epoch = this.epoch
     try {
-      const [body] = await this.authorize([{ local_terminal_connect: {} }], expectedKey)
-      const grant = body?.LocalTerminalConnectIssued as Grant | undefined
+      const { bodies: [body] } = await this.authorize([{ local_terminal_connect: {} }], expectedKey)
+      const grant = body?.LocalTerminalConnectIssued as WsGrant | undefined
       if (!grant || !endpointPattern.test(grant.endpoint) || Number(new URL(grant.endpoint).port) > 65535
         || grant.kernel_id !== this.input.target.daemon_id || !grant.grant || !grant.endpoint_epoch
         || grant.expires_at_ms <= Date.now() || grant.expires_at_ms > Date.now() + 40_000) throw Error("invalid terminal direct grant")
-      const origin = new URL(grant.paired_origin)
-      if (origin.origin !== grant.paired_origin || (origin.protocol !== "https:"
-        && !(origin.protocol === "http:" && ["localhost", "127.0.0.1"].includes(origin.hostname)))) throw Error("invalid paired terminal Origin")
-      const socket = await this.prove(grant, expectedKey)
+      validatePairedOrigin(grant.paired_origin)
+      const socket = await this.proveWs(grant, expectedKey)
       if (this.closed || this.epoch !== epoch || !this.input.eligible()) { socket.terminate(); return null }
-      const lease = { socket, grant, sequence: 1, key: expectedKey }
-      this.leases.add(lease); this.sockets.add(socket)
-      socket.once("close", () => {
-        this.leases.delete(lease)
-        if (!this.closed) this.cooldown()
-        if (!this.leases.size) { clearTimeout(this.timer!); this.timer = null }
-      })
-      this.scheduleRenewal(10_000)
+      this.registerLease(socket, null, grant, expectedKey)
       return socket
     } catch { if (!this.closed) this.cooldown(); return null }
+  }
+
+  private async openRemoteRtc(expectedKey: string): Promise<WebSocket | null> {
+    const epoch = this.epoch
+    let offer: TerminalRtcOffer | null = null
+    try {
+      const stunUrls = relayStunUrls(this.input.relayUrl)
+      offer = await createTerminalRtcOffer(stunUrls, 4_000, this.latestIceServers, this.input.relayUrl)
+      if (!offer) return null
+      this.pendingOffers.add(offer)
+      const { bodies: [body], rpcRttMs } = await this.authorize([{ local_terminal_connect: { offer: offer.sdp } }], expectedKey)
+      this.lastRelayRttMs = rpcRttMs
+      const grant = body?.LocalTerminalConnectIssued as RtcGrant | undefined
+      if (!grant || typeof grant.answer !== "string" || !grant.answer
+        || grant.kernel_id !== this.input.target.daemon_id || !grant.grant || !grant.endpoint_epoch
+        || grant.expires_at_ms <= Date.now() || grant.expires_at_ms > Date.now() + 40_000) {
+        throw Error("invalid terminal rtc grant")
+      }
+      validatePairedOrigin(grant.paired_origin)
+      const rtcSocket = await offer.acceptAnswer(grant.answer)
+      this.pendingOffers.delete(offer)
+      offer = null
+      const socket = await this.proveOnSocket(rtcSocket as unknown as WebSocket, grant, expectedKey)
+      if (this.closed || this.epoch !== epoch || !this.input.remoteEligible?.()) {
+        socket.terminate()
+        return null
+      }
+      // Brief settle window so ICE can finish promoting srflx over relayed when both exist.
+      await new Promise(resolve => setTimeout(resolve, 200))
+      // Speed-based path selection: adopt direct only when at least as fast as the relay.
+      const directRttMs = await rtcSocket.measureRttMs(3, 1_500)
+      const relayProbe = await this.measureRelayRtt(expectedKey)
+      const relayRttMs = relayProbe ?? this.lastRelayRttMs
+      if (directRttMs !== null && relayRttMs !== null && directRttMs > relayRttMs + promoteToleranceMs) {
+        socket.terminate()
+        this.cooldown(speedDemotionCooldownMs)
+        return null
+      }
+      this.registerLease(socket, rtcSocket, grant, expectedKey)
+      return socket
+    } catch {
+      if (offer) {
+        this.pendingOffers.delete(offer)
+        offer.cancel()
+      }
+      if (!this.closed) this.cooldown()
+      return null
+    }
+  }
+
+  private registerLease(socket: WebSocket, rtcSocket: TerminalRtcSocket | null, grant: AnyGrant, expectedKey: string): void {
+    const lease: Lease = { socket, rtcSocket, grant, sequence: 1, key: expectedKey, consecutiveSlowChecks: 0 }
+    this.leases.add(lease)
+    this.sockets.add(socket)
+    socket.once("close", () => {
+      this.leases.delete(lease)
+      if (!this.closed) this.cooldown()
+      if (!this.leases.size) { clearTimeout(this.timer!); this.timer = null }
+    })
+    this.scheduleRenewal(10_000)
   }
 
   close(): void {
     this.closed = true; this.epoch++
     clearTimeout(this.timer!); clearTimeout(this.retry!)
     this.timer = null; this.retry = null
+    for (const offer of this.pendingOffers) offer.cancel()
+    this.pendingOffers.clear()
+    for (const entry of this.staged.values()) entry.socket.terminate()
+    this.staged.clear()
     for (const socket of this.pending) socket.terminate()
     for (const lease of this.leases) lease.socket.terminate()
     this.pending.clear(); this.leases.clear()
   }
 
-  private cooldown(): void {
+  private cooldown(delayMs = 30_000): void {
     if (Date.now() < this.cooldownUntil) return
-    this.cooldownUntil = Date.now() + 30_000
+    this.cooldownUntil = Date.now() + delayMs
     this.retry = setTimeout(() => {
       this.retry = null
-      if (!this.closed && this.input.eligible()) this.input.retryCarrier()
-    }, 30_000)
+      if (!this.closed && (this.input.eligible() || this.input.remoteEligible?.())) this.input.retryCarrier()
+    }, delayMs)
     this.retry.unref()
   }
 
@@ -84,6 +244,16 @@ export class TerminalLocalDirect {
     this.timer.unref()
   }
 
+  private async measureRelayRtt(expectedKey: string): Promise<number | null> {
+    try {
+      const { rpcRttMs } = await this.authorize([{ GetDaemonHealth: null }], expectedKey)
+      this.lastRelayRttMs = rpcRttMs
+      return rpcRttMs
+    } catch {
+      return null
+    }
+  }
+
   private async renew(retrying: boolean): Promise<void> {
     const leases = [...this.leases].filter(lease => lease.socket.readyState === WebSocket.OPEN)
     if (!leases.length || this.closed) return
@@ -91,9 +261,10 @@ export class TerminalLocalDirect {
       // Every attempt spends a sequence, including a lost response. Renewal
       // always uses the real relay; a direct socket never extends its own lease.
       const attempts = leases.map(lease => lease.sequence++)
-      const replies = await this.authorize(leases.map((lease, index) => ({ local_terminal_renew: {
+      const { bodies: replies, rpcRttMs } = await this.authorize(leases.map((lease, index) => ({ local_terminal_renew: {
         grant: lease.grant.grant, sequence: attempts[index],
       } })), leases[0]!.key)
+      this.lastRelayRttMs = rpcRttMs
       for (const [index, lease] of leases.entries()) {
         const reply = replies[index]?.LocalTerminalLeaseRenewed as { expires_at_ms?: number; next_sequence?: number } | undefined
         if (lease.key !== leases[0]!.key || reply?.next_sequence !== attempts[index]! + 1
@@ -101,6 +272,24 @@ export class TerminalLocalDirect {
           this.diagnose({ cause: "lease_response_refused", sequenceMatches: reply?.next_sequence === attempts[index]! + 1,
             expired: !reply?.expires_at_ms || reply.expires_at_ms <= Date.now() })
           lease.socket.terminate()
+          continue
+        }
+        // Mid-session speed re-check for remote WebRTC leases: demote back to relay if direct becomes slower.
+        if (lease.rtcSocket && lease.socket.readyState === WebSocket.OPEN) {
+          const directRttMs = await lease.rtcSocket.measureRttMs(3, 1_500)
+          if (directRttMs !== null && Number.isFinite(rpcRttMs)) {
+            if (directRttMs > rpcRttMs * severeDemoteRatio + severeDemoteMarginMs) {
+              lease.consecutiveSlowChecks = 2
+            } else if (directRttMs > rpcRttMs * demoteRatio + demoteMarginMs) {
+              lease.consecutiveSlowChecks += 1
+            } else {
+              lease.consecutiveSlowChecks = 0
+            }
+            if (lease.consecutiveSlowChecks >= 2) {
+              this.cooldown(speedDemotionCooldownMs)
+              lease.socket.terminate()
+            }
+          }
         }
       }
       this.scheduleRenewal(10_000)
@@ -117,13 +306,16 @@ export class TerminalLocalDirect {
     try { this.input.onDiagnostic?.(diagnostic) } catch { /* Observation must not change lease handling. */ }
   }
 
-  private authorize(bodies: readonly unknown[], expectedKey: string): Promise<Record<string, unknown>[]> {
+  private authorize(bodies: readonly unknown[], expectedKey: string): Promise<{ bodies: Record<string, unknown>[]; rpcRttMs: number }> {
     const { identity, target } = this.input
     const results = new Map<number, Record<string, unknown>>()
+    let rpcStartedAt = 0
     return this.exchange(this.input.relayUrl, {}, (socket, frame, resolve, reject) => {
       if (frame.kind === "client_connected") {
         const connectedTarget = frame.target as RelayTarget | undefined
         if (frame.daemon_public_key !== expectedKey || connectedTarget?.daemon_id !== target.daemon_id) { reject(Error("terminal relay identity changed")); return }
+        this.setIceServers(frame.ice_servers)
+        rpcStartedAt = performance.now()
         bodies.forEach((body, index) => socket.send(JSON.stringify({ kind: "client_request", request_id: String(index),
           target, encrypted_request: identity.encrypt(expectedKey, JSON.stringify(body)) })))
         return
@@ -133,14 +325,16 @@ export class TerminalLocalDirect {
         if (!Number.isSafeInteger(index) || index < 0 || index >= bodies.length || results.has(index)) { reject(Error("invalid terminal lease response")); return }
         if (frame.error || !frame.encrypted_response) { reject(Error("terminal lease refused")); return }
         results.set(index, JSON.parse(identity.decrypt(frame.encrypted_response as EncryptedRelayPayload, expectedKey)))
-        if (results.size === bodies.length) resolve(bodies.map((_, index) => results.get(index)!))
+        if (results.size === bodies.length) {
+          resolve({ bodies: bodies.map((_, i) => results.get(i)!), rpcRttMs: Math.max(0, performance.now() - rpcStartedAt) })
+        }
         return
       }
       reject(Error("unexpected terminal relay frame"))
     }, socket => socket.send(JSON.stringify(buildRelayConnectFrame(this.input.token(), target))))
   }
 
-  private prove(grant: Grant, expectedKey: string): Promise<WebSocket> {
+  private proveWs(grant: WsGrant, expectedKey: string): Promise<WebSocket> {
     let challenge: string | null = null
     return this.exchange(grant.endpoint, { headers: { Origin: grant.paired_origin } }, (socket, frame, resolve, reject) => {
       if (frame.kind === "local_challenge" && challenge === null) {
@@ -160,6 +354,61 @@ export class TerminalLocalDirect {
     })
   }
 
+  private proveOnSocket(socket: WebSocket, grant: AnyGrant, expectedKey: string): Promise<WebSocket> {
+    if (this.closed) {
+      socket.terminate()
+      return Promise.reject(Error("terminal direct client closed"))
+    }
+    return new Promise<WebSocket>((resolve, reject) => {
+      this.pending.add(socket)
+      let challenge: string | null = null
+      let settled = false
+      const timer = setTimeout(() => finish(Error("terminal direct proof timed out")), 5_000)
+      timer.unref()
+      const onMessage = (data: WebSocket.RawData) => {
+        try {
+          const raw = String(data)
+          if (raw.length > 16 * 1024) throw Error("oversized handshake frame")
+          const frame = JSON.parse(raw) as Record<string, unknown>
+          if (frame.kind === "local_challenge" && challenge === null) {
+            if (frame.kernel_id !== grant.kernel_id || frame.endpoint_epoch !== grant.endpoint_epoch || typeof frame.challenge !== "string") {
+              finish(Error("terminal endpoint identity mismatch")); return
+            }
+            challenge = frame.challenge
+            socket.send(JSON.stringify({ kind: "local_connect", proof: this.input.identity.encrypt(expectedKey, JSON.stringify({
+              grant: grant.grant, challenge, origin: grant.paired_origin, kernel_id: grant.kernel_id, endpoint_epoch: grant.endpoint_epoch,
+            })) }))
+            return
+          }
+          if (frame.kind === "local_connected" && challenge !== null && frame.daemon_public_key === expectedKey) {
+            const proof = JSON.parse(this.input.identity.decrypt(frame.proof as EncryptedRelayPayload, expectedKey))
+            if (proof.grant !== grant.grant || proof.challenge !== challenge) {
+              finish(Error("terminal kernel proof mismatch")); return
+            }
+            finish(null, socket)
+            return
+          }
+          finish(Error("terminal direct proof refused"))
+        } catch {
+          finish(Error("invalid terminal direct handshake frame"))
+        }
+      }
+      const onError = () => finish(Error("terminal direct channel error"))
+      const onClose = () => finish(Error("terminal direct channel closed"))
+      const finish = (error: Error | null, result?: WebSocket) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.pending.delete(socket)
+        socket.off("message", onMessage); socket.off("error", onError); socket.off("close", onClose)
+        socket.on("error", () => {})
+        if (error) { socket.terminate(); reject(error) }
+        else resolve(result!)
+      }
+      socket.on("message", onMessage); socket.once("error", onError); socket.once("close", onClose)
+    })
+  }
+
   private exchange<T>(url: string, options: WebSocket.ClientOptions,
     frame: (socket: WebSocket, body: Record<string, unknown>, resolve: (result: T) => void, reject: (error: Error) => void) => void,
     onOpen?: (socket: WebSocket) => void): Promise<T> {
@@ -168,6 +417,7 @@ export class TerminalLocalDirect {
       const socket = new WebSocket(url, { ...options, handshakeTimeout: 5_000, maxPayload: 2 * 1024 * 1024 })
       this.pending.add(socket)
       const timer = setTimeout(() => finish(Error("terminal authorization timed out")), 5_000)
+      timer.unref()
       const onMessage = (data: WebSocket.RawData) => {
         try { if (data.toString().length > 16 * 1024) throw Error("oversized authorization frame"); frame(socket, JSON.parse(String(data)), result => finish(null, result), error => finish(error)) }
         catch { finish(Error("invalid terminal authorization frame")) }
@@ -187,5 +437,13 @@ export class TerminalLocalDirect {
       socket.on("message", onMessage); socket.once("error", onError); socket.once("close", onClose)
       if (onOpen) socket.once("open", () => { try { onOpen(socket) } catch { onError() } })
     })
+  }
+}
+
+function validatePairedOrigin(pairedOrigin: string): void {
+  const origin = new URL(pairedOrigin)
+  if (origin.origin !== pairedOrigin || (origin.protocol !== "https:"
+    && !(origin.protocol === "http:" && ["localhost", "127.0.0.1"].includes(origin.hostname)))) {
+    throw Error("invalid paired terminal Origin")
   }
 }

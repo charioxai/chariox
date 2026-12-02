@@ -15,6 +15,8 @@ pub const CONTROL_SCOPE: &str = "control";
 pub const SESSION_SCOPE: &str = "session";
 /// Bytes of the display tunnel (`/display/...`).
 pub const DISPLAY_TUNNEL_SCOPE: &str = "display_tunnel";
+/// Bytes relayed through the built-in TURN over UDP server.
+pub const TURN_SCOPE: &str = "turn";
 /// Scopes that do not fit the label rules or the per-realm limit.
 pub const OTHER_SCOPE: &str = "other";
 const MAX_SCOPE_LEN: usize = 48;

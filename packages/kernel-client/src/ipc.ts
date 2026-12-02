@@ -449,11 +449,31 @@ export class LocalIpcClient {
     this.terminalLocalDirect = this.relayAuthToken && this.relayTarget && this.relayIdentity
       ? new TerminalLocalDirect({ relayUrl: this.socketPath, token: () => this.relayAuthToken!, target: this.relayTarget,
         onDiagnostic: diagnostic => this.reportTransportDiagnostic("control", diagnostic.cause, diagnostic),
-        identity: this.relayIdentity, eligible: () => this.localDirectEligible(this.relayTarget!),
+        identity: this.relayIdentity,
+        eligible: () => this.localDirectEligible(this.relayTarget!),
+        remoteEligible: () => this.remoteDirectEligible(this.relayTarget!),
         retryCarrier: () => {
+          let deferredControl = false
           for (const lane of ["control", "event"] as const) {
             const socket = this.getWebSocket(lane)
-            if (socket && !this.terminalLocalDirect?.isLocal(socket)) this.destroyWebSocket(lane, "retrying local terminal carrier")
+            if (socket && !this.terminalLocalDirect?.isLocal(socket)) {
+              if (lane === "control" && this.pendingRequests.hasPending("control")) {
+                deferredControl = true
+                continue
+              }
+              this.destroyWebSocket(lane, "retrying local terminal carrier")
+              if (lane === "control") {
+                void this.ensureWebSocket("control").catch(() => {})
+              }
+            }
+          }
+          if (deferredControl) {
+            const timer = setTimeout(() => {
+              if (this.terminalLocalDirect?.hasStaged("control")) {
+                this.retryCarrierUpgrade()
+              }
+            }, 25)
+            timer.unref()
           }
           this.scheduleReconnect()
         },
@@ -461,6 +481,25 @@ export class LocalIpcClient {
   }
 
   protected localDirectEligible(_target: RelayTarget): boolean { return false }
+
+  private retryCarrierUpgrade(): void {
+    const socket = this.getWebSocket("control")
+    if (!socket || this.terminalLocalDirect?.isLocal(socket)) return
+    if (this.pendingRequests.hasPending("control")) {
+      const timer = setTimeout(() => {
+        if (this.terminalLocalDirect?.hasStaged("control")) this.retryCarrierUpgrade()
+      }, 25)
+      timer.unref()
+      return
+    }
+    this.destroyWebSocket("control", "upgrading to direct terminal carrier")
+    void this.ensureWebSocket("control").catch(() => {})
+  }
+
+  /** Remote id-addressed kernels (not alias-only) automatically upgrade to WebRTC direct in the background when faster than the relay. */
+  protected remoteDirectEligible(target: RelayTarget): boolean {
+    return Boolean(target.daemon_id && !target.daemon_id.startsWith("slice:"))
+  }
 
   isLocalDirectTransport(): boolean {
     return this.terminalLocalDirect?.isLocal(this.controlWebsocket) === true
@@ -1231,10 +1270,11 @@ export class LocalIpcClient {
               return
             }
             this.setRelayDaemonPublicKey(lane, frame.daemon_public_key)
+            this.terminalLocalDirect?.setIceServers((frame as { ice_servers?: unknown }).ice_servers)
             socket.off("message", handleRelayHandshakeMessage)
             const relaySocket = socket
             void (async () => {
-              const direct = await this.terminalLocalDirect?.open(frame.daemon_public_key) ?? null
+              const direct = await this.terminalLocalDirect?.open(frame.daemon_public_key, lane) ?? null
               if (settled || this.getConnectingWebSocket(lane) !== relaySocket) {
                 direct?.terminate()
                 return
@@ -1244,6 +1284,8 @@ export class LocalIpcClient {
                 socket = direct
                 this.setConnectingWebSocket(lane, direct)
                 relaySocket.terminate()
+              } else {
+                this.terminalLocalDirect?.stageRemoteInBackground(lane, frame.daemon_public_key)
               }
               finalizeOpen()
             })().catch(error => fail("connect terminal carrier", error))

@@ -87,6 +87,7 @@ pub(crate) mod workspace_live_sync_journal;
 pub use app::DaemonApp;
 pub use config::DaemonConfig;
 pub use error::DaemonError;
+pub use transport::relay_client::rtc_dial::run_cli_rtc_dial;
 
 #[cfg(test)]
 mod lib_tests;

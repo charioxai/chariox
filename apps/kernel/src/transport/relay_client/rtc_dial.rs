@@ -1,0 +1,824 @@
+//! Shared `str0m` WebRTC DataChannel dialer (offerer) used by:
+//! 1. CLI and native provider TUIs (`chariox-kernel --rtc-dial` over stdio NDJSON),
+//! 2. Kernel-to-kernel direct transport (`peer_direct`).
+//!
+//! Uses the exact same binary framing (`FRAME_LAST`, `FRAME_MORE`, `FRAME_PING`,
+//! `FRAME_PONG`) and liveness rules as `local_browser/rtc.rs` and the browser
+//! `DataChannelSocket`.
+
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chariox_relay::protocol::RelayIceServer;
+use chariox_relay::stun;
+use serde::{Deserialize, Serialize};
+use str0m::change::{SdpAnswer, SdpPendingOffer};
+use str0m::channel::ChannelId;
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+use std::io::{BufRead, Write};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
+
+use super::daemon_requests::request_limits::MAX_MESSAGE_BYTES;
+use super::local_browser::rtc::{crypto_provider, host_addresses};
+use super::turn_client::TurnClient;
+
+const FRAME_LAST: u8 = 0;
+const FRAME_MORE: u8 = 1;
+const FRAME_PING: u8 = 2;
+const FRAME_PONG: u8 = 3;
+const FRAGMENT_BYTES: usize = 16 * 1024;
+const MAX_DATAGRAM: usize = 2048;
+const STUN_WAIT: Duration = Duration::from_millis(250);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+const SILENCE_LIMIT: Duration = Duration::from_secs(3);
+const SEND_BUFFER_HIGH: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RtcDialOptions {
+    pub stun_servers: Vec<SocketAddr>,
+    pub ice_servers: Vec<RelayIceServer>,
+    pub relay_url: Option<String>,
+    pub extra_candidates: Vec<(SocketAddr, SocketAddr)>,
+    pub relay_candidates: Vec<(SocketAddr, SocketAddr)>,
+    pub connect_timeout: Duration,
+}
+
+pub(crate) struct PendingRtcDial {
+    rtc: Rtc,
+    pending_offer: SdpPendingOffer,
+    channel_id: ChannelId,
+    sockets: Vec<Arc<UdpSocket>>,
+    turn: Option<TurnClient>,
+    offer_sdp: String,
+    connect_timeout: Duration,
+}
+
+impl PendingRtcDial {
+    pub(crate) fn offer_sdp(&self) -> &str {
+        &self.offer_sdp
+    }
+
+    pub(crate) async fn connect(
+        mut self,
+        answer_sdp: &str,
+    ) -> Result<RtcDialHandle, String> {
+        let answer = SdpAnswer::from_sdp_string(answer_sdp)
+            .map_err(|e| format!("invalid WebRTC SDP answer: {e}"))?;
+        if let Some(ref mut turn) = self.turn {
+            turn.prime_permissions_from_sdp(answer_sdp).await;
+        }
+        self.rtc
+            .sdp_api()
+            .accept_answer(self.pending_offer, answer)
+            .map_err(|e| format!("failed to apply WebRTC SDP answer: {e}"))?;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DialCommand>(128);
+        let (incoming_tx, incoming_rx) = mpsc::channel::<String>(256);
+        let (open_tx, open_rx) = oneshot::channel::<Result<(), String>>();
+
+        let deadline = if self.connect_timeout.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            self.connect_timeout
+        };
+        tokio::spawn(drive_dialer(
+            self.rtc,
+            self.channel_id,
+            self.sockets,
+            self.turn,
+            cmd_rx,
+            incoming_tx,
+            open_tx,
+            deadline,
+        ));
+        match timeout(deadline + Duration::from_millis(250), open_rx).await {
+            Ok(Ok(Ok(()))) => Ok(RtcDialHandle {
+                cmd_tx,
+                incoming_rx,
+            }),
+            Ok(Ok(Err(reason))) => Err(reason),
+            Ok(Err(_)) => Err("WebRTC dialer stopped before opening".to_string()),
+            Err(_) => Err("WebRTC data channel timed out before opening".to_string()),
+        }
+    }
+}
+
+enum DialCommand {
+    Send(String),
+    Ping(oneshot::Sender<Option<f64>>),
+    Close,
+}
+
+pub(crate) struct RtcDialHandle {
+    cmd_tx: mpsc::Sender<DialCommand>,
+    pub(crate) incoming_rx: mpsc::Receiver<String>,
+}
+
+impl RtcDialHandle {
+    pub(crate) fn clone_sender(&self) -> RtcDialSender {
+        RtcDialSender {
+            cmd_tx: self.cmd_tx.clone(),
+        }
+    }
+
+    pub(crate) async fn send_text(&self, text: String) -> Result<(), String> {
+        self.cmd_tx
+            .send(DialCommand::Send(text))
+            .await
+            .map_err(|_| "WebRTC data channel is closed".to_string())
+    }
+
+    pub(crate) async fn ping_rtt_ms(&self) -> Option<f64> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx.send(DialCommand::Ping(tx)).await.ok()?;
+        timeout(Duration::from_millis(1_500), rx).await.ok()?.ok()?
+    }
+
+    pub(crate) async fn measure_rtt_ms(&self, samples: usize) -> Option<f64> {
+        let mut rtts = Vec::with_capacity(samples.max(1));
+        for _ in 0..samples.max(1) {
+            let Some(rtt) = self.ping_rtt_ms().await else {
+                break;
+            };
+            rtts.push(rtt);
+        }
+        if rtts.is_empty() {
+            return None;
+        }
+        rtts.sort_by(|a, b| a.total_cmp(b));
+        Some(rtts[rtts.len() / 2])
+    }
+
+    pub(crate) fn close(&self) {
+        let _ = self.cmd_tx.try_send(DialCommand::Close);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RtcDialSender {
+    cmd_tx: mpsc::Sender<DialCommand>,
+}
+
+impl RtcDialSender {
+    pub(crate) fn try_send_text(&self, text: String) -> Result<(), String> {
+        self.cmd_tx
+            .try_send(DialCommand::Send(text))
+            .map_err(|_| "WebRTC data channel send queue full or closed".to_string())
+    }
+
+    pub(crate) async fn send_text(&self, text: String) -> Result<(), String> {
+        self.cmd_tx
+            .send(DialCommand::Send(text))
+            .await
+            .map_err(|_| "WebRTC data channel is closed".to_string())
+    }
+
+    pub(crate) async fn ping_rtt_ms(&self) -> Option<f64> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx.send(DialCommand::Ping(tx)).await.ok()?;
+        timeout(Duration::from_millis(1_500), rx).await.ok()?.ok()?
+    }
+
+    pub(crate) fn close(&self) {
+        let _ = self.cmd_tx.try_send(DialCommand::Close);
+    }
+}
+
+/// Binds one UDP socket per usable interface (IPv4 + IPv6), optionally learns
+/// STUN reflexive candidates, and returns a `PendingRtcDial` with its SDP offer.
+pub(crate) async fn create_offer(options: RtcDialOptions) -> Result<PendingRtcDial, String> {
+    let mut interfaces = host_addresses();
+    if interfaces.is_empty() {
+        interfaces.push(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    let mut sockets = Vec::new();
+    let mut addresses = Vec::new();
+    for ip in interfaces {
+        if let Ok(socket) = UdpSocket::bind((ip, 0)).await {
+            if let Ok(addr) = socket.local_addr() {
+                sockets.push(Arc::new(socket));
+                addresses.push(addr);
+            }
+        }
+    }
+    if sockets.is_empty() {
+        return Err("failed to bind any UDP socket for WebRTC offer".to_string());
+    }
+
+    let stun_fut = async {
+        let mut out = Vec::new();
+        if !options.stun_servers.is_empty() {
+            let lookups = sockets.iter().zip(addresses.iter()).filter_map(|(sock, base)| {
+                let server = *options
+                    .stun_servers
+                    .iter()
+                    .find(|s| s.is_ipv4() == base.is_ipv4())?;
+                Some(stun_lookup(Arc::clone(sock), *base, server))
+            });
+            for result in futures_util::future::join_all(lookups).await.into_iter().flatten() {
+                if result.0 != result.1 {
+                    out.push(result);
+                }
+            }
+        }
+        out
+    };
+    let turn_fut = async {
+        if options.ice_servers.is_empty() {
+            None
+        } else {
+            TurnClient::allocate(
+                &options.ice_servers,
+                options.relay_url.as_deref(),
+                Duration::from_millis(600),
+            )
+            .await
+        }
+    };
+    let (reflexive, turn) = tokio::join!(stun_fut, turn_fut);
+
+    let mut rtc = RtcConfig::new()
+        .set_crypto_provider(crypto_provider())
+        .build(Instant::now());
+    for addr in &addresses {
+        if let Ok(candidate) = Candidate::host(*addr, "udp") {
+            rtc.add_local_candidate(candidate);
+        }
+    }
+    for (mapped, base) in reflexive.into_iter().chain(options.extra_candidates) {
+        if let Ok(candidate) = Candidate::server_reflexive(mapped, base, "udp") {
+            rtc.add_local_candidate(candidate);
+        }
+    }
+    for (relayed, base) in options.relay_candidates {
+        if let Ok(candidate) = Candidate::relayed(relayed, base, "udp") {
+            rtc.add_local_candidate(candidate);
+        }
+    }
+    if let Some(ref tc) = turn {
+        if let Ok(candidate) = Candidate::relayed(tc.relayed_addr(), tc.local_addr(), "udp") {
+            rtc.add_local_candidate(candidate);
+        }
+    }
+    let mut api = rtc.sdp_api();
+    let channel_id = api.add_channel("chariox".into());
+    let (offer, pending_offer) = api
+        .apply()
+        .ok_or_else(|| "str0m produced no SDP offer".to_string())?;
+
+    Ok(PendingRtcDial {
+        rtc,
+        pending_offer,
+        channel_id,
+        sockets,
+        turn,
+        offer_sdp: offer.to_sdp_string(),
+        connect_timeout: options.connect_timeout,
+    })
+}
+
+async fn stun_lookup(
+    socket: Arc<UdpSocket>,
+    base: SocketAddr,
+    server: SocketAddr,
+) -> Option<(SocketAddr, SocketAddr)> {
+    let tx: [u8; 12] = rand::random();
+    let req = stun::binding_request(tx);
+    let _ = socket.send_to(&req, server).await;
+    let mut buf = [0_u8; 512];
+    let deadline = Instant::now() + STUN_WAIT;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(Ok((len, _))) = timeout(remaining, socket.recv_from(&mut buf)).await else {
+            break;
+        };
+        if let Some(mapped) = stun::mapped_address(&buf[..len], tx) {
+            return Some((mapped, base));
+        }
+    }
+    None
+}
+
+async fn resolve_stun_hosts(stun_urls: &[String]) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for raw in stun_urls {
+        let trimmed = raw.trim().strip_prefix("stun:").unwrap_or(raw.trim());
+        let (host, port) = match trimmed.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port) => (h.trim_matches(['[', ']']), port),
+                Err(_) => (trimmed.trim_matches(['[', ']']), stun::DEFAULT_PORT),
+            },
+            None => (trimmed.trim_matches(['[', ']']), stun::DEFAULT_PORT),
+        };
+        if let Ok(Ok(addrs)) = timeout(STUN_WAIT, tokio::net::lookup_host((host, port))).await {
+            out.extend(addrs);
+        }
+    }
+    out
+}
+
+async fn drive_dialer(
+    mut rtc: Rtc,
+    channel_id: ChannelId,
+    sockets: Vec<Arc<UdpSocket>>,
+    mut turn: Option<TurnClient>,
+    mut cmd_rx: mpsc::Receiver<DialCommand>,
+    incoming_tx: mpsc::Sender<String>,
+    open_tx: oneshot::Sender<Result<(), String>>,
+    connect_timeout: Duration,
+) {
+    let mut open_tx = Some(open_tx);
+    let (udp_tx, mut udp_rx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr, bool)>(256);
+    let mut reader_tasks = Vec::with_capacity(sockets.len() + usize::from(turn.is_some()));
+    for socket in &sockets {
+        let sock = Arc::clone(socket);
+        let dest = match sock.local_addr() {
+            Ok(a) => a,
+            Err(_) => continue,
+        };
+        let tx = udp_tx.clone();
+        reader_tasks.push(tokio::spawn(async move {
+            let mut buf = vec![0_u8; MAX_DATAGRAM];
+            while let Ok((len, src)) = sock.recv_from(&mut buf).await {
+                if tx.send((buf[..len].to_vec(), src, dest, false)).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    if let Some(ref tc) = turn {
+        let sock = tc.socket();
+        let relayed = tc.relayed_addr();
+        let server = tc.server_addr();
+        let tx = udp_tx.clone();
+        reader_tasks.push(tokio::spawn(async move {
+            let mut buf = vec![0_u8; MAX_DATAGRAM];
+            while let Ok((len, src)) = sock.recv_from(&mut buf).await {
+                if src == server {
+                    if tx.send((buf[..len].to_vec(), src, relayed, true)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    drop(udp_tx);
+
+    let mut is_open = false;
+    let mut reassembly = Vec::new();
+    let mut pending_frames: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut ping_waiters: VecDeque<(Instant, oneshot::Sender<Option<f64>>)> = VecDeque::new();
+    let open_deadline = Instant::now() + connect_timeout;
+    let mut last_heard = Instant::now();
+    let mut last_ping = Instant::now();
+    let mut last_turn_refresh = Instant::now();
+    let mut last_buffered = 0usize;
+
+    let close_reason: String = loop {
+        // Flush pending frames into SCTP while buffer allows
+        let mut write_blocked = false;
+        if is_open {
+            if let Some(mut ch) = rtc.channel(channel_id) {
+                while let Some(frame) = pending_frames.front() {
+                    let is_pong = frame.first() == Some(&FRAME_PONG);
+                    if ch.buffered_amount() >= SEND_BUFFER_HIGH && !is_pong {
+                        write_blocked = true;
+                        break;
+                    }
+                    match ch.write(true, frame) {
+                        Ok(true) => {
+                            pending_frames.pop_front();
+                        }
+                        Ok(false) => {
+                            write_blocked = true;
+                            break;
+                        }
+                        Err(_) => {
+                            write_blocked = true;
+                            break;
+                        }
+                    }
+                }
+                let buffered = ch.buffered_amount();
+                if buffered < last_buffered {
+                    last_heard = Instant::now();
+                }
+                last_buffered = buffered;
+            }
+        }
+
+        // Poll str0m outputs
+        let mut next_timeout = None;
+        let mut terminal_error: Option<String> = None;
+        while let Ok(output) = rtc.poll_output() {
+            match output {
+                Output::Timeout(t) => {
+                    next_timeout = Some(t);
+                    break;
+                }
+                Output::Transmit(transmit) => {
+                    if let Some(ref mut tc) = turn {
+                        if transmit.source == tc.relayed_addr() {
+                            tc.send_to_peer(transmit.destination, &transmit.contents).await;
+                            continue;
+                        }
+                    }
+                    if let Some(sock) = sockets.iter().find(|s| {
+                        s.local_addr()
+                            .is_ok_and(|a| a == transmit.source)
+                    }) {
+                        let _ = sock.send_to(&transmit.contents, transmit.destination).await;
+                    } else if let Some(sock) = sockets.iter().find(|s| {
+                        s.local_addr()
+                            .is_ok_and(|a| a.is_ipv4() == transmit.destination.is_ipv4())
+                    }) {
+                        let _ = sock.send_to(&transmit.contents, transmit.destination).await;
+                    }
+                }
+                Output::Event(event) => match event {
+                    Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                        terminal_error = Some("ICE disconnected".to_string());
+                        break;
+                    }
+                    Event::ChannelOpen(id, _) if id == channel_id => {
+                        is_open = true;
+                        last_heard = Instant::now();
+                        last_ping = Instant::now();
+                        if let Some(mut ch) = rtc.channel(channel_id) {
+                            ch.set_buffered_amount_low_threshold(SEND_BUFFER_HIGH / 2);
+                        }
+                        if let Some(tx) = open_tx.take() {
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                    Event::ChannelData(data) if data.id == channel_id => {
+                        last_heard = Instant::now();
+                        let Some((&kind, payload)) = data.data.split_first().filter(|_| data.binary) else {
+                            terminal_error = Some("invalid data channel frame".to_string());
+                            break;
+                        };
+                        match kind {
+                            FRAME_PING => {
+                                pending_frames.push_front(vec![FRAME_PONG]);
+                            }
+                            FRAME_PONG => {
+                                if let Some((started, waiter)) = ping_waiters.pop_front() {
+                                    let _ = waiter.send(Some(started.elapsed().as_secs_f64() * 1000.0));
+                                }
+                            }
+                            FRAME_MORE | FRAME_LAST => {
+                                if reassembly.len() + payload.len() > MAX_MESSAGE_BYTES {
+                                    terminal_error = Some("oversized data channel message".to_string());
+                                    break;
+                                }
+                                reassembly.extend_from_slice(payload);
+                                if kind == FRAME_LAST {
+                                    match String::from_utf8(std::mem::take(&mut reassembly)) {
+                                        Ok(text) => {
+                                            if incoming_tx.try_send(text).is_err() {
+                                                terminal_error = Some("incoming queue full".to_string());
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            terminal_error = Some("invalid UTF-8 data channel message".to_string());
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                terminal_error = Some("unknown data channel frame kind".to_string());
+                                break;
+                            }
+                        }
+                    }
+                    Event::ChannelClose(id) if id == channel_id => {
+                        terminal_error = Some("data channel closed".to_string());
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+        }
+        if let Some(err) = terminal_error {
+            break err;
+        }
+        if !rtc.is_alive() {
+            break "WebRTC peer closed".to_string();
+        }
+        let now = Instant::now();
+        if !is_open && now >= open_deadline {
+            break "WebRTC data channel open deadline exceeded".to_string();
+        }
+        if is_open {
+            if last_heard.elapsed() >= SILENCE_LIMIT {
+                break "direct path silent".to_string();
+            }
+            if last_ping.elapsed() >= KEEPALIVE_INTERVAL {
+                pending_frames.push_front(vec![FRAME_PING]);
+                last_ping = now;
+                continue;
+            }
+        }
+
+        if let Some(ref tc) = turn {
+            if last_turn_refresh.elapsed() >= tc.refresh_interval() {
+                tc.refresh(600).await;
+                last_turn_refresh = now;
+            }
+        }
+        // Never sleep while writable frames (especially FRAME_PONG or bulk chunks)
+        // can be pushed into SCTP immediately.
+        if is_open && !write_blocked && !pending_frames.is_empty() {
+            if let Some(mut ch) = rtc.channel(channel_id) {
+                let is_pong = pending_frames.front().and_then(|f| f.first()) == Some(&FRAME_PONG);
+                if is_pong || ch.buffered_amount() < SEND_BUFFER_HIGH {
+                    continue;
+                }
+            }
+        }
+
+        let wake_at = {
+            let mut target = next_timeout.unwrap_or_else(|| now + Duration::from_millis(50));
+            if !is_open {
+                target = target.min(open_deadline);
+            } else {
+                target = target.min(last_ping + KEEPALIVE_INTERVAL).min(last_heard + SILENCE_LIMIT);
+            }
+            target
+        };
+        let sleep_dur = wake_at.saturating_duration_since(Instant::now());
+
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_dur) => {
+                let _ = rtc.handle_input(Input::Timeout(Instant::now()));
+            }
+            Some((bytes, src, dst, from_turn)) = udp_rx.recv() => {
+                let mut batch = vec![(bytes, src, dst, from_turn)];
+                while batch.len() < 64 {
+                    match udp_rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(_) => break,
+                    }
+                }
+                let rx_now = Instant::now();
+                for (bytes, src, dst, from_turn) in batch {
+                    let packet = if from_turn {
+                        turn.as_mut()
+                            .and_then(|tc| tc.unwrap_datagram(&bytes))
+                            .map(|(peer, payload)| (payload, peer, dst))
+                    } else {
+                        Some((bytes, src, dst))
+                    };
+                    if let Some((payload, real_src, real_dst)) = packet {
+                        if let Ok(contents) = payload.as_slice().try_into() {
+                            let _ = rtc.handle_input(Input::Receive(
+                                rx_now,
+                                Receive {
+                                    proto: Protocol::Udp,
+                                    source: real_src,
+                                    destination: real_dst,
+                                    contents,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(DialCommand::Send(text)) => {
+                        let bytes = text.as_bytes();
+                        if bytes.is_empty() {
+                            pending_frames.push_back(vec![FRAME_LAST]);
+                        } else {
+                            let mut offset = 0;
+                            while offset < bytes.len() {
+                                let end = (offset + FRAGMENT_BYTES).min(bytes.len());
+                                let kind = if end < bytes.len() { FRAME_MORE } else { FRAME_LAST };
+                                let mut frame = Vec::with_capacity(1 + (end - offset));
+                                frame.push(kind);
+                                frame.extend_from_slice(&bytes[offset..end]);
+                                pending_frames.push_back(frame);
+                                offset = end;
+                            }
+                        }
+                    }
+                    Some(DialCommand::Ping(waiter)) => {
+                        if is_open {
+                            ping_waiters.push_back((Instant::now(), waiter));
+                            pending_frames.push_front(vec![FRAME_PING]);
+                        } else {
+                            let _ = waiter.send(None);
+                        }
+                    }
+                    Some(DialCommand::Close) | None => {
+                        rtc.disconnect();
+                        break "closed".to_string();
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(ref tc) = turn {
+        tc.refresh(0).await;
+    }
+    if let Some(tx) = open_tx.take() {
+        let _ = tx.send(Err(close_reason));
+    }
+    for (_, waiter) in ping_waiters {
+        let _ = waiter.send(None);
+    }
+    for task in reader_tasks {
+        task.abort();
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum StdioCommand {
+    Offer {
+        #[serde(default)]
+        stun_urls: Vec<String>,
+        #[serde(default)]
+        ice_servers: Vec<RelayIceServer>,
+        #[serde(default)]
+        relay_url: Option<String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    Answer {
+        sdp: String,
+    },
+    Send {
+        text: String,
+    },
+    Ping {
+        id: u64,
+    },
+    Close,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum StdioEvent<'a> {
+    Offer { sdp: &'a str },
+    Open,
+    Message { text: &'a str },
+    Pong { id: u64, rtt_ms: Option<f64> },
+    Close { reason: &'a str },
+    Error { message: &'a str },
+}
+
+fn write_event(event: &StdioEvent<'_>) -> Result<(), std::io::Error> {
+    let mut line = serde_json::to_string(event).unwrap_or_default();
+    line.push('\n');
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    lock.write_all(line.as_bytes())?;
+    lock.flush()
+}
+
+/// Entrypoint for `chariox-kernel --rtc-dial`: exposes the shared `str0m`
+/// WebRTC dialer over stdin/stdout NDJSON with zero local network listeners.
+pub async fn run_cli_rtc_dial() -> Result<(), String> {
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(raw) => {
+                    if stdin_tx.send(raw).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let first_line = stdin_rx
+        .recv()
+        .await
+        .ok_or_else(|| "stdin closed before offer command".to_string())?;
+    let StdioCommand::Offer {
+        stun_urls,
+        ice_servers,
+        relay_url,
+        timeout_ms,
+    } = serde_json::from_str::<StdioCommand>(&first_line).map_err(|e| e.to_string())?
+    else {
+        let _ = write_event(&StdioEvent::Error {
+            message: "expected offer command first",
+        });
+        return Err("expected offer command first".to_string());
+    };
+    let stun_servers = resolve_stun_hosts(&stun_urls).await;
+    let pending = match create_offer(RtcDialOptions {
+        stun_servers,
+        ice_servers,
+        relay_url,
+        connect_timeout: Duration::from_millis(timeout_ms.unwrap_or(4_000)),
+        ..RtcDialOptions::default()
+    })
+    .await
+    {
+        Ok(p) => p,
+        Err(message) => {
+            let _ = write_event(&StdioEvent::Error { message: &message });
+            return Err(message);
+        }
+    };
+    write_event(&StdioEvent::Offer {
+        sdp: pending.offer_sdp(),
+    })
+    .map_err(|e| e.to_string())?;
+
+    let second_line = stdin_rx
+        .recv()
+        .await
+        .ok_or_else(|| "stdin closed before answer command".to_string())?;
+    let StdioCommand::Answer { sdp } =
+        serde_json::from_str::<StdioCommand>(&second_line).map_err(|e| e.to_string())?
+    else {
+        let _ = write_event(&StdioEvent::Error {
+            message: "expected answer command",
+        });
+        return Err("expected answer command".to_string());
+    };
+    let mut handle = match pending.connect(&sdp).await {
+        Ok(h) => h,
+        Err(message) => {
+            let _ = write_event(&StdioEvent::Error { message: &message });
+            return Err(message);
+        }
+    };
+    write_event(&StdioEvent::Open).map_err(|e| e.to_string())?;
+
+    let sender = handle.clone_sender();
+    let (pong_tx, mut pong_rx) = mpsc::channel::<(u64, Option<f64>)>(32);
+
+    loop {
+        tokio::select! {
+            line = stdin_rx.recv() => {
+                match line {
+                    Some(raw) => {
+                        match serde_json::from_str::<StdioCommand>(&raw) {
+                            Ok(StdioCommand::Send { text }) => {
+                                if sender.send_text(text).await.is_err() {
+                                    let _ = write_event(&StdioEvent::Close { reason: "send failed" });
+                                    break;
+                                }
+                            }
+                            Ok(StdioCommand::Ping { id }) => {
+                                let sender = sender.clone();
+                                let pong_tx = pong_tx.clone();
+                                tokio::spawn(async move {
+                                    let rtt_ms = sender.ping_rtt_ms().await;
+                                    let _ = pong_tx.send((id, rtt_ms)).await;
+                                });
+                            }
+                            Ok(StdioCommand::Close) => {
+                                handle.close();
+                                let _ = write_event(&StdioEvent::Close { reason: "client closed" });
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => {
+                        handle.close();
+                        break;
+                    }
+                }
+            }
+            incoming = handle.incoming_rx.recv() => {
+                match incoming {
+                    Some(text) => {
+                        if write_event(&StdioEvent::Message { text: &text }).is_err() {
+                            handle.close();
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = write_event(&StdioEvent::Close { reason: "direct channel closed" });
+                        break;
+                    }
+                }
+            }
+            Some((id, rtt_ms)) = pong_rx.recv() => {
+                if write_event(&StdioEvent::Pong { id, rtt_ms }).is_err() {
+                    handle.close();
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}

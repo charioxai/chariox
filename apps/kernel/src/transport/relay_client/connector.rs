@@ -1077,6 +1077,8 @@ async fn run_daemon_relay_connector_inner(
                     }
                     Some(Ok(())) => {
                         registration_backoff = registration::RefusalBackoff::default();
+                        state.write().await.router_weak = Some(Arc::downgrade(&router));
+                        local_browser.warm_direct_endpoint(relay_url.clone());
                     }
                 }
                 let replayed_display_tunnel_count =

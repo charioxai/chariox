@@ -92,6 +92,13 @@ export class KernelPendingRequestRegistry {
     return pending
   }
 
+  hasPending(lane: KernelSocketLane): boolean {
+    for (const pending of this.pending.values()) {
+      if (pending.lane === lane) return true
+    }
+    return false
+  }
+
   rejectMatching(message: string, lane?: KernelSocketLane): void {
     const pendingEntries = Array.from(this.pending.entries())
       .filter(([, pending]) => !lane || pending.lane === lane)

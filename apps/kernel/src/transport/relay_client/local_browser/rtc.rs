@@ -36,7 +36,7 @@ use super::*;
 
 pub(super) const UDP_PORT_ENV: &str = "CHARIOX_KERNEL_DIRECT_UDP_PORT";
 /// The UDP port of the STUN responder on the relay's host (3478 unless set): a lab or a relay on another port can answer.
-pub(super) const STUN_PORT_ENV: &str = "CHARIOX_KERNEL_DIRECT_STUN_PORT";
+pub(in crate::transport::relay_client) const STUN_PORT_ENV: &str = "CHARIOX_KERNEL_DIRECT_STUN_PORT";
 /// Row 252: with nothing learned yet, an answer waits at most this long for the reflexive lookup (a prompt STUN answer still makes
 /// the first answer, as a browser behind another NAT needs it); an unanswered lookup no longer holds the grant for 300 + 400 ms.
 const REFLEXIVE_FIRST_WAIT: Duration = Duration::from_millis(100);
@@ -82,6 +82,7 @@ pub(in crate::transport::relay_client) struct RtcEndpoint {
     stun_port: u16,
     state: Mutex<Option<Bound>>,
     reflexive: Arc<std::sync::Mutex<ReflexiveCache>>,
+    port_mapper: super::port_mapping::PortMapper,
 }
 
 type ReflexivePairs = Vec<(SocketAddr, SocketAddr)>;
@@ -138,6 +139,7 @@ impl RtcEndpoint {
                 .unwrap_or(stun::DEFAULT_PORT),
             state: Mutex::new(None),
             reflexive: Arc::default(),
+            port_mapper: super::port_mapping::PortMapper::new(),
         }
     }
 
@@ -162,6 +164,7 @@ impl RtcEndpoint {
         let offer = SdpOffer::from_sdp_string(offer)
             .map_err(|_| invalid_offer("WebRTC offer is not valid SDP"))?;
         let bound = self.bind(&direct).await?;
+        self.port_mapper.ensure_mapped(bound.addresses.clone());
         let relay_url = direct
             .upgrade()
             .and_then(|direct| direct.router.relay_config_snapshot().relay_url);
@@ -177,7 +180,13 @@ impl RtcEndpoint {
                 rtc.add_local_candidate(candidate);
             }
         }
-        for (mapped, base) in reflexive {
+        let mut external_candidates = self.port_mapper.mapped_candidates();
+        for pair in reflexive {
+            if !external_candidates.contains(&pair) {
+                external_candidates.push(pair);
+            }
+        }
+        for (mapped, base) in external_candidates {
             if let Ok(candidate) = Candidate::server_reflexive(mapped, base, "udp") {
                 rtc.add_local_candidate(candidate);
             }
@@ -245,7 +254,48 @@ impl RtcEndpoint {
             .unwrap_or_default()
     }
 
+    /// Pre-binds UDP sockets and starts background STUN reflexive discovery
+    /// when the kernel connects to a relay so the first direct grant never waits on STUN.
+    pub(super) async fn warm_reflexive(
+        &self,
+        direct: std::sync::Weak<LocalBrowserDirect>,
+        relay_url: String,
+    ) {
+        if self.port.is_none() {
+            return;
+        }
+        let Ok(bound) = self.bind(&direct).await else {
+            return;
+        };
+        self.port_mapper.ensure_mapped(bound.addresses.clone());
+        let key = (bound.addresses.clone(), relay_url.clone());
+        let mut cache = self.reflexive.lock().expect("reflexive cache poisoned");
+        if cache.key.as_ref() != Some(&key) {
+            *cache = ReflexiveCache {
+                key: Some(key.clone()),
+                ..ReflexiveCache::default()
+            };
+        }
+        let stale = cache
+            .found
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= REFLEXIVE_REFRESH);
+        if stale && cache.looking.is_none() {
+            let (done, wait) = watch::channel(false);
+            cache.looking = Some(wait);
+            tokio::spawn(learn_reflexive(
+                Arc::clone(&self.reflexive),
+                bound,
+                relay_url,
+                self.stun_port,
+                key,
+                done,
+            ));
+        }
+    }
+
     pub(super) async fn wait_stopped(&self) {
+        self.port_mapper.release_all().await;
         let Some(mut stopped) = self
             .state
             .lock()
@@ -453,7 +503,7 @@ async fn stun_servers(relay_url: &str, port: u16) -> Vec<SocketAddr> {
     }
 }
 
-fn crypto_provider() -> Arc<str0m::config::CryptoProvider> {
+pub(in crate::transport::relay_client) fn crypto_provider() -> Arc<str0m::config::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<str0m::config::CryptoProvider>> = OnceLock::new();
     Arc::clone(PROVIDER.get_or_init(|| Arc::new(str0m::crypto::from_feature_flags())))
 }
@@ -465,7 +515,7 @@ fn invalid_offer(message: &str) -> RelayError {
 /// Unicast interface addresses a peer could reach: LAN, public and VPN
 /// (Tailscale is an interface like any other). Loopback and link-local are
 /// left out; a same-machine browser reaches the LAN address.
-pub(super) fn host_addresses() -> Vec<IpAddr> {
+pub(in crate::transport::relay_client) fn host_addresses() -> Vec<IpAddr> {
     let mut addresses = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `list` with a linked list we free below.
@@ -800,6 +850,8 @@ async fn poll_peer(
                 Event::ChannelData(data) => {
                     if !receive(peer, data.id, data.binary, &data.data) {
                         peer.rtc.disconnect();
+                    } else if peer.channel.as_ref().is_some_and(|c| !c.pending.is_empty()) {
+                        flush_outgoing(peer);
                     }
                 }
                 Event::ChannelClose(id) => {
@@ -912,7 +964,7 @@ fn receive(peer: &mut Peer, id: ChannelId, binary: bool, data: &[u8]) -> bool {
     let message = match kind {
         FRAME_PONG => Message::Pong(Vec::new().into()),
         FRAME_PING => {
-            channel.pending.push_back(vec![FRAME_PONG]);
+            channel.pending.push_front(vec![FRAME_PONG]);
             return true;
         }
         FRAME_MORE | FRAME_LAST => {

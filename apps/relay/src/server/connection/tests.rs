@@ -1789,6 +1789,7 @@ async fn mp11_initial535_pin_is_checked_at_the_subscription_sender_transaction()
             verified_identity: &mut identity,
             auth_expiry_deadline: &mut expiry,
             initial_resume_negotiated: true,
+            turn: None,
         },
     );
     tokio::pin!(admitting);

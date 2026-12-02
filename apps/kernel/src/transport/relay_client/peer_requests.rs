@@ -30,6 +30,25 @@ pub(super) async fn handle_daemon_peer_request(
     caller_identity: Option<RelayCallerIdentity>,
     encrypted_request: EncryptedRelayPayload,
 ) -> RelayRequestOutcome {
+    handle_daemon_peer_request_inner(
+        router,
+        state,
+        from_daemon_id,
+        caller_identity,
+        encrypted_request,
+        false,
+    )
+    .await
+}
+
+pub(super) async fn handle_daemon_peer_request_inner(
+    router: &Arc<CommandRouter>,
+    state: &Arc<RwLock<RelayClientState>>,
+    from_daemon_id: &str,
+    caller_identity: Option<RelayCallerIdentity>,
+    encrypted_request: EncryptedRelayPayload,
+    via_direct: bool,
+) -> RelayRequestOutcome {
     if let Err(error) =
         validate_optional_daemon_sender(caller_identity.as_ref(), &encrypted_request)
     {
@@ -98,6 +117,90 @@ pub(super) async fn handle_daemon_peer_request(
         if let Some(release) = release {
             let _ = release.await;
         }
+    }
+    if let RelayPeerRequest::PeerDirectConnect { offer } = request {
+        if via_direct {
+            return RelayRequestOutcome {
+                display_event: None,
+                encrypted_response: None,
+                error: Some(relay_error(
+                    "peer_direct_unavailable",
+                    "peer direct connect is only issued over the relay",
+                    false,
+                )),
+            };
+        }
+        let stable_sender = stable_peer_daemon_id(from_daemon_id);
+        let pinned_match = state
+            .read()
+            .await
+            .pinned_peer_public_key(stable_sender)
+            .as_deref()
+            == Some(requester_public_key.as_str());
+        if !pinned_match
+            && require_bound_daemon_sender(caller_identity.as_ref(), &encrypted_request).is_err()
+        {
+            return RelayRequestOutcome {
+                display_event: None,
+                encrypted_response: None,
+                error: Some(relay_error(
+                    "unauthorized",
+                    "peer direct connect requires an authenticated kernel peer",
+                    false,
+                )),
+            };
+        }
+        let peer_direct = Arc::clone(&state.read().await.peer_direct);
+        return match peer_direct
+            .accept_peer_direct_connect(
+                Arc::clone(router),
+                Arc::clone(state),
+                stable_sender,
+                &requester_public_key,
+                caller_identity,
+                &offer,
+            )
+            .await
+        {
+            Ok(response) => {
+                encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+            }
+            Err(error) => RelayRequestOutcome {
+                display_event: None,
+                encrypted_response: None,
+                error: Some(error),
+            },
+        };
+    }
+    if let RelayPeerRequest::PeerDirectRenew { grant, sequence } = request {
+        if via_direct {
+            return RelayRequestOutcome {
+                display_event: None,
+                encrypted_response: None,
+                error: Some(relay_error(
+                    "peer_direct_unavailable",
+                    "peer direct lease renewal requires the relay",
+                    false,
+                )),
+            };
+        }
+        let stable_sender = stable_peer_daemon_id(from_daemon_id);
+        let peer_direct = Arc::clone(&state.read().await.peer_direct);
+        return match peer_direct.renew_peer_direct_lease(
+            stable_sender,
+            &requester_public_key,
+            &grant,
+            sequence,
+        ) {
+            Ok(response) => {
+                encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+            }
+            Err(error) => RelayRequestOutcome {
+                display_event: None,
+                encrypted_response: None,
+                error: Some(error),
+            },
+        };
     }
     if let RelayPeerRequest::RequestProviderAccountCopy { request } = request {
         let result = match require_bound_managed_context_sender(
@@ -2376,6 +2479,9 @@ pub(super) async fn handle_daemon_peer_request(
                 Ok(response) => response,
                 Err(error) => managed_context_failure_response(&error),
             }
+        }
+        RelayPeerRequest::PeerDirectConnect { .. } | RelayPeerRequest::PeerDirectRenew { .. } => {
+            unreachable!("peer direct signaling is handled before main dispatch")
         }
     };
     match router.with_forwarded_response_authority(|| {

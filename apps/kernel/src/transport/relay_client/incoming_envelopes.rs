@@ -593,6 +593,9 @@ pub(super) async fn handle_parsed_incoming_envelope(
         response @ RelayEnvelope::ClientMetadataResponse { .. } => {
             super::metadata_client::resolve_pending_metadata_response(state, response).await;
         }
+        RelayEnvelope::DaemonIceServers { ice_servers } => {
+            state.write().await.ice_servers = ice_servers;
+        }
         _ => {}
     }
     Ok(())

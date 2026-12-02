@@ -263,6 +263,8 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::GetManagedContextImportStatus { .. } => {
             "get_managed_context_import_status"
         }
+        RelayPeerRequest::PeerDirectConnect { .. } => "peer_direct_connect",
+        RelayPeerRequest::PeerDirectRenew { .. } => "peer_direct_renew",
     }
 }
 

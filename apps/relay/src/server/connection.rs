@@ -168,6 +168,7 @@ fn is_transport_ack(text: &str) -> bool {
         })
 }
 
+#[cfg(test)]
 pub(crate) async fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
@@ -175,6 +176,27 @@ pub(crate) async fn handle_connection(
     auth_verifier: RelayAuthVerifier,
     relay_request_counter: Arc<AtomicU64>,
     meter: UsageMeter,
+) -> Result<(), std::io::Error> {
+    handle_connection_with_turn(
+        stream,
+        peer_addr,
+        registry,
+        auth_verifier,
+        relay_request_counter,
+        meter,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn handle_connection_with_turn(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    registry: Arc<RwLock<RelayRegistry>>,
+    auth_verifier: RelayAuthVerifier,
+    relay_request_counter: Arc<AtomicU64>,
+    meter: UsageMeter,
+    turn: Option<Arc<crate::turn::TurnService>>,
 ) -> Result<(), std::io::Error> {
     stream.set_nodelay(true)?;
     let mut chunks = false;
@@ -679,6 +701,23 @@ pub(crate) async fn handle_connection(
                             if registration.local_protocol.is_some_and(|version| version >= DAEMON_REGISTERED_PROTOCOL) {
                                 send_envelope(&outgoing_tx, &RelayEnvelope::DaemonRegistered)?;
                             }
+                            if let Some(turn_service) = turn.as_ref() {
+                                let ice_servers = turn_service.admit_session(
+                                    &identity.realm_id,
+                                    Some(&registration.daemon_id),
+                                    peer_addr.ip(),
+                                    &identity.subject,
+                                    identity.token_id.clone(),
+                                    identity.expires_at_ms,
+                                    true,
+                                );
+                                if !ice_servers.is_empty() {
+                                    let _ = send_envelope(
+                                        &outgoing_tx,
+                                        &RelayEnvelope::DaemonIceServers { ice_servers },
+                                    );
+                                }
+                            }
                             verified_identity = Some(identity.clone());
                             registered_daemon_key = Some(daemon_key.clone());
                             guard.peers.retain(|addr, peer| {
@@ -803,7 +842,7 @@ pub(crate) async fn handle_connection(
                             if !client_connect::admit(envelope,client_connect::ClientConnectContext {
                                 registry:&registry,routes:&routes,auth_verifier:&auth_verifier,peer_addr,
                                 outgoing_tx:&outgoing_tx,relay_request_counter:&relay_request_counter,
-                                connection_meter:&connection_meter,verified_identity:&mut verified_identity,auth_expiry_deadline:&mut auth_expiry_deadline,initial_resume_negotiated,
+                                connection_meter:&connection_meter,turn:turn.as_ref(),verified_identity:&mut verified_identity,auth_expiry_deadline:&mut auth_expiry_deadline,initial_resume_negotiated,
                             }).await? { break; }
                         }
                         RelayEnvelope::ClientMetadataRequest {
@@ -1322,6 +1361,7 @@ pub(crate) async fn handle_connection(
                             break;
                         }
                         RelayEnvelope::DaemonRegistered
+                        | RelayEnvelope::DaemonIceServers { .. }
                         | RelayEnvelope::ClientConnected { .. }
                         | RelayEnvelope::ClientMetadataResponse { .. }
                         | RelayEnvelope::DaemonPeerResponse { .. }

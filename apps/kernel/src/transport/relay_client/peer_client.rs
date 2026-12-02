@@ -229,7 +229,11 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     let cleanup_resource =
         cleanup_request_resource(&request).map(|(code, id)| (code, id.to_string()));
     let expected_public_key = target_public_key.to_string();
-    let (request_id, response_rx, outgoing_tx, encrypted_request) = {
+    let is_peer_direct_signaling = matches!(
+        request,
+        RelayPeerRequest::PeerDirectConnect { .. } | RelayPeerRequest::PeerDirectRenew { .. }
+    );
+    let (request_id, response_rx, outgoing_tx, encrypted_request, peer_direct, router_opt) = {
         let mut guard = state.write().await;
         // No await separates this check from inserting and enqueuing the request.
         authorize()?;
@@ -259,7 +263,14 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         guard
             .pending_peer_requests
             .insert(request_id.clone(), response_tx);
-        (request_id, response_rx, outgoing_tx, encrypted_request)
+        (
+            request_id,
+            response_rx,
+            outgoing_tx,
+            encrypted_request,
+            Arc::clone(&guard.peer_direct),
+            guard.router_weak.as_ref().and_then(|w| w.upgrade()),
+        )
     };
     let trace = RelayPeerRequestTrace::new(
         &request_id,
@@ -270,23 +281,41 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
             .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0),
     );
-    let envelope = RelayEnvelope::DaemonPeerRequest {
-        request_id: request_id.clone(),
-        target,
-        encrypted_request,
-    };
-    chariox_relay::transport_timing::record(
-        "kernel_peer_enqueue",
-        chariox_relay::transport_timing::envelope_signature(&envelope),
-    );
-    if send_outgoing_envelope(&outgoing_tx, envelope).is_err() {
-        let mut guard = state.write().await;
-        guard.pending_peer_requests.remove(&request_id);
-        trace.log_completed("send_failed", Some("relay is not connected"), None);
-        return Err(DaemonError::LocalTransport {
-            operation: "send relay peer request",
-            message: "relay is not connected".to_string(),
-        });
+    let sent_direct = !is_peer_direct_signaling
+        && peer_direct.try_send_peer_request(
+            &expected_kernel_id,
+            &expected_public_key,
+            &request_id,
+            &encrypted_request,
+        );
+    if !sent_direct {
+        if !is_peer_direct_signaling {
+            peer_direct.ensure_direct_channel_background(
+                router_opt,
+                config.clone(),
+                Arc::clone(state),
+                expected_kernel_id.clone(),
+                expected_public_key.clone(),
+            );
+        }
+        let envelope = RelayEnvelope::DaemonPeerRequest {
+            request_id: request_id.clone(),
+            target,
+            encrypted_request,
+        };
+        chariox_relay::transport_timing::record(
+            "kernel_peer_enqueue",
+            chariox_relay::transport_timing::envelope_signature(&envelope),
+        );
+        if send_outgoing_envelope(&outgoing_tx, envelope).is_err() {
+            let mut guard = state.write().await;
+            guard.pending_peer_requests.remove(&request_id);
+            trace.log_completed("send_failed", Some("relay is not connected"), None);
+            return Err(DaemonError::LocalTransport {
+                operation: "send relay peer request",
+                message: "relay is not connected".to_string(),
+            });
+        }
     }
     let response_deadline = response_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     let private_key = config.relay_private_key.clone();
