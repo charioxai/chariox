@@ -481,8 +481,9 @@ async fn a_blocked_question_stored_before_the_work_rename_stays_one_card_after_a
 
 /// Review 1868: a parent holds a blocked work's Question, and the kernel before the work rename
 /// stored the card and the parent's urgent notice under `task-blocked-…`, with its "Stop <name>'s
-/// task" choice. After the upgrade the parent has one notice, naming the card's new id and its
-/// Cancel wording, and its answer settles that one card.
+/// task" choice, and the person renames the child while its Question waits. After the upgrade the
+/// parent has the same notice, naming the card's new id and its wording under the child's new
+/// name, and its answer settles that one card.
 #[tokio::test]
 async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_after_a_restart() {
     let t = tree(
@@ -523,7 +524,7 @@ async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_aft
             .unwrap()["label"]
             .clone()
     };
-    let wording = cancel(&notices[0].payload);
+    let (sequence, state) = (notices[0].sequence, notices[0].state.clone());
     // What the previous kernel stored: the Room's card and the parent's notice under the old id,
     // both with the old wording of the stop choice.
     let old = |value: &str| value.replacen("work-blocked-", "task-blocked-", 1);
@@ -571,6 +572,15 @@ async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_aft
     )
     .unwrap();
     drop(db);
+    t.runtime
+        .alias_agent(
+            &t.room,
+            &t.c,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("c-renamed".into()),
+        )
+        .await
+        .unwrap();
     // A restart: the store opens again, the Room loads as stored and no reply channel survives.
     crate::durable_state::DurableKernelStateStore::open(store.path().to_owned()).unwrap();
     t.runtime
@@ -589,13 +599,32 @@ async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_aft
         1,
         "one notice after the upgrade: {notices:?}"
     );
+    assert_eq!(notices[0].sequence, sequence, "the same notice");
+    assert_eq!(notices[0].state, state);
     assert_eq!(notices[0].payload["interaction_id"], id.as_str());
     assert!(notices[0].occurrence_id.contains(&id));
+    let reopened = t
+        .session()
+        .active_interactions()
+        .iter()
+        .find(|card| card.id() == id)
+        .unwrap()
+        .choices()
+        .iter()
+        .find(|choice| choice.id() == "stop")
+        .unwrap()
+        .label()
+        .to_owned();
+    assert_eq!(
+        reopened,
+        crate::session::question_cancel_label(Some("c-renamed"))
+    );
     assert_eq!(
         cancel(&notices[0].payload),
-        wording,
+        reopened.as_str(),
         "the notice names the wait as the reopened card does"
     );
+    assert_eq!(notices[0].payload["child_alias"], "c-renamed");
     assert_eq!(
         t.runtime
             .answer_child_decision(&t.room, &t.p, &id, "Use main")

@@ -1853,6 +1853,14 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
                 return Ok(p);
             }
         }
+        // A holder's `child_decision` notice is the card as it is now. Recovery reopens a card
+        // with the asking agent's current name, so the same holder tenure's notice takes the
+        // reopened card's words and keeps its sequence and delivery state.
+        if e.kind == "child_decision" && p.kind == e.kind && p.payload != e.payload {
+            p.payload = e.payload;
+            save_event(tx, &p)?;
+            return Ok(p);
+        }
         if p.payload != e.payload
             || p.kind != e.kind
             || p.urgent != e.urgent
