@@ -1052,6 +1052,36 @@ mod tests {
         assert_eq!(settled.reason.as_deref(), Some("Kernel restarted"));
     }
 
+    /// Every read of a Setup run an earlier life left asks its run to end
+    /// again; while that run stays populated, its cgroup and unit wait for
+    /// removal once, however often the run is read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rereading_a_setup_whose_earlier_run_stays_populated_keeps_one_pending_removal() {
+        use crate::runtime::process_resources::{OtherKernelRun, Run};
+        let mut command = std::process::Command::new("sleep");
+        command
+            .arg("306")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let dir = scratch();
+        let earlier = OtherKernelRun::spawn(&format!("chariox-{}", rand::random::<u32>()), command);
+        saved_running(&dir, "op-pinned", Some(earlier.path.clone()));
+        Run::withhold_kill_for_test(earlier.child.id(), true);
+        let after = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
+        for _ in 0..5 {
+            let view = after.get("op-pinned").unwrap().unwrap();
+            assert_eq!(view.state, EnvironmentOperationState::Running);
+        }
+        let run = Run::removals_pending_for_test(&earlier.path);
+        let unit = Run::removals_pending_for_test(earlier.path.parent().unwrap());
+        Run::withhold_kill_for_test(earlier.child.id(), false);
+        drop(earlier);
+        assert_eq!(run, 1, "the populated run waits for removal {run} times");
+        assert_eq!(unit, 1, "the run's unit waits for removal {unit} times");
+    }
+
     #[cfg(target_os = "linux")]
     fn exited(child: &mut std::process::Child) -> bool {
         (0..200).any(|_| {

@@ -477,16 +477,30 @@ impl Drop for Domain {
 /// Run and unit cgroups killed but not yet empty, removed once they are.
 static LEFT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Removes `path` now if it is empty, else keeps it for a later attempt;
-/// retries the cgroups left earlier, deepest first.
+/// Removes `path` now if it is empty, else keeps it, once, for a later
+/// attempt; retries the cgroups left earlier, deepest first.
 fn remove_later(path: &Path) {
     let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
-    left.push(path.to_path_buf());
+    // A run that stays populated is taken and dropped again on every read
+    // of the record that names it.
+    if !left.iter().any(|left| left == path) {
+        left.push(path.to_path_buf());
+    }
     left.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     left.retain(|path| {
         remove_empty(path);
         path.exists()
     });
+}
+
+/// How often `path` waits for a later removal.
+#[cfg(test)]
+pub(super) fn removals_pending(path: &Path) -> usize {
+    LEFT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|left| *left == path)
+        .count()
 }
 
 /// A cgroup that cannot be read (short of descriptors) may still hold processes.

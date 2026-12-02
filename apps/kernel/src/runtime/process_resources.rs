@@ -372,6 +372,12 @@ impl Run {
             .insert(self.0.domain.path().to_path_buf(), times);
     }
 
+    /// How often the cgroup at `path` waits for a later removal.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn removals_pending_for_test(path: &std::path::Path) -> usize {
+        cgroup::removals_pending(path)
+    }
+
     /// Where the run is, for a record a later kernel life reads (`Run::adopt`).
     #[cfg(target_os = "linux")]
     pub(crate) fn path(&self) -> &std::path::Path {
