@@ -6,6 +6,7 @@ mod goal_yields;
 mod open_sources;
 mod owner_wait;
 mod stale_waits;
+mod timer_fire_lifecycle;
 mod unwaited_timers;
 mod wakeable_agents;
 struct Fixture {

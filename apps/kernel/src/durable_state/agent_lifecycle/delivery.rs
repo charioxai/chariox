@@ -478,7 +478,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             let refused = matches!(state.as_str(), "rejected" | "recovered");
             e.state = if refused {
-                super::wakes::requeued_state(tx, &e)?.into()
+                super::wakes::requeued_state(&e).into()
             } else {
                 state
             };

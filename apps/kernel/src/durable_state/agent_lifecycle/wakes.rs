@@ -464,44 +464,51 @@ fn handle_cancel_receipt(tx: &Transaction<'_>, wake: &AgentWake) -> Result<(), D
     Ok(())
 }
 
-/// The state of a fire handed back to the queue by a refusal: a cancelled timer's fire is
-/// retired, so none starts a turn after the cancel (`retire_queued_fires` covers those queued).
-pub(super) fn requeued_state(
-    tx: &Transaction<'_>,
-    e: &InboxEvent,
-) -> Result<&'static str, DaemonError> {
-    if e.kind != "timer_fired" {
-        return Ok("pending");
+/// The state of a fire handed back to the queue (a refusal, a restart, a steer its turn never
+/// read): a fire its timer's cancel retired (`retire_fires`) expires, so none starts a turn after
+/// the cancel. The decision is on the fire itself, not on the wake row that history retention
+/// may drop before the fire's receipt arrives.
+pub(super) fn requeued_state(e: &InboxEvent) -> &'static str {
+    if e.kind == "timer_fired" && e.payload[TIMER_CANCELLED] == true {
+        "expired"
+    } else {
+        "pending"
     }
-    let cancelled: bool = tx
-        .query_row("SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE id=?1 AND room_id=?2 AND agent_id=?3 AND json_extract(payload,'$.state')='cancelled')", params![e.source_id, e.room_id, e.agent_id], |r| r.get(0))
-        .map_err(sql)?;
-    Ok(if cancelled { "expired" } else { "pending" })
 }
 
-/// A cancelled timer takes its fires still queued for the agent with it: none of them starts a
-/// turn after the cancel. Returns the wake as their retirement left it.
-fn retire_queued_fires(tx: &Transaction<'_>, wake: AgentWake) -> Result<AgentWake, DaemonError> {
+/// Marks a fire whose timer was cancelled after the fire was admitted to a turn.
+const TIMER_CANCELLED: &str = "timer_cancelled";
+
+/// A cancelled timer retires its fires the agent has not read: none of them starts a turn after
+/// the cancel. A queued fire expires now; one already admitted to a turn keeps its attempt and
+/// carries the cancel, so whatever would hand it back to the queue retires it (`requeued_state`).
+fn retire_fires(tx: &Transaction<'_>, wake: &mut AgentWake) -> Result<(), DaemonError> {
     if wake.kind != "timer" {
-        return Ok(wake);
+        return Ok(());
     }
-    let queued: Vec<i64> = tx
-        .prepare("SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.kind')='timer_fired' AND json_extract(payload,'$.state')='pending'")
+    let open: Vec<i64> = tx
+        .prepare("SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.kind')='timer_fired' AND json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed')")
         .and_then(|mut q| {
             q.query_map(params![wake.room_id, wake.agent_id, wake.id], |r| r.get(0))?
                 .collect()
         })
         .map_err(sql)?;
-    if queued.is_empty() {
-        return Ok(wake);
+    if open.is_empty() {
+        return Ok(());
     }
-    for sequence in queued {
+    for sequence in open {
         let mut e = get_event(tx, &wake.room_id, &wake.agent_id, sequence as u64)?;
-        e.state = "expired".into();
-        save_event(tx, &e)?;
-        record_delivery(tx, &e)?;
+        if e.state == "pending" {
+            e.state = "expired".into();
+            save_event(tx, &e)?;
+            record_delivery(tx, &e)?;
+        } else {
+            e.payload[TIMER_CANCELLED] = true.into();
+            save_event(tx, &e)?;
+        }
     }
-    load_wake(tx, &wake.id)
+    *wake = load_wake(tx, &wake.id)?;
+    Ok(())
 }
 
 fn cancel_settle(tx: &Transaction<'_>, wake: &mut AgentWake, now: u64) -> Result<(), DaemonError> {
@@ -529,7 +536,8 @@ fn cancel_settle_because(
         answer,
         now,
         false,
-    )
+    )?;
+    retire_fires(tx, wake)
 }
 
 fn fire_one(
@@ -1043,7 +1051,6 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                         }
                     }
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
-                    wake = retire_queued_fires(tx, wake)?;
                     task = load(tx, &wake.task_id)?;
                 }
                 if let Some(obligation) = task.obligations.iter_mut().find(|o| o.id == id) {
@@ -1142,7 +1149,6 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     cancel_settle(tx, &mut wake, crate::session::unix_epoch_ms())?;
                 }
             }
-            let wake = retire_queued_fires(tx, wake)?;
             Ok(Outcome::Wakes(vec![wake]))
         }
         Operation::CancelOwnerWait {
