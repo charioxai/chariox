@@ -1029,6 +1029,7 @@ mod tests {
         let started = crate::app::StartedProviderLaunch {
             run: run.clone(),
             previous_active_run_id: None,
+            older_launches: Vec::new(),
             provider_credential_env: prepared.provider_credential_env.clone(),
         };
         let completed = runtime

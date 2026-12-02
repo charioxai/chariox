@@ -904,12 +904,9 @@ impl KernelRuntimeState {
         session_id: &str,
         projected_run_id: &str,
     ) -> Result<(), DaemonError> {
-        if let Some(mut lost_run) = self.owned.provider_run_projection.get(projected_run_id) {
-            lost_run.mark_ended();
+        if let Some(lost_run) = self.owned.provider_run_projection.get(projected_run_id) {
             self.owned
-                .clear_active_provider_run_session_pointer(session_id, lost_run.id())?;
-            self.owned.clear_prompt_activity(lost_run.id());
-            self.owned.provider_run_projection.update(lost_run);
+                .end_projected_provider_run(session_id, lost_run)?;
         }
         Ok(())
     }

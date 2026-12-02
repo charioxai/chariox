@@ -325,7 +325,7 @@ impl KernelRuntimeOwnedState {
                     .get_for_agent(session_id, agent.id())
             });
 
-        if let Some(mut projected_run) = projected_run {
+        if let Some(projected_run) = projected_run {
             if self.provider_run_has_active_prompt(session_id, &projected_run)? {
                 return Err(DaemonError::LocalTransport {
                     operation: "move agent to local",
@@ -335,13 +335,11 @@ impl KernelRuntimeOwnedState {
                     ),
                 });
             }
+            let run_id = projected_run.id().to_string();
             if projected_run.state() != crate::provider::ProviderRunState::Ended {
-                projected_run.mark_ended();
-                self.clear_active_provider_run_session_pointer(session_id, projected_run.id())?;
-                self.clear_prompt_activity(projected_run.id());
-                self.provider_run_projection.update(projected_run.clone());
+                self.end_projected_provider_run(session_id, projected_run)?;
             }
-            Ok(Some(projected_run.id().to_string()))
+            Ok(Some(run_id))
         } else {
             Ok(None)
         }
@@ -426,12 +424,9 @@ impl KernelRuntimeOwnedState {
         // home projections, absent from provider_store: retain their ended state
         // for readers and clear routing before another agent's cleanup uses it.
         if agent.remote_execution().is_some() {
-            for mut run in self.provider_run_projection.list_for_session(&session_id) {
+            for run in self.provider_run_projection.list_for_session(&session_id) {
                 if run.agent_instance_id() == Some(agent_id) {
-                    run.mark_ended();
-                    self.clear_active_provider_run_session_pointer(&session_id, run.id())?;
-                    self.clear_prompt_activity(run.id());
-                    self.provider_run_projection.update(run);
+                    self.end_projected_provider_run(&session_id, run)?;
                 }
             }
         }

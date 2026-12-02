@@ -228,3 +228,82 @@ async fn a_leased_turn_takes_a_mode_change_without_ending() {
         Some(turn.prompt_id.as_str())
     );
 }
+
+/// Row 361: a leased agent's turn was delivered before a cold restart, and the process started
+/// for its continuation exited before the continuation reached it. The continuation goes to a
+/// new process launched from the lease, with the lease's MCP servers, not to an ordinary run.
+#[tokio::test]
+async fn a_leased_restart_continuation_moves_off_an_ended_run_to_a_leased_process() {
+    let turn = running_leased_turn().await;
+    let session_id = turn.leased.backing_session_id.clone();
+    let agent_id = turn.leased.backing_agent_id.clone();
+    let owned = &turn.runtime.owned;
+    let operation_id = owned
+        .begin_active_prompt_recovery(&session_id, &agent_id, &turn.prompt_id)
+        .expect("recovery should begin")
+        .durable_recovery_operation_id()
+        .expect("recovery should have an operation")
+        .to_string();
+    owned
+        .mark_active_prompt_recovery_phase(
+            &session_id,
+            &agent_id,
+            &turn.prompt_id,
+            &operation_id,
+            crate::session::DurablePromptDeliveryPhase::Dispatching,
+        )
+        .expect("the continuation is being sent");
+    // The process exited while idle, as when it could not open the old session.
+    let ended = owned
+        .provider_store
+        .terminate_run_provider_only(&session_id, &turn.run_id)
+        .expect("the run should end")
+        .into_run();
+    owned
+        .session_store
+        .set_active_provider_run(&session_id, None)
+        .expect("the session pointer should clear");
+    let dispatch = crate::app::KernelPromptDispatch {
+        session_id: session_id.clone(),
+        provider_run_id: turn.run_id.clone(),
+        agent_id: agent_id.clone(),
+        prompt_id: turn.prompt_id.clone(),
+        target_active_prompt_id: None,
+        source_attachment_id: format!(
+            "{}{operation_id}",
+            crate::runtime::state::restart_recovery_runtime::KERNEL_RECOVERY_ATTACHMENT_PREFIX
+        ),
+        prompt: "continue the interrupted turn\n".to_string(),
+        hidden_system_context: String::new(),
+        attachments: Vec::new(),
+        prompt_origin: crate::session::PromptOrigin::Chariox,
+        external_provider: None,
+        external_provider_session_id: None,
+        external_provider_turn_id: None,
+        steering: false,
+    };
+
+    turn.runtime
+        .enqueue_prompt_dispatch(&dispatch)
+        .await
+        .expect("the continuation should move to a new leased process");
+
+    let session = owned.session_store.get_session(&session_id).unwrap();
+    let prompt = owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, &agent_id)
+        .expect("the turn should stay active");
+    let replacement_id = prompt
+        .durable_delivery_provider_run_id()
+        .expect("the continuation should reach a process")
+        .to_string();
+    assert_ne!(replacement_id, turn.run_id);
+    assert!(
+        owned
+            .provider_run_projection
+            .is_leased_provider_run(&replacement_id),
+        "the replacement process runs for the lease"
+    );
+    let replacement = owned.provider_store.get_run(&replacement_id).unwrap();
+    assert_eq!(replacement.mcp_servers(), ended.mcp_servers());
+}

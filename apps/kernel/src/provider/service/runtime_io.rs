@@ -65,6 +65,9 @@ impl ProviderProcessService {
         run: &RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
     ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
+        // A held handshake can be failed on release: the failure is read after the hold.
+        #[cfg(test)]
+        crate::provider::wait_out_provider_initialization_hold_for_test(run);
         #[cfg(test)]
         if crate::provider::take_provider_lifecycle_failure_for_test(
             run.id(),

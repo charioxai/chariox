@@ -218,6 +218,7 @@ async fn provider_launch_failure_retries_durable_resume_invalidation_automatical
     let started = StartedProviderLaunch {
         run: run.clone(),
         previous_active_run_id: None,
+        older_launches: Vec::new(),
         provider_credential_env: Default::default(),
     };
     let resume_error = DaemonError::ProviderProtocol {
@@ -365,6 +366,7 @@ fn provider_launch_failure_cleans_failed_run_after_resume_was_superseded() {
     let started = StartedProviderLaunch {
         run: run.clone(),
         previous_active_run_id: None,
+        older_launches: Vec::new(),
         provider_credential_env: Default::default(),
     };
     let resume_error = DaemonError::ProviderProtocol {

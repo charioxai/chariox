@@ -181,6 +181,7 @@ impl KernelRuntimeOwnedState {
         Ok(crate::app::StartedProviderLaunch {
             run: outcome.into_run(),
             previous_active_run_id,
+            older_launches: Vec::new(),
             provider_credential_env,
         })
     }
@@ -190,22 +191,123 @@ impl KernelRuntimeOwnedState {
     pub(super) fn restore_provider_launch_predecessor(
         &self,
         failed: &crate::provider::RuntimeProviderRun,
-        previous_id: &str,
+        previous_id: Option<&str>,
     ) -> Result<Option<crate::provider::RuntimeProviderRun>, DaemonError> {
-        let (previous, _) = self.provider_run_for_activation(failed.session_id(), previous_id)?;
-        if previous.state() == crate::provider::ProviderRunState::Ended {
-            return Ok(None);
-        }
-        if previous.state() != crate::provider::ProviderRunState::Parked
-            || previous.agent_instance_id() != failed.agent_instance_id()
+        let previous = match previous_id
+            .map(|id| self.provider_run_for_activation(failed.session_id(), id))
+            .transpose()
         {
-            self.session_store
-                .set_active_provider_run(failed.session_id(), Some(previous.id().into()))?;
-            self.provider_run_projection.update(previous);
+            Ok(previous) => previous,
+            Err(error) => {
+                self.hand_back_failed_launch(failed, None)?;
+                return Err(error);
+            }
+        };
+        let previous = previous
+            .filter(|(previous, _)| previous.state() != crate::provider::ProviderRunState::Ended)
+            .map(|(previous, locally_owned)| {
+                let resume = locally_owned
+                    && previous.state() == crate::provider::ProviderRunState::Parked
+                    && previous.agent_instance_id() == failed.agent_instance_id();
+                (previous, resume)
+            });
+        self.hand_back_failed_launch(failed, previous)
+    }
+
+    /// Hands the Room from the failed launch `failed` back to `previous`, or to no run, and
+    /// resumes `previous` when asked. The pointer moves only while `failed` still holds it, in
+    /// one step under the session lock a new launch publishes its own pointer with: a launch
+    /// that took the Room over keeps it, and no other run is parked or ended here.
+    pub(super) fn hand_back_failed_launch(
+        &self,
+        failed: &crate::provider::RuntimeProviderRun,
+        previous: Option<(crate::provider::RuntimeProviderRun, bool)>,
+    ) -> Result<Option<crate::provider::RuntimeProviderRun>, DaemonError> {
+        let session_id = failed.session_id();
+        if !self.session_store.hand_back_active_provider_run(
+            session_id,
+            Some(failed.id()),
+            previous
+                .as_ref()
+                .map(|(previous, _)| previous.id().to_owned()),
+        )? {
             return Ok(None);
         }
-        self.resume_provider_run_for_session(failed.session_id(), previous_id)
-            .map(Some)
+        let Some((previous, resume)) = previous else {
+            return Ok(None);
+        };
+        // `previous` was checked before the hand-back. Removing its agent in between ends it while
+        // the Room still named the failed launch, so the removal left the pointer alone: a
+        // predecessor that ended or cannot resume gives the Room up again, unless a newer run
+        // took it meanwhile.
+        if resume {
+            return match self
+                .provider_store
+                .resume_run_provider_only(session_id, previous.id())
+            {
+                Ok(outcome) => {
+                    let run = outcome.into_run();
+                    self.provider_run_projection.update(run.clone());
+                    Ok(Some(run))
+                }
+                Err(error) => {
+                    self.session_store.hand_back_active_provider_run(
+                        session_id,
+                        Some(previous.id()),
+                        None,
+                    )?;
+                    Err(error)
+                }
+            };
+        }
+        let ended = self
+            .provider_run_for_activation(session_id, previous.id())
+            .map_or(true, |(current, _)| {
+                current.state() == crate::provider::ProviderRunState::Ended
+            });
+        if ended {
+            self.session_store.hand_back_active_provider_run(
+                session_id,
+                Some(previous.id()),
+                None,
+            )?;
+            return Ok(None);
+        }
+        self.provider_run_projection.update(previous);
+        Ok(None)
+    }
+
+    /// The run `run_id` and whether this kernel owns it, if it can take its Room back: a local
+    /// run must be Parked, a projected one still Starting or Running.
+    pub(super) fn resumable_provider_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<(crate::provider::RuntimeProviderRun, bool), DaemonError> {
+        let (target_run, locally_owned) = self.provider_run_for_activation(session_id, run_id)?;
+        let (resumable, operation) = if locally_owned {
+            (
+                target_run.state() == crate::provider::ProviderRunState::Parked,
+                "resume",
+            )
+        } else {
+            (
+                matches!(
+                    target_run.state(),
+                    crate::provider::ProviderRunState::Starting
+                        | crate::provider::ProviderRunState::Running
+                ),
+                "restore projected provider run",
+            )
+        };
+        if !resumable {
+            return Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: run_id.to_string(),
+                state: target_run.state(),
+                operation,
+            });
+        }
+        Ok((target_run, locally_owned))
     }
 
     pub(super) fn resume_provider_run_for_session(
@@ -213,6 +315,9 @@ impl KernelRuntimeOwnedState {
         session_id: &str,
         run_id: &str,
     ) -> Result<crate::provider::RuntimeProviderRun, DaemonError> {
+        // The target is checked before any other run changes: a run that cannot take the Room
+        // back (another agent's process still starting) leaves the Room's current run alone.
+        let (target_run, locally_owned) = self.resumable_provider_run(session_id, run_id)?;
         let active_run_id = self
             .session_store
             .get_session(session_id)?
@@ -259,19 +364,7 @@ impl KernelRuntimeOwnedState {
             }
         }
 
-        let (target_run, locally_owned) = self.provider_run_for_activation(session_id, run_id)?;
         if !locally_owned {
-            if !matches!(
-                target_run.state(),
-                crate::provider::ProviderRunState::Starting
-                    | crate::provider::ProviderRunState::Running
-            ) {
-                return Err(DaemonError::InvalidProviderRunState {
-                    provider_run_id: run_id.to_string(),
-                    state: target_run.state(),
-                    operation: "restore projected provider run",
-                });
-            }
             self.session_store
                 .set_active_provider_run(session_id, Some(run_id.to_string()))?;
             let _ = self.session_snapshot(session_id)?;

@@ -993,6 +993,7 @@ idle()
         let started = crate::app::StartedProviderLaunch {
             run: f.run.clone(),
             previous_active_run_id: None,
+            older_launches: Vec::new(),
             provider_credential_env: Default::default(),
         };
         if runtime_completion {

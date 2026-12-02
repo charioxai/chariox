@@ -44,6 +44,7 @@ pub(crate) use provider_output_resume::persist_resolved_resume_state;
 mod provider_output_trace;
 mod provider_processes;
 mod provider_prompt_launch;
+pub(crate) use provider_prompt_launch::PromptProviderRun;
 mod provider_run_read;
 mod provider_runtime;
 mod provider_tool_close;

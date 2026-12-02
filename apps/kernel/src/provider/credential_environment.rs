@@ -117,6 +117,116 @@ impl Drop for ProviderLifecycleFailureInjection {
 }
 
 #[cfg(test)]
+struct ProviderInitializationHoldState {
+    released: std::sync::Mutex<bool>,
+    changed: std::sync::Condvar,
+    limit: std::time::Duration,
+    entered: std::sync::atomic::AtomicBool,
+    holding: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+fn provider_initialization_holds(
+) -> &'static std::sync::Mutex<BTreeMap<String, std::sync::Arc<ProviderInitializationHoldState>>> {
+    static HOLDS: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<String, std::sync::Arc<ProviderInitializationHoldState>>>,
+    > = std::sync::OnceLock::new();
+    HOLDS.get_or_init(Default::default)
+}
+
+/// Holds the provider handshake of every run an agent launches, as a stalled provider does,
+/// until released or for at most `limit`: code that still waits on it fails, not hangs.
+#[cfg(test)]
+pub(crate) struct ProviderInitializationHold {
+    agent_id: String,
+    state: std::sync::Arc<ProviderInitializationHoldState>,
+}
+
+#[cfg(test)]
+impl ProviderInitializationHold {
+    pub(crate) fn install(agent_id: &str, limit: std::time::Duration) -> Self {
+        let state = std::sync::Arc::new(ProviderInitializationHoldState {
+            released: std::sync::Mutex::new(false),
+            changed: std::sync::Condvar::new(),
+            limit,
+            entered: Default::default(),
+            holding: Default::default(),
+        });
+        provider_initialization_holds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id.to_string(), state.clone());
+        Self {
+            agent_id: agent_id.to_string(),
+            state,
+        }
+    }
+
+    /// A handshake reached the hold.
+    pub(crate) fn entered(&self) -> bool {
+        self.state.entered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A handshake is waiting in the hold now.
+    pub(crate) fn holding(&self) -> bool {
+        self.state.holding.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn release(&self) {
+        *self
+            .state
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.state.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProviderInitializationHold {
+    fn drop(&mut self) {
+        provider_initialization_holds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.agent_id);
+        self.release();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn wait_out_provider_initialization_hold_for_test(
+    run: &crate::provider::RuntimeProviderRun,
+) {
+    let Some(state) = run.agent_instance_id().and_then(|agent_id| {
+        provider_initialization_holds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(agent_id)
+            .cloned()
+    }) else {
+        return;
+    };
+    state
+        .entered
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    state
+        .holding
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let released = state
+        .released
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(
+        state
+            .changed
+            .wait_timeout_while(released, state.limit, |released| !*released),
+    );
+    state
+        .holding
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
 fn provider_credential_delivery_probes(
 ) -> &'static std::sync::Mutex<BTreeMap<String, ProviderCredentialDeliveryProbeState>> {
     static PROBES: std::sync::OnceLock<
