@@ -78,3 +78,36 @@ fn the_next_program_of_a_hot_reload_owns_and_ends_the_previous_programs_run() {
     assert!(ended, "the adopted run still holds processes");
     assert!(!survived, "the previous program's helper outlived the stop");
 }
+
+/// Ending a provider's tree reads the run's members while it is frozen, so
+/// no PID read can go to another process before its signal. When the freeze
+/// does not complete, nothing is signalled by PID, and the freeze request is
+/// withdrawn, so the jobs the run keeps go on running.
+#[test]
+fn a_tree_whose_run_does_not_freeze_is_not_signalled_and_not_left_frozen() {
+    let prepared = PreparedDomain::new("unfrozen-tree").unwrap();
+    let run = prepared.run().unwrap();
+    let mut command = std::process::Command::new("/bin/sleep");
+    command
+        .arg("302")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut leader = crate::process_spawn::spawn_command(command, &run).unwrap();
+    run.never_frozen_for_test();
+    let ended = run.end_tree_of(leader.id());
+    let freeze = std::fs::read_to_string(run.path().join("cgroup.freeze")).unwrap();
+    let alive = running(leader.id());
+    run.end();
+    let _ = leader.wait();
+    assert!(!ended, "an unfrozen tree is not reported ended");
+    assert!(
+        alive,
+        "nothing is signalled by PID while the run is not frozen"
+    );
+    assert_eq!(
+        freeze.trim(),
+        "0",
+        "the freeze request must not stay behind"
+    );
+}
