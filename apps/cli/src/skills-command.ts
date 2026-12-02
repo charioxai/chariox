@@ -49,7 +49,7 @@ const USAGE = "usage: /skills list | chariox | project | environment | from | sh
 
 // A reply that never came says nothing about the kernel's work: it may still be running.
 const UNANSWERED = "the kernel did not answer in time and may still be working. Run /skills list to see whether the change landed, then repeat the command if it did not."
-const PROVIDER_LABELS: Record<string, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode" }
+const PROVIDER_LABELS: Record<string, string> = { codex: "Codex", claude: "Claude", opencode: "OpenCode", antigravity: "Antigravity" }
 const providerLabel = (provider: string): string => PROVIDER_LABELS[provider] ?? provider
 const stateLabel = (state: SkillState): string => state[0]!.toUpperCase() + state.slice(1)
 

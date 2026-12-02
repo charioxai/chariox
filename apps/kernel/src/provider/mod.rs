@@ -15,6 +15,8 @@ mod utility_stop;
 pub(crate) use utility_stop::UtilityStop;
 mod account_credential;
 mod account_endpoints;
+mod antigravity;
+mod antigravity_runtime;
 mod claude;
 mod claude_compaction;
 mod claude_runtime;
@@ -84,6 +86,15 @@ pub(crate) use account_credential::{
     store_provider_account_copy_credential, store_provider_account_credential,
     validate_provider_account_credential_input, verify_account_login, CLAUDE_OAUTH_TOKEN_ENV,
 };
+pub(crate) use antigravity::{
+    antigravity_acp_login_args, antigravity_acp_profile_env, ANTIGRAVITY_GEMINI_DIR_ENV,
+};
+pub use antigravity::{
+    antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
+    logout_antigravity, plan_antigravity_launch, resolve_antigravity_executable,
+    shutdown_antigravity_account_catalogs,
+};
+pub(crate) use antigravity_runtime::AntigravityRuntimeState;
 pub(crate) use claude::claude_provider_catalog_with_environment;
 pub(crate) use claude::{
     claude_native_permission_interaction_id, is_claude_native_permission,
@@ -266,6 +277,7 @@ pub(crate) fn canonical_provider_family(provider: &str) -> Option<&'static str> 
         "codex" => Some("codex"),
         "opencode" => Some("opencode"),
         "claude" | "claude-headless" | "claude-p" => Some("claude"),
+        "antigravity" => Some("antigravity"),
         _ => None,
     }
 }
@@ -305,6 +317,7 @@ pub(crate) fn model_context_window_tokens(provider: &str, model: &str) -> u64 {
                 200_000
             }
         }
+        Some("antigravity") => 1_000_000,
         _ => 128_000,
     }
 }
@@ -381,6 +394,7 @@ pub(crate) fn provider_run_uses_opencode_io(run: &RuntimeProviderRun) -> bool {
 
 pub(crate) fn provider_run_uses_structured_prompt_io(run: &RuntimeProviderRun) -> bool {
     run.adapter_key() == "codex"
+        || run.adapter_key() == "antigravity"
         || (run.adapter_key() == "claude"
             && run.client_interface().is_chariox()
             && !provider_run_uses_claude_native_bridge(run))
@@ -408,7 +422,7 @@ pub(crate) fn provider_run_refreshes_selection_on_read(run: &RuntimeProviderRun)
 pub(crate) fn provider_run_waits_for_workflow_publication_completion(
     run: &RuntimeProviderRun,
 ) -> bool {
-    matches!(run.adapter_key(), "codex" | "claude")
+    matches!(run.adapter_key(), "codex" | "claude" | "antigravity")
 }
 
 // A notification handler alone does not guarantee visibility in an active turn.
@@ -425,7 +439,7 @@ pub(crate) fn provider_run_reuses_run_for_mcp_continuation_reload(
 }
 
 pub(crate) fn provider_adapter_supports_policy_reload(adapter_key: &str) -> bool {
-    matches!(adapter_key, "claude" | "codex" | "opencode")
+    matches!(adapter_key, "claude" | "codex" | "opencode" | "antigravity")
 }
 
 pub(crate) fn provider_batch_launch_concurrency_limit(
@@ -436,9 +450,13 @@ pub(crate) fn provider_batch_launch_concurrency_limit(
     if adapter_key == "dev-stub" || provider == "dev-stub" {
         return 64;
     }
-    if matches!(adapter_key, "codex" | "opencode" | "claude" | "claude-code")
-        || matches!(provider, "codex" | "opencode" | "claude" | "claude-code")
-    {
+    if matches!(
+        adapter_key,
+        "codex" | "opencode" | "claude" | "claude-code" | "antigravity"
+    ) || matches!(
+        provider,
+        "codex" | "opencode" | "claude" | "claude-code" | "antigravity"
+    ) {
         return 16;
     }
     default_limit
@@ -470,7 +488,8 @@ pub(crate) fn provider_run_supports_policy_reload(run: &RuntimeProviderRun) -> b
 pub(crate) fn provider_run_uses_runtime_structured_utility_prompt(
     run: &RuntimeProviderRun,
 ) -> bool {
-    run.adapter_key() == "claude" && !provider_run_uses_claude_native_bridge(run)
+    run.adapter_key() == "antigravity"
+        || (run.adapter_key() == "claude" && !provider_run_uses_claude_native_bridge(run))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -25,7 +25,7 @@ function rows(text: string, width: number): number {
 
 function passkeyNoticeLabel(prompt: { readonly kind: string; readonly title: string; readonly requester?: { readonly provider_harness?: string | null } | null; readonly sudo_request?: {readonly requester_name: string} | null }): string {
   const harness = prompt.requester?.provider_harness
-  const who = harness === "claude" ? "Claude Code" : harness === "codex" ? "Codex" : harness === "opencode" ? "OpenCode" : "An external agent"
+  const who = harness === "claude" ? "Claude Code" : harness === "codex" ? "Codex" : harness === "opencode" ? "OpenCode" : harness === "antigravity" ? "Antigravity" : "An external agent"
   if (prompt.kind === "access_grant") return `${who} asks for access`
   if (prompt.kind === "access_extension") return `${who} asks to extend access`
   if (prompt.kind === "sudo") return prompt.sudo_request?.requester_name === "You" ? "You requested one sudo task" : `${prompt.sudo_request?.requester_name ?? who} asks to run one sudo task`

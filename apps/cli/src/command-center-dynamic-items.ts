@@ -133,6 +133,13 @@ export function buildProviderItems(input: string, providerNode: CommandNode, con
       value: "claude-p",
     },
     {
+      id: "provider-antigravity",
+      label: backendProviderLabel("antigravity"),
+      description: providerSelectionDescription("Antigravity", localFallback),
+      kind: "provider",
+      value: "antigravity",
+    },
+    {
       id: "provider-status",
       label: "status",
       description: "Show auth status for the current or named provider",

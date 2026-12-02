@@ -7,6 +7,8 @@ pub const DISCOVERY_ENVIRONMENT: &[&str] = &[
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
     "OPENCODE_CONFIG_DIR",
+    "CHARIOX_ANTIGRAVITY_GEMINI_DIR",
+    "GEMINI_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "OPENCODE_DISABLE_CLAUDE_SKILLS",
@@ -140,7 +142,7 @@ pub fn inventory_for_binding(
                     None => filesystem(),
                 }
             }
-            "claude" => filesystem(),
+            "claude" | "antigravity" => filesystem(),
             _ => Err(failure("unsupported skill inventory provider")),
         }
     })

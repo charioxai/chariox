@@ -53,6 +53,8 @@ pub fn help_requested(args: &[String]) -> Result<bool, String> {
                 | "codex"
                 | "claude"
                 | "opencode"
+                | "antigravity"
+                | "agy"
                 | "publication"
                 | "deployments"
                 | "deployed"

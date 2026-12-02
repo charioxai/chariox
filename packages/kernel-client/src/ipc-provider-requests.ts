@@ -270,6 +270,9 @@ function normalizedProviderModel(provider: string, model: string) {
   if (provider === "codex" && model.startsWith("codex/")) {
     return model.slice("codex/".length)
   }
+  if (provider === "antigravity" && model.startsWith("antigravity/")) {
+    return model.slice("antigravity/".length)
+  }
   for (const claudeProvider of ["claude", "claude-headless", "claude-p"]) {
     if (provider === claudeProvider && model.startsWith(`${claudeProvider}/`)) {
       return model.slice(claudeProvider.length + 1)

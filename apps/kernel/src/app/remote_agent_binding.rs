@@ -181,7 +181,7 @@ pub(crate) async fn execute_remote_agent_binding_refresh(
     let lease_id = lease.id.clone();
     let mut materialized_account = None;
     if crate::provider::canonical_provider_family(plan.agent.provider())
-        .is_some_and(|provider| matches!(provider, "codex" | "claude" | "opencode"))
+        .is_some_and(|provider| matches!(provider, "codex" | "claude" | "opencode" | "antigravity"))
     {
         let materialization_target_kind = if plan.slice_recovery.is_some() {
             crate::account_profile::ProviderAccountMaterializationTargetKind::Slice
@@ -834,9 +834,9 @@ impl DaemonApp {
             return Err(error);
         }
         let mut materialized_account = None;
-        if crate::provider::canonical_provider_family(agent.provider())
-            .is_some_and(|provider| matches!(provider, "codex" | "claude" | "opencode"))
-        {
+        if crate::provider::canonical_provider_family(agent.provider()).is_some_and(|provider| {
+            matches!(provider, "codex" | "claude" | "opencode" | "antigravity")
+        }) {
             let materialization_target_kind =
                 self.remote_account_materialization_target_kind(&worker_kernel.kernel_id);
             let materialization_target_ref = worker_kernel.kernel_id.clone();

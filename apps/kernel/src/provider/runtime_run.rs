@@ -681,6 +681,8 @@ impl RuntimeProviderRun {
                     | "XDG_CONFIG_HOME"
                     | "XDG_STATE_HOME"
                     | "OPENCODE_CONFIG_DIR"
+                    | "CHARIOX_ANTIGRAVITY_GEMINI_DIR"
+                    | "GEMINI_HOME"
                     | "TERM"
                     | "COLORTERM"
             )

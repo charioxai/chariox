@@ -1,0 +1,90 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin};
+use std::sync::mpsc::Receiver;
+
+use serde_json::Value;
+
+use crate::provider::output_ready::{ProviderEventNotifier, ProviderOutputReadySignal};
+use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
+use crate::session::NativeInteractionOrigin;
+
+use super::process::{stop_child, AntigravityRuntimeMessage};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AntigravityRunSelection {
+    pub model: Option<String>,
+    pub variant: Option<String>,
+}
+
+pub(crate) struct AntigravityRuntimeBinding {
+    pub state: AntigravityRuntimeState,
+    pub selection: AntigravityRunSelection,
+}
+
+pub struct AntigravityRuntimeState {
+    pub(super) program: String,
+    pub(super) args: Vec<String>,
+    pub(super) env: BTreeMap<String, String>,
+    pub(super) env_remove: Vec<String>,
+    pub(super) working_directory: Option<PathBuf>,
+    pub(super) child: Child,
+    pub(super) stdin: ChildStdin,
+    pub(super) receiver: Receiver<AntigravityRuntimeMessage>,
+    pub(super) output_notifier: ProviderEventNotifier,
+    pub(super) buffered_messages: VecDeque<Value>,
+    pub(super) next_request_id: u64,
+    pub(super) supports_system_prompt_append: bool,
+    pub(super) session_id: Option<String>,
+    pub(super) pending_resume_session_id: Option<String>,
+    pub(super) session_system_prompt_hash: Option<String>,
+    pub(super) active_model: Option<String>,
+    pub(super) active_variant: Option<String>,
+    pub(super) active_mode: Option<String>,
+    pub(super) active_execution_mode: AgentExecutionMode,
+    pub(super) active_permission_level: AgentPermissionLevel,
+    pub(super) active_prompt_request_id: Option<u64>,
+    pub(super) cancel_requested_at: Option<std::time::Instant>,
+    pub(super) result_number: u64,
+    pub(super) exit_reported: bool,
+    pub(crate) native_approval_origin: Option<NativeInteractionOrigin>,
+}
+
+impl std::fmt::Debug for AntigravityRuntimeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AntigravityRuntimeState")
+            .field("program", &self.program)
+            .field("working_directory", &self.working_directory)
+            .field("session_id", &self.session_id)
+            .field("active_model", &self.active_model)
+            .field("active_variant", &self.active_variant)
+            .field("active_mode", &self.active_mode)
+            .field("active_execution_mode", &self.active_execution_mode)
+            .field("active_permission_level", &self.active_permission_level)
+            .field("active_prompt_request_id", &self.active_prompt_request_id)
+            .field("exit_reported", &self.exit_reported)
+            .finish()
+    }
+}
+
+impl AntigravityRuntimeState {
+    pub(crate) fn bind_output_ready(&self, run_id: String, signal: ProviderOutputReadySignal) {
+        self.output_notifier.bind(run_id, signal);
+    }
+
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    pub(super) fn allocate_request_id(&mut self) -> u64 {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        id
+    }
+}
+
+impl Drop for AntigravityRuntimeState {
+    fn drop(&mut self) {
+        stop_child(&mut self.child);
+    }
+}

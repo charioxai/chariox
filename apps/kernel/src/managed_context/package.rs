@@ -2482,7 +2482,7 @@ fn validate_provider_account_materializations(
         }
         if !matches!(
             crate::provider::canonical_provider_family(&profile.provider),
-            Some("codex" | "claude" | "opencode")
+            Some("codex" | "claude" | "opencode" | "antigravity")
         ) {
             return Err(package_error(
                 "managed context provider-account payload names an unsupported provider",

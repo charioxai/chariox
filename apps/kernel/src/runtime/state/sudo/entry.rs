@@ -278,6 +278,7 @@ impl KernelRuntimeState {
                 Some(KernelAccessProviderHarness::Claude) => "Claude Code",
                 Some(KernelAccessProviderHarness::Codex) => "Codex",
                 Some(KernelAccessProviderHarness::Opencode) => "OpenCode",
+                Some(KernelAccessProviderHarness::Antigravity) => "Antigravity",
                 None => "An external agent",
             };
             match origin_name {

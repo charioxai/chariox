@@ -63,11 +63,12 @@ const REVOCATION_PROBE: Duration = Duration::from_secs(4);
 /// What the target's popup calls the requesting agent: the provider harness the origin kernel
 /// recognised, else the holder's executable name (a version number or `node` says nothing).
 pub(crate) fn harness_name(grant: &crate::local::KernelAccessGrant) -> String {
-    use crate::local::KernelAccessProviderHarness::{Claude, Codex, Opencode};
+    use crate::local::KernelAccessProviderHarness::{Antigravity, Claude, Codex, Opencode};
     match grant.holder_harness {
         Some(Claude) => "claude".into(),
         Some(Codex) => "codex".into(),
         Some(Opencode) => "opencode".into(),
+        Some(Antigravity) => "antigravity".into(),
         None => std::path::Path::new(&grant.holder_executable)
             .file_name()
             .map_or_else(

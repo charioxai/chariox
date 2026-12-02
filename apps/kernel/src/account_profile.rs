@@ -48,7 +48,7 @@ pub(crate) use authority::{
 };
 
 const REGISTRY_VERSION: u32 = 1;
-const SUPPORTED_PROVIDERS: [&str; 3] = ["codex", "claude", "opencode"];
+const SUPPORTED_PROVIDERS: [&str; 4] = ["codex", "claude", "opencode", "antigravity"];
 const MAX_MATERIALIZATION_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(test)]
 #[path = "account_profile_authority_tests.rs"]
@@ -121,7 +121,7 @@ pub(crate) fn resolve_placeholder_provider(
         Vec::new()
     });
     let rank = |provider: &str| {
-        ["claude", "codex", "opencode"]
+        ["claude", "codex", "opencode", "antigravity"]
             .iter()
             .position(|candidate| *candidate == provider)
             .unwrap_or(usize::MAX)
@@ -251,6 +251,11 @@ pub(crate) fn provider_auth_env_vars(provider: &str) -> &'static [&'static str] 
             "AWS_ACCESS_KEY_ID",
             "AWS_SECRET_ACCESS_KEY",
             "AWS_SESSION_TOKEN",
+        ],
+        Some("antigravity") => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENERATIVE_AI_API_KEY",
         ],
         _ => &[],
     }
@@ -700,6 +705,7 @@ pub fn supported_provider_enrollment_methods(provider: &str) -> &'static [&'stat
         Some("codex") => &["device_code"],
         Some("claude") => &["setup_token", "terminal"],
         Some("opencode") => &["opencode_go_api_key", "opencode_zen_api_key", "terminal"],
+        Some("antigravity") => &["terminal"],
         _ => &[],
     }
 }
@@ -939,6 +945,9 @@ pub(crate) enum ProviderAccountLocator {
         xdg_cache_home: PathBuf,
         opencode_config_dir: PathBuf,
     },
+    Antigravity {
+        gemini_dir: PathBuf,
+    },
 }
 
 impl ProviderAccountLocator {
@@ -961,6 +970,9 @@ impl ProviderAccountLocator {
                     opencode_config_dir: config.join("opencode"),
                 })
             }
+            "antigravity" => Ok(Self::Antigravity {
+                gemini_dir: root.join("antigravity"),
+            }),
             _ => Err(unsupported_provider(provider)),
         }
     }
@@ -973,6 +985,7 @@ impl ProviderAccountLocator {
                 ambient_default: Some(false),
             }),
             "opencode" => Self::managed(provider, &root),
+            "antigravity" => Ok(Self::Antigravity { gemini_dir: root }),
             _ => Err(unsupported_provider(provider)),
         }
     }
@@ -1011,6 +1024,13 @@ impl ProviderAccountLocator {
                     opencode_config_dir,
                 })
             }
+            "antigravity" => Ok(Self::Antigravity {
+                gemini_dir: std::env::var_os(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+                    .or_else(|| std::env::var_os("GEMINI_HOME"))
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".gemini")),
+            }),
             _ => Err(unsupported_provider(provider)),
         }
     }
@@ -1034,6 +1054,9 @@ impl ProviderAccountLocator {
                     opencode_config_dir: config.join("opencode"),
                 })
             }
+            "antigravity" => Ok(Self::Antigravity {
+                gemini_dir: home.join(".gemini"),
+            }),
             _ => Err(unsupported_provider(provider)),
         }
     }
@@ -1075,6 +1098,7 @@ impl ProviderAccountLocator {
                 xdg_cache_home,
                 opencode_config_dir,
             ],
+            Self::Antigravity { gemini_dir } => vec![gemini_dir],
         }
     }
 
@@ -1088,6 +1112,10 @@ impl ProviderAccountLocator {
             } => BTreeMap::from([(
                 "CLAUDE_CONFIG_DIR".to_string(),
                 claude_config_dir.display().to_string(),
+            )]),
+            Self::Antigravity { gemini_dir } => BTreeMap::from([(
+                crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV.to_string(),
+                gemini_dir.display().to_string(),
             )]),
             Self::Opencode {
                 xdg_data_home,
@@ -3096,6 +3124,19 @@ impl ProviderAccountProfileRegistry {
                     provider,
                     profile_id,
                 )?;
+            }
+            ProviderAccountLocator::Antigravity { gemini_dir } => {
+                let auth_root = gemini_dir.join("antigravity");
+                validate_materialization_root(&auth_root)?;
+                for name in ["oauth_creds.json", "user_settings.pb"] {
+                    collect_optional_file_bounded(
+                        &auth_root,
+                        name,
+                        &format!("antigravity/{name}"),
+                        &mut files,
+                        MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES,
+                    )?;
+                }
             }
         }
         files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -5126,6 +5167,14 @@ fn materialization_files(
                 &mut files,
             )?;
         }
+        ProviderAccountLocator::Antigravity { gemini_dir } => {
+            collect_optional_profile_files(
+                &gemini_dir.join("antigravity"),
+                "antigravity",
+                &["oauth_creds.json", "user_settings.pb"],
+                &mut files,
+            )?;
+        }
     }
     Ok(files)
 }
@@ -5440,6 +5489,7 @@ fn materialization_destination(
             };
             Ok(root.join(components.as_path()))
         }
+        ProviderAccountLocator::Antigravity { gemini_dir } => Ok(gemini_dir.join(relative)),
     }
 }
 

@@ -285,7 +285,7 @@ pub(crate) fn execute_import_mcp_servers_request(
     let Some(provider) = crate::provider::canonical_provider_family(&request.provider) else {
         return Err(DaemonError::InvalidConfig {
             field: "provider",
-            message: "only Codex, OpenCode, and Claude MCP import are supported",
+            message: "only Codex, OpenCode, Claude, and Antigravity MCP import are supported",
         });
     };
     let outcome = match provider {
@@ -298,10 +298,18 @@ pub(crate) fn execute_import_mcp_servers_request(
             let workspace = registry_workspace_root(request.workspace_id.as_deref())?;
             crate::mcp::import_claude_mcp_servers(&registry, &workspace, request.name.as_deref())?
         }
+        "antigravity" => {
+            let workspace = registry_workspace_root(request.workspace_id.as_deref())?;
+            crate::mcp::import_antigravity_mcp_servers(
+                &registry,
+                &workspace,
+                request.name.as_deref(),
+            )?
+        }
         _ => {
             return Err(DaemonError::InvalidConfig {
                 field: "provider",
-                message: "only Codex, OpenCode, and Claude MCP import are supported",
+                message: "only Codex, OpenCode, Claude, and Antigravity MCP import are supported",
             });
         }
     };

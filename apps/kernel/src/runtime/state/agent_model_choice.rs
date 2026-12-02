@@ -199,11 +199,12 @@ fn belongs(info: &OpenCodeProviderInfo, provider: &str) -> bool {
         provider.trim(),
     ) {
         (Some("codex"), _) => info.id == "codex",
+        (Some("antigravity"), _) => info.id == "antigravity",
         (Some("claude"), "claude-headless") => info.id == "claude-headless",
         (Some("claude"), _) => info.id == "claude-p" || info.id == "claude",
         (Some("opencode"), _) => !matches!(
             info.id.as_str(),
-            "codex" | "claude" | "claude-headless" | "claude-p"
+            "codex" | "claude" | "claude-headless" | "claude-p" | "antigravity"
         ),
         _ => false,
     }

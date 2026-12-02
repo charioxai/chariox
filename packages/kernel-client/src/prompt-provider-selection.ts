@@ -145,7 +145,7 @@ export function normalizePromptProvider(provider?: string | null): string | null
 }
 
 // OpenCode runs report their backend provider (e.g. "openai").
-const harnessIds = new Set(["opencode", "codex", "claude-headless", "claude-p"])
+const harnessIds = new Set(["opencode", "codex", "claude-headless", "claude-p", "antigravity"])
 // Only the kernel commits a provider switch: a run describes its agent when it
 // runs the agent's provider or one of its turn substitutes, so a lagging run of
 // the previous provider cannot revert the switch.
