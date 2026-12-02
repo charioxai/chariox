@@ -10,6 +10,7 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
 use super::buffer::PIPE_READ_BYTES;
+use super::output_end::{self, Settled};
 use super::{error, CancelReason, CommandExit, ExecOutcome, ExecStream, Record, RoomExecService};
 use crate::error::DaemonError;
 
@@ -177,22 +178,40 @@ pub(super) async fn cancelled(cancel: &mut watch::Receiver<Option<CancelReason>>
 }
 
 enum OutputEnd {
-    Eof,
+    Settled(Settled),
     Canceled(CancelReason),
 }
 
+/// Reads one output pipe until EOF, or, once `ended` says the run has ended,
+/// until it is empty (`output_end`). `run_group` is the group the leader led.
 async fn output(
-    mut pipe: impl AsyncRead + Unpin,
+    mut pipe: impl AsyncRead + Unpin + output_end::Pipe,
     record: Arc<Record>,
     stream: ExecStream,
     mut cancel: watch::Receiver<Option<CancelReason>>,
+    mut ended: watch::Receiver<bool>,
+    run_group: u32,
 ) -> io::Result<OutputEnd> {
     let mut bytes = vec![0; PIPE_READ_BYTES];
+    let mut settling = true;
     loop {
         let length = tokio::select! {
             biased;
-            read = pipe.read(&mut bytes) => read,
+            _ = ended.wait_for(|ended| *ended), if settling => None,
+            read = pipe.read(&mut bytes) => Some(read),
             reason = cancelled(&mut cancel) => return Ok(OutputEnd::Canceled(reason)),
+        };
+        let Some(length) = length else {
+            // A canceled or expired run ended by that: its output stops there.
+            if let Some(reason) = *cancel.borrow() {
+                return Ok(OutputEnd::Canceled(reason));
+            }
+            match output_end::settle(&pipe, &record, stream, Some(run_group)).await? {
+                Some(settled) => return Ok(OutputEnd::Settled(settled)),
+                // Only the run's own exiting members hold it: its EOF follows.
+                None => settling = false,
+            }
+            continue;
         };
         let length = match length {
             Ok(length) => length,
@@ -202,7 +221,7 @@ async fn output(
             }
         };
         if length == 0 {
-            return Ok(OutputEnd::Eof);
+            return Ok(OutputEnd::Settled(Settled::Eof));
         }
         record
             .output
@@ -263,17 +282,24 @@ pub(super) fn run(
     let stdin = process.child.stdin.take().expect("piped stdin");
     let stdout = process.child.stdout.take().expect("piped stdout");
     let stderr = process.child.stderr.take().expect("piped stderr");
+    // The leader started a session of its own, so its PID names its group.
+    let run_group = process.child.id().expect("owned child");
+    let (end_run, ended) = watch::channel(false);
     let out = tokio::spawn(output(
         stdout,
         record.clone(),
         ExecStream::Stdout,
         cancel.clone(),
+        ended.clone(),
+        run_group,
     ));
     let err = tokio::spawn(output(
         stderr,
         record.clone(),
         ExecStream::Stderr,
         cancel.clone(),
+        ended,
+        run_group,
     ));
     let (writer, file_input_result) = if let Some(file) = process.stdin_file.take() {
         let (sent, result) = tokio::sync::oneshot::channel();
@@ -302,6 +328,9 @@ pub(super) fn run(
     tokio::spawn(async move {
         let deadline = record.deadline().zip(record.intent.timeout_ms);
         let outcome = supervise(&mut process, &mut cancel, &mut permit, deadline).await;
+        // The run's processes are gone and its leader is reaped: whatever
+        // still holds an output pipe open is outside the run.
+        end_run.send_replace(true);
         writer.abort();
         let _ = writer.await;
         let (out, err) = tokio::join!(out, err);
@@ -312,7 +341,10 @@ pub(super) fn run(
             (Some(failure), _, _) => ExecOutcome::Failed {
                 message: format!("stdin file could not be read: {failure}"),
             },
-            (None, Ok(Ok(OutputEnd::Eof)), Ok(Ok(OutputEnd::Eof))) => outcome,
+            (None, Ok(Ok(OutputEnd::Settled(out))), Ok(Ok(OutputEnd::Settled(err)))) => {
+                output_end::report(&record, &[out, err]);
+                outcome
+            }
             (None, Ok(Err(failure)), _) | (None, _, Ok(Err(failure))) => ExecOutcome::Failed {
                 message: format!("command output pipe failed: {failure}; the stream is incomplete"),
             },

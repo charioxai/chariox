@@ -19,7 +19,7 @@ pub use linux::{end_runs, establish};
 #[cfg(target_os = "macos")]
 pub use macos::end_runs;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{end_everything, group_members, process, Process, RunGroup};
+pub(crate) use macos::{all_processes, end_everything, group_members, process, Process, RunGroup};
 
 /// Why a kernel without its own cgroup starts no provider, and what fixes it.
 pub const REFUSAL: &str = "This kernel has no cgroup of its own to contain provider processes, so it starts none. Start it with its systemd unit (Delegate=yes), or start a hand-run kernel with: systemd-run --user --scope -p Delegate=yes <command>";
@@ -239,15 +239,25 @@ mod macos {
     pub(crate) fn group_members(group: u32) -> io::Result<Vec<u32>> {
         // sys/proc_info.h
         const PROC_PGRP_ONLY: u32 = 2;
+        list(PROC_PGRP_ONLY, group)
+    }
+
+    /// The PIDs of every process.
+    pub(crate) fn all_processes() -> io::Result<Vec<u32>> {
+        // sys/proc_info.h
+        const PROC_ALL_PIDS: u32 = 1;
+        list(PROC_ALL_PIDS, 0)
+    }
+
+    fn list(kind: u32, info: u32) -> io::Result<Vec<u32>> {
         let mut capacity = 64;
         loop {
             let mut pids = vec![0 as libc::c_int; capacity];
             let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice()))
                 .map_err(io::Error::other)?;
             // SAFETY: the kernel writes at most `bytes` into `pids`.
-            let filled = unsafe {
-                libc::proc_listpids(PROC_PGRP_ONLY, group, pids.as_mut_ptr().cast(), bytes)
-            };
+            let filled =
+                unsafe { libc::proc_listpids(kind, info, pids.as_mut_ptr().cast(), bytes) };
             let Ok(filled) = usize::try_from(filled) else {
                 return Err(io::Error::last_os_error());
             };

@@ -7,6 +7,11 @@ mod job_handover;
 mod job_process;
 mod launch;
 mod lease;
+mod output_end;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod output_end_tests;
+#[cfg(unix)]
+mod pipe_holders;
 mod place_command;
 mod placement;
 #[cfg(test)]
