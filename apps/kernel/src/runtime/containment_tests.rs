@@ -111,3 +111,68 @@ fn a_tree_whose_run_does_not_freeze_is_not_signalled_and_not_left_frozen() {
         "the freeze request must not stay behind"
     );
 }
+
+/// Two kernels started in one cgroup named `kernel` (a systemd unit's
+/// `DelegateSubgroup=kernel`, or a leaf two launchers share) each make a
+/// cgroup of their own inside it: neither takes the cgroup it was started
+/// in, whose `cgroup.kill` would end the other kernel and its launcher.
+#[test]
+fn kernels_started_in_one_cgroup_each_take_a_cgroup_of_their_own_inside_it() {
+    const NAME: &str = "runtime::containment::tests::kernels_started_in_one_cgroup_each_take_a_cgroup_of_their_own_inside_it";
+    if deadline_exit_test::pid_file().is_some() {
+        eprintln!("ROOT={}", super::root().unwrap().display());
+        return;
+    }
+    let run = crate::runtime::process_resources::Run::new("shared-start").unwrap();
+    let start = run.procs_path().parent().unwrap().join("kernel");
+    std::fs::create_dir(&start).unwrap();
+    let root_of_a_kernel = || {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let procs = std::fs::OpenOptions::new()
+            .write(true)
+            .open(start.join("cgroup.procs"))
+            .unwrap();
+        let fd = procs.as_raw_fd();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", NAME, "--nocapture"])
+            .env("CHARIOX_DEADLINE_EXIT_PID_FILE", start.join("unused"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: one write on a descriptor the parent keeps open.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::write(fd, b"0".as_ptr().cast(), 1) == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+        };
+        let output = command.output().unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{diagnostic}");
+        diagnostic
+            .lines()
+            .find_map(|line| line.strip_prefix("ROOT="))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| panic!("no root: {diagnostic}"))
+    };
+    let (first, second) = (root_of_a_kernel(), root_of_a_kernel());
+    // Both kernels exited: their empty cgroups go, deepest first.
+    for root in [&first, &second] {
+        for leaf in [root.join("runs"), root.join("kernel"), root.clone()] {
+            let _ = std::fs::remove_dir(leaf);
+        }
+    }
+    let _ = std::fs::remove_dir(&start);
+    for root in [&first, &second] {
+        assert_eq!(
+            root.parent(),
+            Some(start.as_path()),
+            "a kernel took the cgroup it was started in, or one beside it"
+        );
+    }
+    assert_ne!(first, second, "two kernels share one cgroup");
+}

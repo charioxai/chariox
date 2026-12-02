@@ -334,9 +334,10 @@ abandons provider sessions and ends them with the kernel (see Process containmen
 Every provider process runs inside its run's containment, so stopping a run or the kernel needs
 no record of its processes. On Linux the kernel owns a delegated cgroup v2 (its systemd unit has
 `Delegate=yes` and `DelegateSubgroup=kernel`; a hand-started kernel gets one with
-`systemd-run --user --scope -p Delegate=yes <command>`; a kernel started anywhere else makes its
-own cgroup `chariox/` inside the one it was started in, so its launcher stays outside, and moves
-itself into its `kernel` leaf). A provider restart (an account switch, a substitute, a relaunch)
+`systemd-run --user --scope -p Delegate=yes <command>`). Wherever it starts, the kernel makes its
+own cgroup `chariox-<pid>/` inside the one it was started in, so its launcher (or the rest of its
+service) stays outside and two kernels started in one cgroup never share it, and moves itself
+into its `kernel` leaf; a hot reload keeps the PID and finds itself there. A provider restart (an account switch, a substitute, a relaunch)
 ends the provider and what still descends from it and leaves the jobs the agent detached in the
 run, which the agent's released watch holds; a Stop ends the whole run.
 Each run (a provider stream, a terminal, an account server, an MCP server, a Room job or an agent

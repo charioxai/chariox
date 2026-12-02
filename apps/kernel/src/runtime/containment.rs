@@ -1,8 +1,9 @@
 //! Every provider process runs inside its run's containment, so neither
 //! stopping a run nor stopping the kernel needs a record of its processes.
 //!
-//! Linux: the kernel owns a delegated cgroup v2, `root`. Its own process lives
-//! in the leaf `root/kernel` (cgroup v2 allows processes only in leaves once
+//! Linux: the kernel owns a delegated cgroup v2, `root`, which it makes inside
+//! the cgroup it was started in. Its own process lives in the leaf
+//! `root/kernel` (cgroup v2 allows processes only in leaves once
 //! controllers are enabled), and every run gets a cgroup under `root/runs`
 //! that its children join before they exec. A child between fork and that
 //! join is still in `root/kernel`. The stop deadline writes `cgroup.kill` of
@@ -31,12 +32,18 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    /// The leaf the kernel's own process lives in. A systemd unit names it with
-    /// `DelegateSubgroup=kernel`; a kernel started elsewhere moves itself there,
-    /// and a hot reload, which keeps the PID, finds itself there already.
+    /// The leaf the kernel's own process lives in. A kernel moves itself there
+    /// at start, and a hot reload, which keeps the PID, finds itself there.
     const KERNEL_LEAF: &str = "kernel";
-    /// The kernel's own cgroup, made inside the one it was started in.
-    const OWN_ROOT: &str = "chariox";
+
+    /// The kernel's own cgroup, made inside the one it was started in and
+    /// named by its PID, which a hot reload keeps: two kernels started in one
+    /// cgroup never share it. Never the cgroup it was started in, whose
+    /// `cgroup.kill` belongs to whoever delegated it (a systemd unit's
+    /// `DelegateSubgroup=kernel` included) and would end its launcher too.
+    fn own_root() -> String {
+        format!("chariox-{}", std::process::id())
+    }
 
     struct Root {
         path: PathBuf,
@@ -105,29 +112,35 @@ mod linux {
     }
 
     fn take(own: &Path) -> io::Result<Root> {
-        let root = if own.file_name() == Some(KERNEL_LEAF.as_ref()) {
-            own.parent()
-                .ok_or_else(|| io::Error::other("the kernel's cgroup has no parent"))?
-                .to_path_buf()
-        } else {
-            // A cgroup of its own inside the one it was started in, which may
-            // also hold its launcher (a shell, a supervisor): the deadline
-            // ends the kernel's, never the launcher.
-            let root = own.join(OWN_ROOT);
-            create(&root)?;
-            let leaf = root.join(KERNEL_LEAF);
-            create(&leaf)?;
-            // "0" moves the writing process, with all its threads.
-            std::fs::write(leaf.join("cgroup.procs"), "0").map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("cannot move into {}: {error}", leaf.display()),
-                )
-            })?;
-            // Alone where it started (its launcher exec'd it), the controllers
-            // can reach its own cgroup; with a launcher beside it they cannot.
-            let _ = enable_controllers(own);
-            root
+        let name = own_root();
+        let root = match own.parent() {
+            // A hot reload: this PID already took its cgroup.
+            Some(parent)
+                if own.file_name() == Some(KERNEL_LEAF.as_ref())
+                    && parent.file_name() == Some(name.as_ref()) =>
+            {
+                parent.to_path_buf()
+            }
+            _ => {
+                // A cgroup of its own inside the one it was started in, which may
+                // also hold its launcher (a shell, a supervisor): the deadline
+                // ends the kernel's, never the launcher.
+                let root = own.join(&name);
+                create(&root)?;
+                let leaf = root.join(KERNEL_LEAF);
+                create(&leaf)?;
+                // "0" moves the writing process, with all its threads.
+                std::fs::write(leaf.join("cgroup.procs"), "0").map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("cannot move into {}: {error}", leaf.display()),
+                    )
+                })?;
+                // Alone where it started (its launcher exec'd it), the controllers
+                // can reach its own cgroup; with a launcher beside it they cannot.
+                let _ = enable_controllers(own);
+                root
+            }
         };
         let kill = std::fs::OpenOptions::new()
             .write(true)
