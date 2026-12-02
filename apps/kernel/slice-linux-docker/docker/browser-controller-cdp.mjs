@@ -230,7 +230,10 @@ export class BrowserCdpClient {
         [...pages, ...writerTargets].map((target) => target.targetId),
       );
       for (const targetId of this.sessionsByTarget.keys()) {
-        if (!persistentTargetIds.has(targetId)) await this.forgetTarget(targetId);
+        if (!persistentTargetIds.has(targetId)) await this.forgetTarget(targetId, { deleteDeferredOpen: true });
+      }
+      for (const targetId of this.deferredOpenOptionsByTarget.keys()) {
+        if (!persistentTargetIds.has(targetId)) this.deferredOpenOptionsByTarget.delete(targetId);
       }
       // A Tab can close while it is inspected (App Tabs are swept when the
       // browser connection is re-established): it drops out of this
@@ -262,7 +265,10 @@ export class BrowserCdpClient {
           if (!targetGone(error)) throw error;
           await this.forgetTarget(target.targetId);
           const { targetInfos: now = [] } = await connection.send("Target.getTargets");
-          if (!now.some((candidate) => candidate.targetId === target.targetId)) return null;
+          if (!now.some((candidate) => candidate.targetId === target.targetId)) {
+            this.deferredOpenOptionsByTarget.delete(target.targetId);
+            return null;
+          }
           try {
             return await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
           } catch (again) {
@@ -707,7 +713,7 @@ export class BrowserCdpClient {
     return this.beginTargetSessionAttempt(connection, targetId, configure);
   }
 
-  async forgetTarget(targetId) {
+  async forgetTarget(targetId, { deleteDeferredOpen = false } = {}) {
     this.rendererRecovery.forget(targetId);
     this.invalidateTargetSession(targetId);
     const sessionId = this.sessionsByTarget.get(targetId);
@@ -716,7 +722,8 @@ export class BrowserCdpClient {
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
-    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId); this.deferredOpenOptionsByTarget.delete(targetId);
+    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    if (deleteDeferredOpen) this.deferredOpenOptionsByTarget.delete(targetId);
     this.historyEntryDocumentsByTarget?.delete(targetId);
     this.focusWorldsByTarget.delete(targetId);
     this.snapshotStateByTarget.delete(targetId);

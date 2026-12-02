@@ -4551,7 +4551,7 @@ test('MP-08/MP-10/MP-11: header and input history reads ignore stale tab metadat
   await new Promise(resolve => setTimeout(resolve, 20));
 }, { realCdp: true }));
 
-test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open recovers tab and unsent URL through production lifecycle and real Mirror2 entry point', () => using(async ({ host, chromium, connection }) => {
+test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open preserves tab across state reads, respects recovery backoff, and preserves stale_epoch on wire', () => using(async ({ host, chromium, handlers, connection }) => {
   const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
   const unhandled = [];
@@ -4561,7 +4561,7 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open recovers tab and u
   const origSend = connection.send.bind(connection);
   const origStart = chromium.start;
   let pipeOpen = true;
-  let blockAttachForTarget = null;
+  let failAttachTarget = null;
   const navigatedUrls = [];
   try {
     host.header.update = () => {};
@@ -4569,64 +4569,97 @@ test('MP-08/MP-10/MP-11: closed CDP pipe during deferred Open recovers tab and u
     connection.isOpen = () => pipeOpen;
     chromium.start = async (...args) => {
       pipeOpen = true;
-      blockAttachForTarget = null;
+      failAttachTarget = null;
       return origStart.apply(chromium, args);
     };
     await host.request({ op: 'open', url: 'about:blank' });
 
+    let failMode = 'none';
     connection.send = async (method, params, session) => {
-      if (method === 'Target.attachToTarget' && blockAttachForTarget && params?.targetId === blockAttachForTarget) {
-        return await new Promise(() => {}); // pending until production CDP pipe closes
+      if (method === 'Target.attachToTarget' && failAttachTarget && params?.targetId === failAttachTarget) {
+        if (failMode === 'reject') throw new Error('Target closed or detached during session initialization.');
+        if (failMode === 'hang') return await new Promise(() => {});
       }
       if (method === 'Page.navigate' && params?.url) navigatedUrls.push(params.url);
-      if (method === 'Target.createTarget' && blockAttachForTarget === 'NEXT') {
+      if (method === 'Target.createTarget' && failAttachTarget === 'NEXT') {
         const res = await origSend(method, params, session);
-        blockAttachForTarget = res.targetId;
+        failAttachTarget = res.targetId;
         return res;
       }
       return origSend(method, params, session);
     };
     host.spareTargetId = null;
     host.spareTargetPromise = null;
-    blockAttachForTarget = 'NEXT';
+    failAttachTarget = 'NEXT';
+    failMode = 'reject';
     const opened = await host.request({
       op: 'open',
       url: 'https://example.com/pipe-closed-during-open',
       mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
     });
-    assert.ok(host.tabs.has(opened.tab_id), 'deferred Open returns provisional tab_id');
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(host.tabs.has(opened.tab_id), 'deferred Open returns provisional tab_id and keeps it after transient attach failure');
     assert.deepEqual(navigatedUrls, [], 'Page.navigate has not been dispatched before pipe closes');
 
-    // Simulate production inherited CDP pipe closing while deferred Open attach is still pending.
+    // 1. State read between failed attach and pipe loss (where CDP inspection fails on the provisional target with no known loader ID)
+    // must preserve the provisional tab in inventory and tabs.json.
+    const preLossState = await host.handle({ id: 'pre-state', method: 'host.browser', params: { op: 'state' } });
+    assert.equal(preLossState.ok, true);
+    assert.ok(preLossState.result.tabs.some(t => t.tab_id === opened.tab_id), 'state read with failed provisional inspection preserves returned tab_id');
+
+    // 2. Track retired controller reconnect attempts (must stay 0 when production pipe closes).
+    const retiredBrowser = host.browser;
+    let retiredReconnects = 0;
+    const origEnsureConn = retiredBrowser.ensureConnection.bind(retiredBrowser);
+    retiredBrowser.ensureConnection = async (...args) => { retiredReconnects++; return origEnsureConn(...args); };
+
+    // 3. Drive production disconnect via Chariox.browserDisconnected event + closed pipe (exact production pipe-close sequence).
+    failMode = 'hang';
+    const pendingAttach = retiredBrowser.ensureTargetSession(connection, failAttachTarget).catch(() => {});
     pipeOpen = false;
-    host.browser.invalidateConnection(connection);
+    for (const handler of [...handlers]) handler({ method: 'Chariox.browserDisconnected' });
+    retiredBrowser.invalidateConnection(connection);
+    await pendingAttach;
     await new Promise(resolve => setTimeout(resolve, 35));
     assert.equal(unhandled.length, 0, 'closed pipe during deferred Open must not throw unhandledRejection');
+    assert.equal(retiredReconnects, 0, 'retired controller must not attempt ensureConnection() after pipe close');
     assert.ok(host.tabs.has(opened.tab_id), 'returned tab stays queued for production tabs.json recovery');
 
-    // A viewer binding against the old generation hits production browser recovery and receives explicit stale-epoch refusal.
-    await assert.rejects(
-      host.request({ op: 'mirror_subscribe', tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2 }),
-      { code: 'user_domain_stale_epoch' },
-    );
-    // Production recovery bumped the browser generation and restored the returned tab ID with its unsent URL navigated.
-    const state = await host.request({ op: 'state' });
-    assert.equal(state.generation, opened.generation + 1, 'production lifecycle retired old generation and started restored generation');
-    const restoredTab = state.tabs.find(t => t.tab_id === opened.tab_id);
-    assert.ok(restoredTab, 'restored generation preserves returned tab_id');
+    // 4. Early observation during the 250ms recovery backoff receives explicit browser_unavailable on the wire.
+    const duringBackoff = await host.handle({
+      id: 'early-sub',
+      method: 'host.browser',
+      params: { op: 'mirror_subscribe', tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2 },
+    });
+    assert.equal(duringBackoff.ok, false);
+    assert.equal(duringBackoff.error.code, 'browser_unavailable', 'early Mirror2 subscribe observes recovery backoff');
+
+    // 5. After recovery backoff wakes, old-generation subscribe through handle() triggers restart and preserves typed user_domain_stale_epoch on the wire.
+    await new Promise(resolve => setTimeout(resolve, 260));
+    const staleWire = await host.handle({
+      id: 'stale-sub',
+      method: 'host.browser',
+      params: { op: 'mirror_subscribe', tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2 },
+    });
+    assert.equal(staleWire.ok, false);
+    assert.equal(staleWire.error.code, 'user_domain_stale_epoch', 'host wire preserves typed stale_epoch refusal after recovery restart');
+
+    // 6. State read reports restored generation + preserved tab ID + navigated destination URL; real Mirror2 rebind succeeds.
+    const stateWire = await host.handle({ id: 'post-state', method: 'host.browser', params: { op: 'state' } });
+    assert.equal(stateWire.ok, true);
+    assert.equal(stateWire.result.generation, opened.generation + 1, 'production lifecycle bumped browser generation');
+    assert.ok(stateWire.result.tabs.some(t => t.tab_id === opened.tab_id), 'restored generation preserves returned tab_id');
     assert.ok(navigatedUrls.includes('https://example.com/pipe-closed-during-open'), 'production recovery navigated restored tab to unsent destination URL');
 
-    // Rebinding through the real Mirror2 entry point (no stubbing) succeeds cleanly on the restored generation.
-    const sub = await host.request({
-      op: 'mirror_subscribe',
-      tab_id: opened.tab_id,
-      generation: state.generation,
-      device_scale_factor: 1,
-      wire: 2,
+    const reboundWire = await host.handle({
+      id: 'rebound-sub',
+      method: 'host.browser',
+      params: { op: 'mirror_subscribe', tab_id: opened.tab_id, generation: stateWire.result.generation, device_scale_factor: 1, wire: 2 },
     });
-    assert.equal(typeof sub.subscription_id, 'string');
-    assert.equal(sub.generation, state.generation);
-    await host.request({ op: 'mirror_close', subscription_id: sub.subscription_id, generation: state.generation });
+    assert.equal(reboundWire.ok, true);
+    assert.equal(typeof reboundWire.result.subscription_id, 'string');
+    assert.equal(reboundWire.result.generation, stateWire.result.generation);
+    await host.handle({ id: 'close-sub', method: 'host.browser', params: { op: 'mirror_close', subscription_id: reboundWire.result.subscription_id, generation: stateWire.result.generation } });
   } finally {
     process.off('unhandledRejection', onUnhandled);
     chromium.start = origStart;

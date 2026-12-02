@@ -820,6 +820,13 @@ export class KernelBrowserHost {
       const old = byTarget.get(tab.target_id);
       this.tabs.set(old?.tab_id ?? `host-tab-${randomUUID()}`, { ...tab, tab_id: old?.tab_id ?? null });
     }
+    // Keep undelivered deferred Opens in the tab registry until navigation dispatches or target retirement is confirmed,
+    // so an inventory read whose CDP inspection fails on the provisional target never drops its recovery intent from tabs.json.
+    for (const [targetId, oldTab] of byTarget) {
+      if (!this.tabs.has(oldTab.tab_id) && browser.deferredOpenOptionsByTarget?.has(targetId) && this.tabs.size < TAB_LIMIT) {
+        this.tabs.set(oldTab.tab_id, oldTab);
+      }
+    }
     for (const [id, tab] of this.tabs) {
       tab.tab_id = id;
       if (!this.downloads.bindings.has(tab.target_id)) this.downloads.bind(tab,
@@ -2041,10 +2048,10 @@ export class KernelBrowserHost {
     } catch (error) {
       // MP-11: only fixed error classes/codes and public source positions.
       this.timing(hostErrorLabel(error),timestamp());
+      if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
         return { id: request.id, ok: false, error: { code: 'browser_unavailable', message: 'MP-08: browser disconnected; interrupted action was not replayed' } };
       }
-      if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (error instanceof AgentToolRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       const uploadFailure = request.params?.input?.kind === 'upload' ? publicUploadFailure(error) : null;
       if (uploadFailure) return { id: request.id, ok: false, error: uploadFailure };
