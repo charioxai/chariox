@@ -123,8 +123,13 @@ export function installAppDrafts() {
           if (latest === draft) setUnsaved(true);
           return;
         }
+        // Skip deltas already committed by an earlier batched worker so an older delta
+        // can never overwrite a newer committed edit on disk.
+        if (draft.delta.committed || pendingDeltas.length === 0) {
+          return;
+        }
         const batchCount = pendingDeltas.length;
-        const batch = batchCount > 0 ? pendingDeltas.slice(0, batchCount) : [draft.delta];
+        const batch = pendingDeltas.slice(0, batchCount);
         const detail = applyDeltas(saved, batch);
         if (detail.overflow) {
           if (latest === draft) setUnsaved(true);
@@ -132,14 +137,16 @@ export function installAppDrafts() {
         }
         await commit(detail.fields);
         saved = detail.fields;
-        if (batchCount > 0) pendingDeltas.splice(0, batchCount);
-        if (latest === draft) { latest = null; setUnsaved(false); }
+        for (const item of batch) item.committed = true;
+        pendingDeltas.splice(0, batchCount);
+        if (latest === draft || pendingDeltas.length === 0) { latest = null; setUnsaved(false); }
       } catch { setUnsaved(true); }
       finally { --queued; }
     });
   };
   const save = () => {
     const delta = captureDelta();
+    delta.committed = false;
     if (!delta.overflow) pendingDeltas.push(delta);
     latest = { delta };
     enqueue(latest);
@@ -173,6 +180,7 @@ export function installAppDrafts() {
       }
       await commit(result.fields);
       saved = result.fields;
+      for (const item of pendingDeltas) item.committed = true;
       pendingDeltas = [];
       latest = null;
       setUnsaved(false);

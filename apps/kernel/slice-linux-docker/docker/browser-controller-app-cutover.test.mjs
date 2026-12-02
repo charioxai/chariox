@@ -1454,3 +1454,51 @@ test("outgoing recovery copies reload after controller restart, failed resolutio
   for (const entry of memApp.stagedFileWrites.values()) totalStaged += entry.totalBytes;
   assert.ok(totalStaged <= 2 * 1024 * 1024, `total staged bytes per tab must stay <= 2 MiB (got ${totalStaged})`);
 });
+
+test("expired lease cleanup with delayed unfence on Tab 1 cannot unfreeze a replacement Begin on Tab 2", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-unfence-race-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recoveryDir = join(dir, "recovery");
+
+  const { browser, connection, pageState } = fakeCutoverBrowser();
+  const tabs = new AppTabs(browser, { cutover: { recoveryDir } });
+  await tabs.open({ origin_label: "race-1", installation_id: "race-1", assets: [asset("index.html", "<p>1</p>")] });
+  await tabs.open({ origin_label: "race-2", installation_id: "race-2", assets: [asset("index.html", "<p>2</p>")] });
+  const [sess1, sess2] = [...tabs.apps.keys()];
+  pageState.set(sess1, { fenced: false, draft: { dirty: false } });
+  pageState.set(sess2, { fenced: false, draft: { dirty: false } });
+
+  // Intercept Runtime.evaluate on sess1 to delay expired-lease unfence so a replacement Begin overlaps it.
+  let releaseDelayedUnfence;
+  let delayedUnfenceStarted;
+  const unfenceStartedPromise = new Promise((resolve) => { delayedUnfenceStarted = resolve; });
+  const rawSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId, options) => {
+    if (method === "Runtime.evaluate"
+      && sessionId === sess1
+      && typeof params?.expression === "string"
+      && params.expression.includes("__charioxCutoverFence")
+      && params.expression.includes("lease_expired")) {
+      delayedUnfenceStarted();
+      await new Promise((resolve) => { releaseDelayedUnfence = resolve; });
+    }
+    return rawSend(method, params, sessionId, options);
+  };
+
+  // 1. Start op-1 with a short TTL so expiry triggers and stalls on Tab 1's unfence.
+  await tabs.beginCutover({ operationId: "op-expire-1", leaseTtlMs: 20 });
+  assert.equal(pageState.get(sess1).fenced, true);
+  assert.equal(pageState.get(sess2).fenced, true);
+
+  await unfenceStartedPromise;
+  // 2. While op-1's expiry cleanup is paused on Tab 1, immediately start replacement Begin op-2!
+  const replacementPromise = tabs.beginCutover({ operationId: "op-replace-2", leaseTtlMs: 5_000 });
+  await new Promise((r) => setTimeout(r, 15));
+  // Release Tab 1's delayed unfence from op-1; op-1's cleanup must NOT proceed to unfence Tab 2!
+  releaseDelayedUnfence();
+  const replacement = await replacementPromise;
+  assert.equal(replacement.status, "ready");
+  assert.equal(replacement.admissionClosed, true);
+  assert.equal(pageState.get(sess1).fenced, true, "Tab 1 must remain fenced under replacement op-2");
+  assert.equal(pageState.get(sess2).fenced, true, "Tab 2 must NEVER be unfenced by expired op-1 cleanup");
+});

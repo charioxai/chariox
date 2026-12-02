@@ -325,6 +325,7 @@ impl DaemonApp {
         // Discovery may list/import external sessions, but provider transcript history
         // must not mutate kernel-owned active prompt state.
 
+        let cutover_shutdown = runtime_state.cutover_shutdown_notify();
         let shutdown = async {
             // A hot reload stops like a planned restart, except that running
             // terminals are handed over; main then replaces the program.
@@ -332,9 +333,13 @@ impl DaemonApp {
             tokio::select! {
                 () = wait_for_shutdown_signal() => {}
                 () = hot_reload => {}
+                () = cutover_shutdown.notified() => {}
             }
             #[cfg(not(unix))]
-            wait_for_shutdown_signal().await;
+            tokio::select! {
+                () = wait_for_shutdown_signal() => {}
+                () = cutover_shutdown.notified() => {}
+            }
             #[cfg(unix)]
             if crate::hot_reload::handing_over() {
                 crate::shutdown::begin_hot_reload();

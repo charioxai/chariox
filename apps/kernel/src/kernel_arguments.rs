@@ -14,6 +14,10 @@ pub enum Command {
     OwnerManagedReady,
     OwnerManagedCutoverBegin(Option<String>),
     OwnerManagedCutoverVerify(Option<String>),
+    OwnerManagedCutoverCommitStop {
+        operation_id: String,
+        handoff_token: String,
+    },
     OwnerManagedCutoverAbort {
         operation_id: Option<String>,
         handoff_token: Option<String>,
@@ -77,6 +81,18 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         ("--owner-managed-cutover-verify", 2) => Ok(Command::OwnerManagedCutoverVerify(Some(
             parse_cutover_token(&args[1], "--owner-managed-cutover-verify", "operation ID")?,
         ))),
+        ("--owner-managed-cutover-commit-stop", 3) => Ok(Command::OwnerManagedCutoverCommitStop {
+            operation_id: parse_cutover_token(
+                &args[1],
+                "--owner-managed-cutover-commit-stop",
+                "operation ID",
+            )?,
+            handoff_token: parse_cutover_token(
+                &args[2],
+                "--owner-managed-cutover-commit-stop",
+                "handoff token",
+            )?,
+        }),
         ("--owner-managed-cutover-abort", 1) => Ok(Command::OwnerManagedCutoverAbort {
             operation_id: None,
             handoff_token: None,
@@ -163,6 +179,22 @@ mod tests {
             ]),
             Ok(Command::OwnerManagedCutoverVerify(Some(ref op))) if op == "cutover-op-1234"
         ));
+        assert!(matches!(
+            parse(vec![
+                "--owner-managed-cutover-commit-stop".into(),
+                "cutover-op-1234".into(),
+                "cutover-handoff-abcd".into()
+            ]),
+            Ok(Command::OwnerManagedCutoverCommitStop {
+                ref operation_id,
+                ref handoff_token
+            }) if operation_id == "cutover-op-1234" && handoff_token == "cutover-handoff-abcd"
+        ));
+        assert!(parse(vec![
+            "--owner-managed-cutover-commit-stop".into(),
+            "cutover-op-1234".into()
+        ])
+        .is_err());
         assert!(matches!(
             parse(vec!["--owner-managed-cutover-abort".into()]),
             Ok(Command::OwnerManagedCutoverAbort {

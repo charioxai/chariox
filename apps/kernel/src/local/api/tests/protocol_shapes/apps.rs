@@ -1179,6 +1179,12 @@ fn app_tab_cutover_barrier_request_and_response_have_exact_protocol_shapes() {
         handoff_token: None,
         resolution: None,
     });
+    let commit_stop = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+        action: AppTabCutoverBarrierAction::CommitStop,
+        operation_id: Some("cutover-op-1".into()),
+        handoff_token: Some("cutover-handoff-1".into()),
+        resolution: None,
+    });
     let abort = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
         action: AppTabCutoverBarrierAction::Abort,
         operation_id: Some("cutover-op-1".into()),
@@ -1222,7 +1228,11 @@ fn app_tab_cutover_barrier_request_and_response_have_exact_protocol_shapes() {
             }
         })
     );
-    for req in [&begin, &verify, &abort, &resolve] {
+    assert_eq!(
+        serde_json::to_value(&commit_stop).unwrap(),
+        serde_json::json!({ "AppTabCutoverBarrier": { "action": "commit_stop", "operation_id": "cutover-op-1", "handoff_token": "cutover-handoff-1" } })
+    );
+    for req in [&begin, &verify, &commit_stop, &abort, &resolve] {
         let encoded = serde_json::to_vec(req).unwrap();
         assert_eq!(
             serde_json::from_slice::<LocalDaemonRequest>(&encoded).unwrap(),

@@ -456,6 +456,69 @@ pub async fn run_cutover_resolve_from_stdin() -> Result<(), DaemonError> {
     .await
 }
 
+/// Bounds the JSON printed to Setup's stdout capture (`apps/setup/machine/remote.mjs` caps
+/// captured stdout at 8,192 bytes) so large clean Tab inventories or accumulated saveReceipts
+/// never overflow the process boundary. Detailed per-host inventories remain available over
+/// the owner WebSocket API.
+pub fn summarize_cutover_response_for_setup(payload: &Value) -> Value {
+    const MAX_BLOCKERS: usize = 8;
+    const MAX_MESSAGE_CHARS: usize = 160;
+    let blockers_arr = payload
+        .get("blockers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let compact_blockers: Vec<Value> = blockers_arr
+        .iter()
+        .take(MAX_BLOCKERS)
+        .map(|entry| {
+            let mut item = serde_json::Map::new();
+            for key in ["kind", "scope", "itemId", "targetId"] {
+                if let Some(val) = entry.get(key).filter(|v| !v.is_null()) {
+                    item.insert(key.into(), val.clone());
+                }
+            }
+            if let Some(msg) = entry.get("message").and_then(Value::as_str) {
+                let truncated: String = msg.chars().take(MAX_MESSAGE_CHARS).collect();
+                item.insert("message".into(), Value::String(truncated));
+            }
+            Value::Object(item)
+        })
+        .collect();
+    let state = payload.get("state");
+    let mut compact_state = serde_json::Map::new();
+    for key in [
+        "action",
+        "operationId",
+        "handoffToken",
+        "leaseRemainingMs",
+        "committed",
+        "admissionClosed",
+        "ignored",
+        "resolved",
+    ] {
+        if let Some(val) = state.and_then(|s| s.get(key)).filter(|v| !v.is_null()) {
+            compact_state.insert(key.into(), val.clone());
+        }
+    }
+    let host_count = state
+        .and_then(|s| s.get("hosts"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let receipt_count = state
+        .and_then(|s| s.get("saveReceipts"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    compact_state.insert("hostCount".into(), json!(host_count));
+    compact_state.insert("saveReceiptCount".into(), json!(receipt_count));
+    json!({
+        "ready": payload.get("ready").and_then(Value::as_bool).unwrap_or(false),
+        "blockerCount": blockers_arr.len(),
+        "blockers": compact_blockers,
+        "state": Value::Object(compact_state),
+    })
+}
+
 async fn run_cutover_barrier_with_options(
     action: crate::local::AppTabCutoverBarrierAction,
     operation_id: Option<String>,
@@ -474,7 +537,8 @@ async fn run_cutover_barrier_with_options(
         operation: "owner-managed cutover barrier",
         message: "timed out waiting for running kernel cutover barrier response".into(),
     })??;
-    println!("{payload}");
+    let output = summarize_cutover_response_for_setup(&payload);
+    println!("{output}");
     Ok(())
 }
 
@@ -744,6 +808,65 @@ mod tests {
         .unwrap();
         assert_eq!(resolved["ready"], json!(true));
         server_l17.await.unwrap();
+
+        // Setup stdout summary stays strictly bounded well below remote.mjs's 8,192-byte capture cap
+        // even for a host with 200 live Tabs, 128 saveReceipts, and 50 verbose blockers.
+        let large_tabs: Vec<Value> = (0..200)
+            .map(|i| {
+                json!({
+                    "id": format!("tab:target-{i}"),
+                    "origin": format!("https://app.clean-{i}.invalid"),
+                    "installation": format!("inst-{i}"),
+                    "dirty": false
+                })
+            })
+            .collect();
+        let large_receipts: Vec<Value> = (0..128)
+            .map(|i| {
+                json!({
+                    "saveReceiptId": format!("ctrl-save:target-{i}:call-{i}:{i}"),
+                    "savedRevision": format!("{i}"),
+                    "sha256": "a".repeat(64)
+                })
+            })
+            .collect();
+        let large_blockers: Vec<Value> = (0..50)
+            .map(|i| {
+                json!({
+                    "kind": "dirty_tab",
+                    "scope": format!("room:sess-{i}"),
+                    "itemId": format!("tab:t-{i}"),
+                    "targetId": format!("t-{i}"),
+                    "message": format!("Dirty App Tab {i} {}", "x".repeat(400))
+                })
+            })
+            .collect();
+        let raw_large = json!({
+            "ready": false,
+            "blockers": large_blockers,
+            "state": {
+                "action": "verify",
+                "operationId": "cutover-op-large",
+                "handoffToken": "cutover-handoff-large",
+                "leaseRemainingMs": 299000,
+                "admissionClosed": true,
+                "hosts": [{ "scope": "kernel_browser_host", "result": { "liveTabs": large_tabs } }],
+                "saveReceipts": large_receipts
+            }
+        });
+        assert!(raw_large.to_string().len() > 20_000);
+        let summary = summarize_cutover_response_for_setup(&raw_large);
+        let encoded = summary.to_string();
+        assert!(
+            encoded.len() < 4096,
+            "Setup cutover summary must stay well below 8,192-byte capture cap (got {} bytes)",
+            encoded.len()
+        );
+        assert_eq!(summary["blockerCount"], json!(50));
+        assert_eq!(summary["blockers"].as_array().unwrap().len(), 8);
+        assert_eq!(summary["state"]["hostCount"], json!(1));
+        assert_eq!(summary["state"]["saveReceiptCount"], json!(128));
+        assert_eq!(summary["state"]["operationId"], json!("cutover-op-large"));
     }
 }
 

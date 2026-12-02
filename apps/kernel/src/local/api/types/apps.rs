@@ -315,6 +315,7 @@ pub struct ControlAppWorkerRequest {
 pub enum AppTabCutoverBarrierAction {
     Begin,
     Verify,
+    CommitStop,
     Abort,
     Resolve,
 }

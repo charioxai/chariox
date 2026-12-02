@@ -324,3 +324,35 @@ test('queued input events with a conditional field unmount between them and an o
   assert.equal(store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","conditional"]'], 'conditional-edit');
   assert.equal(store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","sibling"]'], 'sibling-edit');
 });
+
+test('three queued edits to one field behind an outstanding transaction never regress durable disk value across any transaction', async () => {
+  const store = storage();
+  const current = page(store);
+  await current.context.__charioxAppDraftFlushed();
+
+  // 1. Start an earlier transaction and keep it outstanding.
+  current.input('v0');
+  await turn();
+  assert.equal(store.commits.length, 1);
+
+  // 2. Queue three successive edits to the same field while v0's transaction is outstanding.
+  current.input('v1');
+  current.input('v2');
+  current.input('v3');
+
+  // 3. Complete every transaction one by one, checking the durable value on disk after EACH commit!
+  const observedDiskValues = [];
+  const flush = current.context.__charioxAppDraftFlushed();
+  for (let i = 0; i < 12; i++) {
+    await turn();
+    if (store.commits.length > 0) {
+      store.commits.shift()();
+      observedDiskValues.push(store.values.get('chariox.form-draft.v1:/')?.['["todo","INPUT","title"]']);
+    }
+  }
+  await flush;
+
+  // First tx commits v0; second tx batches v1+v2+v3 -> v3; workers 2 & 3 skip already-committed deltas!
+  assert.deepEqual(observedDiskValues, ['v0', 'v3'], 'already-committed earlier deltas must never re-commit over the newest value');
+  assert.equal(store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","title"]'], 'v3');
+});

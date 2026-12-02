@@ -150,6 +150,7 @@ const BRIDGE_SOURCE = `(() => {
   // Predecessor App Tab cutover barrier: install page-side read-only edit fence
   // BEFORE installAppDrafts() so capture-phase blocking runs ahead of draft and App listeners.
   let cutoverFenced = false;
+  let cutoverFenceOwner = null;
   const CUTOVER_BLOCKED_EVENTS = [
     "beforeinput", "input", "keydown", "keypress", "paste", "cut", "drop",
     "change", "click", "mousedown", "pointerdown", "submit",
@@ -166,9 +167,14 @@ const BRIDGE_SOURCE = `(() => {
       document.addEventListener?.(type, blockCutoverEdit, true);
     }
   }
-  Object.defineProperty(globalThis, "__charioxCutoverFence", { value(enabled) {
+  Object.defineProperty(globalThis, "__charioxCutoverFence", { value(enabled, _reason = null, ownerId = null) {
     const next = Boolean(enabled);
+    if (!next && ownerId && cutoverFenceOwner && ownerId !== cutoverFenceOwner) {
+      // Stale cleanup for an expired operation must never release a replacement fence.
+      return cutoverFenced;
+    }
     cutoverFenced = next;
+    cutoverFenceOwner = next ? (ownerId ?? cutoverFenceOwner) : null;
     if (typeof document !== "undefined" && document.documentElement) {
       if (cutoverFenced) {
         document.documentElement.setAttribute("data-chariox-cutover-fenced", "1");
@@ -209,8 +215,8 @@ const BRIDGE_SOURCE = `(() => {
     return cutoverFenced;
   } });
   (${installAppDrafts.toString()})();
-  Object.defineProperty(globalThis, "__charioxCutoverProtectOutgoing", { value: async (reason, timeoutMs = 5000) => {
-    globalThis.__charioxCutoverFence(true, reason);
+  Object.defineProperty(globalThis, "__charioxCutoverProtectOutgoing", { value: async (reason, timeoutMs = 5000, ownerId = null) => {
+    globalThis.__charioxCutoverFence(true, reason, ownerId);
     const strictFormDrafts = {};
     if (typeof globalThis.__charioxAppDraftCaptureStrict === "function") {
       try {

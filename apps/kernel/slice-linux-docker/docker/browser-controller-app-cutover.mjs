@@ -774,11 +774,17 @@ export class AppCutoverBarrier {
     this.clearLeaseTimer();
     this.admissionClosed = false;
     this.active = null;
-    for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
-      if (!this.outgoingFences.has(app.targetId)) {
-        await this.setPageFence(tabs, sessionId, false, "lease_expired").catch(() => {});
+    const cleanup = (async () => {
+      for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
+        // Never unfreeze a Tab once a replacement cutover operation has started.
+        if (this.active !== null) break;
+        if (!this.outgoingFences.has(app.targetId)) {
+          await this.setPageFence(tabs, sessionId, false, "lease_expired", this.captureTimeoutMs, cutoverId).catch(() => {});
+        }
       }
-    }
+    })();
+    this.pendingUnfence = (this.pendingUnfence ?? Promise.resolve()).then(() => cleanup, () => cleanup);
+    await cleanup;
   }
 
   enforceLeaseExpiry(tabs = this.boundTabs) {
@@ -1032,10 +1038,10 @@ export class AppCutoverBarrier {
     return !ALLOWED_CUTOVER_CALL_METHODS.has(method);
   }
 
-  async setPageFence(tabs, sessionId, enabled, reason = "cutover", timeoutMs = this.captureTimeoutMs) {
+  async setPageFence(tabs, sessionId, enabled, reason = "cutover", timeoutMs = this.captureTimeoutMs, ownerId = null) {
     if (!tabs.connection) return;
     await tabs.connection.send("Runtime.evaluate", {
-      expression: `globalThis.__charioxCutoverFence?.(${JSON.stringify(Boolean(enabled))}, ${JSON.stringify(reason)}) ?? true`,
+      expression: `globalThis.__charioxCutoverFence?.(${JSON.stringify(Boolean(enabled))}, ${JSON.stringify(reason)}, ${JSON.stringify(ownerId)}) ?? true`,
       awaitPromise: true,
       returnByValue: true,
     }, sessionId, { timeoutMs });
@@ -1058,7 +1064,7 @@ export class AppCutoverBarrier {
     }
   }
 
-  async captureLiveDraft(tabs, sessionId, app, { reason = "cutover", timeoutMs = this.captureTimeoutMs } = {}) {
+  async captureLiveDraft(tabs, sessionId, app, { reason = "cutover", timeoutMs = this.captureTimeoutMs, ownerId = null } = {}) {
     let timer;
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new BrowserControllerError(
@@ -1071,7 +1077,7 @@ export class AppCutoverBarrier {
     try {
       reply = await Promise.race([
         tabs.connection.send("Runtime.evaluate", {
-          expression: `globalThis.__charioxCutoverProtectOutgoing?.(${JSON.stringify(reason)}, ${JSON.stringify(timeoutMs)})`,
+          expression: `globalThis.__charioxCutoverProtectOutgoing?.(${JSON.stringify(reason)}, ${JSON.stringify(timeoutMs)}, ${JSON.stringify(ownerId)})`,
           awaitPromise: true,
           returnByValue: true,
         }, sessionId, { timeoutMs }),
@@ -1261,7 +1267,7 @@ export class AppCutoverBarrier {
     const unwindOwnedFence = async (reason) => {
       for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
         if (!this.outgoingFences.has(app.targetId)) {
-          await this.setPageFence(tabs, sessionId, false, reason).catch(() => {});
+          await this.setPageFence(tabs, sessionId, false, reason, this.captureTimeoutMs, cutoverId).catch(() => {});
         }
       }
       if (this.active?.id === cutoverId) {
@@ -1272,6 +1278,9 @@ export class AppCutoverBarrier {
     };
 
     try {
+      // Wait for any in-flight expiry unfence cleanup from a prior operation so it cannot
+      // race against and clear the replacement operation's page fences.
+      if (this.pendingUnfence) await this.pendingUnfence.catch(() => {});
       await Promise.allSettled([...this.inflightOpens]);
 
       if ((opId && this.abortedOperations.has(opId)) || this.active?.id !== cutoverId) {
@@ -1298,7 +1307,7 @@ export class AppCutoverBarrier {
       state.pinnedTargets.add(app.targetId);
       try {
         await this.settleInflightMutations(app, timeoutMs);
-        const draft = await this.captureLiveDraft(tabs, sessionId, app, { reason: "cutover", timeoutMs });
+        const draft = await this.captureLiveDraft(tabs, sessionId, app, { reason: "cutover", timeoutMs, ownerId: cutoverId });
         const itemId = `tab:${app.targetId}`;
         if (draft?.dirty) {
           const copy = await this.persistRecoveryCopy("live-tab", draft, {

@@ -99,6 +99,7 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         | kernel_arguments::Command::OwnerManagedReady
         | kernel_arguments::Command::OwnerManagedCutoverBegin(_)
         | kernel_arguments::Command::OwnerManagedCutoverVerify(_)
+        | kernel_arguments::Command::OwnerManagedCutoverCommitStop { .. }
         | kernel_arguments::Command::OwnerManagedCutoverAbort { .. }
         | kernel_arguments::Command::OwnerManagedCutoverResolve
         | kernel_arguments::Command::OwnerManagedSelfEnroll
@@ -137,6 +138,17 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
                             chariox_kernel::local::AppTabCutoverBarrierAction::Verify,
                             operation_id,
                             None,
+                        )
+                        .await
+                    }
+                    kernel_arguments::Command::OwnerManagedCutoverCommitStop {
+                        operation_id,
+                        handoff_token,
+                    } => {
+                        chariox_kernel::owner_managed_bootstrap::run_cutover_barrier(
+                            chariox_kernel::local::AppTabCutoverBarrierAction::CommitStop,
+                            Some(operation_id),
+                            Some(handoff_token),
                         )
                         .await
                     }

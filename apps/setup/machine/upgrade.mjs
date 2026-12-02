@@ -38,6 +38,7 @@ function makeBarrier({ invoke, cutoverBarrier }) {
   return cutoverBarrier ?? {
     begin: ({ operationId } = {}) => invoke(operationId ? ["--owner-managed-cutover-begin", operationId] : ["--owner-managed-cutover-begin"]),
     verify: ({ operationId } = {}) => invoke(operationId ? ["--owner-managed-cutover-verify", operationId] : ["--owner-managed-cutover-verify"]),
+    commitStop: ({ operationId, handoffToken } = {}) => invoke(["--owner-managed-cutover-commit-stop", operationId, handoffToken]),
     abort: ({ operationId, handoffToken } = {}) => {
       const args = ["--owner-managed-cutover-abort"]
       if (operationId) args.push(operationId)
@@ -63,6 +64,8 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
   const operationId = `cutover-op-${randomBytes(8).toString("hex")}`
   let handoffToken = null
   let fenced = false
+  let stopDispatched = false
+  let shutdownCommitted = false
   try {
     // Mark fenced before dispatching Begin: the kernel fences admission before replying,
     // so a lost or timed-out Begin reply must still trigger scoped Abort(operationId).
@@ -99,19 +102,40 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
     if (beforeStop) await beforeStop()
     // At the shutdown boundary: if time elapsed during beforeStop (e.g. journal write pause)
     // or during Verify itself past the safe live-fence window, re-verify immediately before
-    // invoking service stop so expired fences or fresh edits NEVER bypass capture.
+    // consuming the fence for shutdown so expired fences or fresh edits NEVER bypass capture.
     if (now() >= check.deadline) {
       check = await verifyOnce()
       if (now() >= check.deadline || check.remainingMs <= 0) {
         fail(`App Tab cutover barrier fence expired before stopping the host (${phase})`)
       }
     }
+    if (typeof barrier.commitStop === "function") {
+      if (!handoffToken) {
+        fail(`App Tab cutover barrier held ${phase}: Verify did not return a shutdown handoffToken`)
+      }
+      // Consume the verified operation inside the kernel while its fences are held and
+      // initiate clean exit-0 shutdown before invoking serviceManager (so delays inside
+      // launchctl print / systemd stop can never land after lease expiry + fresh edit).
+      const committed = await barrier.commitStop({ operationId, handoffToken })
+      const committedOpId = committed?.state?.operationId ?? null
+      if (!committed?.ready
+        || committed?.state?.committed !== true
+        || committed?.state?.admissionClosed !== true
+        || (committedOpId && committedOpId !== operationId)) {
+        const summary = (committed?.blockers ?? []).map(b => b.message ?? b.kind).filter(Boolean).join("; ")
+        fail(`App Tab cutover barrier refused shutdown commit (${phase})${summary ? `: ${summary}` : ""}`)
+      }
+      shutdownCommitted = true
+      stopDispatched = true
+    } else {
+      stopDispatched = true
+    }
     await serviceManager(["disable", "--now", service])
     fenced = false
     return { operationId, handoffToken }
   } catch (error) {
-    if (onFailure) await onFailure().catch(() => {})
-    if (fenced) await barrier.abort({ operationId, handoffToken }).catch(() => {})
+    if (onFailure) await onFailure({ stopDispatched }).catch(() => {})
+    if (fenced && !shutdownCommitted) await barrier.abort({ operationId, handoffToken }).catch(() => {})
     throw error
   }
 }
@@ -198,8 +222,11 @@ export async function upgradeRelease({ root, markerPath, marker, r, image, manif
             await writeJournal()
             journalWritten = true
           },
-          onFailure: async () => {
-            if (journalWritten) await rm(journalPath).catch(() => {})
+          onFailure: async ({ stopDispatched } = {}) => {
+            // Only remove upgrade.json if stop was NEVER dispatched; once stop has been
+            // dispatched (for example, macOS bootout stopped the service before launchctl
+            // disable rejected), keep upgrade.json so the next Setup run recovers cleanly.
+            if (journalWritten && !stopDispatched) await rm(journalPath).catch(() => {})
           },
         })
       }
