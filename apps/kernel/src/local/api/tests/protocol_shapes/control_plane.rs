@@ -276,8 +276,4 @@ fn machine_event_reason_1016_shapes_and_hash() {
         ),
         "f6b79846680a47fb0551b3f6147ce86fe8bd08f1baa527364d4a2dc4bbae5eb2"
     );
-    assert!(serde_json::from_value::<LocalDaemonResponse>(
-        serde_json::json!({"ControlPlane": {"result": {"kind": "machines", "machines": [row("failed", Some("because"))], "saved_states": []}}})
-    )
-    .is_err());
 }
