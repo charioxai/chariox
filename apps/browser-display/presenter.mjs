@@ -190,7 +190,7 @@ export class BrowserDisplayPresenter {
       this.didDraw=this.outcomes.get(frame)?.drawn??true;
       this.prediction?.restore();
       const presented = performance.timeOrigin + performance.now();
-      if(patch){if(frame.kind==='tiles')await this.videoSink.syncLast?.();this.videoSink.overlay(frame,true);}
+      if(patch){const partial=!independentStripeCover(frame);if(partial)await this.videoSink.syncLast?.();this.videoSink.overlay(frame,partial);}
       if(!isVideoFrame&&globalThis.Worker)this.videoSink.ensureExternalSink?.(()=>this.getWorkerDecoder());
       if (stripes){
         if(this.canvas.width!==frame.width)this.canvas.width=frame.width;

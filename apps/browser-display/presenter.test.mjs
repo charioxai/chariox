@@ -546,3 +546,71 @@ test('MP-08/MP-10 PNG recovery after closed worker rebinds sinkFactory and deliv
   globalThis.Worker=prevWorker;globalThis.OffscreenCanvas=prevOffscreen;globalThis.createImageBitmap=prevBitmap;
  }
 });
+
+test('MP-08/MP-10 partial tiles after closed worker with unrecoverable track-only base reject repair and request independent recovery',async()=>{
+ const prevWorker=globalThis.Worker,prevOffscreen=globalThis.OffscreenCanvas,prevBitmap=globalThis.createImageBitmap;
+ globalThis.Worker=class{};
+ globalThis.OffscreenCanvas=class{constructor(w,h){this.width=w;this.height=h;}getContext(){return{drawImage(){},clearRect(){}};}};
+ globalThis.createImageBitmap=async()=>({width:16,height:16,close(){}});
+ const f=pushFixture();
+ f.transport.kernelProtocolVersion=536;
+ const origRequest=f.transport.request;
+ f.transport.request=async req=>{
+  const cmd=req?.KernelBrowser?.command;
+  if(cmd?.op==='display_subscribe'){
+   return {KernelBrowser:{result:{subscription_id:'s',generation:1,tab_id:'t',source_kind:'region',binding_id:'b1',document_id:'d1',sequence:1,device_scale_factor:1,css_width:320,css_height:180,region_offset:{x:0,y:0}}}};
+  }
+  return origRequest(req);
+ };
+ const attachedSinks=[],writtenTo=[];
+ let decoderGen=0;
+ const makeFakeDecoder=()=>{
+  const gen=++decoderGen;
+  return {
+   closed:false,
+   setSink(w){attachedSinks.push([gen,w.id]);},
+   writeSink(frame){if(!this.closed)writtenTo.push([gen,frame.seq]);frame?.close?.();},
+   async lastSinkFrame(){return this.closed?null:{close(){}};},
+   async decode(frame){return {writtenAt:performance.now(),decodedAt:performance.now(),timestamp:frame.sequence};},
+   close(){this.closed=true;},
+  };
+ };
+ const canvas={isConnected:true,width:320,height:180,dataset:{},ownerDocument:{hidden:false,addEventListener(){},removeEventListener(){}},getContext:()=>({drawImage(){},clearRect(){}})};
+ let stream;
+ stream=await attachBrowserDisplay(canvas,f.transport,{tab_id:'t',generation:1},{
+  idleMs:50,heartbeatMs:5000,skipDraw:true,
+  target:{kind:'region',mirror_subscription_id:'m1',document_id:'d1',sequence:1,region_id:'r1'},
+  sinkFactory:()=>({id:attachedSinks.length+1}),
+  onPresented:(frame,timing)=>{if(timing?.writtenAt===undefined)stream.presenter.videoSink.writeExternalFrame({seq:frame.sequence,close(){}});},
+ });
+ try{
+  let currentDecoder=makeFakeDecoder();
+  stream.presenter.workerDecoder=currentDecoder;
+  stream.presenter.getWorkerDecoder=()=>{
+   if(!currentDecoder||currentDecoder.closed)currentDecoder=makeFakeDecoder();
+   stream.presenter.workerDecoder=currentDecoder;
+   return currentDecoder;
+  };
+  const base={subscription_id:'s',tab_id:'t',generation:1,document_id:'d1',width:320,height:180,css_width:320,css_height:180,device_scale_factor:1};
+  // Frame 1 succeeds on worker #1 (track-only video; canvas has no full base).
+  f.emit({...base,sequence:1,kind:'video',codec:'avc1.420033',key:true,data:new Uint8Array([1,2,3])});
+  await stream.next();
+  // Worker #1 closes unexpectedly before the next packet.
+  currentDecoder.close();
+  // Frame 2 is a partial tile packet directly after worker closure -> must reject repair, NOT rebind or write stale canvas, and request recovery.
+  f.emit({...base,sequence:2,base_sequence:1,kind:'tiles',tiles:[{x:0,y:0,width:16,height:16,format:'png',data:new Uint8Array([137,80,78,71])}]});
+  await new Promise(r=>setTimeout(r,20));
+  assert.deepEqual(attachedSinks,[[1,1]],'partial tile with lost base must NOT rebind a replacement track');
+  assert.deepEqual(writtenTo,[],'partial tile with lost base must NOT write stale canvas to track');
+  assert.ok(f.ops.some(c=>c.op==='display_ack'&&c.lost),'lost pixel base must request independent recovery frame');
+  // Frame 3 (independent PNG) now safely rebinds replacement decoder #2 and presents cleanly.
+  globalThis.createImageBitmap=async()=>({width:320,height:180,close(){}});
+  f.emit({...base,sequence:3,kind:'png',data:new Uint8Array([137,80,78,71])});
+  await stream.next();
+  assert.deepEqual(attachedSinks,[[1,1],[2,2]]);
+  assert.deepEqual(writtenTo,[[2,3]]);
+ }finally{
+  await stream.close();
+  globalThis.Worker=prevWorker;globalThis.OffscreenCanvas=prevOffscreen;globalThis.createImageBitmap=prevBitmap;
+ }
+});

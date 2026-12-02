@@ -212,10 +212,14 @@ export class VideoSink {
   if(!this.video&&!this.track){
    if(this.skippedDraw||this.externalSink){
     this.skippedDraw=false;
-    if(partial&&this.last&&!this.canvasFull){
-     if(this.canvas.width!==frame.width)this.canvas.width=frame.width;
-     if(this.canvas.height!==frame.height)this.canvas.height=frame.height;
-     this.canvas.getContext('2d').drawImage(this.last,0,0,frame.width,frame.height);
+    if(partial&&!this.canvasFull){
+     if(this.last){
+      if(this.canvas.width!==frame.width)this.canvas.width=frame.width;
+      if(this.canvas.height!==frame.height)this.canvas.height=frame.height;
+      this.canvas.getContext('2d').drawImage(this.last,0,0,frame.width,frame.height);
+     }else if(this.externalSink){
+      throw Error('MD-DISPLAY: repair base lost; subscribe afresh');
+     }
     }
     this.canvasFull=true;
    }

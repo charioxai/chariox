@@ -4187,10 +4187,12 @@ test('retires spare ownership without closing or overwriting when the person sel
   assert.ok([...host.tabs.values()].some(t => t.target_id === spareId), 'reconcile adopts the person-selected spare as a live user tab');
 }, { realCdp: true }));
 
-test('retires spare ownership during warmup without navigating or closing if the person selects it mid-warmup even when cachedActive is invalidated', () => using(async ({ host, connection }) => {
+test('retires spare ownership during warmup without navigating or closing if the person selects it mid-warmup and switches away', () => using(async ({ host, connection }) => {
   await host.request({ op: 'open', url: 'https://example.com/one' });
+  const firstTabTarget = [...host.tabs.values()][0].target_id;
   let createdSpareId = null;
-  let liveActive = null;
+  let liveActive = firstTabTarget;
+  const activatedEver = new Set();
   const navigated = [];
   const closed = [];
   const origSend = connection.send.bind(connection);
@@ -4203,33 +4205,54 @@ test('retires spare ownership during warmup without navigating or closing if the
     if (method === 'Target.createTarget' && !createdSpareId) createdSpareId = res?.targetId ?? null;
     return res;
   };
-  // Simulate Chrome's real NativeTabState invalidation: cachedActive() returns null while active() returns the real target.
-  host.tabGroups = { active: async () => liveActive, cachedActive: () => null };
+  // Simulate Chrome's real NativeTabState: cachedActive() is null, active() already switched back to tab one,
+  // while the extension's activatedTabs set recorded the transient activation of the warming spare.
+  host.tabGroups = { active: async () => liveActive, cachedActive: () => null, wasActivated: async tid => activatedEver.has(tid) };
   host.browser.ensureTargetSession = async (conn, tid, opts) => {
     const sid = await origEnsureSession(conn, tid, opts);
     if (tid === createdSpareId) {
-      liveActive = tid;
-      host.checkSpareActive();
-      // Even if the person switches back to tab one shortly after, spare ownership must remain retired.
-      await new Promise(resolve => setTimeout(resolve, 10));
-      liveActive = [...host.tabs.values()][0].target_id;
+      activatedEver.add(tid);
+      liveActive = firstTabTarget;
     }
     return sid;
   };
   await host.warmSpareTarget('https://example.com/home');
   assert.ok(createdSpareId, 'warmup created a spare target');
-  assert.equal(host.spareTarget, null, 'touched warmup target must not become spareTarget even after switching away');
+  assert.equal(host.spareTarget, null, 'select-then-switch-away during warmup must permanently retire spare ownership');
   assert.equal(host.browser.spareTargetId, null, 'touched warmup target must clear browser.spareTargetId');
   assert.equal(navigated.some(n => n.url === 'https://example.com/home'), false, 'warmup must not navigate a tab after the person selected it');
   assert.equal(closed.includes(createdSpareId), false, 'warmup must not close a tab the person selected');
 }, { realCdp: true }));
 
-test('history moveWatch leaves stored document_id untouched on displayTarget failure so subsequent lookup repairs url and title', () => using(async ({ host, handlers, pages }) => {
+test('history moveWatch dispatches history traversal and leaves stored document_id untouched on displayTarget failure before reconcile runs', () => using(async ({ host, connection, handlers, pages }) => {
   const opened = await host.request({ op: 'open', url: 'https://example.com/page-a' });
   const tab = host.tabs.get(opened.tab_id);
   const origDoc = tab.document_id;
+  const navigatedEntries = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === 'Page.getNavigationHistory') {
+      return {
+        currentIndex: 1,
+        entries: [
+          { id: 10, url: 'https://example.com/page-prev', title: 'Previous Page' },
+          { id: 11, url: 'https://example.com/page-a', title: 'Page A' },
+        ],
+      };
+    }
+    if (method === 'Page.navigateToHistoryEntry') {
+      navigatedEntries.push(params?.entryId);
+      return {};
+    }
+    return origSend(method, params, session);
+  };
+  // Hold reconcile() behind a gate so we assert stored metadata BEFORE reconcile can repair it.
+  const reconcileGate = Promise.withResolvers();
+  const origReconcile = host.reconcile.bind(host);
+  host.reconcile = async opts => { await reconcileGate.promise; return origReconcile(opts); };
   // Dispatch BrowserBack through input path (historyKey branch).
   await host.request({ op: 'input', tab_id: tab.tab_id, generation: opened.generation, document_id: origDoc, input: { kind: 'key', key: 'BrowserBack' } });
+  assert.deepEqual(navigatedEntries, [10], 'BrowserBack must dispatch Page.navigateToHistoryEntry for previous entry');
   let lookupCalls = 0;
   const origDisplayTarget = host.displayTarget.bind(host);
   host.displayTarget = async (cmd, native, wait) => {
@@ -4241,11 +4264,13 @@ test('history moveWatch leaves stored document_id untouched on displayTarget fai
   pages.set(tab.target_id, { url: 'https://example.com/page-prev', title: 'Previous Page', document_id: 'doc-prev' });
   for (const h of [...handlers]) h({ method: 'Page.frameNavigated', sessionId: `session-${tab.target_id}`, params: { frame: { id: 'frame', url: 'https://example.com/page-prev', loaderId: 'doc-prev' } } });
   await new Promise(resolve => setTimeout(resolve, 120));
-  // Because displayTarget failed on both watcher attempts, stored document_id was NOT prematurely bumped without title/save.
-  assert.ok(lookupCalls >= 2, 'watcher invoked fenced displayTarget and retried');
+  // BEFORE reconcile runs, failed displayTarget lookups must leave stored document_id untouched.
+  assert.equal(lookupCalls, 2, 'watcher must attempt displayTarget and retry once');
+  assert.equal(host.tabs.get(tab.tab_id).document_id, origDoc, 'failed lookups must preserve prior stored loader so repair is not skipped');
   // Subsequent healthy displayTarget call sees the mismatch and updates document_id, url, and title together.
   const repaired = await host.displayTarget({ tab_id: tab.tab_id, generation: opened.generation });
   assert.equal(repaired.document_id, 'doc-prev');
   assert.equal(host.tabs.get(tab.tab_id).url, 'https://example.com/page-prev');
   assert.equal(host.tabs.get(tab.tab_id).title, 'Previous Page');
+  reconcileGate.resolve();
 }, { realCdp: true }));

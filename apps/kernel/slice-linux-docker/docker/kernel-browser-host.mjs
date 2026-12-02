@@ -368,7 +368,7 @@ export class KernelBrowserHost {
       await this.downloads.start(connection, this.browser);
       // MP-08/MP-11: agent Tabs are grouped under the agent's name in the native strip.
       // Attribution UI only: a browser without the component extension still works.
-      this.tabGroups = new ChromeTabGroups(connection, () => { this.stateSignal.notify(); this.checkSpareActive(); });
+      this.tabGroups = new ChromeTabGroups(connection, () => this.stateSignal.notify());
       this.browser.nativeViewport = target => this.tabGroups?.viewport(target) ?? null;
       // The Tab the native window shows now (fresh read): a hidden Tab's screenshot needs no presentation restore.
       this.browser.nativeActiveTarget = () => this.tabGroups?.active?.() ?? null;
@@ -784,8 +784,7 @@ export class KernelBrowserHost {
   async reconcile({readOnly=false}={}) {
     const browser = this.browser, generation = this.generation;
     const observation = ++this.observations;
-    const preNativeActive = (this.spareTarget || this.spareWarmTarget) ? (await this.tabGroups?.active?.().catch(() => null) ?? null) : null;
-    this.retireSpareIfTouched(preNativeActive);
+    await this.checkSpareActivation();
     const stateOptions = await nativeStateObservationOptions(this, readOnly);
     let state;
     // MP-08/MP-10/MP-11 (BROWSER-UX-14): the kernel's Tabs keep their window's native tab
@@ -949,20 +948,27 @@ export class KernelBrowserHost {
     }
     return retired;
   }
-  checkSpareActive() {
-    if (!this.spareTarget && !this.spareWarmTarget) return;
-    if (!this.tabGroups?.active) return;
-    void this.tabGroups.active().then(active => {
-      if (active) this.retireSpareIfTouched(active);
-    }, () => {});
+  async wasSpareActivated(targetId) {
+    if (!targetId || !this.tabGroups) return false;
+    if (typeof this.tabGroups.wasActivated === "function") {
+      try { if (await this.tabGroups.wasActivated(targetId)) return true; } catch { /* ignore extension read error */ }
+    }
+    if (typeof this.tabGroups.active === "function") {
+      try { if ((await this.tabGroups.active()) === targetId) return true; } catch { /* ignore extension read error */ }
+    }
+    return false;
+  }
+  async checkSpareActivation() {
+    this.retireSpareIfTouched();
+    const targets = [this.spareWarmTarget?.targetId, this.spareTarget?.targetId].filter(Boolean);
+    for (const targetId of targets) {
+      if (await this.wasSpareActivated(targetId)) this.retireSpareIfTouched(targetId);
+    }
   }
   async verifySpareUntouched(warmEntry) {
     this.retireSpareIfTouched();
     if (!warmEntry || this.spareWarmTarget !== warmEntry || warmEntry.aborted) return false;
-    if (this.tabGroups?.active) {
-      const liveActive = await this.tabGroups.active().catch(() => null);
-      this.retireSpareIfTouched(liveActive);
-    }
+    if (await this.wasSpareActivated(warmEntry.targetId)) this.retireSpareIfTouched(warmEntry.targetId);
     return Boolean(this.spareWarmTarget === warmEntry && !warmEntry.aborted && warmEntry.browser === this.browser && warmEntry.browser.spareTargetId === warmEntry.targetId);
   }
   dropSpareTarget() {
@@ -978,10 +984,7 @@ export class KernelBrowserHost {
       spare.off?.(); spare.off = null;
       if (spare.browser?.spareTargetId === spare.targetId) spare.browser.spareTargetId = null;
       const closeIfNotActive = async () => {
-        if (this.tabGroups?.active) {
-          const active = await this.tabGroups.active().catch(() => null);
-          if (active === spare.targetId) return;
-        }
+        if (await this.wasSpareActivated(spare.targetId)) return;
         if (spare.browser?.closePageTarget && spare.connection?.isOpen?.() !== false) {
           await spare.browser.closePageTarget(spare.connection, spare.targetId).catch(() => {});
         }
@@ -1169,8 +1172,8 @@ export class KernelBrowserHost {
       this.spareHomeUrl = targetUrl;
     }
     if (this.spareTarget) {
-      const nativeNow = await this.tabGroups?.active?.().catch(() => null) ?? null;
-      this.retireSpareIfTouched(nativeNow);
+      if (await this.wasSpareActivated(this.spareTarget.targetId)) this.retireSpareIfTouched(this.spareTarget.targetId);
+      else this.retireSpareIfTouched();
     }
     let spare = null;
     const spareCompatible = this.spareTarget && (this.spareTarget.url === targetUrl || this.spareTarget.url === "about:blank");

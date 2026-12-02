@@ -17,7 +17,7 @@ const invalidateNativeState = payload => () => globalThis[${JSON.stringify(nativ
 // The payload only names the event kind (diagnostics); every kind but bounds retires the guards.
 // Only the person changes the shown Tab: the Tab each window shows is tracked so a page opened by a Tab nobody
 // is looking at never takes the view. Agent input also keeps popups behind a shown opener.
-const shown = new Map(), made = new Map(), agentOpeners = new Map();
+const shown = new Map(), made = new Map(), agentOpeners = new Map(), activatedTabs = new Set();
 // Chrome may report a page's new Tab as created inactive and activate it a moment later: a Tab activated right after its
 // creation by an opener that was not the shown Tab is put back behind it, like one created active.
 const keepActivated = (info, before) => {
@@ -27,7 +27,7 @@ const keepActivated = (info, before) => {
   tab.initial = false;
   if (Date.now() - tab.at < 1500 && tab.opener !== undefined && before !== undefined && before !== info.tabId && (tab.agent || tab.opener !== before)) chrome.tabs.update(before, { active: true }).catch(() => {});
 };
-for (const [kind, event] of [['activated', chrome.tabs.onActivated], ['removed', chrome.tabs.onRemoved], ['windowRemoved', chrome.windows.onRemoved]]) event?.addListener?.(info => { if (kind === 'activated' && info) { const before = shown.get(info.windowId); shown.set(info.windowId, info.tabId); keepActivated(info, before); } invalidateNativeState(kind)(); });
+for (const [kind, event] of [['activated', chrome.tabs.onActivated], ['removed', chrome.tabs.onRemoved], ['windowRemoved', chrome.windows.onRemoved]]) event?.addListener?.(info => { if (kind === 'activated' && info) { activatedTabs.add(info.tabId); while (activatedTabs.size > 256) activatedTabs.delete(activatedTabs.values().next().value); const before = shown.get(info.windowId); shown.set(info.windowId, info.tabId); keepActivated(info, before); } else if (kind === 'removed' && info !== undefined) { activatedTabs.delete(typeof info === 'number' ? info : info.tabId); } invalidateNativeState(kind)(); });
 // Chrome also reports the zoom it applies to a newly committed page; only a changed factor can change the layout.
 chrome.tabs.onZoomChange?.addListener?.(info => invalidateNativeState(typeof info?.oldZoomFactor === 'number' && info.oldZoomFactor === info.newZoomFactor ? 'zoomsame' : 'zoom')());
 chrome.windows.onBoundsChanged?.addListener?.(invalidateNativeState(${JSON.stringify(nativeBoundsPayload)}));
@@ -140,6 +140,10 @@ globalThis.charioxTabs = {
     return {target_id: target, width: tab.width, height: tab.height};
   },
   async active() { return (await activeViewport())?.target_id ?? null; },
+  async wasActivated(target) {
+    const id = (await targetTabs()).get(target);
+    return id !== undefined && (activatedTabs.has(id) || (await activeViewport())?.target_id === target);
+  },
   async sync(groups) {
     const ids = await targetTabs(), grouped = new Set();
     for (const { target_ids, title, color } of groups) {
@@ -246,6 +250,7 @@ export class ChromeTabGroups {
   }
   favicon(target){return this.evaluate(`charioxTabs.favicon(${JSON.stringify(target)})`);}
   keepalive(target){this.keepaliveTarget=target;return this.evaluate(`charioxTabs.keepalive(${JSON.stringify(target)})`);}
+  wasActivated(target){return this.evaluate(`charioxTabs.wasActivated(${JSON.stringify(target)})`);}
   /** A target-specific read is geometry only, never active-Tab authority. */
   viewport(target){return this.evaluate(`charioxTabs.viewport(${JSON.stringify(target)})`,target===undefined?'viewport':undefined);}
   nativeStateSupported(){return this.nativeState.supported;}
