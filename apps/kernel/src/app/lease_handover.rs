@@ -72,13 +72,19 @@ impl DaemonApp {
                         .filter(|(_, held)| held.leased_agent_id() == leased_agent.id)
                         .map(|(position, held)| (position, held.for_hot_reload()))
                         .collect(),
-                    run: self
-                        .providers
-                        .get_latest_run_for_agent(
+                    // A run reserved after an earlier swap is the agent's until a provider
+                    // takes it: this swap comes before recovery started one.
+                    run: crate::hot_reload::reserved_leased_run_for_agent(
+                        &leased_agent.backing_session_id,
+                        &leased_agent.backing_agent_id,
+                    )
+                    .or_else(|| {
+                        self.providers.get_latest_run_for_agent(
                             &leased_agent.backing_session_id,
                             &leased_agent.backing_agent_id,
                         )
-                        .map(|run| crate::hot_reload::RunIdentity::of(&run)),
+                    })
+                    .map(|run| crate::hot_reload::RunIdentity::of(&run)),
                 })
             })
             .collect()

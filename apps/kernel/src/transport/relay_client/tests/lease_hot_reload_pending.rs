@@ -400,6 +400,98 @@ fn a_held_turn_runs_with_its_steer_under_the_homes_run_after_the_hot_reload() {
 }
 
 #[test]
+fn a_held_turn_keeps_the_homes_run_and_its_steer_across_a_second_hot_reload_before_recovery() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("lease-reload-held-twice", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let config = worker_config(Some(1));
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let first = leased_agent(&mut app, "agent-first");
+        let second = leased_agent(&mut app, "agent-second");
+        submit(&mut app, &first, "first turn\n", "home-prompt-first", None);
+        let held_run = submit(
+            &mut app,
+            &second,
+            "held remote prompt\n",
+            "home-prompt-second",
+            None,
+        );
+        RemoteLeaseRuntime::new(&mut app)
+            .prepare_leased_prompt_steer(
+                &second.id,
+                "steer-1",
+                "home-prompt-second",
+                "more context",
+                "",
+                Vec::new(),
+            )
+            .expect("the worker accepts the steer for the held turn");
+
+        // The worker is replaced, and replaced again before its recovery claims the run it
+        // reserved for the held turn.
+        let swap = stop_for_hot_reload(&mut app, &[]);
+        drop(app);
+        let mut app = next_program(&config, swap);
+        let swap = stop_for_hot_reload(&mut app, &[]);
+        drop(app);
+        let app = Arc::new(Mutex::new(next_program(&config, swap)));
+        let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+            Arc::clone(&app),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        );
+        let _recovery = router.runtime_state().spawn_durable_restart_recovery();
+
+        let mut output = String::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut settle_until = None;
+        loop {
+            {
+                let mut app = app.lock().await;
+                if let Ok(Some((_, event))) = RemoteLeaseRuntime::new(&mut app)
+                    .drain_leased_runtime_projection(&second.id, &held_run, true)
+                {
+                    output.extend(provider_output(event));
+                }
+            }
+            if settle_until.is_none() && output.contains("held remote prompt") {
+                settle_until = Some(Instant::now() + Duration::from_millis(500));
+            }
+            if settle_until.is_some_and(|until| Instant::now() >= until)
+                || Instant::now() >= deadline
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let agent_run = app
+            .lock()
+            .await
+            .providers
+            .get_latest_run_for_agent(&second.backing_session_id, &second.backing_agent_id)
+            .map(|run| run.id().to_string());
+        app.lock()
+            .await
+            .teardown_provider_processes(Some("managed-dev-stub"), true)
+            .expect("clean the fixture's provider processes");
+        assert_eq!(
+            agent_run.as_deref(),
+            Some(held_run.as_str()),
+            "after both hot reloads the held turn's provider runs under the run the home's receipt names"
+        );
+        let prompts = output.matches("held remote prompt").count();
+        assert!(
+            prompts > 0,
+            "the held turn starts after the hot reloads: {output:?}"
+        );
+        assert_eq!(
+            output.matches("more context").count(),
+            prompts,
+            "the steer accepted before the hot reloads is delivered once, with its turn: {output:?}"
+        );
+    });
+}
+
+#[test]
 fn a_second_recovery_pass_leaves_a_restored_held_turn_in_its_place() {
     crate::test_support::isolated_env_test!();
     run_async_with_large_test_stack("lease-reload-held-second-pass", || async {

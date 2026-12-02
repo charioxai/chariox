@@ -1025,6 +1025,7 @@ pub(crate) fn pass_prepared_document_to_next_program_for_tests(
     .expect("the handover is written");
     edit(&mut document);
     let body = serde_json::to_vec(&document).expect("the handover is written");
+    lock(&LEASED_RUNS).clear();
     let mut read = read_handover(&body).expect("the next program reads the handover");
     *lock(&UNCLAIMED_RUNS) = read
         .handover
