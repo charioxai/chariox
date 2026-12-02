@@ -138,16 +138,19 @@ fn an_update_without_migrations_does_not_checkpoint_private_files() {
 
 #[test]
 fn migration_rewinds_links_large_files_and_more_than_ten_thousand_entries() {
-    use std::os::unix::{
-        ffi::OsStringExt,
-        fs::{symlink, MetadataExt},
-    };
+    #[cfg(not(target_os = "macos"))]
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::{symlink, MetadataExt};
     let f = Fixture::new();
     let data = f.path.join("data");
     symlink("value", data.join("link")).unwrap();
     symlink("/outside-must-not-be-followed", data.join("outside")).unwrap();
     std::fs::hard_link(data.join("value"), data.join("hard")).unwrap();
+    #[cfg(not(target_os = "macos"))]
     let name = std::ffi::OsString::from_vec(vec![b'n', b'\\', 0xff]);
+    // macOS APFS rejects invalid UTF-8 bytes in filenames with EILSEQ; keep backslash + multibyte UTF-8.
+    #[cfg(target_os = "macos")]
+    let name = std::ffi::OsString::from("n\\é");
     std::fs::write(data.join(&name), b"raw name").unwrap();
     std::fs::create_dir(data.join("empty")).unwrap();
     let large = File::create(data.join("large")).unwrap();
