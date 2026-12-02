@@ -67,7 +67,9 @@ async fn agents() {
     assert!(agents[0].get("state").is_some());
     assert!(agents[0].get("is_processing").is_some());
     assert!(agents[0].get("active_prompt_id").is_some());
-    assert!(agents[0].get("task").is_some());
+    // Row 816: an agent reads the other Room's work as `work`, named by `work_id`.
+    assert!(agents[0].get("work").is_some());
+    assert!(agents[0].get("task").is_none());
 }
 
 #[test]

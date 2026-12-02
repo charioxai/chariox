@@ -55,10 +55,10 @@
       }
     },
     {
-      "AgentTaskUpdated": {
+      "AgentWorkUpdated": {
         "session_id": "room",
-        "task": {
-          "task_id": "task",
+        "work": {
+          "work_id": "task",
           "room_id": "room",
           "owner_user_id": "owner",
           "agent_id": "agent",
@@ -130,10 +130,10 @@
   ],
   "events": [
     {
-      "event": "agent_task_updated",
+      "event": "agent_work_updated",
       "session_id": "room",
-      "task": {
-        "task_id": "task",
+      "work": {
+        "work_id": "task",
         "room_id": "room",
         "owner_user_id": "owner",
         "agent_id": "agent",

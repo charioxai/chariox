@@ -123,7 +123,7 @@ impl Tree {
     }
 
     fn blocked_card_id(task: &AgentTaskExecution) -> String {
-        format!("task-blocked-{}-{}", task.task_id, task.blocked_revision)
+        format!("work-blocked-{}-{}", task.task_id, task.blocked_revision)
     }
 
     fn blocked_events(&self, agent: &str) -> Vec<InboxEvent> {
@@ -369,6 +369,38 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
             .label(),
         "Dismiss"
     );
+    // Row 816: the card names the agent's wait; the kernel's ledger word never shows.
+    let card = t
+        .session()
+        .active_interactions()
+        .iter()
+        .find(|card| card.id() == id)
+        .cloned()
+        .unwrap();
+    let stop = card.choice("stop").unwrap();
+    assert!(
+        stop.label().starts_with("Cancel ") && stop.label().ends_with(" wait"),
+        "{}",
+        stop.label()
+    );
+    // The card holds one wait: cancelling it ends that wait, not whatever else the agent does.
+    let stop_says = stop.description().unwrap_or_default();
+    assert!(
+        stop_says.contains("this wait") && !stop_says.contains("idle"),
+        "{stop_says}"
+    );
+    let mut visible = vec![card.title().unwrap_or_default(), card.message()];
+    for choice in card.choices() {
+        visible.extend([choice.label(), choice.description().unwrap_or_default()]);
+    }
+    let reply = card.custom_choice().unwrap();
+    visible.extend([reply.label(), reply.description().unwrap_or_default()]);
+    assert!(
+        visible
+            .iter()
+            .all(|text| !text.to_lowercase().contains("task")),
+        "{visible:?}"
+    );
 
     t.runtime
         .owned
@@ -434,6 +466,261 @@ async fn dismissing_a_blocked_question_keeps_its_task_and_inbox_card() {
         .active_interactions()
         .iter()
         .all(|card| card.id() != id));
+}
+
+/// The kernel before the work rename stored a blocked work's card as `task-blocked-…`. After the
+/// upgrade it is still one card: recovery reopens it, the person answers it, and a stored copy of
+/// it whose work has ended is withdrawn by the stale-card sweep.
+#[tokio::test]
+async fn a_blocked_question_stored_before_the_work_rename_stays_one_card_after_a_restart() {
+    let t = tree(
+        "blocked-question-pre-rename",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let task = t.working_task_of(&t.g);
+    let store = &t.runtime.owned.durable_state_store;
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which branch should I use?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
+    };
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let mut stored = serde_json::to_value(t.session()).unwrap();
+    for card in stored["active_interactions"].as_array_mut().unwrap() {
+        for key in ["id", "kernel_operation_id"] {
+            if let Some(id) = card[key].as_str() {
+                card[key] = id.replacen("work-blocked-", "task-blocked-", 1).into();
+            }
+        }
+    }
+    assert!(stored.to_string().contains("task-blocked-"));
+    // A restart: the Room loads as the previous kernel stored it and no reply channel survives.
+    let restart = || {
+        t.runtime
+            .owned
+            .session_store
+            .restore_session(serde_json::from_value(stored.clone()).unwrap());
+        t.runtime.owned.pending_interactions.write().clear();
+    };
+    let cards = || {
+        t.session()
+            .active_interactions()
+            .iter()
+            .filter(|card| card.id().contains(&task.task_id))
+            .map(|card| card.id().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let id = Tree::blocked_card_id(&task);
+
+    restart();
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    assert_eq!(cards(), vec![id.clone()]);
+    t.runtime
+        .owned
+        .retract_stale_task_owner_interactions(&t.room)
+        .unwrap();
+    assert_eq!(cards(), vec![id.clone()], "an open wait keeps its card");
+    t.runtime
+        .owned
+        .resolve_runtime_interaction(&t.room, &id, "stop", None, Some("local"), false)
+        .unwrap();
+    for _ in 0..100 {
+        if store.agent_task(&task.task_id).unwrap().unwrap().state == ExecutionState::Cancelled {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        store.agent_task(&task.task_id).unwrap().unwrap().state,
+        ExecutionState::Cancelled
+    );
+    assert!(cards().is_empty());
+
+    restart();
+    assert_eq!(cards(), vec![id]);
+    t.runtime
+        .owned
+        .retract_stale_task_owner_interactions(&t.room)
+        .unwrap();
+    assert!(
+        cards().is_empty(),
+        "the sweep withdraws the ended wait's card"
+    );
+}
+
+/// Review 1868: a parent holds a blocked work's Question, and the kernel before the work rename
+/// stored the card and the parent's urgent notice under `task-blocked-…`, with its "Stop <name>'s
+/// task" choice, and the person renames the child while its Question waits. After the upgrade the
+/// parent has the same notice, naming the card's new id and its wording under the child's new
+/// name, and its answer settles that one card.
+#[tokio::test]
+async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_after_a_restart() {
+    let t = tree(
+        "blocked-question-notice-pre-rename",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    t.begin_task(&t.g);
+    t.begin_task(&t.p);
+    let task = t.working_task_of(&t.c);
+    let store = &t.runtime.owned.durable_state_store;
+    let Outcome::Task(task) = store
+        .agent_lifecycle(Operation::BlockForQuestion {
+            task: task.task_id,
+            prompt: task.prompt_id,
+            reason: "Which branch should I use?".into(),
+            reply: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a blocked task");
+    };
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+    let id = Tree::blocked_card_id(&task);
+    assert_eq!(t.holder(&id), DecisionHolder::Agent(t.p.clone()));
+    let notices = t.decision_events(&t.p);
+    assert_eq!(notices.len(), 1, "the parent holds it and is told");
+    let cancel = |notice: &serde_json::Value| {
+        notice["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|choice| choice["id"] == "stop")
+            .unwrap()["label"]
+            .clone()
+    };
+    let (sequence, state) = (notices[0].sequence, notices[0].state.clone());
+    // What the previous kernel stored: the Room's card and the parent's notice under the old id,
+    // both with the old wording of the stop choice.
+    let old = |value: &str| value.replacen("work-blocked-", "task-blocked-", 1);
+    let old_labels = |choices: &mut serde_json::Value| {
+        let mut relabeled = 0;
+        for choice in choices.as_array_mut().into_iter().flatten() {
+            let label = match choice["label"].as_str().unwrap() {
+                "Cancel wait" => "Stop task".to_owned(),
+                label => match label
+                    .strip_prefix("Cancel ")
+                    .and_then(|label| label.strip_suffix("'s wait"))
+                {
+                    Some(name) => format!("Stop {name}'s task"),
+                    None => continue,
+                },
+            };
+            choice["label"] = label.into();
+            relabeled += 1;
+        }
+        relabeled
+    };
+    let mut stored = serde_json::to_value(t.session()).unwrap();
+    let mut relabeled = 0;
+    for card in stored["active_interactions"].as_array_mut().unwrap() {
+        for key in ["id", "kernel_operation_id"] {
+            if let Some(id) = card[key].as_str() {
+                card[key] = old(id).into();
+            }
+        }
+        relabeled += old_labels(&mut card["choices"]);
+    }
+    assert_eq!(relabeled, 1, "the stored card has the old stop choice");
+    let mut notice = serde_json::to_value(&notices[0]).unwrap();
+    notice["occurrence_id"] = old(&notices[0].occurrence_id).into();
+    notice["payload"]["interaction_id"] = old(&id).into();
+    assert_eq!(old_labels(&mut notice["payload"]["choices"]), 1);
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute(
+        "UPDATE agent_inbox SET occurrence_id=?1,payload=?2 WHERE sequence=?3",
+        rusqlite::params![
+            old(&notices[0].occurrence_id),
+            notice.to_string(),
+            notices[0].sequence as i64
+        ],
+    )
+    .unwrap();
+    drop(db);
+    t.runtime
+        .alias_agent(
+            &t.room,
+            &t.c,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("c-renamed".into()),
+        )
+        .await
+        .unwrap();
+    // A restart: the store opens again, the Room loads as stored and no reply channel survives.
+    crate::durable_state::DurableKernelStateStore::open(store.path().to_owned()).unwrap();
+    t.runtime
+        .owned
+        .session_store
+        .restore_session(serde_json::from_value(stored).unwrap());
+    t.runtime.owned.pending_interactions.write().clear();
+    t.runtime
+        .ensure_task_owner_interaction(task.clone())
+        .await
+        .unwrap();
+
+    let notices = t.decision_events(&t.p);
+    assert_eq!(
+        notices.len(),
+        1,
+        "one notice after the upgrade: {notices:?}"
+    );
+    assert_eq!(notices[0].sequence, sequence, "the same notice");
+    assert_eq!(notices[0].state, state);
+    assert_eq!(notices[0].payload["interaction_id"], id.as_str());
+    assert!(notices[0].occurrence_id.contains(&id));
+    let reopened = t
+        .session()
+        .active_interactions()
+        .iter()
+        .find(|card| card.id() == id)
+        .unwrap()
+        .choices()
+        .iter()
+        .find(|choice| choice.id() == "stop")
+        .unwrap()
+        .label()
+        .to_owned();
+    assert_eq!(
+        reopened,
+        crate::session::question_cancel_label(Some("c-renamed"))
+    );
+    assert_eq!(
+        cancel(&notices[0].payload),
+        reopened.as_str(),
+        "the notice names the wait as the reopened card does"
+    );
+    assert_eq!(notices[0].payload["child_alias"], "c-renamed");
+    assert_eq!(
+        t.runtime
+            .answer_child_decision(&t.room, &t.p, &id, "Use main")
+            .await
+            .unwrap(),
+        ChildDecisionStatus::Answered
+    );
+    assert!(t.all_closed(&t.p), "the parent's notice closes");
+    assert!(t
+        .session()
+        .active_interactions()
+        .iter()
+        .all(|card| !card.id().contains(&task.task_id)));
 }
 
 #[tokio::test]
@@ -758,7 +1045,7 @@ async fn correction_and_resume_name_the_obligation_label_and_actual_registration
             text.contains(r#"registration_ids ["completion-wake-blk"]"#),
             "{text}"
         );
-        assert!(text.contains("task_id and origin_prompt_id"), "{text}");
+        assert!(text.contains("work_id and origin_prompt_id"), "{text}");
     }
     let resumed = owned.task_resume_text(&task, &task.reason).unwrap();
     assert!(
@@ -940,7 +1227,7 @@ async fn corrupt_completion_registrations_keep_the_parents_cancel_command() {
     let unblock = event.payload["unblock"].as_str().unwrap();
     assert!(
         unblock.contains("Recovery instructions could not be read")
-            && unblock.contains("Cancel this task"),
+            && unblock.contains("Cancel the agent's work"),
         "{unblock}"
     );
     assert_eq!(event.payload["cancel_command"], "agent resume cancel c");

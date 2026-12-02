@@ -1508,8 +1508,8 @@ mod tests {
                 )
                 .unwrap()
         };
-        let first = turn("<chariox-task-context>first</chariox-task-context>");
-        let second = turn("<chariox-task-context>second</chariox-task-context>");
+        let first = turn("<chariox-work-context>first</chariox-work-context>");
+        let second = turn("<chariox-work-context>second</chariox-work-context>");
         assert!(!first.hidden_base.is_empty());
         assert_eq!(first.hidden_base, second.hidden_base);
         assert!(first
@@ -1518,7 +1518,7 @@ mod tests {
         assert!(first.hidden_base.contains("regular agents may spawn"));
         assert_eq!(
             second.hidden_turn_context(),
-            "<chariox-task-context>second</chariox-task-context>"
+            "<chariox-work-context>second</chariox-work-context>"
         );
     }
 

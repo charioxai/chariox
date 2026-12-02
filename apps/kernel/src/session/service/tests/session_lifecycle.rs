@@ -1994,8 +1994,8 @@ fn card_rules_cold_restart_discards_saved_presentations() {
     session.add_interaction_fixture(decision.clone());
     session.add_interaction_fixture(agent_approval);
     for (id, title) in [
-        ("task-blocked-old-attempt-2", "Agent needs your action"),
-        ("task-blocked-answered-question-3", "Question"),
+        ("work-blocked-old-attempt-2", "Agent needs your action"),
+        ("work-blocked-answered-question-3", "Question"),
     ] {
         session.add_interaction_fixture(RuntimeInteraction::for_kernel_operation(
             id,

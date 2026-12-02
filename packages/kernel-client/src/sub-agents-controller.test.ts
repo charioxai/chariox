@@ -95,7 +95,7 @@ test("AO-UI-03 the last live sub-agent ending closes the view; the finished rows
   await controller.refresh("room"); controller.chooseRow("a1")
   controller.apply(tree(2, [node("a1", "room", "ended", 1), node("a2", "a1", "ended", 2), node("a3", "room", "idle", 3)]))
   assert.deepEqual([controller.viewOpen, controller.focusedPanelId], [false, null])
-  assert.equal(controller.stripe("room")!.text, "3 sub-agents done")
+  assert.equal(controller.stripe("room")!.text, "1 sub-agent idle · 2 done")
   controller.openCard(); controller.chooseRow("a1")
   assert.deepEqual([controller.cardOpen, controller.viewOpen], [false, false], "with none live a row only closes the card")
 })

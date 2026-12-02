@@ -282,7 +282,7 @@ pub(super) fn parse_request(args: &serde_json::Value) -> Result<RunJobRequest, D
     let object = arguments
         .as_object_mut()
         .ok_or_else(|| ledger::error("job arguments must be an object"))?;
-    object.remove("task_id");
+    object.remove("work_id");
     object.remove("origin_prompt_id");
     if let Some(needs) = object.get("needs").and_then(serde_json::Value::as_object) {
         validate_whole_positive_need(needs, "memory_gib", "whole GiB")?;

@@ -171,8 +171,13 @@ pub enum LocalDaemonResponse {
     ProjectRestored { project: RuntimeProject, sessions: Vec<RuntimeSession>, },
     SessionsListed { sessions: Vec<RuntimeSession>, },
     SessionResolved { session: RuntimeSession, },
-    /// MP-08 / MP-09 / MP-10 / MP-11 A12: compact, home-owned control confirmation.
-    AgentTaskUpdated { session_id: String, task: Box<crate::durable_state::agent_lifecycle::AgentTaskExecution> },
+    /// MP-08 / MP-09 / MP-10 / MP-11 A12: compact, home-owned control confirmation; local 1023 names it work.
+    #[serde(rename = "AgentWorkUpdated")]
+    AgentTaskUpdated {
+        session_id: String,
+        #[serde(rename = "work", with = "crate::durable_state::agent_lifecycle::work_one")]
+        task: Box<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
+    },
     RoomWorkflowRunsControlled {
         results: Vec<RoomWorkflowRunControlResult>,
         inventory: crate::runtime::projection::RoomWorkflowInventory,
@@ -188,8 +193,8 @@ pub enum LocalDaemonResponse {
         /// Only processes owned by an agent visible in this Room.
         processes: Vec<crate::runtime::process_resources::SessionProcess>,
     },
-    FinishedRoomTasks {
-        tasks: Vec<crate::durable_state::agent_lifecycle::AgentTaskExecution>,
+    FinishedRoomWork {
+        work: Vec<crate::durable_state::agent_lifecycle::AgentWork>,
         next_before: Option<i64>,
     },
     MachineRoomResources {

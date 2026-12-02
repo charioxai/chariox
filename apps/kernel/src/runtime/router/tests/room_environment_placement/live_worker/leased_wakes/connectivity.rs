@@ -36,14 +36,14 @@ async fn waiting_leased_task_reports_disconnect_and_recovery() {
     let timer = worker.router.dispatch_authenticated_runtime_tool_call(
         token,
         "chariox.events.timer",
-        json!({"task_id":task.task_id,"origin_prompt_id":task.prompt_id,"delay_ms":600000,"label":"G03"}),
+        json!({"work_id":task.task_id,"origin_prompt_id":task.prompt_id,"delay_ms":600000,"label":"G03"}),
     ).await.unwrap();
     worker
         .router
         .dispatch_authenticated_runtime_tool_call(
             token,
             "chariox.events.yield",
-            json!({"task_id":task.task_id,"origin_prompt_id":task.prompt_id,
+            json!({"work_id":task.task_id,"origin_prompt_id":task.prompt_id,
             "registration_ids":[timer.payload["registration_id"]],"inbox_cursor":0,
             "reason":"Wait on the G03 timer","deadline_ms":crate::session::unix_epoch_ms()+600000}),
         )

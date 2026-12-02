@@ -315,37 +315,29 @@ impl KernelRuntimeState {
             grant_id: entry.requester.as_ref().map(|g| g.grant_id.clone()),
             terminal_id: entry.terminal_id.clone(),
         };
-        let title = if entry.requester.is_none() {
-            "Run one sudo task".into()
-        } else {
-            format!("{requester_name} wants to run one sudo task")
-        };
-        let message = format!(
-            "Agent: {}\nSession: {}\nTask: {}{}\n\nSudo allows critical approvals across this kernel until this task yields or is revoked.",
-            presentation.agent_name,
-            presentation.session_name,
-            task_description,
+        let request_text = format!(
+            "{task_description}{}",
             super::approval_attachments::approval_text(&request.attachments),
         );
-        let mut interaction = RuntimeInteraction::for_kernel_operation(
-            &entry.entry_id,
-            &entry.entry_id,
-            title,
-            message,
-            vec![
-                RuntimeInteractionChoice::new("refuse", "Refuse", "refuse", None),
-                RuntimeInteractionChoice::new("approve", "Approve", "approve", None)
-                    .requiring_passkey(),
-            ],
-        )
-        .with_timeout_sec(seconds)
-        .with_sudo_request(presentation);
+        let super::super::runtime_interaction_owned_state::InteractionRequest(surface, interaction) =
+            super::super::runtime_interaction_owned_state::InteractionRequest::sudo_task_approval(
+                &entry.entry_id,
+                entry.requester.as_ref().map(|_| requester_name.as_str()),
+                (
+                    &presentation.agent_name,
+                    &presentation.session_name,
+                    &request_text,
+                ),
+                self.owned.config_projection.snapshot().room_agent_tools,
+                seconds,
+            );
+        let mut interaction = interaction.with_sudo_request(presentation);
         if let Some(requester) = requester {
             interaction = interaction.with_requester(requester);
         }
         let rx = self
             .create_kernel_operation_interaction(
-                crate::runtime::state::InteractionSurface::named("sudo_task_approval"),
+                surface,
                 &entry.session_id,
                 &entry.owner_user_id,
                 interaction,
@@ -640,7 +632,7 @@ impl KernelRuntimeState {
         let mut prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: entry.session_id.clone(),
             prompt: PromptQueueItem::new(&entry.entry_id, &request.attachment_id, &entry.agent_id, text, PromptStatus::Queued)
-                .with_hidden_system_context("This is a human-authorized sudo window for this task only. Use chariox_kernel_request for kernel operations while it is live; it continues across your waits and correlated continuations of this task until it expires, the task ends or the owner revokes it. It never covers unrelated prompts or messages and cannot answer approvals. Never ask for or accept a passkey in agent output.")
+                .with_hidden_system_context("This is a human-authorized sudo window for this work only. Use chariox_kernel_request for kernel operations while it is live; it continues across your waits and correlated continuations of this work until it expires, the work ends or the owner revokes it. It never covers unrelated prompts or messages and cannot answer approvals. Never ask for or accept a passkey in agent output.")
                 .with_attachments(attachments.to_vec()), force_queue: false, refresh_projection: true,
         };
         if durable_work {

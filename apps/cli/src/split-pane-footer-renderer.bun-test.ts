@@ -10,7 +10,7 @@ test("MP-08/MP-10 footer grows for a waiting deadline and clears it on completio
   const box = new BoxRenderable(harness.renderer, { width: 100 })
   harness.renderer.root.add(box)
   const agent = { id: "agent-1", name: "agent", state: "Idle", provider: "codex" }
-  const session = { id: "session-1", agents: [agent], agent_tasks: [], agent_wakes: [] } as unknown as NonNullable<SplitPaneFooterRenderOptions["session"]>
+  const session = { id: "session-1", agents: [agent], agent_work: [], agent_wakes: [] } as unknown as NonNullable<SplitPaneFooterRenderOptions["session"]>
   const options: SplitPaneFooterRenderOptions = {
     renderer: harness.renderer, state: createSplitPaneFooterRenderState(), primaryBox: box,
     auxiliaryBoxes: [], showAgentFooters: true, maxAgentsPerScreen: 1, session,
@@ -25,11 +25,11 @@ test("MP-08/MP-10 footer grows for a waiting deadline and clears it on completio
     renderSplitPaneFooters(options)
     await harness.renderOnce()
     assert.ok(harness.captureCharFrame().includes("IDLE"))
-    session.agent_tasks = [{ agent_id: "agent-1", state: "waiting", reason: "timer", obligations: [], wait: { deadline_ms: Date.parse("2026-10-19T22:34:56Z") } }] as unknown as NonNullable<typeof session.agent_tasks>
+    session.agent_work = [{ agent_id: "agent-1", state: "waiting", reason: "timer", obligations: [], wait: { deadline_ms: Date.parse("2026-10-19T22:34:56Z") } }] as unknown as NonNullable<typeof session.agent_work>
     renderSplitPaneFooters(options)
     await harness.renderOnce()
     assert.ok(harness.captureCharFrame().includes("WAITING UNTIL 22:34:56Z"), harness.captureCharFrame())
-    session.agent_tasks = []
+    session.agent_work = []
     renderSplitPaneFooters(options)
     await harness.renderOnce()
     const frame = harness.captureCharFrame()
@@ -55,7 +55,7 @@ for (const historical of ["done", "cancelled"] as const) {
       const options = {
         renderer: {}, state: { primary, auxiliaries: [auxiliary] },
         primaryBox: box, auxiliaryBoxes: [box], showAgentFooters: true, maxAgentsPerScreen: 2,
-        visibleAgents: agents, session: { id: "room", agents, agent_tasks: agents.flatMap(({ id }) => [
+        visibleAgents: agents, session: { id: "room", agents, agent_work: agents.flatMap(({ id }) => [
           { task_id: `old-${id}`, agent_id: id, prompt_id: "old", state: historical, revision: 2, obligations: [],
             goal: { id: `goal:old-${id}`, objective: "Previous goal", check_in_minutes: 1,
               active_elapsed_ms: 0, waiting_elapsed_ms: 0, check_count: 1 } },

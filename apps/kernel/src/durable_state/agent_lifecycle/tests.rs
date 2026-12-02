@@ -3663,7 +3663,7 @@ fn a_stale_origin_prompt_error_names_the_turn_context_to_use() {
         })
         .unwrap_err();
     assert!(
-        error.to_string().contains("<chariox-task-context>"),
+        error.to_string().contains("<chariox-work-context>"),
         "{error}"
     );
 }
@@ -3694,7 +3694,7 @@ fn a02_message_turn_yielding_on_the_earlier_wait_is_told_to_finish() {
         })
         .unwrap_err()
         .to_string();
-    assert!(error.contains("earlier task is still waiting"), "{error}");
+    assert!(error.contains("earlier turn is still waiting"), "{error}");
     assert_eq!(
         f.task().state,
         ExecutionState::Waiting,
@@ -4331,4 +4331,49 @@ fn a_wait_without_a_deadline_times_out_after_the_default_and_wakes() {
     };
     assert!(!timed_out(1 + DEFAULT_WAIT_TIMEOUT_MS));
     assert!(timed_out(2 + DEFAULT_WAIT_TIMEOUT_MS));
+}
+
+/// Review 1868 P2 #4: a cancellation notice a kernel stored before the 1023 rename (`task_cancelled`, `cancelled_task_id`)
+/// is still the passive notice of the next turn after the hot reload, under the new words, and never a wake.
+#[test]
+fn a_cancellation_notice_stored_before_the_rename_stays_passive_after_a_reload() {
+    let f = Fixture::new();
+    let mut stored = serde_json::to_value(super::occurrence(
+        "room",
+        "parent",
+        "owner",
+        "task-cancelled-old",
+        "task_cancelled",
+        serde_json::json!({"cancelled_task_id": "old", "reason": "stopped by the owner"}),
+    ))
+    .unwrap();
+    stored["kind"] = "task_cancelled".into();
+    let db = rusqlite::Connection::open(f.root.join("state.sqlite")).unwrap();
+    // A stored row's payload names its own sequence, as the kernel writes it.
+    let sequence: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM agent_inbox",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    stored["sequence"] = sequence.into();
+    db.execute(
+        "INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,'room','parent','owner','task-cancelled-old',?2)",
+        rusqlite::params![sequence, stored.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let reopened = DurableKernelStateStore::open(f.root.join("state.sqlite")).unwrap();
+    let notices = reopened
+        .agent_task_cancellation_notices("room", "parent")
+        .unwrap();
+    assert_eq!(
+        notices.len(),
+        1,
+        "the old notice is still the next turn's passive notice"
+    );
+    assert_eq!(notices[0].kind, "work_cancelled");
+    assert_eq!(notices[0].payload["cancelled_work_id"], "old");
+    assert!(notices[0].payload.get("cancelled_task_id").is_none());
 }

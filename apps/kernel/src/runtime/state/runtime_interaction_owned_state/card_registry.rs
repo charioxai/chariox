@@ -8,6 +8,8 @@ use crate::session::{
 
 mod live_room_interaction;
 mod machine_acquisition;
+mod question;
+mod sudo_task_approval;
 pub(crate) use live_room_interaction::LiveRoomInteraction;
 
 const ANTIGRAVITY_PERMISSION_ARGS_MAX_CHARS: usize = 600;

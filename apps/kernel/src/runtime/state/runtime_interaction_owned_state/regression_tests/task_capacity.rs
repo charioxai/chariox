@@ -92,7 +92,7 @@ async fn a12_task_sweep_settles_ended_decisions() {
 async fn a12_reblocked_task_replaces_its_card_without_cancelling_the_new_revision() {
     let f = Fixture::with_room_tools();
     let task = blocked_tasks(&f).await.remove(0);
-    let old_card = format!("task-blocked-{}-{}", task.task_id, task.blocked_revision);
+    let old_card = format!("work-blocked-{}-{}", task.task_id, task.blocked_revision);
     let store = &f.state.owned.durable_state_store;
     let Outcome::Task(resumed) = store
         .agent_lifecycle(Operation::OwnerResponse {
@@ -136,7 +136,7 @@ async fn a12_reblocked_task_replaces_its_card_without_cancelling_the_new_revisio
     assert_eq!(f.active_ids().len(), 8);
     assert!(!f.active_ids().contains(&old_card));
     assert!(f.active_ids().contains(&format!(
-        "task-blocked-{}-{}",
+        "work-blocked-{}-{}",
         task.task_id, reblocked.blocked_revision
     )));
     let latest = store
@@ -150,7 +150,7 @@ async fn a12_reblocked_task_replaces_its_card_without_cancelling_the_new_revisio
 async fn a12_task_end_withdraws_a_restart_restored_card_without_a_responder() {
     let f = Fixture::with_room_tools();
     let task = blocked_tasks(&f).await.remove(0);
-    let card = format!("task-blocked-{}-{}", task.task_id, task.blocked_revision);
+    let card = format!("work-blocked-{}-{}", task.task_id, task.blocked_revision);
     f.state.owned.pending_interactions.write().remove(&card);
     let Outcome::Task(_cancelled) = f
         .state
@@ -217,7 +217,7 @@ async fn a12_many_pending_decisions_never_block_a_new_one() {
                 RuntimeInteraction::for_kernel_operation(
                     &elevation,
                     &elevation,
-                    "Run one sudo task",
+                    "Run one request with sudo",
                     "Owner elevation",
                     vec![
                         RuntimeInteractionChoice::new("refuse", "Refuse", "refuse", None),
@@ -238,7 +238,7 @@ async fn a12_many_pending_decisions_never_block_a_new_one() {
 #[tokio::test]
 async fn owner_task_decision_is_removed_when_its_task_is_missing() {
     let f = Fixture::with_room_tools();
-    let id = "task-blocked-deleted-task-1";
+    let id = "work-blocked-deleted-task-1";
     let (sender, _receiver) = oneshot::channel();
     f.state
         .owned
@@ -274,7 +274,7 @@ async fn owner_task_decision_is_removed_when_its_task_is_missing() {
 async fn owner_task_decision_restores_its_reply_channel_after_reload() {
     let f = Fixture::with_room_tools();
     let task = blocked_tasks(&f).await.remove(0);
-    let id = format!("task-blocked-{}-{}", task.task_id, task.blocked_revision);
+    let id = format!("work-blocked-{}-{}", task.task_id, task.blocked_revision);
     f.state.owned.pending_interactions.write().remove(&id);
     f.state
         .ensure_task_owner_interaction(task.clone())

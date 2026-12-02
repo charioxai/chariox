@@ -15,7 +15,7 @@ use crate::session::{
 /// A deadline at or past this is open-ended and shows no countdown.
 const OPEN_ENDED_MS: u64 = 253_370_764_800_000;
 /// A blocked task's own decision card; the card shows it, so no Blocked stripe does.
-const BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
+const BLOCKED_TASK_DECISION_PREFIX: &str = "work-blocked-";
 
 pub(crate) fn stripes(
     session: &RuntimeSession,
@@ -235,7 +235,11 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
     let mut stripes = Vec::new();
     for task in &tasks {
         if Some(task.task_id.as_str()) == latest && task.state == ExecutionState::Cancelled {
-            let kind = if task.goal.is_some() { "/goal" } else { "Task" };
+            let kind = if task.goal.is_some() {
+                "/goal"
+            } else {
+                "Agent"
+            };
             stripes.push(stripe(
                 format!("task:{}", task.task_id),
                 kind,
@@ -262,7 +266,7 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
             && !has_owner_card(session, agent_id, task)
         {
             let text = if task.reason.is_empty() {
-                "Waiting for the next task event"
+                "Waiting for the next event"
             } else {
                 &task.reason
             };
@@ -284,7 +288,7 @@ fn tasks(session: &RuntimeSession, agent_id: &str) -> Vec<PaneStripe> {
             && !is_delivery_bookkeeping(&task.reason)
         {
             let text = if task.reason.is_empty() {
-                "Waiting for the next task event"
+                "Waiting for the next event"
             } else {
                 &task.reason
             };
@@ -307,6 +311,7 @@ fn execution_state_word(state: &ExecutionState) -> &'static str {
         ExecutionState::Waiting => "WAITING",
         ExecutionState::Blocked => "BLOCKED",
         ExecutionState::Done => "DONE",
+        // Cancelled is the real state; "done" is only the person's mark of output not seen yet.
         ExecutionState::Cancelled => "CANCELLED",
     }
 }

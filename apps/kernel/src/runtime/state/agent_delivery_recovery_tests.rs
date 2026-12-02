@@ -102,7 +102,7 @@ async fn card_rules_refused_start_settles_without_an_owner_decision() {
     assert!(
         room.active_interactions()
             .iter()
-            .all(|card| !card.id().starts_with("task-blocked-delivery-")),
+            .all(|card| !card.id().starts_with("work-blocked-delivery-")),
         "the failed receipt already settled the delivery"
     );
     assert_eq!(f.blocked_delivery_tasks(), 0);

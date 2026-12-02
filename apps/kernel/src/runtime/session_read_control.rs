@@ -1,8 +1,9 @@
+use crate::durable_state::agent_lifecycle::AgentWork;
 use crate::error::DaemonError;
 use crate::local::{
     GetRoomEnvironmentEventsRequest, GetRoomEnvironmentResourceInventoryRequest,
     GetRoomEnvironmentStateRequest, GetSessionStateRequest, ListAgentsRequest,
-    ListFinishedRoomTasksRequest, ListRoomEnvironmentActionHistoryRequest, ListSessionsRequest,
+    ListFinishedRoomWorkRequest, ListRoomEnvironmentActionHistoryRequest, ListSessionsRequest,
     LocalDaemonRequest, LocalDaemonResponse, ResolveSessionRequest,
 };
 use crate::runtime::projection::{ProviderRunProjectionStore, SessionStateProjectionStore};
@@ -188,18 +189,18 @@ pub(crate) async fn projected_session_read_response(
             }),
         );
     }
-    if let LocalDaemonRequest::ListFinishedRoomTasks(request) = request {
+    if let LocalDaemonRequest::ListFinishedRoomWork(request) = request {
         let runtime_state = runtime_state.clone();
         let caller = caller_user_id.to_owned();
         let request = request.clone();
         return Some(
             tokio::task::spawn_blocking(move || {
-                finished_room_tasks_response(&runtime_state, &caller, request)
+                finished_room_work_response(&runtime_state, &caller, request)
             })
             .await
             .unwrap_or_else(|error| {
                 Err(DaemonError::LocalTransport {
-                    operation: "list finished Room tasks",
+                    operation: "list finished Room work",
                     message: error.to_string(),
                 })
             }),
@@ -273,10 +274,10 @@ pub(crate) async fn projected_session_read_response(
     None
 }
 
-fn finished_room_tasks_response(
+fn finished_room_work_response(
     runtime_state: &KernelRuntimeState,
     caller: &str,
-    request: ListFinishedRoomTasksRequest,
+    request: ListFinishedRoomWorkRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let room = runtime_state.session_with_agents(&request.session_id)?;
     let caller = runtime_state.room_member_user_id_in(room.owner_user_id(), caller);
@@ -300,7 +301,8 @@ fn finished_room_tasks_response(
         &visible_agents,
         request.before,
     )?;
-    Ok(LocalDaemonResponse::FinishedRoomTasks { tasks, next_before })
+    let work = tasks.into_iter().map(AgentWork).collect();
+    Ok(LocalDaemonResponse::FinishedRoomWork { work, next_before })
 }
 
 fn machine_room_resources_response(

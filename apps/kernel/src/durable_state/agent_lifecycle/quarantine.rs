@@ -15,7 +15,7 @@ pub(super) fn task(id: String, room: String, agent: String, prompt: String) -> A
     t.state = ExecutionState::Blocked;
     t.blocked_revision = t.revision;
     t.reason = format!(
-        "Task ledger row agent_tasks/{0} is quarantined in agent_lifecycle_quarantine. Restore authoritative state or cancel this task. Obligation coverage is unknown",
+        "This agent's state row agent_tasks/{0} is quarantined in agent_lifecycle_quarantine. Restore authoritative state or cancel the agent's work. Obligation coverage is unknown",
         t.task_id
     );
     t

@@ -930,7 +930,7 @@ async fn a_notification_turn_runs_under_the_held_task_whose_call_ended_in_its_ba
         .dispatch_authenticated_runtime_tool_call(
             &token,
             "chariox.events.inbox",
-            serde_json::json!({"task_id": team.task.task_id, "origin_prompt_id": team.child_prompt.id()}),
+            serde_json::json!({"work_id": team.task.task_id, "origin_prompt_id": team.child_prompt.id()}),
         )
         .await
         .expect("the turn acts for the task whose call ended");

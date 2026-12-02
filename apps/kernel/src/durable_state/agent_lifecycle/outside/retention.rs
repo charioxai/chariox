@@ -60,7 +60,7 @@ pub(in crate::durable_state::agent_lifecycle) fn bound(
             .ok_or_else(|| error("inbox retention range missing"))?
             .0;
         for (sequence, payload) in rows {
-            let event: OutsideEvent = decode(&payload)?;
+            let event = read_event(&payload)?;
             // Health is observed by the home kernel, outside the source's
             // sequence space. It advances cursor coverage, not source loss.
             if matches!(event.value, OutsideEventValue::KernelHealth { .. }) {
@@ -144,7 +144,7 @@ pub(in crate::durable_state::agent_lifecycle) fn bound(
         event.agent_id = None;
         event.refs = Default::default();
         // A gap occupies the source's last removed sequence, before every retained event.
-        tx.execute("INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,'',?2,?3,?4,?5)",params![sql_integer(group.sequence)?,part.id,event.kernel,format!("gap-{}",group.sequence),encode(&event)?]).map_err(sql)?;
+        tx.execute("INSERT INTO agent_inbox(sequence,room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,'',?2,?3,?4,?5)",params![sql_integer(group.sequence)?,part.id,event.kernel,format!("gap-{}",group.sequence),stored_event(&event)?]).map_err(sql)?;
     }
     part.floor = part.floor.max(floor);
     part.counted = Some(CountedInbox {

@@ -1076,8 +1076,8 @@ fn every_user_only_kind_is_the_users() {
             "blocked task resume or cancel",
             pending(),
             RuntimeInteraction::for_kernel_operation(
-                "task-blocked-t1-3",
-                "task-blocked-t1-3",
+                "work-blocked-t1-3",
+                "work-blocked-t1-3",
                 "Agent needs your action",
                 "c: blocked",
                 vec![

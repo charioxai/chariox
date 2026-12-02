@@ -6,7 +6,7 @@ import type { RuntimeSession } from "./cli-types.js"
 
 function wake(id: string, agentId: string, label: string) {
   return {
-    id, task_id: "t", room_id: "room", agent_id: agentId, registration_id: "r", kind: "timer", label,
+    id, work_id: "t", room_id: "room", agent_id: agentId, registration_id: "r", kind: "timer", label,
     state: "scheduled", created_at_ms: 1, verified_at_ms: 2, next_due_ms: null as number | null, interval_ms: null,
     summary: "once", detail: null, fire_count: 0, missed_fires: 0, last_fired_at_ms: null, last_sequence: null,
     last_delivery: null, last_delivered_at_ms: null, last_acknowledged_at_ms: null, alerted_sequence: null,

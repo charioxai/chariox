@@ -1637,7 +1637,7 @@ async fn leased_room_tools_act_at_home_with_the_lease_origin() {
         .dispatch_authenticated_runtime_tool_call(
             &token,
             "chariox.events.inbox",
-            json!({"task_id":task.task_id,"origin_prompt_id":task.prompt_id,"after":0}),
+            json!({"work_id":task.task_id,"origin_prompt_id":task.prompt_id,"after":0}),
         )
         .await;
     let sent = worker
@@ -1809,7 +1809,7 @@ async fn park_elevated_leased_task(
     };
     let timer = call(
         "chariox.events.timer",
-        json!({"task_id":task,"origin_prompt_id":prompt,"delay_ms":600000,"label":"a10"}),
+        json!({"work_id":task,"origin_prompt_id":prompt,"delay_ms":600000,"label":"a10"}),
     )
     .await
     .expect("the leased timer registers at home");
@@ -1819,7 +1819,7 @@ async fn park_elevated_leased_task(
         .to_string();
     call(
         "chariox.events.yield",
-        json!({"task_id":task,"origin_prompt_id":prompt,"registration_ids":[registration],
+        json!({"work_id":task,"origin_prompt_id":prompt,"registration_ids":[registration],
                "inbox_cursor":0,"reason":"MP-10 A10 waits on its timer","deadline_ms":crate::session::unix_epoch_ms() + 600_000}),
     )
     .await
@@ -2133,7 +2133,7 @@ async fn leased_process_runs_on_worker_and_only_home_owns_task() {
     let run = worker.run_for(&fixture, &agent, &task.prompt_id).await;
     let token = run.runtime_mcp_auth_token().unwrap().to_string();
     let result=worker.router.dispatch_authenticated_runtime_tool_call(&token,"chariox.events.process",
-        json!({"task_id":task.task_id,"origin_prompt_id":task.prompt_id,"argv":["/bin/sleep","2"],"label":"MP-10 A10 physical worker source"})).await;
+        json!({"work_id":task.task_id,"origin_prompt_id":task.prompt_id,"argv":["/bin/sleep","2"],"label":"MP-10 A10 physical worker source"})).await;
     let mut settled = None;
     if let Ok(result) = &result {
         if let Some(id) = result.payload["wake_id"].as_str() {
@@ -2224,7 +2224,7 @@ async fn leased_process_match_wakes_the_home_agent_before_the_process_exits() {
         .dispatch_authenticated_runtime_tool_call(
             &token,
             "chariox.events.process",
-            json!({"task_id":task.task_id,"origin_prompt_id":task.prompt_id,
+            json!({"work_id":task.task_id,"origin_prompt_id":task.prompt_id,
                 "argv":["/bin/sh","-c","echo 24 passing; sleep 60"],
                 "label":"MP-10 A10 leased watcher match","match_text":"passing"}),
         )
@@ -2315,7 +2315,7 @@ async fn leased_process_after_lease_removal(cancel: bool) {
         .dispatch_authenticated_runtime_tool_call(
             &token,
             "chariox.events.process",
-            json!({"task_id":task.task_id,"origin_prompt_id":task.prompt_id,"argv":["/bin/sleep", if cancel {"900"} else {"4"}],"label":"A12-S02 R lost lease"}),
+            json!({"work_id":task.task_id,"origin_prompt_id":task.prompt_id,"argv":["/bin/sleep", if cancel {"900"} else {"4"}],"label":"A12-S02 R lost lease"}),
         )
         .await
         .expect("leased process is admitted");
@@ -2573,7 +2573,7 @@ async fn placed_agent_jobs() {
     let token = run.runtime_mcp_auth_token().unwrap();
     let call = |name, args: serde_json::Value| {
         let mut args = args;
-        args["task_id"] = json!(task.task_id);
+        args["work_id"] = json!(task.task_id);
         args["origin_prompt_id"] = json!(task.prompt_id);
         worker
             .router

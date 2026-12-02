@@ -132,7 +132,7 @@ impl KernelRuntimeState {
         let mut result = serde_json::json!({
             "name": name,
             "agent": task.agent_id,
-            "task_id": task.task_id,
+            "work_id": task.task_id,
         });
         if task.state == ExecutionState::Done {
             let answer = self
@@ -228,9 +228,9 @@ impl KernelRuntimeState {
             .owned
             .durable_state_store
             .agent_turn_task(caller.room(), caller.agent(), origin_prompt_id)?
-            .ok_or_else(|| ledger::error("this turn's task is unavailable"))?;
+            .ok_or_else(|| ledger::error("this turn's work_id is unknown"))?;
         Ok(serde_json::json!({
-            "task_id": task.task_id,
+            "work_id": task.task_id,
             "origin_prompt_id": origin_prompt_id,
             key: value,
         }))

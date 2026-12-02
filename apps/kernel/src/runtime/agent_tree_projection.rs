@@ -321,6 +321,9 @@ pub(crate) fn project_agent_tree(
                 ),
             deadline_ms: deadline.map(|(ms, _)| ms),
             created_at_ms: agent.created_at_ms(),
+            active_prompt_id: room
+                .active_prompt_for_agent(agent.id())
+                .map(|prompt| prompt.id().to_owned()),
             usage_limit_stop: agent.usage_limit_wait().cloned(),
             liveness,
         });
@@ -582,7 +585,7 @@ mod tests {
             "waits" => Some(liveness_json(serde_json::json!({
                 "waiting_on": {"kind": "timer", "detail": "check review", "since_ms": 5, "due_at_ms": 99},
                 "waiting_events": [{"id": "w", "kind": "timer", "label": "timer check review", "since_ms": 5,
-                    "due_at_ms": 99, "task_id": "t", "wait_started_at_ms": 5}]
+                    "due_at_ms": 99, "work_id": "t", "wait_started_at_ms": 5}]
             }))),
             "stalled" => Some(liveness_json(serde_json::json!({
                 "last_activity_at_ms": 1000, "stalled": true,
@@ -908,6 +911,48 @@ mod tests {
         );
         assert_eq!(tree.totals.live, 2);
         assert_eq!(tree.totals.running, 1);
+    }
+
+    /// Row 816 (review 1868 P1 #2): a node names the prompt it runs now, which a Stop of that turn names; a node with no
+    /// prompt names none.
+    #[test]
+    fn a_node_names_the_prompt_it_runs_now() {
+        let mut session = session(vec![
+            agent("root", None, 1),
+            agent("busy", Some("root"), 2),
+            agent("idle", Some("root"), 3),
+        ]);
+        session.mirror_agent_prompt_state(
+            "busy",
+            Some(crate::session::PromptQueueItem::new(
+                "turn-busy",
+                "attachment-a",
+                "busy",
+                "work",
+                crate::session::PromptStatus::Running,
+            )),
+            std::collections::VecDeque::new(),
+        );
+        let tree = project_agent_tree(
+            &session,
+            session.agents(),
+            "root",
+            &|_| false,
+            &|_| None,
+            &|_| None,
+        )
+        .unwrap();
+        let prompts = tree
+            .nodes
+            .iter()
+            .map(|node| (node.agent_id.as_str(), node.active_prompt_id.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(prompts, [("busy", Some("turn-busy")), ("idle", None)]);
+        let wire = serde_json::to_value(&tree.nodes[1]).unwrap();
+        assert!(
+            wire.get("active_prompt_id").is_none(),
+            "absent while the node runs nothing"
+        );
     }
 
     fn settings_child(

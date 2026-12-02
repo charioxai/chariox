@@ -22,7 +22,9 @@ pub use runtime_card_types::runtime_card_class;
 pub(crate) use runtime_card_types::runtime_card_type;
 pub(crate) use runtime_interactions::{
     bounded_display_text, is_blocked_task_decision, native_permission_card_type,
-    task_question_card_type, BLOCKED_TASK_DECISION_PREFIX, VAULT_PAYMENT_DECISION_PREFIX,
+    question_cancel_label, rename_stored_blocked_task_notice, task_question_card_type,
+    BLOCKED_TASK_DECISION_PREFIX, PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX,
+    VAULT_PAYMENT_DECISION_PREFIX,
 };
 pub use runtime_interactions::{NativeInteractionOrigin, RuntimeInteractionRoomBrowser};
 pub use runtime_interactions::{

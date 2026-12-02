@@ -485,7 +485,7 @@ async fn async_popup_returns_while_pending_and_uses_the_existing_wake_registry()
             &token,
             "chariox.events.inbox",
             serde_json::json!({
-                "task_id": task.task_id, "origin_prompt_id": f.prompt_id
+                "work_id": task.task_id, "origin_prompt_id": f.prompt_id
             }),
         )
         .await

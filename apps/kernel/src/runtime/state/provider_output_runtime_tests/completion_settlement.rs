@@ -569,7 +569,7 @@ async fn a_taskless_rejected_delivery_settles_without_an_owner_decision() {
         .unwrap()
         .active_interactions()
         .iter()
-        .all(|card| !card.id().starts_with("task-blocked-")));
+        .all(|card| !card.id().starts_with("work-blocked-")));
     assert!(runtime
         .owned
         .terminal_stream

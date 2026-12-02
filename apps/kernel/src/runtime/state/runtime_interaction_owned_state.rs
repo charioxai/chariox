@@ -708,7 +708,7 @@ impl KernelRuntimeOwnedState {
         {
             let mut room = session
                 .take()
-                .ok_or_else(|| interaction_error("Task card has no Room"))?;
+                .ok_or_else(|| interaction_error("Agent card has no Room"))?;
             if !interaction.room_dismissed() {
                 self.dismiss_blocked_task_card(session_id, interaction_id)?;
                 room.update_active_interaction(interaction_id, |card| {

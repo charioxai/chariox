@@ -38,7 +38,7 @@ impl KernelRuntimeOwnedState {
                 Err(error) => {
                     let reason =
                         crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
-                    format!("Recovery instructions could not be read: {reason}. Cancel this task or restore its authoritative receipts before resuming.")
+                    format!("Recovery instructions could not be read: {reason}. Cancel the agent's work or restore its authoritative receipts before resuming.")
                 }
             }
         };
@@ -138,7 +138,7 @@ impl KernelRuntimeState {
         };
         let Some(task) = owned.blocked_task_for_command(agent.session_id(), agent.id())? else {
             return Err(refused(
-                "this agent has no blocked task and is not stopped by a usage limit",
+                "this agent is not waiting for a resume and is not stopped by a usage limit",
             ));
         };
         let action = match (

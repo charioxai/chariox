@@ -26,7 +26,8 @@ import type { QueuedPromptStripItem } from "@chariox/kernel-client/queued-prompt
 import type { QueuedJob } from "@chariox/kernel-client/queued-jobs"
 import { theme } from "./theme.js"
 
-export type SubAgentStripeItem = { text: string; needsYou: boolean; open: () => void }
+/** `running` counts the sub-agents in a turn; with any, the row ("3 sub-agents running ×") ends in an × that stops them all. */
+export type SubAgentStripeItem = { text: string; needsYou: boolean; running: number; open: () => void; cancelRunning: () => void }
 
 type InteractionStripRenderOptions = {
   renderer: ConstructorParameters<typeof BoxRenderable>[0]
@@ -177,7 +178,7 @@ function renderInteractionStrip(
 }
 
 /** One row for all of the room agent's sub-agents, in the design of the other work rows: the plain counts, needs you
- * first. Status only: a click opens the list card, never a decision. */
+ * first. A click opens the list card, never a decision; the × at its end stops every running sub-agent. */
 function renderSubAgentStripe(
   options: InteractionStripRenderOptions,
   container: BoxRenderable,
@@ -206,6 +207,21 @@ function renderSubAgentStripe(
   copy.flexGrow = 1
   copy.flexShrink = 1
   row.add(copy)
+  if (stripe.running > 0) {
+    const cancel = new TextRenderable(options.renderer, {
+      content: "×",
+      fg: theme.primary,
+      attributes: TextAttributes.BOLD,
+      wrapMode: "none",
+    })
+    cancel.flexShrink = 0
+    cancel.onMouseUp = (event) => {
+      if (event.button !== MouseButton.LEFT) return
+      event.stopPropagation()
+      startTimeout(stripe.cancelRunning, 0)
+    }
+    row.add(cancel)
+  }
   row.onMouseUp = (event) => {
     if (event.button !== MouseButton.LEFT) return
     event.stopPropagation()

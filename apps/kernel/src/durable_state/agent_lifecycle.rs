@@ -6,6 +6,8 @@ mod batch_task_tests;
 mod batch_tests;
 #[cfg(test)]
 mod catalog_continuation_tests;
+#[cfg(test)]
+mod child_decision_migration_tests;
 pub(crate) mod completion;
 mod continuations;
 mod deadline_clock;
@@ -99,13 +101,14 @@ use std::sync::mpsc;
 use transitions::apply;
 pub(super) use types::Request;
 pub use types::{
-    AgentObligation, AgentTaskExecution, AgentWait, AgentWake, ExecutionState, QuestionReply,
-    TaskOwnerAction, TaskUnblock,
+    AgentObligation, AgentTaskExecution, AgentWait, AgentWake, AgentWork, ExecutionState,
+    QuestionReply, TaskOwnerAction, TaskUnblock,
 };
 mod wake_receipts;
 pub(crate) use types::{
-    unresolved_source_outcome, CancelInitiator, InboxEvent, InboxReader, Operation, Outcome,
-    Registration, UndeliveredDelegateEnd, WakeEnd,
+    unresolved_source_outcome, work_obligation, work_one, work_payload, work_row, work_rows,
+    work_state, work_state_wire, CancelInitiator, InboxEvent, InboxReader, Operation, Outcome, Registration,
+    UndeliveredDelegateEnd, WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -187,6 +190,63 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     if !columns.iter().any(|c| c == "prompt_id") {
         db.execute_batch(
             "ALTER TABLE agent_delegation_messages ADD COLUMN prompt_id TEXT NOT NULL DEFAULT ''",
+        )
+        .map_err(sql)?;
+    }
+    // Local 1023 (row 816): a cancellation notice stored before the rename is the same passive notice after a hot
+    // reload, never a wake. Its kind and key are moved once; a kernel that stored none changes nothing.
+    db.execute_batch(
+        "UPDATE agent_inbox SET payload=json_set(json_remove(payload,'$.payload.cancelled_task_id'),
+             '$.kind','work_cancelled','$.payload.cancelled_work_id',json_extract(payload,'$.payload.cancelled_task_id'))
+         WHERE json_valid(payload) AND json_extract(payload,'$.kind')='task_cancelled'",
+    )
+    .map_err(sql)?;
+    // Row 816: the urgent `child_decision` notice a parent holds for a blocked work's card stored
+    // before the rename names the card, its key and its Cancel choice the old way. The card loads
+    // under the new id and recovery reopens it with the new wording, so the notice is rewritten
+    // once as this kernel writes it: recovery then finds this notice under its key instead of
+    // adding a second, and the parent's answer reaches the one card. Only those rows are read:
+    // the store opens on every start and keeps every settled and current notice, so the old key
+    // is matched before any payload is parsed.
+    let stored: Vec<(i64, String, String)> = db
+        .prepare(
+            "SELECT sequence,occurrence_id,payload FROM agent_inbox
+             WHERE substr(occurrence_id,1,length(?1||?2))=?1||?2 AND json_valid(payload)
+                 AND json_extract(payload,'$.kind')='child_decision'
+                 AND substr(json_extract(payload,'$.payload.interaction_id'),1,length(?2))=?2",
+        )
+        .map_err(sql)?
+        .query_map(
+            params![
+                "child-decision-",
+                crate::session::PRE_RENAME_BLOCKED_TASK_DECISION_PREFIX
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    for (sequence, occurrence, payload) in stored {
+        let mut event: serde_json::Value = decode(&payload)?;
+        let old = event["payload"]["interaction_id"]
+            .as_str()
+            .unwrap_or_default();
+        let Some(holder) = occurrence
+            .strip_prefix("child-decision-")
+            .and_then(|key| key.strip_prefix(old))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some(id) = crate::session::rename_stored_blocked_task_notice(&mut event["payload"])
+        else {
+            continue;
+        };
+        let occurrence = format!("child-decision-{id}{holder}");
+        event["occurrence_id"] = occurrence.clone().into();
+        db.execute(
+            "UPDATE OR IGNORE agent_inbox SET occurrence_id=?1,payload=?2 WHERE sequence=?3",
+            params![occurrence, encode(&event)?, sequence],
         )
         .map_err(sql)?;
     }
@@ -688,7 +748,7 @@ impl DurableKernelStateStore {
         agent: &str,
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.cancellation_notices")?;
-        let mut q = db.prepare("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND json_extract(payload,'$.kind')='task_cancelled' AND json_extract(payload,'$.state') IN ('pending','acknowledged') ORDER BY sequence LIMIT 128").map_err(sql)?;
+        let mut q = db.prepare("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND json_extract(payload,'$.kind')='work_cancelled' AND json_extract(payload,'$.state') IN ('pending','acknowledged') ORDER BY sequence LIMIT 128").map_err(sql)?;
         let rows = q
             .query_map(params![room, agent], |r| {
                 Ok((
@@ -773,7 +833,7 @@ impl DurableKernelStateStore {
         work: Option<&str>,
     ) -> Result<Option<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.front")?;
-        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'task_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?3 IS NULL OR {WORK_CORRELATED})) ELSE 1 END ORDER BY sequence LIMIT 1"),params![room,agent,work],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+        let row:Option<(i64,String,String,String)>=db.query_row(&format!("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND NOT ({QUEUED_MESSAGE}) AND (?3 IS NULL OR {WORK_CORRELATED})) ELSE 1 END ORDER BY sequence LIMIT 1"),params![room,agent,work],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
         row.map(|(seq, source, id, payload)| decode_inbox(seq, room, agent, &source, &id, &payload))
             .transpose()
     }
@@ -811,7 +871,7 @@ impl DurableKernelStateStore {
         agent: &str,
     ) -> Result<Option<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.urgent")?;
-        let row:Option<(i64,String,String,String)>=db.query_row("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'task_cancelled' AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1",params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+        let row:Option<(i64,String,String,String)>=db.query_row("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.state') IN ('submitting','uncertain','blocked') OR (json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' AND json_extract(payload,'$.urgent')=1 AND json_extract(payload,'$.attempted_at_ms') IS NULL) ELSE 1 END ORDER BY CASE WHEN json_valid(payload) AND json_extract(payload,'$.state')='pending' THEN 1 ELSE 0 END,sequence LIMIT 1",params![room,agent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
         row.map(|(seq, source, id, payload)| decode_inbox(seq, room, agent, &source, &id, &payload))
             .transpose()
     }
@@ -841,7 +901,7 @@ impl DurableKernelStateStore {
         &self,
     ) -> Result<Vec<(String, String)>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.pending_recipients")?;
-        let mut q = db.prepare("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'task_cancelled' ORDER BY room_id,agent_id").map_err(sql)?;
+        let mut q = db.prepare("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' ORDER BY room_id,agent_id").map_err(sql)?;
         let rows = q
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(sql)?;
@@ -1761,14 +1821,14 @@ fn current_prompt(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonE
         return Err(error("completion_check cannot mutate work or authority"));
     }
     if task.prompt_id != prompt {
-        return Err(error("origin_prompt_id is not this running turn's. Retry with the task_id and origin_prompt_id from this turn's <chariox-task-context>; never reuse ids from an earlier turn"));
+        return Err(error("origin_prompt_id is not this running turn's. Retry with the work_id and origin_prompt_id from this turn's <chariox-work-context>; never reuse ids from an earlier turn"));
     }
     Ok(())
 }
 fn current(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonError> {
     current_prompt(task, prompt)?;
     if task.state != ExecutionState::Working || task.pending_prompt_id.is_some() {
-        return Err(error("this turn can no longer change its task: it is waiting, finished or already ending. End the turn without more tools"));
+        return Err(error("this turn can no longer change its work: it is waiting, finished or already ending. End the turn without more tools"));
     }
     Ok(())
 }
@@ -1879,6 +1939,14 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
                 save_event(tx, &p)?;
                 return Ok(p);
             }
+        }
+        // A holder's `child_decision` notice is the card as it is now. Recovery reopens a card
+        // with the asking agent's current name, so the same holder tenure's notice takes the
+        // reopened card's words and keeps its sequence and delivery state.
+        if e.kind == "child_decision" && p.kind == e.kind && p.payload != e.payload {
+            p.payload = e.payload;
+            save_event(tx, &p)?;
+            return Ok(p);
         }
         if p.payload != e.payload
             || p.kind != e.kind

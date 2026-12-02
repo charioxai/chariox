@@ -54,14 +54,14 @@ pub fn agent_messaging_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: LIST_SESSION_AGENTS_TOOL.to_string(),
-            description: "List Room agents (compact rows) and tasks, newest first; get_session_agent shows one agent. include_history adds finished tasks and settled obligations; task_id, a task's. Resume with next_*_cursor.".to_string(),
+            description: "List Room agents (compact rows) and their work, newest first; get_session_agent shows one agent. include_history adds finished work and settled obligations; work_id, one entry. Resume with next_*_cursor.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "agents_cursor": {"type":"string","maxLength":512},
-                    "tasks_cursor": {"type":"integer","minimum":1},
+                    "work_cursor": {"type":"integer","minimum":1},
                     "include_history": {"type":"boolean","default":false},
-                    "task_id": {"type":"string"},
+                    "work_id": {"type":"string"},
                     "obligations_cursor": {"type":"integer","minimum":1}
                 },
                 "additionalProperties": false

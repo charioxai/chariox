@@ -426,7 +426,7 @@ async fn a02_interrupted_agent_status_speaks_plainly() {
             .unwrap()
             .active_interactions()
             .iter()
-            .all(|card| !card.id().starts_with("task-blocked-")),
+            .all(|card| !card.id().starts_with("work-blocked-")),
         "a blocked task shows status, not a decision card"
     );
     // The row carries the reason; the way out (`unblock`) is named for a task whose agent exists
@@ -1697,7 +1697,7 @@ async fn rewording_a_task_decision_on_a_managed_kernel_does_not_wait_for_itself(
         .ensure_task_owner_interaction(blocked.clone())
         .await
         .unwrap();
-    let card = format!("task-blocked-{}-{}", task_id, blocked.blocked_revision);
+    let card = format!("work-blocked-{}-{}", task_id, blocked.blocked_revision);
     {
         let mut sessions = f.state.owned.session_store.write();
         let mut room = sessions.get_session(&f.session).unwrap();
@@ -1811,7 +1811,7 @@ async fn an_agents_question_card_is_answered_by_the_room_owner_and_the_agent_own
             .await
             .unwrap();
         let card = format!(
-            "task-blocked-{}-{}",
+            "work-blocked-{}-{}",
             blocked.task_id, blocked.blocked_revision
         );
         // The operation owner who raised it is gone.
@@ -1873,7 +1873,7 @@ async fn answered_task_question_does_not_reopen_before_its_waiter_runs() {
     // Keep the response receiver alive without running its callback, as at a
     // crash after the owner response returns but before its waiter can run.
     let id = format!(
-        "task-blocked-{}-{}",
+        "work-blocked-{}-{}",
         blocked.task_id, blocked.blocked_revision
     );
     let _receiver = f

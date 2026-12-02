@@ -122,6 +122,210 @@ impl AgentTaskExecution {
             .contains(&self.reason.as_str())
     }
 }
+/// Agent work as `session work` and the agent tools show it: `work_id` names it. Only the wire
+/// form changes; a stored row keeps `task_id`, so a running kernel's work loads after a hot reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentWork(pub AgentTaskExecution);
+impl Serialize for AgentWork {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let row = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
+        work_row(row).serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for AgentWork {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = task_row(serde_json::Value::deserialize(deserializer)?);
+        serde_json::from_value(row)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+/// The state an agent or a client reads for a piece of work: finished work is `completed` (row 816:
+/// nothing an agent reads says "done"); the store keeps `done`.
+pub(crate) fn work_state(state: &ExecutionState) -> &'static str {
+    match state {
+        ExecutionState::Working => "working",
+        ExecutionState::Waiting => "waiting",
+        ExecutionState::Blocked => "blocked",
+        ExecutionState::Done => "completed",
+        ExecutionState::Cancelled => "cancelled",
+    }
+}
+/// A stored state value as a client reads it, and back.
+fn swap_state(value: &mut serde_json::Value, from: &str, to: &str) {
+    if value.as_str() == Some(from) {
+        *value = to.into();
+    }
+}
+/// A row an agent or a client reads about one piece of work names it `work_id`, and finished work
+/// `completed`.
+pub(crate) fn work_row(row: serde_json::Value) -> serde_json::Value {
+    let mut row = rename_row(row, ("task_id", "work_id"), work_obligation);
+    if let Some(state) = row.get_mut("state") {
+        swap_state(state, "done", "completed");
+    }
+    row
+}
+/// An obligation as an agent or a client reads it, in its work row or alone: `completion_work_id`
+/// names the work that completes it.
+pub(crate) fn work_obligation(obligation: serde_json::Value) -> serde_json::Value {
+    rename_key(obligation, "completion_task_id", "completion_work_id")
+}
+/// The stored form of a row a client sent with work keys.
+fn task_row(row: serde_json::Value) -> serde_json::Value {
+    let mut row = rename_row(row, ("work_id", "task_id"), |obligation| {
+        rename_key(obligation, "completion_work_id", "completion_task_id")
+    });
+    if let Some(state) = row.get_mut("state") {
+        swap_state(state, "completed", "done");
+    }
+    row
+}
+/// A row names its work with the given keys, and each of its obligations reads as `obligation`
+/// gives it.
+fn rename_row(
+    row: serde_json::Value,
+    (id_from, id_to): (&str, &str),
+    obligation: impl Fn(serde_json::Value) -> serde_json::Value,
+) -> serde_json::Value {
+    let mut row = rename_key(row, id_from, id_to);
+    let obligations = row
+        .get_mut("obligations")
+        .and_then(serde_json::Value::as_array_mut);
+    for each in obligations.into_iter().flatten() {
+        *each = obligation(each.take());
+    }
+    row
+}
+fn rename_key(mut object: serde_json::Value, from: &str, to: &str) -> serde_json::Value {
+    if let Some(fields) = object.as_object_mut() {
+        if let Some(value) = fields.remove(from) {
+            fields.insert(to.into(), value);
+        }
+    }
+    object
+}
+/// The key an agent reads for a stored key naming a piece of work: `task_id` is `work_id`,
+/// `child_task_id` is `child_work_id`, `task_state` is `work_state`; other keys are unchanged.
+fn work_key(key: &str) -> Option<String> {
+    let words = key.split('_').collect::<Vec<_>>();
+    words.contains(&"task").then(|| {
+        words
+            .iter()
+            .map(|word| if *word == "task" { "work" } else { word })
+            .collect::<Vec<_>>()
+            .join("_")
+    })
+}
+fn rename_work_keys(fields: &mut serde_json::Map<String, serde_json::Value>) {
+    let keys = fields
+        .keys()
+        .filter_map(|key| work_key(key).map(|renamed| (key.clone(), renamed)))
+        .collect::<Vec<_>>();
+    for (key, renamed) in keys {
+        if let Some(value) = fields.remove(&key) {
+            fields.insert(renamed, value);
+        }
+    }
+    if let Some(state) = fields.get_mut("work_state") {
+        swap_state(state, "done", "completed");
+    }
+}
+/// An inbox event's payload as an agent reads it. Stored events keep their keys, so they load
+/// after a hot reload; the kernel's own keys read work. Data a source sent below them is the
+/// source's own and stays as it came.
+pub(crate) fn work_payload(mut payload: serde_json::Value) -> serde_json::Value {
+    fn kernel_keys(value: &mut serde_json::Value) {
+        let Some(fields) = value.as_object_mut() else {
+            return;
+        };
+        rename_work_keys(fields);
+        // A source's public answer, a child's answer, its turn's outcome (answered in another turn) and an
+        // outside event's value and refs are the kernel's too.
+        for key in [
+            "public_answer",
+            "answer",
+            "outcome",
+            "answered_in_turn",
+            "value",
+            "refs",
+        ] {
+            if let Some(inner) = fields.get_mut(key) {
+                kernel_keys(inner);
+            }
+        }
+    }
+    kernel_keys(&mut payload);
+    payload
+}
+/// One piece of agent work in an answer or event a client reads: `work_id` names it, as in the
+/// Room's `agent_work`. The stored row keeps `task_id`.
+pub(crate) mod work_one {
+    use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+    pub(crate) fn serialize<T: Serialize, S: Serializer>(
+        row: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde_json::to_value(row)
+            .map(super::work_row)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+    pub(crate) fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        let row = super::task_row(serde_json::Value::deserialize(deserializer)?);
+        serde_json::from_value(row).map_err(serde::de::Error::custom)
+    }
+}
+/// A work state a client reads, `completed` for finished work (`with` for `Option<ExecutionState>`).
+pub(crate) mod work_state_wire {
+    use super::ExecutionState;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub(crate) fn serialize<S: Serializer>(
+        state: &Option<ExecutionState>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        state.as_ref().map(super::work_state).serialize(serializer)
+    }
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<ExecutionState>, D::Error> {
+        let Some(mut state) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        super::swap_state(&mut state, "completed", "done");
+        serde_json::from_value(state)
+            .map(Some)
+            .map_err(serde::de::Error::custom)
+    }
+}
+/// A Room's agent work and wakes as clients read them in its state: each row names its work
+/// `work_id`. A stored row keeps `task_id`.
+pub(crate) mod work_rows {
+    use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+    pub(crate) fn serialize<T: Serialize, S: Serializer>(
+        rows: &Arc<Vec<T>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        rows.iter()
+            .map(|row| serde_json::to_value(row).map(super::work_row))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+    pub(crate) fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<T>>, D::Error> {
+        Vec::<serde_json::Value>::deserialize(deserializer)?
+            .into_iter()
+            .map(|row| serde_json::from_value(super::task_row(row)))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Arc::new)
+            .map_err(serde::de::Error::custom)
+    }
+}
 /// Who stops a running turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CancelInitiator {
@@ -1009,7 +1213,7 @@ impl ReplyOutcome {
     pub(super) fn no_answer(agent: &str) -> serde_json::Value {
         serde_json::to_value(Self::NoAnswer {
             agent_id: agent.into(),
-            reason: "No answer to this request. It arrived during another task.".into(),
+            reason: "No answer to this request. It arrived while the agent was busy.".into(),
         })
         .expect("reply outcome is serializable")
     }

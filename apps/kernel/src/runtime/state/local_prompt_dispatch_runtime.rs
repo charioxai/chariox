@@ -4656,7 +4656,7 @@ pub(in crate::runtime::state) mod tests {
             .unwrap()
             .active_interactions()
             .iter()
-            .all(|i| !i.id().starts_with("task-blocked-")));
+            .all(|i| !i.id().starts_with("work-blocked-")));
         assert!(runtime
             .owned
             .prompt_state_owner

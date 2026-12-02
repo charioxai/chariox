@@ -6,10 +6,10 @@ fn room_history_and_machine_resource_protocol_shapes() {
         "protocol_version": LOCAL_DAEMON_PROTOCOL_VERSION,
         "relay_peer_protocol_version": crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
         "shapes": [
-            LocalDaemonRequest::ListFinishedRoomTasks(crate::local::ListFinishedRoomTasksRequest {
+            LocalDaemonRequest::ListFinishedRoomWork(crate::local::ListFinishedRoomWorkRequest {
                 session_id: "room".into(), before: Some(42),
             }),
-            LocalDaemonResponse::FinishedRoomTasks { tasks: Vec::new(), next_before: None },
+            LocalDaemonResponse::FinishedRoomWork { work: Vec::new(), next_before: None },
             LocalDaemonRequest::GetMachineRoomResources(crate::local::GetMachineRoomResourcesRequest {
                 session_id: "room".into(),
             }),

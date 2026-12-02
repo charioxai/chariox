@@ -6055,7 +6055,7 @@ mod lost_worker_run {
                     !session
                         .active_interactions()
                         .iter()
-                        .any(|i| i.id().starts_with("task-blocked-")),
+                        .any(|i| i.id().starts_with("work-blocked-")),
                     "a lost turn ends without an owner card"
                 );
                 break;

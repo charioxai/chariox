@@ -79,6 +79,10 @@ pub struct AgentTreeNode {
     pub needs_user: bool,
     pub deadline_ms: Option<u64>,
     pub created_at_ms: u64,
+    /// Local 1023 (row 816): the prompt the node runs now, omitted while it has none. A client's Stop of the turn the
+    /// person saw names it as `expected_prompt_id`, so a turn that ended first never cancels a successor or parked work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_prompt_id: Option<String>,
     /// The provider usage limit that stopped the node, until it is resumed or left. A sub-agent is
     /// in no Room agent list, so this is where a client reads the stop it decides on.
     #[serde(default, skip_serializing_if = "Option::is_none")]

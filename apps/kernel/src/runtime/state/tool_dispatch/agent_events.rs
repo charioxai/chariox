@@ -70,7 +70,7 @@ impl KernelRuntimeState {
             .agent_tasks(Some(room), Some(actor))?;
         let ids = match tasks.iter().find(|t| t.prompt_id == running_prompt) {
             Some(task) => format!(
-                "This turn's task_id is `{}` and its origin_prompt_id is `{running_prompt}`.",
+                "This turn's work_id is `{}` and its origin_prompt_id is `{running_prompt}`.",
                 task.task_id
             ),
             None => format!("This turn's origin_prompt_id is `{running_prompt}`."),
@@ -83,7 +83,7 @@ impl KernelRuntimeState {
         });
         Ok(if earlier_waits {
             format!(
-                "origin_prompt_id names an earlier turn whose task is still waiting; that wait continues without this turn. Do not yield on it again: finish this turn now (an answer is optional). {ids}"
+                "origin_prompt_id names an earlier turn that is still waiting; that wait continues without this turn. Do not yield on it again: finish this turn now (an answer is optional). {ids}"
             )
         } else {
             format!(
@@ -102,7 +102,7 @@ impl KernelRuntimeState {
         args: &serde_json::Value,
         refusal: &str,
     ) {
-        let task = args["task_id"].as_str().and_then(|task| {
+        let task = args["work_id"].as_str().and_then(|task| {
             self.owned
                 .durable_state_store
                 .agent_task(task)
@@ -116,7 +116,7 @@ impl KernelRuntimeState {
                 "refusal": refusal, "tool": tool, "room_id": session.id(), "agent_id": actor,
                 "provider_run_id": run.map(|run| run.id()),
                 "origin_prompt_id": args["origin_prompt_id"].as_str(),
-                "task_id": args["task_id"].as_str(),
+                "work_id": args["work_id"].as_str(),
                 "task_state": task.as_ref().map(|task| &task.state),
                 "task_prompt_id": task.as_ref().map(|task| &task.prompt_id),
                 "turn": self.owned.prompt_state_owner.turn_authority_snapshot(session.id(), actor),
@@ -167,9 +167,9 @@ impl KernelRuntimeState {
                 args["origin_prompt_id"].as_str(),
             )?));
         }
-        let task_id = args["task_id"]
+        let task_id = args["work_id"]
             .as_str()
-            .ok_or_else(|| ledger::error("task_id required"))?;
+            .ok_or_else(|| ledger::error("work_id required"))?;
         let tasks = self
             .owned
             .durable_state_store
@@ -180,10 +180,10 @@ impl KernelRuntimeState {
             .ok_or_else(|| {
                 ledger::error(match tasks.iter().find(|t| t.prompt_id == prompt.id()) {
                     Some(current) => format!(
-                        "task unavailable in this room and turn. This turn's task_id is `{}` and its origin_prompt_id is `{}`. Use these exact IDs to retry.",
+                        "work_id unknown in this room and turn. This turn's work_id is `{}` and its origin_prompt_id is `{}`. Use these exact IDs to retry.",
                         current.task_id, prompt.id()
                     ),
-                    None => "task unavailable in this room and turn".to_owned(),
+                    None => "work_id unknown in this room and turn".to_owned(),
                 })
             })?;
         // The accepted wait owns the turn boundary. Inbox handling can still
@@ -302,7 +302,7 @@ impl KernelRuntimeState {
                 });
                 if !delegate && !workflow && !peer_task {
                     return Err(ledger::error(
-                        "source unavailable or no longer live in this room; to follow an agent or task of another room of yours, pass that room as `room`",
+                        "source unavailable or no longer live in this room; to follow an agent or prompt of another room of yours, pass that room as `room`",
                     ));
                 }
                 let obligation = args["obligation_id"].as_str().map(str::to_owned);

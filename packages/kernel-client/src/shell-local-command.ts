@@ -8,7 +8,7 @@ export function executeShellLocalCommand(parsed: ParsedShellCommand, context: Sh
         ok: true,
         message: [
           "chariox-shell commands:",
-          "session list|status|tasks|new|attach|use|members|invites|invite|join|revoke-invite|mode|permissions",
+          "session list|status|work|new|attach|use|members|invites|invite|join|revoke-invite|mode|permissions",
           "kernel health|status|remote-runtime|runtime|debug-bundle [label]|delete",
           "agent list|spawn [--count <n>]|focus|inspect|cycle|mode|permissions|substitute",
           "client invite create|join|list|record|revoke",
@@ -26,7 +26,7 @@ export function executeShellLocalCommand(parsed: ParsedShellCommand, context: Sh
           "recall search|semantic-search",
           "prompt [agent-ref] <prompt> [--wait] [--show-reply|--show-summary]",
           "provider status|login|setup-token|logout|reauth|processes [provider]|processes teardown <provider>",
-          "stop [task <task-id> <revision> | timer <wake-id>]",
+          "stop [work <work-id> <revision> | timer <wake-id>]",
           "context",
           "pwd",
           "set provider|model|effort <value>",

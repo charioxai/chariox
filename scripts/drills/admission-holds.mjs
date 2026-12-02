@@ -42,10 +42,10 @@ async function caller(room,agent,attachment,run){
  return async(name,args,bare)=>{
   for(let attempt=0;attempt<4;attempt++){
    const state=(await rpc({GetSessionState:{session_id:room}})).SessionState;
-   const task=(state.agent_tasks??state.session.agent_tasks??[]).find(t=>t.agent_id===agent&&t.state==='working');assert(task,'active fixture task');
+   const task=(state.agent_work??state.session.agent_work??[]).find(t=>t.agent_id===agent&&t.state==='working');assert(task,'active fixture task');
    if(taskId!==task.task_id){taskId=task.task_id;origin=task.prompt_id}
    let settled=false;
-   const pending=fx.fixtureMcp.call('tools/call',{name,arguments:bare?args:{...args,task_id:taskId,origin_prompt_id:origin}},{timeoutMs:120000,rawEnvelope:true}).finally(()=>{settled=true});
+   const pending=fx.fixtureMcp.call('tools/call',{name,arguments:bare?args:{...args,work_id:taskId,origin_prompt_id:origin}},{timeoutMs:120000,rawEnvelope:true}).finally(()=>{settled=true});
    const consent=(async()=>{while(!settled){
     const current=Object.values(await rpc(requests.getProviderRunRequest(run.id)))[0];assert((current.provider_run??current).state==='Running','provider fixture exited during MCP request');
     const state=(await rpc({GetSessionState:{session_id:room}})).SessionState;
@@ -94,7 +94,7 @@ try{
  let run=launch.ProviderRunsLaunchAccepted.provider_runs[0].provider_run;
  await until(async()=>{const r=Object.values(await rpc(requests.getProviderRunRequest(run.id)))[0];const next=r.provider_run??r;if(next.state==='Running'){run=next;return true}return false},'provider fixture running');
  await rpc(requests.submitPromptRequest(room,attachment,agentId,'go',[]));
- await until(async()=>{const s=(await rpc({GetSessionState:{session_id:room}})).SessionState;return(s.agent_tasks??s.session.agent_tasks??[]).some(t=>t.agent_id===agentId&&t.state==='working')},'fixture task working');
+ await until(async()=>{const s=(await rpc({GetSessionState:{session_id:room}})).SessionState;return(s.agent_work??s.session.agent_work??[]).some(t=>t.agent_id===agentId&&t.state==='working')},'fixture task working');
  const tool=await caller(room,agentId,attachment,run);
  beat=setInterval(()=>{rpc({HeartbeatAttachments:{attachments:held}}).catch(()=>{})},3000);
  const terminal=async(operation)=>{const r=await rpc({RoomTerminal:{session_id:room,operation}});return r.RoomTerminal.result};
@@ -174,7 +174,7 @@ try{
   held.push({session_id:room2,attachment_id:att2});
   await rpc({LaunchProviderRun:{session_id:room2,agent_id:agent2,adapter_key:'claude',provider:'claude',account_profile:'default',model,variant:'low',native_tui:false}});
   const ask=async text=>{const r=await rpc(requests.submitPromptRequest(room2,att2,agent2,text,[]));const o=r.PromptSubmitted?.outcome??{};return (o.Started??o.Queued)?.prompt?.id};
-  const settled=async(promptId,ms)=>{let state;await until(async()=>{const st=(await rpc({GetSessionState:{session_id:room2}})).SessionState;const t=(st.agent_tasks??st.session.agent_tasks??[]).find(t=>t.prompt_id===promptId);state=t?.state;return ['done','cancelled','blocked','failed'].includes(state)},'provider prompt settled',ms);return state};
+  const settled=async(promptId,ms)=>{let state;await until(async()=>{const st=(await rpc({GetSessionState:{session_id:room2}})).SessionState;const t=(st.agent_work??st.session.agent_work??[]).find(t=>t.prompt_id===promptId);state=t?.state;return ['done','cancelled','blocked','failed'].includes(state)},'provider prompt settled',ms);return state};
   const code=alloc('path_prov',heavyGiB,1500);
   const command=`node -e ${sh(code)}`;
   const prompt=`Run exactly this one shell command with your Bash tool, wait for it to finish, then reply with the single word DONE and nothing else. Do not change the command. Command: ${command}`;

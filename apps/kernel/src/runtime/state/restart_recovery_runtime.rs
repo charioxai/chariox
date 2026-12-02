@@ -3981,7 +3981,7 @@ mod tests {
             .session
             .active_interactions()
             .iter()
-            .all(|interaction| !interaction.id().starts_with("task-blocked-")));
+            .all(|interaction| !interaction.id().starts_with("work-blocked-")));
         assert!(
             runtime
                 .owned
@@ -4055,7 +4055,7 @@ mod tests {
             .iter()
             .any(|interaction| interaction
                 .id()
-                .starts_with(&format!("task-blocked-{}-", stranded.task_id))));
+                .starts_with(&format!("work-blocked-{}-", stranded.task_id))));
         assert!(!runtime
             .owned
             .session_store
@@ -4065,7 +4065,7 @@ mod tests {
             .iter()
             .any(|interaction| interaction
                 .id()
-                .starts_with(&format!("task-blocked-{}-", old_task.task_id))));
+                .starts_with(&format!("work-blocked-{}-", old_task.task_id))));
     }
 
     #[tokio::test]
