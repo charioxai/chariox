@@ -424,6 +424,7 @@ mod room_admission;
 mod room_create;
 mod room_prompt_dispatch;
 mod room_workflow_archive;
+mod room_workflow_turn;
 mod self_settings;
 mod subtree;
 
