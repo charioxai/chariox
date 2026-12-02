@@ -356,6 +356,26 @@ impl KernelRuntimeOwnedState {
             queued_prompts,
         )?;
         self.persist_prompt_session_state(&session, agent_id)?;
+        self.finish_prompt_owner_mirror(
+            &session,
+            agent_id,
+            finished,
+            activity_mutation,
+            sweep_stale_interactions,
+        )
+    }
+
+    /// What follows a durable prompt-state commit of `session` for one agent. `finished`: the
+    /// agent's prompt work just ran out.
+    pub(super) fn finish_prompt_owner_mirror(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        finished: bool,
+        activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
+        sweep_stale_interactions: bool,
+    ) -> Result<(), DaemonError> {
+        let session_id = session.id();
         for prompt in session.active_prompt_for_agent(agent_id).into_iter().chain(
             session
                 .queued_prompts_for_agent(agent_id)
@@ -375,7 +395,7 @@ impl KernelRuntimeOwnedState {
             self.unhide_agent(agent_id)?;
         }
         activity_mutation.record();
-        self.apply_agent_profile_after_turn(&session, agent_id)?;
+        self.apply_agent_profile_after_turn(session, agent_id)?;
         if sweep_stale_interactions {
             self.withdraw_stale_agent_interactions();
         }

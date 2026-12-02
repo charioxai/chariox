@@ -452,41 +452,65 @@ impl KernelRuntimeOwnedState {
         failure: Option<crate::provider::TurnOutcome>,
         receipt: Option<(&str, &crate::agent::RemoteAgentBinding)>,
     ) -> Result<crate::session::PromptCompletion, DaemonError> {
-        let sessions = self.session_store.read();
-        let mut agents = self.agent_store.write();
-        let agent = agents.get_agent(agent_id)?;
-        if agent.session_id() != session_id {
-            return Err(DaemonError::AgentNotInSession {
-                session_id: session_id.to_string(),
-                agent_id: agent_id.to_string(),
-            });
-        }
+        // The ending is durable before anything else happens to the turn: if the write fails
+        // the exact prompt stays active, so its settlement can be retried and runs once.
+        let activity_mutation = self.begin_managed_activity_mutation();
+        let mut sessions = self.session_store.write();
         let session = sessions.get_session(session_id)?;
-        if receipt.is_some_and(|(_, expected)| {
-            agent.remote_execution() != Some(expected)
-                || expected
-                    .active_worker_provider_run_id
-                    .as_deref()
-                    .is_some_and(|run| run != remote_provider_run_id)
-        }) {
-            return Err(DaemonError::LocalTransport {
-                operation: "settle remote prompt receipt",
-                message: "remote binding changed before completion settled".into(),
-            });
-        }
         let completed = self
             .prompt_state_owner
-            .complete_active_prompt_if_matches(
+            .complete_active_prompt_with_commit(
                 &session,
                 agent_id,
                 receipt.map(|(prompt, _)| prompt),
-            )
+                |previous, queued| {
+                    // Lock order: activity -> session -> prompt owner -> agent.
+                    let mut agents = self.agent_store.write();
+                    let agent = agents.get_agent(agent_id)?;
+                    if agent.session_id() != session_id {
+                        return Err(DaemonError::AgentNotInSession {
+                            session_id: session_id.to_string(),
+                            agent_id: agent_id.to_string(),
+                        });
+                    }
+                    if receipt.is_some_and(|(_, expected)| {
+                        agent.remote_execution() != Some(expected)
+                            || expected
+                                .active_worker_provider_run_id
+                                .as_deref()
+                                .is_some_and(|run| run != remote_provider_run_id)
+                    }) {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "settle remote prompt receipt",
+                            message: "remote binding changed before completion settled".into(),
+                        });
+                    }
+                    let mirrored = sessions.mirror_agent_prompt_state(
+                        session_id,
+                        agent_id,
+                        None,
+                        queued.clone(),
+                    )?;
+                    if let Err(error) = self.persist_prompt_session_state(&mirrored, agent_id) {
+                        sessions.mirror_agent_prompt_state(
+                            session_id,
+                            agent_id,
+                            Some(previous.clone()),
+                            queued.clone(),
+                        )?;
+                        return Err(error);
+                    }
+                    agents.set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
+                    Ok(())
+                },
+            )?
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
-        agents.set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
-        drop(agents);
+        let _ = sessions.note_session_activity(session_id, crate::session::unix_epoch_ms())?;
+        // Recording activity samples session state: never under the session write lock.
         drop(sessions);
+        activity_mutation.record();
         let settled_at_ms = crate::session::unix_epoch_ms();
         let archive_enabled = self
             .config_projection
@@ -585,10 +609,16 @@ impl KernelRuntimeOwnedState {
         } else {
             None
         };
+        // The ending (and any successor it started) is already durable.
         let (active_prompt, queued_prompts) =
             self.prompt_state_owner.state_parts(&session, agent_id);
-        self.mirror_prompt_owner_agent_state(session_id, agent_id, active_prompt, queued_prompts)?;
-        let _ = self.session_snapshot(session_id)?;
+        self.finish_prompt_owner_mirror(
+            &self.session_store.get_session(session_id)?,
+            agent_id,
+            active_prompt.is_none() && queued_prompts.is_empty(),
+            self.begin_managed_activity_mutation(),
+            true,
+        )?;
         Ok(crate::session::PromptCompletion {
             completed,
             started_next,

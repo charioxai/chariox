@@ -1772,6 +1772,7 @@ mod receipt_reconciliation {
             crate::transport::relay_peer::LeasedPromptRejection::ExecutableMissing,
             "Install it on that machine.",
             false,
+            false,
         )
         .await;
     }
@@ -1783,6 +1784,7 @@ mod receipt_reconciliation {
             None,
             crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
             "nothing ran. Send it again.",
+            false,
             false,
         )
         .await;
@@ -1798,6 +1800,7 @@ mod receipt_reconciliation {
             crate::transport::relay_peer::LeasedPromptRejection::NotReceived,
             "nothing ran. Send it again.",
             false,
+            false,
         )
         .await;
     }
@@ -1811,6 +1814,23 @@ mod receipt_reconciliation {
             None,
             crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
             "restarted while starting this turn, so it may have partly run.",
+            true,
+            false,
+        )
+        .await;
+    }
+
+    // Review P1 (#1850): home fails once to commit the interrupted turn's ending. The exact
+    // prompt stays held and in reconciliation, so the retry ends it once, its task and the
+    // queued successor finish, and durable state no longer holds the original prompt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_admission_whose_home_commit_fails_once_still_ends_once_and_runs_its_successor(
+    ) {
+        rejected_original_worker_receipt_settles_once(
+            None,
+            crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+            "restarted while starting this turn, so it may have partly run.",
+            true,
             true,
         )
         .await;
@@ -1965,11 +1985,14 @@ mod receipt_reconciliation {
     /// answer; reconciliation retries it and settles on the worker's encrypted rejection.
     /// `successor_runs` says the turn ends like a lost accepted one, so home submits the queued
     /// successor next; otherwise the failed admission holds the queue for the owner.
+    /// `fail_settlement_once` fails home's durable commit of that ending once; the kernel's own
+    /// reconciliation retry (no claim held by the test) must then end it.
     async fn rejected_original_worker_receipt_settles_once(
         relay_error_first: Option<&'static str>,
         rejection: crate::transport::relay_peer::LeasedPromptRejection,
         expected_reason: &str,
         successor_runs: bool,
+        fail_settlement_once: bool,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -1982,12 +2005,14 @@ mod receipt_reconciliation {
             config.room_agent_tools = true;
             owned.config_projection.update(config);
         }
-        let dispatch_claim = RemotePromptAgentClaim::try_acquire(
-            Arc::clone(&fixture.runtime.owned.remote_prompt_recoveries),
-            &fixture.session_id,
-            &fixture.agent_id,
-        )
-        .expect("test should hold the agent's dispatch claim");
+        let dispatch_claim = (!fail_settlement_once).then(|| {
+            RemotePromptAgentClaim::try_acquire(
+                Arc::clone(&fixture.runtime.owned.remote_prompt_recoveries),
+                &fixture.session_id,
+                &fixture.agent_id,
+            )
+            .expect("test should hold the agent's dispatch claim")
+        });
 
         let worker_id = fixture.worker_id.clone();
         let worker_machine_id = fixture.worker_machine_id.clone();
@@ -1999,6 +2024,19 @@ mod receipt_reconciliation {
         let successor_prompt_id = fixture.successor_prompt_id.clone();
         let successor_session_id = fixture.session_id.clone();
         let successor_agent_id = fixture.agent_id.clone();
+        let original_receipt = RelayPeerResponse::LeasedPromptReceiptQueried {
+            receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
+                home_prompt_id: prompt_id.clone(),
+                worker_provider_run_id: String::new(),
+                phase: crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+                    rejection,
+                ),
+                target_home_prompt_id: None,
+                execution_lease_id: Some("lease-receipt-rejected".to_string()),
+            }),
+        };
+        let original_retried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let original_retried_seen = Arc::clone(&original_retried);
         let server = tokio::spawn(async move {
             if let Some(code) = relay_error_first {
                 let request = receive_fake_worker_peer_request(
@@ -2042,16 +2080,7 @@ mod receipt_reconciliation {
                 &worker_id,
                 &worker_private_key,
                 &home_public_key,
-                RelayPeerResponse::LeasedPromptReceiptQueried {
-                    receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
-                        home_prompt_id: prompt_id,
-                        worker_provider_run_id: String::new(),
-                        phase:
-                            crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(rejection),
-                        target_home_prompt_id: None,
-                        execution_lease_id: Some("lease-receipt-rejected".to_string()),
-                    }),
-                },
+                original_receipt.clone(),
             )
             .await;
             if !successor_runs {
@@ -2105,6 +2134,17 @@ mod receipt_reconciliation {
                         seen.push("submit");
                         drop(next);
                         continue;
+                    }
+                    RelayPeerRequest::ReconcileLeasedPromptReceipt { home_prompt_id, .. }
+                        if home_prompt_id == &prompt_id =>
+                    {
+                        assert!(
+                            fail_settlement_once && !seen.contains(&"original retry"),
+                            "home asks again for the original only after its commit failed once"
+                        );
+                        seen.push("original retry");
+                        original_retried_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        original_receipt.clone()
                     }
                     RelayPeerRequest::ReconcileLeasedPromptReceipt { home_prompt_id, .. } => {
                         assert_eq!(
@@ -2184,6 +2224,22 @@ mod receipt_reconciliation {
                 Some(crate::session::DurablePromptDeliveryPhase::Dispatching)
             );
         }
+        // The append that would drop the original prompt from durable state fails, once.
+        let fault = fail_settlement_once.then(|| {
+            let connection =
+                rusqlite::Connection::open(fixture.runtime.owned.durable_state_store.path())
+                    .expect("durable store should open");
+            connection
+                .execute_batch(&format!(
+                    "CREATE TRIGGER fail_interrupted_settlement BEFORE INSERT ON durable_state_events
+                     WHEN NEW.kind = 'session.prompt_state.updated'
+                       AND instr(NEW.payload_json, '\"{}\"') = 0
+                     BEGIN SELECT RAISE(FAIL, 'injected interrupted settlement append failure'); END;",
+                    fixture.dispatch.prompt_id
+                ))
+                .expect("fault trigger should install");
+            connection
+        });
         assert!(fixture
             .runtime
             .recover_remote_prompt_after_kernel_restart(
@@ -2194,13 +2250,36 @@ mod receipt_reconciliation {
             )
             .await
             .expect("definitive worker rejection should reconcile"));
+        if let Some(connection) = fault {
+            connection
+                .execute_batch("DROP TRIGGER fail_interrupted_settlement;")
+                .expect("fault trigger should drop");
+            let session = fixture
+                .runtime
+                .owned
+                .session_store
+                .get_session(&fixture.session_id)
+                .expect("home session should remain available");
+            assert_eq!(
+                fixture
+                    .runtime
+                    .owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &fixture.agent_id)
+                    .map(|prompt| prompt.id().to_string()),
+                Some(fixture.dispatch.prompt_id.clone()),
+                "an ending home failed to commit keeps its exact prompt held for the retry"
+            );
+        }
         if successor_runs {
             // The claim's owner goes on with whatever the settlement left queued for it.
-            fixture
-                .runtime
-                .clone()
-                .run_remote_prompt_dispatch_with_claim(dispatch_claim, None)
-                .await;
+            if let Some(dispatch_claim) = dispatch_claim {
+                fixture
+                    .runtime
+                    .clone()
+                    .run_remote_prompt_dispatch_with_claim(dispatch_claim, None)
+                    .await;
+            }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 let session = fixture
@@ -2343,6 +2422,32 @@ mod receipt_reconciliation {
             settlements.next().is_none(),
             "definitive rejection should settle the exact prompt once"
         );
+        assert_eq!(
+            original_retried.load(std::sync::atomic::Ordering::SeqCst),
+            fail_settlement_once,
+            "the kernel's reconciliation retry, and only it, asks for the original again"
+        );
+        if successor_runs {
+            // A restart restores prompt state from the latest durable event: the ended original
+            // must be gone from it, never restored as Dispatching.
+            let latest = fixture
+                .runtime
+                .owned
+                .durable_state_store
+                .load_events_by_kind("session.prompt_state.updated")
+                .expect("durable prompt state should load")
+                .into_iter()
+                .rfind(|event| event.subject_id.as_deref() == Some(fixture.session_id.as_str()))
+                .expect("the settlement is durable");
+            assert!(
+                !latest
+                    .payload
+                    .to_string()
+                    .contains(&fixture.dispatch.prompt_id),
+                "durable state still holds the ended prompt: {}",
+                latest.payload
+            );
+        }
         let reason = settlement.metadata[crate::history::TURN_OUTCOME_METADATA_KEY]["reason"]
             .as_str()
             .expect("the failed admission should save its turn outcome reason");
