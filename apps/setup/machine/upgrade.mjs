@@ -56,7 +56,10 @@ async function checkPredecessorAttestation(invoke) {
   return previousIdentity
 }
 
-async function acquireAndStopWithFence({ barrier, serviceManager, service, phase = "upgrade", beforeStop = null, onFailure = null }) {
+const DEFAULT_CUTOVER_LEASE_TTL_MS = 300_000
+const MAX_STOP_HANDOFF_SAFETY_MARGIN_MS = 30_000
+
+async function acquireAndStopWithFence({ barrier, serviceManager, service, phase = "upgrade", beforeStop = null, onFailure = null, now = () => performance.now() }) {
   const operationId = `cutover-op-${randomBytes(8).toString("hex")}`
   let handoffToken = null
   let fenced = false
@@ -65,20 +68,44 @@ async function acquireAndStopWithFence({ barrier, serviceManager, service, phase
     // so a lost or timed-out Begin reply must still trigger scoped Abort(operationId).
     fenced = true
     const begun = await barrier.begin({ operationId })
-    const verification = await barrier.verify({ operationId })
     const begunOpId = begun?.state?.operationId ?? null
-    const verifiedOpId = verification?.state?.operationId ?? null
-    handoffToken = typeof verification?.state?.handoffToken === "string" && verification.state.handoffToken
-      ? verification.state.handoffToken
-      : null
-    if (!verification?.ready
-      || verification?.state?.admissionClosed !== true
-      || (begunOpId && begunOpId !== operationId)
-      || (verifiedOpId && verifiedOpId !== operationId)) {
-      const summary = (verification?.blockers ?? []).map(b => b.message ?? b.kind).filter(Boolean).join("; ")
-      fail(`App Tab cutover barrier held ${phase} before stopping the host${summary ? `: ${summary}` : ""}`)
+    if (begunOpId && begunOpId !== operationId) {
+      fail(`App Tab cutover barrier held ${phase} before stopping the host: Begin operation mismatch`)
     }
+    const verifyOnce = async () => {
+      const startedAt = now()
+      const verification = await barrier.verify({ operationId })
+      const verifiedOpId = verification?.state?.operationId ?? null
+      const token = typeof verification?.state?.handoffToken === "string" && verification.state.handoffToken
+        ? verification.state.handoffToken
+        : null
+      if (token) handoffToken = token
+      if (!verification?.ready
+        || verification?.state?.admissionClosed !== true
+        || (verifiedOpId && verifiedOpId !== operationId)) {
+        const summary = (verification?.blockers ?? []).map(b => b.message ?? b.kind).filter(Boolean).join("; ")
+        fail(`App Tab cutover barrier held ${phase} before stopping the host${summary ? `: ${summary}` : ""}`)
+      }
+      const rawRemaining = verification?.state?.leaseRemainingMs
+      const remainingMs = typeof rawRemaining === "number" && Number.isFinite(rawRemaining)
+        ? Math.max(0, rawRemaining)
+        : DEFAULT_CUTOVER_LEASE_TTL_MS
+      const safetyMarginMs = Math.min(MAX_STOP_HANDOFF_SAFETY_MARGIN_MS, Math.floor(remainingMs / 4))
+      const deadline = startedAt + Math.max(0, remainingMs - safetyMarginMs)
+      return { verification, deadline, remainingMs }
+    }
+
+    let check = await verifyOnce()
     if (beforeStop) await beforeStop()
+    // At the shutdown boundary: if time elapsed during beforeStop (e.g. journal write pause)
+    // or during Verify itself past the safe live-fence window, re-verify immediately before
+    // invoking service stop so expired fences or fresh edits NEVER bypass capture.
+    if (now() >= check.deadline) {
+      check = await verifyOnce()
+      if (now() >= check.deadline || check.remainingMs <= 0) {
+        fail(`App Tab cutover barrier fence expired before stopping the host (${phase})`)
+      }
+    }
     await serviceManager(["disable", "--now", service])
     fenced = false
     return { operationId, handoffToken }

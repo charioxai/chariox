@@ -140,6 +140,9 @@ impl KernelRuntimeState {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         let lease_ttl_ms = APP_TAB_CUTOVER_LEASE_TTL.as_millis() as u64;
+        // Anchor lease renewal BEFORE fan-out so controller fan-out latency is subtracted
+        // from rather than added to the remaining live-fence window.
+        let op_started = Instant::now();
         let (request, operation_id) = match action {
             AppTabCutoverBarrierAction::Begin => {
                 if let Some(active) = self.active_app_tab_cutover_lease() {
@@ -473,6 +476,7 @@ impl KernelRuntimeState {
 
         let admission_closed = self.is_app_tab_cutover_active();
         let mut handoff_token: Option<String> = None;
+        let mut lease_remaining_ms: Option<u64> = None;
         if action == AppTabCutoverBarrierAction::Verify {
             let active_lease = self.active_app_tab_cutover_lease();
             let still_same_operation = operation_id.as_deref().is_some_and(|op| {
@@ -481,7 +485,23 @@ impl KernelRuntimeState {
             let any_host_unfenced = hosts
                 .iter()
                 .any(|h| h["result"].get("admissionClosed") == Some(&Value::Bool(false)));
-            if !admission_closed || !still_same_operation || any_host_unfenced {
+            let min_host_remaining_ms = hosts
+                .iter()
+                .filter_map(|h| h["result"].get("leaseRemainingMs").and_then(Value::as_u64))
+                .min();
+            let clamped_expires_at = {
+                let kernel_deadline = op_started + APP_TAB_CUTOVER_LEASE_TTL;
+                match min_host_remaining_ms {
+                    Some(ms) => kernel_deadline.min(op_started + Duration::from_millis(ms)),
+                    None => kernel_deadline,
+                }
+            };
+            let remaining = clamped_expires_at.saturating_duration_since(Instant::now());
+            if !admission_closed
+                || !still_same_operation
+                || any_host_unfenced
+                || remaining.is_zero()
+            {
                 blockers.push(json!({
                     "kind": "cutover_lease_lost",
                     "message": "Cutover barrier lost its active lease or fence before verification completed",
@@ -492,9 +512,11 @@ impl KernelRuntimeState {
                         format!("cutover-handoff-{:016x}", rand::random::<u64>())
                     });
                     lease.verified_handoff_token = Some(token.clone());
-                    lease.expires_at = Instant::now() + APP_TAB_CUTOVER_LEASE_TTL;
+                    // Never extend the kernel lease past the pre-fan-out or controller-clamped deadline.
+                    lease.expires_at = clamped_expires_at;
                     self.set_app_tab_cutover_lease(Some(lease));
                     handoff_token = Some(token);
+                    lease_remaining_ms = Some(remaining.as_millis() as u64);
                 }
             }
         }
@@ -515,6 +537,9 @@ impl KernelRuntimeState {
         state_obj.insert("operationId".into(), json!(operation_id));
         if let Some(token) = handoff_token {
             state_obj.insert("handoffToken".into(), json!(token));
+        }
+        if let Some(remaining_ms) = lease_remaining_ms {
+            state_obj.insert("leaseRemainingMs".into(), json!(remaining_ms));
         }
         state_obj.insert("admissionClosed".into(), json!(admission_closed));
         state_obj.insert("hosts".into(), json!(hosts));

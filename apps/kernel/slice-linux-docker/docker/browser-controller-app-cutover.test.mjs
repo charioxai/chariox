@@ -1338,3 +1338,119 @@ test("shipped Univer save path binds receipts to exact committed bytes and disti
   assert.equal(finalVerify.ready, true);
   assert.ok(finalVerify.saveReceipts.some((r) => r.saveReceiptId === saveOldResp.cutoverSaveReceipt.saveReceiptId));
 });
+
+test("outgoing recovery copies reload after controller restart, failed resolution read unwinds admission without Abort, and write_file staging excludes exports and bounds per-tab memory", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-r6-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recoveryDir = join(dir, "recovery");
+
+  // 1. Replacement writes outgoing-*.json, then controller restarts (empty in-memory outgoingCopies)
+  //    and replacement Univer tab consumed its LocalStorage draft (live tab clean): fresh Begin MUST
+  //    reload the unresolved outgoing-*.json from recoveryDir and hold cutover until resolved!
+  const { browser: b1, connection: c1, pageState: ps1 } = fakeCutoverBrowser();
+  const tabs1 = new AppTabs(b1, { cutover: { recoveryDir } });
+  const opened1 = await tabs1.open({
+    origin_label: "univer-restart",
+    installation_id: "univer",
+    assets: [asset("index.html", "<p>v1</p>")],
+  });
+  const sess1 = [...tabs1.apps.keys()][0];
+  await c1.emit({ method: "Page.frameNavigated", sessionId: sess1, params: { frame: { loaderId: "doc-1" } } });
+  const wb = { id: "wb", name: "Workbook", sheetOrder: ["s1"], sheets: { s1: { id: "s1", name: "S1", cellData: { 0: { 0: { v: "LOST_AFTER_RESTART" } } } } } };
+  ps1.set(sess1, {
+    fenced: false,
+    draft: {
+      dirty: true,
+      entityId: "univer-restart",
+      payload: { localStorage: { "chariox.univer.draft.v1": JSON.stringify({ base: 5, workbook: wb }) }, formDrafts: {} },
+    },
+  });
+  await tabs1.reload({ target_id: opened1.target_id, assets: [asset("index.html", "<p>v2</p>")] });
+  const originalCopy = [...tabs1.cutover.outgoingCopies.values()][0];
+  assert.ok(originalCopy?.copyPath);
+
+  // Simulate controller restart: brand-new AppTabs pointing at the same recoveryDir with ZERO open dirty tabs.
+  const { browser: b2 } = fakeCutoverBrowser();
+  const tabs2 = new AppTabs(b2, { cutover: { recoveryDir } });
+  assert.equal(tabs2.cutover.outgoingCopies.size, 0);
+  const afterRestartBegin = await tabs2.beginCutover({ operationId: "op-after-restart" });
+  assert.equal(afterRestartBegin.status, "holding", "fresh Begin after controller restart must reload unresolved outgoing recovery file");
+  assert.equal(afterRestartBegin.outgoingCopies.length, 1);
+  assert.equal(afterRestartBegin.outgoingCopies[0].id, originalCopy.id);
+  assert.equal(afterRestartBegin.outgoingCopies[0].sha256, originalCopy.sha256);
+  assert.equal(afterRestartBegin.outgoingCopies[0].baseRevision, "5");
+  assert.ok(afterRestartBegin.blockers.some((b) => b.kind === "outgoing_draft" && b.itemId === originalCopy.id));
+
+  // Resolving via export persists into verified-resolutions.json, so a subsequent restart reports ready!
+  await tabs2.resolveCutoverItem({
+    itemId: originalCopy.id,
+    kind: "exported",
+    exportPath: originalCopy.copyPath,
+    sha256: originalCopy.sha256,
+  });
+  assert.equal(tabs2.verifyCutover({ operationId: "op-after-restart" }).ready, true);
+  const { browser: b3 } = fakeCutoverBrowser();
+  const tabs3 = new AppTabs(b3, { cutover: { recoveryDir } });
+  const afterResolvedRestart = await tabs3.beginCutover({ operationId: "op-after-resolved" });
+  assert.equal(afterResolvedRestart.status, "ready", "resolved outgoing recovery file must stay resolved across restart");
+  assert.equal(afterResolvedRestart.outgoingCopies.length, 0);
+
+  // 2. Failed resolution-file read in Begin with NO Abort must immediately unwind admissionClosed and active lease.
+  const badRecoveryDir = join(dir, "bad-recovery");
+  await mkdir(badRecoveryDir, { recursive: true });
+  await writeFile(join(badRecoveryDir, "verified-resolutions.json"), "{corrupt-json", "utf8");
+  const { browser: bBad } = fakeCutoverBrowser();
+  const tabsBad = new AppTabs(bBad, { cutover: { recoveryDir: badRecoveryDir } });
+  await assert.rejects(tabsBad.beginCutover({ operationId: "op-corrupt-res", leaseTtlMs: 5_000 }));
+  assert.equal(tabsBad.cutover.admissionClosed, false, "failed resolution-file read must unwind admissionClosed without Abort");
+  assert.equal(tabsBad.cutover.active, null);
+  const reopened = await tabsBad.open({ origin_label: "post-err", installation_id: "post-err", assets: [asset("index.html", "ok")] });
+  assert.ok(reopened.target_id, "new App Tab admission must remain usable after failed Begin without Abort");
+
+  // 3. write_file staging excludes export-only writes (offer: true and .csv) and bounds total staged bytes across filenames.
+  const { browser: bMem, connection: cMem } = fakeCutoverBrowser();
+  const tabsMem = new AppTabs(bMem, { cutover: { recoveryDir } });
+  const memOpen = await tabsMem.open({ origin_label: "mem-cap", installation_id: "univer", assets: [asset("index.html", "<p>m</p>")] });
+  const memSession = [...tabsMem.apps.keys()][0];
+  await cMem.emit({ method: "Page.frameNavigated", sessionId: memSession, params: { frame: { loaderId: "doc-mem" } } });
+  const memApp = tabsMem.apps.get(memSession);
+
+  // Export-only writes (offer: true and .csv) must NOT enter stagedFileWrites.
+  for (const [id, params] of [
+    ["exp-offer", { name: "export.univer.json", text: "x".repeat(4096), offset: 0, final: true, offer: true }],
+    ["exp-csv", { name: "sheet.csv", text: "a,b\n1,2\n", offset: 0, final: true, offer: false }],
+  ]) {
+    await cMem.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: memSession,
+      params: { name: "__charioxAppCall", payload: JSON.stringify({ id, method: "write_file", params }) },
+    });
+    await tabsMem.takeCalls();
+    await tabsMem.respond({ target_id: memOpen.target_id, call_id: id, result: { written: params.text.length } });
+  }
+  assert.equal(memApp.stagedFileWrites?.size ?? 0, 0, "export-only writes must not retain staged buffers");
+
+  // Multiple distinct 400 KiB .univer.json writes must stay bounded at <= 4 entries and <= 2 MiB total.
+  const payload400k = "a".repeat(400 * 1024);
+  for (let i = 0; i < 6; i++) {
+    const id = `big-${i}`;
+    await cMem.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: memSession,
+      params: {
+        name: "__charioxAppCall",
+        payload: JSON.stringify({
+          id,
+          method: "write_file",
+          params: { name: `wb-${i}.univer.json`, text: payload400k, offset: 0, final: true, offer: false },
+        }),
+      },
+    });
+    await tabsMem.takeCalls();
+    await tabsMem.respond({ target_id: memOpen.target_id, call_id: id, result: { written: payload400k.length } });
+  }
+  assert.ok((memApp.stagedFileWrites?.size ?? 0) <= 4, "stagedFileWrites must cap entries per tab");
+  let totalStaged = 0;
+  for (const entry of memApp.stagedFileWrites.values()) totalStaged += entry.totalBytes;
+  assert.ok(totalStaged <= 2 * 1024 * 1024, `total staged bytes per tab must stay <= 2 MiB (got ${totalStaged})`);
+});

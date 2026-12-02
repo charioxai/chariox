@@ -64,6 +64,33 @@ export const APP_PERMISSIONS_POLICY = [
 const ALLOWED_SAVE_METHODS = new Set([
   "save", "save_draft", "save_document", "save_scene", "save_workbook",
 ]);
+const MAX_STAGED_FILE_WRITES_PER_TAB = 4;
+const MAX_STAGED_FILE_BYTES_PER_TAB = 2 * 1024 * 1024;
+
+function isTrackableSaveStagingWrite(params) {
+  if (!params || typeof params !== "object") return false;
+  if (params.offer === true) return false;
+  const name = typeof params.name === "string" ? params.name.trim() : "";
+  if (!name || name.toLowerCase().endsWith(".csv")) return false;
+  return true;
+}
+
+function stagedFileTotalBytes(stagedMap) {
+  let total = 0;
+  for (const entry of stagedMap.values()) total += entry.totalBytes ?? 0;
+  return total;
+}
+
+function evictStagedWritesToFit(stagedMap, neededBytes, excludeKey) {
+  for (const [key, entry] of [...stagedMap.entries()]) {
+    if (key === excludeKey) continue;
+    if (stagedFileTotalBytes(stagedMap) + neededBytes <= MAX_STAGED_FILE_BYTES_PER_TAB
+      && stagedMap.size < MAX_STAGED_FILE_WRITES_PER_TAB) {
+      break;
+    }
+    if (entry.final) stagedMap.delete(key);
+  }
+}
 
 // Installed before any App script runs. The binding carries only JSON strings;
 // the kernel binds every call to this tab's installation, never to page data.
@@ -918,7 +945,8 @@ export class AppTabs {
     // Calls the kernel may answer for this document; a new one clears them.
     app.lastActivity = this.now();
     app.pending.add(call.id);
-    if (call.method === "write_file" || ALLOWED_SAVE_METHODS.has(call.method)) {
+    if ((call.method === "write_file" && isTrackableSaveStagingWrite(call.params))
+      || ALLOWED_SAVE_METHODS.has(call.method)) {
       app.pendingSaveCalls ??= new Map();
       app.pendingSaveCalls.set(call.id, { method: call.method, params: call.params ?? {}, documentId });
     }
@@ -1106,11 +1134,24 @@ export class AppTabs {
           const chunk = Buffer.from(text, "utf8");
           let entry = offset === 0 ? null : app.stagedFileWrites.get(stageKey);
           if (offset === 0) {
-            entry = { chunks: [chunk], totalBytes: chunk.byteLength, final: false, completedBytes: null };
-            app.stagedFileWrites.set(stageKey, entry);
-          } else if (entry && !entry.final && entry.totalBytes === offset && entry.totalBytes + chunk.byteLength <= 2 * 1024 * 1024) {
-            entry.chunks.push(chunk);
-            entry.totalBytes += chunk.byteLength;
+            app.stagedFileWrites.delete(stageKey);
+            evictStagedWritesToFit(app.stagedFileWrites, chunk.byteLength, stageKey);
+            if (chunk.byteLength <= MAX_STAGED_FILE_BYTES_PER_TAB
+              && stagedFileTotalBytes(app.stagedFileWrites) + chunk.byteLength <= MAX_STAGED_FILE_BYTES_PER_TAB
+              && app.stagedFileWrites.size < MAX_STAGED_FILE_WRITES_PER_TAB) {
+              entry = { chunks: [chunk], totalBytes: chunk.byteLength, final: false, completedBytes: null };
+              app.stagedFileWrites.set(stageKey, entry);
+            }
+          } else if (entry && !entry.final && entry.totalBytes === offset) {
+            evictStagedWritesToFit(app.stagedFileWrites, chunk.byteLength, stageKey);
+            if (entry.totalBytes + chunk.byteLength <= MAX_STAGED_FILE_BYTES_PER_TAB
+              && stagedFileTotalBytes(app.stagedFileWrites) + chunk.byteLength <= MAX_STAGED_FILE_BYTES_PER_TAB) {
+              entry.chunks.push(chunk);
+              entry.totalBytes += chunk.byteLength;
+            } else {
+              app.stagedFileWrites.delete(stageKey);
+              entry = null;
+            }
           } else {
             app.stagedFileWrites.delete(stageKey);
             entry = null;

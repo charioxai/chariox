@@ -30,31 +30,43 @@ export function installAppDrafts() {
         && field.value === defaultValue(field)) field.value = value;
     }
   };
-  const snapshotDetailed = () => {
+  const captureDelta = () => {
     const mounted = allEligibleFields();
     if (mounted.length > MAX_FIELDS) {
-      return { overflow: true, reason: 'field_count_limit_exceeded', fields: null };
+      return { overflow: true, reason: 'field_count_limit_exceeded', set: null, clear: null };
     }
-    // Preserve unreconciled stored fields whose DOM nodes are currently unmounted
-    // (for example, a loading or conditional UI state) instead of wiping them to {}.
-    const next = { ...saved };
+    const set = {}, clear = [];
     for (const field of mounted) {
       const id = identity(field);
       // Emptied fields are kept: an empty value differs from a nonempty default.
       if (typeof field.value === 'string' && field.value !== defaultValue(field)) {
         if (field.value.length > 16384) {
-          return { overflow: true, reason: 'field_limit_exceeded', fields: null };
+          return { overflow: true, reason: 'field_limit_exceeded', set: null, clear: null };
         }
-        next[id] = field.value;
+        set[id] = field.value;
       } else if (restored.has(field) || edited.has(field)) {
-        delete next[id];
+        clear.push(id);
       }
+    }
+    return { overflow: false, reason: null, set, clear };
+  };
+  const applyDeltas = (base, deltas) => {
+    // Preserve unreconciled stored fields whose DOM nodes are currently unmounted
+    // (for example, a loading or conditional UI state) instead of wiping them to {}.
+    const next = { ...base };
+    for (const delta of deltas) {
+      if (delta.overflow) {
+        return { overflow: true, reason: delta.reason, fields: null };
+      }
+      for (const id of delta.clear) delete next[id];
+      for (const [id, value] of Object.entries(delta.set)) next[id] = value;
     }
     if (JSON.stringify(next).length > 65536) {
       return { overflow: true, reason: 'aggregate_limit_exceeded', fields: null };
     }
     return { overflow: false, reason: null, fields: next };
   };
+  const snapshotDetailed = () => applyDeltas(saved, [captureDelta()]);
   const snapshot = () => {
     const result = snapshotDetailed();
     return result.overflow ? {} : result.fields;
@@ -88,6 +100,7 @@ export function installAppDrafts() {
   });
   let pending = read().catch(() => {});
   let latest = null, queued = 0, unsaved = false, notice;
+  let pendingDeltas = [];
   const setUnsaved = value => {
     unsaved = value;
     if (value && !notice && document.body) {
@@ -105,22 +118,30 @@ export function installAppDrafts() {
       try {
         // A retained draft that could not be read is never replaced: read it again first.
         if (!loaded) await read();
-        const detail = draft.detail ?? snapshotDetailed();
-        draft.detail = detail;
-        if (detail.overflow) {
+        if (draft.delta.overflow) {
           // Never overwrite the last durable form draft with an empty tombstone on overflow.
           if (latest === draft) setUnsaved(true);
           return;
         }
+        const batchCount = pendingDeltas.length;
+        const batch = batchCount > 0 ? pendingDeltas.slice(0, batchCount) : [draft.delta];
+        const detail = applyDeltas(saved, batch);
+        if (detail.overflow) {
+          if (latest === draft) setUnsaved(true);
+          return;
+        }
+        await commit(detail.fields);
         saved = detail.fields;
-        await commit(saved);
+        if (batchCount > 0) pendingDeltas.splice(0, batchCount);
         if (latest === draft) { latest = null; setUnsaved(false); }
       } catch { setUnsaved(true); }
       finally { --queued; }
     });
   };
   const save = () => {
-    latest = { detail: loaded ? snapshotDetailed() : null };
+    const delta = captureDelta();
+    if (!delta.overflow) pendingDeltas.push(delta);
+    latest = { delta };
     enqueue(latest);
   };
   // Keep strict durability before normal publication. After a storage failure,
@@ -133,15 +154,17 @@ export function installAppDrafts() {
     else await pending;
     restore(); return true;
   } });
-  // Strict cutover capture: serializes with the existing form-write queue, refuses
-  // overflow instead of writing an empty tombstone over prior stored drafts, and
-  // propagates any IndexedDB failure so navigation/reload holds closed instead of dropping edits.
+  // Strict cutover capture: serializes with the existing form-write queue, merges
+  // any unmounted event-time deltas in order, refuses overflow instead of writing
+  // an empty tombstone over prior stored drafts, and propagates any IndexedDB failure
+  // so navigation/reload holds closed instead of dropping edits.
   Object.defineProperty(globalThis, '__charioxAppDraftCaptureStrict', { value: async () => {
     await ready;
     const run = pending.catch(() => {}).then(async () => {
       if (!loaded) await read();
       else restore();
-      const result = snapshotDetailed();
+      const batch = [...pendingDeltas, captureDelta()];
+      const result = applyDeltas(saved, batch);
       if (result.overflow) {
         throw Object.assign(
           new Error(`Form draft exceeds cutover capture limits (${result.reason}); prior stored draft preserved`),
@@ -150,6 +173,7 @@ export function installAppDrafts() {
       }
       await commit(result.fields);
       saved = result.fields;
+      pendingDeltas = [];
       latest = null;
       setUnsaved(false);
       return { key, fields: result.fields, dirty: Object.keys(result.fields).length > 0 };

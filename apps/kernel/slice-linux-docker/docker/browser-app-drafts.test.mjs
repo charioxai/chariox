@@ -252,3 +252,75 @@ test('strict cutover capture preserves stored fields when a form is temporarily 
     'prior stored draft must remain intact after field-count overflow refusal',
   );
 });
+
+test('queued input events with a conditional field unmount between them and an outstanding transaction preserve both edits', async () => {
+  const store = storage();
+  const form = { id: 'todo', getAttribute: () => null };
+  const makeField = (id) => ({
+    form,
+    tagName: 'INPUT',
+    type: 'text',
+    id,
+    name: id,
+    value: '',
+    defaultValue: '',
+    disabled: false,
+    readOnly: false,
+    closest: () => null,
+    getAttribute: () => null,
+  });
+  const seed = makeField('seed');
+  const conditional = makeField('conditional');
+  const sibling = makeField('sibling');
+  let mounted = [seed, conditional, sibling];
+  const listeners = new Map();
+  const body = { append() {} };
+  const context = {
+    location: { pathname: '/' },
+    document: {
+      readyState: 'complete',
+      body,
+      querySelectorAll: () => mounted,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      createElement() { return { setAttribute() {}, style: {}, remove() {} }; },
+    },
+    MutationObserver: class { observe() {} },
+    indexedDB: store.indexedDB,
+    queueMicrotask,
+  };
+  vm.runInNewContext(`(${installAppDrafts.toString()})()`, context);
+  await turn();
+
+  // 1. Start an earlier IndexedDB write and keep its transaction outstanding.
+  seed.value = 'initial-seed';
+  listeners.get('input')({ target: seed });
+  await turn();
+  assert.equal(store.commits.length, 1, 'earlier transaction must be outstanding');
+
+  // 2. While the earlier write is pending, edit conditional field, unmount it, then edit sibling field.
+  conditional.value = 'conditional-edit';
+  listeners.get('input')({ target: conditional });
+  mounted = [seed, sibling]; // unmount conditional field!
+  sibling.value = 'sibling-edit';
+  listeners.get('input')({ target: sibling });
+
+  // 3. Drain all queued writes in order, then run strict cutover capture.
+  const flush = context.__charioxAppDraftFlushed();
+  for (let i = 0; i < 10; i++) {
+    await turn();
+    while (store.commits.length) store.commits.shift()();
+  }
+  await flush;
+
+  const strictPromise = context.__charioxAppDraftCaptureStrict();
+  await turn();
+  while (store.commits.length) store.commits.shift()();
+  const strict = await strictPromise;
+
+  assert.equal(strict.dirty, true);
+  assert.equal(strict.fields['["todo","INPUT","seed"]'], 'initial-seed');
+  assert.equal(strict.fields['["todo","INPUT","conditional"]'], 'conditional-edit', 'unmounted conditional edit must survive subsequent queued sibling write');
+  assert.equal(strict.fields['["todo","INPUT","sibling"]'], 'sibling-edit');
+  assert.equal(store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","conditional"]'], 'conditional-edit');
+  assert.equal(store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","sibling"]'], 'sibling-edit');
+});

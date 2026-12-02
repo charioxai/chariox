@@ -907,6 +907,61 @@ export class AppCutoverBarrier {
     }
   }
 
+  async loadPersistedOutgoingCopies(recoveryDir = this.recoveryDir) {
+    if (!recoveryDir || typeof recoveryDir !== "string" || !isAbsolute(recoveryDir)) return [];
+    let entries;
+    try {
+      entries = await readdir(recoveryDir, { withFileTypes: true });
+    } catch (error) {
+      if (error?.code === "ENOENT") return [];
+      throw new Error(`cutover recovery directory unreadable (${recoveryDir}): ${error?.message ?? error}`);
+    }
+    const recovered = [];
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isFile() || !entry.name.startsWith("outgoing-") || !entry.name.endsWith(".json")) continue;
+      const copyPath = join(recoveryDir, entry.name);
+      const raw = await readFile(copyPath, "utf8");
+      const envelope = JSON.parse(raw);
+      if (envelope?.schema !== "chariox.app-cutover-recovery.v1"
+        || typeof envelope?.kind !== "string" || !envelope.kind.startsWith("outgoing-")
+        || typeof envelope.id !== "string" || !envelope.id
+        || typeof envelope.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(envelope.sha256)
+        || typeof envelope.payloadBase64 !== "string") {
+        throw new Error(`corrupt outgoing recovery file: ${copyPath}`);
+      }
+      const payloadBytes = Buffer.from(envelope.payloadBase64, "base64");
+      if (sha256Hex(payloadBytes) !== envelope.sha256.toLowerCase()) {
+        throw new Error(`outgoing recovery file digest mismatch: ${copyPath}`);
+      }
+      if (this.persistedResolutions.has(this.resolutionKey(envelope.id, envelope.sha256))) {
+        continue;
+      }
+      let parsedPayload = null;
+      try {
+        parsedPayload = JSON.parse(payloadBytes.toString("utf8"));
+      } catch {
+        parsedPayload = payloadBytes.toString("utf8");
+      }
+      recovered.push({
+        id: envelope.id,
+        kind: envelope.kind,
+        reason: envelope.reason ?? "recovered-outgoing",
+        targetId: envelope.targetId ?? null,
+        origin: envelope.origin ?? "",
+        installation: envelope.installation ?? "",
+        entityId: envelope.entityId ?? "default",
+        baseRevision: envelope.baseRevision ?? extractRevisionFromPayload(parsedPayload),
+        storageKey: envelope.storageKey ?? null,
+        sha256: envelope.sha256.toLowerCase(),
+        semanticDigests: extractSemanticDigestsFromDraftPayload(parsedPayload),
+        bytes: payloadBytes.byteLength,
+        copyPath,
+        dirty: true,
+      });
+    }
+    return recovered;
+  }
+
   async savePersistedResolutions(recoveryDir = this.recoveryDir) {
     const storePath = this.resolutionStorePath(recoveryDir);
     if (!storePath) return;
@@ -1181,21 +1236,7 @@ export class AppCutoverBarrier {
     }
     const rawTtl = Number(leaseTtlMs ?? lease_ttl_ms ?? this.leaseTtlMs);
     const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.min(rawTtl, DEFAULT_LEASE_TTL_MS) : this.leaseTtlMs;
-
-    this.boundTabs = tabs ?? this.boundTabs;
-    this.admissionClosed = true;
-    await Promise.allSettled([...this.inflightOpens]);
-
-    if (opId && this.abortedOperations.has(opId)) {
-      this.admissionClosed = false;
-      throw new BrowserControllerError(
-        "app_cutover_aborted",
-        `Cutover Begin aborted while settling in-flight opens (${opId})`,
-      );
-    }
-
     const cutoverId = `cutover-${randomUUID()}`;
-    await this.loadPersistedResolutions(recoveryDir);
     const state = {
       id: cutoverId,
       operationId: opId,
@@ -1209,8 +1250,49 @@ export class AppCutoverBarrier {
       unreadableProfileError: null,
       resolutions: new Map(), // itemId -> Resolution
     };
+
+    // Arm the controller lease BEFORE closing admission so any error or stall during
+    // in-flight settlement, resolution reload, or capture cannot wedge admission closed.
+    this.boundTabs = tabs ?? this.boundTabs;
     this.active = state;
+    this.admissionClosed = true;
     this.armLeaseTimer(tabs, state);
+
+    const unwindOwnedFence = async (reason) => {
+      for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
+        if (!this.outgoingFences.has(app.targetId)) {
+          await this.setPageFence(tabs, sessionId, false, reason).catch(() => {});
+        }
+      }
+      if (this.active?.id === cutoverId) {
+        this.clearLeaseTimer();
+        this.admissionClosed = false;
+        this.active = null;
+      }
+    };
+
+    try {
+      await Promise.allSettled([...this.inflightOpens]);
+
+      if ((opId && this.abortedOperations.has(opId)) || this.active?.id !== cutoverId) {
+        await unwindOwnedFence("abort");
+        throw new BrowserControllerError(
+          "app_cutover_aborted",
+          `Cutover Begin aborted while settling in-flight opens (${opId ?? cutoverId})`,
+        );
+      }
+
+      await this.loadPersistedResolutions(recoveryDir);
+      // Rebuild unresolved outgoing recovery copies written before a controller restart.
+      try {
+        const persistedOutgoing = await this.loadPersistedOutgoingCopies(recoveryDir);
+        for (const item of persistedOutgoing) {
+          if (!state.outgoingCopies.has(item.id)) state.outgoingCopies.set(item.id, item);
+          if (!this.outgoingCopies.has(item.id)) this.outgoingCopies.set(item.id, item);
+        }
+      } catch (error) {
+        state.unreadableProfileError = String(error?.message ?? error);
+      }
 
     for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
       state.pinnedTargets.add(app.targetId);
@@ -1302,16 +1384,7 @@ export class AppCutoverBarrier {
     // If Abort arrived while capturing live Tabs or reading profile stores,
     // unwind immediately instead of leaving pages or admission fenced.
     if ((opId && this.abortedOperations.has(opId)) || this.active?.id !== cutoverId) {
-      for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
-        if (!this.outgoingFences.has(app.targetId)) {
-          await this.setPageFence(tabs, sessionId, false, "abort").catch(() => {});
-        }
-      }
-      if (this.active?.id === cutoverId) {
-        this.clearLeaseTimer();
-        this.admissionClosed = false;
-        this.active = null;
-      }
+      await unwindOwnedFence("abort");
       throw new BrowserControllerError(
         "app_cutover_aborted",
         `Cutover Begin was aborted before completion (${opId ?? cutoverId})`,
@@ -1323,6 +1396,7 @@ export class AppCutoverBarrier {
       cutoverId,
       operationId: opId,
       leaseExpiresAt: state.leaseExpiresAt,
+      leaseRemainingMs: verification.leaseRemainingMs ?? 0,
       status: verification.ready ? "ready" : "holding",
       admissionClosed: this.admissionClosed,
       pinnedTargets: [...state.pinnedTargets],
@@ -1331,7 +1405,12 @@ export class AppCutoverBarrier {
       profileDrafts: [...state.profileDrafts.values()],
       unreadableProfileError: state.unreadableProfileError,
       blockers: verification.blockers,
+      saveReceipts: verification.saveReceipts ?? [],
     };
+    } catch (error) {
+      await unwindOwnedFence("begin_error");
+      throw error;
+    }
   }
 
   /**
@@ -1656,6 +1735,7 @@ export class AppCutoverBarrier {
       ready: blockers.length === 0,
       cutoverId: this.active.id,
       admissionClosed: this.admissionClosed,
+      leaseRemainingMs: Math.max(0, this.active.leaseExpiresAt - Date.now()),
       blockers,
       saveReceipts: this.listVerifiedSaveReceipts(),
     };

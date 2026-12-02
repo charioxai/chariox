@@ -761,13 +761,13 @@ test("L17 upgrade aborts cutover barrier on lost Begin reply and on pre-stop jou
           return { connected: true, appTabCutoverBarrier: true, kernelId: "k3", machineId: "m3", userId: "u3", publicKeyThumbprint: "t3" }
         }
         if (args[0] === "--owner-managed-cutover-begin") {
-          return { ready: false, blockers: [{ kind: "dirty_tab", message: "new dirty edit after lease expiry" }], state: { admissionClosed: true, operationId: "op-rec-1" } }
+          return { ready: false, blockers: [{ kind: "dirty_tab", message: "new dirty edit after lease expiry" }], state: { admissionClosed: true, operationId: args[1] ?? "op-rec-1" } }
         }
         if (args[0] === "--owner-managed-cutover-verify") {
-          return { ready: false, blockers: [{ kind: "dirty_tab", message: "new dirty edit after lease expiry" }], state: { admissionClosed: true, operationId: "op-rec-1" } }
+          return { ready: false, blockers: [{ kind: "dirty_tab", message: "new dirty edit after lease expiry" }], state: { admissionClosed: true, operationId: args[1] ?? "op-rec-1" } }
         }
         if (args[0] === "--owner-managed-cutover-abort") {
-          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-rec-1" } }
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: args[1] ?? "op-rec-1" } }
         }
         throw new Error(`unexpected command: ${args.join(" ")}`)
       },
@@ -800,13 +800,13 @@ test("L17 upgrade aborts cutover barrier on lost Begin reply and on pre-stop jou
           return { connected: true, appTabCutoverBarrier: true, kernelId: "k3", machineId: "m3", userId: "u3", publicKeyThumbprint: "t3" }
         }
         if (args[0] === "--owner-managed-cutover-begin") {
-          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: "op-rec-2" } }
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: args[1] ?? "op-rec-2" } }
         }
         if (args[0] === "--owner-managed-cutover-verify") {
-          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-rec-2" } }
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: args[1] ?? "op-rec-2" } }
         }
         if (args[0] === "--owner-managed-cutover-abort") {
-          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: "op-rec-2" } }
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: args[1] ?? "op-rec-2" } }
         }
         throw new Error(`unexpected command: ${args.join(" ")}`)
       },
@@ -981,4 +981,55 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
   assert.ok(abortCall3, "Abort must run when stop fails after Verify")
   assert.equal(abortCall3[1], beginCall3[1], "Abort must carry Begin's operationId")
   assert.equal(abortCall3[2], `handoff-${beginCall3[1]}`, "Post-Verify Abort must carry Verify's handoffToken")
+
+  // 4. Pause past lease expiry after Verify (with a fresh edit arriving before stop):
+  //    Setup must re-verify at the shutdown boundary, see the expired fence / fresh edit,
+  //    refuse to invoke service stop, and clean up upgrade.json + abort cleanly.
+  const h4 = await harness(t); await installLocal(h4.options)
+  const nextDir4 = join(h4.dir, "cand-4"); await mkdir(nextDir4)
+  const next4 = await setupFixture(nextDir4, { version: "0.6.3", keys: h4.f.keys }); await h4.serve(next4)
+  const stops4 = []
+  let verifyCount4 = 0
+  await assert.rejects(
+    installLocal({
+      ...h4.options,
+      version: next4.version,
+      action: "upgrade",
+      serviceManager: async args => {
+        if (args[0] === "disable") stops4.push(args)
+        return h4.options.serviceManager(args)
+      },
+      kernelCommand: async args => {
+        const op = args[1]
+        if (args[0] === "--owner-managed-ready") {
+          return { connected: true, appTabCutoverBarrier: true, kernelId: "k", machineId: "m", userId: "u", publicKeyThumbprint: "p" }
+        }
+        if (args[0] === "--owner-managed-cutover-begin") {
+          return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op } }
+        }
+        if (args[0] === "--owner-managed-cutover-verify") {
+          verifyCount4 += 1
+          if (verifyCount4 === 1) {
+            // Simulate a pause past leaseRemainingMs before stop (short 15ms lease + 30ms stall).
+            await new Promise(r => setTimeout(r, 30))
+            return { ready: true, blockers: [], state: { admissionClosed: true, operationId: op, handoffToken: `handoff-${op}`, leaseRemainingMs: 15 } }
+          }
+          // Boundary re-verification observes expired lease + fresh dirty edit!
+          return {
+            ready: false,
+            blockers: [{ kind: "dirty_tab", message: "fresh edit after lease expiry before stop" }],
+            state: { admissionClosed: false, operationId: op },
+          }
+        }
+        if (args[0] === "--owner-managed-cutover-abort") {
+          return { ready: true, blockers: [], state: { admissionClosed: false, operationId: op } }
+        }
+        throw new Error(`unexpected command: ${args.join(" ")}`)
+      },
+    }),
+    /fresh edit after lease expiry before stop/,
+  )
+  assert.equal(verifyCount4, 2, "Setup must re-verify at the shutdown boundary when lease window elapsed")
+  assert.equal(stops4.length, 0, "Setup must NEVER call service stop after lease expiry + fresh edit")
+  await assert.rejects(lstat(join(h4.root, "upgrade.json")), { code: "ENOENT" })
 })
