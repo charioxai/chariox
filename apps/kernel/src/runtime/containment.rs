@@ -268,12 +268,20 @@ mod macos {
             let mut pids = vec![0 as libc::c_int; capacity];
             let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice()))
                 .map_err(io::Error::other)?;
+            // libproc answers 0 both for no process and for a failed call;
+            // only errno tells a failure from an empty group.
+            // SAFETY: errno is this thread's own.
+            unsafe { *libc::__error() = 0 };
             // SAFETY: the kernel writes at most `bytes` into `pids`.
             let filled =
                 unsafe { libc::proc_listpids(kind, info, pids.as_mut_ptr().cast(), bytes) };
+            let failure = io::Error::last_os_error();
             let Ok(filled) = usize::try_from(filled) else {
-                return Err(io::Error::last_os_error());
+                return Err(failure);
             };
+            if filled == 0 && failure.raw_os_error() != Some(0) {
+                return Err(failure);
+            }
             let count = filled / std::mem::size_of::<libc::c_int>();
             if count < capacity {
                 return Ok(pids[..count]
