@@ -527,7 +527,7 @@ function parseAppOriginLabel(origin) {
  * Returns the decoded string if this key is an ObjectStoreDataKey with a string IDBKey,
  * or null for metadata / ExistsEntryKey (indexId=2) / non-string keys.
  */
-export function decodeChromiumIdbStringKey(buf) {
+export function parseChromiumIdbObjectStoreDataKey(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 5) return null;
   // Chromium KeyPrefix header byte: bits 5..7 = db_id_bytes-1, bits 2..4 = os_id_bytes-1, bits 0..1 = idx_id_bytes-1.
   const first = buf[0];
@@ -535,29 +535,40 @@ export function decodeChromiumIdbStringKey(buf) {
   const osBytes = ((first >> 2) & 0x07) + 1;
   const idxBytes = (first & 0x03) + 1;
   const prefixLen = 1 + dbBytes + osBytes + idxBytes;
-  if (prefixLen < buf.length && dbBytes <= 8 && osBytes <= 8 && idxBytes <= 4) {
-    let idxId = 0n;
-    for (let i = 0; i < idxBytes; i++) {
-      idxId = (idxId << 8n) | BigInt(buf[1 + dbBytes + osBytes + i]);
-    }
-    // ObjectStoreDataIndexId === 1 and kIndexedDBKeyStringTypeByte === 0x01 in Chromium.
-    if (idxId === 1n && buf[prefixLen] === 0x01) {
-      let pos = prefixLen + 1;
-      const lenInfo = readVarint(buf, pos);
-      if (lenInfo) {
-        pos = lenInfo.next;
-        const byteLen = lenInfo.value * 2;
-        if (pos + byteLen === buf.length) {
-          const out = new Uint16Array(lenInfo.value);
-          for (let i = 0; i < lenInfo.value; i++) {
-            out[i] = (buf[pos + i * 2] << 8) | buf[pos + i * 2 + 1];
-          }
-          return String.fromCharCode(...out);
+  if (prefixLen >= buf.length || dbBytes > 8 || osBytes > 8 || idxBytes > 4) return null;
+  let dbId = 0n;
+  for (let i = 0; i < dbBytes; i++) dbId = (dbId << 8n) | BigInt(buf[1 + i]);
+  let osId = 0n;
+  for (let i = 0; i < osBytes; i++) osId = (osId << 8n) | BigInt(buf[1 + dbBytes + i]);
+  let idxId = 0n;
+  for (let i = 0; i < idxBytes; i++) idxId = (idxId << 8n) | BigInt(buf[1 + dbBytes + osBytes + i]);
+  // ObjectStoreDataIndexId === 1 in Chromium; dbId === 0 or osId === 0 are metadata keys.
+  if (dbId === 0n || osId === 0n || idxId !== 1n) return null;
+  const keyType = buf[prefixLen];
+  if (keyType === 0x01) {
+    let pos = prefixLen + 1;
+    const lenInfo = readVarint(buf, pos);
+    if (lenInfo) {
+      pos = lenInfo.next;
+      const byteLen = lenInfo.value * 2;
+      if (pos + byteLen === buf.length) {
+        const out = new Uint16Array(lenInfo.value);
+        for (let i = 0; i < lenInfo.value; i++) {
+          out[i] = (buf[pos + i * 2] << 8) | buf[pos + i * 2 + 1];
         }
+        const stringKey = String.fromCharCode(...out);
+        return { dbId, osId, stringKey, keyLabel: stringKey };
       }
     }
   }
-  return null;
+  if (keyType === 0x03 && prefixLen + 9 === buf.length) {
+    return { dbId, osId, stringKey: null, keyLabel: `num:${buf.readDoubleBE(prefixLen + 1)}` };
+  }
+  return { dbId, osId, stringKey: null, keyLabel: `hex:${buf.subarray(prefixLen).toString("hex")}` };
+}
+
+export function decodeChromiumIdbStringKey(buf) {
+  return parseChromiumIdbObjectStoreDataKey(buf)?.stringKey ?? null;
 }
 
 /**
@@ -800,17 +811,43 @@ export async function readProfileDraftsFromDisk(profileDir) {
       const live = await readLevelDbLiveEntries(join(idbRoot, entry.name));
       if (!live || live.size === 0) continue;
       const decodedRecords = [];
+      const customIdbRecords = [];
       for (const { key, value } of live.values()) {
-        const decodedKey = decodeChromiumIdbStringKey(key);
-        if (!decodedKey || !decodedKey.startsWith("chariox.form-draft.v1:")) continue;
-        // Decode Blink/V8 structured-clone payload (fails closed on corrupt bytes).
-        const decodedVal = decodeBlinkSerializedValue(value);
-        if (!decodedVal || typeof decodedVal !== "object" || Array.isArray(decodedVal)) {
-          throw new Error(`corrupt predecessor IndexedDB form draft value for ${decodedKey}`);
+        const parsedKey = parseChromiumIdbObjectStoreDataKey(key);
+        if (!parsedKey) continue;
+        if (parsedKey.stringKey && parsedKey.stringKey.startsWith("chariox.form-draft.v1:")) {
+          // Decode Blink/V8 structured-clone payload (fails closed on corrupt bytes).
+          const decodedVal = decodeBlinkSerializedValue(value);
+          if (!decodedVal || typeof decodedVal !== "object" || Array.isArray(decodedVal)) {
+            throw new Error(`corrupt predecessor IndexedDB form draft value for ${parsedKey.stringKey}`);
+          }
+          // Real Chromium cleared-draft tombstones decode to `{}` (zero properties).
+          if (Object.keys(decodedVal).length === 0) continue;
+          decodedRecords.push({ key: parsedKey.stringKey, fields: decodedVal });
+          continue;
         }
-        // Real Chromium cleared-draft tombstones decode to `{}` (zero properties).
-        if (Object.keys(decodedVal).length === 0) continue;
-        decodedRecords.push({ key: decodedKey, fields: decodedVal });
+        // Preserve App-owned custom IndexedDB object-store records (e.g. a beforeUpdate
+        // handler writing its draft to a custom database). Validate the Blink/V8 envelope
+        // and decode when supported; retain raw serialized bytes for exotic V8 tags so
+        // non-empty App drafts are never silently dropped.
+        let decodedCustom;
+        try {
+          decodedCustom = decodeBlinkSerializedValue(value);
+        } catch (error) {
+          if (String(error?.message ?? "").includes("unsupported V8 tag")) {
+            decodedCustom = { rawBase64: value.toString("base64") };
+          } else {
+            throw error;
+          }
+        }
+        if (decodedCustom === null || decodedCustom === undefined || decodedCustom === "") continue;
+        if (typeof decodedCustom === "object" && !Array.isArray(decodedCustom) && Object.keys(decodedCustom).length === 0) continue;
+        customIdbRecords.push({
+          dbId: String(parsedKey.dbId),
+          storeId: String(parsedKey.osId),
+          key: parsedKey.keyLabel,
+          value: decodedCustom,
+        });
       }
       if (decodedRecords.length > 0) {
         decodedRecords.sort((a, b) => a.key.localeCompare(b.key));
@@ -822,6 +859,19 @@ export async function readProfileDraftsFromDisk(profileDir) {
           storageKey: "chariox-form-drafts",
           payload: { store: "chariox-form-drafts", records: decodedRecords },
         }, { entityId: `indexeddb:${label}`, origin, installation: label });
+        if (normalized?.dirty) drafts.push(normalized);
+      }
+      if (customIdbRecords.length > 0) {
+        customIdbRecords.sort((a, b) =>
+          a.dbId.localeCompare(b.dbId) || a.storeId.localeCompare(b.storeId) || a.key.localeCompare(b.key));
+        const normalized = normalizeDraftRecord({
+          dirty: true,
+          entityId: `indexeddb:${label}:app-custom`,
+          origin,
+          installation: label,
+          storageKey: "indexeddb:app-custom",
+          payload: { indexedDB: customIdbRecords },
+        }, { entityId: `indexeddb:${label}:app-custom`, origin, installation: label });
         if (normalized?.dirty) drafts.push(normalized);
       }
     }
@@ -2123,8 +2173,8 @@ export class AppCutoverBarrier {
           savedResolutions.push({
             itemId: item.id,
             targetId: item.targetId ?? null,
-            origin: item.origin ?? "",
-            installation: item.installation ?? "",
+            origin: item.origin || current.origin || "",
+            installation: current.installation || item.installation || "",
             documentKey: item.documentKey ?? null,
             baseRevision: item.baseRevision ?? null,
             sha256: item.sha256 ?? null,

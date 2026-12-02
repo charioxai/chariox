@@ -206,6 +206,9 @@ export async function recoverUpgrade({ root, markerPath, marker, r, service, sta
           cutoverOperationConsumed = Boolean(r.cutoverOperationId)
         } else {
           await serviceManager(["disable", "--now", service])
+          if (!stillOnPredecessor && r.cutoverOperationId) {
+            cutoverOperationConsumed = true
+          }
         }
         await activate(root, journal.previous.releaseDigest)
         await replaceMarker(markerPath, journal.previous)

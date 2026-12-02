@@ -18,6 +18,7 @@ use crate::transport::room_browser_controller::{
 const APP_TAB_CUTOVER_LEASE_TTL: Duration = Duration::from_secs(300);
 const MAX_SAVED_CUTOVER_RECEIPTS: usize = 128;
 static NEXT_CUTOVER_SAVE_RECEIPT_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_CUTOVER_BACKEND_COMMIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default)]
 pub(crate) struct AppTabCutoverLeaseState {
@@ -52,12 +53,29 @@ impl KernelRuntimeState {
         self.active_app_tab_cutover_lease().is_some()
     }
 
-    pub(crate) fn record_app_cutover_save_receipt(&self, session_id: &str, mut receipt: Value) {
+    pub(crate) fn next_app_cutover_backend_commit_seq(&self) -> u64 {
+        NEXT_CUTOVER_BACKEND_COMMIT_SEQ.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_app_cutover_save_receipt(&self, session_id: &str, receipt: Value) {
+        self.record_app_cutover_save_receipt_with_commit_seq(session_id, receipt, None);
+    }
+
+    pub(crate) fn record_app_cutover_save_receipt_with_commit_seq(
+        &self,
+        session_id: &str,
+        mut receipt: Value,
+        backend_commit_seq: Option<u64>,
+    ) {
         let seq = NEXT_CUTOVER_SAVE_RECEIPT_SEQ.fetch_add(1, Ordering::Relaxed);
         if let Some(obj) = receipt.as_object_mut() {
             obj.entry("scope")
                 .or_insert_with(|| Value::String(format!("room:{session_id}")));
             obj.insert("recordedSeq".into(), json!(seq));
+            if let Some(commit_seq) = backend_commit_seq {
+                obj.insert("backendCommitSeq".into(), json!(commit_seq));
+            }
         }
         let receipt_id = receipt
             .get("saveReceiptId")
@@ -90,12 +108,14 @@ impl KernelRuntimeState {
                 .map(ToOwned::to_owned);
             if let Some(id) = key {
                 if let Some(&idx) = by_id.get(&id) {
-                    // Merge kernel-authoritative recordedSeq or fuller host metadata into the existing entry.
+                    // Merge kernel-authoritative ordering metadata or fuller host metadata into the existing entry.
                     if let (Some(existing), Some(incoming)) =
                         (receipts[idx].as_object_mut(), entry.as_object())
                     {
                         for (field, val) in incoming {
-                            if field == "recordedSeq" || !existing.contains_key(field) {
+                            if matches!(field.as_str(), "recordedSeq" | "backendCommitSeq")
+                                || !existing.contains_key(field)
+                            {
                                 existing.insert(field.clone(), val.clone());
                             }
                         }
@@ -895,20 +915,25 @@ fn non_empty_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn receipt_matches_resolved_scope(receipt: &Value, resolved: &Value) -> bool {
-    let same_app = match (
+    // Match on EITHER shared installation ID OR shared App origin: disk-derived profile
+    // drafts carry the deterministic browser origin (`https://app.<label>.invalid`) with the
+    // origin label in `installation`, whereas live Room save receipts carry the installation
+    // UUID alongside that exact same deterministic App origin.
+    let same_installation = match (
         non_empty_str(receipt, "installation"),
         non_empty_str(resolved, "installation"),
     ) {
         (Some(r_inst), Some(res_inst)) => r_inst == res_inst,
-        _ => match (
-            non_empty_str(receipt, "origin"),
-            non_empty_str(resolved, "origin"),
-        ) {
-            (Some(r_orig), Some(res_orig)) => r_orig == res_orig,
-            _ => false,
-        },
+        _ => false,
     };
-    if !same_app {
+    let same_origin = match (
+        non_empty_str(receipt, "origin"),
+        non_empty_str(resolved, "origin"),
+    ) {
+        (Some(r_orig), Some(res_orig)) => r_orig == res_orig,
+        _ => false,
+    };
+    if !same_installation && !same_origin {
         return false;
     }
     match (
@@ -918,6 +943,10 @@ fn receipt_matches_resolved_scope(receipt: &Value, resolved: &Value) -> bool {
         (Some(r_doc), Some(res_doc)) => r_doc == res_doc,
         _ => true,
     }
+}
+
+fn parse_numeric_revision(rev: Option<&str>) -> Option<u64> {
+    rev?.trim().parse::<u64>().ok()
 }
 
 fn receipt_matches_resolved_content(receipt: &Value, resolved: &Value) -> bool {
@@ -978,6 +1007,9 @@ fn validate_cross_host_saved_resolutions(
                     .copied()
                     .find(|receipt| non_empty_str(receipt, "saveReceiptId") == Some(rid))
             });
+            let resolved_backend_seq = resolved_receipt
+                .and_then(|receipt| receipt.get("backendCommitSeq"))
+                .and_then(Value::as_u64);
             let resolved_seq = resolved_receipt
                 .and_then(|receipt| receipt.get("recordedSeq"))
                 .and_then(Value::as_u64);
@@ -986,12 +1018,14 @@ fn validate_cross_host_saved_resolutions(
                 .and_then(Value::as_u64)
                 .or_else(|| resolved.get("recordedAtMs").and_then(Value::as_u64))
                 .unwrap_or(0);
+            let resolved_rev_num = parse_numeric_revision(resolved_revision);
 
             let superseding = matching.iter().copied().find(|other| {
                 let other_id = non_empty_str(other, "saveReceiptId");
                 if resolved_receipt_id.is_some() && other_id == resolved_receipt_id {
                     return false;
                 }
+                let other_backend_seq = other.get("backendCommitSeq").and_then(Value::as_u64);
                 let other_seq = other.get("recordedSeq").and_then(Value::as_u64);
                 let other_at = other
                     .get("recordedAtMs")
@@ -999,9 +1033,37 @@ fn validate_cross_host_saved_resolutions(
                     .unwrap_or(0);
                 let other_scope = non_empty_str(other, "scope").unwrap_or("");
                 let other_rev = non_empty_str(other, "savedRevision");
+                let other_rev_num = parse_numeric_revision(other_rev);
                 let same_revision = resolved_revision.is_some() && other_rev == resolved_revision;
                 let same_content = receipt_matches_resolved_content(other, resolved);
 
+                // 1. Authoritative backend revision order (e.g., Univer numeric workbook version):
+                //    even if Room A's reply for rev 1 arrived AFTER Room B's reply for rev 2,
+                //    rev 2 > rev 1 unconditionally supersedes rev 1.
+                if let (Some(o_num), Some(r_num)) = (other_rev_num, resolved_rev_num) {
+                    if o_num > r_num {
+                        return true;
+                    }
+                    if o_num < r_num {
+                        return false;
+                    }
+                    return !same_content;
+                }
+
+                // 2. Kernel backend-commit completion order (anchored before controller Respond
+                //    delivery so delayed controller replies cannot invert commit order).
+                if let (Some(o_bseq), Some(r_bseq)) = (other_backend_seq, resolved_backend_seq) {
+                    if o_bseq > r_bseq {
+                        return !(same_revision && same_content);
+                    }
+                    if o_bseq < r_bseq {
+                        return false;
+                    }
+                    return !(same_revision && same_content);
+                }
+
+                // 3. Fallback for non-numeric, unanchored receipts: compare recordedSeq / wall
+                //    clock and fail closed on any cross-host divergence.
                 if let Some(o_seq) = other_seq {
                     match resolved_seq {
                         Some(r_seq) if o_seq > r_seq => return !(same_revision && same_content),
@@ -1012,8 +1074,6 @@ fn validate_cross_host_saved_resolutions(
                 if other_at > resolved_at {
                     return !(same_revision && same_content);
                 }
-                // Cross-host concurrent/same-millisecond (or untimestamped) save without kernel
-                // sequence proof: fail closed if another controller holds a different revision/content.
                 let possibly_newer_or_concurrent =
                     other_at == 0 || resolved_at == 0 || other_at >= resolved_at;
                 other_scope != host_scope
@@ -2478,6 +2538,111 @@ mod tests {
                     .any(|b| b["kind"] == json!("saved_resolution_superseded")));
             }
             other => panic!("unexpected verify after room B save: {other:?}"),
+        }
+
+        // 8. Review 6155862687 Findings 2 & 3:
+        //    - Finding 2: Profile-derived Saved resolution carries the hashed browser origin label
+        //      (`univer-origin-label`) in `installation` while live Room save receipts carry the
+        //      real installation ID (`inst-univer-profile`) on the SAME deterministic App origin
+        //      (`https://app.univer-origin-label.invalid`).
+        //    - Finding 3: Out-of-order controller replies: Room B commits rev "2" and its receipt
+        //      arrives FIRST (lower recordedSeq), while Room A's delayed receipt for rev "1"
+        //      arrives SECOND (higher recordedSeq). Backend revision order (2 > 1) MUST still
+        //      supersede Room A's profile-derived Saved resolution on Verify and CommitStop!
+        let sha_p1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let sha_p2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let shared_origin = "https://app.univer-origin-label.invalid";
+        let receipt_rev2_early = json!({
+            "saveReceiptId": "ctrl-save:roomB:rev2-early:2",
+            "savedRevision": "2",
+            "sha256": sha_p2,
+            "semanticDigests": [sha_p2],
+            "installation": "inst-univer-profile",
+            "origin": shared_origin,
+            "documentKey": "slot:workbook",
+            "recordedAtMs": 1_700_000_010_000u64,
+        });
+        let receipt_rev1_delayed = json!({
+            "saveReceiptId": "ctrl-save:roomA:rev1-delayed:1",
+            "savedRevision": "1",
+            "sha256": sha_p1,
+            "semanticDigests": [sha_p1],
+            "installation": "inst-univer-profile",
+            "origin": shared_origin,
+            "documentKey": "slot:workbook",
+            "recordedAtMs": 1_700_000_011_000u64,
+        });
+        worker_a.save_receipts.lock().unwrap().clear();
+        worker_b.save_receipts.lock().unwrap().clear();
+        worker_a.saved_resolutions.lock().unwrap().clear();
+        worker_a
+            .save_receipts
+            .lock()
+            .unwrap()
+            .push(receipt_rev1_delayed.clone());
+        worker_b
+            .save_receipts
+            .lock()
+            .unwrap()
+            .push(receipt_rev2_early.clone());
+        // Profile-derived resolution carries the hashed browser origin label in `installation`,
+        // exactly as produced by `readProfileDraftsFromDisk`.
+        worker_a.saved_resolutions.lock().unwrap().push(json!({
+            "itemId": "profile-draft:univer-origin-label:localstorage:univer-origin-label:draft:1111",
+            "installation": "univer-origin-label",
+            "origin": shared_origin,
+            "documentKey": "slot:workbook",
+            "sha256": sha_p1,
+            "semanticDigests": [sha_p1],
+            "saveReceiptId": "ctrl-save:roomA:rev1-delayed:1",
+            "savedRevision": "1",
+            "recordedAtMs": 1_700_000_011_000u64,
+        }));
+        // Reverse reply arrival order: rev 2 reaches the kernel BEFORE delayed rev 1!
+        let bseq_rev1 = router
+            .runtime_state_for_tests()
+            .next_app_cutover_backend_commit_seq();
+        let bseq_rev2 = router
+            .runtime_state_for_tests()
+            .next_app_cutover_backend_commit_seq();
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_save_receipt_with_commit_seq(
+                room_b.id(),
+                receipt_rev2_early,
+                Some(bseq_rev2),
+            );
+        router
+            .runtime_state_for_tests()
+            .record_app_cutover_save_receipt_with_commit_seq(
+                room_a.id(),
+                receipt_rev1_delayed,
+                Some(bseq_rev1),
+            );
+        let (cmd, req) = dispatch_host(
+            "scope-verify-reverse-profile",
+            LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+                action: AppTabCutoverBarrierAction::Verify,
+                operation_id: Some("op-room-unique".into()),
+                handoff_token: None,
+                resolution: None,
+            }),
+        );
+        match router.dispatch(cmd, req).await.unwrap() {
+            LocalDaemonResponse::AppTabCutoverBarrier {
+                ready, blockers, ..
+            } => {
+                assert!(
+                    !ready,
+                    "Verify MUST reject profile-derived rev 1 even when rev 1 reply arrived after rev 2"
+                );
+                let sup = blockers
+                    .iter()
+                    .find(|b| b["kind"] == json!("saved_resolution_superseded"))
+                    .expect("expected saved_resolution_superseded blocker for profile draft");
+                assert_eq!(sup["currentSavedRevision"], json!("2"));
+            }
+            other => panic!("unexpected reverse-order profile verify response: {other:?}"),
         }
 
         let _ = worker_a.stop.send(());

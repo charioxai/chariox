@@ -2496,3 +2496,137 @@ test("Review 6154925563: reject repeated Begin with same operationId, fence befo
   assert.equal(unfVerify.ready, false, "unfenced Tab MUST keep blocking shutdown");
   assert.ok(unfVerify.blockers.some((b) => b.kind === "unfenced_tab"));
 });
+
+test("Review 6155862687 Finding 1: real Chromium App writing draft to custom IndexedDB is preserved for both live and closed Tabs", async (t) => {
+  const chromeBin = [
+    process.env.CHARIOX_KERNEL_BROWSER_EXECUTABLE,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+  ].filter(Boolean).find((p) => {
+    try { accessSync(p, fsConstants.X_OK); return true; } catch { return false; }
+  });
+  if (!chromeBin) {
+    t.skip("real Chromium binary not available in test environment");
+    return;
+  }
+  const dir = await mkdtemp(join(tmpdir(), "chariox-r14-idb-"));
+  const chromeProfile = join(dir, "profile");
+  await mkdir(chromeProfile, { recursive: true });
+  const { browser: bridgeBrowser, connection: bridgeConn } = fakeCutoverBrowser();
+  const bridgeTabs = new AppTabs(bridgeBrowser, { cutover: { recoveryDir: join(dir, "rec") } });
+  await bridgeTabs.open({ origin_label: "custom-idb", installation_id: "inst-custom-idb", assets: [asset("index.html", "<p>x</p>")] });
+  const bridgeSrc = bridgeConn.sent.find((m) => m.method === "Page.addScriptToEvaluateOnNewDocument")?.params?.source;
+  assert.ok(bridgeSrc);
+
+  const proc = spawn(chromeBin, [
+    "--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0",
+    "--ignore-certificate-errors", "--no-first-run", "--no-default-browser-check",
+    `--user-data-dir=${chromeProfile}`, "about:blank",
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+  const exited = new Promise((resolve) => proc.once("close", resolve));
+  t.after(async () => {
+    try { proc.kill("SIGKILL"); } catch {}
+    await exited;
+    await rm(dir, { recursive: true, force: true });
+  });
+  let stderr = "";
+  const wsUrl = await new Promise((resolve, reject) => {
+    const startupTimer = setTimeout(() => reject(new Error(`Chromium DevTools startup timeout: ${stderr}`)), 10_000);
+    startupTimer.unref?.();
+    proc.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+      const m = /DevTools listening on (ws:\/\/\S+)/.exec(stderr);
+      if (m) { clearTimeout(startupTimer); resolve(m[1]); }
+    });
+  });
+  const ws = new WebSocket(wsUrl);
+  t.after(() => { try { ws.close(); } catch {} });
+  await new Promise((r) => ws.addEventListener("open", r, { once: true }));
+  let seq = 0;
+  const pending = new Map();
+  let navDone;
+  const navPromise = new Promise((r) => { navDone = r; });
+  ws.addEventListener("message", (ev) => {
+    const msg = JSON.parse(ev.data.toString());
+    if (msg.id && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      p.resolve(msg.result);
+    } else if (msg.method === "Fetch.requestPaused") {
+      const html = `<!doctype html><p>Custom IDB App</p><script>
+        window.chariox.view.beforeUpdate(() => new Promise((resolve, reject) => {
+          const req = indexedDB.open("my-app-drafts", 1);
+          req.onupgradeneeded = () => { req.result.createObjectStore("drafts"); };
+          req.onerror = () => reject(req.error);
+          req.onsuccess = () => {
+            const db = req.result;
+            const tx = db.transaction("drafts", "readwrite");
+            tx.objectStore("drafts").put({ title: "Unsaved custom IDB draft", rev: 4 }, "doc-1");
+            tx.oncomplete = () => { db.close(); resolve(); };
+            tx.onerror = () => { db.close(); reject(tx.error); };
+          };
+        }));
+      </script>`;
+      ws.send(JSON.stringify({
+        id: ++seq,
+        sessionId: msg.sessionId,
+        method: "Fetch.fulfillRequest",
+        params: {
+          requestId: msg.params.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: "content-type", value: "text/html; charset=utf-8" }],
+          body: Buffer.from(html).toString("base64"),
+        },
+      }));
+    } else if (msg.method === "Page.loadEventFired") {
+      navDone();
+    }
+  });
+  const send = (method, params = {}, sessionId = undefined) => new Promise((resolve) => {
+    const id = ++seq;
+    pending.set(id, { resolve });
+    ws.send(JSON.stringify(sessionId ? { id, sessionId, method, params } : { id, method, params }));
+  });
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  await send("Page.enable", {}, sessionId);
+  await send("Runtime.enable", {}, sessionId);
+  await send("Runtime.addBinding", { name: "__charioxAppCall" }, sessionId);
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: bridgeSrc }, sessionId);
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://app.custom-idb.invalid/*" }] }, sessionId);
+  await send("Page.navigate", { url: "https://app.custom-idb.invalid/" }, sessionId);
+  await navPromise;
+
+  // 1. Live Tab capture MUST capture the custom IndexedDB draft written by beforeUpdate!
+  const evalRes = await send("Runtime.evaluate", {
+    expression: `globalThis.__charioxCutoverProtectOutgoing("cutover", 5000, "op-real-custom-idb")`,
+    awaitPromise: true,
+    returnByValue: true,
+  }, sessionId);
+  const capturedLive = evalRes?.result?.value;
+  assert.equal(capturedLive?.ok, true, `real Chrome IDB capture failed: ${JSON.stringify(evalRes)}`);
+  assert.equal(capturedLive?.dirty, true, "live App writing to custom IndexedDB MUST be captured as dirty");
+  assert.deepEqual(
+    capturedLive.payload?.indexedDB?.["my-app-drafts"]?.drafts?.["doc-1"],
+    { title: "Unsaved custom IDB draft", rev: 4 },
+    "live capture MUST preserve exact custom IndexedDB object-store payload",
+  );
+
+  // 2. Closed Tab (cold on-disk profile after Chrome exits): readProfileDraftsFromDisk MUST
+  //    inventory and preserve that exact custom IndexedDB draft without opening any view!
+  await send("Browser.close").catch(() => {});
+  ws.close();
+  await exited;
+  const coldDrafts = await readProfileDraftsFromDisk(chromeProfile);
+  const customCold = coldDrafts.find(
+    (d) => d.origin === "https://app.custom-idb.invalid" && d.storageKey === "indexeddb:app-custom",
+  );
+  assert.ok(customCold, `cold profile scan MUST inventory custom IndexedDB draft; found: ${JSON.stringify(coldDrafts)}`);
+  const coldPayload = JSON.parse(customCold.payloadBytes.toString("utf8"));
+  assert.ok(
+    coldPayload.indexedDB.some((rec) => rec.key === "doc-1" && rec.value?.title === "Unsaved custom IDB draft" && rec.value?.rev === 4),
+    `cold custom IndexedDB payload mismatch: ${JSON.stringify(coldPayload)}`,
+  );
+});

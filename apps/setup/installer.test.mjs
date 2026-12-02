@@ -1600,4 +1600,81 @@ test("MP-07/MP-11 Setup protects dirty candidate Tabs on interrupted and synchro
   const predCalls10 = calls10.filter(c => c.release === "predecessor").map(c => c.args[0])
   assert.deepEqual(predCalls10, ["--owner-managed-ready", "--owner-managed-cutover-begin", "--owner-managed-cutover-verify", "--owner-managed-cutover-commit-stop"])
   await assert.rejects(lstat(join(h10.root, "upgrade.json")), { code: "ENOENT" })
+
+  // 10b. Review 6155862687 Finding 4: If Setup exits right after CommitStop shut down the
+  //      candidate (candidate is now stopped, current still points to candidate, upgrade.json
+  //      still on disk), retrying the exact same `--upgrade --cutover-operation <candOp>` command
+  //      restores the predecessor via the stopped-service branch AND clears the dead candidate's
+  //      continuation so `upgradeRelease` starts a fresh Begin on the restored predecessor.
+  const h10b = await harness(t); await installLocal(h10b.options)
+  const nextDir10b = join(h10b.dir, "cand-10b"); await mkdir(nextDir10b)
+  const next10b = await setupFixture(nextDir10b, { version: "0.6.9", keys: h10b.f.keys }); await h10b.serve(next10b)
+  const prevMarker10b = JSON.parse(await readFile(join(h10b.root, "install.json"), "utf8"))
+  let stageAttempts10b = 0
+  await assert.rejects(installLocal({
+    ...h10b.options,
+    version: next10b.version,
+    action: "upgrade",
+    kernelCommand: async args => {
+      if (args[0] === "--owner-managed-cutover-begin") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: args[1] } }
+      if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [], state: { admissionClosed: true, operationId: args[1], handoffToken: "stage-tok-b", leaseRemainingMs: 250_000 } }
+      if (args[0] === "--owner-managed-cutover-commit-stop") return { ready: true, blockers: [], state: { committed: true, admissionClosed: true, operationId: args[1] } }
+      if (args[0] === "--owner-managed-cutover-abort") return { ready: true, blockers: [], state: { admissionClosed: false, operationId: args[1] } }
+      if (++stageAttempts10b === 1) return { connected: true, appTabCutoverBarrier: true }
+      throw new Error("interrupted candidate readiness")
+    },
+  }))
+  await rm(join(h10b.root, "current"))
+  await symlink(`releases/${next10b.digest.slice(7)}`, join(h10b.root, "current"))
+  await writeFile(
+    join(h10b.root, "upgrade.json"),
+    JSON.stringify({ previous: prevMarker10b, target: next10b.digest }),
+    { mode: 0o600 },
+  )
+  const deadCandOp = "cand-op-already-stopped"
+  let serviceActive10b = false // Candidate was already stopped by CommitStop before Setup exited!
+  const calls10b = []
+  let predOp10b = null
+  await runSetup({
+    ...h10b.options,
+    controlPlaneUrl: h10b.options.apiUrl,
+    version: next10b.version,
+    serviceManager: async args => {
+      if (args[0] === "show") {
+        return `LoadState=loaded\nFragmentPath=\nDropInPaths=\nActiveState=${serviceActive10b ? "active" : "inactive"}\nUnitFileState=enabled\n`
+      }
+      if (args[0] === "enable") serviceActive10b = true
+      if (args[0] === "disable") serviceActive10b = false
+      return h10b.options.serviceManager(args)
+    },
+    kernelCommand: async args => {
+      calls10b.push([...args])
+      if (args[0] === "--owner-managed-ready") {
+        return { connected: true, appTabCutoverBarrier: true, kernelId: "k10b", machineId: "m10b", userId: "u10b", publicKeyThumbprint: "p10b" }
+      }
+      if (args[0] === "--owner-managed-cutover-begin") {
+        predOp10b = args[1]
+        assert.notEqual(predOp10b, deadCandOp, "upgradeRelease must start a fresh Begin after stopped-candidate recovery")
+        return { ready: true, blockers: [], state: { admissionClosed: true, operationId: predOp10b } }
+      }
+      if (args[0] === "--owner-managed-cutover-verify") {
+        assert.notEqual(args[1], deadCandOp, "dead candidate operationId must never be forwarded to predecessor Verify")
+        assert.equal(args[1], predOp10b)
+        return { ready: true, blockers: [], state: { admissionClosed: true, operationId: predOp10b, handoffToken: "pred-handoff-10b", leaseRemainingMs: 250_000 } }
+      }
+      if (args[0] === "--owner-managed-cutover-commit-stop") {
+        assert.equal(args[1], predOp10b)
+        assert.equal(args[2], "pred-handoff-10b")
+        return { ready: true, blockers: [], state: { committed: true, admissionClosed: true, operationId: predOp10b } }
+      }
+      throw new Error(`unexpected command: ${args.join(" ")}`)
+    },
+  }, ["--upgrade", "--cutover-operation", deadCandOp])
+  const finalMarker10b = JSON.parse(await readFile(join(h10b.root, "install.json"), "utf8"))
+  assert.equal(finalMarker10b.releaseDigest, next10b.digest)
+  assert.deepEqual(
+    calls10b.map(c => c[0]),
+    ["--owner-managed-ready", "--owner-managed-cutover-begin", "--owner-managed-cutover-verify", "--owner-managed-cutover-commit-stop", "--owner-managed-ready"],
+  )
+  await assert.rejects(lstat(join(h10b.root, "upgrade.json")), { code: "ENOENT" })
 })

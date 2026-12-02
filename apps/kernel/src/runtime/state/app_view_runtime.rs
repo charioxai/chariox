@@ -668,6 +668,11 @@ impl KernelRuntimeState {
             Ok(value) => (Some(value), None),
             Err(error) => (None, Some(error)),
         };
+        // Anchor backend completion order BEFORE delivering Respond to the browser controller
+        // so out-of-order controller replies never invert commit order at the shutdown boundary.
+        let backend_commit_seq = result
+            .as_ref()
+            .map(|_| self.next_app_cutover_backend_commit_seq());
         // An undelivered answer leaves the binding alone: the next poll's
         // `open_targets` drops Tabs that really closed. Retain any controller-verified
         // cutover save receipt so the owner cutover flow can surface and apply it.
@@ -683,10 +688,12 @@ impl KernelRuntimeState {
             )
             .await
         {
-            if let Some(receipt) = response.get("cutoverSaveReceipt") {
-                if receipt.is_object() {
-                    self.record_app_cutover_save_receipt(&session_id, receipt.clone());
-                }
+            if let Some(receipt) = response.get("cutoverSaveReceipt").filter(|r| r.is_object()) {
+                self.record_app_cutover_save_receipt_with_commit_seq(
+                    &session_id,
+                    receipt.clone(),
+                    backend_commit_seq,
+                );
             }
         }
     }

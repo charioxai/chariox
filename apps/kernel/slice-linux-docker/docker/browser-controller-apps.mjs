@@ -409,6 +409,7 @@ const BRIDGE_SOURCE = `(() => {
       return { ok: false, hookInstalled: true, code: "local_storage_unreadable", message: String(error?.message ?? error) };
     }
     const formDrafts = { ...strictFormDrafts };
+    const appIdbDrafts = {};
     if (typeof globalThis.indexedDB?.open === "function") {
       try {
         const entries = await new Promise((resolve, reject) => {
@@ -440,18 +441,84 @@ const BRIDGE_SOURCE = `(() => {
       } catch (error) {
         return { ok: false, hookInstalled: true, code: "form_draft_unreadable", message: String(error?.message ?? error) };
       }
+      if (typeof globalThis.indexedDB.databases === "function") {
+        try {
+          const encodeIdbValue = (val) => {
+            if (val === null || val === undefined || val === "") return null;
+            if (typeof val === "object") {
+              if (ArrayBuffer.isView(val)) {
+                return val.byteLength > 0 ? { __bytes: Array.from(new Uint8Array(val.buffer, val.byteOffset, val.byteLength)) } : null;
+              }
+              if (val instanceof ArrayBuffer) {
+                return val.byteLength > 0 ? { __bytes: Array.from(new Uint8Array(val)) } : null;
+              }
+              if (!Array.isArray(val) && Object.keys(val).length === 0) return null;
+            }
+            try {
+              JSON.stringify(val);
+              return val;
+            } catch {
+              return { __nonJson: Object.prototype.toString.call(val) };
+            }
+          };
+          const dbs = await globalThis.indexedDB.databases();
+          for (const info of dbs ?? []) {
+            const dbName = typeof info?.name === "string" ? info.name : "";
+            if (!dbName || dbName === "chariox-form-drafts") continue;
+            const dbDump = await new Promise((resolve, reject) => {
+              const req = globalThis.indexedDB.open(dbName);
+              req.onerror = () => reject(new Error("IndexedDB database unreadable: " + dbName));
+              req.onsuccess = () => {
+                const db = req.result;
+                const storeNames = Array.from(db.objectStoreNames ?? []).sort();
+                if (storeNames.length === 0) { db.close?.(); resolve({}); return; }
+                const tx = db.transaction(storeNames, "readonly");
+                const storesOut = {};
+                let remaining = storeNames.length;
+                let failed = false;
+                tx.onerror = () => { if (!failed) { failed = true; db.close?.(); reject(new Error("IndexedDB transaction failed: " + dbName)); } };
+                for (const storeName of storeNames) {
+                  const store = tx.objectStore(storeName);
+                  const records = {};
+                  const cursorReq = store.openCursor();
+                  cursorReq.onerror = () => { if (!failed) { failed = true; db.close?.(); reject(new Error("IndexedDB scan failed: " + dbName + "/" + storeName)); } };
+                  cursorReq.onsuccess = () => {
+                    if (failed) return;
+                    const cursor = cursorReq.result;
+                    if (!cursor) {
+                      if (Object.keys(records).length > 0) storesOut[storeName] = records;
+                      remaining -= 1;
+                      if (remaining === 0) { db.close?.(); resolve(storesOut); }
+                      return;
+                    }
+                    const encoded = encodeIdbValue(cursor.value);
+                    if (encoded !== null) records[String(cursor.key)] = encoded;
+                    cursor.continue();
+                  };
+                }
+              };
+            });
+            if (Object.keys(dbDump).length > 0) appIdbDrafts[dbName] = dbDump;
+          }
+        } catch (error) {
+          return { ok: false, hookInstalled: true, code: "app_idb_unreadable", message: String(error?.message ?? error) };
+        }
+      }
     }
     const localKeys = Object.keys(localDrafts).sort();
     const formKeys = Object.keys(formDrafts).sort();
-    if (localKeys.length > 0 || formKeys.length > 0) {
-      const storageKey = localKeys[0] ?? formKeys[0];
+    const appIdbKeys = Object.keys(appIdbDrafts).sort();
+    if (localKeys.length > 0 || formKeys.length > 0 || appIdbKeys.length > 0) {
+      const storageKey = localKeys[0] ?? formKeys[0] ?? ("indexeddb:" + appIdbKeys[0]);
+      const payload = { localStorage: localDrafts, formDrafts };
+      if (appIdbKeys.length > 0) payload.indexedDB = appIdbDrafts;
       return {
         ok: true,
         hookInstalled: true,
         dirty: true,
         entityId: storageKey,
         storageKey,
-        payload: { localStorage: localDrafts, formDrafts },
+        payload,
       };
     }
     return { ok: true, hookInstalled: true, dirty: false };
