@@ -12,6 +12,9 @@ pub enum Command {
     PrepareProtectedSliceIdentity(u16),
     OwnerManagedEnroll,
     OwnerManagedReady,
+    OwnerManagedCutoverBegin,
+    OwnerManagedCutoverVerify,
+    OwnerManagedCutoverAbort,
     OwnerManagedSelfEnroll,
     OwnerManagedDeviceEnroll,
 }
@@ -48,6 +51,9 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         ("--check-state", _) => Err("--check-state accepts only an optional --home DIR".into()),
         ("--owner-managed-enroll-stdin", 1) => Ok(Command::OwnerManagedEnroll),
         ("--owner-managed-ready", 1) => Ok(Command::OwnerManagedReady),
+        ("--owner-managed-cutover-begin", 1) => Ok(Command::OwnerManagedCutoverBegin),
+        ("--owner-managed-cutover-verify", 1) => Ok(Command::OwnerManagedCutoverVerify),
+        ("--owner-managed-cutover-abort", 1) => Ok(Command::OwnerManagedCutoverAbort),
         ("--owner-managed-self-enroll-stdin", 1) => Ok(Command::OwnerManagedSelfEnroll),
         ("--owner-managed-device-enroll-stdin", 1) => Ok(Command::OwnerManagedDeviceEnroll),
         ("--prepare-protected-slice-identity", 2) => {
@@ -87,6 +93,18 @@ mod tests {
             parse(vec!["--owner-managed-ready".into()]),
             Ok(Command::OwnerManagedReady)
         ));
+        assert!(matches!(
+            parse(vec!["--owner-managed-cutover-begin".into()]),
+            Ok(Command::OwnerManagedCutoverBegin)
+        ));
+        assert!(matches!(
+            parse(vec!["--owner-managed-cutover-verify".into()]),
+            Ok(Command::OwnerManagedCutoverVerify)
+        ));
+        assert!(matches!(
+            parse(vec!["--owner-managed-cutover-abort".into()]),
+            Ok(Command::OwnerManagedCutoverAbort)
+        ));
     }
 
     #[test]
@@ -110,6 +128,9 @@ mod tests {
         for flag in [
             "--owner-managed-enroll-stdin",
             "--owner-managed-ready",
+            "--owner-managed-cutover-begin",
+            "--owner-managed-cutover-verify",
+            "--owner-managed-cutover-abort",
             "--owner-managed-self-enroll-stdin",
             "--owner-managed-device-enroll-stdin",
         ] {

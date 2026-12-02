@@ -398,6 +398,21 @@ impl CommandRouter {
                 execute_capability_registry_request(&self.runtime_state, request, credential_vault)
                     .await
             }),
+            LocalDaemonRequest::AppTabCutoverBarrier(request) => boxed_handler(|| async move {
+                let allowed = command.caller.connection_class
+                    == Some(crate::local::KernelConnectionClass::Host)
+                    || self.runtime_state.owner_client_user_id(&command).is_ok();
+                if !allowed {
+                    return Err(DaemonError::MachineRequest {
+                        code: "app_cutover_owner_only".into(),
+                        message: "Only the local host or kernel owner may control the App Tab cutover barrier."
+                            .into(),
+                    });
+                }
+                self.runtime_state
+                    .execute_app_tab_cutover_barrier(request.action)
+                    .await
+            }),
             request @ LocalDaemonRequest::RelayStatus(_) => boxed_handler(|| async move {
                 execute_relay_config_request(
                     &self.runtime_state,

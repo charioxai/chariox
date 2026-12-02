@@ -34,6 +34,7 @@ pub(crate) struct KernelBrowserHost {
 #[derive(Default)]
 struct HostState {
     browsers: BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
+    cold_cutover_backends: BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
     retire_lanes: BTreeMap<String, RetireLane>,
     stopped: bool,
     /// Users whose browser a `stop` ended: only an explicit start brings it back.
@@ -257,6 +258,104 @@ impl KernelBrowserHost {
             }
         }
         Ok(keys)
+    }
+
+    /// L17 predecessor App Tab cutover barrier fan-out across every live user browser host
+    /// and every cold on-disk predecessor profile (without launching Chromium).
+    pub(crate) fn cutover_barrier(&self, method: &str) -> Result<Vec<(String, Value)>, String> {
+        let is_abort = method == "browser.app.cutover.abort";
+        let all_profile_keys = self.profile_keys()?;
+        let (targets, cold_to_stop) = {
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            if state.stopped {
+                return Err("MD integration: browser host is shut down".into());
+            }
+            let mut targets: Vec<(String, Arc<Mutex<BrowserControllerProcessStdioBackend>>)> =
+                state
+                    .browsers
+                    .iter()
+                    .map(|(user, backend)| (format!("user:{user}"), backend.clone()))
+                    .collect();
+            let live_keys: BTreeSet<String> = state
+                .browsers
+                .keys()
+                .map(|user| Self::profile_key(user))
+                .collect();
+            for profile_key in all_profile_keys {
+                if live_keys.contains(&profile_key) {
+                    continue;
+                }
+                if let Some(existing) = state.cold_cutover_backends.get(&profile_key) {
+                    targets.push((format!("profile:{profile_key}"), existing.clone()));
+                    continue;
+                }
+                if is_abort {
+                    continue;
+                }
+                let script = match std::env::var_os("CHARIOX_KERNEL_BROWSER_SCRIPT") {
+                    Some(script) => PathBuf::from(script),
+                    None => super::kernel_browser_assets::materialize(&self.root)?,
+                };
+                let node = std::env::var_os("CHARIOX_BROWSER_CONTROLLER_NODE")
+                    .unwrap_or_else(|| "node".into());
+                let backend = BrowserControllerProcessStdioBackend::new(
+                    PathBuf::from(node),
+                    vec![
+                        script.display().to_string(),
+                        "stdio".into(),
+                        self.root.join(&profile_key).display().to_string(),
+                        self.app_storage_root.display().to_string(),
+                    ],
+                    Duration::from_secs(20),
+                )
+                .for_host();
+                let backend = Arc::new(Mutex::new(backend));
+                state
+                    .cold_cutover_backends
+                    .insert(profile_key.clone(), backend.clone());
+                targets.push((format!("profile:{profile_key}"), backend));
+            }
+            let cold_to_stop = if is_abort {
+                std::mem::take(&mut state.cold_cutover_backends)
+            } else {
+                BTreeMap::new()
+            };
+            (targets, cold_to_stop)
+        };
+
+        let mut results = Vec::with_capacity(targets.len());
+        let mut first_error = None;
+        for (scope, backend) in targets {
+            let call = (|| -> Result<Value, String> {
+                let mut backend = backend
+                    .lock()
+                    .map_err(|_| "MD-2: browser operation lock poisoned".to_string())?;
+                if !backend.host_is_live()? {
+                    backend.start()?;
+                }
+                backend
+                    .host_request_classified(method, serde_json::json!({}))
+                    .map_err(|error| error.to_string())
+            })();
+            match call {
+                Ok(value) => results.push((scope, value)),
+                Err(error) => {
+                    first_error.get_or_insert(format!("{scope}: {error}"));
+                }
+            }
+        }
+        for (_, backend) in cold_to_stop {
+            if let Ok(mut backend) = backend.lock() {
+                let _ = backend.stop();
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(results)
     }
     /// L3: the direct frame channel of the user's running controller (never starts one).
     pub(crate) fn direct_frames(
@@ -1260,7 +1359,7 @@ impl KernelBrowserHost {
 
     pub(crate) fn shutdown(&self) -> Result<(), String> {
         let mut gates = Vec::new();
-        let browsers = {
+        let (browsers, cold_backends) = {
             let mut state = self
                 .inner
                 .lock()
@@ -1272,14 +1371,17 @@ impl KernelBrowserHost {
             }
             state.loaded.clear();
             state.retire_lanes.clear();
-            std::mem::take(&mut state.browsers)
+            (
+                std::mem::take(&mut state.browsers),
+                std::mem::take(&mut state.cold_cutover_backends),
+            )
         };
         // An App call between its last check and its submission finishes before the host goes down.
         for gate in gates {
             drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
         }
         let mut first = None;
-        for (_, browser) in browsers {
+        for (_, browser) in browsers.into_iter().chain(cold_backends) {
             let mut backend = browser
                 .lock()
                 .map_err(|_| "MD-2: browser operation lock poisoned")?;

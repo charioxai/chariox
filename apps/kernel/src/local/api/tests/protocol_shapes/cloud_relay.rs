@@ -47,7 +47,8 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "provider_account_copy_pull_v1",
             "provider_account_copy_opencode_v1",
             "viewer_density_stills_v1",
-            "display_resize_rebind_v1"
+            "display_resize_rebind_v1",
+            "app_tab_cutover_barrier_v1"
         ])
     );
     assert_eq!(
@@ -55,7 +56,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "2f485fc9ad4662e3342c507415b734c143287d9800d4737112430048522acf47"
+        "5a823327c968427f0dbc1aa6e1b45807c8d5cab355ef2ba5c6faf3df829c21d0"
     );
 }
 

@@ -1,6 +1,7 @@
 import { PaymentActions } from "./kernel-browser-payment.mjs";
 import { captureBackgroundRenderer } from './kernel-browser-background.mjs';
 import { AppTabs } from './browser-controller-apps.mjs';
+import { AppCutoverBarrier } from './browser-controller-app-cutover.mjs';
 import { HostDownloads } from "./kernel-browser-downloads.mjs";
 import { BrowserHeaderState } from "./kernel-browser-header.mjs";
 import {resolveDisplayTarget,nativeStateObservationOptions} from './kernel-browser-display-document.mjs';
@@ -344,7 +345,9 @@ export class KernelBrowserHost {
     try{await this.nativeComputer.primeKeyboard();}catch(error){await this.chromium.stop(connection,{preserveDesktop});throw error;}
     assertNotCancelled(signal);
     this.browser = this.browserFactory(connection);
-    this.browser.appTabs = new AppTabs(this.browser, { windowMode: "tabbed" });
+    const profileDir = this.chromium.profileDir ?? path.join(this.chromium.filesRoot ?? this.root, "profile");
+    const recoveryDir = path.join(this.root, "cutover-recovery");
+    this.browser.appTabs = new AppTabs(this.browser, { windowMode: "tabbed", cutover: { profileDir, recoveryDir } });
     this.browser.pageTiming = this.timing;
     this.browser.onPermissionChanged = () => this.stateSignal.notify();
     this.browser.visitedLinks = this.visitedLinks;
@@ -1758,7 +1761,32 @@ export class KernelBrowserHost {
         return { id: request.id, ok: true, result };
       }
       // Kernel-internal App adapter; no public raw CDP dispatch.
+      if (request.method.startsWith("browser.app.cutover.")) {
+        if (this.browser && this.chromium.child?.exitCode === null && this.chromium.child?.signalCode === null) {
+          return await handleBrowserControllerRequest(request, { browser: this.browser, signal });
+        }
+        // Cold predecessor profile inspection without launching Chromium or initializing any legacy App view.
+        const profileDir = this.chromium.profileDir ?? path.join(this.chromium.filesRoot ?? this.root, "profile");
+        const recoveryDir = path.join(this.root, "cutover-recovery");
+        this.coldCutover ??= new AppCutoverBarrier({ profileDir, recoveryDir });
+        const emptyTabs = { apps: new Map() };
+        if (request.method === "browser.app.cutover.begin") {
+          return { id: request.id, ok: true, result: await this.coldCutover.begin(emptyTabs, request.params ?? {}) };
+        }
+        if (request.method === "browser.app.cutover.resolve") {
+          return { id: request.id, ok: true, result: await this.coldCutover.resolveItem(request.params ?? {}) };
+        }
+        if (request.method === "browser.app.cutover.verify") {
+          return { id: request.id, ok: true, result: this.coldCutover.verify(emptyTabs) };
+        }
+        if (request.method === "browser.app.cutover.abort") {
+          return { id: request.id, ok: true, result: await this.coldCutover.abort(emptyTabs) };
+        }
+      }
       if (request.method.startsWith("browser.app.")) {
+        if (this.coldCutover?.admissionClosed && request.method === "browser.app.open") {
+          return { id: request.id, ok: false, error: { code: "app_cutover_active", message: "App Tab admission is closed while cutover is active" } };
+        }
         const { _host_generation: generation, ...params } = request.params ?? {};
         // Bound ephemeral instances cannot start/restore a stopped or crashed
         // browser. Only an explicit Open or ordinary tab request may start it.

@@ -146,6 +146,7 @@ response_policies! {
         UserAppViewFrontend,
         UserAppViewCallResult,
         AppViewInspected,
+        AppTabCutoverBarrier,
         UserAppViewsChanged,
         DebugBundleExported,
         McpServerInstalled,

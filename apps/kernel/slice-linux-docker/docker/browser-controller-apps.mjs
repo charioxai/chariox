@@ -141,28 +141,96 @@ const BRIDGE_SOURCE = `(() => {
     }
     return cutoverFenced;
   } });
-  Object.defineProperty(globalThis, "__charioxCutoverProtectOutgoing", { value: async (reason) => {
+  Object.defineProperty(globalThis, "__charioxCutoverProtectOutgoing", { value: async (reason, timeoutMs = 5000) => {
     globalThis.__charioxCutoverFence(true, reason);
-    try { await globalThis.__charioxAppDraftFlushed?.(); } catch {}
-    if (typeof globalThis.__charioxViewAgent?.exportCutoverDraft === "function") {
-      const exported = await globalThis.__charioxViewAgent.exportCutoverDraft(reason);
+    if (typeof globalThis.__charioxAppDraftFlushed === "function") {
+      try {
+        await globalThis.__charioxAppDraftFlushed();
+      } catch (error) {
+        return { ok: false, code: "form_draft_flush_failed", message: String(error?.message ?? error ?? "Form draft flush failed") };
+      }
+    }
+    const viewAgent = globalThis.__charioxViewAgent;
+    if (typeof viewAgent?.prepareCutover === "function") {
+      const prep = await viewAgent.prepareCutover(timeoutMs);
+      if (!prep || prep.ok !== true) {
+        return {
+          ok: false,
+          code: prep?.code || "before_update_failed",
+          message: prep?.message || "beforeUpdate handler failed during cutover capture",
+        };
+      }
+    } else if (typeof viewAgent?.prepareUpdate === "function") {
+      const prep = await viewAgent.prepareUpdate();
+      if (!prep || prep.ok !== true || prep.value?.saved !== true) {
+        return {
+          ok: false,
+          code: prep?.code || "before_update_timeout",
+          message: prep?.message || "beforeUpdate handler did not settle during cutover capture",
+        };
+      }
+    }
+    if (typeof viewAgent?.exportCutoverDraft === "function") {
+      const exported = await viewAgent.exportCutoverDraft(reason);
       if (exported && typeof exported === "object") return exported;
     }
     const localDrafts = {};
     try {
       for (let i = 0; i < (globalThis.localStorage?.length ?? 0); i++) {
         const k = globalThis.localStorage.key(i);
-        if (k && /^chariox\..*draft/i.test(k)) {
-          const v = globalThis.localStorage.getItem(k);
-          if (v && v !== "{}") localDrafts[k] = v;
-        }
+        if (!k) continue;
+        const v = globalThis.localStorage.getItem(k);
+        if (v && v !== "{}" && v !== "null") localDrafts[k] = v;
       }
-    } catch {}
-    const keys = Object.keys(localDrafts).sort();
-    if (keys.length > 0) {
-      return { dirty: true, entityId: keys[0], storageKey: keys[0], payload: localDrafts };
+    } catch (error) {
+      return { ok: false, code: "local_storage_unreadable", message: String(error?.message ?? error) };
     }
-    return { dirty: false };
+    const formDrafts = {};
+    if (typeof globalThis.indexedDB?.open === "function") {
+      try {
+        const entries = await new Promise((resolve, reject) => {
+          const req = globalThis.indexedDB.open("chariox-form-drafts", 1);
+          req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains("drafts")) req.result.createObjectStore("drafts");
+          };
+          req.onerror = () => reject(new Error("IndexedDB form-draft store unreadable"));
+          req.onsuccess = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains("drafts")) { db.close?.(); resolve({}); return; }
+            const tx = db.transaction("drafts", "readonly");
+            const store = tx.objectStore("drafts");
+            const out = {};
+            const cursorReq = store.openCursor();
+            cursorReq.onerror = () => { db.close?.(); reject(new Error("IndexedDB form-draft scan failed")); };
+            cursorReq.onsuccess = () => {
+              const cursor = cursorReq.result;
+              if (!cursor) { db.close?.(); resolve(out); return; }
+              const val = cursor.value;
+              if (val && typeof val === "object" && Object.keys(val).length > 0) {
+                out[String(cursor.key)] = val;
+              }
+              cursor.continue();
+            };
+          };
+        });
+        Object.assign(formDrafts, entries);
+      } catch (error) {
+        return { ok: false, code: "form_draft_unreadable", message: String(error?.message ?? error) };
+      }
+    }
+    const localKeys = Object.keys(localDrafts).sort();
+    const formKeys = Object.keys(formDrafts).sort();
+    if (localKeys.length > 0 || formKeys.length > 0) {
+      const storageKey = localKeys[0] ?? formKeys[0];
+      return {
+        ok: true,
+        dirty: true,
+        entityId: storageKey,
+        storageKey,
+        payload: { localStorage: localDrafts, formDrafts },
+      };
+    }
+    return { ok: true, dirty: false };
   } });
 })();`;
 
@@ -257,7 +325,7 @@ export class AppTabs {
     return true;
   }
 
-  constructor(browser, { restoreGraceMs = 30_000, windowMode = "fullscreen", idleMs = appViewIdleMs(), now = () => performance.now(), cutover = {} } = {}) {
+  constructor(browser, { restoreGraceMs = 30_000, windowMode = "fullscreen", idleMs = appViewIdleMs(), now = () => performance.now(), cutover = {}, navigationCommitTimeoutMs = 15_000 } = {}) {
     this.windowMode = windowMode;
     this.idleMs = idleMs;
     this.now = now;
@@ -274,14 +342,37 @@ export class AppTabs {
     this.nextFullscreenCheck = 0;
     this.restoreGraceMs = restoreGraceMs;
     this.orphanRestores = new Map();
+    this.navigationCommitTimeoutMs = navigationCommitTimeoutMs;
+    this.pendingNavigationCommits = new Map(); // sessionId -> { timer, previous, app }
     this.cutover = new AppCutoverBarrier(cutover);
+  }
+
+  armNavigationCommitTimeout(sessionId, app, previous) {
+    this.clearNavigationCommitTimeout(sessionId);
+    const entry = { app, previous, timer: null };
+    entry.timer = setTimeout(() => {
+      if (this.pendingNavigationCommits.get(sessionId) !== entry) return;
+      this.pendingNavigationCommits.delete(sessionId);
+      if (this.apps.get(sessionId) !== app) return;
+      Object.assign(app, previous);
+      void this.cutover.releaseOutgoingFence(this, sessionId, app).catch(() => {});
+    }, this.navigationCommitTimeoutMs);
+    entry.timer.unref?.();
+    this.pendingNavigationCommits.set(sessionId, entry);
+  }
+
+  clearNavigationCommitTimeout(sessionId) {
+    const existing = this.pendingNavigationCommits.get(sessionId);
+    if (!existing) return;
+    clearTimeout(existing.timer);
+    this.pendingNavigationCommits.delete(sessionId);
   }
 
   async beginCutover(params = {}) {
     return this.cutover.begin(this, params);
   }
 
-  resolveCutoverItem(params) {
+  async resolveCutoverItem(params) {
     return this.cutover.resolveItem(params);
   }
 
@@ -444,9 +535,14 @@ export class AppTabs {
         await this.cutover.protectOutgoingDocument(this, sessionId, open, { reason: "navigate" });
         Object.assign(open, { entry, assets: app.assets, page: app.page, ready: false });
         try {
-          await connection.send("Page.navigate", { url: `${origin}/` }, sessionId);
+          const navReply = await connection.send("Page.navigate", { url: `${origin}/` }, sessionId);
+          if (navReply?.errorText) {
+            throw new BrowserControllerError("app_navigation_failed", `App Tab navigation failed: ${navReply.errorText}`);
+          }
           open.ready = true;
+          this.armNavigationCommitTimeout(sessionId, open, previous);
         } catch (error) {
+          this.clearNavigationCommitTimeout(sessionId);
           Object.assign(open, previous);
           await this.cutover.releaseOutgoingFence(this, sessionId, open);
           throw error;
@@ -515,23 +611,23 @@ export class AppTabs {
     this.cutover.assertMutationAllowed(app.targetId, { kind: "reload", method: "reload" });
     const next = params.entry ?? "index.html";
     const nextAssets = assets(params.assets, next);
-    const previous = { entry: app.entry, assets: app.assets };
-    // The old page may be holding an unsaved draft: give it a bounded moment
-    // to prepare, then fence read-only and durably copy any outgoing draft
-    // before replacing assets and reloading.
-    await this.connection.send("Runtime.evaluate", {
-      expression: "globalThis.__charioxViewAgent?.prepareUpdate()", awaitPromise: true, returnByValue: true,
-    }, sessionId, { timeoutMs: UPDATE_SAFE_POINT_MS }).catch(() => {});
+    const previous = { entry: app.entry, assets: app.assets, ready: app.ready };
+    // Fence read-only, run registered beforeUpdate handlers, flush form drafts,
+    // and durably commit any outgoing draft before replacing assets and reloading.
     await this.cutover.protectOutgoingDocument(this, sessionId, app, { reason: "reload" });
     app.assets = nextAssets;
     app.entry = next;
     // Calls the old page queued are not the new page's: its promises go with it.
     this.calls = this.calls.filter((call) => call.target_id !== app.targetId);
     try {
-      await this.connection.send("Page.reload", { ignoreCache: true }, sessionId);
+      const reloadReply = await this.connection.send("Page.reload", { ignoreCache: true }, sessionId);
+      if (reloadReply?.errorText) {
+        throw new BrowserControllerError("app_reload_failed", `App Tab reload failed: ${reloadReply.errorText}`);
+      }
+      this.armNavigationCommitTimeout(sessionId, app, previous);
     } catch (error) {
-      app.assets = previous.assets;
-      app.entry = previous.entry;
+      this.clearNavigationCommitTimeout(sessionId);
+      Object.assign(app, previous);
       await this.cutover.releaseOutgoingFence(this, sessionId, app);
       throw error;
     }
@@ -582,6 +678,7 @@ export class AppTabs {
       return;
     }
     if (message?.method === "Target.detachedFromTarget") {
+      this.clearNavigationCommitTimeout(message.params?.sessionId);
       const detached = this.apps.get(message.params?.sessionId);
       this.apps.delete(message.params?.sessionId);
       this.cutover.onTargetDetached(detached);
@@ -591,6 +688,7 @@ export class AppTabs {
     const app = this.apps.get(message?.sessionId);
     if (!app) return;
     if (message.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
+      this.clearNavigationCommitTimeout(message.sessionId);
       app.document = message.params?.frame?.loaderId ?? null;
       app.pending.clear();
       app.agentRunning = null;

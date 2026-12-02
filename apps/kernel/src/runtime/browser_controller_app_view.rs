@@ -74,6 +74,10 @@ pub(crate) enum BrowserAppViewRequest {
         wait_ms: Option<u64>,
         deadline_ms: u64,
     },
+    /// L17 predecessor App Tab cutover barrier control.
+    CutoverBegin,
+    CutoverVerify,
+    CutoverAbort,
 }
 
 /// Only a person can project a Room App Tab; an agent names its own authority.
@@ -136,6 +140,9 @@ impl BrowserAppViewRequest {
             Self::Layout { .. } => "browser.app.layout",
             Self::Respond { .. } => "browser.app.respond",
             Self::Agent { .. } => "browser.app.agent",
+            Self::CutoverBegin => "browser.app.cutover.begin",
+            Self::CutoverVerify => "browser.app.cutover.verify",
+            Self::CutoverAbort => "browser.app.cutover.abort",
         }
     }
 

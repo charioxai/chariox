@@ -1160,3 +1160,57 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
     assert!(release.display_name.is_none() && release.icon.is_none());
     assert_eq!(serde_json::to_value(&release).unwrap(), bare);
 }
+
+#[test]
+fn app_tab_cutover_barrier_request_and_response_have_exact_protocol_shapes() {
+    assert_eq!(
+        LOCAL_DAEMON_PROTOCOL_VERSION,
+        crate::test_support::expected_local_protocol_version()
+    );
+    let begin = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+        action: AppTabCutoverBarrierAction::Begin,
+    });
+    let verify = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+        action: AppTabCutoverBarrierAction::Verify,
+    });
+    let abort = LocalDaemonRequest::AppTabCutoverBarrier(AppTabCutoverBarrierRequest {
+        action: AppTabCutoverBarrierAction::Abort,
+    });
+    assert_eq!(
+        serde_json::to_value(&begin).unwrap(),
+        serde_json::json!({ "AppTabCutoverBarrier": { "action": "begin" } })
+    );
+    assert_eq!(
+        serde_json::to_value(&verify).unwrap(),
+        serde_json::json!({ "AppTabCutoverBarrier": { "action": "verify" } })
+    );
+    assert_eq!(
+        serde_json::to_value(&abort).unwrap(),
+        serde_json::json!({ "AppTabCutoverBarrier": { "action": "abort" } })
+    );
+    for req in [&begin, &verify, &abort] {
+        let encoded = serde_json::to_vec(req).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<LocalDaemonRequest>(&encoded).unwrap(),
+            *req
+        );
+    }
+    let response = LocalDaemonResponse::AppTabCutoverBarrier {
+        ready: false,
+        blockers: vec![serde_json::json!({
+            "kind": "dirty_tab",
+            "targetId": "target-1",
+            "message": "Dirty App Tab requires verified resolution"
+        })],
+        state: serde_json::json!({
+            "action": "verify",
+            "admissionClosed": true,
+            "hosts": []
+        }),
+    };
+    let encoded_resp = serde_json::to_vec(&response).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<LocalDaemonResponse>(&encoded_resp).unwrap(),
+        response
+    );
+}

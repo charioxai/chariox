@@ -198,6 +198,9 @@ pub const SKILLS_V2_RUNTIME_CAPABILITY: &str = "skills_v2_runtime";
 /// advertise `skills_v2_runtime` and still reject that request, so clients gate on this one.
 pub const SKILLS_REPOSITORY_UPDATE_CAPABILITY: &str = "skills_repository_update_v581";
 
+/// L17 predecessor App Tab cutover barrier capability advertised by running kernels.
+pub const APP_TAB_CUTOVER_BARRIER_CAPABILITY: &str = "app_tab_cutover_barrier_v1";
+
 /// Shared by direct kernel status and relay discovery. These advertise support,
 /// not authorization; every operation still checks its caller and home binding.
 pub const RUNTIME_CONTROL_CAPABILITIES: &[&str] = &[
@@ -216,6 +219,7 @@ pub const RUNTIME_CONTROL_CAPABILITIES: &[&str] = &[
     crate::provider_account_copy::PROVIDER_ACCOUNT_COPY_OPENCODE_CAPABILITY,
     VIEWER_DENSITY_STILLS_CAPABILITY,
     DISPLAY_RESIZE_REBIND_CAPABILITY,
+    APP_TAB_CUTOVER_BARRIER_CAPABILITY,
 ];
 
 /// MP-08/MP-11 (row 341): `display_subscribe` accepts `viewer_density_stills`. Viewers ask for it only of a kernel that

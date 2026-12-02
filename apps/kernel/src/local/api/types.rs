@@ -710,4 +710,6 @@ pub use workspace::*;
 /// `GatewayCommandStatus` (`not_run`, `running`, `ran` with the original result, `interrupted`, `expired`).
 /// Local 1016 (additive, row 652): the owner view's `Publish` may carry `browser` (the viewer's delivered frames/s, path and input-to-paint
 /// per Room Browser pane) and `snapshot` (one JPEG answering `snapshot_wanted`, a new count on `OwnerViewStatus`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1022;
+/// Protocol 1023 adds LocalDaemonRequest::AppTabCutoverBarrier and advertises
+/// `app_tab_cutover_barrier_v1` in RelayStatus capabilities for L17 cutover gating.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1023;

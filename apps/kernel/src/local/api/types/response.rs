@@ -272,6 +272,11 @@ pub enum LocalDaemonResponse {
     ConnectorsListed { connectors: Vec<CharioxConnectorDefinition>, },
     ConnectorTested { execution: ConnectorExecution, },
     RelayStatus { status: RelayStatus, },
+    AppTabCutoverBarrier {
+        ready: bool,
+        blockers: Vec<serde_json::Value>,
+        state: serde_json::Value,
+    },
     RelayConfigured { status: RelayStatus, },
     CloudRelayStatus { profile: Option<CloudRelayProfile>, },
     CloudRelayLoginStarted { login: CloudRelayLoginStart, },

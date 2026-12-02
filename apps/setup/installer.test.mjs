@@ -8,6 +8,7 @@ import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
 import { cliCompletionText, installLocal, targetPlatform, publicUrl } from "./installer.mjs"
+import { runSetup } from "./main.mjs"
 import { setupFixture } from "./fixture.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { command, runMachine, requireUserManager } from "./machine/remote.mjs"
@@ -67,11 +68,17 @@ test("MP-07 explicit upgrade is atomic, verifies original pins and rolls back fa
   const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
   const before = await readFile(join(h.root, "install.json")), state = join(h.home, ".chariox/dev/machines/local/sentinel"); await writeFile(state, "private state stays")
   let readyCalls = 0
-  const upgrade = { ...h.options, version: next.version, action: "upgrade", kernelCommand: async () => { if (++readyCalls === 1) return { connected: true, appTabCutoverBarrier: true }; throw new Error("relay unavailable") } }
+  const cleanCutover = args => {
+    if (args[0] === "--owner-managed-cutover-begin") return { status: "ready", blockers: [] }
+    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [] }
+    if (args[0] === "--owner-managed-cutover-abort") return { aborted: true }
+    return null
+  }
+  const upgrade = { ...h.options, version: next.version, action: "upgrade", kernelCommand: async args => { const cut = cleanCutover(args); if (cut) return cut; if (++readyCalls === 1) return { connected: true, appTabCutoverBarrier: true }; throw new Error("relay unavailable") } }
   await assert.rejects(installLocal(upgrade), /relay unavailable/)
   assert.deepEqual(await readFile(join(h.root, "install.json")), before)
   assert.equal(await readlink(join(h.root, "current")), `releases/${h.f.digest.slice(7)}`)
-  assert.equal((await installLocal({ ...upgrade, kernelCommand: async () => ({ connected: true, appTabCutoverBarrier: true }) })).status, "upgraded")
+  assert.equal((await installLocal({ ...upgrade, kernelCommand: async args => cleanCutover(args) ?? ({ connected: true, appTabCutoverBarrier: true }) })).status, "upgraded")
   assert.equal(await readlink(join(h.root, "current")), `releases/${next.digest.slice(7)}`)
   assert.equal(await readFile(state, "utf8"), "private state stays")
 })
@@ -99,7 +106,10 @@ for (const cached of [false, true]) {
         await assert.rejects(runMachine({ action: "remove", installId: "local", port: 55139, releaseDigest: h.f.digest }, { home: h.home, serviceManager: h.options.serviceManager }), /another install operation owns/)
       }
       const upgrade = installLocal({ ...h.options, version: next.version, action: "upgrade",
-        kernelCommand: async () => {
+        kernelCommand: async args => {
+          if (args[0] === "--owner-managed-cutover-begin") return { status: "ready", blockers: [] }
+          if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [] }
+          if (args[0] === "--owner-managed-cutover-abort") return { aborted: true }
           await held(++readiness === 1)
           if (rollback && readiness === 2) throw new Error("synthetic readiness failure")
           return { connected: true, appTabCutoverBarrier: true, kernelId: "kernel", machineId: "machine", userId: "owner", publicKeyThumbprint: "pin" }
@@ -175,7 +185,13 @@ test("MP-07 interrupted activation rolls back its signed journal before repair a
   const root = join(h.dir, "interrupted"); await mkdir(root); const next = await setupFixture(root, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
   // Retain a verified target from a failed upgrade, then reproduce the post-activation/pre-marker seam.
   let attempts = 0
-  await assert.rejects(installLocal({ ...h.options, version: next.version, action: "upgrade", kernelCommand: async () => { if (++attempts === 1) return { connected: true, appTabCutoverBarrier: true }; throw new Error("interrupted readiness") } }))
+  await assert.rejects(installLocal({ ...h.options, version: next.version, action: "upgrade", kernelCommand: async args => {
+    if (args[0] === "--owner-managed-cutover-begin") return { status: "ready", blockers: [] }
+    if (args[0] === "--owner-managed-cutover-verify") return { ready: true, blockers: [] }
+    if (args[0] === "--owner-managed-cutover-abort") return { aborted: true }
+    if (++attempts === 1) return { connected: true, appTabCutoverBarrier: true }
+    throw new Error("interrupted readiness")
+  } }))
   await rm(join(h.root, "current")); await symlink(`releases/${next.digest.slice(7)}`, join(h.root, "current"))
   await writeFile(join(h.root, "upgrade.json"), JSON.stringify({ previous, target: next.digest }), { mode: 0o600 })
   assert.equal((await installLocal({ ...h.options, action: "repair" })).releaseDigest, previous.releaseDigest)
@@ -495,4 +511,140 @@ test("L17 attested upgrade runs cutover barrier before stopping host, aborts cle
   })
   assert.equal(result.status, "upgraded")
   assert.deepEqual(events, ["begin", "verify", "disable"])
+})
+
+test("L17 default Setup upgrade entry point requires host-wide kernel cutover barrier and fails closed on dirty background Tab without injected barrier", async t => {
+  const h = await harness(t); await installLocal(h.options)
+  const nextDir = join(h.dir, "next"); await mkdir(nextDir)
+  const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
+  const kernelCalls = []
+  h.calls.length = 0
+
+  // Real runSetup CLI path (no options.cutoverBarrier injected): MUST invoke
+  // --owner-managed-cutover-begin and --owner-managed-cutover-verify, and abort on dirty background Tab.
+  await assert.rejects(
+    runSetup(
+      {
+        ...h.options,
+        controlPlaneUrl: h.options.apiUrl,
+        kernelCommand: async args => {
+          kernelCalls.push(args[0])
+          if (args[0] === "--owner-managed-ready") return { connected: true, appTabCutoverBarrier: true }
+          if (args[0] === "--owner-managed-cutover-begin") return { status: "holding", blockers: [{ kind: "dirty_tab", background: true, message: "dirty background sheet" }] }
+          if (args[0] === "--owner-managed-cutover-verify") return { ready: false, blockers: [{ kind: "dirty_tab", background: true, message: "dirty background sheet" }] }
+          if (args[0] === "--owner-managed-cutover-abort") return { aborted: true }
+          throw new Error(`unexpected kernel call: ${args[0]}`)
+        },
+      },
+      ["--upgrade", "--release-version", next.version],
+    ),
+    /dirty background sheet/i,
+  )
+  assert.deepEqual(kernelCalls, [
+    "--owner-managed-ready",
+    "--owner-managed-cutover-begin",
+    "--owner-managed-cutover-verify",
+    "--owner-managed-cutover-abort",
+  ])
+  assert.equal(h.calls.some(args => args[0] === "disable"), false, "dirty background Tab must hold before stopping host")
+  await assert.rejects(lstat(join(h.root, "upgrade.json")), { code: "ENOENT" })
+})
+
+test("L17 runSetup --upgrade --offline-upgrade works on macOS launchdManager and keeps predecessor stopped across interrupted recovery", async t => {
+  // Reject --offline-upgrade without --upgrade.
+  await assert.rejects(
+    runSetup({ version: "0.3.0", controlPlaneUrl: "http://127.0.0.1:1" }, ["--offline-upgrade"]),
+    /--offline-upgrade can only be used with --upgrade/i,
+  )
+
+  // macOS launchdManager offline upgrade path: verify launchdManager accepts the show query!
+  const hMac = await harness(t, { platform: "darwin-arm64" })
+  const plistPath = join(hMac.home, "Library/LaunchAgents/com.chariox.kernel.local.plist")
+  let loaded = false
+  const launchctlCalls = []
+  const macServiceManager = launchdManager(hMac.home, "local", async (_program, args) => {
+    launchctlCalls.push(args)
+    if (args[0] === "print" && args[1].includes("com.chariox.kernel.local")) {
+      if (!loaded) throw new Error("not loaded")
+      return `path = ${plistPath}\n`
+    }
+    if (args[0] === "print") return "domain ok\n"
+    if (args[0] === "print-disabled") return '"com.chariox.kernel.local" => false\n'
+    if (args[0] === "bootout") { loaded = false; return "" }
+    if (args[0] === "bootstrap") { loaded = true; return "" }
+    return ""
+  })
+  await installLocal({ ...hMac.options, serviceManager: macServiceManager })
+  const nextDir = join(hMac.dir, "next"); await mkdir(nextDir)
+  const next = await setupFixture(nextDir, { version: "0.4.0", keys: hMac.f.keys, platform: "darwin-arm64" }); await hMac.serve(next)
+
+  // While loaded=true, --upgrade --offline-upgrade refuses through real launchdManager.
+  loaded = true
+  await assert.rejects(
+    runSetup(
+      { ...hMac.options, controlPlaneUrl: hMac.options.apiUrl, serviceManager: macServiceManager },
+      ["--upgrade", "--offline-upgrade", "--release-version", next.version],
+    ),
+    /offline upgrade requires the existing kernel service to be stopped/i,
+  )
+
+  // Once stopped (loaded=false), --upgrade --offline-upgrade succeeds through real launchdManager!
+  loaded = false
+  await runSetup(
+    {
+      ...hMac.options,
+      controlPlaneUrl: hMac.options.apiUrl,
+      serviceManager: macServiceManager,
+      kernelCommand: async () => ({ connected: true, appTabCutoverBarrier: true }),
+    },
+    ["--upgrade", "--offline-upgrade", "--release-version", next.version],
+  )
+  assert.equal(await readlink(join(hMac.root, "current")), `releases/${next.digest.slice(7)}`)
+
+  // Interrupted offline upgrade journal (predecessorStopped: true) MUST keep predecessor stopped on recovery
+  // so retrying --upgrade --offline-upgrade succeeds instead of restarting predecessor and refusing!
+  const hLin = await harness(t); await installLocal(hLin.options)
+  const previous = JSON.parse(await readFile(join(hLin.root, "install.json")))
+  const nextLinDir = join(hLin.dir, "next-lin"); await mkdir(nextLinDir)
+  const nextLin = await setupFixture(nextLinDir, { version: "0.4.0", keys: hLin.f.keys }); await hLin.serve(nextLin)
+  let activeState = "inactive"
+  const unitPath = join(hLin.home, ".config/systemd/user/chariox-machine-local.service")
+  const linServiceManager = async args => {
+    hLin.calls.push(args)
+    if (args[0] === "enable" && args.includes("--now")) activeState = "active"
+    if (args[0] === "disable" && args.includes("--now")) activeState = "inactive"
+    return `LoadState=loaded\nFragmentPath=${unitPath}\nDropInPaths=\nActiveState=${activeState}\nUnitFileState=disabled\n`
+  }
+  // First offline upgrade fails readiness -> rolls back keeping predecessor stopped (activeState stays inactive).
+  await assert.rejects(
+    installLocal({
+      ...hLin.options,
+      version: nextLin.version,
+      action: "upgrade",
+      offlineUpgrade: true,
+      serviceManager: linServiceManager,
+      kernelCommand: async () => { throw new Error("post-activation fail") },
+    }),
+    /post-activation fail/,
+  )
+  assert.equal(activeState, "inactive", "synchronous offline rollback must keep predecessor stopped")
+  // Simulate crash mid-offline-upgrade leaving upgrade.json with predecessorStopped: true and current pointing to nextLin.
+  await rm(join(hLin.root, "current"))
+  await symlink(`releases/${nextLin.digest.slice(7)}`, join(hLin.root, "current"))
+  await writeFile(
+    join(hLin.root, "upgrade.json"),
+    JSON.stringify({ previous, target: nextLin.digest, predecessorStopped: true }),
+    { mode: 0o600 },
+  )
+  // Retrying --upgrade --offline-upgrade recovers the journal WITHOUT restarting predecessor, then upgrades cleanly!
+  const recoveredUpgrade = await installLocal({
+    ...hLin.options,
+    version: nextLin.version,
+    action: "upgrade",
+    offlineUpgrade: true,
+    serviceManager: linServiceManager,
+    kernelCommand: async () => ({ connected: true, appTabCutoverBarrier: true }),
+  })
+  assert.equal(recoveredUpgrade.status, "upgraded")
+  assert.equal(await readlink(join(hLin.root, "current")), `releases/${nextLin.digest.slice(7)}`)
 })

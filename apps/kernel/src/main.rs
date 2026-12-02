@@ -97,6 +97,9 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
         }
         mode @ (kernel_arguments::Command::OwnerManagedEnroll
         | kernel_arguments::Command::OwnerManagedReady
+        | kernel_arguments::Command::OwnerManagedCutoverBegin
+        | kernel_arguments::Command::OwnerManagedCutoverVerify
+        | kernel_arguments::Command::OwnerManagedCutoverAbort
         | kernel_arguments::Command::OwnerManagedSelfEnroll
         | kernel_arguments::Command::OwnerManagedDeviceEnroll) => {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -119,6 +122,24 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
                     }
                     kernel_arguments::Command::OwnerManagedReady => {
                         chariox_kernel::owner_managed_bootstrap::wait_ready().await
+                    }
+                    kernel_arguments::Command::OwnerManagedCutoverBegin => {
+                        chariox_kernel::owner_managed_bootstrap::run_cutover_barrier(
+                            chariox_kernel::local::AppTabCutoverBarrierAction::Begin,
+                        )
+                        .await
+                    }
+                    kernel_arguments::Command::OwnerManagedCutoverVerify => {
+                        chariox_kernel::owner_managed_bootstrap::run_cutover_barrier(
+                            chariox_kernel::local::AppTabCutoverBarrierAction::Verify,
+                        )
+                        .await
+                    }
+                    kernel_arguments::Command::OwnerManagedCutoverAbort => {
+                        chariox_kernel::owner_managed_bootstrap::run_cutover_barrier(
+                            chariox_kernel::local::AppTabCutoverBarrierAction::Abort,
+                        )
+                        .await
                     }
                     _ => unreachable!(),
                 }

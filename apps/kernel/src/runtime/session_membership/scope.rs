@@ -890,6 +890,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::ListConnectors(_)
         | LocalDaemonRequest::TestConnector(_)
         | LocalDaemonRequest::RelayStatus(_)
+        | LocalDaemonRequest::AppTabCutoverBarrier(_)
         | LocalDaemonRequest::ConfigureRelay(_)
         | LocalDaemonRequest::CloudRelayStatus(_)
         | LocalDaemonRequest::StartCloudRelayLogin(_)

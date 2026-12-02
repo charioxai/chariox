@@ -171,6 +171,7 @@ export class HostChromium {
     }
     let environment = platformPolicy(process.platform).launchEnvironment(this.browserUser ? this.browserUser.environment(this.environment) : this.environment);
     const profile = this.browserUser ? await this.browserUser.directory('profile') : path.join(this.root, "profile");
+    this.profileDir = profile;
     await mkdir(profile, { recursive: true, mode: 0o700 });
     // Refuse a live profile owner before launching Chromium. Never
     // adopt an existing Chromium, delete singleton locks, or steal its profile.

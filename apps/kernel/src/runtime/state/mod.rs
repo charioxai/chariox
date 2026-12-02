@@ -63,6 +63,7 @@ mod app_automation_owned_state;
 mod app_connection_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_control_requests;
+mod app_cutover_runtime;
 mod app_dev_runtime;
 mod app_event_delivery_owned_state;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -403,6 +404,7 @@ struct KernelRuntimeOwnedState {
         std::sync::Mutex<BTreeMap<String, crate::transport::relay_peer::LeasedComputerGrant>>,
     >,
     app_grant_epochs: Arc<capability_grant_runtime::AppGrantEpochs>,
+    app_tab_cutover_active: Arc<std::sync::atomic::AtomicBool>,
     browser_controller_processes:
         crate::runtime::browser_controller_process::BrowserControllerProcessStore,
     browser_import_admission: crate::runtime::browser_import_admission::BrowserImportAdmission,
@@ -1384,6 +1386,7 @@ impl KernelRuntimeState {
                 leased_computer_changes: Default::default(),
                 leased_computer_grants: Default::default(),
                 app_grant_epochs: Arc::default(),
+                app_tab_cutover_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 browser_controller_processes:
                     crate::runtime::browser_controller_process::BrowserControllerProcessStore::from_environment(),
                 browser_import_admission:

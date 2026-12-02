@@ -305,22 +305,58 @@ fn require_home_folder(root: Option<&str>) -> Result<(), DaemonError> {
         }),
     }
 }
-fn ready_identity(config: &DaemonConfig) -> Result<Value, DaemonError> {
+fn ready_identity(
+    config: &DaemonConfig,
+    app_tab_cutover_barrier: bool,
+) -> Result<Value, DaemonError> {
     let mut identity = public_identity(config)?;
     identity["connected"] = json!(true);
-    identity["appTabCutoverBarrier"] = json!(true);
+    identity["appTabCutoverBarrier"] = json!(app_tab_cutover_barrier);
     Ok(identity)
 }
+
+async fn connect_local_ws_with_token(
+    config: &DaemonConfig,
+    token: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    DaemonError,
+> {
+    let mut request = config
+        .kernel_websocket_url()
+        .into_client_request()
+        .map_err(|_| error())?;
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {}", token.trim())).map_err(|_| error())?,
+    );
+    let (ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|_| error())?;
+    Ok(ws)
+}
+
+async fn connect_local_ws(
+    config: &DaemonConfig,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    DaemonError,
+> {
+    let path = DaemonConfig::default_kernel_local_auth_token_path(config.kernel_websocket_port);
+    let token = Zeroizing::new(std::fs::read_to_string(path).map_err(|_| error())?);
+    connect_local_ws_with_token(config, &token).await
+}
+
 pub async fn wait_ready() -> Result<(), DaemonError> {
     require_explicit_root()?;
     let config = DaemonConfig::load_from_env()?;
-    let identity = ready_identity(&config)?;
+    let _ = public_identity(&config)?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
-        if tokio::time::timeout(std::time::Duration::from_secs(3), ready_once(&config))
-            .await
-            .is_ok_and(|r| r.is_ok())
+        if let Ok(Ok(app_tab_cutover_barrier)) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), ready_once(&config)).await
         {
+            let identity = ready_identity(&config, app_tab_cutover_barrier)?;
             println!("{identity}");
             return Ok(());
         }
@@ -330,20 +366,18 @@ pub async fn wait_ready() -> Result<(), DaemonError> {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
 }
-async fn ready_once(config: &DaemonConfig) -> Result<(), DaemonError> {
-    let path = DaemonConfig::default_kernel_local_auth_token_path(config.kernel_websocket_port);
-    let token = Zeroizing::new(std::fs::read_to_string(path).map_err(|_| error())?);
-    let mut request = config
-        .kernel_websocket_url()
-        .into_client_request()
-        .map_err(|_| error())?;
-    request.headers_mut().insert(
-        "authorization",
-        HeaderValue::from_str(&format!("Bearer {}", token.trim())).map_err(|_| error())?,
-    );
-    let (mut ws, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|_| error())?;
+
+async fn ready_once(config: &DaemonConfig) -> Result<bool, DaemonError> {
+    let ws = connect_local_ws(config).await?;
+    ready_once_on_stream(config, ws).await
+}
+
+async fn ready_once_on_stream(
+    config: &DaemonConfig,
+    mut ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Result<bool, DaemonError> {
     // MP-07 / MP-08: each observation must bypass prior command receipts.
     let request_id = format!("byom-ready-{:016x}", rand::random::<u64>());
     ws.send(Message::Text(
@@ -367,11 +401,101 @@ async fn ready_once(config: &DaemonConfig) -> Result<(), DaemonError> {
             {
                 return Err(error());
             }
+            let app_tab_cutover_barrier = status["capabilities"].as_array().is_some_and(|caps| {
+                caps.iter().any(|cap| {
+                    cap.as_str() == Some(crate::local::APP_TAB_CUTOVER_BARRIER_CAPABILITY)
+                })
+            });
             ws.close(None).await.map_err(|_| error())?;
-            return Ok(());
+            return Ok(app_tab_cutover_barrier);
         }
     }
     Err(error())
+}
+
+pub async fn run_cutover_barrier(
+    action: crate::local::AppTabCutoverBarrierAction,
+) -> Result<(), DaemonError> {
+    require_explicit_root()?;
+    let config = DaemonConfig::load_from_env()?;
+    let _ = public_identity(&config)?;
+    let payload = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        cutover_barrier_once(&config, action),
+    )
+    .await
+    .map_err(|_| DaemonError::LocalTransport {
+        operation: "owner-managed cutover barrier",
+        message: "timed out waiting for running kernel cutover barrier response".into(),
+    })??;
+    println!("{payload}");
+    Ok(())
+}
+
+async fn cutover_barrier_once(
+    config: &DaemonConfig,
+    action: crate::local::AppTabCutoverBarrierAction,
+) -> Result<Value, DaemonError> {
+    let ws = connect_local_ws(config).await?;
+    cutover_barrier_on_stream(ws, action).await
+}
+
+async fn cutover_barrier_on_stream(
+    mut ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    action: crate::local::AppTabCutoverBarrierAction,
+) -> Result<Value, DaemonError> {
+    let request_id = format!("byom-cutover-{:016x}", rand::random::<u64>());
+    let request = crate::local::LocalDaemonRequest::AppTabCutoverBarrier(
+        crate::local::AppTabCutoverBarrierRequest { action },
+    );
+    ws.send(Message::Text(
+        json!({"type":"request","request_id":request_id,"request":request})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .map_err(|_| DaemonError::LocalTransport {
+        operation: "owner-managed cutover barrier",
+        message: "failed to send cutover barrier request to running kernel".into(),
+    })?;
+    while let Some(frame) = ws.next().await {
+        let frame = frame.map_err(|_| DaemonError::LocalTransport {
+            operation: "owner-managed cutover barrier",
+            message: "failed to read cutover barrier response from running kernel".into(),
+        })?;
+        if let Message::Text(text) = frame {
+            let value: Value =
+                serde_json::from_str(&text).map_err(|_| DaemonError::LocalTransport {
+                    operation: "owner-managed cutover barrier",
+                    message: "invalid JSON response from running kernel".into(),
+                })?;
+            if value["request_id"] != request_id {
+                continue;
+            }
+            let _ = ws.close(None).await;
+            if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
+                return Err(DaemonError::LocalTransport {
+                    operation: "owner-managed cutover barrier",
+                    message: format!("running kernel refused cutover barrier request: {err}"),
+                });
+            }
+            let barrier = value["response"]["AppTabCutoverBarrier"].clone();
+            if !barrier.is_object() || barrier.get("ready").and_then(Value::as_bool).is_none() {
+                return Err(DaemonError::LocalTransport {
+                    operation: "owner-managed cutover barrier",
+                    message: "running kernel returned an unexpected cutover barrier response"
+                        .into(),
+                });
+            }
+            return Ok(barrier);
+        }
+    }
+    Err(DaemonError::LocalTransport {
+        operation: "owner-managed cutover barrier",
+        message: "connection closed before running kernel answered cutover barrier request".into(),
+    })
 }
 
 #[cfg(test)]
@@ -392,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_identity_attests_l17_app_tab_cutover_barrier() {
+    fn ready_identity_reflects_live_kernel_cutover_barrier_capability() {
         let mut config = DaemonConfig::for_tests();
         let thumbprint =
             crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
@@ -418,9 +542,118 @@ mod tests {
             cloud_session_expires_at_ms: None,
             token_expires_at_ms: None,
         });
-        let identity = ready_identity(&config).expect("ready identity must build");
-        assert_eq!(identity["connected"], json!(true));
-        assert_eq!(identity["appTabCutoverBarrier"], json!(true));
+        let unattested = ready_identity(&config, false).expect("ready identity must build");
+        assert_eq!(unattested["connected"], json!(true));
+        assert_eq!(unattested["appTabCutoverBarrier"], json!(false));
+        let attested = ready_identity(&config, true).expect("ready identity must build");
+        assert_eq!(attested["connected"], json!(true));
+        assert_eq!(attested["appTabCutoverBarrier"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn ready_once_reads_running_kernel_capability_and_cutover_barrier_roundtrips() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = DaemonConfig::for_tests();
+        config.kernel_websocket_host = "127.0.0.1".into();
+        config.kernel_websocket_port = port;
+        let daemon_id = config.daemon_id.clone();
+        let machine_id = config.host_machine_id.clone();
+
+        // 1. Pre-L17 running kernel (no app_tab_cutover_barrier_v1 in RelayStatus capabilities) -> false
+        let server_pre = tokio::spawn({
+            let daemon_id = daemon_id.clone();
+            let machine_id = machine_id.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                if let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let reply = json!({
+                        "request_id": req["request_id"],
+                        "response": {
+                            "RelayStatus": {
+                                "status": {
+                                    "connected": true,
+                                    "daemon_id": daemon_id,
+                                    "machine_id": machine_id,
+                                    "capabilities": ["kernel_gateway_v1"]
+                                }
+                            }
+                        }
+                    });
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                listener
+            }
+        });
+        let ws = connect_local_ws_with_token(&config, "test-token")
+            .await
+            .unwrap();
+        let pre_cap = ready_once_on_stream(&config, ws).await.unwrap();
+        assert!(
+            !pre_cap,
+            "pre-L17 running kernel must NOT attest cutover barrier"
+        );
+        let listener = server_pre.await.unwrap();
+
+        // 2. L17 running kernel (advertises app_tab_cutover_barrier_v1) -> true, then cutover Verify roundtrip
+        let server_l17 = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                if let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let reply = if req["request"].get("RelayStatus").is_some() {
+                        json!({
+                            "request_id": req["request_id"],
+                            "response": {
+                                "RelayStatus": {
+                                    "status": {
+                                        "connected": true,
+                                        "daemon_id": daemon_id,
+                                        "machine_id": machine_id,
+                                        "capabilities": [crate::local::APP_TAB_CUTOVER_BARRIER_CAPABILITY]
+                                    }
+                                }
+                            }
+                        })
+                    } else {
+                        assert_eq!(req["request"]["AppTabCutoverBarrier"]["action"], "verify");
+                        json!({
+                            "request_id": req["request_id"],
+                            "response": {
+                                "AppTabCutoverBarrier": {
+                                    "ready": false,
+                                    "blockers": [{"kind": "dirty_tab", "message": "Dirty background App Tab"}],
+                                    "state": {"action": "verify", "admissionClosed": true, "hosts": []}
+                                }
+                            }
+                        })
+                    };
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let ws = connect_local_ws_with_token(&config, "test-token")
+            .await
+            .unwrap();
+        let l17_cap = ready_once_on_stream(&config, ws).await.unwrap();
+        assert!(l17_cap, "L17 running kernel must attest cutover barrier");
+        let ws = connect_local_ws_with_token(&config, "test-token")
+            .await
+            .unwrap();
+        let verify =
+            cutover_barrier_on_stream(ws, crate::local::AppTabCutoverBarrierAction::Verify)
+                .await
+                .unwrap();
+        assert_eq!(verify["ready"], json!(false));
+        assert_eq!(verify["blockers"][0]["kind"], json!("dirty_tab"));
+        server_l17.await.unwrap();
     }
 }
 

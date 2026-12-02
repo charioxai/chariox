@@ -72,6 +72,7 @@ pub enum LocalDaemonRequest {
     DisableAppAutomation(DisableAppAutomationRequest),
     PauseAppAutomation(PauseAppAutomationRequest),
     OpenAppView(OpenAppViewRequest),
+    AppTabCutoverBarrier(AppTabCutoverBarrierRequest),
     InspectAppView(InspectAppViewRequest),
     ClientAppView(ClientAppViewRequest),
     OpenUserAppView(OpenUserAppViewRequest),

@@ -53,7 +53,12 @@ async function handleBrowserControllerRequestInner(
 ) {
   // Installed on the first request so the connection hook exists before any
   // command (not only App commands) reconnects the browser.
-  if (browser && typeof browser === "object") browser.appTabs ??= new AppTabs(browser);
+  if (browser && typeof browser === "object") {
+    const profileDir = process.env.CHARIOX_BROWSER_PROFILE_DIR ?? process.env.CHROME_PROFILE ?? null;
+    const recoveryDir = process.env.CHARIOX_APP_CUTOVER_RECOVERY_DIR
+      ?? (profileDir ? path.join(path.dirname(profileDir), "cutover-recovery") : null);
+    browser.appTabs ??= new AppTabs(browser, { cutover: { profileDir, recoveryDir } });
+  }
   if (!request || !Number.isSafeInteger(request.id) || request.id <= 0) {
     return errorResponse(request?.id ?? null, "invalid_request", "request id must be a positive integer");
   }

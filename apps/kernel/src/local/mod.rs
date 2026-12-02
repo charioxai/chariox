@@ -286,8 +286,8 @@ pub use api::{
     WorkspaceLiveSyncFooterState, WorkspaceLiveSyncGroupStatus, WorkspaceLiveSyncIgnoreStatus,
     WorkspaceLiveSyncStatus, WorkspaceLiveSyncTargetState, WorkspaceLiveSyncTargetStatus,
     WorkspaceRepoFileEntry, WorkspaceRepoFileListing, WorkspaceWorktreeRecord,
-    DEPLOYMENT_CREDENTIAL_ENROLLMENT_SERVICE_SUBJECT_PREFIX, LOCAL_DAEMON_PROTOCOL_VERSION,
-    PASSKEY_REMEMBER_MAX_MINUTES, RUNTIME_CONTROL_CAPABILITIES,
+    APP_TAB_CUTOVER_BARRIER_CAPABILITY, DEPLOYMENT_CREDENTIAL_ENROLLMENT_SERVICE_SUBJECT_PREFIX,
+    LOCAL_DAEMON_PROTOCOL_VERSION, PASSKEY_REMEMBER_MAX_MINUTES, RUNTIME_CONTROL_CAPABILITIES,
     SKILLS_REPOSITORY_UPDATE_CAPABILITY, SKILLS_V2_RUNTIME_CAPABILITY,
 };
 pub use api::{
@@ -297,7 +297,8 @@ pub use api::{
     AppEventSummary, AppFileContents, AppFrontendAsset, AppFrontendBundle, AppHostAction,
     AppInboxConnection, AppInboxRouteRequest, AppInboxRouteSummary, AppInstallationRequest,
     AppInstallationSummary, AppLogEntrySummary, AppReleaseSummary, AppRequestErrorCode,
-    AppSetInstallation, AppStandingSummary, AppUpdatePhase, AppUpdateSummary, AppViewChannelError,
+    AppSetInstallation, AppStandingSummary, AppTabCutoverBarrierAction,
+    AppTabCutoverBarrierRequest, AppUpdatePhase, AppUpdateSummary, AppViewChannelError,
     AppWorkerAction, AppWorkerPhase, AppWorkerRequest, AppWorkerSummary, CallUserAppViewRequest,
     ClientAppViewDescriptor, ClientAppViewRequest, ClientAppViewResponse, ClientAppViewTrust,
     ConfigureAppAutomationRequest, ControlAppWorkerRequest, CreateAppInboxRouteRequest,

@@ -1,356 +1,493 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { AppTabs } from "./browser-controller-apps.mjs";
+import vm from "node:vm";
 
-const asset = (path, text, contentType = "text/html") => ({
+import { AppTabs } from "./browser-controller-apps.mjs";
+import { readProfileDraftsFromDisk } from "./browser-controller-app-cutover.mjs";
+
+const asset = (path, body, content_type = "text/html") => ({
   path,
-  content_type: contentType,
-  body_base64: Buffer.from(text).toString("base64"),
+  content_type,
+  body_base64: Buffer.from(body).toString("base64"),
 });
 
-function fakeBrowser({ onEvaluate } = {}) {
-  let nextId = 0;
-  const listeners = new Set();
+function sha256Hex(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function encodeVarint(n) {
+  const bytes = [];
+  let v = n;
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80);
+    v = Math.floor(v / 128);
+  }
+  bytes.push(v);
+  return Buffer.from(bytes);
+}
+
+/** Builds a minimal real LevelDB WriteBatch .log file containing Put records. */
+function buildLevelDbLog(entries, startSeq = 1) {
+  const ops = [];
+  for (const { key, value, type = 1 } of entries) {
+    const kBuf = Buffer.isBuffer(key) ? key : Buffer.from(key);
+    if (type === 1) {
+      const vBuf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      ops.push(Buffer.concat([Buffer.from([1]), encodeVarint(kBuf.length), kBuf, encodeVarint(vBuf.length), vBuf]));
+    } else {
+      ops.push(Buffer.concat([Buffer.from([0]), encodeVarint(kBuf.length), kBuf]));
+    }
+  }
+  const header = Buffer.alloc(12);
+  header.writeBigUInt64LE(BigInt(startSeq), 0);
+  header.writeUInt32LE(entries.length, 8);
+  const batch = Buffer.concat([header, ...ops]);
+  const recHeader = Buffer.alloc(7);
+  recHeader.writeUInt32LE(0, 0); // CRC not checked by reader
+  recHeader.writeUInt16LE(batch.length, 4);
+  recHeader[6] = 1; // FULL record
+  return Buffer.concat([recHeader, batch]);
+}
+
+/** Builds a minimal Snappy-compressed stream (literal-only for deterministic verification). */
+function snappyCompressLiteral(raw) {
+  const len = raw.length;
+  const parts = [encodeVarint(len)];
+  let pos = 0;
+  while (pos < len) {
+    const chunk = raw.subarray(pos, Math.min(pos + 60, len));
+    parts.push(Buffer.from([(chunk.length - 1) << 2]), chunk);
+    pos += chunk.length;
+  }
+  return Buffer.concat(parts);
+}
+
+/** Builds a minimal valid LevelDB .ldb SSTable with Snappy-compressed data block. */
+function buildLevelDbTable(entries) {
+  const sorted = [...entries].sort((a, b) => Buffer.compare(a.key, b.key));
+  const dataParts = [];
+  for (const { key, value, seq = 1, type = 1 } of sorted) {
+    const tag = Buffer.alloc(8);
+    tag.writeBigUInt64LE((BigInt(seq) << 8n) | BigInt(type), 0);
+    const ikey = Buffer.concat([key, tag]);
+    dataParts.push(Buffer.concat([encodeVarint(0), encodeVarint(ikey.length), encodeVarint(value.length), ikey, value]));
+  }
+  const restartTrailer = Buffer.alloc(8);
+  restartTrailer.writeUInt32LE(0, 0);
+  restartTrailer.writeUInt32LE(1, 4);
+  const dataBlockRaw = Buffer.concat([...dataParts, restartTrailer]);
+  const dataBlockCompressed = snappyCompressLiteral(dataBlockRaw);
+  const dataSection = Buffer.concat([dataBlockCompressed, Buffer.from([1, 0, 0, 0, 0])]); // type=1 (snappy) + 4B crc
+
+  const handleBuf = Buffer.concat([encodeVarint(0), encodeVarint(dataBlockCompressed.length)]);
+  const idxKey = Buffer.from("z");
+  const idxEntry = Buffer.concat([encodeVarint(0), encodeVarint(idxKey.length), encodeVarint(handleBuf.length), idxKey, handleBuf]);
+  const idxBlock = Buffer.concat([idxEntry, restartTrailer]);
+  const idxOffset = dataSection.length;
+  const idxSection = Buffer.concat([idxBlock, Buffer.from([0, 0, 0, 0, 0])]); // uncompressed
+
+  const footer = Buffer.alloc(48);
+  const metaHandle = Buffer.concat([encodeVarint(0), encodeVarint(0)]);
+  const idxHandle = Buffer.concat([encodeVarint(idxOffset), encodeVarint(idxBlock.length)]);
+  Buffer.concat([metaHandle, idxHandle]).copy(footer, 0);
+  footer.writeUInt32LE(0x8b80fb57, 40);
+  footer.writeUInt32LE(0xdb477524, 44);
+
+  return Buffer.concat([dataSection, idxSection, footer]);
+}
+
+function fakeCutoverBrowser(overrides = {}) {
   const sent = [];
-  const closedTargets = [];
+  const listeners = new Set();
+  const pageState = new Map();
+  let targets = 0;
+  let sessions = 0;
   const connection = {
     sent,
-    windowState: "normal",
-    subscribe(fn) {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
+    pageState,
+    async send(method, params = {}, sessionId) {
+      sent.push({ method, params, sessionId });
+      if (overrides.onSend) {
+        const custom = await overrides.onSend({ method, params, sessionId, sent, pageState, connection });
+        if (custom !== undefined) return custom;
+      }
+      if (method === "Target.getTargets") return { targetInfos: [] };
+      if (method === "Target.createTarget") return { targetId: `t${++targets}` };
+      if (method === "Browser.getWindowForTarget") return { windowId: 1 };
+      if (method === "Browser.getWindowBounds") return { bounds: { windowState: "fullscreen" } };
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        const state = pageState.get(sessionId) ?? { fenced: false, draft: { dirty: false } };
+        if (expr.includes("__charioxCutoverFence")) {
+          const enabled = expr.includes("(true");
+          state.fenced = enabled;
+          pageState.set(sessionId, state);
+          return { result: { value: enabled } };
+        }
+        if (expr.includes("__charioxCutoverProtectOutgoing")) {
+          state.fenced = true;
+          pageState.set(sessionId, state);
+          if (typeof state.capture === "function") {
+            const val = await state.capture(expr);
+            return { result: { value: val } };
+          }
+          return { result: { value: state.draft } };
+        }
+        return { result: { value: true } };
+      }
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { loaderId: `doc-${sessionId}` } } };
+      return {};
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
     },
     async emit(message) {
-      for (const fn of [...listeners]) await fn(message);
-    },
-    async send(method, params, sessionId, options) {
-      sent.push({ method, params, sessionId, options });
-      if (method === "Target.getTargets") return { targetInfos: [] };
-      if (method === "Target.createTarget") return { targetId: `t${++nextId}` };
-      if (method === "Browser.getWindowForTarget") return { windowId: 1 };
-      if (method === "Browser.getWindowBounds") return { bounds: { windowState: connection.windowState } };
-      if (method === "Browser.setWindowBounds") {
-        connection.windowState = params.bounds.windowState;
-        return {};
-      }
-      if (method === "Runtime.evaluate" && onEvaluate) {
-        return await onEvaluate({ params, sessionId, options });
-      }
-      return {};
+      for (const listener of [...listeners]) await listener(message);
     },
   };
   const browser = {
-    closedTargets,
+    closed: [],
     async ensureConnection() { return connection; },
-    async ensureTargetSession(_conn, targetId) { return `s-${targetId}`; },
-    async closePageTarget(_conn, targetId) { closedTargets.push(targetId); },
+    async ensureTargetSession(_connection, targetId) { return `s${++sessions}-${targetId}`; },
+    async closePageTarget(_connection, targetId) { this.closed.push(targetId); },
   };
-  return { browser, connection };
+  return { browser, connection, pageState };
 }
 
-test("L17 cutover barrier closes admission, settles paused in-flight open before registration, and pins foreground + background Tabs past idle deadline", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "chariox-l17-cutover-"));
+test("cutover barrier pins foreground and background Tabs past idleMs, closes admission, and holds until verified resolution", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const recoveryDir = join(dir, "recovery");
-  let clock = 1_000;
-  const pausedCreate = Promise.withResolvers();
-  const enteredCreate = Promise.withResolvers();
-  const draftsBySession = new Map([
-    ["s-t1", { dirty: true, entityId: "sheet-fg", baseRevision: "7", payload: { cellA1: "unsaved-fg" } }],
-    ["s-t2", { dirty: true, entityId: "sheet-bg", baseRevision: "3", payload: { cellB2: "unsaved-bg" } }],
-  ]);
-
-  const { browser, connection } = fakeBrowser({
-    onEvaluate: async ({ params, sessionId }) => {
-      if (params.expression.includes("__charioxCutoverProtectOutgoing")) {
-        return { result: { value: draftsBySession.get(sessionId) ?? { dirty: false } } };
-      }
-      return { result: { value: true } };
-    },
-  });
-  const baseSend = connection.send.bind(connection);
-  let createCount = 0;
-  connection.send = async (method, params, sessionId, options) => {
-    if (method === "Target.createTarget" && ++createCount === 2) {
-      enteredCreate.resolve();
-      await pausedCreate.promise;
-    }
-    return baseSend(method, params, sessionId, options);
-  };
-
+  let now = 1000;
+  const { browser, connection, pageState } = fakeCutoverBrowser();
   const tabs = new AppTabs(browser, {
-    idleMs: 1_000,
-    now: () => clock,
+    idleMs: 50,
+    now: () => now,
     cutover: { recoveryDir },
   });
 
-  // Open foreground Tab t1 first.
-  const fg = await tabs.open({
-    origin_label: "univer-fg",
-    installation_id: "inst-fg",
-    assets: [asset("index.html", "<p>fg</p>")],
-  });
-  assert.equal(fg.target_id, "t1");
-  await connection.emit({ method: "Page.frameNavigated", sessionId: "s-t1", params: { frame: { id: "f1", loaderId: "doc-1" } } });
-
-  // Start background agent-opened Tab t2 and pause it BEFORE Target.createTarget registers it in tabs.apps!
-  const bgOpen = tabs.open({
+  const fg = await tabs.open({ origin_label: "univer-fg", installation_id: "univer", assets: [asset("index.html", "<p>fg</p>")] });
+  const bg = await tabs.open({
     origin_label: "univer-bg",
-    installation_id: "inst-bg",
+    installation_id: "univer-bg",
     projection: { kind: "agent", agent: "agent-1" },
     assets: [asset("index.html", "<p>bg</p>")],
   });
-  await enteredCreate.promise;
-  assert.equal(tabs.apps.size, 1, "background open has not registered its target yet");
+  const fgSession = [...tabs.apps.keys()][0];
+  const bgSession = [...tabs.apps.keys()][1];
+  await connection.emit({ method: "Page.frameNavigated", sessionId: fgSession, params: { frame: { loaderId: "doc-fg" } } });
+  await connection.emit({ method: "Page.frameNavigated", sessionId: bgSession, params: { frame: { loaderId: "doc-bg" } } });
 
-  // Begin cutover while the background open is still paused before registration.
-  let beginSettled = false;
-  const cutoverPromise = tabs.beginCutover().then((res) => { beginSettled = true; return res; });
-  await Promise.resolve();
-  assert.equal(beginSettled, false, "cutover must wait for in-flight open() before inventorying");
+  pageState.set(fgSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "sheet-fg", baseRevision: "42", payload: { cells: { A1: "fg-edit" } } },
+  });
+  pageState.set(bgSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "sheet-bg", baseRevision: "7", payload: { cells: { B2: "bg-edit" } } },
+  });
 
-  // Any NEW open arriving after cutover begins is rejected immediately under the admission fence.
-  await assert.rejects(
-    tabs.open({ origin_label: "late-app", installation_id: "inst-late", assets: [asset("index.html", "<p>late</p>")] }),
-    /admission is closed/i,
-  );
+  const started = await tabs.beginCutover();
+  assert.equal(started.status, "holding");
+  assert.equal(started.admissionClosed, true);
+  assert.deepEqual(started.pinnedTargets.sort(), [fg.target_id, bg.target_id].sort());
+  assert.equal(started.blockers.length, 2);
 
-  // Release the paused open; cutover must wait for it and include BOTH t1 (fg) and t2 (bg) in the inventory.
-  pausedCreate.resolve();
-  const bg = await bgOpen;
-  assert.equal(bg.target_id, "t2");
-  const begun = await cutoverPromise;
-  assert.equal(begun.status, "holding");
-  assert.equal(begun.admissionClosed, true);
-  assert.deepEqual(begun.pinnedTargets.sort(), ["t1", "t2"]);
-  assert.equal(begun.blockers.length, 2);
-  assert.equal(begun.liveTabs.find((x) => x.targetId === "t2")?.background, true);
-
-  // Advance clock well past idleMs: NEITHER foreground t1 NOR background t2 may retire!
-  clock += 600_000;
+  // Advance well past idleMs: neither foreground nor background Tab may be retired while pinned.
+  now += 500_000;
   await tabs.retireIdle();
-  assert.deepEqual(browser.closedTargets, []);
+  assert.equal(browser.closed.length, 0);
   assert.equal(tabs.apps.size, 2);
 
-  // Post-verification / active-cutover mutations (agent invoke, input, reload, mutating bridge call) are rejected!
+  // New Tab opens and ordinary mutations are rejected while cutover is active.
   await assert.rejects(
-    tabs.agent({ target_id: "t1", agent: "agent-1", call: "invoke", name: "edit_cell", input: { cell: "A1" } }),
-    /fenced read-only/i,
+    tabs.open({ origin_label: "new-app", installation_id: "new-app", assets: [asset("index.html", "x")] }),
+    /admission is closed/i,
   );
   await assert.rejects(
-    tabs.input(tabs.apps.get("s-t1"), "agent-1", async () => "nope"),
+    tabs.agent({ target_id: fg.target_id, agent: "agent-1", call: "invoke", name: "edit_cell", input: {} }),
     /fenced read-only/i,
+  );
+
+  // Strict resolution verification: unverified saved / bogus export / unbound discard MUST fail.
+  const fgItem = started.liveTabs.find((x) => x.targetId === fg.target_id);
+  const bgItem = started.liveTabs.find((x) => x.targetId === bg.target_id);
+  assert.ok(fgItem.copyPath && bgItem.copyPath);
+
+  await assert.rejects(tabs.resolveCutoverItem({ itemId: fgItem.id, kind: "saved" }), /saveReceiptId/i);
+  await assert.rejects(
+    tabs.resolveCutoverItem({ itemId: fgItem.id, kind: "saved", saveReceiptId: "rcpt-1", sha256: fgItem.sha256 }),
+    /savedRevision/i,
   );
   await assert.rejects(
-    tabs.reload({ target_id: "t1", assets: [asset("index.html", "<p>v2</p>")] }),
-    /fenced read-only/i,
+    tabs.resolveCutoverItem({ itemId: bgItem.id, kind: "exported", exportPath: join(dir, "missing.json"), sha256: bgItem.sha256 }),
+    /could not be read/i,
   );
-  await connection.emit({
-    method: "Runtime.bindingCalled",
-    sessionId: "s-t1",
-    params: { name: "__charioxAppCall", payload: JSON.stringify({ id: "c1", method: "edit_cell", params: {} }) },
+  const wrongExport = join(dir, "wrong-export.json");
+  await writeFile(wrongExport, JSON.stringify({ tampered: true }));
+  await assert.rejects(
+    tabs.resolveCutoverItem({ itemId: bgItem.id, kind: "exported", exportPath: wrongExport, sha256: bgItem.sha256 }),
+    /do not match/i,
+  );
+  await assert.rejects(
+    tabs.resolveCutoverItem({ itemId: fgItem.id, kind: "discarded", confirmedBy: "owner-1", revision: "42", sha256: fgItem.sha256 }),
+    /confirmedItemId/i,
+  );
+
+  // Verified save receipt + verified on-disk export clear the blockers.
+  await tabs.resolveCutoverItem({
+    itemId: fgItem.id,
+    kind: "saved",
+    saveReceiptId: "rcpt-43",
+    savedRevision: "43",
+    revision: "42",
+    sha256: fgItem.sha256,
   });
-  await new Promise((r) => setTimeout(r, 10));
-  const fencedReply = connection.sent.filter((m) => m.method === "Runtime.evaluate" && m.params.expression.includes("APP_CUTOVER_FENCED"));
-  assert.equal(fencedReply.length, 1, "mutating bridge call must be rejected with APP_CUTOVER_FENCED");
-
-  // Durable recovery copies were written on disk with exact SHA-256.
-  const fgTab = begun.liveTabs.find((x) => x.targetId === "t1");
-  const bgTab = begun.liveTabs.find((x) => x.targetId === "t2");
-  const fgSaved = JSON.parse(await readFile(fgTab.copyPath, "utf8"));
-  assert.equal(fgSaved.sha256, fgTab.sha256);
-  assert.equal(fgSaved.baseRevision, "7");
-  assert.equal(createHash("sha256").update(Buffer.from(fgSaved.payloadBase64, "base64")).digest("hex"), fgTab.sha256);
-
-  // Stale or mismatched (revision, sha256) discard is rejected.
-  assert.throws(
-    () => tabs.resolveCutoverItem({ itemId: fgTab.id, kind: "discarded", revision: "6", sha256: fgTab.sha256, confirmedBy: "owner" }),
-    /exact \(revision, sha256\)/i,
-  );
-  assert.throws(
-    () => tabs.resolveCutoverItem({ itemId: fgTab.id, kind: "discarded", revision: "7", sha256: "0".repeat(64), confirmedBy: "owner" }),
-    /exact \(revision, sha256\)/i,
-  );
-
-  // Resolve both items with exact metadata; verify becomes ready while admission fence stays held!
-  tabs.resolveCutoverItem({ itemId: fgTab.id, kind: "exported", revision: "7", sha256: fgTab.sha256, exportPath: fgTab.copyPath });
-  tabs.resolveCutoverItem({ itemId: bgTab.id, kind: "discarded", revision: "3", sha256: bgTab.sha256, confirmedBy: "owner" });
-  const verified = tabs.verifyCutover();
-  assert.equal(verified.ready, true);
-  assert.equal(verified.admissionClosed, true, "admission fence must remain held continuously through activation");
-
-  // Even after verification passes, post-verification edits remain rejected under the held fence.
-  await assert.rejects(
-    tabs.agent({ target_id: "t1", agent: "agent-1", call: "invoke", name: "edit_cell", input: {} }),
-    /fenced read-only/i,
-  );
-
-  // Clean abort releases admission and edit fences so normal opens and edits resume.
-  const aborted = await tabs.abortCutover();
-  assert.equal(aborted.aborted, true);
-  assert.equal(aborted.admissionClosed, false);
-  const afterAbort = await tabs.open({ origin_label: "after-abort", installation_id: "inst-after", assets: [asset("index.html", "<p>ok</p>")] });
-  assert.equal(afterAbort.target_id, "t3");
-});
-
-test("L17 pre-dispatch outgoing protection fences, copies, and aborts on failure/timeout for BOTH changed-assets open() and reload()", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "chariox-l17-outgoing-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const recoveryDir = join(dir, "recovery");
-  let evalMode = "timeout";
-
-  const { browser, connection } = fakeBrowser({
-    onEvaluate: async ({ params }) => {
-      if (params.expression.includes("__charioxCutoverProtectOutgoing")) {
-        if (evalMode === "timeout") {
-          return await new Promise(() => {});
-        }
-        return {
-          result: {
-            value: {
-              dirty: true,
-              entityId: `doc-${evalMode}`,
-              baseRevision: evalMode === "navigate" ? "11" : "12",
-              payload: { content: `unsaved-${evalMode}` },
-            },
-          },
-        };
-      }
-      return { result: { value: true } };
-    },
-  });
-
-  const tabs = new AppTabs(browser, { cutover: { recoveryDir, captureTimeoutMs: 40 } });
-  await tabs.open({
-    origin_label: "docs-app",
-    installation_id: "inst-docs",
-    assets: [asset("index.html", "<p>v1</p>")],
-  });
-
-  // 1. Timeout on changed-assets open() aborts Page.navigate, preserves v1 assets, and releases outgoing fence.
-  connection.sent.length = 0;
-  await assert.rejects(
-    tabs.open({
-      origin_label: "docs-app",
-      installation_id: "inst-docs",
-      assets: [asset("index.html", "<p>v2</p>")],
-    }),
-    /timed out capturing outgoing/i,
-  );
-  assert.equal(connection.sent.some((m) => m.method === "Page.navigate"), false, "Page.navigate must be aborted on capture timeout");
-  assert.equal(Buffer.from(tabs.apps.get("s-t1").assets.get("index.html").body, "base64").toString(), "<p>v1</p>");
-  assert.equal(tabs.cutover.isDocumentFenced("t1"), false, "outgoing fence must be released on capture timeout");
-
-  // 2. Timeout on reload() aborts Page.reload, preserves v1 assets, and releases outgoing fence.
-  connection.sent.length = 0;
-  await assert.rejects(
-    tabs.reload({ target_id: "t1", assets: [asset("index.html", "<p>v2</p>")] }),
-    /timed out capturing outgoing/i,
-  );
-  assert.equal(connection.sent.some((m) => m.method === "Page.reload"), false, "Page.reload must be aborted on capture timeout");
-  assert.equal(Buffer.from(tabs.apps.get("s-t1").assets.get("index.html").body, "base64").toString(), "<p>v1</p>");
-  assert.equal(tabs.cutover.isDocumentFenced("t1"), false, "outgoing fence must be released on reload capture timeout");
-
-  // 3. Successful changed-assets open() captures durable copy and HOLDS outgoing fence until Page.frameNavigated!
-  evalMode = "navigate";
-  await tabs.open({
-    origin_label: "docs-app",
-    installation_id: "inst-docs",
-    assets: [asset("index.html", "<p>v2</p>")],
-  });
-  assert.equal(tabs.cutover.isDocumentFenced("t1"), true, "outgoing fence must stay held until Page.frameNavigated");
-  await assert.rejects(
-    tabs.agent({ target_id: "t1", agent: "agent-1", call: "invoke", name: "edit", input: {} }),
-    /fenced read-only/i,
-  );
-  await connection.emit({ method: "Page.frameNavigated", sessionId: "s-t1", params: { frame: { id: "f", loaderId: "doc-2" } } });
-  assert.equal(tabs.cutover.isDocumentFenced("t1"), false, "Page.frameNavigated clears outgoing fence");
-
-  // 4. Successful reload() captures durable copy and HOLDS outgoing fence until Page.frameNavigated!
-  evalMode = "reload";
-  await tabs.reload({ target_id: "t1", assets: [asset("index.html", "<p>v3</p>")] });
-  assert.equal(tabs.cutover.isDocumentFenced("t1"), true, "reload outgoing fence must stay held until Page.frameNavigated");
-  await connection.emit({ method: "Page.frameNavigated", sessionId: "s-t1", params: { frame: { id: "f", loaderId: "doc-3" } } });
-  assert.equal(tabs.cutover.isDocumentFenced("t1"), false);
-
-  // Both outgoing navigation and reload copies must block cutover until resolved!
-  evalMode = "clean";
-  const { browser: b2 } = fakeBrowser();
-  void b2;
-  const begun = await tabs.beginCutover();
-  assert.equal(begun.outgoingCopies.length, 2, "both outgoing navigate and reload drafts must be tracked by cutover");
-  for (const copy of begun.outgoingCopies) {
-    const onDisk = JSON.parse(await readFile(copy.copyPath, "utf8"));
-    assert.equal(onDisk.sha256, copy.sha256);
-  }
-});
-
-test("L17 cutover inventories persisted predecessor-profile drafts with zero open Tabs, holds on unreadable profile, and holds on live Tab crash", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "chariox-l17-profile-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const profileDir = join(dir, "profile");
-  const draftsDir = join(profileDir, "app-web-storage-drafts");
-  const recoveryDir = join(dir, "recovery");
-  await mkdir(draftsDir, { recursive: true });
-  await writeFile(
-    join(draftsDir, "univer.json"),
-    JSON.stringify({
-      origin: "https://app.univer.invalid",
-      installation: "inst-univer",
-      entityId: "wb-1",
-      baseRevision: "4",
-      storageKey: "chariox.univer.draft",
-      dirty: true,
-      payload: { cells: { A1: "persisted-zero-tab-draft" } },
-    }),
-  );
-
-  // Case A: zero open Tabs — persisted profile draft copied directly before any legacy view initializes.
-  const { browser } = fakeBrowser();
-  const tabs = new AppTabs(browser, { cutover: { profileDir, recoveryDir } });
-  assert.equal(tabs.apps.size, 0);
-  const begun = await tabs.beginCutover();
-  assert.equal(begun.status, "holding");
-  assert.equal(begun.profileDrafts.length, 1);
-  assert.equal(begun.profileDrafts[0].storageKey, "chariox.univer.draft");
-  const recovered = JSON.parse(await readFile(begun.profileDrafts[0].copyPath, "utf8"));
-  assert.equal(recovered.sha256, begun.profileDrafts[0].sha256);
-  assert.equal(recovered.baseRevision, "4");
-  tabs.resolveCutoverItem({
-    itemId: begun.profileDrafts[0].id,
+  await tabs.resolveCutoverItem({
+    itemId: bgItem.id,
     kind: "exported",
-    revision: "4",
-    sha256: begun.profileDrafts[0].sha256,
-    exportPath: begun.profileDrafts[0].copyPath,
+    exportPath: bgItem.copyPath,
+    sha256: bgItem.sha256,
   });
   assert.equal(tabs.verifyCutover().ready, true);
+});
 
-  // Case B: unreadable predecessor profile MUST hold cutover (never treated as empty).
-  const { browser: bUnreadable } = fakeBrowser();
-  const tabsUnreadable = new AppTabs(bUnreadable, {
-    cutover: {
-      recoveryDir,
-      profileDraftReader: async () => { throw new Error("EACCES: profile leveldb locked"); },
+test("BRIDGE_SOURCE __charioxCutoverProtectOutgoing invokes Univer-style beforeUpdate under the fence without prior reload and propagates failures", async () => {
+  const { browser, connection } = fakeCutoverBrowser();
+  const tabs = new AppTabs(browser);
+  await tabs.open({ origin_label: "univer", installation_id: "univer", assets: [asset("index.html", "<p>u</p>")] });
+  const bridgeSource = connection.sent.find((m) => m.method === "Page.addScriptToEvaluateOnNewDocument").params.source;
+
+  // Scenario A: Dirty in-memory workbook flushed ONLY when beforeUpdate runs (localStorage starts empty).
+  const storage = new Map();
+  let inMemoryWorkbook = { sheet1: { A1: "unsaved-in-memory" }, baseRevision: "11" };
+  let fenceActiveDuringBeforeUpdate = false;
+  const listeners = new Map();
+  const doc = {
+    readyState: "complete",
+    documentElement: {
+      attrs: new Map(),
+      setAttribute(k, v) { this.attrs.set(k, v); },
+      removeAttribute(k) { this.attrs.delete(k); },
+    },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+    querySelectorAll() { return []; },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: { pathname: "/" },
+    MutationObserver: class { observe() {} },
+    setTimeout,
+    clearTimeout,
+    localStorage: {
+      get length() { return storage.size; },
+      key(i) { return [...storage.keys()][i] ?? null; },
+      getItem(k) { return storage.get(k) ?? null; },
+    },
+    addEventListener() {},
+    crypto: globalThis.crypto,
+    __charioxAppCall() {},
+  });
+  vm.runInContext(bridgeSource, ctx);
+  ctx.chariox.view.beforeUpdate(async () => {
+    fenceActiveDuringBeforeUpdate = doc.documentElement.attrs.get("data-chariox-cutover-fenced") === "1";
+    storage.set("chariox.univer.draft", JSON.stringify(inMemoryWorkbook));
+  });
+
+  // Storage is empty before protectOutgoing runs; protectOutgoing must invoke beforeUpdate under the fence.
+  assert.equal(storage.size, 0);
+  const captured = await ctx.__charioxCutoverProtectOutgoing("cutover", 1000);
+  assert.equal(fenceActiveDuringBeforeUpdate, true, "edit fence must already be active when beforeUpdate runs");
+  assert.equal(captured.ok, true);
+  assert.equal(captured.dirty, true);
+  assert.equal(captured.storageKey, "chariox.univer.draft");
+  assert.match(captured.payload.localStorage["chariox.univer.draft"], /unsaved-in-memory/);
+
+  // Scenario B: A throwing beforeUpdate handler MUST fail cutover capture (not report clean!).
+  const failCtx = vm.createContext({
+    document: doc,
+    location: { pathname: "/" },
+    MutationObserver: class { observe() {} },
+    setTimeout,
+    clearTimeout,
+    localStorage: { length: 0, key: () => null, getItem: () => null },
+    addEventListener() {},
+    crypto: globalThis.crypto,
+    __charioxAppCall() {},
+  });
+  vm.runInContext(bridgeSource, failCtx);
+  failCtx.chariox.view.beforeUpdate(async () => { throw new Error("workbook serialization crashed"); });
+  const failed = await failCtx.__charioxCutoverProtectOutgoing("cutover", 1000);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, "before_update_failed");
+  assert.match(failed.message, /workbook serialization crashed/);
+});
+
+test("changed-assets open() and reload() refuse navigation when recoveryDir is missing, and release fence + restore state on Page.navigate errorText or reload commit timeout", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-nav-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recoveryDir = join(dir, "recovery");
+
+  // 1. Missing recoveryDir with dirty draft MUST abort navigation/reload (never silently copyPath: null).
+  const noDirFixture = fakeCutoverBrowser();
+  const tabsNoDir = new AppTabs(noDirFixture.browser, { cutover: { recoveryDir: null } });
+  const openedNoDir = await tabsNoDir.open({ origin_label: "univer", installation_id: "univer", assets: [asset("index.html", "<p>v1</p>")] });
+  const noDirSession = [...tabsNoDir.apps.keys()][0];
+  noDirFixture.pageState.set(noDirSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "sheet-1", baseRevision: "3", payload: { A1: "dirty" } },
+  });
+  await assert.rejects(
+    tabsNoDir.open({ origin_label: "univer", installation_id: "univer", entry: "v2.html", assets: [asset("v2.html", "<p>v2</p>")] }),
+    /no durable migration-exempt recovery directory/i,
+  );
+  assert.equal(noDirFixture.pageState.get(noDirSession).fenced, false, "fence released after refused open");
+  await assert.rejects(
+    tabsNoDir.reload({ target_id: openedNoDir.target_id, assets: [asset("index.html", "<p>v2</p>")] }),
+    /no durable migration-exempt recovery directory/i,
+  );
+  assert.equal(noDirFixture.pageState.get(noDirSession).fenced, false, "fence released after refused reload");
+
+  // 2. Page.navigate returning errorText MUST throw, restore old assets/entry/ready, and release edit fence.
+  let failNextNavigate = false;
+  const errFixture = fakeCutoverBrowser({
+    async onSend({ method }) {
+      if (method === "Page.navigate" && failNextNavigate) {
+        return { frameId: "f1", errorText: "net::ERR_ABORTED" };
+      }
+      return undefined;
     },
   });
-  const held = await tabsUnreadable.beginCutover();
-  assert.equal(held.status, "holding");
-  assert.ok(held.blockers.some((b) => b.kind === "unreadable_profile"));
-  assert.equal(tabsUnreadable.verifyCutover().ready, false);
-
-  // Case C: live Tab crash/disappearance during cutover holds verification.
-  const { browser: bCrash, connection: cCrash } = fakeBrowser({
-    onEvaluate: async () => ({ result: { value: { dirty: true, entityId: "c1", baseRevision: "2", payload: { x: 1 } } } }),
+  const tabsErr = new AppTabs(errFixture.browser, { cutover: { recoveryDir }, navigationCommitTimeoutMs: 40 });
+  const openedErr = await tabsErr.open({ origin_label: "univer", installation_id: "univer", assets: [asset("index.html", "<p>v1</p>")] });
+  const errSession = [...tabsErr.apps.keys()][0];
+  errFixture.pageState.set(errSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "sheet-1", baseRevision: "5", payload: { A1: "keep" } },
   });
-  const tabsCrash = new AppTabs(bCrash, { cutover: { recoveryDir } });
-  await tabsCrash.open({ origin_label: "crash-app", installation_id: "inst-crash", assets: [asset("index.html", "<p>x</p>")] });
-  await tabsCrash.beginCutover();
-  await cCrash.emit({ method: "Target.detachedFromTarget", params: { sessionId: "s-t1" } });
-  const afterCrash = tabsCrash.verifyCutover();
-  assert.equal(afterCrash.ready, false);
-  assert.ok(afterCrash.blockers.some((b) => b.kind === "missing_tab"));
+  failNextNavigate = true;
+  await assert.rejects(
+    tabsErr.open({ origin_label: "univer", installation_id: "univer", entry: "v2.html", assets: [asset("v2.html", "<p>v2</p>")] }),
+    /net::ERR_ABORTED/,
+  );
+  const appAfterErr = tabsErr.apps.get(errSession);
+  assert.equal(appAfterErr.entry, "index.html", "old entry must be restored on Page.navigate errorText");
+  assert.equal(appAfterErr.ready, true, "old document remains ready on failed navigate");
+  assert.equal(errFixture.pageState.get(errSession).fenced, false, "edit fence must be released on Page.navigate errorText");
+
+  // 3. Page.reload acknowledged by CDP with no Page.frameNavigated before commit timeout MUST restore old assets and release fence.
+  await tabsErr.reload({ target_id: openedErr.target_id, entry: "v2.html", assets: [asset("v2.html", "<p>v2</p>")] });
+  assert.equal(errFixture.pageState.get(errSession).fenced, true, "fence stays held while awaiting Page.frameNavigated");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(tabsErr.apps.get(errSession).entry, "index.html", "entry restored when reload fails to commit");
+  assert.equal(errFixture.pageState.get(errSession).fenced, false, "edit fence released when reload commit times out");
+});
+
+test("readProfileDraftsFromDisk inventories real Chromium LocalStorage (.log & Snappy .ldb) and IndexedDB form drafts without opening any App view, and holds on corrupt stores", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-chrome-profile-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const profileDir = join(dir, "profile");
+  const recoveryDir = join(dir, "recovery");
+
+  // Build real Chromium LocalStorage LevelDB (`Default/Local Storage/leveldb`) with:
+  // - a Snappy-compressed `.ldb` containing a Univer workbook draft on https://app.univer.invalid
+  // - a `.log` WAL containing a live override + a deleted key (must NOT appear) + a non-App origin (must be ignored)
+  const lsDir = join(profileDir, "Default", "Local Storage", "leveldb");
+  await mkdir(lsDir, { recursive: true });
+  const univerKey = Buffer.concat([Buffer.from("_https://app.univer.invalid\0"), Buffer.from([1]), Buffer.from("chariox.univer.draft")]);
+  const univerVal = Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify({ baseRevision: "19", cells: { A1: "closed-tab-edit" } }))]);
+  const deletedKey = Buffer.concat([Buffer.from("_https://app.univer.invalid\0"), Buffer.from([1]), Buffer.from("deleted.key")]);
+  const deletedVal = Buffer.concat([Buffer.from([1]), Buffer.from("gone")]);
+  const websiteKey = Buffer.concat([Buffer.from("_https://example.com\0"), Buffer.from([1]), Buffer.from("site-key")]);
+  const websiteVal = Buffer.concat([Buffer.from([1]), Buffer.from("not-an-app")]);
+  await writeFile(join(lsDir, "000005.ldb"), buildLevelDbTable([
+    { key: univerKey, value: univerVal, seq: 1, type: 1 },
+    { key: deletedKey, value: deletedVal, seq: 2, type: 1 },
+    { key: websiteKey, value: websiteVal, seq: 3, type: 1 },
+  ]));
+  await writeFile(join(lsDir, "000006.log"), buildLevelDbLog([
+    { key: deletedKey, type: 0 }, // delete overrides sequence 2
+  ], 4));
+
+  // Build real Chromium IndexedDB LevelDB (`Default/IndexedDB/https_app.todo.invalid_0.indexeddb.leveldb`)
+  // written by browser-app-drafts.mjs (`chariox.form-draft.v1:/`), plus an empty tombstone origin that must be ignored.
+  const idbTodoDir = join(profileDir, "Default", "IndexedDB", "https_app.todo.invalid_0.indexeddb.leveldb");
+  await mkdir(idbTodoDir, { recursive: true });
+  await writeFile(join(idbTodoDir, "000003.log"), buildLevelDbLog([
+    { key: Buffer.from("chariox.form-draft.v1:/"), value: Buffer.from('{"[\\"form\\",\\"INPUT\\",\\"title\\"]":"buy milk"}') },
+  ], 1));
+
+  const idbEmptyDir = join(profileDir, "Default", "IndexedDB", "https_app.clean.invalid_0.indexeddb.leveldb");
+  await mkdir(idbEmptyDir, { recursive: true });
+  await writeFile(join(idbEmptyDir, "000003.log"), buildLevelDbLog([
+    { key: Buffer.from("chariox.form-draft.v1:/"), value: Buffer.from("{}") },
+  ], 1));
+
+  const found = await readProfileDraftsFromDisk(profileDir);
+  assert.equal(found.length, 2, "must detect both Univer LocalStorage and Todo IndexedDB drafts while ignoring websites, deleted keys, and empty tombstones");
+  const univerDraft = found.find((d) => d.origin === "https://app.univer.invalid");
+  const todoDraft = found.find((d) => d.origin === "https://app.todo.invalid");
+  assert.ok(univerDraft);
+  assert.equal(univerDraft.baseRevision, "19");
+  assert.match(univerDraft.payloadBytes.toString("utf8"), /closed-tab-edit/);
+  assert.doesNotMatch(univerDraft.payloadBytes.toString("utf8"), /deleted\.key/);
+  assert.ok(todoDraft);
+  assert.match(todoDraft.payloadBytes.toString("utf8"), /buy milk/);
+
+  // Feed through AppCutoverBarrier with ZERO open App Tabs: must copy durably and hold cutover.
+  const { browser } = fakeCutoverBrowser();
+  const tabs = new AppTabs(browser, { cutover: { profileDir, recoveryDir } });
+  const started = await tabs.beginCutover();
+  assert.equal(started.status, "holding");
+  assert.equal(started.profileDrafts.length, 2);
+  for (const draft of started.profileDrafts) {
+    assert.ok(draft.copyPath);
+    const copied = JSON.parse(await readFile(draft.copyPath, "utf8"));
+    assert.equal(copied.sha256, draft.sha256);
+    assert.equal(sha256Hex(Buffer.from(copied.payloadBase64, "base64")), draft.sha256);
+  }
+
+  // Corrupt LevelDB table magic -> cutover MUST hold with unreadable_profile!
+  const corruptDir = join(dir, "corrupt-profile");
+  const corruptLs = join(corruptDir, "Default", "Local Storage", "leveldb");
+  await mkdir(corruptLs, { recursive: true });
+  await writeFile(join(corruptLs, "000001.ldb"), Buffer.alloc(64, 0xaa));
+  const { browser: bCorrupt } = fakeCutoverBrowser();
+  const tabsCorrupt = new AppTabs(bCorrupt, { cutover: { profileDir: corruptDir, recoveryDir } });
+  const corruptStarted = await tabsCorrupt.beginCutover();
+  assert.equal(corruptStarted.status, "holding");
+  assert.ok(corruptStarted.blockers.some((b) => b.kind === "unreadable_profile"));
+
+  // Uncaptured Tab disappearance / capture failure requires explicit acknowledgeCaptureFailure + confirmedReason to discard.
+  const { browser: bUncaptured, pageState: psUncaptured } = fakeCutoverBrowser();
+  const tabsUncaptured = new AppTabs(bUncaptured, { cutover: { recoveryDir } });
+  await tabsUncaptured.open({ origin_label: "broken", installation_id: "broken", assets: [asset("index.html", "x")] });
+  const brokenSession = [...tabsUncaptured.apps.keys()][0];
+  psUncaptured.set(brokenSession, {
+    fenced: false,
+    capture: async () => ({ ok: false, code: "before_update_failed", message: "serialization failed" }),
+  });
+  const brokenStart = await tabsUncaptured.beginCutover();
+  assert.equal(brokenStart.status, "holding");
+  const brokenItem = brokenStart.liveTabs[0];
+  assert.ok(brokenItem.captureError);
+  await assert.rejects(
+    tabsUncaptured.resolveCutoverItem({ itemId: brokenItem.id, kind: "discarded", confirmedBy: "owner-1", confirmedItemId: brokenItem.id }),
+    /acknowledgeCaptureFailure/i,
+  );
+  await tabsUncaptured.resolveCutoverItem({
+    itemId: brokenItem.id,
+    kind: "discarded",
+    confirmedBy: "owner-1",
+    confirmedItemId: brokenItem.id,
+    acknowledgeCaptureFailure: true,
+    confirmedReason: "owner verified external copy",
+  });
+  assert.equal(tabsUncaptured.verifyCutover().ready, true);
 });

@@ -270,6 +270,18 @@ export function createViewActions(request, inputs, confirmations) {
       try { return { ok: true, value: { handlers: updateHandlers.length, saved: await Promise.race([saved, late]) } }; }
       finally { clearTimeout(timer); }
     },
+    /** Strict cutover safe-point: runs every beforeUpdate handler and propagates any failure or timeout. */
+    async prepareCutover(timeoutMs = UPDATE_WAIT_MS) {
+      let timer;
+      const runAll = Promise.all(updateHandlers.map(async handler => handler()))
+        .then(() => ({ ok: true, value: { handlers: updateHandlers.length, saved: true } }))
+        .catch(error => fail('before_update_failed', String(error?.message ?? error ?? 'beforeUpdate handler failed')));
+      const late = new Promise(resolve => {
+        timer = setTimeout(() => resolve(fail('before_update_timeout', 'beforeUpdate handler timed out before cutover')), timeoutMs);
+      });
+      try { return await Promise.race([runAll, late]); }
+      finally { clearTimeout(timer); }
+    },
     /** True once the view's policy has refused one of its inline scripts. */
     inlineScriptBlocked() { return inlineScriptBlocked; },
     /** Declaration-shaped descriptors, compared by the kernel with the signed ones. */

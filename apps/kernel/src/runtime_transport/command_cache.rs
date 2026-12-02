@@ -252,6 +252,7 @@ pub(crate) fn request_is_cacheable(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::AnswerUserDomainInteraction(_)
             | LocalDaemonRequest::InspectAppView(_)
             | LocalDaemonRequest::OpenAppView(_)
+            | LocalDaemonRequest::AppTabCutoverBarrier(_)
             | LocalDaemonRequest::SetAppViewPanel(_)
             | LocalDaemonRequest::UninstallApp(_)
             | LocalDaemonRequest::CreateAppInboxRoute(_)

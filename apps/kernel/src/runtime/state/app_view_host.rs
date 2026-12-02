@@ -50,6 +50,13 @@ impl AppViewHost for RoomAppViewHost<'_> {
             use crate::transport::room_browser_controller::{
                 RoomBrowserControllerCommand as Command, RoomBrowserControllerResult as Response,
             };
+            if matches!(request, BrowserAppViewRequest::Open { .. })
+                && self.state.is_app_tab_cutover_active()
+            {
+                return Err(super::app_view_runtime::open_error(
+                    "App Tab admission is closed while cutover is active",
+                ));
+            }
             projected_open("room", &request)?;
             match Box::pin(
                 self.state
@@ -78,6 +85,13 @@ impl AppViewHost for KernelBrowserAppViewHost<'_> {
         request: BrowserAppViewRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, DaemonError>> + Send + '_>> {
         Box::pin(async move {
+            if matches!(request, BrowserAppViewRequest::Open { .. })
+                && self.state.is_app_tab_cutover_active()
+            {
+                return Err(super::app_view_runtime::open_error(
+                    "App Tab admission is closed while cutover is active",
+                ));
+            }
             projected_open("user", &request)?;
             Box::pin(self.state.kernel_browser_app_view(
                 self.owner.into(),
