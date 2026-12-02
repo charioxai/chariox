@@ -858,6 +858,15 @@ pub(crate) fn adopting_pty(run_id: &str) -> Option<crate::pty::PtyHandover> {
     }
 }
 
+/// The hook files of the claimed run's handed-over Claude process: its hooks write and read
+/// these, whatever the next program planned for the run.
+pub(crate) fn adopting_claude_hook_files(run_id: &str) -> Vec<(&'static str, String)> {
+    match lock(&ADOPTING).get(run_id) {
+        Some(HandedOverProcess::Claude(claude)) => claude.hook_files(),
+        _ => Vec::new(),
+    }
+}
+
 /// The address the claimed run's handed-over Codex app-server listens on.
 pub(crate) fn adopting_codex_endpoint(run_id: &str) -> Option<String> {
     match lock(&ADOPTING).get(run_id)? {
@@ -992,8 +1001,9 @@ impl PreparedForTests {
     }
 }
 
-/// The next program, started in process from the handover this swap prepared: the parts that
-/// carry no descriptors go through the document as `receive` reads it.
+/// The next program, started in process from the handover this swap prepared: the leases,
+/// attachments and provider processes go through the document as `receive` reads it; the
+/// descriptors it names stay open in this process.
 #[cfg(test)]
 pub(crate) fn pass_prepared_to_next_program_for_tests(prepared: PreparedForTests) {
     let handover = std::mem::take(&mut lock(&PREPARED).as_mut().expect("a prepared swap").handover);
@@ -1003,7 +1013,18 @@ pub(crate) fn pass_prepared_to_next_program_for_tests(prepared: PreparedForTests
         ..handover
     })
     .expect("the handover is written");
-    let read = read_handover(&body).expect("the next program reads the handover");
+    let mut read = read_handover(&body).expect("the next program reads the handover");
+    *lock(&UNCLAIMED_RUNS) = read
+        .handover
+        .providers
+        .iter_mut()
+        .filter_map(|p| {
+            p.identity
+                .take()
+                .map(|identity| (p.run_id.clone(), identity.into_run()))
+        })
+        .collect();
+    *lock(&RECEIVED_PROVIDERS) = read.handover.providers;
     *lock(&RECEIVED_ATTACHMENTS) = read.handover.attachments;
     *lock(&RECEIVED_USER_DOMAIN) = Some(read.handover.user_domain);
     *lock(&RECEIVED_LEASES) = read.handover.leases;

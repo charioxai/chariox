@@ -147,7 +147,9 @@ impl ProviderProcessService {
                 run.adapter_key(),
             ) {
                 let endpoint = crate::hot_reload::adopting_codex_endpoint(&id);
+                let hook_files = crate::hot_reload::adopting_claude_hook_files(&id);
                 outcome.run.adopt_handed_over_identity(id, token, endpoint);
+                outcome.run.adopt_handed_over_files(hook_files);
             } else if let Some(id) = crate::hot_reload::claim_leased_run(
                 run.session_id(),
                 run.agent_instance_id(),

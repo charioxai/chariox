@@ -1,0 +1,232 @@
+//! A Claude process that goes over to the next kernel program keeps the hook files its launch
+//! named. When its background command ends after the swap, Claude starts a turn of its own and
+//! its prompt hook asks the kernel for that turn's context: the next program must read the
+//! request and answer it where the hook waits, or the hook blocks the turn and it ends with no
+//! output. Real launch planning and claim, the hot-reload handover document, the Claude runtime
+//! and the kernel's own hook handler; the Claude stub runs the hooks its `--settings` names.
+use std::os::unix::fs::PermissionsExt;
+
+use super::*;
+use crate::provider::{LaunchProviderRequest, ProviderOwnTurnSignal, ProviderProcessService};
+
+const STUB_WRAPPER: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
+exec node "$0.mjs" "$@"
+"#;
+
+// A prompt turn that starts a background command and is still running when the kernel program
+// is replaced; it ends after the swap. Then the command ends and Claude runs the prompt hooks of
+// its settings for the notification, as Claude Code does, and answers only if they let it.
+const STUB: &str = r#"
+import { spawn } from "node:child_process"
+import { readFileSync } from "node:fs"
+import { createInterface } from "node:readline"
+const args = process.argv.slice(2)
+const settings = JSON.parse(readFileSync(args[args.indexOf("--settings") + 1], "utf8"))
+const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
+const say = value => process.stdout.write(JSON.stringify(value) + "\n")
+const next = async key => {
+  for (;;) {
+    const line = await lines.next()
+    if (line.done) process.exit(0)
+    const value = JSON.parse(line.value)
+    if (value[key] !== undefined) return value
+  }
+}
+const uuid = (await next("uuid")).uuid
+say({ type: "system", subtype: "init", session_id: "s1", user_message_uuids: [uuid] })
+say({ type: "assistant", message: { id: "msg_started", content: [{ type: "text", text: "STARTED" }] } })
+await next("release")
+say({ type: "assistant", message: { id: "msg_waiting", content: [{ type: "text", text: "I'll reply when it finishes." }] } })
+say({ type: "result", subtype: "success", is_error: false, session_id: "s1", user_message_uuids: [uuid] })
+say({ type: "system", subtype: "task_notification", task_id: "bg1", tool_use_id: "toolu_bg", status: "completed", session_id: "s1" })
+const notification = "<task-notification>\n<task-id>bg1</task-id>\n<tool-use-id>toolu_bg</tool-use-id>\n<status>completed</status>\n</task-notification>"
+const input = JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s1", prompt: notification })
+const hooks = settings.hooks.UserPromptSubmit[0].hooks.map(hook => new Promise(resolve => {
+  const child = spawn("/bin/sh", ["-c", hook.command], { stdio: ["pipe", "pipe", "pipe"] })
+  let stderr = ""
+  child.stdout.resume()
+  child.stderr.on("data", data => { stderr += data })
+  child.on("error", error => resolve({ code: `${error}`, stderr }))
+  child.on("close", code => resolve({ code, stderr }))
+  child.stdin.end(input)
+}))
+const [primary] = await Promise.all(hooks)
+say({ type: "system", subtype: "init", session_id: "s1" })
+if (primary.code === 0) {
+  say({ type: "assistant", message: { id: "msg_own", content: [{ type: "text", text: "WRELOAD" }] } })
+} else {
+  say({ type: "assistant", message: { id: "msg_blocked", content: [{ type: "text", text: `HOOK BLOCKED: ${primary.stderr.trim()}` }] } })
+}
+say({ type: "result", subtype: "success", is_error: false, session_id: "s1" })
+await next("never")
+"#;
+
+fn prints(batch: &ProviderPromptSignalBatch, text: &str) -> bool {
+    batch
+        .chunks
+        .iter()
+        .any(|chunk| String::from_utf8_lossy(&chunk.bytes).contains(text))
+}
+
+fn drain_until(
+    run: &RuntimeProviderRun,
+    state: &mut ClaudeRuntimeState,
+    what: &str,
+    mut done: impl FnMut(&ProviderPromptSignalBatch) -> bool,
+) -> Vec<ProviderPromptSignalBatch> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut batches = Vec::new();
+    loop {
+        let batch = drain_claude_events(run, state).unwrap();
+        let finished = done(&batch);
+        batches.push(batch);
+        if finished {
+            return batches;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never saw {what}; Claude printed: {}",
+            batches
+                .iter()
+                .flat_map(|batch| batch.notices.iter().chain(&batch.terminal_failure))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn envelope(text: &str) -> PromptEnvelope {
+    PromptEnvelope::new(
+        text,
+        "",
+        Vec::new(),
+        crate::prompt_assembly::PromptManifest::current(),
+    )
+}
+
+#[test]
+fn a_handed_over_claude_turn_claude_starts_after_the_swap_gets_its_context_and_answers() {
+    crate::test_support::isolated_env_test!();
+    let stub_dir = crate::test_support::TestWorktree::new("claude-handover-hooks");
+    let stub = stub_dir.path().join("claude");
+    std::fs::write(&stub, STUB_WRAPPER).unwrap();
+    std::fs::write(stub_dir.path().join("claude.mjs"), STUB).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("CHARIOX_CLAUDE_BIN", &stub);
+    let request = LaunchProviderRequest::new("room", "claude", "claude", "default", "sonnet");
+
+    // The first program runs the prompt's turn.
+    let run = ProviderProcessService::new()
+        .start_run_provider_only(request.clone())
+        .expect("the first program launches Claude")
+        .run()
+        .clone();
+    let mut binding = initialize_claude_runtime(&run).unwrap();
+    submit_claude_prompt(
+        &run,
+        &mut binding.state,
+        &envelope("sleep in the background"),
+    )
+    .unwrap();
+    drain_until(&run, &mut binding.state, "the prompt's turn", |batch| {
+        prints(batch, "STARTED")
+    });
+
+    // Its program is replaced while the turn runs: the process goes over to the next one.
+    // `exec` ends every thread of the first program; in process, its memory watch of the
+    // process stops here instead, or it would still act on a process it no longer owns.
+    let _first_program_watch = crate::runtime::process_resources::pause_sampling_for_key(run.id());
+    let prepared = crate::hot_reload::PreparedForTests::new();
+    let handover = hand_over_claude_runtime(binding.state).expect("a running turn is handed over");
+    crate::hot_reload::hand_over_claude(&run, handover);
+    crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
+
+    // The next program plans the agent's run again; the run claims the handed-over process.
+    let next = ProviderProcessService::new()
+        .start_run_provider_only(request)
+        .expect("the next program claims the handed-over run")
+        .run()
+        .clone();
+    assert_eq!(next.id(), run.id(), "the next run is the handed-over one");
+    for key in [
+        "CHARIOX_CLAUDE_NATIVE_EVENTS",
+        "CHARIOX_CLAUDE_NATIVE_CONTEXT",
+        "CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES",
+        "CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES",
+        "CHARIOX_CLAUDE_SETTINGS_FILE",
+        "CHARIOX_CLAUDE_USAGE_FILE",
+    ] {
+        assert_eq!(
+            next.pty_env().get(key),
+            run.pty_env().get(key),
+            "the next run names the handed-over process's {key}"
+        );
+    }
+    assert!(
+        next.pty_args()
+            .contains(&run.pty_env()["CHARIOX_CLAUDE_SETTINGS_FILE"]),
+        "a process the run starts again reads the same settings and hooks"
+    );
+    let mut binding = initialize_claude_runtime(&next).unwrap();
+    submit_claude_prompt(
+        &next,
+        &mut binding.state,
+        &envelope("sleep in the background"),
+    )
+    .unwrap();
+    write_json_line(&mut binding.state.stdin, &json!({ "release": true })).unwrap();
+    drain_until(
+        &next,
+        &mut binding.state,
+        "the end of the prompt's turn",
+        |batch| batch.prompt_completed,
+    );
+
+    // The background command ends: Claude's own turn asks for its context, which the kernel
+    // answers as it answers any notification turn, through the run's context file.
+    let mut asked = false;
+    let own_turn = drain_until(
+        &next,
+        &mut binding.state,
+        "the end of Claude's own turn",
+        |batch| {
+            if let Some(request) = &batch.claude_notification_context {
+                asked = true;
+                crate::app::write_claude_hook_context_response(
+                    &next.pty_env()["CHARIOX_CLAUDE_NATIVE_CONTEXT"],
+                    &request.request_id,
+                    "The background command finished.",
+                )
+                .expect("the kernel answers the hook");
+            }
+            matches!(
+                batch.provider_own_turn,
+                ProviderOwnTurnSignal::Ended | ProviderOwnTurnSignal::StartedAndEnded
+            )
+        },
+    );
+    binding.state.child.stop();
+
+    let output = own_turn
+        .iter()
+        .flat_map(|batch| &batch.chunks)
+        .map(|chunk| String::from_utf8_lossy(&chunk.bytes).into_owned())
+        .collect::<String>();
+    assert!(
+        asked,
+        "the next program never read the request the handed-over process's hook wrote: {output}"
+    );
+    assert!(
+        own_turn.iter().any(|batch| prints(batch, "WRELOAD")),
+        "the turn Claude started after the swap ran without its context: {output}"
+    );
+    assert!(
+        own_turn
+            .iter()
+            .all(|batch| batch.terminal_failure.is_none()),
+        "Claude's own turn ends as a turn, not as a failure"
+    );
+}

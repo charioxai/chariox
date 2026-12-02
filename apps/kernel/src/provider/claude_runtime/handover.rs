@@ -231,10 +231,17 @@ pub(crate) struct ClaudeHandover {
     stderr: RawFd,
     stdout_unread: Vec<u8>,
     stderr_unread: Vec<u8>,
-    // The running process's hooks read these paths from its environment.
+    // The files the running process's hooks write and read, as its launch named them: the run
+    // that claims it names the same ones. A predecessor program hands over only the first three.
     context_file: Option<PathBuf>,
     settings_file: Option<PathBuf>,
     usage_file: Option<PathBuf>,
+    #[serde(default)]
+    events_file: Option<PathBuf>,
+    #[serde(default)]
+    context_responses: Option<PathBuf>,
+    #[serde(default)]
+    permission_responses: Option<PathBuf>,
     turn: ClaudeTurn,
     // Passed through memory, never through the handover file.
     #[serde(skip)]
@@ -330,7 +337,29 @@ impl ClaudeHandover {
     ) {
         self.credentials = credentials;
     }
+
+    /// The launch environment entries naming the files the process's hooks use.
+    pub(crate) fn hook_files(&self) -> Vec<(&'static str, String)> {
+        [
+            (EVENTS_FILE_ENV, &self.events_file),
+            (CONTEXT_FILE_ENV, &self.context_file),
+            (CONTEXT_RESPONSES_ENV, &self.context_responses),
+            (PERMISSION_RESPONSES_ENV, &self.permission_responses),
+            (SETTINGS_FILE_ENV, &self.settings_file),
+            (USAGE_FILE_ENV, &self.usage_file),
+        ]
+        .into_iter()
+        .filter_map(|(key, path)| Some((key, path.as_ref()?.display().to_string())))
+        .collect()
+    }
 }
+
+const EVENTS_FILE_ENV: &str = "CHARIOX_CLAUDE_NATIVE_EVENTS";
+const CONTEXT_FILE_ENV: &str = "CHARIOX_CLAUDE_NATIVE_CONTEXT";
+const CONTEXT_RESPONSES_ENV: &str = "CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES";
+const PERMISSION_RESPONSES_ENV: &str = "CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES";
+const SETTINGS_FILE_ENV: &str = "CHARIOX_CLAUDE_SETTINGS_FILE";
+const USAGE_FILE_ENV: &str = "CHARIOX_CLAUDE_USAGE_FILE";
 
 /// Hands a running turn over to the next kernel program: the process and its
 /// pipes are left running and open. Gives the state back when there is no
@@ -391,6 +420,9 @@ pub(super) fn hand_over(
         context_file: state.context_file.clone(),
         settings_file: state.settings_file.clone(),
         usage_file: state.usage_file.clone(),
+        events_file: state.env.get(EVENTS_FILE_ENV).map(PathBuf::from),
+        context_responses: state.env.get(CONTEXT_RESPONSES_ENV).map(PathBuf::from),
+        permission_responses: state.env.get(PERMISSION_RESPONSES_ENV).map(PathBuf::from),
         turn: ClaudeTurn::of(&mut state),
         credentials: state.provider_credential_env.clone(),
     };
@@ -419,12 +451,10 @@ pub(super) fn adopted_resources(
     Ok(resources)
 }
 
-/// The handed-over turn and the files its process uses, in this program.
+/// The handed-over turn, in this program. The files its process uses are the claiming run's:
+/// the claim named the handover's `hook_files` in the run's launch.
 pub(super) struct Adopted {
     turn: ClaudeTurn,
-    context_file: Option<PathBuf>,
-    settings_file: Option<PathBuf>,
-    usage_file: Option<PathBuf>,
 }
 
 /// # Safety
@@ -461,9 +491,6 @@ pub(super) unsafe fn adopt(
         output,
         Adopted {
             turn: handover.turn,
-            context_file: handover.context_file,
-            settings_file: handover.settings_file,
-            usage_file: handover.usage_file,
         },
     ))
 }
@@ -472,9 +499,6 @@ impl Adopted {
     /// Puts the turn that was running back into `state`.
     pub(super) fn restore_turn(self, state: &mut ClaudeRuntimeState) -> AdoptedTurn {
         let turn = self.turn;
-        state.context_file = self.context_file;
-        state.settings_file = self.settings_file;
-        state.usage_file = self.usage_file;
         state.session_id = turn.session_id;
         state.own_turn = turn.own_turn;
         state.background_notification_pending = turn.background_notification_pending;
@@ -527,13 +551,7 @@ mod tests {
             (after.compactions, after.compaction_started_at_ms),
             (0, None)
         );
-        Adopted {
-            turn,
-            context_file: None,
-            settings_file: None,
-            usage_file: None,
-        }
-        .restore_turn(&mut after);
+        Adopted { turn }.restore_turn(&mut after);
         assert_eq!(after.compactions, 1);
         assert_eq!(after.compaction_started_at_ms, Some(7_000));
     }
@@ -809,6 +827,9 @@ mod wake_allocation_tests {
             context_file: None,
             settings_file: None,
             usage_file: None,
+            events_file: None,
+            context_responses: None,
+            permission_responses: None,
             turn,
             credentials: Default::default(),
         };

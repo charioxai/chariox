@@ -941,6 +941,19 @@ impl RuntimeProviderRun {
         }
     }
 
+    /// A handed-over process keeps the files its launch named (its hooks write and read them):
+    /// they replace the ones this run's launch planned, in its environment and its arguments.
+    #[cfg(unix)]
+    pub(crate) fn adopt_handed_over_files(&mut self, files: Vec<(&'static str, String)>) {
+        for (key, path) in files {
+            if let Some(planned) = self.pty_env.insert(key.to_string(), path.clone()) {
+                for argument in self.pty_args.iter_mut().filter(|arg| **arg == planned) {
+                    argument.clone_from(&path);
+                }
+            }
+        }
+    }
+
     /// What a hot reload hands to the next program so that a surviving run authenticates its
     /// tool calls before a recovered prompt claims it: the run as its tool calls read it (who it
     /// is for, its token, its tool servers and capabilities), nothing about its process: not the
