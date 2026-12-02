@@ -396,19 +396,8 @@ impl KernelRuntimeState {
             };
             let answer = owned.answer_with_running_background_note(&ended, None)?;
             owned.background_holds.release(&ended.task_id);
-            if !owned
-                .durable_state_store
-                .claim_agent_task_publication(&ended)?
-            {
-                continue;
-            }
-            if let Err(error) = self
-                .announce_child_finished(&ended, None, answer.as_ref())
-                .await
-            {
-                tracing::warn!(%error, agent_id=%agent,
-                    "child_finished retained for the inbox sweep");
-            }
+            self.publish_to_parent_once(&ended, None, answer.as_ref())
+                .await?;
         }
         if let Some(run) = run
             .as_ref()

@@ -104,8 +104,8 @@ pub use types::{
 };
 mod wake_receipts;
 pub(crate) use types::{
-    unresolved_source_outcome, CancelInitiator, InboxEvent, Operation, Outcome, Registration,
-    UndeliveredDelegateEnd, WakeEnd,
+    unresolved_source_outcome, CancelInitiator, InboxEvent, Operation, Outcome,
+    PublicationDelivery, Registration, UndeliveredDelegateEnd, WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -173,6 +173,12 @@ pub(super) fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
         db.execute_batch("ALTER TABLE agent_source_occurrences ADD COLUMN public_answer TEXT")
             .map_err(sql)?;
     }
+    // Only claims not yet delivered: the publisher reads them on every pass.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS agent_publications_undelivered
+         ON agent_source_occurrences(room_id,source_id) WHERE occurrence_id='published' AND success=0",
+    )
+    .map_err(sql)?;
     index_task_lookups(db)?;
     outside::initialize(db)?;
     created_peers::initialize(db)?;
@@ -347,14 +353,17 @@ impl DurableKernelStateStore {
     }
 
     /// Takes the publication of a finished task: true for the first path that asks, the one that
-    /// tells the task's parent; false for every later one.
+    /// tells the task's parent; false for every later one. The claim keeps `delivery` until the
+    /// parent was told (`TaskPublished`).
     pub(crate) fn claim_agent_task_publication(
         &self,
         task: &AgentTaskExecution,
+        delivery: &PublicationDelivery,
     ) -> Result<bool, DaemonError> {
         match self.agent_lifecycle(Operation::ClaimTaskPublication {
             room: task.room_id.clone(),
             task: task.task_id.clone(),
+            delivery: serde_json::to_value(delivery).map_err(|e| error(e.to_string()))?,
         })? {
             Outcome::PublicationClaimed { claimed } => Ok(claimed),
             other => Err(error(format!(
@@ -363,6 +372,45 @@ impl DurableKernelStateStore {
         }
     }
 
+    /// What a claimed publication still has to tell the task's parent; none once it was told,
+    /// or when the task's publication was never claimed.
+    pub(crate) fn agent_task_publication_pending(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Option<PublicationDelivery>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.publication_pending")?;
+        let delivery: Option<Option<String>> = db
+            .query_row(
+                "SELECT public_answer FROM agent_source_occurrences \
+                 WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published' AND success=0",
+                params![task.room_id, publication_source(&task.task_id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        delivery
+            .map(|delivery| {
+                delivery
+                    .as_deref()
+                    .map_or(Ok(PublicationDelivery::default()), decode)
+            })
+            .transpose()
+    }
+    /// Tasks whose publication was claimed and has not reached the parent yet: the claimer's
+    /// telling failed, was cut short, or the kernel stopped in it.
+    pub(crate) fn agent_undelivered_publications(
+        &self,
+    ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+        self.read_tasks(
+            "agent.lifecycle.undelivered_publications",
+            "rowid IN (SELECT t.rowid FROM agent_source_occurrences AS o \
+             INDEXED BY agent_publications_undelivered \
+             JOIN agent_tasks AS t ON t.task_id=substr(o.source_id,length('task-published:')+1) \
+             AND t.room_id=o.room_id \
+             WHERE o.occurrence_id='published' AND o.success=0)",
+            [],
+        )
+    }
     /// The child finished durably, but neither the blocking wait nor the inbox delivered it.
     /// The brief ties the result to the exact delegate task even if its delivery receipt was lost.
     pub(crate) fn agent_undelivered_delegate_ends(
@@ -1845,6 +1893,10 @@ fn new_task(
         correction_used: false,
         pending_prompt_id: None,
     }
+}
+/// The source of a task's publication claim (`ClaimTaskPublication`).
+fn publication_source(task: &str) -> String {
+    format!("task-published:{task}")
 }
 fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonError> {
     crate::secret_redaction::redact_json_secrets(&mut e.payload);

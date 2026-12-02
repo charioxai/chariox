@@ -872,6 +872,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         op @ (Operation::Progress { .. }
         | Operation::WorkerResultReturned { .. }
         | Operation::ClaimTaskPublication { .. }
+        | Operation::TaskPublished { .. }
         | Operation::SourceOutcome { .. }
         | Operation::DelegateUnavailable { .. }
         | Operation::ReleaseSpawn { .. }

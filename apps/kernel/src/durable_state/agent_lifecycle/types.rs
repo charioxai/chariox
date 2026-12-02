@@ -203,6 +203,13 @@ pub(crate) struct Registration {
     #[serde(default)]
     pub peer: bool,
 }
+/// What a claimed publication tells the finished task's parent, kept with the claim until the
+/// parent was told: a telling cut short is told again with the same words.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct PublicationDelivery {
+    pub(crate) failure: Option<crate::provider::TurnOutcome>,
+    pub(crate) public_answer: Option<serde_json::Value>,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InboxEvent {
     pub sequence: u64,
@@ -710,9 +717,19 @@ pub(crate) enum Operation {
         task: String,
     },
     /// A path publishing a finished task takes the right to tell its parent; only the first does.
+    /// The claim keeps what the parent is told until it reached the parent (`TaskPublished`),
+    /// so a claim whose telling was cut short is told again from it.
     ClaimTaskPublication {
         room: String,
         task: String,
+        delivery: serde_json::Value,
+    },
+    /// The claimed publication reached the parent: its blocking call took the end (`event`
+    /// none), or `event` enters the parent's inbox in the same step.
+    TaskPublished {
+        room: String,
+        task: String,
+        event: Option<InboxEvent>,
     },
     SourceOutcome {
         public_answer: Option<serde_json::Value>,

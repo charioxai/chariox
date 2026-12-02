@@ -2,7 +2,7 @@
 //! gets one urgent inbox event that steers it if it runs and wakes it if it is parked.
 use super::*;
 use crate::durable_state::agent_lifecycle::{
-    self as ledger, AgentTaskExecution, ExecutionState, Operation,
+    self as ledger, AgentTaskExecution, ExecutionState, InboxEvent, Operation, PublicationDelivery,
 };
 use crate::provider::{TurnOutcome, TurnOutcomeKind};
 
@@ -15,8 +15,36 @@ impl KernelRuntimeState {
         failure: Option<&TurnOutcome>,
         public_answer: Option<&serde_json::Value>,
     ) -> Result<(), DaemonError> {
+        self.announce_child_end(task, failure, public_answer, false)
+            .await
+    }
+
+    /// `announce_child_finished` for the path that claimed the task's publication: the claim is
+    /// marked told in the step that hands the end over, so a telling cut short before that step
+    /// is told again from the claim, and one cut short after it never is.
+    pub(super) async fn announce_claimed_child_finished(
+        &self,
+        task: &AgentTaskExecution,
+        delivery: &PublicationDelivery,
+    ) -> Result<(), DaemonError> {
+        self.announce_child_end(
+            task,
+            delivery.failure.as_ref(),
+            delivery.public_answer.as_ref(),
+            true,
+        )
+        .await
+    }
+
+    async fn announce_child_end(
+        &self,
+        task: &AgentTaskExecution,
+        failure: Option<&TurnOutcome>,
+        public_answer: Option<&serde_json::Value>,
+        claimed: bool,
+    ) -> Result<(), DaemonError> {
         if let Some((room, parent)) = self
-            .record_child_finished(task, failure, public_answer)
+            .record_child_finished(task, failure, public_answer, claimed)
             .await?
         {
             Box::pin(self.deliver_agent_inbox(&room, &parent)).await?;
@@ -29,17 +57,30 @@ impl KernelRuntimeState {
         task: &AgentTaskExecution,
         failure: Option<&TurnOutcome>,
         public_answer: Option<&serde_json::Value>,
+        claimed: bool,
     ) -> Result<Option<(String, String)>, DaemonError> {
         // The agent no longer holds decisions: they move up before anyone is told it finished.
         self.move_decisions_up(&task.room_id, &task.agent_id, Some(&task.task_id))
             .await?;
-        let child = self.owned.agent_store.get_agent(&task.agent_id)?;
+        let child = match self.owned.agent_store.get_agent(&task.agent_id) {
+            Ok(child) => child,
+            // A deleted child has nobody left to tell.
+            Err(DaemonError::AgentNotFound { .. }) => {
+                self.child_end_told(task, claimed, None)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let Some(parent_id) = child.parent_agent_id() else {
+            self.child_end_told(task, claimed, None)?;
             return Ok(None);
         };
         let parent = match self.owned.agent_store.get_agent(parent_id) {
             Ok(parent) if !parent.archived() => parent,
-            _ => return Ok(None),
+            _ => {
+                self.child_end_told(task, claimed, None)?;
+                return Ok(None);
+            }
         };
         let deadline_reached = self
             .owned
@@ -62,6 +103,7 @@ impl KernelRuntimeState {
             )
             .await
         {
+            self.child_end_told(task, claimed, None)?;
             return Ok(None);
         }
         let finished_at_ms = self
@@ -101,9 +143,7 @@ impl KernelRuntimeState {
             }),
         );
         event.urgent = true;
-        self.owned
-            .durable_state_store
-            .agent_lifecycle(Operation::Occur(event))?;
+        self.child_end_told(task, claimed, Some(event))?;
         if parent.session_id() != task.room_id {
             // The delegate registration belongs to the parent Room. Its original receipt stays
             // with the child's task in its own Room.
@@ -181,8 +221,32 @@ impl KernelRuntimeState {
                 .and_then(|answer| answer.get("outcome"))
                 .cloned()
                 .and_then(|outcome| serde_json::from_value::<TurnOutcome>(outcome).ok());
-            self.record_child_finished(&task, failure.as_ref(), end.answer.as_ref())
+            // This tells the end its publication claimed, if the old kernel stopped before
+            // telling it: the claim is marked told with it, so the publisher does not tell it again.
+            self.record_child_finished(&task, failure.as_ref(), end.answer.as_ref(), true)
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// The end of `task` reached its parent: `event` enters the parent's inbox (none when the
+    /// blocking call took the end or nobody is left to tell), and a claimed publication is
+    /// marked told in the same step.
+    fn child_end_told(
+        &self,
+        task: &AgentTaskExecution,
+        claimed: bool,
+        event: Option<InboxEvent>,
+    ) -> Result<(), DaemonError> {
+        let store = &self.owned.durable_state_store;
+        if claimed {
+            store.agent_lifecycle(Operation::TaskPublished {
+                room: task.room_id.clone(),
+                task: task.task_id.clone(),
+                event,
+            })?;
+        } else if let Some(event) = event {
+            store.agent_lifecycle(Operation::Occur(event))?;
         }
         Ok(())
     }

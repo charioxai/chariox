@@ -154,16 +154,34 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             .map_err(sql)?;
             Ok(Outcome::Saved)
         }
-        Operation::ClaimTaskPublication { room, task } => {
+        Operation::ClaimTaskPublication {
+            room,
+            task,
+            mut delivery,
+        } => {
+            // `success` 0 holds the claim not yet delivered, with what to deliver beside it.
+            crate::secret_redaction::redact_json_secrets(&mut delivery);
             let claimed = tx
                 .execute(
-                    "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success)
-                     VALUES(?1,?2,'published',1) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
-                    params![room, format!("task-published:{task}")],
+                    "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer)
+                     VALUES(?1,?2,'published',0,?3) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                    params![room, publication_source(&task), encode(&delivery)?],
                 )
                 .map_err(sql)?
                 == 1;
             Ok(Outcome::PublicationClaimed { claimed })
+        }
+        Operation::TaskPublished { room, task, event } => {
+            if let Some(e) = event {
+                super::event(tx, e)?;
+            }
+            tx.execute(
+                "UPDATE agent_source_occurrences SET success=1,public_answer=NULL
+                 WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published'",
+                params![room, publication_source(&task)],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
         }
         Operation::SourceOutcome {
             mut public_answer,

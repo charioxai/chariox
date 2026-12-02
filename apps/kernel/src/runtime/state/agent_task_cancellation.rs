@@ -549,19 +549,9 @@ impl KernelRuntimeState {
                     })?;
                 // A task cancelled from outside (a deadline, the owner, an archive) ends like any other:
                 // the parent hears of it, once, whichever path publishes the task first.
-                if is_root
-                    && self
-                        .owned
-                        .durable_state_store
-                        .claim_agent_task_publication(&task)?
-                {
-                    if let Err(error) = self
-                        .announce_child_finished(&task, recovered.as_ref(), root_answer.as_ref())
-                        .await
-                    {
-                        tracing::warn!(%error, agent_id=%task.agent_id,
-                            "child_finished retained for the inbox sweep");
-                    }
+                if is_root {
+                    self.publish_to_parent_once(&task, recovered.as_ref(), root_answer.as_ref())
+                        .await?;
                 }
             }
         }

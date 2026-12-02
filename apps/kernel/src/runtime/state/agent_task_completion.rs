@@ -1,9 +1,14 @@
 //! Publish a completed task whether it ended at a provider boundary or while handling a receipt.
 use super::*;
-use crate::durable_state::agent_lifecycle::{AgentTaskExecution, ExecutionState, Operation};
+use crate::durable_state::agent_lifecycle::{
+    AgentTaskExecution, ExecutionState, Operation, PublicationDelivery,
+};
 
 /// The work key of a finished task's publication, before its task id.
 const PUBLISH_WORK: &str = "publish:";
+/// The key of telling a finished task's parent, before its task id: held by the one path that
+/// tells it, so a telling resumed from its claim never runs beside the telling it resumes.
+const TELL_PARENT: &str = "tell-parent:";
 
 impl KernelRuntimeState {
     /// Row 816: a finished task publishes the moment its last wait ends, not on a later sweep.
@@ -32,7 +37,23 @@ impl KernelRuntimeState {
             Ok(due) => due,
             Err(error) => return finished_task_retained(None, &error),
         };
+        // A claimed publication that has not reached the parent is told again, whatever its
+        // task's state: a deadline's telling of the task it cancelled can be cut short.
+        let undelivered = match self
+            .owned
+            .durable_state_store
+            .agent_undelivered_publications()
+        {
+            Ok(undelivered) => undelivered,
+            Err(error) => return finished_task_retained(None, &error),
+        };
         let mut ready = Vec::new();
+        let mut resumed = Vec::new();
+        for task in undelivered {
+            if self.owned.session_store.get_session(&task.room_id).is_ok() {
+                resumed.push((format!("{PUBLISH_WORK}{}", task.task_id), task));
+            }
+        }
         for task in due {
             // A task of a deleted Room has nobody left to publish to.
             let now_ready = match self.owned.session_store.get_session(&task.room_id) {
@@ -47,8 +68,17 @@ impl KernelRuntimeState {
         }
         self.task_work.forget_waiting_children_except(
             PUBLISH_WORK,
-            &ready.iter().map(|(key, _)| key.clone()).collect(),
+            &ready
+                .iter()
+                .chain(&resumed)
+                .map(|(key, _)| key.clone())
+                .collect(),
         );
+        for (key, task) in resumed {
+            self.spawn_child_task_work(key, move |state| async move {
+                state.resume_task_publication(&task).await
+            });
+        }
         for (key, task) in ready {
             self.spawn_child_task_work(key, move |state| async move {
                 let answer = state.finished_task_answer(&task)?;
@@ -193,23 +223,70 @@ impl KernelRuntimeState {
                     success,
                 })?;
         }
+        // The parent hears of every ended task, whatever else the child still has open.
         if !self
-            .owned
-            .durable_state_store
-            .claim_agent_task_publication(task)?
+            .publish_to_parent_once(task, failure, public_answer.as_ref())
+            .await?
         {
             return Ok(false);
         }
-        // The parent hears of every ended task, whatever else the child still has open.
-        if let Err(error) = self
-            .announce_child_finished(task, failure, public_answer.as_ref())
-            .await
-        {
-            tracing::warn!(%error, agent_id=%task.agent_id,
-                "child_finished retained for the inbox sweep");
-        }
         self.spawn_peer_agent_outcome_delivery();
         Ok(true)
+    }
+
+    /// Tells the parent of a finished task once, whichever path asks first: false when another
+    /// path claimed its publication or tells the parent right now. The claim keeps what it tells
+    /// until the parent was told, so a telling that fails or is cut short (a deadline's cleanup
+    /// runs under a time limit) is told again by the finished-task publisher.
+    pub(super) async fn publish_to_parent_once(
+        &self,
+        task: &AgentTaskExecution,
+        failure: Option<&crate::provider::TurnOutcome>,
+        public_answer: Option<&serde_json::Value>,
+    ) -> Result<bool, DaemonError> {
+        let Some(_telling) = self
+            .task_work
+            .hold(&format!("{TELL_PARENT}{}", task.task_id))
+        else {
+            return Ok(false);
+        };
+        let delivery = PublicationDelivery {
+            failure: failure.cloned(),
+            public_answer: public_answer.cloned(),
+        };
+        if !self
+            .owned
+            .durable_state_store
+            .claim_agent_task_publication(task, &delivery)?
+        {
+            return Ok(false);
+        }
+        if let Err(error) = self.announce_claimed_child_finished(task, &delivery).await {
+            tracing::warn!(%error, agent_id=%task.agent_id,
+                "child_finished not told yet; the finished-task publisher tells it again");
+        }
+        Ok(true)
+    }
+
+    /// Tells the parent of a task whose claimed publication has not reached it, with what the
+    /// claim kept. Nothing while another path tells it: that path ends telling it, or lets go of
+    /// the telling and a later pass of the publisher resumes it.
+    async fn resume_task_publication(&self, task: &AgentTaskExecution) -> Result<(), DaemonError> {
+        let Some(_telling) = self
+            .task_work
+            .hold(&format!("{TELL_PARENT}{}", task.task_id))
+        else {
+            return Ok(());
+        };
+        // Read again under the hold: the claimer may have told the parent since the last read.
+        let Some(delivery) = self
+            .owned
+            .durable_state_store
+            .agent_task_publication_pending(task)?
+        else {
+            return Ok(());
+        };
+        self.announce_claimed_child_finished(task, &delivery).await
     }
 }
 

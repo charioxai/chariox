@@ -48,6 +48,8 @@ struct Admission {
     /// same turns for the children turned away as the sweeps have in `waiting`.
     children: BTreeSet<String>,
     children_waiting: VecDeque<(String, Instant)>,
+    /// Work its caller does on its own path (`hold`): it takes no place of the pools.
+    held: BTreeSet<String>,
 }
 
 /// Admits `key` to `running` (at most `WORK_AT_ONCE` pieces) in the turn order of `waiting`.
@@ -106,6 +108,7 @@ impl Drop for TaskWorkClaim {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         admission.running.remove(&self.key);
+        admission.held.remove(&self.key);
         if admission.children.remove(&self.key) && !admission.children_waiting.is_empty() {
             self.child_place_freed.notify_one();
         }
@@ -160,6 +163,23 @@ impl TaskWorkFlight {
                 key: key.to_owned(),
             },
         )
+    }
+
+    /// The right to do the work named `key` on the caller's own path, at most once at a time:
+    /// `None` while another holder does it. It takes no place of the pools, as its caller runs it.
+    pub(super) fn hold(&self, key: &str) -> Option<TaskWorkClaim> {
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        admission
+            .held
+            .insert(key.to_owned())
+            .then(|| TaskWorkClaim {
+                admission: Arc::clone(&self.admission),
+                child_place_freed: Arc::clone(&self.child_place_freed),
+                key: key.to_owned(),
+            })
     }
 
     /// Forgets the turns of the children turned away whose key starts with `kind` and that are
