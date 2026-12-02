@@ -1959,9 +1959,11 @@ test("pending browser observation promoted during responsive-timeout retry backo
     machine_id: "machine-1", host: "127.0.0.1", port: address.port, heartbeat_at_ms: Date.now(), local_daemon_protocol_version: 1080 }))
 
   let allowLocalGrant = false
+  let relayObsCount = 0
+  let directObsCount = 0
   let relayObsRequestId: string | null = null
   let directObsRequestId: string | null = null
-  let responsiveRetryDiagnosticSeen = false
+  let responsiveRetryCount = 0
   const reply = (socket: WebSocket, requestId: string, response: unknown) => {
     socket.send(JSON.stringify({ kind: "client_response", request_id: requestId, error: null,
       encrypted_response: daemon.encrypt(terminal.publicKeyBase64, JSON.stringify(response)) }))
@@ -1977,6 +1979,7 @@ test("pending browser observation promoted during responsive-timeout retry backo
         const parsed = JSON.parse(daemon.decrypt(frame.encrypted_request, terminal.publicKeyBase64))
         const body = parsed.request ?? parsed
         if (body.KernelBrowser?.command?.op === "snapshot") {
+          directObsCount++
           directObsRequestId = frame.request_id
           reply(socket, frame.request_id, { KernelBrowser: { ok: true, receipt_id: frame.request_id } })
         }
@@ -2003,6 +2006,7 @@ test("pending browser observation promoted during responsive-timeout retry backo
         reply(socket, frame.request_id, { Sessions: ["warmed-on-relay"] })
       } else if (body.KernelBrowser?.command?.op === "snapshot") {
         // Stall on responsive relay socket (server keeps answering WebSocket pings!)
+        relayObsCount++
         relayObsRequestId = frame.request_id
       } else if (body.local_terminal_renew) {
         reply(socket, frame.request_id, { LocalTerminalLeaseRenewed: {
@@ -2011,8 +2015,12 @@ test("pending browser observation promoted during responsive-timeout retry backo
     }
   }))
 
-  let client!: LocalIpcClient
-  client = new LocalIpcClient(relayUrl, {
+  let backoffEnteredResolve!: () => void
+  const backoffEntered = new Promise<void>((resolve) => { backoffEnteredResolve = resolve })
+  let releaseBackoff!: () => void
+  const backoffGate = new Promise<void>((resolve) => { releaseBackoff = resolve })
+
+  const client = new LocalIpcClient(relayUrl, {
     relayAuthToken: "tok",
     targetDaemonId: "home-1",
     relayIdentity: terminal,
@@ -2021,19 +2029,28 @@ test("pending browser observation promoted during responsive-timeout retry backo
     controlRequestRetryDeadlineMs: 3_000,
     reconnectJitterMs: 0,
     onTransportDiagnostic: (diag) => {
-      if (diag.cause === "request_replay" && diag.operation === "retry responsive socket" && !responsiveRetryDiagnosticSeen) {
-        responsiveRetryDiagnosticSeen = true
-        // Promote control to direct DURING the 250ms retry backoff wait!
-        allowLocalGrant = true
-        const tld = (client as unknown as {
-          terminalLocalDirect: { cooldownUntil: number; stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
-        }).terminalLocalDirect
-        tld.cooldownUntil = 0
-        tld.stageRemoteInBackground("control", daemon.publicKeyBase64, false)
+      if (diag.cause === "request_replay" && diag.operation === "retry responsive socket") {
+        responsiveRetryCount++
       }
     },
   })
+  // Hold the first retry's backoff deterministically until control has adopted the direct replacement.
+  const clientAny = client as unknown as {
+    waitBeforeWebSocketRequestReplay(delayMs: number, retryUntilMs: number, lifetime: AbortSignal): Promise<number>
+  }
+  const origWaitBeforeReplay = clientAny.waitBeforeWebSocketRequestReplay.bind(client)
+  let heldFirstBackoff = false
+  clientAny.waitBeforeWebSocketRequestReplay = async (delayMs, retryUntilMs, lifetime) => {
+    if (!heldFirstBackoff) {
+      heldFirstBackoff = true
+      backoffEnteredResolve()
+      await backoffGate
+      return delayMs
+    }
+    return origWaitBeforeReplay(delayMs, retryUntilMs, lifetime)
+  }
   t.after(async () => {
+    releaseBackoff()
     await client.close()
     for (const s of [local, relay]) { for (const c of s.clients) c.terminate(); await new Promise<void>(r => s.close(() => r())) }
     if (previous === undefined) delete process.env.CHARIOX_HOME; else process.env.CHARIOX_HOME = previous
@@ -2044,13 +2061,32 @@ test("pending browser observation promoted during responsive-timeout retry backo
   assert.deepEqual(await client.send({ ListSessions: {} }), { Sessions: ["warmed-on-relay"] })
   await sleep(350)
 
-  // Send browser observation -> stalls on responsive relay -> enters 250ms backoff with old ID ->
-  // promotes to direct during backoff -> next attempt on direct MUST allocate a fresh request ID!
-  const result = await client.send({ KernelBrowser: { session_id: "s-1", command: { op: "snapshot" } } }) as {
+  // Send browser observation -> stalls on responsive relay -> enters backoff with old ID held at backoffGate.
+  const obsPromise = client.send({ KernelBrowser: { session_id: "s-1", command: { op: "snapshot" } } }) as Promise<{
     KernelBrowser?: { ok?: boolean; receipt_id?: string }
-  }
-  assert.equal(responsiveRetryDiagnosticSeen, true, "observation must take the responsive-timeout retry backoff path first")
-  assert.equal(client.isLocalDirectTransport(), true, "control must promote to direct during the retry backoff wait")
+  }>
+  await backoffEntered
+  assert.equal(responsiveRetryCount, 1, "first attempt must take the responsive-timeout retry backoff path")
+  assert.equal(relayObsCount, 1, "exactly one observation attempt must have been sent on relay")
+  assert.equal(directObsCount, 0, "no direct retry may start before the backoff gate is released")
+
+  // Promote control to direct while the first retry is still paused in backoff!
+  allowLocalGrant = true
+  const tld = (client as unknown as {
+    terminalLocalDirect: { cooldownUntil: number; stageRemoteInBackground(lane: "control" | "event", key: string, forceRotation?: boolean): void }
+  }).terminalLocalDirect
+  tld.cooldownUntil = 0
+  tld.stageRemoteInBackground("control", daemon.publicKeyBase64, false)
+  for (let i = 0; i < 40 && !client.isLocalDirectTransport(); i++) await sleep(20)
+  assert.equal(client.isLocalDirectTransport(), true, "control must adopt the direct replacement before the first retry runs")
+
+  // Release the backoff gate -> the very first retry runs directly on the replacement socket
+  // and MUST allocate a fresh request ID at socket selection time!
+  releaseBackoff()
+  const result = await obsPromise
+  assert.equal(responsiveRetryCount, 1, "only the first responsive timeout retry must occur")
+  assert.equal(relayObsCount, 1, "exactly one observation must have been sent on relay (never retried on relay)")
+  assert.equal(directObsCount, 1, "the first retry must run directly on the adopted replacement socket")
   assert.ok(relayObsRequestId, "initial browser observation must hit relay")
   assert.ok(directObsRequestId, "retried browser observation must hit direct replacement")
   assert.notEqual(directObsRequestId, relayObsRequestId,
