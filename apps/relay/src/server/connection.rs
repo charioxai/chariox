@@ -705,8 +705,9 @@ pub(crate) async fn handle_connection_with_turn(
                                 let ice_servers = turn_service.admit_session(
                                     &identity.realm_id,
                                     Some(&registration.daemon_id),
-                                    peer_addr.ip(),
+                                    peer_addr,
                                     &identity.subject,
+                                    identity.account_id.clone(),
                                     identity.token_id.clone(),
                                     identity.expires_at_ms,
                                     true,
@@ -1415,6 +1416,9 @@ pub(crate) async fn handle_connection_with_turn(
     }
 
     let queue_stats = outgoing_tx.queue().stats();
+    if let Some(turn_service) = turn.as_ref() {
+        turn_service.remove_connection(peer_addr);
+    }
     let (released, daemon_subscription_cleanups, dropped_client_pending_requests) = remove_peer(
         &registry,
         &routes,

@@ -57,7 +57,8 @@
     {
       "kind": "client_connected",
       "target": {
-        "daemon_id": "daemon-1"
+        "daemon_id": "daemon-1",
+        "daemon_alias": null
       },
       "daemon_public_key": "pk-1",
       "ice_servers": [

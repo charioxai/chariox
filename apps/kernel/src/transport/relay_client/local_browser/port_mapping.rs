@@ -46,6 +46,7 @@ enum ProtocolHandle {
         router: SocketAddr,
     },
     UpnpIgd {
+        gateway_ip: Ipv4Addr,
         control_url: String,
         service_type: String,
     },
@@ -224,15 +225,17 @@ async fn request_mapping(
     ssdp_addr: SocketAddr,
     lifetime_secs: u32,
 ) -> Option<ActivePortMapping> {
-    if let Some(router) = gateway {
-        if let Some(mapping) = map_pcp(local, router, lifetime_secs, None).await {
-            return Some(mapping);
-        }
-        if let Some(mapping) = map_natpmp(local, router, lifetime_secs).await {
-            return Some(mapping);
-        }
+    let router = gateway?;
+    if let Some(mapping) = map_pcp(local, router, lifetime_secs, None).await {
+        return Some(mapping);
     }
-    map_upnp_igd(local, ssdp_addr, lifetime_secs).await
+    if let Some(mapping) = map_natpmp(local, router, lifetime_secs).await {
+        return Some(mapping);
+    }
+    let IpAddr::V4(gateway_ip) = router.ip() else {
+        return None;
+    };
+    map_upnp_igd(local, ssdp_addr, gateway_ip, lifetime_secs).await
 }
 
 async fn renew_mapping(mapping: &ActivePortMapping) -> Option<ActivePortMapping> {
@@ -247,10 +250,12 @@ async fn renew_mapping(mapping: &ActivePortMapping) -> Option<ActivePortMapping>
             map_natpmp(local, *router, mapping.lifetime_secs).await
         }
         ProtocolHandle::UpnpIgd {
+            gateway_ip,
             control_url,
             service_type,
         } => {
             upnp_add_port_mapping(
+                *gateway_ip,
                 control_url,
                 service_type,
                 local,
@@ -276,9 +281,18 @@ async fn release_mapping(mapping: &ActivePortMapping) -> bool {
         }
         ProtocolHandle::NatPmp { router } => natpmp_delete(local, *router).await,
         ProtocolHandle::UpnpIgd {
+            gateway_ip,
             control_url,
             service_type,
-        } => upnp_delete_port_mapping(control_url, service_type, mapping.external.port()).await,
+        } => {
+            upnp_delete_port_mapping(
+                *gateway_ip,
+                control_url,
+                service_type,
+                mapping.external.port(),
+            )
+            .await
+        }
     }
 }
 
@@ -463,15 +477,45 @@ async fn natpmp_delete(local: SocketAddrV4, router: SocketAddr) -> bool {
 // UPnP IGD (SSDP M-SEARCH + WANIPConnection / WANPPPConnection SOAP) — UDP only
 // ---------------------------------------------------------------------------
 
+fn validate_gateway_url(url: &url::Url, expected_gateway: Ipv4Addr) -> Option<SocketAddrV4> {
+    if url.scheme() != "http" {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let ip = url.host_str()?.parse::<Ipv4Addr>().ok()?;
+    if ip != expected_gateway {
+        return None;
+    }
+    if !ip.is_private() && !ip.is_link_local() && !ip.is_loopback() {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    if port == 0 {
+        return None;
+    }
+    Some(SocketAddrV4::new(ip, port))
+}
+
 pub(crate) async fn map_upnp_igd(
     local: SocketAddrV4,
     ssdp_addr: SocketAddr,
+    expected_gateway: Ipv4Addr,
     lifetime_secs: u32,
 ) -> Option<ActivePortMapping> {
-    let location = ssdp_discover(ssdp_addr).await?;
-    let (control_url, service_type) = fetch_igd_control_url(&location).await?;
-    let ext_ip = upnp_get_external_ip(&control_url, &service_type).await?;
-    if !upnp_add_port_mapping(&control_url, &service_type, local, local.port(), lifetime_secs).await
+    let location = ssdp_discover(ssdp_addr, expected_gateway).await?;
+    let (control_url, service_type) = fetch_igd_control_url(&location, expected_gateway).await?;
+    let ext_ip = upnp_get_external_ip(expected_gateway, &control_url, &service_type).await?;
+    if !upnp_add_port_mapping(
+        expected_gateway,
+        &control_url,
+        &service_type,
+        local,
+        local.port(),
+        lifetime_secs,
+    )
+    .await
     {
         return None;
     }
@@ -482,13 +526,14 @@ pub(crate) async fn map_upnp_igd(
         lifetime_secs,
         renewed_at: Instant::now(),
         handle: ProtocolHandle::UpnpIgd {
+            gateway_ip: expected_gateway,
             control_url,
             service_type,
         },
     })
 }
 
-async fn ssdp_discover(ssdp_addr: SocketAddr) -> Option<String> {
+async fn ssdp_discover(ssdp_addr: SocketAddr, expected_gateway: Ipv4Addr) -> Option<String> {
     let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
     let search = format!(
         "M-SEARCH * HTTP/1.1\r\nHOST: {}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n",
@@ -496,36 +541,35 @@ async fn ssdp_discover(ssdp_addr: SocketAddr) -> Option<String> {
     );
     sock.send_to(search.as_bytes(), ssdp_addr).await.ok()?;
     let mut buf = [0_u8; 2048];
-    let (len, _) = timeout(PROTO_TIMEOUT, sock.recv_from(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    let text = std::str::from_utf8(&buf[..len]).ok()?;
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("location") {
-                return Some(v.trim().to_string());
+    let deadline = Instant::now() + PROTO_TIMEOUT;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(Ok((len, src))) = timeout(remaining, sock.recv_from(&mut buf)).await else {
+            return None;
+        };
+        if src.ip() != IpAddr::V4(expected_gateway) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&buf[..len]) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("location") {
+                    return Some(v.trim().to_string());
+                }
             }
         }
     }
     None
 }
 
-async fn fetch_igd_control_url(location: &str) -> Option<(String, String)> {
+async fn fetch_igd_control_url(
+    location: &str,
+    expected_gateway: Ipv4Addr,
+) -> Option<(String, String)> {
     let parsed = url::Url::parse(location).ok()?;
-    if parsed.scheme() != "http" {
-        return None;
-    }
-    let host = parsed.host_str()?;
-    // Safety: only talk to private, link-local, or loopback lab IGD endpoints.
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        if !ip.is_private() && !ip.is_link_local() && !ip.is_loopback() {
-            return None;
-        }
-    } else {
-        return None;
-    }
-    let body = http_request(&parsed, "GET", &[], None).await?;
+    validate_gateway_url(&parsed, expected_gateway)?;
+    let body = http_request(&parsed, expected_gateway, "GET", &[], None).await?;
     for service in [
         "urn:schemas-upnp-org:service:WANIPConnection:2",
         "urn:schemas-upnp-org:service:WANIPConnection:1",
@@ -535,6 +579,7 @@ async fn fetch_igd_control_url(location: &str) -> Option<(String, String)> {
             let tail = &body[pos..];
             if let Some(ctrl) = extract_xml_tag(tail, "controlURL") {
                 let resolved = parsed.join(ctrl.trim()).ok()?;
+                validate_gateway_url(&resolved, expected_gateway)?;
                 return Some((resolved.to_string(), service.to_string()));
             }
         }
@@ -542,7 +587,11 @@ async fn fetch_igd_control_url(location: &str) -> Option<(String, String)> {
     None
 }
 
-async fn upnp_get_external_ip(control_url: &str, service_type: &str) -> Option<Ipv4Addr> {
+async fn upnp_get_external_ip(
+    expected_gateway: Ipv4Addr,
+    control_url: &str,
+    service_type: &str,
+) -> Option<Ipv4Addr> {
     let parsed = url::Url::parse(control_url).ok()?;
     let soap = format!(
         "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:GetExternalIPAddress xmlns:u=\"{service_type}\"/></s:Body></s:Envelope>"
@@ -550,6 +599,7 @@ async fn upnp_get_external_ip(control_url: &str, service_type: &str) -> Option<I
     let action = format!("\"{service_type}#GetExternalIPAddress\"");
     let resp = http_request(
         &parsed,
+        expected_gateway,
         "POST",
         &[
             ("Content-Type", "text/xml; charset=\"utf-8\""),
@@ -563,6 +613,7 @@ async fn upnp_get_external_ip(control_url: &str, service_type: &str) -> Option<I
 }
 
 async fn upnp_add_port_mapping(
+    expected_gateway: Ipv4Addr,
     control_url: &str,
     service_type: &str,
     local: SocketAddrV4,
@@ -580,6 +631,7 @@ async fn upnp_add_port_mapping(
     let action = format!("\"{service_type}#AddPortMapping\"");
     http_request(
         &parsed,
+        expected_gateway,
         "POST",
         &[
             ("Content-Type", "text/xml; charset=\"utf-8\""),
@@ -592,6 +644,7 @@ async fn upnp_add_port_mapping(
 }
 
 async fn upnp_delete_port_mapping(
+    expected_gateway: Ipv4Addr,
     control_url: &str,
     service_type: &str,
     external_port: u16,
@@ -605,6 +658,7 @@ async fn upnp_delete_port_mapping(
     let action = format!("\"{service_type}#DeletePortMapping\"");
     http_request(
         &parsed,
+        expected_gateway,
         "POST",
         &[
             ("Content-Type", "text/xml; charset=\"utf-8\""),
@@ -618,13 +672,13 @@ async fn upnp_delete_port_mapping(
 
 async fn http_request(
     url: &url::Url,
+    expected_gateway: Ipv4Addr,
     method: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> Option<String> {
-    let host = url.host_str()?;
-    let port = url.port_or_known_default()?;
-    let mut stream = timeout(UPNP_HTTP_TIMEOUT, TcpStream::connect((host, port)))
+    let dest = validate_gateway_url(url, expected_gateway)?;
+    let mut stream = timeout(UPNP_HTTP_TIMEOUT, TcpStream::connect(SocketAddr::V4(dest)))
         .await
         .ok()?
         .ok()?;
@@ -632,7 +686,11 @@ async fn http_request(
         Some(q) => format!("{}?{q}", url.path()),
         None => url.path().to_string(),
     };
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
+        dest.ip(),
+        dest.port()
+    );
     if let Some(b) = body {
         req.push_str(&format!("Content-Length: {}\r\n", b.len()));
     }
@@ -884,7 +942,9 @@ mod tests {
         });
 
         let local = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 99), 45125);
-        let mapped = map_upnp_igd(local, ssdp_addr, 300).await.unwrap();
+        let mapped = map_upnp_igd(local, ssdp_addr, Ipv4Addr::LOCALHOST, 300)
+            .await
+            .unwrap();
         assert_eq!(mapped.protocol, MappingProtocol::UpnpIgd);
         assert_eq!(mapped.external, "198.51.100.42:45125".parse().unwrap());
         assert!(release_mapping(&mapped).await);
@@ -894,5 +954,62 @@ mod tests {
             actions.lock().unwrap().as_slice(),
             &["GetExternalIPAddress", "AddPortMapping", "DeletePortMapping"]
         );
+    }
+
+    #[tokio::test]
+    async fn upnp_igd_rejects_control_url_off_gateway_and_spoofed_ssdp() {
+        // 1. Malicious description returning an absolute controlURL pointing off-gateway must be rejected before connecting.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let ssdp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ssdp_addr = ssdp.local_addr().unwrap();
+
+        let ssdp_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 1024];
+            let (_, peer) = ssdp.recv_from(&mut buf).await.unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nLOCATION: http://{http_addr}/rootDesc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+            );
+            let _ = ssdp.send_to(reply.as_bytes(), peer).await;
+        });
+
+        let http_task = tokio::spawn(async move {
+            let (mut stream, _) = http_listener.accept().await.unwrap();
+            let mut req_buf = vec![0_u8; 4096];
+            let _ = stream.read(&mut req_buf).await;
+            let body = "<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>http://169.254.169.254/latest/meta-data</controlURL></service></root>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let local = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 99), 45126);
+        assert!(
+            map_upnp_igd(local, ssdp_addr, Ipv4Addr::LOCALHOST, 300)
+                .await
+                .is_none(),
+            "off-gateway controlURL must be rejected"
+        );
+        ssdp_task.await.unwrap();
+        http_task.await.unwrap();
+
+        // 2. SSDP reply from an IP other than the selected gateway must be ignored.
+        let ssdp2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ssdp2_addr = ssdp2.local_addr().unwrap();
+        let ssdp2_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 1024];
+            let (_, peer) = ssdp2.recv_from(&mut buf).await.unwrap();
+            let reply = "HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.1:80/rootDesc.xml\r\n\r\n";
+            let _ = ssdp2.send_to(reply.as_bytes(), peer).await;
+        });
+        assert!(
+            map_upnp_igd(local, ssdp2_addr, Ipv4Addr::new(10, 0, 0, 1), 300)
+                .await
+                .is_none(),
+            "SSDP reply from non-gateway source must be ignored"
+        );
+        ssdp2_task.await.unwrap();
     }
 }

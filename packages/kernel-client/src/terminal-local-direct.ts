@@ -38,7 +38,8 @@ type LeaseDiagnostic = { cause: "lease_response_refused" | "lease_transport_fail
   retrying?: boolean; sequenceMatches?: boolean; expired?: boolean }
 
 const endpointPattern = /^ws:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/v1\/browser$/
-const promoteToleranceMs = 15
+const promoteRatio = 1.08
+const promoteToleranceMs = 5
 const demoteRatio = 1.25
 const demoteMarginMs = 15
 const severeDemoteRatio = 2
@@ -65,7 +66,9 @@ export class TerminalLocalDirect {
     relayUrl: string; token(): string; target: RelayTarget; identity: RelayClientIdentity
     eligible(): boolean
     remoteEligible?(): boolean
-    retryCarrier(): void
+    retryCarrier(lane?: "control" | "event"): void
+    onCooldownExpired?(): void
+    onVoluntaryDemote?(socket: WebSocket): void
     onDiagnostic?(diagnostic: LeaseDiagnostic): void
   }) {}
 
@@ -102,14 +105,21 @@ export class TerminalLocalDirect {
   }
 
   /**
-   * Starts proving a remote WebRTC direct channel in the background while the
-   * relay carries the lane immediately (no cold-open stall). Adopts only if
-   * measured direct RTT beats or matches relay RTT.
+   * Starts proving a direct channel (same-machine loopback WS or remote WebRTC)
+   * in the background while the relay keeps carrying the lane untouched.
+   * Calls `retryCarrier(lane)` ONLY once a replacement is actually staged and open.
    */
-  stageRemoteInBackground(lane: string, expectedKey: string): void {
-    if (!this.canRemoteDirect() || this.staged.has(lane) || this.stagingInFlight.has(lane)) return
+  stageRemoteInBackground(lane: "control" | "event", expectedKey: string): void {
+    if (this.closed || Date.now() < this.cooldownUntil) return
+    if (this.staged.has(lane) || this.stagingInFlight.has(lane)) return
+    const wantLoopback = this.input.eligible()
+    const wantRemote = !wantLoopback && this.input.remoteEligible?.() === true
+    if (!wantLoopback && !wantRemote) return
     this.stagingInFlight.add(lane)
-    void this.openRemoteRtc(expectedKey).then((socket) => {
+    const attempt = wantLoopback
+      ? this.openLoopbackWs(expectedKey)
+      : this.openRemoteRtc(expectedKey)
+    void attempt.then((socket) => {
       this.stagingInFlight.delete(lane)
       if (!socket) return
       if (this.closed || socket.readyState !== WebSocket.OPEN) {
@@ -122,7 +132,7 @@ export class TerminalLocalDirect {
       socket.once("close", () => {
         if (this.staged.get(lane)?.socket === socket) this.staged.delete(lane)
       })
-      this.input.retryCarrier()
+      this.input.retryCarrier(lane)
     }).catch(() => {
       this.stagingInFlight.delete(lane)
     })
@@ -186,7 +196,7 @@ export class TerminalLocalDirect {
       const directRttMs = await rtcSocket.measureRttMs(3, 1_500)
       const relayProbe = await this.measureRelayRtt(expectedKey)
       const relayRttMs = relayProbe ?? this.lastRelayRttMs
-      if (directRttMs !== null && relayRttMs !== null && directRttMs > relayRttMs + promoteToleranceMs) {
+      if (directRttMs !== null && relayRttMs !== null && directRttMs > relayRttMs * promoteRatio + promoteToleranceMs) {
         socket.terminate()
         this.cooldown(speedDemotionCooldownMs)
         return null
@@ -233,7 +243,10 @@ export class TerminalLocalDirect {
     this.cooldownUntil = Date.now() + delayMs
     this.retry = setTimeout(() => {
       this.retry = null
-      if (!this.closed && (this.input.eligible() || this.input.remoteEligible?.())) this.input.retryCarrier()
+      if (!this.closed && (this.input.eligible() || this.input.remoteEligible?.())) {
+        // Probe in the background without closing or reconnecting working relay lanes.
+        this.input.onCooldownExpired?.()
+      }
     }, delayMs)
     this.retry.unref()
   }
@@ -261,10 +274,9 @@ export class TerminalLocalDirect {
       // Every attempt spends a sequence, including a lost response. Renewal
       // always uses the real relay; a direct socket never extends its own lease.
       const attempts = leases.map(lease => lease.sequence++)
-      const { bodies: replies, rpcRttMs } = await this.authorize(leases.map((lease, index) => ({ local_terminal_renew: {
+      const { bodies: replies } = await this.authorize(leases.map((lease, index) => ({ local_terminal_renew: {
         grant: lease.grant.grant, sequence: attempts[index],
       } })), leases[0]!.key)
-      this.lastRelayRttMs = rpcRttMs
       for (const [index, lease] of leases.entries()) {
         const reply = replies[index]?.LocalTerminalLeaseRenewed as { expires_at_ms?: number; next_sequence?: number } | undefined
         if (lease.key !== leases[0]!.key || reply?.next_sequence !== attempts[index]! + 1
@@ -274,20 +286,26 @@ export class TerminalLocalDirect {
           lease.socket.terminate()
           continue
         }
-        // Mid-session speed re-check for remote WebRTC leases: demote back to relay if direct becomes slower.
+        // Mid-session speed re-check for remote WebRTC leases: measure a clean
+        // relay probe and voluntarily demote make-before-break if direct is slower.
         if (lease.rtcSocket && lease.socket.readyState === WebSocket.OPEN) {
           const directRttMs = await lease.rtcSocket.measureRttMs(3, 1_500)
-          if (directRttMs !== null && Number.isFinite(rpcRttMs)) {
-            if (directRttMs > rpcRttMs * severeDemoteRatio + severeDemoteMarginMs) {
+          const relayProbeMs = await this.measureRelayRtt(lease.key)
+          if (directRttMs !== null && relayProbeMs !== null && Number.isFinite(relayProbeMs)) {
+            if (directRttMs > relayProbeMs * severeDemoteRatio + severeDemoteMarginMs) {
               lease.consecutiveSlowChecks = 2
-            } else if (directRttMs > rpcRttMs * demoteRatio + demoteMarginMs) {
+            } else if (directRttMs > relayProbeMs * demoteRatio + demoteMarginMs) {
               lease.consecutiveSlowChecks += 1
             } else {
               lease.consecutiveSlowChecks = 0
             }
             if (lease.consecutiveSlowChecks >= 2) {
               this.cooldown(speedDemotionCooldownMs)
-              lease.socket.terminate()
+              if (this.input.onVoluntaryDemote) {
+                this.input.onVoluntaryDemote(lease.socket)
+              } else {
+                lease.socket.terminate()
+              }
             }
           }
         }

@@ -126,8 +126,9 @@ pub(super) async fn admit(
             service.admit_session(
                 &identity.realm_id,
                 Some(&daemon_key.daemon_id),
-                peer_addr.ip(),
+                peer_addr,
                 &identity.subject,
+                identity.account_id.clone(),
                 identity.token_id.clone(),
                 identity.expires_at_ms,
                 false,

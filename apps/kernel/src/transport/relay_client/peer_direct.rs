@@ -22,8 +22,9 @@ use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use tokio::time::timeout;
 
 use crate::config::DaemonConfig;
@@ -32,6 +33,7 @@ use crate::transport::relay_crypto;
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 
 use super::daemon_requests::request_limits::MAX_MESSAGE_BYTES;
+use super::daemon_requests::RelayRequestOutcome;
 use super::local_browser::rtc::{crypto_provider, host_addresses};
 use super::peer_client::RelayPeerResponseEnvelope;
 use super::request_errors::relay_error;
@@ -132,6 +134,32 @@ struct PeerDirectLink {
     in_flight_requests: Arc<Mutex<Vec<String>>>,
 }
 
+const PEER_DEDUP_TTL: Duration = Duration::from_secs(60);
+const PEER_DEDUP_MAX_ENTRIES: usize = 512;
+
+enum PeerDedupEntry {
+    InFlight(watch::Receiver<Option<RelayRequestOutcome>>),
+    Completed {
+        outcome: RelayRequestOutcome,
+        expires_at: Instant,
+    },
+}
+
+pub(super) fn peer_request_dedup_key(
+    stable_sender_id: &str,
+    encrypted_request: &EncryptedRelayPayload,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(stable_sender_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(encrypted_request.sender_public_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(encrypted_request.nonce.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(encrypted_request.ciphertext.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 #[derive(Default)]
 struct PeerDirectInner {
     grants: BTreeMap<String, PendingPeerGrant>,
@@ -139,12 +167,123 @@ struct PeerDirectInner {
     links: HashMap<String, PeerDirectLink>,
     dialing: HashMap<String, Instant>,
     cooldowns: HashMap<String, Instant>,
+    request_dedup: HashMap<String, PeerDedupEntry>,
 }
 
 /// Manages authenticated, speed-checked WebRTC direct channels between kernels.
 #[derive(Default)]
 pub(crate) struct PeerDirectManager {
     inner: Mutex<PeerDirectInner>,
+}
+
+struct DedupInFlightGuard<'a> {
+    manager: &'a PeerDirectManager,
+    key: String,
+    finished: bool,
+}
+
+impl Drop for DedupInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Ok(mut guard) = self.manager.inner.lock() {
+                if matches!(guard.request_dedup.get(&self.key), Some(PeerDedupEntry::InFlight(_))) {
+                    guard.request_dedup.remove(&self.key);
+                }
+            }
+        }
+    }
+}
+
+impl PeerDirectManager {
+    /// Executes an authenticated peer request at most once per unique encrypted
+    /// request key so a mid-flight direct->relay fallback can safely replay the
+    /// exact same encrypted request without double-executing mutations.
+    pub(super) async fn dedup_run<F, Fut>(&self, key: String, f: F) -> RelayRequestOutcome
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = RelayRequestOutcome>,
+    {
+        loop {
+            enum Action {
+                Cached(RelayRequestOutcome),
+                Wait(watch::Receiver<Option<RelayRequestOutcome>>),
+                Run(watch::Sender<Option<RelayRequestOutcome>>),
+            }
+            let action = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                guard.request_dedup.retain(|_, entry| match entry {
+                    PeerDedupEntry::InFlight(_) => true,
+                    PeerDedupEntry::Completed { expires_at, .. } => *expires_at > now,
+                });
+                match guard.request_dedup.get(&key) {
+                    Some(PeerDedupEntry::Completed { outcome, .. }) => {
+                        Action::Cached(outcome.clone())
+                    }
+                    Some(PeerDedupEntry::InFlight(rx)) => Action::Wait(rx.clone()),
+                    None => {
+                        if guard.request_dedup.len() >= PEER_DEDUP_MAX_ENTRIES {
+                            if let Some(oldest_key) = guard
+                                .request_dedup
+                                .iter()
+                                .filter_map(|(k, v)| match v {
+                                    PeerDedupEntry::Completed { expires_at, .. } => {
+                                        Some((k.clone(), *expires_at))
+                                    }
+                                    PeerDedupEntry::InFlight(_) => None,
+                                })
+                                .min_by_key(|(_, exp)| *exp)
+                                .map(|(k, _)| k)
+                            {
+                                guard.request_dedup.remove(&oldest_key);
+                            }
+                        }
+                        let (tx, rx) = watch::channel(None);
+                        guard
+                            .request_dedup
+                            .insert(key.clone(), PeerDedupEntry::InFlight(rx));
+                        Action::Run(tx)
+                    }
+                }
+            };
+            match action {
+                Action::Cached(outcome) => return outcome,
+                Action::Wait(mut rx) => {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        return outcome;
+                    }
+                    if rx.changed().await.is_ok() {
+                        if let Some(outcome) = rx.borrow().clone() {
+                            return outcome;
+                        }
+                    }
+                    // Original executor cancelled without completing; loop to re-check/execute.
+                    continue;
+                }
+                Action::Run(tx) => {
+                    let mut cleanup = DedupInFlightGuard {
+                        manager: self,
+                        key: key.clone(),
+                        finished: false,
+                    };
+                    let outcome = f().await;
+                    {
+                        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.request_dedup.insert(
+                            key,
+                            PeerDedupEntry::Completed {
+                                outcome: outcome.clone(),
+                                expires_at: Instant::now() + PEER_DEDUP_TTL,
+                            },
+                        );
+                    }
+                    cleanup.finished = true;
+                    let _ = tx.send(Some(outcome.clone()));
+                    return outcome;
+                }
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for PeerDirectManager {
@@ -1454,4 +1593,82 @@ fn random_token() -> String {
     let mut bytes = [0_u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn dedup_run_executes_once_across_inflight_and_completed_replay() {
+        let manager = Arc::new(PeerDirectManager::default());
+        let payload = EncryptedRelayPayload {
+            sender_public_key: "pk-sender".into(),
+            nonce: "nonce-1234567890".into(),
+            ciphertext: "ciphertext-mutation-1".into(),
+        };
+        let key = peer_request_dedup_key("kernel-home", &payload);
+        let executions = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let m1 = Arc::clone(&manager);
+        let k1 = key.clone();
+        let e1 = Arc::clone(&executions);
+        let first = tokio::spawn(async move {
+            m1.dedup_run(k1, || async move {
+                e1.fetch_add(1, Ordering::SeqCst);
+                let _ = release_rx.await;
+                RelayRequestOutcome {
+                    display_event: None,
+                    encrypted_response: Some(EncryptedRelayPayload {
+                        sender_public_key: "pk-worker".into(),
+                        nonce: "resp-nonce".into(),
+                        ciphertext: "ok-once".into(),
+                    }),
+                    error: None,
+                }
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Concurrent relay fallback arrives while direct execution is still in flight
+        let m2 = Arc::clone(&manager);
+        let k2 = key.clone();
+        let e2 = Arc::clone(&executions);
+        let second = tokio::spawn(async move {
+            m2.dedup_run(k2, || async move {
+                e2.fetch_add(1, Ordering::SeqCst);
+                unreachable!("concurrent replay must coalesce onto in-flight execution")
+            })
+            .await
+        });
+
+        let _ = release_tx.send(());
+        let r1 = first.await.unwrap();
+        let r2 = second.await.unwrap();
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            r1.encrypted_response.as_ref().map(|p| p.ciphertext.as_str()),
+            Some("ok-once")
+        );
+        assert_eq!(
+            r2.encrypted_response.as_ref().map(|p| p.ciphertext.as_str()),
+            Some("ok-once")
+        );
+
+        // Post-completion relay fallback also returns cached outcome without re-executing
+        let r3 = manager
+            .dedup_run(key, || async {
+                executions.fetch_add(1, Ordering::SeqCst);
+                unreachable!("completed replay must return cached outcome")
+            })
+            .await;
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            r3.encrypted_response.as_ref().map(|p| p.ciphertext.as_str()),
+            Some("ok-once")
+        );
+    }
 }

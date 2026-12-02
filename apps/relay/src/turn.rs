@@ -13,7 +13,7 @@
 //!   admitting realm.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -125,24 +125,26 @@ struct TurnSessionGrant {
     username: String,
     realm_id: String,
     subject: String,
+    account_id: Option<String>,
     token_id: Option<String>,
     daemon_id: Option<String>,
     expires_at_ms: u64,
     is_daemon: bool,
-    #[allow(dead_code)]
+    ws_peer: SocketAddr,
     peer_ip: IpAddr,
+    /// Observed UDP source IP recorded after authenticated Allocate (supports
+    /// reverse-proxied WebSockets where `ws_peer.ip()` is loopback).
+    udp_ip: Option<IpAddr>,
 }
 
 struct Allocation {
-    realm_id: String,
-    #[allow(dead_code)]
-    daemon_id: Option<String>,
-    username: String,
+    grant: TurnSessionGrant,
     client_addr: SocketAddr,
     relay_addr: SocketAddr,
     relay_socket: Arc<UdpSocket>,
     expires_at: Instant,
-    /// Permitted peer IPs -> expiry.
+    /// Permitted peer IPs -> expiry (RFC 8656 CreatePermission). Actual packet
+    /// forwarding additionally validates live endpoint admission in both directions.
     permissions: HashMap<IpAddr, Instant>,
     /// Channel number (`0x4000..=0x7FFF`) -> (peer_addr, expiry).
     channels: HashMap<u16, (SocketAddr, Instant)>,
@@ -153,17 +155,13 @@ struct Allocation {
 
 #[derive(Default)]
 struct TurnInner {
-    /// username -> session grant minted for an admitted relay connection.
+    /// username -> live session grant minted for an admitted relay connection.
+    /// Entries are removed on disconnect (`remove_connection`) and expiry.
     sessions: HashMap<String, TurnSessionGrant>,
-    /// `(realm_id, daemon_id)` -> active daemon observed IPs.
-    daemon_ips: HashMap<(String, String), HashSet<IpAddr>>,
-    /// `(realm_id, daemon_id)` -> admitted client observed IPs.
-    client_ips: HashMap<(String, String), HashSet<IpAddr>>,
-    /// `realm_id` -> observed daemon IPs in that realm (for K2K peer admission).
-    realm_daemon_ips: HashMap<String, HashSet<IpAddr>>,
-    /// Active TURN relay addresses mapped to `(realm_id, daemon_id)` so two
-    /// symmetric-NAT peers can communicate through each other's TURN relay sockets.
-    relay_addrs: HashMap<SocketAddr, (String, Option<String>)>,
+    /// Active TURN relay addresses mapped to the owning grant so two
+    /// symmetric-NAT peers can communicate ONLY with compatible same-realm
+    /// allocations at their exact `(ip, port)`.
+    relay_addrs: HashMap<SocketAddr, TurnSessionGrant>,
     /// `client_addr` -> active TURN allocation.
     allocations: HashMap<SocketAddr, Arc<Mutex<Allocation>>>,
     next_port_cursor: u16,
@@ -229,13 +227,15 @@ impl TurnService {
     }
 
     /// Mints short-lived TURN credentials for an admitted client or kernel session
-    /// and records its peer IP in the session admission table.
+    /// tied to `ws_peer` so disconnect or revocation immediately ends TURN authority.
+    #[allow(clippy::too_many_arguments)]
     pub fn admit_session(
         &self,
         realm_id: &str,
         daemon_id: Option<&str>,
-        peer_ip: IpAddr,
+        ws_peer: SocketAddr,
         subject: &str,
+        account_id: Option<String>,
         token_id: Option<String>,
         token_expires_at_ms: u64,
         is_daemon: bool,
@@ -248,6 +248,14 @@ impl TurnService {
             token_expires_at_ms.min(max_exp_ms)
         };
         if expires_at_ms <= now_ms {
+            return Vec::new();
+        }
+        if self.revocations.is_session_revoked(
+            token_id.as_deref(),
+            account_id.as_deref(),
+            subject,
+            now_ms,
+        ) {
             return Vec::new();
         }
         let exp_sec = expires_at_ms / 1000;
@@ -272,37 +280,20 @@ impl TurnService {
                     break;
                 }
             }
-            if is_daemon {
-                if let Some(did) = daemon_id {
-                    inner
-                        .daemon_ips
-                        .entry((realm_id.to_string(), did.to_string()))
-                        .or_default()
-                        .insert(peer_ip);
-                }
-                inner
-                    .realm_daemon_ips
-                    .entry(realm_id.to_string())
-                    .or_default()
-                    .insert(peer_ip);
-            } else if let Some(did) = daemon_id {
-                inner
-                    .client_ips
-                    .entry((realm_id.to_string(), did.to_string()))
-                    .or_default()
-                    .insert(peer_ip);
-            }
             inner.sessions.insert(
                 username.clone(),
                 TurnSessionGrant {
                     username: username.clone(),
                     realm_id: realm_id.to_string(),
                     subject: subject.to_string(),
+                    account_id,
                     token_id,
                     daemon_id: daemon_id.map(str::to_string),
                     expires_at_ms,
                     is_daemon,
-                    peer_ip,
+                    ws_peer,
+                    peer_ip: ws_peer.ip(),
+                    udp_ip: None,
                 },
             );
         }
@@ -313,6 +304,7 @@ impl TurnService {
         }
         let host = cfg
             .public_host
+            .clone()
             .or_else(|| (!cfg.bind_ip.is_unspecified()).then(|| cfg.bind_ip.to_string()))
             .unwrap_or_default();
         let host_fmt = if host.contains(':') && !host.starts_with('[') {
@@ -320,41 +312,75 @@ impl TurnService {
         } else {
             host
         };
-        vec![
-            RelayIceServer {
-                urls: vec![format!("stun:{host_fmt}:{}", cfg.stun_port)],
-                username: None,
-                credential: None,
-                expires_at_ms: None,
-            },
-            RelayIceServer {
+        let mut servers = vec![RelayIceServer {
+            urls: vec![format!("stun:{host_fmt}:{}", cfg.stun_port)],
+            username: None,
+            credential: None,
+            expires_at_ms: None,
+        }];
+        // Only advertise TURN if we can resolve a usable non-unspecified relayed address.
+        if self.resolve_advertised_ip(ws_peer).is_some() {
+            servers.push(RelayIceServer {
                 urls: vec![format!("turn:{host_fmt}:{}?transport=udp", cfg.stun_port)],
                 username: Some(username),
                 credential: Some(credential),
                 expires_at_ms: Some(expires_at_ms),
-            },
-        ]
+            });
+        }
+        servers
     }
 
-    pub fn record_peer_ip(&self, realm_id: &str, daemon_id: &str, ip: IpAddr, is_daemon: bool) {
+    /// Removes TURN sessions and tears down active allocations belonging to a
+    /// disconnected daemon WebSocket connection immediately. For clients that
+    /// close their WebSocket as part of migrating off WSS onto TURN/WebRTC,
+    /// active TURN allocations remain live until their short `expires_at_ms`,
+    /// revocation, or target daemon disconnect; unallocated client grants are
+    /// capped to a brief 30s migration window instead of remaining immortal.
+    pub fn remove_connection(&self, ws_peer: SocketAddr) {
+        let now_ms = unix_epoch_ms();
+        let grace_deadline_ms = now_ms.saturating_add(30_000);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if is_daemon {
-            inner
-                .daemon_ips
-                .entry((realm_id.to_string(), daemon_id.to_string()))
-                .or_default()
-                .insert(ip);
-            inner
-                .realm_daemon_ips
-                .entry(realm_id.to_string())
-                .or_default()
-                .insert(ip);
-        } else {
-            inner
-                .client_ips
-                .entry((realm_id.to_string(), daemon_id.to_string()))
-                .or_default()
-                .insert(ip);
+        let active_client_usernames: HashSet<String> = inner
+            .allocations
+            .values()
+            .filter_map(|alloc| {
+                let guard = alloc.lock().unwrap_or_else(|e| e.into_inner());
+                (!guard.grant.is_daemon && guard.grant.ws_peer == ws_peer)
+                    .then(|| guard.grant.username.clone())
+            })
+            .collect();
+        inner.sessions.retain(|username, grant| {
+            if grant.ws_peer != ws_peer {
+                return true;
+            }
+            if grant.is_daemon {
+                return false;
+            }
+            if !active_client_usernames.contains(username) {
+                grant.expires_at_ms = grant.expires_at_ms.min(grace_deadline_ms);
+            }
+            grant.expires_at_ms > now_ms
+        });
+        let mut removed = Vec::new();
+        inner.allocations.retain(|_, alloc| {
+            let guard = alloc.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.grant.is_daemon && guard.grant.ws_peer == ws_peer {
+                removed.push((guard.relay_addr, guard.task_abort.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (relay_addr, abort) in removed {
+            inner.relay_addrs.remove(&relay_addr);
+            abort.abort();
+        }
+    }
+
+    fn record_observed_udp_ip(&self, username: &str, udp_ip: IpAddr) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(grant) = inner.sessions.get_mut(username) {
+            grant.udp_ip = Some(udp_ip);
         }
     }
 
@@ -428,7 +454,7 @@ impl TurnService {
         }
         if self.revocations.is_session_revoked(
             grant.token_id.as_deref(),
-            None,
+            grant.account_id.as_deref(),
             &grant.subject,
             now_ms,
         ) {
@@ -442,78 +468,171 @@ impl TurnService {
         Ok(grant)
     }
 
-    /// Strict peer admission check: only admitted peers in the SAME realm or
-    /// another active TURN allocation belonging to an admitted peer in the SAME
-    /// realm are allowed. Loopback/link-local/metadata/multicast are blocked.
-    fn is_peer_admitted(&self, grant: &TurnSessionGrant, peer: SocketAddr) -> bool {
-        let allow_loopback = self
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .allow_loopback_peers;
-        if !is_routable_peer_ip(peer.ip(), allow_loopback) {
+    fn is_grant_live_locked(&self, grant: &TurnSessionGrant, inner: &TurnInner, now_ms: u64) -> bool {
+        if grant.expires_at_ms <= now_ms {
             return false;
         }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // 1. Check if `peer` is another active TURN allocation in the same realm & compatible target.
-        // Note: RFC 8656 CreatePermission carries port 0 (IP-only permission), so match any
-        // active allocation at `peer.ip()` in the same realm when port == 0.
-        let matches_alloc = |alloc_realm: &String, alloc_daemon: &Option<String>| {
-            if alloc_realm != &grant.realm_id {
-                return false;
-            }
-            if grant.is_daemon {
-                return true;
-            }
-            grant.daemon_id.is_none() || grant.daemon_id == *alloc_daemon
-        };
-        if peer.port() == 0 {
-            if inner
-                .relay_addrs
-                .iter()
-                .any(|(addr, (r, d))| addr.ip() == peer.ip() && matches_alloc(r, d))
-            {
-                return true;
-            }
-        } else if let Some((alloc_realm, alloc_daemon)) = inner.relay_addrs.get(&peer) {
-            if matches_alloc(alloc_realm, alloc_daemon) {
-                return true;
-            }
+        if self.revocations.is_session_revoked(
+            grant.token_id.as_deref(),
+            grant.account_id.as_deref(),
+            &grant.subject,
+            now_ms,
+        ) {
+            return false;
         }
-        // 2. Check direct observed peer IPs for the admitted session
-        if grant.is_daemon {
-            if inner
-                .realm_daemon_ips
-                .get(&grant.realm_id)
-                .is_some_and(|ips| ips.contains(&peer.ip()))
-            {
-                return true;
+        inner.sessions.contains_key(&grant.username)
+    }
+
+    fn grants_compatible(a: &TurnSessionGrant, b: &TurnSessionGrant) -> bool {
+        if a.realm_id != b.realm_id {
+            return false;
+        }
+        if a.is_daemon {
+            if b.is_daemon {
+                true
+            } else {
+                a.daemon_id.is_some() && a.daemon_id == b.daemon_id
             }
-            if let Some(did) = &grant.daemon_id {
-                if inner
-                    .client_ips
-                    .get(&(grant.realm_id.clone(), did.clone()))
-                    .is_some_and(|ips| ips.contains(&peer.ip()))
-                {
-                    return true;
-                }
-            }
-            false
         } else {
-            let Some(did) = &grant.daemon_id else {
-                return false;
-            };
-            inner
-                .daemon_ips
-                .get(&(grant.realm_id.clone(), did.clone()))
-                .is_some_and(|ips| ips.contains(&peer.ip()))
+            b.is_daemon && a.daemon_id.is_some() && a.daemon_id == b.daemon_id
         }
     }
 
-    async fn bind_relay_socket(&self) -> Option<(UdpSocket, SocketAddr)> {
-        let (bind_ip, external_ip, (start, end)) = {
+    /// Strict peer admission check: only live, non-expired, non-revoked peers
+    /// belonging to an admitted session in the SAME realm (and compatible target)
+    /// are allowed. When `peer` is a TURN relay allocation on this server, exact
+    /// `(ip, port)` membership is required (except port-0 `CreatePermission`, which
+    /// is then re-checked at exact `(ip, port)` on every forwarded packet).
+    fn is_peer_admitted_locked(
+        &self,
+        grant: &TurnSessionGrant,
+        peer: SocketAddr,
+        inner: &TurnInner,
+        now_ms: u64,
+    ) -> bool {
+        let (allow_loopback, port_range, bind_ip, external_ip) = {
             let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-            (cfg.bind_ip, cfg.external_ip, cfg.port_range)
+            (cfg.allow_loopback_peers, cfg.port_range, cfg.bind_ip, cfg.external_ip)
+        };
+        if !is_routable_peer_ip(peer.ip(), allow_loopback) {
+            return false;
+        }
+        if !self.is_grant_live_locked(grant, inner, now_ms) {
+            return false;
+        }
+        // 1. Check active TURN allocations on this relay first!
+        if peer.port() == 0 {
+            if inner.relay_addrs.iter().any(|(addr, other)| {
+                addr.ip() == peer.ip()
+                    && Self::grants_compatible(grant, other)
+                    && self.is_grant_live_locked(other, inner, now_ms)
+            }) {
+                return true;
+            }
+        } else if let Some(other) = inner.relay_addrs.get(&peer) {
+            // Exact `(ip, port)` belongs to an active TURN allocation: NEVER fall
+            // through to IP-only matching so cross-realm allocations sharing one
+            // relay IP can never talk to each other.
+            return Self::grants_compatible(grant, other)
+                && self.is_grant_live_locked(other, inner, now_ms);
+        }
+        // Reject unallocated ports in our TURN port range on our own relay IP
+        // (when not running in loopback test mode where OS ephemeral ports on
+        // 127.0.0.1 overlap 49152..=65535; active allocations above are always
+        // checked by exact `(ip, port)` regardless of `allow_loopback`).
+        let is_relay_ip = external_ip == Some(peer.ip())
+            || (!bind_ip.is_unspecified() && bind_ip == peer.ip())
+            || inner.relay_addrs.keys().any(|addr| addr.ip() == peer.ip());
+        if !allow_loopback && is_relay_ip && peer.port() >= port_range.0 && peer.port() <= port_range.1 {
+            return false;
+        }
+        // 2. Check live admitted direct peer sessions (never stale historical IPs).
+        inner.sessions.values().any(|other| {
+            Self::grants_compatible(grant, other)
+                && self.is_grant_live_locked(other, inner, now_ms)
+                && (other.peer_ip == peer.ip() || other.udp_ip == Some(peer.ip()))
+        })
+    }
+
+    fn is_peer_admitted(&self, grant: &TurnSessionGrant, peer: SocketAddr) -> bool {
+        let now_ms = unix_epoch_ms();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.is_peer_admitted_locked(grant, peer, &inner, now_ms)
+    }
+
+    /// Re-validates live session authority, revocation status, and exact peer
+    /// endpoint membership before forwarding any datagram in either direction.
+    /// Returns `Err(())` if the owning allocation itself lost authority and must
+    /// be torn down immediately.
+    fn authorize_forwarding(
+        &self,
+        grant: &TurnSessionGrant,
+        peer: SocketAddr,
+    ) -> Result<bool, ()> {
+        let now_ms = unix_epoch_ms();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_grant_live_locked(grant, &inner, now_ms) {
+            return Err(());
+        }
+        Ok(self.is_peer_admitted_locked(grant, peer, &inner, now_ms))
+    }
+
+    /// Derives a usable non-unspecified IP to advertise in `XOR-RELAYED-ADDRESS`.
+    fn resolve_advertised_ip(&self, client: SocketAddr) -> Option<IpAddr> {
+        let (bind_ip, external_ip, public_host) = {
+            let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            (cfg.bind_ip, cfg.external_ip, cfg.public_host.clone())
+        };
+        if let Some(ip) = external_ip.filter(|ip| !ip.is_unspecified()) {
+            return Some(ip);
+        }
+        if !bind_ip.is_unspecified() {
+            return Some(bind_ip);
+        }
+        if let Some(ip) = public_host
+            .as_deref()
+            .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_unspecified())
+        {
+            return Some(ip);
+        }
+        // Derive routed local interface IP toward the client (or default route).
+        let targets: [SocketAddr; 2] = match client.ip() {
+            IpAddr::V4(_) => [
+                SocketAddr::new(client.ip(), client.port().max(1)),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 80),
+            ],
+            IpAddr::V6(_) => [
+                SocketAddr::new(client.ip(), client.port().max(1)),
+                SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+                    80,
+                ),
+            ],
+        };
+        let unspec = match client.ip() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        for target in targets {
+            if let Ok(probe) = std::net::UdpSocket::bind(unspec) {
+                if probe.connect(target).is_ok() {
+                    if let Ok(local) = probe.local_addr() {
+                        if !local.ip().is_unspecified() {
+                            return Some(local.ip());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    async fn bind_relay_socket(&self, client: SocketAddr) -> Option<(UdpSocket, SocketAddr)> {
+        let advertised_ip = self.resolve_advertised_ip(client)?;
+        let (bind_ip, (start, end)) = {
+            let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            (cfg.bind_ip, cfg.port_range)
         };
         let span = end.saturating_sub(start).saturating_add(1).max(1);
         let start_offset = {
@@ -526,7 +645,6 @@ impl TurnService {
             let port = start.saturating_add((start_offset.wrapping_add(attempt)) % span);
             if let Ok(sock) = UdpSocket::bind(SocketAddr::new(bind_ip, port)).await {
                 if let Ok(local) = sock.local_addr() {
-                    let advertised_ip = external_ip.unwrap_or(local.ip());
                     let advertised = SocketAddr::new(advertised_ip, local.port());
                     return Some((sock, advertised));
                 }
@@ -535,7 +653,7 @@ impl TurnService {
         // Fallback to ephemeral port if configured range is exhausted
         let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await.ok()?;
         let local = sock.local_addr().ok()?;
-        let advertised = SocketAddr::new(external_ip.unwrap_or(local.ip()), local.port());
+        let advertised = SocketAddr::new(advertised_ip, local.port());
         Some((sock, advertised))
     }
 
@@ -669,10 +787,9 @@ async fn handle_allocate(
         let _ = main_socket.send_to(&resp, source).await;
         return;
     }
-    // Record client's observed UDP NAT IP for its admitted session too!
-    if let Some(did) = &grant.daemon_id {
-        turn.record_peer_ip(&grant.realm_id, did, source.ip(), grant.is_daemon);
-    }
+    // Record client's observed UDP NAT IP inside its live session grant (supports
+    // reverse-proxied WebSockets without persisting stale IPs across disconnects).
+    turn.record_observed_udp_ip(&grant.username, source.ip());
     // Check existing allocation for this 5-tuple
     if let Some(existing) = {
         let inner = turn.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -706,7 +823,7 @@ async fn handle_allocate(
         return;
     }
 
-    let Some((relay_socket, relay_addr)) = turn.bind_relay_socket().await else {
+    let Some((relay_socket, relay_addr)) = turn.bind_relay_socket(source).await else {
         let resp = build_error_response(MSG_ALLOCATE_ERROR, tx, 508, "Insufficient Capacity", None, None);
         let _ = main_socket.send_to(&resp, source).await;
         return;
@@ -734,7 +851,7 @@ async fn handle_allocate(
             else {
                 continue;
             };
-            let (permitted, bound_channel, client_addr) = {
+            let (permitted, bound_channel, client_addr, grant_snapshot) = {
                 let mut a = alloc_arc.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 if a.expires_at <= now {
@@ -743,10 +860,18 @@ async fn handle_allocate(
                 a.permissions.retain(|_, exp| *exp > now);
                 let ok = a.permissions.contains_key(&peer_addr.ip());
                 let ch = a.peer_channels.get(&peer_addr).copied();
-                (ok, ch, a.client_addr)
+                (ok, ch, a.client_addr, a.grant.clone())
             };
             if !permitted {
                 continue;
+            }
+            match turn_for_rx.authorize_forwarding(&grant_snapshot, peer_addr) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(()) => {
+                    turn_for_rx.remove_allocation(client_addr);
+                    break;
+                }
             }
             let payload = &peer_buf[..n];
             turn_for_rx
@@ -764,10 +889,10 @@ async fn handle_allocate(
         }
     });
 
+    let mut grant_with_udp = grant.clone();
+    grant_with_udp.udp_ip = Some(source.ip());
     let allocation = Arc::new(Mutex::new(Allocation {
-        realm_id: grant.realm_id.clone(),
-        daemon_id: grant.daemon_id.clone(),
-        username: grant.username.clone(),
+        grant: grant_with_udp.clone(),
         client_addr: source,
         relay_addr,
         relay_socket,
@@ -781,32 +906,7 @@ async fn handle_allocate(
     {
         let mut inner = turn.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.allocations.insert(source, allocation);
-        inner
-            .relay_addrs
-            .insert(relay_addr, (grant.realm_id.clone(), grant.daemon_id.clone()));
-        // Also record the authenticated peer's observed UDP source IP so TURN
-        // peer admission still matches when WebSocket connections arrive via
-        // a local reverse proxy (e.g. Caddy on 127.0.0.1).
-        if grant.is_daemon {
-            if let Some(did) = &grant.daemon_id {
-                inner
-                    .daemon_ips
-                    .entry((grant.realm_id.clone(), did.clone()))
-                    .or_default()
-                    .insert(source.ip());
-            }
-            inner
-                .realm_daemon_ips
-                .entry(grant.realm_id.clone())
-                .or_default()
-                .insert(source.ip());
-        } else if let Some(did) = &grant.daemon_id {
-            inner
-                .client_ips
-                .entry((grant.realm_id.clone(), did.clone()))
-                .or_default()
-                .insert(source.ip());
-        }
+        inner.relay_addrs.insert(relay_addr, grant_with_udp);
     }
     let key = long_term_key(&grant.username, TURN_REALM, &turn.derive_credential(&grant.username));
     let resp = build_allocate_success(tx, relay_addr, source, lifetime, &key);
@@ -857,7 +957,7 @@ async fn handle_refresh(
         let secs = requested.min(MAX_ALLOCATION_LIFETIME_SECS);
         let wrong_creds = {
             let mut g = alloc.lock().unwrap_or_else(|e| e.into_inner());
-            if g.username != grant.username {
+            if g.grant.username != grant.username {
                 true
             } else {
                 g.expires_at = Instant::now() + Duration::from_secs(u64::from(secs));
@@ -1033,7 +1133,7 @@ async fn handle_send_indication(
     else {
         return;
     };
-    let (relay_socket, realm_id) = {
+    let (relay_socket, grant_snapshot) = {
         let mut g = alloc.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if g.expires_at <= now {
@@ -1043,11 +1143,20 @@ async fn handle_send_indication(
         if !g.permissions.contains_key(&peer.ip()) {
             return;
         }
-        (Arc::clone(&g.relay_socket), g.realm_id.clone())
+        (Arc::clone(&g.relay_socket), g.grant.clone())
     };
-    turn.meter.record(&realm_id, TURN_SCOPE, Direction::In, data.len());
+    match turn.authorize_forwarding(&grant_snapshot, peer) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(()) => {
+            turn.remove_allocation(source);
+            return;
+        }
+    }
+    let realm_id = &grant_snapshot.realm_id;
+    turn.meter.record(realm_id, TURN_SCOPE, Direction::In, data.len());
     if relay_socket.send_to(data, peer).await.is_ok() {
-        turn.meter.record(&realm_id, TURN_SCOPE, Direction::Out, data.len());
+        turn.meter.record(realm_id, TURN_SCOPE, Direction::Out, data.len());
     }
 }
 
@@ -1067,7 +1176,7 @@ async fn handle_channel_data(
     else {
         return;
     };
-    let (relay_socket, peer, realm_id) = {
+    let (relay_socket, peer, grant_snapshot) = {
         let g = alloc.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if g.expires_at <= now {
@@ -1079,11 +1188,20 @@ async fn handle_channel_data(
         if *exp <= now {
             return;
         }
-        (Arc::clone(&g.relay_socket), *peer, g.realm_id.clone())
+        (Arc::clone(&g.relay_socket), *peer, g.grant.clone())
     };
-    turn.meter.record(&realm_id, TURN_SCOPE, Direction::In, data.len());
+    match turn.authorize_forwarding(&grant_snapshot, peer) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(()) => {
+            turn.remove_allocation(source);
+            return;
+        }
+    }
+    let realm_id = &grant_snapshot.realm_id;
+    turn.meter.record(realm_id, TURN_SCOPE, Direction::In, data.len());
     if relay_socket.send_to(data, peer).await.is_ok() {
-        turn.meter.record(&realm_id, TURN_SCOPE, Direction::Out, data.len());
+        turn.meter.record(realm_id, TURN_SCOPE, Direction::Out, data.len());
     }
 }
 
@@ -1483,6 +1601,39 @@ mod tests {
         );
     }
 
+    async fn allocate_for(
+        client: &UdpSocket,
+        server_addr: SocketAddr,
+        user: &str,
+        pass: &str,
+    ) -> (SocketAddr, String, [u8; 16]) {
+        let key = long_term_key(user, TURN_REALM, pass);
+        let mut buf = [0_u8; 1024];
+        let tx1: [u8; 12] = *b"alloc-tx-001";
+        let mut req1 = StunBuilder::new(MSG_ALLOCATE_REQUEST, tx1);
+        req1.add_attr(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
+        client.send_to(&req1.finish(), server_addr).await.unwrap();
+        let (n, _) = client.recv_from(&mut buf).await.unwrap();
+        let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(kind, MSG_ALLOCATE_ERROR);
+        let a1 = parse_attrs(body, &tx1);
+        assert_eq!(a1.error_code, Some(401));
+        let nonce = a1.nonce.unwrap().to_string();
+
+        let tx2: [u8; 12] = *b"alloc-tx-002";
+        let mut req2 = StunBuilder::new(MSG_ALLOCATE_REQUEST, tx2);
+        req2.add_attr(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
+        req2.add_attr(ATTR_USERNAME, user.as_bytes());
+        req2.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req2.add_attr(ATTR_NONCE, nonce.as_bytes());
+        client.send_to(&req2.finish_signed(&key), server_addr).await.unwrap();
+        let (n, _) = client.recv_from(&mut buf).await.unwrap();
+        let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(kind, MSG_ALLOCATE_SUCCESS);
+        let a2 = parse_attrs(body, &tx2);
+        (a2.relayed_addr.unwrap(), nonce, key)
+    }
+
     #[tokio::test]
     async fn turn_auth_peer_admission_relay_and_metering() {
         let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1495,7 +1646,7 @@ mod tests {
                 stun_port: server_addr.port(),
                 bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 external_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                port_range: (49152, 65535),
+                port_range: (51000, 51199),
                 allow_loopback_peers: true,
             },
             meter.clone(),
@@ -1505,43 +1656,39 @@ mod tests {
 
         // Admit daemon + client in realm-a
         let exp = unix_epoch_ms() + 60_000;
-        let _ = turn.admit_session("realm-a", Some("k1"), IpAddr::V4(Ipv4Addr::LOCALHOST), "k1", None, exp, true);
-        let ice = turn.admit_session("realm-a", Some("k1"), IpAddr::V4(Ipv4Addr::LOCALHOST), "browser-1", Some("tok-1".into()), exp, false);
+        let ws_daemon: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let ws_client: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let _ = turn.admit_session(
+            "realm-a",
+            Some("k1"),
+            ws_daemon,
+            "k1",
+            Some("acct-a".into()),
+            None,
+            exp,
+            true,
+        );
+        let ice = turn.admit_session(
+            "realm-a",
+            Some("k1"),
+            ws_client,
+            "browser-1",
+            Some("acct-a".into()),
+            Some("tok-1".into()),
+            exp,
+            false,
+        );
         let turn_srv = ice.iter().find(|s| s.username.is_some()).unwrap();
         let user = turn_srv.username.as_deref().unwrap();
         let pass = turn_srv.credential.as_deref().unwrap();
-        let key = long_term_key(user, TURN_REALM, pass);
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer.local_addr().unwrap();
-
-        // 1. Unauthenticated Allocate -> 401 + REALM + NONCE
-        let tx1: [u8; 12] = *b"alloc-tx-001";
-        let mut req1 = StunBuilder::new(MSG_ALLOCATE_REQUEST, tx1);
-        req1.add_attr(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
-        client.send_to(&req1.finish(), server_addr).await.unwrap();
         let mut buf = [0_u8; 1024];
-        let (n, _) = client.recv_from(&mut buf).await.unwrap();
-        let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
-        assert_eq!(kind, MSG_ALLOCATE_ERROR);
-        let a1 = parse_attrs(body, &tx1);
-        assert_eq!(a1.error_code, Some(401));
-        let nonce = a1.nonce.unwrap().to_string();
 
-        // 2. Authenticated Allocate -> 200 with XOR-RELAYED-ADDRESS
-        let tx2: [u8; 12] = *b"alloc-tx-002";
-        let mut req2 = StunBuilder::new(MSG_ALLOCATE_REQUEST, tx2);
-        req2.add_attr(ATTR_REQUESTED_TRANSPORT, &[TRANSPORT_UDP, 0, 0, 0]);
-        req2.add_attr(ATTR_USERNAME, user.as_bytes());
-        req2.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
-        req2.add_attr(ATTR_NONCE, nonce.as_bytes());
-        client.send_to(&req2.finish_signed(&key), server_addr).await.unwrap();
-        let (n, _) = client.recv_from(&mut buf).await.unwrap();
-        let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
-        assert_eq!(kind, MSG_ALLOCATE_SUCCESS);
-        let a2 = parse_attrs(body, &tx2);
-        let relay_addr = a2.relayed_addr.unwrap();
+        // 1 & 2. Unauthenticated -> 401 + nonce, then authenticated Allocate -> 200
+        let (relay_addr, nonce, key) = allocate_for(&client, server_addr, user, pass).await;
 
         // 3. Unadmitted peer IP -> CreatePermission refused with 403
         let tx3: [u8; 12] = *b"perm-bad-003";
@@ -1589,8 +1736,15 @@ mod tests {
         assert_eq!(counters.frames_in, 2);
         assert_eq!(counters.frames_out, 2);
 
-        // 5. Revoked token -> Refresh rejected with 401
+        // 5. Revoked token -> Refresh rejected with 401 AND established forwarding stops in BOTH directions
         revocations.revoke_token_id("tok-1", unix_epoch_ms() + 60_000);
+        // Outbound ChannelData must be dropped immediately
+        client.send_to(&build_channel_data(0x4000, b"after-revoke-out"), server_addr).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(120), peer.recv_from(&mut buf)).await.is_err());
+        // Inbound Peer -> Client must also be dropped immediately
+        peer.send_to(b"after-revoke-in", relay_addr).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(120), client.recv_from(&mut buf)).await.is_err());
+        // Refresh rejected with 401
         let tx5: [u8; 12] = *b"ref-rev-0005";
         let mut req5 = StunBuilder::new(MSG_REFRESH_REQUEST, tx5);
         req5.add_u32(ATTR_LIFETIME, 300);
@@ -1603,6 +1757,231 @@ mod tests {
         assert_eq!(kind, MSG_REFRESH_ERROR);
         assert_eq!(parse_attrs(body, &tx5).error_code, Some(401));
 
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn turn_account_revocation_stops_forwarding_in_both_directions() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let meter = UsageMeter::default();
+        let revocations = RelayRevocationRegistry::new();
+        let turn = TurnService::new(
+            TurnConfig {
+                public_host: Some("127.0.0.1".into()),
+                stun_port: server_addr.port(),
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                external_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                port_range: (51200, 51399),
+                allow_loopback_peers: true,
+            },
+            meter,
+            revocations.clone(),
+        );
+        let task = tokio::spawn(serve(server_sock, Arc::clone(&turn)));
+
+        let exp = unix_epoch_ms() + 60_000;
+        let _ = turn.admit_session("realm-a", Some("k1"), "127.0.0.1:42001".parse().unwrap(), "k1", Some("acct-1".into()), None, exp, true);
+        let ice = turn.admit_session("realm-a", Some("k1"), "127.0.0.1:42002".parse().unwrap(), "user-1", Some("acct-1".into()), Some("tok-acct".into()), exp, false);
+        let turn_srv = ice.iter().find(|s| s.username.is_some()).unwrap();
+        let user = turn_srv.username.as_deref().unwrap();
+        let pass = turn_srv.credential.as_deref().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let mut buf = [0_u8; 1024];
+
+        let (relay_addr, nonce, key) = allocate_for(&client, server_addr, user, pass).await;
+        let tx: [u8; 12] = *b"bind-acct-01";
+        let mut req = StunBuilder::new(MSG_CHANNEL_BIND_REQUEST, tx);
+        req.add_attr(ATTR_CHANNEL_NUMBER, &[0x40, 0x01, 0, 0]);
+        req.add_xor_addr(ATTR_XOR_PEER_ADDRESS, peer_addr);
+        req.add_attr(ATTR_USERNAME, user.as_bytes());
+        req.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req.add_attr(ATTR_NONCE, nonce.as_bytes());
+        client.send_to(&req.finish_signed(&key), server_addr).await.unwrap();
+        let (n, _) = client.recv_from(&mut buf).await.unwrap();
+        assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CHANNEL_BIND_SUCCESS);
+
+        // Sanity: works before account revocation
+        client.send_to(&build_channel_data(0x4001, b"ok-before"), server_addr).await.unwrap();
+        let (n, _) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ok-before");
+
+        // Account-level revocation stops inbound AND outbound traffic + rejects Refresh
+        revocations.revoke_account("acct-1", unix_epoch_ms() + 60_000);
+        peer.send_to(b"blocked-inbound", relay_addr).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(120), client.recv_from(&mut buf)).await.is_err());
+        client.send_to(&build_channel_data(0x4001, b"blocked-outbound"), server_addr).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(120), peer.recv_from(&mut buf)).await.is_err());
+
+        let tx_ref: [u8; 12] = *b"ref-acct-002";
+        let mut req_ref = StunBuilder::new(MSG_REFRESH_REQUEST, tx_ref);
+        req_ref.add_u32(ATTR_LIFETIME, 300);
+        req_ref.add_attr(ATTR_USERNAME, user.as_bytes());
+        req_ref.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req_ref.add_attr(ATTR_NONCE, nonce.as_bytes());
+        client.send_to(&req_ref.finish_signed(&key), server_addr).await.unwrap();
+        let (n, _) = client.recv_from(&mut buf).await.unwrap();
+        let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(kind, MSG_REFRESH_ERROR);
+        assert_eq!(parse_attrs(body, &tx_ref).error_code, Some(401));
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn turn_isolates_two_realms_sharing_relay_ip_and_stops_on_peer_disconnect() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let turn = TurnService::new(
+            TurnConfig {
+                public_host: Some("127.0.0.1".into()),
+                stun_port: server_addr.port(),
+                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                external_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                port_range: (51400, 51599),
+                allow_loopback_peers: true,
+            },
+            UsageMeter::default(),
+            RelayRevocationRegistry::new(),
+        );
+        let task = tokio::spawn(serve(server_sock, Arc::clone(&turn)));
+        let exp = unix_epoch_ms() + 60_000;
+
+        let ws_a_daemon: SocketAddr = "127.0.0.1:43001".parse().unwrap();
+        let ws_a_client: SocketAddr = "127.0.0.1:43002".parse().unwrap();
+        let ws_b_daemon: SocketAddr = "127.0.0.1:43003".parse().unwrap();
+        let ice_a_d = turn.admit_session("realm-a", Some("ka"), ws_a_daemon, "ka", Some("acct-a".into()), None, exp, true);
+        let ice_a_c = turn.admit_session("realm-a", Some("ka"), ws_a_client, "ca", Some("acct-a".into()), None, exp, false);
+        let ice_b_d = turn.admit_session("realm-b", Some("kb"), ws_b_daemon, "kb", Some("acct-b".into()), None, exp, true);
+
+        let creds = |ice: &[RelayIceServer]| {
+            let s = ice.iter().find(|x| x.username.is_some()).unwrap();
+            (s.username.clone().unwrap(), s.credential.clone().unwrap())
+        };
+        let (u_ad, p_ad) = creds(&ice_a_d);
+        let (u_ac, p_ac) = creds(&ice_a_c);
+        let (u_bd, p_bd) = creds(&ice_b_d);
+
+        let sock_ad = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_ac = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_bd = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let (relay_ad, nonce_ad, key_ad) = allocate_for(&sock_ad, server_addr, &u_ad, &p_ad).await;
+        let (relay_ac, nonce_ac, key_ac) = allocate_for(&sock_ac, server_addr, &u_ac, &p_ac).await;
+        let (relay_bd, _nonce_bd, _key_bd) = allocate_for(&sock_bd, server_addr, &u_bd, &p_bd).await;
+
+        // All three allocations share the same relay IP 127.0.0.1!
+        assert_eq!(relay_ac.ip(), relay_bd.ip());
+        assert_eq!(relay_ad.ip(), relay_bd.ip());
+        let mut buf = [0_u8; 1024];
+
+        // Client A installs port-0 CreatePermission for the shared relay IP (succeeds for realm-a daemon).
+        let tx_p: [u8; 12] = *b"perm-sh-0001";
+        let mut req_p = StunBuilder::new(MSG_CREATE_PERMISSION_REQUEST, tx_p);
+        req_p.add_xor_addr(ATTR_XOR_PEER_ADDRESS, SocketAddr::new(relay_ad.ip(), 0));
+        req_p.add_attr(ATTR_USERNAME, u_ac.as_bytes());
+        req_p.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req_p.add_attr(ATTR_NONCE, nonce_ac.as_bytes());
+        sock_ac.send_to(&req_p.finish_signed(&key_ac), server_addr).await.unwrap();
+        let (n, _) = sock_ac.recv_from(&mut buf).await.unwrap();
+        assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
+
+        // Daemon A also permits Client A
+        let tx_pd: [u8; 12] = *b"perm-ad-0001";
+        let mut req_pd = StunBuilder::new(MSG_CREATE_PERMISSION_REQUEST, tx_pd);
+        req_pd.add_xor_addr(ATTR_XOR_PEER_ADDRESS, SocketAddr::new(relay_ac.ip(), 0));
+        req_pd.add_attr(ATTR_USERNAME, u_ad.as_bytes());
+        req_pd.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req_pd.add_attr(ATTR_NONCE, nonce_ad.as_bytes());
+        sock_ad.send_to(&req_pd.finish_signed(&key_ad), server_addr).await.unwrap();
+        let (n, _) = sock_ad.recv_from(&mut buf).await.unwrap();
+        assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_CREATE_PERMISSION_SUCCESS);
+
+        // Cross-realm ChannelBind from Client A to Realm B's relayed port MUST be refused (403)
+        let tx_cb: [u8; 12] = *b"bind-xb-0001";
+        let mut req_cb = StunBuilder::new(MSG_CHANNEL_BIND_REQUEST, tx_cb);
+        req_cb.add_attr(ATTR_CHANNEL_NUMBER, &[0x40, 0x05, 0, 0]);
+        req_cb.add_xor_addr(ATTR_XOR_PEER_ADDRESS, relay_bd);
+        req_cb.add_attr(ATTR_USERNAME, u_ac.as_bytes());
+        req_cb.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+        req_cb.add_attr(ATTR_NONCE, nonce_ac.as_bytes());
+        sock_ac.send_to(&req_cb.finish_signed(&key_ac), server_addr).await.unwrap();
+        let (n, _) = sock_ac.recv_from(&mut buf).await.unwrap();
+        let (kind, _, body) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(kind, MSG_CHANNEL_BIND_ERROR);
+        assert_eq!(parse_attrs(body, &tx_cb).error_code, Some(403));
+
+        // Cross-realm SendIndication from Client A to Realm B's relayed port MUST be dropped even though relay IP is permitted!
+        let mut send_b = StunBuilder::new(MSG_SEND_INDICATION, *b"send-xb-0001");
+        send_b.add_xor_addr(ATTR_XOR_PEER_ADDRESS, relay_bd);
+        send_b.add_attr(ATTR_DATA, b"cross-realm-leak");
+        sock_ac.send_to(&send_b.finish(), server_addr).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(120), sock_bd.recv_from(&mut buf)).await.is_err());
+
+        // Same-realm SendIndication Client A -> Daemon A succeeds
+        let mut send_a = StunBuilder::new(MSG_SEND_INDICATION, *b"send-xa-0001");
+        send_a.add_xor_addr(ATTR_XOR_PEER_ADDRESS, relay_ad);
+        send_a.add_attr(ATTR_DATA, b"same-realm-ok");
+        sock_ac.send_to(&send_a.finish(), server_addr).await.unwrap();
+        let (n, _) = sock_ad.recv_from(&mut buf).await.unwrap();
+        let (kind, tx_in, body) = parse_stun_header(&buf[..n]).unwrap();
+        assert_eq!(kind, MSG_DATA_INDICATION);
+        assert_eq!(parse_attrs(body, &tx_in).data, Some(&b"same-realm-ok"[..]));
+
+        // Disconnect Daemon A -> forwarding stops immediately!
+        turn.remove_connection(ws_a_daemon);
+        let mut send_after = StunBuilder::new(MSG_SEND_INDICATION, *b"send-dc-0001");
+        send_after.add_xor_addr(ATTR_XOR_PEER_ADDRESS, relay_ad);
+        send_after.add_attr(ATTR_DATA, b"after-disconnect");
+        sock_ac.send_to(&send_after.finish(), server_addr).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(120), sock_ad.recv_from(&mut buf)).await.is_err());
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn turn_default_wildcard_listener_advertises_usable_address() {
+        let server_sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let port = server_sock.local_addr().unwrap().port();
+        let turn = TurnService::new(
+            TurnConfig {
+                public_host: None,
+                stun_port: port,
+                bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                external_ip: None,
+                port_range: (51600, 51799),
+                allow_loopback_peers: true,
+            },
+            UsageMeter::default(),
+            RelayRevocationRegistry::new(),
+        );
+        let task = tokio::spawn(serve(server_sock, Arc::clone(&turn)));
+        let exp = unix_epoch_ms() + 60_000;
+        let ice = turn.admit_session(
+            "realm-w",
+            Some("kw"),
+            "127.0.0.1:44001".parse().unwrap(),
+            "cw",
+            Some("acct-w".into()),
+            None,
+            exp,
+            false,
+        );
+        let turn_srv = ice.iter().find(|s| s.username.is_some()).expect("TURN ICE server advertised");
+        let user = turn_srv.username.as_deref().unwrap();
+        let pass = turn_srv.credential.as_deref().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_connect = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let (relay_addr, _, _) = allocate_for(&client, server_connect, user, pass).await;
+        assert!(
+            !relay_addr.ip().is_unspecified(),
+            "wildcard TURN listener must never advertise 0.0.0.0: got {relay_addr}"
+        );
+        assert_ne!(relay_addr.port(), 0);
         task.abort();
     }
 }

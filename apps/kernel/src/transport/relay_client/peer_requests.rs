@@ -202,6 +202,13 @@ pub(super) async fn handle_daemon_peer_request_inner(
             },
         };
     }
+    let peer_direct = Arc::clone(&state.read().await.peer_direct);
+    let dedup_key = super::peer_direct::peer_request_dedup_key(
+        stable_peer_daemon_id(from_daemon_id),
+        &encrypted_request,
+    );
+    peer_direct
+        .dedup_run(dedup_key, || async {
     if let RelayPeerRequest::RequestProviderAccountCopy { request } = request {
         let result = match require_bound_managed_context_sender(
             caller_identity.as_ref(),
@@ -2498,6 +2505,8 @@ pub(super) async fn handle_daemon_peer_request_inner(
             error: Some(map_relay_error(&error)),
         },
     }
+        })
+        .await
 }
 
 #[cfg(test)]
