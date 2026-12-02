@@ -4207,7 +4207,15 @@ test('retires spare ownership during warmup without navigating or closing if the
   };
   // Simulate Chrome's real NativeTabState: cachedActive() is null, active() already switched back to tab one,
   // while the extension's activatedTabs set recorded the transient activation of the warming spare.
-  host.tabGroups = { active: async () => liveActive, cachedActive: () => null, wasActivated: async tid => activatedEver.has(tid) };
+  const spareClaims = [], spareCloses = [];
+  host.tabGroups = {
+    workerEpoch: 1,
+    active: async () => liveActive,
+    cachedActive: () => null,
+    wasActivated: async tid => activatedEver.has(tid),
+    spareClaim: async (tid, opts) => { spareClaims.push({ tid, opts }); return !activatedEver.has(tid); },
+    spareClose: async tid => { spareCloses.push(tid); return !activatedEver.has(tid); },
+  };
   host.browser.ensureTargetSession = async (conn, tid, opts) => {
     const sid = await origEnsureSession(conn, tid, opts);
     if (tid === createdSpareId) {
@@ -4221,7 +4229,8 @@ test('retires spare ownership during warmup without navigating or closing if the
   assert.equal(host.spareTarget, null, 'select-then-switch-away during warmup must permanently retire spare ownership');
   assert.equal(host.browser.spareTargetId, null, 'touched warmup target must clear browser.spareTargetId');
   assert.equal(navigated.some(n => n.url === 'https://example.com/home'), false, 'warmup must not navigate a tab after the person selected it');
-  assert.equal(closed.includes(createdSpareId), false, 'warmup must not close a tab the person selected');
+  assert.equal(spareClaims.length, 0, 'warmup must not invoke spareClaim after activation check retires spare');
+  assert.equal(closed.includes(createdSpareId) || spareCloses.includes(createdSpareId), false, 'warmup must not close a tab the person selected');
 }, { realCdp: true }));
 
 test('history moveWatch dispatches history traversal and leaves stored document_id untouched on displayTarget failure before reconcile runs', () => using(async ({ host, connection, handlers, pages }) => {
@@ -4275,32 +4284,43 @@ test('history moveWatch dispatches history traversal and leaves stored document_
   reconcileGate.resolve();
 }, { realCdp: true }));
 
-test('queued dropSpareTarget rechecks activation at close boundary and createTab survives concurrent spare retirement', () => using(async ({ host, connection, handlers, sent }) => {
+test('browser-side spareClaim/spareClose serialize spare ownership and preserve mapping-pending reservations across reconcile', () => using(async ({ host, connection, handlers, sent }) => {
   await host.request({ op: 'open', url: 'https://example.com/one' });
   let workerEpoch = 1;
-  let guardRevision = 1;
   const activated = new Set();
   const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
-  let gate = null;
-  const armGate = () => {
-    const entered = deferred();
-    const release = deferred();
-    gate = { entered, release };
-    return gate;
-  };
-  let unmappedCounts = new Map();
+  let claimGate = null;
+  let closeGate = null;
+  const armClaimGate = () => { const entered = deferred(), release = deferred(); claimGate = { entered, release }; return claimGate; };
+  const armCloseGate = () => { const entered = deferred(), release = deferred(); closeGate = { entered, release }; return closeGate; };
+  const unmappedCounts = new Map();
+  const browserCloses = [];
+  const browserClaims = [];
   host.tabGroups = {
     get workerEpoch() { return workerEpoch; },
-    nativeStateGuard: () => {
-      const rev = guardRevision;
-      return () => guardRevision === rev;
-    },
     active: async () => null,
     cachedActive: () => null,
     wasActivated: async tid => {
-      if (gate) {
-        const g = gate;
-        gate = null;
+      const rem = unmappedCounts.get(tid) ?? 0;
+      if (rem > 0) {
+        unmappedCounts.set(tid, rem - 1);
+        return 'unmapped';
+      }
+      return activated.has(tid);
+    },
+    spareClose: async (tid, expectedUrls) => {
+      if (closeGate) {
+        const g = closeGate; closeGate = null;
+        g.entered.resolve();
+        await g.release.promise;
+      }
+      if (activated.has(tid)) return false;
+      browserCloses.push({ tid, expectedUrls });
+      return true;
+    },
+    spareClaim: async (tid, opts) => {
+      if (claimGate) {
+        const g = claimGate; claimGate = null;
         g.entered.resolve();
         await g.release.promise;
       }
@@ -4309,133 +4329,131 @@ test('queued dropSpareTarget rechecks activation at close boundary and createTab
         unmappedCounts.set(tid, rem - 1);
         return 'unmapped';
       }
-      return activated.has(tid);
+      if (activated.has(tid)) return false;
+      browserClaims.push({ tid, opts });
+      return true;
     },
   };
-  // Case 1: activation occurs while closePageTarget is queued behind another close -> Target.closeTarget must NOT fire.
+
+  // Case 1: with tabGroups present, dropSpareTarget serializes close in sw.js (never sends host Target.closeTarget),
+  // and aborts when the person activates the tab without any host notification having arrived yet.
   await host.warmSpareTarget();
   const spare1 = host.spareTarget.targetId;
-  const queueGate = deferred();
-  host.browser.pageCloseQueue = queueGate.promise;
-  const check1 = armGate();
+  const close1 = armCloseGate();
+  const close1Done = deferred();
+  const origCloseSpare = host.closeSpareIfUntouched.bind(host);
+  host.closeSpareIfUntouched = async entry => {
+    try { return await origCloseSpare(entry); }
+    finally { close1Done.resolve(); }
+  };
   host.dropSpareTarget();
-  await check1.entered.promise;
-  check1.release.resolve();
-  // Wait for pre-queue check to enqueue closePageTarget behind queueGate, then activate before queue drains.
-  await Promise.resolve();
-  await Promise.resolve();
+  await close1.entered.promise;
   activated.add(spare1);
-  queueGate.resolve();
-  await host.browser.pageCloseQueue;
-  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare1), false, 'queued spare close must abort when activated before close dispatch');
+  close1.release.resolve();
+  await close1Done.promise;
+  host.closeSpareIfUntouched = origCloseSpare;
+  assert.equal(browserCloses.some(c => c.tid === spare1), false, 'activated spare must not be closed inside sw.js');
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare1), false, 'tabGroups close must never dispatch host Target.closeTarget');
 
-  // Case 2: concurrent navigation clears this.spareTarget while createTab awaits wasSpareActivated -> open() still creates a fresh tab without throwing.
+  // Case 2: concurrent navigation clears this.spareTarget while createTab awaits spareClaim -> open() creates a fresh tab cleanly.
   await host.warmSpareTarget();
   const spare2 = host.spareTarget.targetId;
-  const check2 = armGate();
+  const claim2 = armClaimGate();
   const openP = host.request({ op: 'open', url: 'https://example.com/two' });
-  await check2.entered.promise;
+  await claim2.entered.promise;
   for (const h of [...handlers]) h({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: spare2, type: 'page', url: 'https://user-typed.example/' } } });
   activated.add(spare2);
-  check2.release.resolve();
+  claim2.release.resolve();
   const opened = await openP;
-  assert.ok(opened.tab_id, 'open must succeed when spare retires during pending activation check');
+  assert.ok(opened.tab_id, 'open must succeed when spare retires during pending browser-side claim');
   assert.notEqual(host.tabs.get(opened.tab_id).target_id, spare2);
+  assert.equal(sent.some(c => c.method === 'Page.navigate' && c.sessionId === `session-${spare2}`), false, 'host must never send Page.navigate to a retired spare');
 
-  // Case 3: extension worker reload invalidates activation history -> fail closed (retire spare without closing).
+  // Case 3: extension worker reload before OR during spareClaim fails closed (retires spare without closing or claiming).
   await host.warmSpareTarget();
   const spare3 = host.spareTarget.targetId;
   workerEpoch++;
   const opened3 = await host.request({ op: 'open', url: 'https://example.com/three' });
   assert.notEqual(host.tabs.get(opened3.tab_id).target_id, spare3, 'unknown activation history after worker reload must retire spare');
-  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare3), false, 'unknown activation history must not close spare');
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare3), false);
 
-  // Case 4: worker reconnect increments workerEpoch DURING an outstanding wasActivated() read returning false -> fails closed.
   await host.warmSpareTarget();
   const spare4 = host.spareTarget.targetId;
-  const check4 = armGate();
+  const claim4 = armClaimGate();
   const open4P = host.request({ op: 'open', url: 'https://example.com/four' });
-  await check4.entered.promise;
+  await claim4.entered.promise;
   workerEpoch++;
-  check4.release.resolve();
+  claim4.release.resolve();
   const opened4 = await open4P;
-  assert.notEqual(host.tabs.get(opened4.tab_id).target_id, spare4, 'worker epoch change mid-read must fail closed and retire spare');
+  assert.notEqual(host.tabs.get(opened4.tab_id).target_id, spare4, 'worker epoch change mid-claim must fail closed and retire spare');
   assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare4), false);
 
-  // Case 5: navigation event arrives DURING final queued-close activation read (which returns false) -> Target.closeTarget aborts.
+  // Case 4: open() with pending layout (windowLayout without applied viewport) or pending webBotAuth never claims the spare or sends host Page.navigate to it.
   await host.warmSpareTarget();
   const spare5 = host.spareTarget.targetId;
-  const finalCheckEntered = deferred();
-  const finalCheckRelease = deferred();
-  const closeDone = deferred();
-  let checksSeen = 0;
+  host.windowLayout = { width: 1280, height: 800 };
+  host.browser.viewportByTarget?.delete?.(spare5);
+  const claimsBefore5 = browserClaims.length;
+  const opened5 = await host.request({ op: 'open', url: 'https://example.com/five' });
+  host.windowLayout = null;
+  assert.notEqual(host.tabs.get(opened5.tab_id).target_id, spare5, 'open with pending layout must not claim spare');
+  assert.equal(browserClaims.length, claimsBefore5, 'open with pending layout must not call spareClaim');
+  assert.equal(sent.some(c => c.method === 'Page.navigate' && c.sessionId === `session-${spare5}`), false);
+
+  // Case 5: viewer state refresh (reconcile) during warmSpareTarget initial 'unmapped' retry preserves the reservation until mapping completes.
+  let warmChecks = 0;
+  const firstUnmappedEntered = deferred();
   const origWasActivated = host.tabGroups.wasActivated;
-  const origClosePageTarget = host.browser.closePageTarget.bind(host.browser);
-  host.browser.closePageTarget = async (...args) => {
-    try { return await origClosePageTarget(...args); }
-    finally { closeDone.resolve(); }
-  };
   host.tabGroups.wasActivated = async tid => {
-    if (tid === spare5 && ++checksSeen === 2) {
-      finalCheckEntered.resolve();
-      await finalCheckRelease.promise;
+    if (host.spareWarmTarget?.targetId === tid) {
+      warmChecks++;
+      if (warmChecks <= 2) {
+        if (warmChecks === 1) firstUnmappedEntered.resolve();
+        return 'unmapped';
+      }
       return false;
     }
     return origWasActivated(tid);
   };
-  host.dropSpareTarget();
-  await finalCheckEntered.promise;
-  for (const h of [...handlers]) h({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: spare5, type: 'page', url: 'https://navigated-during-close.example/' } } });
-  finalCheckRelease.resolve();
-  await closeDone.promise;
+  const warmP = host.warmSpareTarget();
+  await firstUnmappedEntered.promise;
+  // Concurrent reconcile during the 30ms unmapped retry delay must keep the reservation and NOT adopt the blank tab into host.tabs.
+  await host.reconcile();
+  assert.ok(host.spareWarmTarget?.targetId, 'reconcile during initial unmapped retry must preserve spareWarmTarget');
+  assert.equal(host.browser.spareTargetId, host.spareWarmTarget.targetId, 'reconcile must preserve browser.spareTargetId while mapping is pending');
+  assert.equal([...host.tabs.values()].some(t => t.target_id === host.spareWarmTarget.targetId), false, 'inventory must not adopt blank spare while mapping is pending');
+  await warmP;
   host.tabGroups.wasActivated = origWasActivated;
-  host.browser.closePageTarget = origClosePageTarget;
-  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare5), false, 'navigation during final close activation read must abort Target.closeTarget');
+  assert.ok(host.spareTarget?.targetId, 'warmSpareTarget succeeds cleanly once mapping completes after concurrent reconcile');
 
-  // Case 6: nativeStateGuard invalidates DURING a negative wasActivated() read -> aborts both open() claim and dropSpareTarget() close.
-  await host.warmSpareTarget();
-  const spare6a = host.spareTarget.targetId;
-  const guardClaim = armGate();
-  const open6P = host.request({ op: 'open', url: 'https://example.com/six' });
-  await guardClaim.entered.promise;
-  guardRevision++;
-  guardClaim.release.resolve();
-  const opened6 = await open6P;
-  assert.notEqual(host.tabs.get(opened6.tab_id).target_id, spare6a, 'nativeStateGuard invalidation mid-read must abort spare claim');
-  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare6a), false);
+  // Case 6: open() fails closed when spareClaim returns 'unmapped', never closing or navigating the spare.
+  const spare6 = host.spareTarget.targetId;
+  unmappedCounts.set(spare6, 1);
+  const opened6 = await host.request({ op: 'open', url: 'https://example.com/six' });
+  assert.notEqual(host.tabs.get(opened6.tab_id).target_id, spare6, 'open must fail closed on unmapped spareClaim');
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare6), false);
 
+  // Case 7: headless mode without tabGroups still serializes queued closePageTarget and aborts if touched before close dispatch.
+  host.tabGroups = null;
   await host.warmSpareTarget();
-  const spare6b = host.spareTarget.targetId;
-  const guardClose = armGate();
-  const guardCloseDone = deferred();
-  const origCloseSpare = host.closeSpareIfUntouched.bind(host);
-  host.closeSpareIfUntouched = async entry => {
-    try { return await origCloseSpare(entry); }
-    finally { guardCloseDone.resolve(); }
+  const spare7 = host.spareTarget.targetId;
+  const queueGate = deferred();
+  const closeQueued = deferred();
+  const closeAttemptDone = deferred();
+  const origClosePage = host.browser.closePageTarget.bind(host.browser);
+  host.browser.pageCloseQueue = queueGate.promise;
+  host.browser.closePageTarget = async (conn, tid, opts) => {
+    closeQueued.resolve();
+    try { return await origClosePage(conn, tid, opts); }
+    finally { closeAttemptDone.resolve(); }
   };
   host.dropSpareTarget();
-  await guardClose.entered.promise;
-  guardRevision++;
-  guardClose.release.resolve();
-  await guardCloseDone.promise;
-  host.closeSpareIfUntouched = origCloseSpare;
-  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare6b), false, 'nativeStateGuard invalidation mid-read must abort spare close');
-
-  // Case 7: warmSpareTarget retries transient 'unmapped' inventory before succeeding, while open() fails closed on 'unmapped'.
-  let warmUnmapped = 1;
-  const origForWarm = host.tabGroups.wasActivated;
-  host.tabGroups.wasActivated = async tid => {
-    if (warmUnmapped > 0) { warmUnmapped--; return 'unmapped'; }
-    return origForWarm(tid);
-  };
-  await host.warmSpareTarget();
-  host.tabGroups.wasActivated = origForWarm;
-  assert.ok(host.spareTarget?.targetId, 'warmSpareTarget must retry transient unmapped debugger inventory');
-  const spare7 = host.spareTarget.targetId;
-  unmappedCounts.set(spare7, 1);
-  const opened7 = await host.request({ op: 'open', url: 'https://example.com/seven' });
-  assert.notEqual(host.tabs.get(opened7.tab_id).target_id, spare7, 'open() must fail closed when spare target is unmapped');
-  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare7), false);
+  await closeQueued.promise;
+  for (const h of [...handlers]) h({ method: 'Target.targetInfoChanged', params: { targetInfo: { targetId: spare7, type: 'page', url: 'https://touched-in-queue.example/' } } });
+  queueGate.resolve();
+  await closeAttemptDone.promise;
+  host.browser.closePageTarget = origClosePage;
+  assert.equal(sent.some(c => c.method === 'Target.closeTarget' && c.params?.targetId === spare7), false, 'queued headless spare close must abort when touched before close dispatch');
 
   await host.reconcile();
 }, { realCdp: true }));

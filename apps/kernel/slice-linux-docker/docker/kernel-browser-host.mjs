@@ -948,27 +948,31 @@ export class KernelBrowserHost {
     }
     return retired;
   }
-  // Fail closed whenever Chrome's tab-groups worker reloaded (before OR during the read), a native activation
-  // invalidated nativeStateGuard while the read crossed CDP, or activation history cannot be read.
-  // When allowUnmappedRetry is true (during fresh Target.createTarget warmup), retry briefly within the same
-  // worker epoch before retiring if Chrome's debugger inventory has not mapped the new target yet.
-  async wasSpareActivated(targetId, expectedWorkerEpoch = undefined, { allowUnmappedRetry = false } = {}) {
+  spareExpectedUrls(entry) {
+    const urls = new Set(["about:blank", ""]);
+    if (typeof entry?.url === "string" && entry.url) urls.add(entry.url);
+    if (typeof entry?.committedUrl === "string" && entry.committedUrl) urls.add(entry.committedUrl);
+    if (entry?.navigated && typeof entry?.warmupUrl === "string" && entry.warmupUrl) urls.add(entry.warmupUrl);
+    return [...urls];
+  }
+  // Fail closed whenever Chrome's tab-groups worker reloaded (before OR during the read) or activation history
+  // cannot be read. During fresh Target.createTarget warmup, retry transient 'unmapped' debugger inventory within
+  // the same worker epoch; concurrent reconcile() calls keep the warmup reservation while mappingPending is set.
+  async wasSpareActivated(targetId, expectedWorkerEpoch = undefined, { allowUnmappedRetry = false, ignoreUnmapped = false } = {}) {
     if (!targetId) return false;
     if (!this.tabGroups) return Boolean(this.chromium?.desktop || this.chromium?.policy === "managed");
     if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
     if (typeof this.tabGroups.wasActivated === "function") {
       for (let attempt = 0; attempt < (allowUnmappedRetry ? 4 : 1); attempt++) {
-        const guard = typeof this.tabGroups.nativeStateGuard === "function" ? this.tabGroups.nativeStateGuard() : null;
         try {
           const result = await this.tabGroups.wasActivated(targetId);
           if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
-          if (guard && !guard()) return true;
           if (result === "unmapped") {
             if (allowUnmappedRetry && attempt < 3) {
               await new Promise(resolve => setTimeout(resolve, 30));
               continue;
             }
-            return true;
+            return ignoreUnmapped ? false : true;
           }
           return result !== false;
         } catch {
@@ -978,11 +982,9 @@ export class KernelBrowserHost {
       return true;
     }
     if (typeof this.tabGroups.active === "function") {
-      const guard = typeof this.tabGroups.nativeStateGuard === "function" ? this.tabGroups.nativeStateGuard() : null;
       try {
         const active = await this.tabGroups.active();
         if (expectedWorkerEpoch !== undefined && this.tabGroups.workerEpoch !== expectedWorkerEpoch) return true;
-        if (guard && !guard()) return true;
         return active === targetId;
       } catch {
         return true;
@@ -993,7 +995,9 @@ export class KernelBrowserHost {
   async checkSpareActivation() {
     this.retireSpareIfTouched();
     for (const entry of [this.spareWarmTarget, this.spareTarget]) {
-      if (entry && await this.wasSpareActivated(entry.targetId, entry.workerEpoch)) {
+      if (!entry) continue;
+      const ignoreUnmapped = entry === this.spareWarmTarget && entry.mappingPending === true;
+      if (await this.wasSpareActivated(entry.targetId, entry.workerEpoch, { ignoreUnmapped })) {
         this.retireSpareIfTouched(entry.targetId);
       }
     }
@@ -1009,14 +1013,18 @@ export class KernelBrowserHost {
     entry.closing = true;
     try {
       if (entry.touched) return;
-      if (await this.wasSpareActivated(entry.targetId, entry.workerEpoch) || entry.touched) return;
+      // When Chrome exposes a native strip via tabGroups, serialize close with tab activation inside the browser-side
+      // extension worker rather than dispatching Target.closeTarget after an async host check.
+      if (this.tabGroups) {
+        if (entry.workerEpoch !== undefined && this.tabGroups.workerEpoch !== entry.workerEpoch) return;
+        if (typeof this.tabGroups.spareClose !== "function") return;
+        await this.tabGroups.spareClose(entry.targetId, this.spareExpectedUrls(entry)).catch(() => false);
+        return;
+      }
+      if (this.chromium?.desktop || this.chromium?.policy === "managed") return;
       if (entry.browser?.closePageTarget && entry.connection?.isOpen?.() !== false) {
         await entry.browser.closePageTarget(entry.connection, entry.targetId, {
-          shouldClose: async () => {
-            if (entry.touched) return false;
-            const activated = await this.wasSpareActivated(entry.targetId, entry.workerEpoch);
-            return !activated && !entry.touched;
-          },
+          shouldClose: async () => !entry.touched,
         }).catch(() => {});
       }
     } finally {
@@ -1050,8 +1058,9 @@ export class KernelBrowserHost {
   async warmSpareTarget(url = this.spareHomeUrl || "about:blank") {
     if (this.spareTarget || this.spareWarming || this.restoring || this.tabs.size >= TAB_LIMIT) return;
     if (!this.isBrowserLive()) return;
-    // When running headed/managed Chrome with a native tab strip, require live tabGroups activation tracking before warming a spare.
+    // When running headed/managed Chrome with a native tab strip, require live tabGroups with browser-side spare claim/close.
     if ((this.chromium?.desktop || this.chromium?.policy === "managed") && !this.tabGroups) return;
+    if (this.tabGroups && (typeof this.tabGroups.spareClaim !== "function" || typeof this.tabGroups.spareClose !== "function")) return;
     const browser = this.browser;
     this.spareWarming = true;
     let targetId = null, connection = null, warmEntry = null;
@@ -1064,7 +1073,7 @@ export class KernelBrowserHost {
       targetId = created?.targetId;
       if (typeof targetId !== "string" || !targetId) return;
       browser.spareTargetId = targetId;
-      warmEntry = { targetId, connection, browser, warmupUrl: url, url: "about:blank", committedUrl: "about:blank", navigated: false, expectedLoaderId: null, sessionId: null, aborted: false, touched: false, closing: false, workerEpoch, off: null };
+      warmEntry = { targetId, connection, browser, warmupUrl: url, url: "about:blank", committedUrl: "about:blank", navigated: false, expectedLoaderId: null, sessionId: null, aborted: false, touched: false, closing: false, mappingPending: true, workerEpoch, off: null };
       this.spareWarmTarget = warmEntry;
       // Watch target/frame navigation events through warmup, idle reserve, and queued close so user activity always retires ownership.
       if (typeof connection.subscribe === "function") {
@@ -1107,7 +1116,9 @@ export class KernelBrowserHost {
           }
         });
       }
-      if (!await this.verifySpareUntouched(warmEntry, { allowUnmappedRetry: true })) return;
+      const mappedOk = await this.verifySpareUntouched(warmEntry, { allowUnmappedRetry: true });
+      warmEntry.mappingPending = false;
+      if (!mappedOk) return;
       const { initialLayout } = this.computeInitialLayout(browser, targetId);
       const layoutKey = initialLayout ? `${initialLayout.width}x${initialLayout.height}` : '';
       const sessionId = await browser.ensureTargetSession(connection, targetId, { seedFrame: true, initialLayout, runObserverImmediately: url === "about:blank" });
@@ -1116,8 +1127,16 @@ export class KernelBrowserHost {
       let spareUrl = "about:blank";
       if (url !== "about:blank") {
         warmEntry.navigated = true;
-        const navReply = await connection.send("Page.navigate", { url }, sessionId).catch(() => null);
-        if (typeof navReply?.loaderId === "string" && navReply.loaderId) warmEntry.expectedLoaderId = navReply.loaderId;
+        if (this.tabGroups) {
+          const started = await this.tabGroups.spareClaim(targetId, { expectedUrls: ["about:blank", ""], navigateUrl: url, activate: false }).catch(() => false);
+          if (started !== true || this.tabGroups.workerEpoch !== workerEpoch || !await this.verifySpareUntouched(warmEntry)) {
+            this.retireSpareIfTouched(targetId);
+            return;
+          }
+        } else {
+          const navReply = await connection.send("Page.navigate", { url }, sessionId).catch(() => null);
+          if (typeof navReply?.loaderId === "string" && navReply.loaderId) warmEntry.expectedLoaderId = navReply.loaderId;
+        }
         const deadline = Date.now() + 2500;
         while (Date.now() < deadline && await this.verifySpareUntouched(warmEntry) && !this.restoring && connection.isOpen?.() !== false) {
           const live = browser.currentPageFrame?.(targetId);
@@ -1223,22 +1242,49 @@ export class KernelBrowserHost {
       this.spareHomeUrl = targetUrl;
     }
     const candidate = this.spareTarget;
-    let checkedSpare = null;
-    if (candidate) {
-      const touched = await this.wasSpareActivated(candidate.targetId, candidate.workerEpoch);
-      if (this.spareTarget === candidate) {
-        if (touched) this.retireSpareIfTouched(candidate.targetId);
-        else if (!this.retireSpareIfTouched() && this.spareTarget === candidate) checkedSpare = candidate;
-      }
-    }
     let spare = null;
-    const spareCompatible = checkedSpare && (checkedSpare.url === targetUrl || checkedSpare.url === "about:blank");
-    if (spareCompatible && checkedSpare.browser === browser && checkedSpare.connection === connection && checkedSpare.layoutKey === desiredKey && !this.restoring && this.spareTarget === checkedSpare) {
-      spare = checkedSpare;
-      spare.off?.(); spare.off = null;
-      this.spareTarget = null;
-      if (browser.spareTargetId === spare.targetId) browser.spareTargetId = null;
-    } else if (checkedSpare && this.spareTarget === checkedSpare && (!spareCompatible || checkedSpare.browser !== browser || checkedSpare.connection !== connection || checkedSpare.layoutKey !== desiredKey)) {
+    let spareClaimedInBrowser = false;
+    const spareCompatible = Boolean(
+      candidate
+      && !candidate.touched
+      && (candidate.url === targetUrl || candidate.url === "about:blank")
+      && candidate.browser === browser
+      && candidate.connection === connection
+      && candidate.layoutKey === desiredKey
+      && !this.restoring
+      && (!this.windowLayout || browser.viewportByTarget?.has?.(candidate.targetId))
+      && Boolean(browser.currentPageFrame?.(candidate.targetId))
+      && browser.webBotAuth?.byTab?.has?.(tabId) !== true
+    );
+    if (spareCompatible) {
+      if (this.tabGroups) {
+        const epochOk = candidate.workerEpoch === undefined || this.tabGroups.workerEpoch === candidate.workerEpoch;
+        const claimed = epochOk && typeof this.tabGroups.spareClaim === "function"
+          ? await this.tabGroups.spareClaim(candidate.targetId, {
+            expectedUrls: this.spareExpectedUrls(candidate),
+            navigateUrl: candidate.url !== targetUrl && targetUrl !== "about:blank" ? targetUrl : null,
+            activate: !background,
+          }).catch(() => false)
+          : false;
+        const epochStillOk = candidate.workerEpoch === undefined || this.tabGroups.workerEpoch === candidate.workerEpoch;
+        if (claimed === true && epochStillOk && !candidate.touched && this.spareTarget === candidate) {
+          spare = candidate;
+          spareClaimedInBrowser = true;
+          spare.off?.(); spare.off = null;
+          this.spareTarget = null;
+          if (browser.spareTargetId === spare.targetId) browser.spareTargetId = null;
+        } else if (this.spareTarget === candidate) {
+          this.retireSpareIfTouched(candidate.targetId);
+        }
+      } else if (!this.chromium?.desktop && this.chromium?.policy !== "managed") {
+        spare = candidate;
+        spare.off?.(); spare.off = null;
+        this.spareTarget = null;
+        if (browser.spareTargetId === spare.targetId) browser.spareTargetId = null;
+      } else {
+        this.retireSpareIfTouched(candidate.targetId);
+      }
+    } else if (candidate && this.spareTarget === candidate && (candidate.browser !== browser || candidate.connection !== connection || candidate.layoutKey !== desiredKey || (candidate.url !== targetUrl && candidate.url !== "about:blank"))) {
       this.dropSpareTarget();
     }
     const targetId = spare ? spare.targetId : (await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) })).targetId;
@@ -1255,23 +1301,23 @@ export class KernelBrowserHost {
         ? (cachedNative ? Promise.resolve(cachedNative) : Promise.resolve(browser.nativeViewport?.(targetId)).catch(() => null))
         : null;
       const sessionId = spare ? spare.sessionId : await browser.ensureTargetSession(connection, targetId, { seedFrame: !this.restoring, initialLayout, runObserverImmediately: targetUrl === "about:blank" });
-      if (spare && !background) connection.send("Target.activateTarget", { targetId }).catch(() => {});
+      if (spare && !spareClaimedInBrowser && !background) connection.send("Target.activateTarget", { targetId }).catch(() => {});
       let layoutDone = null;
       if (initialLayout && browser.viewportByTarget?.has?.(targetId)) {
         const before = this.pageSize(tabId);
         this.layouts.set(tabId, { ...initialLayout, subscriptionId: 'resize' });
         this.noteLayout(tabId, before);
-      } else if (this.windowLayout && !this.restoring) {
+      } else if (this.windowLayout && !this.restoring && !spareClaimedInBrowser) {
         layoutDone = this.setLayout(this.tabs.get(tabId), 'resize', this.windowLayout, nativeVp).catch(() => {});
       }
-      const frameDone = !this.restoring && !browser.currentPageFrame?.(targetId) && browser.seedPageFrame
+      const frameDone = !this.restoring && !spareClaimedInBrowser && !browser.currentPageFrame?.(targetId) && browser.seedPageFrame
         ? connection.send("Page.getFrameTree", {}, sessionId).then(tree => { if (tree?.frameTree?.frame?.loaderId) browser.seedPageFrame(targetId, connection, sessionId, tree.frameTree.frame); }, () => {})
         : null;
       if (layoutDone || frameDone) await Promise.all([layoutDone, frameDone]);
-      if (browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
+      if (!spareClaimedInBrowser && browser.webBotAuth?.byTab.has(tabId) === true) await browser.attachWebBotAuth(tabId, targetId, sessionId);
       // Open answers once the Tab exists, as it did when Chrome created the target at its URL: a slow or failing load
       // shows in the Tab's state, never as a failed open.
-      if (targetUrl !== "about:blank" && spare?.url !== targetUrl) connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
+      if (!spareClaimedInBrowser && targetUrl !== "about:blank" && spare?.url !== targetUrl) connection.send("Page.navigate", { url: targetUrl }, sessionId).catch(() => {});
     } catch (error) {
       this.tabs.delete(tabId);
       if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
