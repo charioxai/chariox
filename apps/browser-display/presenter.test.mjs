@@ -690,3 +690,19 @@ test('MP-08/MP-10 close() cancels an unsettled beforeAck and releases the displa
  assert.ok(f.ops.some(c=>c.op==='unsubscribe'),'display subscription released on close');
  assert.deepEqual(f.ops.filter(c=>c.op==='display_ack').map(c=>c.sequence),[0],'held frame is never ACKed after close');
 });
+
+test('MP-08/MP-10 synchronous beforeAck returns immediately without creating async cancellation waits',async()=>{
+ const f=pushFixture();
+ f.transport.kernelProtocolVersion=1025;
+ let calls=0;
+ const stream=await attachBrowserDisplay({width:1,height:1},f.transport,{tab_id:'t',generation:1},{
+  idleMs:20,
+  beforeAck:()=>{calls++;return undefined;},
+ });
+ stream.presenter.present=async frame=>{stream.presenter.sequence=frame.sequence;return true};
+ try{
+  for(let seq=1;seq<=5;seq++){f.emit({sequence:seq,kind:'video',key:seq===1});await stream.next();}
+  assert.equal(calls,5);
+  assert.deepEqual(f.ops.filter(c=>c.op==='display_ack').map(c=>c.sequence),[0,1,2,3,4,5]);
+ }finally{await stream.close();}
+});

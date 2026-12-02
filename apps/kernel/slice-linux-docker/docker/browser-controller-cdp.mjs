@@ -297,6 +297,8 @@ export class BrowserCdpClient {
   }
 
   async close() {
+    this.closed = true;
+    this.deferredOpenOptionsByTarget.clear();
     await this.webBotAuth.clearAll();
     this.webBotAuthTargets.clear();
     this.memory.close();
@@ -421,7 +423,7 @@ export class BrowserCdpClient {
     this.downloadCancellationReasons.clear();
     this.downloadDiskCheckPending = false;
     this.downloadDiskCheckRequested = false;
-    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.pendingNavigationByTarget.clear(); this.deferredOpenOptionsByTarget.clear();
+    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.pendingNavigationByTarget.clear();
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();

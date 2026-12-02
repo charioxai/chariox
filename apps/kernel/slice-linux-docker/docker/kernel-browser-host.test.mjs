@@ -4551,7 +4551,7 @@ test('MP-08/MP-10/MP-11: header and input history reads ignore stale tab metadat
   await new Promise(resolve => setTimeout(resolve, 20));
 }, { realCdp: true }));
 
-test('MP-08/MP-10/MP-11: deferred Open retires provisional tab safely when CDP connection is invalidated before rejection handler runs', () => using(async ({ host, connection }) => {
+test('MP-08/MP-10/MP-11: deferred Open preserves tab and unsent URL across real CDP invalidation and reconnect, and retires on browser close', () => using(async ({ host, connection }) => {
   const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   process.env.CHARIOX_KERNEL_BROWSER_MIRROR = '1';
   const unhandled = [];
@@ -4559,38 +4559,120 @@ test('MP-08/MP-10/MP-11: deferred Open retires provisional tab safely when CDP c
   process.on('unhandledRejection', onUnhandled);
   const origHeaderUpdate = host.header.update.bind(host.header);
   const origSend = connection.send.bind(connection);
+  const origMirrorSub = host.mirror.subscribe.bind(host.mirror);
+  let origEnsureConnection = null;
   try {
     host.header.update = () => {};
     await host.request({ op: 'open', url: 'about:blank' });
-    let rejectAttach;
-    let getTargetInfoCalls = 0;
+    origEnsureConnection = host.browser.ensureConnection.bind(host.browser);
+
+    // 1. Target survives a real invalidateConnection() + reconnect: tab ID and unsent URL must survive and recover on subscribe.
+    const navUrls = [];
+    const replacementListeners = new Set();
+    let targetId = 'target-survives-reconnect';
+    const replacementConn = {
+      isOpen: () => true,
+      onEvent: fn => { replacementListeners.add(fn); return () => replacementListeners.delete(fn); },
+      close: async () => {},
+      send: async (method, params, session) => {
+        if (method === 'Target.getTargets') {
+          return { targetInfos: [{ targetId, type: 'page', url: navUrls.at(-1) ?? 'about:blank', title: '' }] };
+        }
+        if (method === 'Target.getTargetInfo' && params?.targetId === targetId) {
+          return { targetInfo: { targetId, type: 'page', url: 'about:blank' } };
+        }
+        if (method === 'Target.attachToTarget' && params?.targetId === targetId) {
+          return { sessionId: 'session-after-reconnect' };
+        }
+        if (method === 'Page.navigate' && params?.url) {
+          navUrls.push(params.url);
+          return { frameId: 'frame-reconnected', loaderId: 'loader-reconnected' };
+        }
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'frame-reconnected', loaderId: 'loader-reconnected', url: navUrls.at(-1) ?? 'about:blank' } } };
+        }
+        if (method === 'Runtime.evaluate' || method === 'Page.enable' || method === 'DOM.enable' || method === 'CSS.enable'
+          || method === 'Network.enable' || method === 'Security.enable' || method === 'Emulation.setDeviceMetricsOverride'
+          || method === 'Page.setLifecycleEventsEnabled' || method === 'Target.setAutoAttach' || method === 'Runtime.enable'
+          || method === 'Runtime.addBinding' || method === 'Page.addScriptToEvaluateOnNewDocument' || method === 'Browser.getWindowForTarget'
+          || method === 'Browser.setWindowBounds') {
+          return { result: { value: true }, windowId: 1 };
+        }
+        return origSend(method, params, session);
+      },
+    };
+    host.spareTargetId = null;
+    host.spareTargetPromise = null;
     connection.send = async (method, params, session) => {
-      if (method === 'Target.createTarget') return { targetId: 'target-invalidated-conn' };
-      if (method === 'Target.attachToTarget' && params?.targetId === 'target-invalidated-conn') {
-        return await new Promise((_resolve, reject) => { rejectAttach = reject; });
-      }
-      if (method === 'Target.getTargetInfo' && params?.targetId === 'target-invalidated-conn') {
-        getTargetInfoCalls++;
-        return { targetInfo: { targetId: 'target-invalidated-conn', type: 'page' } };
+      if (method === 'Target.createTarget') return { targetId };
+      if (method === 'Target.attachToTarget' && params?.targetId === targetId) {
+        return await new Promise(() => {}); // aborted by real invalidateConnection()
       }
       return origSend(method, params, session);
     };
+    host.browser.ensureConnection = async () => {
+      if (host.browser.connection?.isOpen?.()) return host.browser.connection;
+      host.browser.connection = replacementConn;
+      return replacementConn;
+    };
     const opened = await host.request({
       op: 'open',
-      url: 'https://example.com/invalidated-during-open',
+      url: 'https://example.com/survives-cdp-reconnect',
       mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
     });
+    targetId = host.tabs.get(opened.tab_id).target_id;
     assert.ok(host.tabs.has(opened.tab_id), 'provisional tab exists while deferred attach is pending');
-    // Simulate invalidateConnection() synchronously clearing browser.connection before the attach promise rejects.
-    host.browser.connection = null;
-    rejectAttach(new Error('CDP connection closed'));
+    // Real controller invalidation drops browser.connection and rejects pending targetSessionAttempts.
+    host.browser.invalidateConnection(connection);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(unhandled.length, 0, 'real invalidation during deferred Open must not throw unhandledRejection');
+    assert.ok(host.tabs.has(opened.tab_id), 'returned tab ID stays alive when target survives CDP reconnect');
+    assert.equal(host.browser.deferredOpenOptionsByTarget.has(targetId), true, 'unsent navigation survives CDP invalidation');
+    assert.deepEqual(navUrls, [], 'navigation not dispatched yet before reconnect attach');
+    host.mirror.subscribe = async cmd => {
+      const liveTab = host.tabs.get(cmd.tab_id);
+      assert.ok(liveTab, 'mirror_subscribe resolves preserved tab ID after reconnect');
+      await host.browser.resolvePageTarget(liveTab.target_id);
+      return { subscription_id: 'sub-after-reconnect', generation: cmd.generation, tab_id: cmd.tab_id };
+    };
+    const sub = await host.request({
+      op: 'mirror_subscribe',
+      tab_id: opened.tab_id,
+      generation: host.generation,
+      device_scale_factor: 1,
+      wire: 2,
+    });
+    assert.equal(sub.subscription_id, 'sub-after-reconnect');
+    assert.deepEqual(navUrls, ['https://example.com/survives-cdp-reconnect'], 'subsequent mirror_subscribe recovers on replacement connection and dispatches unsent URL');
+
+    // 2. When browser.close() shuts down the controller while deferred Open is pending, retire provisional tab without reconnecting.
+    let reconnectCallsAfterClose = 0;
+    host.spareTargetId = null;
+    host.spareTargetPromise = null;
+    host.browser.connection = connection;
+    connection.send = async (method, params, session) => {
+      if (method === 'Target.createTarget') return { targetId: 'target-during-close' };
+      if (method === 'Target.attachToTarget' && params?.targetId === 'target-during-close') {
+        return await new Promise(() => {});
+      }
+      return origSend(method, params, session);
+    };
+    host.browser.ensureConnection = async () => { reconnectCallsAfterClose++; return connection; };
+    const closingOpen = await host.request({
+      op: 'open',
+      url: 'https://example.com/closed-during-open',
+      mirror_subscribe: { device_scale_factor: 1, wire: 2, inline_initial_packet: true },
+    });
+    reconnectCallsAfterClose = 0;
+    await host.browser.close();
     await new Promise(resolve => setTimeout(resolve, 30));
-    assert.equal(unhandled.length, 0, 'invalidated connection during deferred Open must not throw unhandledRejection');
-    assert.equal(getTargetInfoCalls, 0, 'must not call Target.getTargetInfo on an invalidated connection');
-    assert.equal(host.tabs.has(opened.tab_id), false, 'provisional tab is retired cleanly when connection is invalidated');
-    assert.equal(host.browser.deferredOpenOptionsByTarget?.has('target-invalidated-conn') ?? false, false, 'deferred open options cleared');
+    assert.equal(unhandled.length, 0);
+    assert.equal(reconnectCallsAfterClose, 0, 'closed browser must not attempt reconnect during deferred Open teardown');
+    assert.equal(host.tabs.has(closingOpen.tab_id), false, 'provisional tab retired on browser close');
   } finally {
     process.off('unhandledRejection', onUnhandled);
+    host.mirror.subscribe = origMirrorSub;
+    if (origEnsureConnection && host.browser) host.browser.ensureConnection = origEnsureConnection;
     host.header.update = origHeaderUpdate;
     connection.send = origSend;
     if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;

@@ -489,8 +489,7 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
   const presentationQueue=new PresentationQueue(presenter,frame=>!recovering||independent(frame));
   let nextSequence = presenter.sequence + 1, ackableSequence = presenter.sequence, heldBytes = 0, failure = null, running = false, closed = false, ackedAt = 0, predictionEpoch = 0;
   let recovering = false, keyRequestedAt = -Infinity, gapTimer = null, paused = options.watched?.value === false, resync = false;
-  let resolveClose = () => {};
-  const closeSignal = new Promise(resolve => { resolveClose = resolve; });
+  let cancelBeforeAck = null;
   const fail = error => { failure ??= error; for (const wake of waiters) wake(); };
   // MP-08/MP-10/MP-11: ACK replies must not delay delivery feedback by another
   // WAN round trip. Bound outstanding requests and coalesce only at that bound.
@@ -537,9 +536,22 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
       options.onAccepted?.(frame);
       if (presenter.wasDrawn(frame) !== false) options.onPresented?.(frame,presenter.outcomes.get(frame));
       if (options.beforeAck) {
-        const wait = Promise.resolve(options.beforeAck(frame));
-        wait.catch(() => {});
-        await Promise.race([wait, closeSignal]);
+        const result = options.beforeAck(frame);
+        if (result && typeof result.then === 'function') {
+          await new Promise((resolve, reject) => {
+            if (closed) { resolve(); return; }
+            let settled = false;
+            const finish = fn => value => {
+              if (settled) return;
+              settled = true;
+              if (cancelBeforeAck === onCancel) cancelBeforeAck = null;
+              fn(value);
+            };
+            const onCancel = finish(resolve);
+            cancelBeforeAck = onCancel;
+            result.then(finish(resolve), finish(reject));
+          });
+        }
       }
       if (failure || closed) return;
       ackableSequence = Math.max(ackableSequence, frame.sequence);
@@ -621,6 +633,6 @@ function pushDisplay(presenter, transport, request, binding, actorCommand, optio
     takeover: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('takeover'));},
     release: () => {predictionEpoch++;presenter.prediction?.restore();return request(actorCommand('release'));},
     actors: () => request(actorCommand('actors')),
-    async close(closeOptions) { closed = true; running = false; resolveClose(); queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
+    async close(closeOptions) { closed = true; running = false; const cancel = cancelBeforeAck; cancelBeforeAck = null; cancel?.(); queuedAck=null;receiptTimes.clear();document?.removeEventListener('visibilitychange',visibilityChanged); clearInterval(heartbeat); clearInterval(pauseTimer); clearTimeout(gapTimer); unwatch?.(); off(); presentationQueue.cancel(); presenter.close(closeOptions); await presentationQueue.tail.catch(() => {}); await options.releaseDisplay(closeOptions?.preserveFrame); },
   };
 }

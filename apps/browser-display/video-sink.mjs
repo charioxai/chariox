@@ -105,8 +105,8 @@ export class VideoSink {
     this.firstRevision=this.overlayRevision;
     this.firstTimer??=setTimeout(()=>this.firstPresented(),FIRST_PRESENT_MS);
    }else this.retireOverlay();
-   const outcome={decodedAt,writtenAt:result.writtenAt,drawn:true};
    const ts=image?.timestamp??result.timestamp;
+   const outcome={decodedAt,writtenAt:result.writtenAt,drawn:true,...(Number.isSafeInteger(ts)?{mediaTimestamp:ts}:{})};
    if(Number.isSafeInteger(ts)&&this.video?.requestVideoFrameCallback){
     this.presentationJobs.set(ts,{sequence:frame.sequence,outcome});
     this.publishPresentation(ts);

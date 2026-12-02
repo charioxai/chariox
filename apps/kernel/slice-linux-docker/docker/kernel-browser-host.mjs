@@ -976,17 +976,23 @@ export class KernelBrowserHost {
             current.document_id = doc;
           }
         }, () => {
-          // If the browser restarted or its CDP connection was invalidated/replaced, retire the provisional tab immediately.
-          if (browser !== this.browser || !connection || browser.connection !== connection || connection.isOpen?.() === false) {
+          // If Chromium stopped or restarted, retire the provisional tab and unsent navigation immediately.
+          if (browser !== this.browser || browser.closed) {
             browser.deferredOpenOptionsByTarget?.delete(targetId);
             const current = this.tabs.get(tabId);
             if (current && current.target_id === targetId) this.tabs.delete(tabId);
             return;
           }
-          // A session-only detach (e.g. Target.detachedFromTarget during attach) leaves the page target alive in Chromium.
-          // Confirm on the same live connection via Target.getTargetInfo before retiring the provisional tab or dropping its unsent navigation.
-          void connection.send("Target.getTargetInfo", { targetId }).then(() => {}, infoErr => {
-            if (browser === this.browser && browser.connection === connection && /no target|target.*not found/i.test(infoErr?.message ?? "")) {
+          // Chromium can keep the page target alive across a session-only detach OR a CDP connection invalidation/reconnect.
+          // Verify target liveness on the active or reconnected CDP connection before retiring the returned tab ID.
+          const liveConnection = browser.connection?.isOpen?.()
+            ? Promise.resolve(browser.connection)
+            : (typeof browser.ensureConnection === "function" ? browser.ensureConnection() : Promise.resolve(null));
+          void liveConnection.then(conn => {
+            if (browser !== this.browser || browser.closed || !conn) return;
+            return conn.send("Target.getTargetInfo", { targetId });
+          }).then(() => {}, infoErr => {
+            if (browser !== this.browser || browser.closed || /no target|target.*not found/i.test(infoErr?.message ?? "")) {
               browser.deferredOpenOptionsByTarget?.delete(targetId);
               const current = this.tabs.get(tabId);
               if (current && current.target_id === targetId) this.tabs.delete(tabId);
