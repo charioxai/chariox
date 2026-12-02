@@ -59,7 +59,18 @@ case "$command" in
     # Row 497: Room Browser video runs through the kernel's native codec, which loads only the FFmpeg major the kernel
     # was built with. One whose codec library does not load here would show every video as stills: refuse it. (A kernel
     # without native display does not know the probe; a missing OpenH264 is installed on first use.)
-    if ! probe=$("$kernel" --display-native-codec-probe 2>&1 >/dev/null); then
+    # The probe sees what the service's worker sees: kernel.env's display settings, not this shell's library path or
+    # overrides (the browser host passes its worker only its allowlist, which has no library path).
+    probe_env=(HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin)
+    if [[ -f "$HOME/.config/chariox/kernel.env" ]]; then
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(CHARIOX_BROWSER_DISPLAY_[A-Z0-9_]+|LIBVA_DRIVER_NAME)=(.*)$ ]] || continue
+        key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+        [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]] && value=${BASH_REMATCH[1]}
+        probe_env+=("$key=$value")
+      done <"$HOME/.config/chariox/kernel.env"
+    fi
+    if ! probe=$(env -i "${probe_env[@]}" "$kernel" --display-native-codec-probe 2>&1 >/dev/null); then
       missing=$(grep -m1 '^MD-DISPLAY: native codec unavailable: requires lib' <<<"$probe") &&
         die "this kernel's native video codec does not load on this machine: ${missing#MD-DISPLAY: native codec unavailable: }. Without it the Room Browser shows video only as still pictures"
     fi

@@ -25,10 +25,11 @@ async function harness(t) {
     await writeFile(join(bundle, name), `#!/bin/sh\necho ${name}\n`)
     await chmod(join(bundle, name), 0o755)
   }
-  const run = (...args) => spawnSync("bash", [installer, ...args], {
-    encoding: "utf8", env: { PATH: `${stubs}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: join(base, "run") },
+  const runWith = (shell, ...args) => spawnSync("bash", [installer, ...args], {
+    encoding: "utf8", env: { PATH: `${stubs}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: join(base, "run"), ...shell },
   })
-  return { base, home, bundle, run }
+  const run = (...args) => runWith({}, ...args)
+  return { base, home, bundle, run, runWith }
 }
 
 const mode = async path => (await stat(path)).mode & 0o777
@@ -105,4 +106,31 @@ test("the user install refuses a kernel whose native codec library does not load
     const installed = run("install", "--kernel", kernel)
     assert.equal(installed.status, 0, installed.stderr)
   }
+})
+
+// Row 497 review: the service reads kernel.env, and the browser host hands its worker only an allowlisted environment.
+// A library path or encoder override exported only in the installing shell must not change the decision either way.
+test("the user install probes the native codec with the service's environment, not the installing shell's", async t => {
+  const { home, bundle, runWith } = await harness(t)
+  const kernel = join(bundle, "chariox-kernel")
+  const probe = async body => { await writeFile(kernel, `#!/bin/sh\nif [ "$1" = --display-native-codec-probe ]; then ${body}; exit 0; fi\necho chariox-kernel\n`); await chmod(kernel, 0o755) }
+  const kernelEnv = async text => { await mkdir(join(home, ".config/chariox"), { recursive: true }); await writeFile(join(home, ".config/chariox/kernel.env"), text) }
+  // FFmpeg found only through a library path: neither the shell's nor kernel.env's reaches the worker.
+  await probe('[ -n "$LD_LIBRARY_PATH" ] || { echo "MD-DISPLAY: native codec unavailable: requires libavcodec.so.59 and its matching libavutil ABI; install that library or rebuild the kernel for this distribution (other FFmpeg majors are incompatible)" >&2; exit 1; }')
+  for (const [shell, env] of [[{ LD_LIBRARY_PATH: "/opt/ffmpeg59/lib" }, ""], [{}, "LD_LIBRARY_PATH=/opt/ffmpeg59/lib\n"]]) {
+    await kernelEnv(env)
+    const refused = runWith(shell, "install", "--kernel", kernel)
+    assert.notEqual(refused.status, 0, "the worker does not see this library path")
+    assert.match(refused.stderr, /requires libavcodec\.so\.59/)
+    assert.equal(existsSync(join(home, ".local/bin/chariox-kernel")), false)
+  }
+  // The x264 encoder is chosen by kernel.env, which the worker sees; a shell-only choice is not.
+  await probe('[ "$CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER" != libx264 ] || { echo "MD-DISPLAY: native codec unavailable: requires libx264.so.164 ABI; install that library or rebuild the kernel for this distribution" >&2; exit 1; }')
+  await kernelEnv("")
+  const installed = runWith({ CHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER: "libx264" }, "install", "--kernel", kernel)
+  assert.equal(installed.status, 0, installed.stderr)
+  await kernelEnv("# the service's settings\nCHARIOX_BROWSER_DISPLAY_SOFTWARE_ENCODER=\"libx264\"\n")
+  const x264 = runWith({}, "install", "--kernel", kernel)
+  assert.notEqual(x264.status, 0)
+  assert.match(x264.stderr, /requires libx264/)
 })
