@@ -242,6 +242,28 @@ impl KernelRuntimeState {
     }
 }
 
+fn validate_whole_positive_need(
+    needs: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    unit: &str,
+) -> Result<(), DaemonError> {
+    let Some(value) = needs.get(field) else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let valid_u32 = value
+        .as_u64()
+        .is_some_and(|n| n >= 1 && u32::try_from(n).is_ok());
+    if !valid_u32 {
+        return Err(ledger::error(format!(
+            "Invalid job request: needs.{field} must be a positive whole integer ({unit}, at least 1)"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_request(args: &serde_json::Value) -> Result<RunJobRequest, DaemonError> {
     let mut arguments = args.clone();
     let object = arguments
@@ -249,6 +271,10 @@ fn parse_request(args: &serde_json::Value) -> Result<RunJobRequest, DaemonError>
         .ok_or_else(|| ledger::error("job arguments must be an object"))?;
     object.remove("task_id");
     object.remove("origin_prompt_id");
+    if let Some(needs) = object.get("needs").and_then(serde_json::Value::as_object) {
+        validate_whole_positive_need(needs, "memory_gib", "whole GiB")?;
+        validate_whole_positive_need(needs, "cpus", "whole CPUs")?;
+    }
     serde_json::from_value(arguments)
         .map_err(|error| ledger::error(format!("Invalid job request: {error}")))
 }
@@ -389,4 +415,51 @@ pub(super) fn validate(request: &RunJobRequest) -> Result<Vec<String>, DaemonErr
         ));
     }
     Ok(command)
+}
+
+#[cfg(test)]
+mod request_boundary_tests {
+    use super::parse_request;
+
+    #[test]
+    fn fractional_or_non_positive_memory_gib_and_cpus_are_refused_with_plain_field_errors() {
+        for bad in [
+            serde_json::json!(0.125),
+            serde_json::json!(1.5),
+            serde_json::json!(0),
+            serde_json::json!(-2),
+            serde_json::json!("4"),
+        ] {
+            let err = parse_request(&serde_json::json!({
+                "command": ["/bin/true"],
+                "needs": { "memory_gib": bad }
+            }))
+            .expect_err("invalid memory_gib must be refused")
+            .to_string();
+            assert!(err.contains("needs.memory_gib"), "{err}");
+            assert!(err.contains("whole GiB"), "{err}");
+            assert!(!err.contains("expected u32"), "{err}");
+        }
+
+        let cpus_err = parse_request(&serde_json::json!({
+            "command": ["/bin/true"],
+            "needs": { "cpus": 1.5 }
+        }))
+        .expect_err("fractional cpus must be refused")
+        .to_string();
+        assert!(cpus_err.contains("needs.cpus"), "{cpus_err}");
+        assert!(cpus_err.contains("whole CPUs"), "{cpus_err}");
+        assert!(!cpus_err.contains("expected u32"), "{cpus_err}");
+    }
+
+    #[test]
+    fn whole_positive_memory_gib_and_cpus_parse_normally() {
+        let parsed = parse_request(&serde_json::json!({
+            "command": ["/bin/true"],
+            "needs": { "memory_gib": 4, "cpus": 2 }
+        }))
+        .expect("whole positive needs parse");
+        assert_eq!(parsed.needs.memory_gib, Some(4));
+        assert_eq!(parsed.needs.cpus, Some(2));
+    }
 }
