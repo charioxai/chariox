@@ -112,6 +112,23 @@ test("normalizes a compiler warning without tying identity to its line", () => {
   )
 })
 
+test("names a file the same way when its crate's manifest sits in another directory", () => {
+  // A split kernel crate keeps its sources in apps/kernel/src, so rustc reports them through its manifest directory.
+  const moved = warningFromCompilerEvent({
+    reason: "compiler-message",
+    message: {
+      level: "warning",
+      code: { code: "clippy::manual_is_multiple_of" },
+      message: "manual implementation of `.is_multiple_of()`",
+      spans: [{ file_name: "apps/kernel/display/../src/display_native/raster.rs", line_start: 7, column_start: 1, is_primary: true }],
+    },
+  })
+  const before = warning("apps/kernel/src/display_native/raster.rs", 7, "clippy::manual_is_multiple_of", "manual implementation of `.is_multiple_of()`")
+
+  assert.equal(moved.file, "apps/kernel/src/display_native/raster.rs")
+  assert.deepEqual(findWarningRegressions([before], [moved]), [])
+})
+
 test("detects a deletion-induced warning whose span is on an unchanged line", () => {
   const regression = warning("src/lib.rs", 4, "dead_code", "function `now_unused` is never used")
   assert.deepEqual(findWarningRegressions([], [regression]), [regression])
