@@ -590,6 +590,67 @@ while IFS= read -r line; do :; done"#,
     );
 }
 
+/// A replacement whose kill does not end a helper the provider still ran at
+/// once (asleep where no signal is taken, so the terminal's hangup does not
+/// end it either) is not over when the provider's shell is reaped: the PTY is
+/// retired only once the chosen helper is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pty_replacement_whose_helper_outlives_the_reaped_shell_is_not_retired_until_it_is_gone() {
+    let worktree = crate::test_support::TestWorktree::new("pty-withheld-helper");
+    let run = agent_run(
+        &worktree,
+        "pty-withheld-run",
+        "pty-withheld-agent",
+        r#"sh -c 'trap "" HUP; echo $$ > "$TOOL"; exec sleep 8904' </dev/null >/dev/null 2>&1 &
+while IFS= read -r line; do :; done"#,
+    );
+    let mut manager = PtyManager::new();
+    manager
+        .spawn_for_run(&run)
+        .expect("the provider process starts");
+    let leader = manager
+        .process_id(run.id())
+        .ok()
+        .flatten()
+        .expect("the provider process has a PID");
+    wait_for_pids(&worktree, &["tool.pid"]);
+    let helper = pid(&worktree, "tool.pid").unwrap();
+    crate::runtime::process_resources::Run::withhold_kill_for_test(helper as u32, true);
+    let mut retired_early = false;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline && !retired_early {
+        retired_early = manager.remove_process(run.id()).is_ok();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let shell_reaped = !std::path::Path::new(&format!("/proc/{leader}")).exists();
+    let helper_alive_then = alive(helper);
+    crate::runtime::process_resources::Run::withhold_kill_for_test(helper as u32, false);
+    if !retired_early {
+        replace(&mut manager, &run);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive(helper) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let helper_alive = alive(helper);
+    // SAFETY: the positive PID this test's shell started; never a group.
+    unsafe { libc::kill(helper, libc::SIGKILL) };
+    assert!(
+        !retired_early,
+        "the PTY was retired while a helper its replacement chose still ran"
+    );
+    assert!(
+        helper_alive_then,
+        "the withheld helper stands in for one still running"
+    );
+    assert!(shell_reaped, "the provider's shell was reaped meanwhile");
+    assert!(
+        !helper_alive,
+        "a helper the provider still ran outlived its replacement"
+    );
+}
+
 /// macOS: a provider shell that exits on its own takes its own group with it
 /// before its reap frees the group's ID (`Run::may_reap`), so no member of
 /// that group is left behind.

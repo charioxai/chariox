@@ -2013,7 +2013,14 @@ impl PtyManager {
                 .and_then(|pid| i32::try_from(pid).ok());
             match leader.filter(|_| running && process.resources.is_released()) {
                 Some(leader) => process.end_leader_tree(leader),
-                None if process.resources.is_released() => true,
+                // The leader may be reaped once its end chose its members (Linux), and a
+                // chosen helper can outlive it: the end the record holds is over only when
+                // the record says so.
+                None if process.resources.is_released() => {
+                    process.resources.run().is_none_or(|run| {
+                        run.poll_end() == crate::runtime::process_resources::EndPoll::Ended
+                    })
+                }
                 None => end_pty_run(process).map_err(cleanup_error)?,
             }
         };

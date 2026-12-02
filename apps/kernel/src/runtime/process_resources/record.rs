@@ -98,12 +98,12 @@ impl RunRecord {
     }
 
     /// Takes the end one bounded step further: no sleep longer than 10 ms,
-    /// so a caller retries on its own tick.
+    /// so a caller retries on its own tick. With no end asked there is
+    /// nothing to wait for.
     pub(crate) fn poll_end(&self) -> EndPoll {
         let mut end = self.end();
         match (end.kind, end.phase) {
-            (_, Phase::Ended) => EndPoll::Ended,
-            (None, _) => EndPoll::Pending,
+            (None, _) | (_, Phase::Ended) => EndPoll::Ended,
             (Some(kind), _) => {
                 let ended = self.step(&mut end, kind);
                 if ended {
@@ -128,8 +128,8 @@ impl RunRecord {
         if end.kind.is_none() {
             self.group.leader_exited();
         }
-        let chosen = matches!(end.kind, Some(EndKind::Selective { .. }))
-            && end.phase == Phase::Signalled;
+        let chosen =
+            matches!(end.kind, Some(EndKind::Selective { .. })) && end.phase == Phase::Signalled;
         end.kind.is_none() || end.phase == Phase::Ended || (chosen && cfg!(target_os = "linux"))
     }
 
