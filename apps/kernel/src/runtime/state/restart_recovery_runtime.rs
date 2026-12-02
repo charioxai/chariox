@@ -195,6 +195,8 @@ impl KernelRuntimeState {
                 }
             }
             state.resolve_stored_agent_models().await;
+            // A leased turn's committed ending finishes before its successor starts.
+            state.resume_remote_prompt_settlements_after_restart().await;
             state.resume_idle_agent_trigger_queues(idle_queue_agents);
             for (session_id, agent_id, prompt_id) in uncertain_steer_targets {
                 state.spawn_remote_queued_steer_receipt_reconciliation(

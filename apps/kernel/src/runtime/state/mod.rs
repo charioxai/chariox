@@ -755,6 +755,7 @@ mod remote_prompt_claim_runtime;
 mod remote_prompt_dispatch_execution_runtime;
 mod remote_prompt_dispatch_runtime;
 mod remote_prompt_dispatch_settlement_runtime;
+mod remote_prompt_ending_runtime;
 mod remote_prompt_lifecycle_runtime;
 mod remote_prompt_owned_state;
 mod remote_prompt_projection_drain_runtime;

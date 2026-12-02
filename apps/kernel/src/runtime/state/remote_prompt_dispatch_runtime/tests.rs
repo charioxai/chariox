@@ -799,7 +799,24 @@ async fn make_receipt_reconciliation_fixture(
     relay_url: &str,
     suffix: &str,
 ) -> ReceiptReconciliationFixture {
-    build_receipt_reconciliation_fixture(relay_url, suffix, None).await
+    build_receipt_reconciliation_fixture(relay_url, suffix, None, None).await
+}
+
+/// The uncertain prompt is the running turn of workflow node run `node_run_id` of workflow run
+/// `workflow_run_id`.
+async fn make_receipt_reconciliation_fixture_with_workflow_original(
+    relay_url: &str,
+    suffix: &str,
+    workflow_run_id: &str,
+    node_run_id: &str,
+) -> ReceiptReconciliationFixture {
+    build_receipt_reconciliation_fixture(
+        relay_url,
+        suffix,
+        Some((workflow_run_id, node_run_id)),
+        None,
+    )
+    .await
 }
 
 /// The queued successor is the prompt of workflow node run `node_run_id` of workflow run
@@ -810,13 +827,58 @@ async fn make_receipt_reconciliation_fixture_with_workflow_successor(
     workflow_run_id: &str,
     node_run_id: &str,
 ) -> ReceiptReconciliationFixture {
-    build_receipt_reconciliation_fixture(relay_url, suffix, Some((workflow_run_id, node_run_id)))
-        .await
+    build_receipt_reconciliation_fixture(
+        relay_url,
+        suffix,
+        None,
+        Some((workflow_run_id, node_run_id)),
+    )
+    .await
+}
+
+/// A workflow run whose only node run `node_run_id`, for `agent_id`, has `status`.
+fn create_fixture_workflow_run(
+    app: &mut DaemonApp,
+    session_id: &str,
+    agent_id: &str,
+    (workflow_run_id, node_run_id): (&str, &str),
+    status: crate::session::WorkflowNodeRunStatus,
+) {
+    let workflow = app
+        .sessions_mut()
+        .create_workflow(session_id, Some(format!("workflow-{workflow_run_id}")))
+        .expect("fixture workflow should be created");
+    let mut node_run =
+        crate::session::WorkflowNodeRun::new(node_run_id, "node-fixture", agent_id, 1, status);
+    node_run.set_turn_envelope(Some(crate::session::WorkflowTurnEnvelope::new(
+        format!("workflow-ack:{node_run_id}"),
+        "workflow node prompt".to_string(),
+        None,
+        None,
+    )));
+    let mut workflow_run = crate::session::WorkflowRun::new(
+        workflow_run_id,
+        workflow.id(),
+        "endpoint-fixture",
+        "node-fixture",
+        Some("invoke".to_string()),
+        None,
+        vec![node_run],
+        Vec::new(),
+    );
+    workflow_run.set_active_node_run(node_run_id);
+    let mut session = app
+        .sessions()
+        .get_session(session_id)
+        .expect("home session should exist");
+    session.create_workflow_run(workflow_run);
+    app.sessions_mut().restore_session(session);
 }
 
 async fn build_receipt_reconciliation_fixture(
     relay_url: &str,
     suffix: &str,
+    workflow_original: Option<(&str, &str)>,
     workflow_successor: Option<(&str, &str)>,
 ) -> ReceiptReconciliationFixture {
     let mut home_config = crate::config::DaemonConfig::for_tests();
@@ -874,18 +936,34 @@ async fn build_receipt_reconciliation_fixture(
     let agent_id = agent.id().to_string();
     let attachment_id = attachment.id().to_string();
     let requested_prompt_id = format!("uncertain-prompt-{suffix}");
-    let started = app
-        .prompt_owner_submit_prepared_prompt(
-            &session_id,
+    let original = match workflow_original {
+        None => crate::session::PromptQueueItem::new(
+            &requested_prompt_id,
+            &attachment_id,
+            &agent_id,
+            "exact prompt whose worker admission is uncertain",
+            crate::session::PromptStatus::Queued,
+        ),
+        Some(ids) => {
+            create_fixture_workflow_run(
+                &mut app,
+                &session_id,
+                &agent_id,
+                ids,
+                crate::session::WorkflowNodeRunStatus::Running,
+            );
             crate::session::PromptQueueItem::new(
                 &requested_prompt_id,
-                &attachment_id,
+                crate::scheduler::runtime::workflow_prompt_source_attachment_id(ids.0),
                 &agent_id,
-                "exact prompt whose worker admission is uncertain",
+                "exact workflow prompt whose worker admission is uncertain",
                 crate::session::PromptStatus::Queued,
-            ),
-            false,
-        )
+            )
+            .with_workflow_context(ids.0, ids.1)
+        }
+    };
+    let started = app
+        .prompt_owner_submit_prepared_prompt(&session_id, original, false)
         .expect("uncertain home prompt should start");
     let crate::session::PromptSubmissionOutcome::Started {
         prompt: active_prompt,
@@ -913,40 +991,13 @@ async fn build_receipt_reconciliation_fixture(
             crate::session::PromptStatus::Queued,
         ),
         Some((workflow_run_id, node_run_id)) => {
-            let workflow = app
-                .sessions_mut()
-                .create_workflow(&session_id, Some("successor-workflow".to_string()))
-                .expect("successor workflow should be created");
-            let mut node_run = crate::session::WorkflowNodeRun::new(
-                node_run_id,
-                "node-successor",
+            create_fixture_workflow_run(
+                &mut app,
+                &session_id,
                 &agent_id,
-                1,
+                (workflow_run_id, node_run_id),
                 crate::session::WorkflowNodeRunStatus::Ready,
             );
-            node_run.set_turn_envelope(Some(crate::session::WorkflowTurnEnvelope::new(
-                format!("workflow-ack:{node_run_id}"),
-                "workflow node prompt".to_string(),
-                None,
-                None,
-            )));
-            let mut workflow_run = crate::session::WorkflowRun::new(
-                workflow_run_id,
-                workflow.id(),
-                "endpoint-successor",
-                "node-successor",
-                Some("invoke".to_string()),
-                None,
-                vec![node_run],
-                Vec::new(),
-            );
-            workflow_run.set_active_node_run(node_run_id);
-            let mut session = app
-                .sessions()
-                .get_session(&session_id)
-                .expect("home session should exist");
-            session.create_workflow_run(workflow_run);
-            app.sessions_mut().restore_session(session);
             crate::session::PromptQueueItem::new(
                 format!("successor-input-{suffix}"),
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(workflow_run_id),
@@ -1981,6 +2032,344 @@ mod receipt_reconciliation {
         );
     }
 
+    /// Where the home stops while it settles a leased turn its worker interrupted.
+    #[derive(Clone, Copy, Debug)]
+    enum SettlementStop {
+        /// Right after the one write that removed the prompt and recorded its settlement.
+        AfterCommit,
+        /// After the turn's terminal history event, before its task and workflow node.
+        AfterHistory,
+    }
+
+    /// What finishes the committed ending.
+    #[derive(Clone, Copy, Debug)]
+    enum SettlementResume {
+        /// The home restarts.
+        Restart,
+        /// The same home retries the turn's receipt and finds the exact prompt gone.
+        ReceiptRetry,
+    }
+
+    // Review P1 (#1850 r4): the home stops after committing the turn's ending and before its
+    // history. The restarted home finishes it from its record: one terminal event, its task
+    // ended, and the queued successor goes to the worker once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_home_stopped_after_committing_a_leased_turns_ending_finishes_it_once_after_restart()
+    {
+        restarted_home_finishes_the_committed_ending(
+            SettlementStop::AfterCommit,
+            false,
+            SettlementResume::Restart,
+        )
+        .await;
+    }
+
+    // The same home's receipt retry finds the exact prompt gone: it finishes the recorded ending
+    // instead of stopping there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_receipt_retry_finishes_the_committed_ending_of_its_exact_prompt() {
+        restarted_home_finishes_the_committed_ending(
+            SettlementStop::AfterCommit,
+            true,
+            SettlementResume::ReceiptRetry,
+        )
+        .await;
+    }
+
+    // Same stop for a workflow node's turn: its node also ends, failed with the turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_workflow_turn_whose_home_stopped_after_its_commit_ends_its_node_after_restart() {
+        restarted_home_finishes_the_committed_ending(
+            SettlementStop::AfterCommit,
+            true,
+            SettlementResume::Restart,
+        )
+        .await;
+    }
+
+    // The home stops after the terminal event: the restart ends the task and node without a
+    // second terminal event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_home_stopped_after_a_leased_turns_history_finishes_it_without_a_second_event() {
+        restarted_home_finishes_the_committed_ending(
+            SettlementStop::AfterHistory,
+            true,
+            SettlementResume::Restart,
+        )
+        .await;
+    }
+
+    async fn restarted_home_finishes_the_committed_ending(
+        stop: SettlementStop,
+        workflow_original: bool,
+        resume: SettlementResume,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let suffix = format!("stop-{stop:?}-{workflow_original}-{resume:?}").to_lowercase();
+        let (workflow_run_id, node_run_id) = ("workflow-run-stopped", "node-run-stopped");
+        let fixture = if workflow_original {
+            make_receipt_reconciliation_fixture_with_workflow_original(
+                &relay_url,
+                &suffix,
+                workflow_run_id,
+                node_run_id,
+            )
+            .await
+        } else {
+            make_receipt_reconciliation_fixture(&relay_url, &suffix).await
+        };
+        let config = fixture.app.lock().await.config().clone();
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.agent_id.clone();
+        let prompt_id = fixture.dispatch.prompt_id.clone();
+        let successor_prompt_id = fixture.successor_prompt_id.clone();
+        let reason = "The worker restarted while starting this turn, so it may have partly run.";
+
+        // What the home writes for the interrupted admission, up to where it stops.
+        {
+            let owned = &fixture.runtime.owned;
+            let mut config = owned.config_projection.snapshot();
+            config.room_agent_tools = true;
+            owned.config_projection.update(config);
+            let agent = owned
+                .agent_store
+                .get_agent(&agent_id)
+                .expect("home agent should exist");
+            // The lease's binding and the workflow run are durable, as when they were made.
+            owned
+                .durable_state_store
+                .append_event(
+                    "agent.updated",
+                    Some(agent_id.clone()),
+                    serde_json::json!({ "agent": &agent, "source": "remote_agent_bound" }),
+                )
+                .expect("the leased binding should persist");
+            let session = owned
+                .session_store
+                .get_session(&session_id)
+                .expect("home session should exist");
+            owned
+                .durable_state_store
+                .append_event(
+                    "session.updated",
+                    Some(session_id.clone()),
+                    serde_json::json!({ "session": &session }),
+                )
+                .expect("the session should persist");
+            let binding = agent
+                .remote_execution()
+                .cloned()
+                .expect("home agent should be leased");
+            let outcome = crate::provider::TurnOutcome::new(
+                crate::provider::TurnOutcomeKind::ProviderCrashed,
+                false,
+                reason,
+            );
+            let mut termination = crate::provider::ProviderRunTermination::host_lost(
+                reason,
+                crate::session::unix_epoch_ms(),
+            );
+            termination.failure = Some(outcome.clone());
+            let run = format!("remote-dispatch:{prompt_id}");
+            match stop {
+                SettlementStop::AfterCommit => {
+                    owned
+                        .commit_remote_prompt_ending(
+                            &session_id,
+                            &agent_id,
+                            &run,
+                            Some(termination),
+                            Some(outcome),
+                            None,
+                            Some((&prompt_id, &binding)),
+                        )
+                        .expect("the ending should commit");
+                }
+                SettlementStop::AfterHistory => {
+                    owned
+                        .complete_remote_prompt_owner_for_receipt(
+                            &session_id,
+                            &agent_id,
+                            &run,
+                            None,
+                            Some(termination),
+                            Some(outcome),
+                            None,
+                            Some((&prompt_id, &binding)),
+                        )
+                        .expect("the ending should commit and write its history");
+                }
+            }
+        }
+        if let SettlementResume::ReceiptRetry = resume {
+            fixture
+                .runtime
+                .spawn_remote_prompt_receipt_reconciliation(fixture.dispatch.clone());
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            while fixture
+                .runtime
+                .owned
+                .durable_state_store
+                .pending_remote_prompt_settlement(&session_id, &prompt_id)
+                .expect("settlement records should load")
+                .is_some()
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the receipt retry never finished the committed ending"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_committed_ending_finished(
+                &fixture.runtime,
+                &session_id,
+                &agent_id,
+                &prompt_id,
+                reason,
+                workflow_original.then_some((workflow_run_id, node_run_id)),
+            );
+            return;
+        }
+        drop(fixture);
+
+        let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match crate::test_support::bootstrap_authenticated_app(config.clone()) {
+                    Ok(app) => return app,
+                    Err(DaemonError::LocalTransport {
+                        operation: "durable_state.acquire_owner",
+                        ..
+                    }) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    Err(error) => panic!("the home should restart: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the stopped home's owners should exit");
+        let restarted = Arc::new(Mutex::new(restarted));
+        let runtime = owned_runtime_state(&restarted).await;
+        {
+            let mut config = runtime.owned.config_projection.snapshot();
+            config.room_agent_tools = true;
+            runtime.owned.config_projection.update(config);
+        }
+        let _recovery = runtime.spawn_durable_restart_recovery();
+        // The relay listener stays open and silent: the successor's own dispatch is not this
+        // test's subject, only that the restarted home starts the exact successor.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let session = runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .expect("home session should restore");
+            let (active, queued) = runtime
+                .owned
+                .prompt_state_owner
+                .state_parts(&session, &agent_id);
+            if let Some(active) = active {
+                assert_eq!(
+                    active.id(),
+                    successor_prompt_id,
+                    "the restarted home starts only the queued successor"
+                );
+                assert!(queued.is_empty(), "nothing else was queued: {queued:?}");
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let agent = runtime.owned.agent_store.get_agent(&agent_id);
+                panic!(
+                    "the restarted home never started the queued successor {queued:?}; agent {:?}; a direct advance gives {:?}",
+                    agent.map(|agent| (agent.state(), agent.remote_execution().cloned())),
+                    runtime
+                        .owned
+                        .advance_next_queued_remote_prompt_dispatch(&session_id, &agent_id)
+                        .map(|submission| submission.map(|submission| submission.outcome)),
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_committed_ending_finished(
+            &runtime,
+            &session_id,
+            &agent_id,
+            &prompt_id,
+            reason,
+            workflow_original.then_some((workflow_run_id, node_run_id)),
+        );
+    }
+
+    /// One terminal event with `reason`, the turn's task ended, its workflow node failed, and no
+    /// settlement record left.
+    fn assert_committed_ending_finished(
+        runtime: &KernelRuntimeState,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        reason: &str,
+        workflow: Option<(&str, &str)>,
+    ) {
+        let owned = &runtime.owned;
+        let events = owned
+            .operational_history_store
+            .load_session_events_for_agent_sequence_range(session_id, agent_id, 0, i64::MAX as u64)
+            .expect("home history should load");
+        let settlements = events
+            .iter()
+            .filter(|event| {
+                event.prompt_id.as_deref() == Some(prompt_id)
+                    && event
+                        .metadata
+                        .contains_key(crate::history::PROMPT_SETTLED_AT_MS_METADATA_KEY)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(settlements.len(), 1, "one terminal event: {settlements:?}");
+        let recorded_reason = settlements[0].metadata[crate::history::TURN_OUTCOME_METADATA_KEY]
+            ["reason"]
+            .as_str()
+            .expect("the terminal event carries the turn's reason");
+        assert!(recorded_reason.contains(reason), "{recorded_reason}");
+        let tasks = owned
+            .durable_state_store
+            .agent_tasks(Some(session_id), Some(agent_id))
+            .expect("agent tasks should load")
+            .into_iter()
+            .filter(|task| task.prompt_id == prompt_id)
+            .collect::<Vec<_>>();
+        assert_eq!(tasks.len(), 1, "one task for the turn: {tasks:?}");
+        assert_eq!(
+            tasks[0].state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+            "the turn's task ends with it: {:?}",
+            tasks[0]
+        );
+        if let Some((workflow_run_id, node_run_id)) = workflow {
+            let node_status = owned
+                .session_store
+                .get_session(session_id)
+                .expect("home session should restore")
+                .workflow_run(workflow_run_id)
+                .and_then(|run| run.node_runs().iter().find(|node| node.id() == node_run_id))
+                .map(|node| node.status());
+            assert_eq!(
+                node_status,
+                Some(crate::session::WorkflowNodeRunStatus::Failed),
+                "the turn's workflow node ends with it"
+            );
+        }
+        assert_eq!(
+            owned
+                .durable_state_store
+                .pending_remote_prompt_settlement(session_id, prompt_id)
+                .expect("settlement records should load"),
+            None,
+            "the finished ending leaves no record"
+        );
+    }
+
     /// `relay_error_first` is a relay error code the first query receives instead of the worker's
     /// answer; reconciliation retries it and settles on the worker's encrypted rejection.
     /// `successor_runs` says the turn ends like a lost accepted one, so home submits the queued
@@ -2037,6 +2426,10 @@ mod receipt_reconciliation {
         };
         let original_retried = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let original_retried_seen = Arc::clone(&original_retried);
+        // The worker answers the retry only once the test removed the fault and saw the prompt
+        // held, so the retry cannot settle it before that assertion.
+        let (fault_removed_tx, fault_removed_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut fault_removed = Some(fault_removed_rx);
         let server = tokio::spawn(async move {
             if let Some(code) = relay_error_first {
                 let request = receive_fake_worker_peer_request(
@@ -2144,6 +2537,9 @@ mod receipt_reconciliation {
                         );
                         seen.push("original retry");
                         original_retried_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if let Some(fault_removed) = fault_removed.take() {
+                            let _ = fault_removed.await;
+                        }
                         original_receipt.clone()
                     }
                     RelayPeerRequest::ReconcileLeasedPromptReceipt { home_prompt_id, .. } => {
@@ -2233,7 +2629,7 @@ mod receipt_reconciliation {
                 .execute_batch(&format!(
                     "CREATE TRIGGER fail_interrupted_settlement BEFORE INSERT ON durable_state_events
                      WHEN NEW.kind = 'session.prompt_state.updated'
-                       AND instr(NEW.payload_json, '\"{}\"') = 0
+                       AND json_extract(NEW.payload_json, '$.remote_settlement.prompt.id') = '{}'
                      BEGIN SELECT RAISE(FAIL, 'injected interrupted settlement append failure'); END;",
                     fixture.dispatch.prompt_id
                 ))
@@ -2251,9 +2647,6 @@ mod receipt_reconciliation {
             .await
             .expect("definitive worker rejection should reconcile"));
         if let Some(connection) = fault {
-            connection
-                .execute_batch("DROP TRIGGER fail_interrupted_settlement;")
-                .expect("fault trigger should drop");
             let session = fixture
                 .runtime
                 .owned
@@ -2270,7 +2663,11 @@ mod receipt_reconciliation {
                 Some(fixture.dispatch.prompt_id.clone()),
                 "an ending home failed to commit keeps its exact prompt held for the retry"
             );
+            connection
+                .execute_batch("DROP TRIGGER fail_interrupted_settlement;")
+                .expect("fault trigger should drop");
         }
+        drop(fault_removed_tx);
         if successor_runs {
             // The claim's owner goes on with whatever the settlement left queued for it.
             if let Some(dispatch_claim) = dispatch_claim {

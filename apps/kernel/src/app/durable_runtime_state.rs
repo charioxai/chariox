@@ -832,11 +832,28 @@ impl DaemonApp {
 
         let sessions = self.sessions.read().store().list();
         let mut reconciled_runtime_state = false;
+        let settling_runs = self
+            .durable_state
+            .pending_remote_prompt_settlements()?
+            .into_iter()
+            .filter_map(|settlement| {
+                Some((
+                    settlement.session_id,
+                    settlement.prompt.workflow_run_id()?.to_string(),
+                ))
+            })
+            .collect::<BTreeSet<_>>();
         for mut session in sessions {
             // Queue admission persists a run and its entry intent before provider
             // preparation can persist the first prompt. The ordinary queue pump
             // owns these entries after startup; they are not lost provider turns.
-            let mut admitted_entry_run_ids = BTreeSet::new();
+            // Nor is a run whose leased turn ended before the stop: the recovery
+            // finishes that ending from its record and ends the node with its reason.
+            let mut admitted_entry_run_ids = settling_runs
+                .iter()
+                .filter(|(session_id, _)| session_id == session.id())
+                .map(|(_, run_id)| run_id.clone())
+                .collect::<BTreeSet<_>>();
             for run in session.workflow_runs() {
                 if self
                     .durable_state
