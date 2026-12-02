@@ -30,22 +30,30 @@ impl ClaudeOwnedChild {
 
     /// `whole_run`: a Stop ends the run with every job the agent detached. A
     /// restart ends Claude and what still descends from it; the jobs it
-    /// detached stay in the run, which the released watch holds.
+    /// detached stay in the run, which the released watch holds. The run's
+    /// record chooses the members once and waits for exactly those, and says
+    /// when Claude may be reaped: a retry never starts from Claude's PID.
     fn poll_stop(&mut self, whole_run: bool) -> std::io::Result<bool> {
-        let leader = self.child.id();
-        let ended = self.run.as_ref().is_none_or(|run| {
-            if whole_run {
-                run.end()
-            } else {
-                run.end_tree_of(leader) == crate::runtime::process_resources::EndPoll::Ended
+        use crate::runtime::process_resources::{EndKind, EndPoll};
+        let Some(run) = &self.run else {
+            if self.child.try_wait()?.is_none() {
+                self.child.kill_and_wait();
             }
+            return Ok(self.child.try_wait()?.is_some());
+        };
+        run.request_end(match whole_run {
+            true => EndKind::Whole,
+            false => EndKind::Selective {
+                leader: self.child.id(),
+            },
         });
-        if !(ended || whole_run) {
-            // The retry finds Claude's tree from its leader: ended and reaped
-            // here, its helpers would be reparented and missed.
+        let ended = run.poll_end() == EndPoll::Ended;
+        if !run.may_reap() {
             return Ok(false);
         }
-        if self.child.try_wait()?.is_none() {
+        if ended && self.child.try_wait()?.is_none() {
+            // Its run's end is over, so Claude itself was outside it: still
+            // this program's unreaped child, it is ended by its PID.
             self.child.kill_and_wait();
         }
         Ok(ended && self.child.try_wait()?.is_some())
