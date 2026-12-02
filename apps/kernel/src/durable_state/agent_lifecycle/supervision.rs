@@ -193,12 +193,17 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 .map(|v| decode::<serde_json::Value>(&v))
                 .transpose()?;
             let tasks = source_tasks(tx, &room, &source)?;
-            // One receipt per recipient: how an agent hears this end is chosen before any of its
-            // tasks' follows change below, so all of them write the same receipt.
+            // One receipt per recipient: how an agent hears this end is chosen once for it, before
+            // any of its tasks' follows change below, so all of them write the same receipt. Only
+            // an answer tells a creator from a follower.
             let mut creators = std::collections::BTreeSet::new();
-            for t in &tasks {
-                if super::created_peers::hears_as_creator(tx, &t.room_id, &t.agent_id, &source)? {
-                    creators.insert((t.room_id.clone(), t.agent_id.clone()));
+            if public_answer.is_some() {
+                let recipients: std::collections::BTreeSet<_> =
+                    tasks.iter().map(|t| (&t.room_id, &t.agent_id)).collect();
+                for (room, agent) in recipients {
+                    if super::created_peers::hears_as_creator(tx, room, agent, &source)? {
+                        creators.insert((room.clone(), agent.clone()));
+                    }
                 }
             }
             for mut t in tasks {

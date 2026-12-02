@@ -1331,6 +1331,8 @@ fn for_turn(
 thread_local! {
     /// Virtual machine steps of the last visible-tasks read on this thread.
     pub(crate) static VISIBLE_TASK_STEPS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// Task registration lists loaded on this thread, so a test can bound what one operation reads.
+    pub(crate) static REGISTRATION_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tasks decoded on this thread, so a test can bound what one operation reads.
     pub(crate) static DECODED_TASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Inbox rows decoded by the recipient reads on this thread.
@@ -1644,6 +1646,8 @@ fn tasks_where(
 }
 
 fn registrations(tx: &Connection, task: &str) -> Result<Vec<Registration>, DaemonError> {
+    #[cfg(test)]
+    REGISTRATION_LOADS.with(|n| n.set(n.get() + 1));
     let mut q = tx
         .prepare("SELECT id,payload FROM agent_registrations WHERE task_id=?1")
         .map_err(sql)?;
