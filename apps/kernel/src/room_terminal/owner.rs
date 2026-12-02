@@ -28,6 +28,9 @@ pub(super) struct TerminalState {
     pub next_wait: u64,
     pub active_until: Instant,
     pub removed: bool,
+    /// A read was answered with this ended terminal's last byte and its end: a later read that
+    /// starts at that byte is from a reader that was told the end before.
+    pub end_answered: bool,
     pub shutdown: bool,
     /// A hot reload holds this terminal's output for the next kernel program.
     pub handed_over: bool,
@@ -47,6 +50,7 @@ impl TerminalOwner {
                 next_wait: 0,
                 active_until: Instant::now(),
                 removed: false,
+                end_answered: false,
                 shutdown: false,
                 handed_over: false,
             }),
