@@ -827,7 +827,7 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
     let status = acquisition(
         &state,
         MachineAcquisitionRequest::Status {
-            allocation_ref: "allocation-1".into(),
+            allocation_ref: Some("allocation-1".into()),
         },
         Some(&grant),
     )
@@ -1025,7 +1025,7 @@ async fn racing_retry_from_other_room_with_empty_inventory_preserves_first_posti
     let status = acquisition(
         &state,
         MachineAcquisitionRequest::Status {
-            allocation_ref: "allocation-1".into(),
+            allocation_ref: Some("allocation-1".into()),
         },
         Some(&grant),
     )

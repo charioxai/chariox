@@ -46,6 +46,7 @@ fn feed(cards: Vec<PaneCard>, link: Option<&str>) -> PaneFeed {
             account: Some("Work".into()),
             model: Some("claude-haiku-5-5".into()),
             effort: None,
+            service_tier: None,
             execution_mode: AgentExecutionMode::Build,
             permission_level: AgentPermissionLevel::Yolo,
         },

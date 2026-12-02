@@ -482,6 +482,8 @@ fn parse_usage(value: &Value) -> Option<ProviderRunTokenUsage> {
         return None;
     }
     Some(ProviderRunTokenUsage {
+        accounting: None,
+        turn_accounting: None,
         total_tokens: total,
         last_tokens: output.or(total),
         context_tokens: total,

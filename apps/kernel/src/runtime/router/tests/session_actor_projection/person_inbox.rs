@@ -402,6 +402,10 @@ async fn a_machine_event_from_the_connected_service_is_one_card_that_stays_one_a
         machine_id: None,
         available_actions: vec![],
         reason: Some(MachineEventReason::CopyFailed),
+        class_id: None,
+        region: None,
+        created_at: None,
+        hard_stop_at: None,
     };
     router
         .runtime_state

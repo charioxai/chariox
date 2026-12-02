@@ -577,6 +577,11 @@ mod tests {
             kernel_id: None,
             machine_id: None,
             available_actions: Vec::new(),
+            reason: None,
+            class_id: None,
+            region: None,
+            created_at: None,
+            hard_stop_at: None,
         }
     }
 

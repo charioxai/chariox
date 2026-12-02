@@ -137,6 +137,7 @@ async fn assert_codex_copy_admission(receiving: ReceivingAccount) {
         account_profile: original.profile_id.clone(),
         model: Some("model".into()),
         effort: None,
+        service_tier: None,
     };
     let app = std::sync::Arc::new(tokio::sync::Mutex::new(app));
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity(app.clone(), 2);

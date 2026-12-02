@@ -183,6 +183,10 @@ mod tests {
             machine_id: None,
             available_actions: vec![],
             reason,
+            class_id: None,
+            region: None,
+            created_at: None,
+            hard_stop_at: None,
         }
     }
 

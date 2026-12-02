@@ -430,6 +430,8 @@ pub fn parse_antigravity_catalog_from_session(
                 limit: None,
                 variants,
                 aliases: Vec::new(),
+                service_tiers: Vec::new(),
+                default_service_tier: None,
             },
         );
     }

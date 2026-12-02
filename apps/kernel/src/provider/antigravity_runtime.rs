@@ -397,7 +397,7 @@ for line in sys.stdin:
             .expect_err("steering should be refused");
         assert!(matches!(
             err,
-            crate::error::DaemonError::PromptSteerNotSubmitted { .. }
+            crate::error::DaemonError::ProviderPromptSteerRejected { .. }
         ));
         assert_eq!(binding.state.active_prompt_request_id, Some(42));
         binding.state.active_prompt_request_id = None;
