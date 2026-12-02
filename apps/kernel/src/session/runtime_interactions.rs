@@ -23,6 +23,9 @@ pub(crate) fn is_blocked_task_decision(interaction_id: &str) -> bool {
     interaction_id.starts_with(BLOCKED_TASK_DECISION_PREFIX)
 }
 
+/// Kernels that stored interactions without `surface` (before Landing 16) named a blocked task's decision so.
+const UNMARKED_BLOCKED_TASK_DECISION_PREFIX: &str = "task-blocked-";
+
 /// Every card payment decision's id starts with this.
 pub(crate) const VAULT_PAYMENT_DECISION_PREFIX: &str = "vault-card-";
 
@@ -337,7 +340,7 @@ impl RuntimeInteractionPresentation {
                 record.contains_key("secret_request"),
                 record.contains_key("view"),
             ))
-        } else if is_blocked_task_decision(id) {
+        } else if id.starts_with(UNMARKED_BLOCKED_TASK_DECISION_PREFIX) {
             // As `agent_task_owner_interactions` opens it: an interrupted task's is pane status.
             if record.get("level").and_then(serde_json::Value::as_str) == Some("critical") {
                 Self::PaneStatus
