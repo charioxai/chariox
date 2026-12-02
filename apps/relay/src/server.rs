@@ -9,13 +9,14 @@ use tokio::sync::RwLock;
 use crate::auth::{RelayAuthVerifier, RelayRevocationRegistry};
 use crate::config::RelayConfig;
 use crate::meter::UsageMeter;
+use crate::turn::{TurnConfig, TurnService};
 
 mod client_renewal;
 mod connection;
 mod display;
 mod health;
 mod metadata_scope;
-use connection::handle_connection;
+use connection::handle_connection_with_turn;
 use display::{handle_display_connection, is_display_http_request};
 use health::{handle_health_connection, is_health_http_request};
 
@@ -30,6 +31,7 @@ pub struct RelayServer {
     revocations: RelayRevocationRegistry,
     draining: Arc<AtomicBool>,
     meter: UsageMeter,
+    turn: Arc<TurnService>,
 }
 
 impl RelayServer {
@@ -46,6 +48,15 @@ impl RelayServer {
         // scoped-token verification can reject revoked tokens without any
         // additional wiring at the call sites.
         let revocations = RelayRevocationRegistry::new();
+        let meter = UsageMeter::default();
+        let turn = TurnService::new(
+            TurnConfig {
+                stun_port: 0,
+                ..TurnConfig::default()
+            },
+            meter.clone(),
+            revocations.clone(),
+        );
         Self {
             auth_verifier: auth_verifier.with_revocations(revocations.clone()),
             config,
@@ -53,8 +64,14 @@ impl RelayServer {
             relay_request_counter: Arc::new(AtomicU64::new(0)),
             revocations,
             draining: Arc::new(AtomicBool::new(false)),
-            meter: UsageMeter::default(),
+            meter,
+            turn,
         }
+    }
+
+    /// The built-in TURN over UDP service sharing the STUN port and usage meter.
+    pub fn turn_service(&self) -> Arc<TurnService> {
+        Arc::clone(&self.turn)
     }
 
     /// The live revocation registry consulted during scoped-token verification.
@@ -124,6 +141,7 @@ impl RelayServer {
                     let relay_request_counter = Arc::clone(&self.relay_request_counter);
                     let draining = Arc::clone(&self.draining);
                     let meter = self.meter.clone();
+                    let turn = Arc::clone(&self.turn);
                     tokio::spawn(async move {
                         if is_health_http_request(&stream).await {
                             let _ = handle_health_connection(stream, registry, draining).await;
@@ -132,7 +150,7 @@ impl RelayServer {
                         } else if is_display_http_request(&stream).await {
                             let _ = handle_display_connection(stream, peer_addr, registry, relay_request_counter, meter).await;
                         } else {
-                            let _ = handle_connection(stream, peer_addr, registry, auth_verifier, relay_request_counter, meter).await;
+                            let _ = handle_connection_with_turn(stream, peer_addr, registry, auth_verifier, relay_request_counter, meter, Some(turn)).await;
                         }
                     });
                 }

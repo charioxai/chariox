@@ -546,3 +546,208 @@ async fn reregistering_daemon_fails_requests_sent_to_its_stale_socket() {
     let _ = shutdown_tx.send(());
     server_task.await.expect("server task should join");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_heartbeat_renews_turn_credentials_and_keeps_allocation_live_past_initial_expiry() {
+    use crate::turn::{
+        long_term_key, parse_attrs, parse_stun_header, serve as serve_turn, StunBuilder,
+        ATTR_LIFETIME, ATTR_NONCE, ATTR_REALM, ATTR_REQUESTED_TRANSPORT, ATTR_USERNAME,
+        MSG_ALLOCATE_ERROR, MSG_ALLOCATE_REQUEST, MSG_ALLOCATE_SUCCESS, MSG_REFRESH_REQUEST,
+        MSG_REFRESH_SUCCESS, TURN_REALM,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let issuer_secret = "heartbeat-turn-renewal-secret";
+    let verifier = RelayAuthVerifier::scoped_hmac(
+        BTreeMap::from([("test-issuer".to_string(), issuer_secret.to_string())]),
+        None,
+    );
+    let server = RelayServer::with_auth_verifier(
+        RelayConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            shared_token: None,
+        },
+        verifier,
+    );
+    let turn = server.turn_service();
+    let turn_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let turn_addr = turn_sock.local_addr().unwrap();
+    turn.update_network(
+        turn_addr,
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        (53000, 53199),
+    );
+    let turn_task = tokio::spawn(serve_turn(turn_sock, Arc::clone(&turn)));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let _ = server
+            .run_listener_until(listener, async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let now_ms = test_current_unix_ms();
+    let mint = |jti: &str, exp_ms: u64| {
+        let mut claims = scoped_claim(
+            jti,
+            "daemon-turn",
+            RelaySubjectKind::Kernel,
+            "realm-hb",
+            vec![RelayAction::DaemonRegister, RelayAction::DaemonHeartbeat],
+            Some(vec!["daemon-turn"]),
+        );
+        claims.issued_at_ms = now_ms.saturating_sub(1_000);
+        claims.expires_at_ms = exp_ms;
+        hosted_kernel_jwt(&claims, issuer_secret)
+    };
+    let short_exp_ms = now_ms + 2_000;
+    let renewed_exp_ms = now_ms + 120_000;
+    let tok1 = mint("tok-hb-1", short_exp_ms);
+    let tok2 = mint("tok-hb-2", renewed_exp_ms);
+
+    let url = format!("ws://{}:{}", ws_addr.ip(), ws_addr.port());
+    let (mut ws, hs) = connect_async_with_retry(&url).await.unwrap();
+    let reg1 = test_registration_with_token("daemon-turn", "m-hb", "linux", 10, &tok1);
+    ws.send(Message::Text(
+        serde_json::to_string(&signed_register(&url, &hs, reg1))
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    // Receive initial DaemonIceServers after DaemonRegister
+    async fn recv_ice(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> (String, String, u64) {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(Ok(Message::Text(text))) = ws.next().await {
+                    if let Ok(RelayEnvelope::DaemonIceServers { ice_servers }) =
+                        serde_json::from_str::<RelayEnvelope>(&text)
+                    {
+                        let turn_srv = ice_servers
+                            .into_iter()
+                            .find(|s| s.username.is_some())
+                            .expect("expected TURN server entry");
+                        return (
+                            turn_srv.username.unwrap(),
+                            turn_srv.credential.unwrap(),
+                            turn_srv.expires_at_ms.unwrap(),
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected DaemonIceServers envelope")
+    }
+    let (u1, p1, exp1) = recv_ice(&mut ws).await;
+    assert!(exp1 <= short_exp_ms + 1_000);
+
+    // Allocate TURN on UDP using the initial credential
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0_u8; 1024];
+    let mut probe = StunBuilder::new(MSG_ALLOCATE_REQUEST, *b"hb-prb-00001");
+    probe.add_attr(ATTR_REQUESTED_TRANSPORT, &[17, 0, 0, 0]);
+    udp.send_to(&probe.finish(), turn_addr).await.unwrap();
+    let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+    let (_, tx_p, body_p) = parse_stun_header(&buf[..n]).unwrap();
+    let nonce1 = parse_attrs(body_p, &tx_p).nonce.unwrap().to_string();
+
+    let key1 = long_term_key(&u1, TURN_REALM, &p1);
+    let mut alloc = StunBuilder::new(MSG_ALLOCATE_REQUEST, *b"hb-alc-00002");
+    alloc.add_attr(ATTR_REQUESTED_TRANSPORT, &[17, 0, 0, 0]);
+    alloc.add_attr(ATTR_USERNAME, u1.as_bytes());
+    alloc.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+    alloc.add_attr(ATTR_NONCE, nonce1.as_bytes());
+    udp.send_to(&alloc.finish_signed(&key1), turn_addr)
+        .await
+        .unwrap();
+    let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+    assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_ALLOCATE_SUCCESS);
+
+    // Renew daemon authority via REAL DaemonHeartbeat before initial 2s expiry
+    let reg2 = test_registration_with_token("daemon-turn", "m-hb", "linux", 10, &tok2);
+    ws.send(Message::Text(
+        serde_json::to_string(&RelayEnvelope::DaemonHeartbeat {
+            daemon_id: "daemon-turn".to_string(),
+            registration: Some(reg2),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let (u2, p2, exp2) = recv_ice(&mut ws).await;
+    assert_ne!(u1, u2, "DaemonHeartbeat must mint fresh TURN credentials for future dials");
+    assert!(exp2 > exp1 + 30_000);
+
+    // Wait PAST the initial 2s expiry!
+    sleep(Duration::from_millis(2_300)).await;
+
+    // 1. Existing TURN allocation MUST still refresh under u1!
+    let mut ref_req = StunBuilder::new(MSG_REFRESH_REQUEST, *b"hb-ref-00003");
+    ref_req.add_u32(ATTR_LIFETIME, 300);
+    ref_req.add_attr(ATTR_USERNAME, u1.as_bytes());
+    ref_req.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+    ref_req.add_attr(ATTR_NONCE, nonce1.as_bytes());
+    udp.send_to(&ref_req.finish_signed(&key1), turn_addr)
+        .await
+        .unwrap();
+    let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+    assert_eq!(
+        parse_stun_header(&buf[..n]).unwrap().0,
+        MSG_REFRESH_SUCCESS,
+        "existing TURN allocation must stay live past initial expiry after DaemonHeartbeat renewal"
+    );
+
+    // 2. Old credential u1 MUST NOT open a brand-new allocation past its original deadline;
+    //    new credential u2 pushed by DaemonHeartbeat MUST allocate cleanly!
+    let udp2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut probe2 = StunBuilder::new(MSG_ALLOCATE_REQUEST, *b"hb-prb-00004");
+    probe2.add_attr(ATTR_REQUESTED_TRANSPORT, &[17, 0, 0, 0]);
+    udp2.send_to(&probe2.finish(), turn_addr).await.unwrap();
+    let (n, _) = udp2.recv_from(&mut buf).await.unwrap();
+    let (_, tx_p2, body_p2) = parse_stun_header(&buf[..n]).unwrap();
+    let nonce2 = parse_attrs(body_p2, &tx_p2).nonce.unwrap().to_string();
+
+    let mut old_alloc = StunBuilder::new(MSG_ALLOCATE_REQUEST, *b"hb-old-00005");
+    old_alloc.add_attr(ATTR_REQUESTED_TRANSPORT, &[17, 0, 0, 0]);
+    old_alloc.add_attr(ATTR_USERNAME, u1.as_bytes());
+    old_alloc.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+    old_alloc.add_attr(ATTR_NONCE, nonce2.as_bytes());
+    udp2.send_to(&old_alloc.finish_signed(&key1), turn_addr)
+        .await
+        .unwrap();
+    let (n, _) = udp2.recv_from(&mut buf).await.unwrap();
+    assert_eq!(parse_stun_header(&buf[..n]).unwrap().0, MSG_ALLOCATE_ERROR);
+
+    let key2 = long_term_key(&u2, TURN_REALM, &p2);
+    let mut new_alloc = StunBuilder::new(MSG_ALLOCATE_REQUEST, *b"hb-new-00006");
+    new_alloc.add_attr(ATTR_REQUESTED_TRANSPORT, &[17, 0, 0, 0]);
+    new_alloc.add_attr(ATTR_USERNAME, u2.as_bytes());
+    new_alloc.add_attr(ATTR_REALM, TURN_REALM.as_bytes());
+    new_alloc.add_attr(ATTR_NONCE, nonce2.as_bytes());
+    udp2.send_to(&new_alloc.finish_signed(&key2), turn_addr)
+        .await
+        .unwrap();
+    let (n, _) = udp2.recv_from(&mut buf).await.unwrap();
+    assert_eq!(
+        parse_stun_header(&buf[..n]).unwrap().0,
+        MSG_ALLOCATE_SUCCESS,
+        "fresh TURN credential pushed by DaemonHeartbeat must succeed for new allocations"
+    );
+
+    turn_task.abort();
+    let _ = ws.close(None).await;
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap();
+}

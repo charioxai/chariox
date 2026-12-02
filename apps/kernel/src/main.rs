@@ -18,6 +18,17 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // process, and signal-handling work all need a shared async execution model.
 fn main() -> Result<(), chariox_kernel::DaemonError> {
     allocator::configure();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--rtc-dial") {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rtc-dial tokio runtime");
+        if let Err(error) = rt.block_on(chariox_kernel::run_cli_rtc_dial()) {
+            eprintln!("rtc-dial error: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     #[cfg(all(feature = "native-display", target_os = "linux"))]
     if let Some(arg) = std::env::args_os().nth(1).filter(|arg| {
         arg == "--display-native-worker"

@@ -349,6 +349,32 @@ impl RelayRevocationRegistry {
             || machine_id.is_some_and(|subject| active_scoped(RelaySubjectKind::Machine, subject))
     }
 
+    pub(crate) fn is_session_revoked(
+        &self,
+        token_id: Option<&str>,
+        account_id: Option<&str>,
+        subject: &str,
+        now_ms: u64,
+    ) -> bool {
+        self.is_identity_revoked(
+            token_id,
+            account_id,
+            RelaySubjectKind::Client,
+            subject,
+            Some(subject),
+            Some(subject),
+            now_ms,
+        ) || self.is_identity_revoked(
+            token_id,
+            account_id,
+            RelaySubjectKind::Machine,
+            subject,
+            Some(subject),
+            Some(subject),
+            now_ms,
+        )
+    }
+
     pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
         self.inner.updates.subscribe()
     }

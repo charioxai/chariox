@@ -263,7 +263,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// credential; a worker launches a leased Claude agent from its own tracked copy of the account. A request that
 /// still carries the field is refused as an unknown field.
 /// Peer 454 carries the recipient's urgent Room message delivery disposition.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 459;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 480;
 /// MP-08/MP-10/MP-11: runtime admission requires the integrated agent contract,
 /// independently of a relay's ability to downgrade its binary transport.
 pub const MINIMUM_RELAY_PEER_RUNTIME_VERSION: u32 = RELAY_PEER_PROTOCOL_VERSION;
@@ -1606,6 +1606,15 @@ pub enum RelayPeerRequest {
         transfer_id: String,
         capability: RelayManagedContextCapability,
     },
+    /// Initiates a direct kernel-to-kernel WebRTC data channel (signaled strictly over relay).
+    PeerDirectConnect {
+        offer: String,
+    },
+    /// Renews an active kernel-to-kernel direct lease (strictly over relay).
+    PeerDirectRenew {
+        grant: String,
+        sequence: u64,
+    },
 }
 
 impl RelayPeerRequest {
@@ -2048,6 +2057,19 @@ pub enum RelayPeerResponse {
         code: String,
         retryable: bool,
     },
+    PeerDirectConnectIssued {
+        answer: String,
+        grant: String,
+        kernel_id: String,
+        endpoint_epoch: String,
+        expires_at_ms: u64,
+        expires_in_ms: u64,
+    },
+    PeerDirectLeaseRenewed {
+        next_sequence: u64,
+        expires_at_ms: u64,
+        expires_in_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2334,7 +2356,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "cce4d323da079743de7e1aac3e1b2ec343f5b24f76050b73ada96cbfd09f4737",
+            "dbf73613753d1af36b69c961a032e3edde33be6071264baf8b2cfcd8deea31bd",
         );
     }
 

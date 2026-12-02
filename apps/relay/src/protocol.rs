@@ -267,6 +267,20 @@ pub struct RelayError {
     pub retryable: bool,
 }
 
+/// Short-lived STUN/TURN ICE server entry issued by the relay for an admitted session.
+/// When a URL omits the host (e.g. `turn::3478?transport=udp`), clients substitute
+/// the hostname of the relay URL they connected to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayIceServer {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
 /// MP-08/MP-10/MP-11: one initial535 registration, never a target/scope choice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -288,6 +302,11 @@ pub enum RelayEnvelope {
         proof: String,
     },
     DaemonRegistered,
+    /// Short-lived STUN/TURN ICE credentials pushed to an admitted daemon.
+    DaemonIceServers {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice_servers: Vec<RelayIceServer>,
+    },
     DaemonHeartbeat {
         daemon_id: String,
         #[serde(default)]
@@ -306,6 +325,8 @@ pub enum RelayEnvelope {
     ClientConnected {
         target: ClientTarget,
         daemon_public_key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice_servers: Vec<RelayIceServer>,
     },
     ClientMetadataRequest {
         request_id: String,

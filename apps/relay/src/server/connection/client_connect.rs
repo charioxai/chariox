@@ -9,6 +9,7 @@ pub(super) struct ClientConnectContext<'a> {
     pub outgoing_tx: &'a RelaySender,
     pub relay_request_counter: &'a AtomicU64,
     pub connection_meter: &'a ConnectionMeter,
+    pub turn: Option<&'a Arc<crate::turn::TurnService>>,
     pub verified_identity: &'a mut Option<VerifiedRelayIdentity>,
     pub auth_expiry_deadline: &'a mut Option<Instant>,
     pub initial_resume_negotiated: bool,
@@ -26,6 +27,7 @@ pub(super) async fn admit(
         outgoing_tx,
         relay_request_counter,
         connection_meter,
+        turn,
         verified_identity,
         auth_expiry_deadline,
         initial_resume_negotiated,
@@ -119,6 +121,20 @@ pub(super) async fn admit(
         );
         return Ok(false);
     }
+    let ice_servers = turn
+        .map(|service| {
+            service.admit_session(
+                &identity.realm_id,
+                Some(&daemon_key.daemon_id),
+                peer_addr,
+                &identity.subject,
+                identity.account_id.clone(),
+                identity.token_id.clone(),
+                identity.expires_at_ms,
+                false,
+            )
+        })
+        .unwrap_or_default();
     let daemon_public_key = {
         let mut guard = registry.write().await;
         let key = guard
@@ -160,6 +176,7 @@ pub(super) async fn admit(
         &RelayEnvelope::ClientConnected {
             target: target.clone(),
             daemon_public_key,
+            ice_servers,
         },
     )?;
     if let Some((pin, registration)) = initial {
