@@ -391,6 +391,78 @@ function extractSemanticDigestsFromCommittedBytes(bytes) {
   return [...digests];
 }
 
+function extractDocumentKeyFromJsonValue(parsed, depth = 0) {
+  if (depth > 4 || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (parsed.workbook && typeof parsed.workbook === "object" && typeof parsed.workbook.id === "string" && parsed.workbook.id.trim()) {
+    return `workbook:${parsed.workbook.id.trim()}`;
+  }
+  if (parsed.document && typeof parsed.document === "object" && typeof parsed.document.id === "string" && parsed.document.id.trim()) {
+    return `document:${parsed.document.id.trim()}`;
+  }
+  if (typeof parsed.documentId === "string" && parsed.documentId.trim()) {
+    return `document:${parsed.documentId.trim()}`;
+  }
+  if (typeof parsed.workbookId === "string" && parsed.workbookId.trim()) {
+    return `workbook:${parsed.workbookId.trim()}`;
+  }
+  for (const key of Object.keys(parsed)) {
+    const val = parsed[key];
+    if (typeof val === "string" && val.trim().startsWith("{")) {
+      try {
+        const nested = extractDocumentKeyFromJsonValue(JSON.parse(val), depth + 1);
+        if (nested) return nested;
+      } catch {}
+    } else if (val && typeof val === "object" && !Array.isArray(val) && key === "localStorage") {
+      const nested = extractDocumentKeyFromJsonValue(val, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function extractDocumentKeyFromPayload(payload) {
+  if (typeof payload === "string") {
+    try {
+      return extractDocumentKeyFromJsonValue(JSON.parse(payload));
+    } catch {
+      return null;
+    }
+  }
+  return extractDocumentKeyFromJsonValue(payload);
+}
+
+function extractDocumentKeyFromCommittedBytes(bytes, params = {}) {
+  try {
+    const fromJson = extractDocumentKeyFromJsonValue(JSON.parse(bytes.toString("utf8")));
+    if (fromJson) return fromJson;
+  } catch {}
+  if (typeof params?.workbookId === "string" && params.workbookId.trim()) {
+    return `workbook:${params.workbookId.trim()}`;
+  }
+  if (typeof params?.documentId === "string" && params.documentId.trim()) {
+    return `document:${params.documentId.trim()}`;
+  }
+  return null;
+}
+
+function isBaseRevisionCompatibleWithSaved(baseRevision, savedRevision) {
+  if (baseRevision === null || baseRevision === undefined || savedRevision === null || savedRevision === undefined) {
+    return true;
+  }
+  const baseStr = String(baseRevision).trim();
+  const savedStr = String(savedRevision).trim();
+  if (/^\d+$/.test(baseStr) && /^\d+$/.test(savedStr)) {
+    return Number(baseStr) <= Number(savedStr);
+  }
+  return true;
+}
+
+const REGISTERED_DRAFT_STORAGE_KEY_RE = /^chariox\.(?:[a-z0-9-]+\.)*(?:form-)?draft(?:[.:].*)?$/i;
+
+export function isRegisteredDraftStorageKey(key) {
+  return typeof key === "string" && REGISTERED_DRAFT_STORAGE_KEY_RE.test(key);
+}
+
 function normalizeDraftRecord(raw, fallback) {
   if (!raw || typeof raw !== "object") return null;
   const payload = raw.payload ?? raw.data ?? raw.value ?? null;
@@ -412,6 +484,7 @@ function normalizeDraftRecord(raw, fallback) {
     payloadBytes: encoded,
     sha256: sha256Hex(encoded),
     semanticDigests: extractSemanticDigestsFromDraftPayload(payload),
+    documentKey: raw.documentKey ?? extractDocumentKeyFromPayload(payload),
     storageKey: raw.storageKey ?? raw.key ?? null,
   };
 }
@@ -627,7 +700,9 @@ export async function readProfileDraftsFromDisk(profileDir) {
       if (!label) continue;
       const storageKey = decodeChromiumString(key.subarray(sep + 1));
       const storageVal = decodeChromiumString(value);
-      if (!storageKey || !storageVal || storageVal === "{}" || storageVal === "null") continue;
+      // Only inventory registered Chariox App draft keys so ordinary preferences
+      // (such as theme or UI layout strings) never hold cutover or break workbook matching.
+      if (!storageKey || !isRegisteredDraftStorageKey(storageKey) || !storageVal || storageVal === "{}" || storageVal === "null") continue;
       let bucket = byOrigin.get(origin);
       if (!bucket) {
         bucket = { origin, label, entries: {} };
@@ -637,16 +712,17 @@ export async function readProfileDraftsFromDisk(profileDir) {
     }
     for (const bucket of [...byOrigin.values()].sort((a, b) => a.origin.localeCompare(b.origin))) {
       const keys = Object.keys(bucket.entries).sort();
-      if (keys.length === 0) continue;
-      const normalized = normalizeDraftRecord({
-        dirty: true,
-        entityId: `localstorage:${bucket.label}:${keys[0]}`,
-        origin: bucket.origin,
-        installation: bucket.label,
-        storageKey: keys[0],
-        payload: bucket.entries,
-      }, { entityId: `localstorage:${bucket.label}`, origin: bucket.origin, installation: bucket.label });
-      if (normalized?.dirty) drafts.push(normalized);
+      for (const storageKey of keys) {
+        const normalized = normalizeDraftRecord({
+          dirty: true,
+          entityId: `localstorage:${bucket.label}:${storageKey}`,
+          origin: bucket.origin,
+          installation: bucket.label,
+          storageKey,
+          payload: { [storageKey]: bucket.entries[storageKey] },
+        }, { entityId: `localstorage:${bucket.label}`, origin: bucket.origin, installation: bucket.label });
+        if (normalized?.dirty) drafts.push(normalized);
+      }
     }
   }
 
@@ -808,7 +884,7 @@ export class AppCutoverBarrier {
    * Records a verified backend save receipt emitted by the controller/kernel when an App
    * save call actually completes. Callers cannot forge save receipts with arbitrary strings.
    */
-  recordSaveReceipt({ targetId = null, origin = null, installation = null, receiptId, revision, sha256, semanticDigests = [], matchedItems = [], method = null }) {
+  recordSaveReceipt({ targetId = null, origin = null, installation = null, documentKey = null, receiptId, revision, sha256, semanticDigests = [], matchedItems = [], method = null }) {
     if (typeof receiptId !== "string" || !receiptId.trim()) return;
     if (revision === null || revision === undefined || !String(revision).trim()) return;
     if (typeof sha256 !== "string" || !sha256.trim()) return;
@@ -817,6 +893,7 @@ export class AppCutoverBarrier {
       targetId,
       origin: origin || null,
       installation: installation || null,
+      documentKey: typeof documentKey === "string" && documentKey.trim() ? documentKey.trim() : null,
       receiptId,
       revision: String(revision).trim(),
       sha256,
@@ -851,6 +928,7 @@ export class AppCutoverBarrier {
     if (!bytes || bytes.byteLength === 0) return null;
     const rawSha = sha256Hex(bytes);
     const semanticDigests = extractSemanticDigestsFromCommittedBytes(bytes);
+    const documentKey = extractDocumentKeyFromCommittedBytes(bytes, params);
     const candidates = [];
     const trackedTab = this.active?.trackedTabs.get(targetId);
     if (trackedTab?.dirty && !trackedTab.captureError && trackedTab.sha256) {
@@ -876,6 +954,7 @@ export class AppCutoverBarrier {
       targetId,
       origin,
       installation,
+      documentKey,
       receiptId,
       revision: savedRevision,
       sha256: rawSha,
@@ -891,28 +970,63 @@ export class AppCutoverBarrier {
       targetId,
       origin,
       installation,
+      documentKey,
       method,
     };
   }
 
-  findMatchingSaveReceipt(item) {
-    if (!item || item.captureError || !item.sha256) return null;
+  receiptMatchesScope(receipt, scope) {
+    if (!receipt || !scope) return false;
+    let sameApp = false;
+    if (receipt.origin && scope.origin) {
+      sameApp = receipt.origin === scope.origin;
+    } else if (receipt.installation && scope.installation) {
+      sameApp = receipt.installation === scope.installation;
+    } else if (receipt.targetId && scope.targetId) {
+      sameApp = receipt.targetId === scope.targetId;
+    } else {
+      return false;
+    }
+    if (!sameApp) return false;
+    if (receipt.targetId && scope.targetId && receipt.targetId !== scope.targetId) {
+      // Two tabs on the same App origin/installation share the durable backend document
+      // ONLY when their documentKey matches (or neither distinguishes documents).
+      if (receipt.documentKey && scope.documentKey && receipt.documentKey !== scope.documentKey) return false;
+    } else if (receipt.documentKey && scope.documentKey && receipt.documentKey !== scope.documentKey) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Returns ONLY the latest (current durable) save receipt for this App/document scope.
+   * Never scans past a newer save to accept a superseded historical revision (for example,
+   * save A -> save B -> edit back to unsaved A must stay held against current revision B).
+   */
+  findCurrentSaveReceipt(scope) {
     for (const receipt of [...this.verifiedSaveReceipts.values()].reverse()) {
-      if (receipt.targetId && item.targetId && receipt.targetId !== item.targetId) continue;
-      if (!item.targetId) {
-        // Disk profile drafts carry origin/installation rather than targetId: scope strictly
-        // to the same App origin or installation so App A's save can never clear App B's draft.
-        const originMatches = Boolean(receipt.origin && item.origin && receipt.origin === item.origin);
-        const installMatches = Boolean(receipt.installation && item.installation && receipt.installation === item.installation);
-        if (!originMatches && !installMatches) continue;
-      }
-      const exact = receipt.sha256 === item.sha256;
-      const semantic = Array.isArray(item.semanticDigests)
-        && Array.isArray(receipt.semanticDigests)
-        && item.semanticDigests.some((d) => receipt.semanticDigests.includes(d));
-      if (exact || semantic) return receipt;
+      if (this.receiptMatchesScope(receipt, scope)) return receipt;
     }
     return null;
+  }
+
+  isSaveReceiptCurrentForItem(receipt, item) {
+    if (!receipt || !item || item.captureError || !item.sha256) return false;
+    const current = this.findCurrentSaveReceipt(item);
+    if (!current || current.receiptId !== receipt.receiptId) return false;
+    if (!isBaseRevisionCompatibleWithSaved(item.baseRevision, current.revision)) return false;
+    const exact = current.sha256 === item.sha256;
+    const semantic = Array.isArray(item.semanticDigests)
+      && Array.isArray(current.semanticDigests)
+      && item.semanticDigests.some((d) => current.semanticDigests.includes(d));
+    return exact || semantic;
+  }
+
+  findMatchingSaveReceipt(item) {
+    if (!item || item.captureError || !item.sha256) return null;
+    const current = this.findCurrentSaveReceipt(item);
+    if (!current) return null;
+    return this.isSaveReceiptCurrentForItem(current, item) ? current : null;
   }
 
   listVerifiedSaveReceipts() {
@@ -996,6 +1110,7 @@ export class AppCutoverBarrier {
         storageKey: envelope.storageKey ?? null,
         sha256: envelope.sha256.toLowerCase(),
         semanticDigests: extractSemanticDigestsFromDraftPayload(parsedPayload),
+        documentKey: envelope.documentKey ?? extractDocumentKeyFromPayload(parsedPayload),
         bytes: payloadBytes.byteLength,
         copyPath,
         dirty: true,
@@ -1171,6 +1286,7 @@ export class AppCutoverBarrier {
       entityId: draft.entityId,
       baseRevision: draft.baseRevision,
       storageKey: draft.storageKey,
+      documentKey: draft.documentKey ?? null,
       sha256: draft.sha256,
       bytes: draft.payloadBytes.byteLength,
       payloadBase64: draft.payloadBytes.toString("base64"),
@@ -1186,6 +1302,7 @@ export class AppCutoverBarrier {
       entityId: draft.entityId,
       baseRevision: draft.baseRevision,
       storageKey: draft.storageKey,
+      documentKey: draft.documentKey ?? null,
       sha256: draft.sha256,
       semanticDigests: Array.isArray(draft.semanticDigests) ? draft.semanticDigests : [],
       bytes: draft.payloadBytes.byteLength,
@@ -1237,11 +1354,21 @@ export class AppCutoverBarrier {
     this.outgoingFences.delete(targetId);
     if (this.active) {
       const tracked = this.active.trackedTabs.get(targetId);
-      if (tracked && (tracked.documentId !== documentId || documentId !== null)) {
-        this.active.navigatedTargets.set(targetId, {
-          previousDocumentId: tracked.documentId ?? null,
-          currentDocumentId: documentId,
-        });
+      if (tracked) {
+        if (tracked.documentId !== documentId || documentId !== null) {
+          this.active.navigatedTargets.set(targetId, {
+            previousDocumentId: tracked.documentId ?? null,
+            currentDocumentId: documentId,
+          });
+        }
+      } else if (this.active.pendingCaptureDocuments?.has(targetId)) {
+        const previousDocumentId = this.active.pendingCaptureDocuments.get(targetId) ?? null;
+        if (previousDocumentId !== documentId || documentId !== null) {
+          this.active.navigatedTargets.set(targetId, {
+            previousDocumentId,
+            currentDocumentId: documentId,
+          });
+        }
       }
     }
   }
@@ -1295,6 +1422,7 @@ export class AppCutoverBarrier {
       recoveryDir,
       pinnedTargets: new Set(),
       trackedTabs: new Map(), // targetId -> TabRecord
+      pendingCaptureDocuments: new Map(), // targetId -> pre-capture documentId
       outgoingCopies: new Map(this.outgoingCopies),
       profileDrafts: new Map(), // id -> RecoveryItem
       missingTargets: new Set(),
@@ -1350,7 +1478,12 @@ export class AppCutoverBarrier {
       }
 
     for (const [sessionId, app] of (tabs?.apps ?? new Map()).entries()) {
+      // Snapshot the loader/document ID BEFORE fencing, capturing, or writing the recovery
+      // copy so a reload during any pending await is bound to the document that produced the
+      // draft and never silently reassigned to the unfenced replacement document.
+      const capturedDocumentId = app.document ?? null;
       state.pinnedTargets.add(app.targetId);
+      state.pendingCaptureDocuments.set(app.targetId, capturedDocumentId);
       try {
         await this.settleInflightMutations(app, timeoutMs);
         const draft = await this.captureLiveDraft(tabs, sessionId, app, { reason: "cutover", timeoutMs, ownerId: cutoverId });
@@ -1365,7 +1498,7 @@ export class AppCutoverBarrier {
             ...copy,
             id: itemId,
             sessionId,
-            documentId: app.document ?? null,
+            documentId: capturedDocumentId,
             background: Boolean(app.background),
             captureError: null,
           });
@@ -1375,7 +1508,7 @@ export class AppCutoverBarrier {
             kind: "live-tab",
             targetId: app.targetId,
             sessionId,
-            documentId: app.document ?? null,
+            documentId: capturedDocumentId,
             origin: app.origin,
             installation: app.installation,
             background: Boolean(app.background),
@@ -1392,7 +1525,7 @@ export class AppCutoverBarrier {
           kind: "live-tab",
           targetId: app.targetId,
           sessionId,
-          documentId: app.document ?? null,
+          documentId: capturedDocumentId,
           origin: app.origin,
           installation: app.installation,
           background: Boolean(app.background),
@@ -1401,6 +1534,14 @@ export class AppCutoverBarrier {
           sha256: null,
           copyPath: null,
           captureError: String(error?.message ?? error),
+        });
+      } finally {
+        state.pendingCaptureDocuments.delete(app.targetId);
+      }
+      if ((app.document ?? null) !== capturedDocumentId) {
+        state.navigatedTargets.set(app.targetId, {
+          previousDocumentId: capturedDocumentId,
+          currentDocumentId: app.document ?? null,
         });
       }
     }
@@ -1435,8 +1576,19 @@ export class AppCutoverBarrier {
       }
       const saved = this.persistedResolutions.get(this.resolutionKey(item.id, item.sha256));
       if (saved && saved.sha256 === item.sha256) {
-        state.resolutions.set(item.id, { ...saved, cutoverId });
-        return;
+        if (saved.kind === "saved") {
+          const current = this.findCurrentSaveReceipt(item);
+          const stillCurrent = current
+            ? current.receiptId === saved.saveReceiptId && this.isSaveReceiptCurrentForItem(current, item)
+            : isBaseRevisionCompatibleWithSaved(item.baseRevision, saved.savedRevision);
+          if (stillCurrent) {
+            state.resolutions.set(item.id, { ...saved, cutoverId });
+            return;
+          }
+        } else {
+          state.resolutions.set(item.id, { ...saved, cutoverId });
+          return;
+        }
       }
       const receipt = this.findMatchingSaveReceipt(item);
       if (receipt) {
@@ -1543,6 +1695,7 @@ export class AppCutoverBarrier {
               baseRevision: normalized.baseRevision,
               sha256: normalized.sha256,
               semanticDigests: normalized.semanticDigests ?? [],
+              documentKey: normalized.documentKey ?? null,
               captureError: null,
             };
             break;
@@ -1565,6 +1718,7 @@ export class AppCutoverBarrier {
                 baseRevision: draft.baseRevision,
                 sha256: draft.sha256,
                 semanticDigests: draft.semanticDigests ?? [],
+                documentKey: draft.documentKey ?? null,
                 captureError: null,
               };
             }
@@ -1678,17 +1832,12 @@ export class AppCutoverBarrier {
         );
       }
       const recorded = this.verifiedSaveReceipts.get(saveReceiptId.trim());
-      const exactDigestMatch = recorded?.sha256 === item.sha256;
-      const semanticDigestMatch = Array.isArray(item.semanticDigests)
-        && Array.isArray(recorded?.semanticDigests)
-        && item.semanticDigests.some((d) => recorded.semanticDigests.includes(d));
       if (!recorded
         || recorded.revision !== committedRevision
-        || (!exactDigestMatch && !semanticDigestMatch)
-        || (recorded.targetId && item.targetId && recorded.targetId !== item.targetId)) {
+        || !this.isSaveReceiptCurrentForItem(recorded, item)) {
         throw new BrowserControllerError(
           "app_cutover_save_unverified",
-          "Saved resolution does not match a controller-verified backend save receipt for this exact capture",
+          "Saved resolution does not match the current controller-verified backend save receipt for this exact capture",
         );
       }
     }

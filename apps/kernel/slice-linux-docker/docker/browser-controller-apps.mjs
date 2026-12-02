@@ -272,9 +272,12 @@ const BRIDGE_SOURCE = `(() => {
     }
     const localDrafts = {};
     try {
+      // Only inventory registered Chariox App draft keys so ordinary preferences
+      // (e.g. theme or sidebar state) never hold cutover or pollute workbook reconciliation.
+      const draftKeyRe = /^chariox\.(?:[a-z0-9-]+\.)*(?:form-)?draft(?:[.:].*)?$/i;
       for (let i = 0; i < (globalThis.localStorage?.length ?? 0); i++) {
         const k = globalThis.localStorage.key(i);
-        if (!k) continue;
+        if (!k || !draftKeyRe.test(k)) continue;
         const v = globalThis.localStorage.getItem(k);
         if (v && v !== "{}" && v !== "null") localDrafts[k] = v;
       }

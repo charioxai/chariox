@@ -35,9 +35,7 @@ export function installAppDrafts() {
   };
   const captureDelta = () => {
     const mounted = allEligibleFields();
-    if (mounted.length > MAX_FIELDS) {
-      return { overflow: true, reason: 'field_count_limit_exceeded', set: null, clear: null };
-    }
+    const fieldCountOverflow = mounted.length > MAX_FIELDS;
     const set = {}, clear = [];
     for (const field of mounted) {
       const id = identity(field);
@@ -54,10 +52,10 @@ export function installAppDrafts() {
         clear.push(id);
       }
     }
-    if (overflowedFields.size > 0) {
-      return { overflow: true, reason: [...overflowedFields.values()][0], set: null, clear: null };
-    }
-    return { overflow: false, reason: null, set, clear };
+    const overflowReason = fieldCountOverflow
+      ? 'field_count_limit_exceeded'
+      : (overflowedFields.size > 0 ? [...overflowedFields.values()][0] : null);
+    return { overflow: Boolean(overflowReason), reason: overflowReason, set, clear };
   };
   const applyDeltas = (base, deltas) => {
     // Preserve unreconciled stored fields whose DOM nodes are currently unmounted
@@ -134,7 +132,12 @@ export function installAppDrafts() {
         }
         // Skip deltas already committed by an earlier batched worker so an older delta
         // can never overwrite a newer committed edit on disk.
-        if (draft.delta.committed || pendingDeltas.length === 0) {
+        if (draft.queued?.committed) {
+          if (latest === draft) { latest = null; setUnsaved(false); }
+          return;
+        }
+        if (pendingDeltas.length === 0) {
+          if (latest === draft) { latest = null; setUnsaved(false); }
           return;
         }
         const batchCount = pendingDeltas.length;
@@ -148,16 +151,21 @@ export function installAppDrafts() {
         saved = detail.fields;
         for (const item of batch) item.committed = true;
         pendingDeltas.splice(0, batchCount);
-        if (latest === draft || pendingDeltas.length === 0) { latest = null; setUnsaved(false); }
+        if (latest === draft) { latest = null; setUnsaved(false); }
       } catch { setUnsaved(true); }
       finally { --queued; }
     });
   };
   const save = () => {
     const delta = captureDelta();
-    delta.committed = false;
-    if (!delta.overflow) pendingDeltas.push(delta);
-    latest = { delta };
+    // Queue valid per-field deltas independently of overflow on another field so
+    // an edit to a conditional field that later unmounts is never lost once overflow clears.
+    let queuedDelta = null;
+    if (Object.keys(delta.set).length > 0 || delta.clear.length > 0) {
+      queuedDelta = { overflow: false, reason: null, set: delta.set, clear: delta.clear, committed: false };
+      pendingDeltas.push(queuedDelta);
+    }
+    latest = { delta, queued: queuedDelta };
     enqueue(latest);
   };
   // Keep strict durability before normal publication. After a storage failure,

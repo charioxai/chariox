@@ -17,12 +17,14 @@ export function launchdManager(home, id, invoke = command) {
     if (args[0] === "daemon-reload") return ""
     if (args[1] !== definition.name && args[0] === "show") throw new Error("foreign launchd service")
     if (args[0] === "show") {
-      let loaded = false, fragment = ""
+      let loaded = false, running = false, fragment = ""
       try {
         const info = await invoke("launchctl", ["print", service], true)
         const match = /^\s*path = (.+)$/m.exec(info)
         if (!match || match[1] !== path) throw new Error("foreign launchd service")
         fragment = match[1]; loaded = true
+        const stateMatch = /^(?:\t|  )?state = (.+)$/m.exec(info)
+        running = stateMatch ? stateMatch[1].trim() === "running" : true
       } catch (error) { if (error.message === "foreign launchd service") throw error }
       // Verify the user's session domain even when this label does not exist.
       await invoke("launchctl", ["print", domain])
@@ -31,7 +33,7 @@ export function launchdManager(home, id, invoke = command) {
         const disabled = await invoke("launchctl", ["print-disabled", domain], true)
         const entries = [...disabled.matchAll(/^\s*"([^"]+)"\s*=>\s*(true|false)\s*$/gm)]
         const enabled = !entries.some(entry => entry[1] === label && entry[2] === "true")
-        state = `ActiveState=${loaded ? "active" : "inactive"}\nUnitFileState=${enabled ? "enabled" : "disabled"}\n`
+        state = `ActiveState=${running ? "active" : "inactive"}\nUnitFileState=${enabled ? "enabled" : "disabled"}\n`
       }
       return `LoadState=${loaded ? "loaded" : "not-found"}\nFragmentPath=${fragment}\nDropInPaths=\n${state}`
     }
@@ -39,8 +41,17 @@ export function launchdManager(home, id, invoke = command) {
     if (args[0] === "enable") {
       await invoke("launchctl", ["enable", service])
       if (args.includes("--now")) {
-        try { await invoke("launchctl", ["print", service]) }
-        catch { await invoke("launchctl", ["bootstrap", domain, path]) }
+        let info = null
+        try { info = await invoke("launchctl", ["print", service], true) }
+        catch {}
+        if (info === null) {
+          await invoke("launchctl", ["bootstrap", domain, path])
+        } else {
+          const stateMatch = /^(?:\t|  )?state = (.+)$/m.exec(String(info))
+          if (stateMatch && stateMatch[1].trim() !== "running") {
+            await invoke("launchctl", ["kickstart", service])
+          }
+        }
       }
     } else if (args[0] === "start") {
       await invoke("launchctl", ["bootstrap", domain, path])

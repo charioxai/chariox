@@ -1673,3 +1673,188 @@ test("same-target reload invalidates clean cutover capture, delayed export resol
   assert.equal(uBegin3.status, "holding", "new edit after Save must hold cutover again");
   assert.ok(uBegin3.blockers.some((b) => b.kind === "dirty_tab"));
 });
+
+test("cutover binds capture to pre-capture loaderId during pending recovery write, rejects stale A->B->unsaved A save receipts, and keeps ordinary App preferences out of dirty drafts", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-cutover-r9-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const recoveryDir = join(dir, "recovery");
+
+  // 1. Reload while persistRecoveryCopy is pending during Begin (even when old draft was already resolved):
+  //    Begin MUST bind the captured draft to the pre-capture documentId and Verify MUST block with tab_navigated!
+  const { browser: bNav, connection: cNav, pageState: psNav } = fakeCutoverBrowser();
+  const tabsNav = new AppTabs(bNav, { cutover: { recoveryDir } });
+  const navOpen = await tabsNav.open({ origin_label: "nav-write", installation_id: "nav-write", assets: [asset("index.html", "<p>v1</p>")] });
+  const navSession = [...tabsNav.apps.keys()][0];
+  await cNav.emit({ method: "Page.frameNavigated", sessionId: navSession, params: { frame: { loaderId: "doc-old-1" } } });
+  const oldDraftPayload = { cells: { A1: "already-resolved-old-draft" } };
+  psNav.set(navSession, {
+    fenced: false,
+    draft: { dirty: true, entityId: "sheet-1", baseRevision: "4", payload: oldDraftPayload },
+  });
+  // Pre-resolve the old draft via verified export so a naive post-write documentId read would mark Verify ready!
+  const preBegin = await tabsNav.beginCutover({ operationId: "op-pre" });
+  const preItem = preBegin.liveTabs[0];
+  const exportFile = join(dir, "resolved-old.json");
+  await writeFile(exportFile, JSON.stringify(oldDraftPayload));
+  await tabsNav.resolveCutoverItem({ itemId: preItem.id, kind: "exported", sha256: preItem.sha256, exportPath: exportFile });
+  await tabsNav.abortCutover({ operationId: "op-pre" });
+
+  // Intercept persistRecoveryCopy during the next Begin and simulate a same-target reload mid-write!
+  const origPersist = tabsNav.cutover.persistRecoveryCopy.bind(tabsNav.cutover);
+  let injectedReload = false;
+  tabsNav.cutover.persistRecoveryCopy = async (...args) => {
+    const result = await origPersist(...args);
+    if (!injectedReload) {
+      injectedReload = true;
+      await cNav.emit({ method: "Page.frameNavigated", sessionId: navSession, params: { frame: { loaderId: "doc-replacement-2" } } });
+    }
+    return result;
+  };
+  const duringNavBegin = await tabsNav.beginCutover({ operationId: "op-mid-write-reload" });
+  assert.equal(injectedReload, true);
+  assert.equal(duringNavBegin.status, "holding", "reload during Begin recovery write MUST hold even if old draft was already resolved");
+  assert.ok(
+    duringNavBegin.blockers.some((b) => b.kind === "tab_navigated" && b.previousDocumentId === "doc-old-1" && b.currentDocumentId === "doc-replacement-2"),
+    "blocker must bind capture to pre-capture loaderId doc-old-1 against replacement doc-replacement-2",
+  );
+  const duringNavVerify = tabsNav.verifyCutover({ operationId: "op-mid-write-reload" });
+  assert.equal(duringNavVerify.ready, false);
+  assert.ok(duringNavVerify.blockers.some((b) => b.kind === "tab_navigated"));
+
+  // 2. A -> save(rev 1) -> B -> save(rev 2) -> edit back to unsaved A (base: 2):
+  //    Automatic reconciliation AND manual resolveItem({ kind: "saved" }) MUST reject stale receipt A!
+  const { browser: bSeq, connection: cSeq, pageState: psSeq } = fakeCutoverBrowser();
+  const tabsSeq = new AppTabs(bSeq, { cutover: { recoveryDir } });
+  const seqOpen = await tabsSeq.open({ origin_label: "univer-seq", installation_id: "univer-seq", assets: [asset("index.html", "<p>u</p>")] });
+  const seqSession = [...tabsSeq.apps.keys()][0];
+  await cSeq.emit({ method: "Page.frameNavigated", sessionId: seqSession, params: { frame: { loaderId: "doc-seq-1" } } });
+  const wbA = { id: "workbook", name: "Workbook", sheetOrder: ["sheet1"], sheets: { sheet1: { id: "sheet1", name: "Sheet1", cellData: { 0: { 0: { v: "STATE_A" } } } } } };
+  const wbB = { id: "workbook", name: "Workbook", sheetOrder: ["sheet1"], sheets: { sheet1: { id: "sheet1", name: "Sheet1", cellData: { 0: { 0: { v: "STATE_B" } } } } } };
+  const saveWorkbook = async (callSuffix, wb, prevVersion, nextVersion) => {
+    const text = JSON.stringify({ format: "chariox-univer-workbook", version: 1, workbook: wb });
+    await cSeq.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: seqSession,
+      params: { name: "__charioxAppCall", payload: JSON.stringify({ id: `w-${callSuffix}`, method: "write_file", params: { name: "wb.univer.json", text, offset: 0, final: true, offer: false } }) },
+    });
+    await tabsSeq.takeCalls();
+    await tabsSeq.respond({ target_id: seqOpen.target_id, call_id: `w-${callSuffix}`, result: { written: text.length } });
+    await cSeq.emit({
+      method: "Runtime.bindingCalled",
+      sessionId: seqSession,
+      params: { name: "__charioxAppCall", payload: JSON.stringify({ id: `s-${callSuffix}`, method: "save_workbook", params: { name: "wb.univer.json", version: prevVersion } }) },
+    });
+    await tabsSeq.takeCalls();
+    return tabsSeq.respond({ target_id: seqOpen.target_id, call_id: `s-${callSuffix}`, result: { version: nextVersion } });
+  };
+  const receiptA = (await saveWorkbook("a", wbA, 0, 1)).cutoverSaveReceipt;
+  assert.ok(receiptA);
+  const receiptB = (await saveWorkbook("b", wbB, 1, 2)).cutoverSaveReceipt;
+  assert.ok(receiptB);
+
+  // User edits back to A without saving (current durable revision on backend is B at version 2!).
+  psSeq.set(seqSession, {
+    fenced: false,
+    draft: {
+      dirty: true,
+      entityId: "univer-seq",
+      payload: { localStorage: { "chariox.univer.draft": JSON.stringify({ base: 2, workbook: wbA }) }, formDrafts: {} },
+    },
+  });
+  const seqBegin = await tabsSeq.beginCutover({ operationId: "op-seq-1" });
+  assert.equal(seqBegin.status, "holding", "A -> B -> unsaved A MUST NOT reconcile against superseded receipt A");
+  assert.ok(seqBegin.blockers.some((b) => b.kind === "dirty_tab"));
+  const seqItem = seqBegin.liveTabs[0];
+  await assert.rejects(
+    tabsSeq.resolveCutoverItem({
+      itemId: seqItem.id,
+      kind: "saved",
+      sha256: seqItem.sha256,
+      saveReceiptId: receiptA.saveReceiptId,
+      savedRevision: receiptA.savedRevision,
+    }),
+    /does not match the current controller-verified backend save receipt/i,
+  );
+
+  // 3. Ordinary App preferences (theme, sidebar state) stay out of dirty-draft inventory on BOTH
+  //    cold disk profiles and live pages, and do not break single-key reconciliation for a saved workbook draft!
+  const prefOnlyProfile = join(dir, "pref-only-profile");
+  const prefOnlyLs = join(prefOnlyProfile, "Default", "Local Storage", "leveldb");
+  await mkdir(prefOnlyLs, { recursive: true });
+  await writeFile(join(prefOnlyLs, "000001.log"), buildLevelDbLog([
+    { key: Buffer.concat([Buffer.from("_https://app.univer-pref.invalid\0"), Buffer.from([1]), Buffer.from("theme")]), value: Buffer.concat([Buffer.from([1]), Buffer.from("dark")]) },
+    { key: Buffer.concat([Buffer.from("_https://app.univer-pref.invalid\0"), Buffer.from([1]), Buffer.from("chariox.ui.sidebar")]), value: Buffer.concat([Buffer.from([1]), Buffer.from("collapsed")]) },
+  ], 1));
+  assert.deepEqual(await readProfileDraftsFromDisk(prefOnlyProfile), [], "ordinary App preferences must never be inventoried as dirty drafts");
+
+  // Live page hook with ONLY ordinary preferences must also report dirty=false.
+  const bridgeSrc = cSeq.sent.find((m) => m.method === "Page.addScriptToEvaluateOnNewDocument").params.source;
+  const prefStorage = new Map([["theme", "dark"], ["sidebarWidth", "320"]]);
+  const prefCtx = vm.createContext({
+    document: {
+      readyState: "complete",
+      documentElement: { setAttribute() {}, removeAttribute() {} },
+      addEventListener() {},
+      querySelectorAll: () => [],
+      body: { append() {} },
+    },
+    location: { pathname: "/" },
+    localStorage: {
+      get length() { return prefStorage.size; },
+      key: (i) => [...prefStorage.keys()][i] ?? null,
+      getItem: (k) => prefStorage.get(k) ?? null,
+    },
+    indexedDB: makeFakeIndexedDb().indexedDB,
+    MutationObserver: class { observe() {} },
+    queueMicrotask,
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    crypto: globalThis.crypto,
+    __charioxAppCall() {},
+  });
+  vm.runInContext(bridgeSrc, prefCtx);
+  const livePrefOnly = await prefCtx.__charioxCutoverProtectOutgoing("cutover", 1000, "op-pref-live");
+  assert.equal(livePrefOnly.ok, true);
+  assert.equal(livePrefOnly.dirty, false, "live page with only ordinary preferences must not report dirty");
+
+  // Cold profile containing ordinary preferences ALONGSIDE a saved workbook draft:
+  // only the registered draft key is inventoried and reconciles cleanly against the current save receipt!
+  const prefWithDraftProfile = join(dir, "pref-with-draft-profile");
+  const prefWithDraftLs = join(prefWithDraftProfile, "Default", "Local Storage", "leveldb");
+  await mkdir(prefWithDraftLs, { recursive: true });
+  const savedDraftJson = JSON.stringify({ base: 1, workbook: wbB });
+  await writeFile(join(prefWithDraftLs, "000001.log"), buildLevelDbLog([
+    { key: Buffer.concat([Buffer.from("_https://app.univer-pref.invalid\0"), Buffer.from([1]), Buffer.from("theme")]), value: Buffer.concat([Buffer.from([1]), Buffer.from("dark")]) },
+    { key: Buffer.concat([Buffer.from("_https://app.univer-pref.invalid\0"), Buffer.from([1]), Buffer.from("chariox.univer.draft")]), value: Buffer.concat([Buffer.from([1]), Buffer.from(savedDraftJson)]) },
+  ], 1));
+  const diskWithPrefs = await readProfileDraftsFromDisk(prefWithDraftProfile);
+  assert.equal(diskWithPrefs.length, 1);
+  assert.equal(diskWithPrefs[0].storageKey, "chariox.univer.draft");
+  assert.doesNotMatch(diskWithPrefs[0].payloadBytes.toString("utf8"), /"theme"/);
+
+  const { browser: bPref, connection: cPref } = fakeCutoverBrowser();
+  const tabsPref = new AppTabs(bPref, { cutover: { profileDir: prefWithDraftProfile, recoveryDir } });
+  const prefOpen = await tabsPref.open({ origin_label: "univer-pref", installation_id: "univer-pref", assets: [asset("index.html", "<p>p</p>")] });
+  const prefSession = [...tabsPref.apps.keys()][0];
+  await cPref.emit({ method: "Page.frameNavigated", sessionId: prefSession, params: { frame: { loaderId: "doc-pref-1" } } });
+  const wbBText = JSON.stringify({ format: "chariox-univer-workbook", version: 1, workbook: wbB });
+  await cPref.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: prefSession,
+    params: { name: "__charioxAppCall", payload: JSON.stringify({ id: "pw-1", method: "write_file", params: { name: "wb.univer.json", text: wbBText, offset: 0, final: true, offer: false } }) },
+  });
+  await tabsPref.takeCalls();
+  await tabsPref.respond({ target_id: prefOpen.target_id, call_id: "pw-1", result: { written: wbBText.length } });
+  await cPref.emit({
+    method: "Runtime.bindingCalled",
+    sessionId: prefSession,
+    params: { name: "__charioxAppCall", payload: JSON.stringify({ id: "ps-1", method: "save_workbook", params: { name: "wb.univer.json", version: 1 } }) },
+  });
+  await tabsPref.takeCalls();
+  await tabsPref.respond({ target_id: prefOpen.target_id, call_id: "ps-1", result: { version: 2 } });
+
+  const prefBegin = await tabsPref.beginCutover({ operationId: "op-pref-reconcile" });
+  assert.equal(prefBegin.status, "ready", "preferences alongside a saved workbook draft must not break reconciliation");
+  assert.equal(prefBegin.blockers.length, 0);
+});

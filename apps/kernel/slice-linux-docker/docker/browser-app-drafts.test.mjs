@@ -422,3 +422,79 @@ test('oversized edit followed by conditional unmount keeps overflow visible for 
   assert.equal(captured.dirty, true);
   assert.equal(captured.fields['["todo","INPUT","notes"]'], 'short reconciled note');
 });
+
+test('valid edit to a second conditional field made while another field is oversized survives unmount once overflow clears', async () => {
+  const store = storage();
+  const form = { id: 'todo', getAttribute: () => null };
+  const makeField = (id) => ({
+    form,
+    tagName: 'INPUT',
+    type: 'text',
+    id,
+    name: id,
+    value: '',
+    defaultValue: '',
+    disabled: false,
+    readOnly: false,
+    closest: () => null,
+    getAttribute: () => null,
+  });
+  const notes = makeField('notes');
+  const conditional = makeField('conditional');
+  let mounted = [notes, conditional];
+  const listeners = new Map();
+  const body = { append() {} };
+  const context = {
+    location: { pathname: '/' },
+    document: {
+      readyState: 'complete',
+      body,
+      querySelectorAll: () => mounted,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      createElement() { return { setAttribute() {}, style: {}, remove() {} }; },
+    },
+    MutationObserver: class { observe() {} },
+    indexedDB: store.indexedDB,
+    queueMicrotask,
+  };
+  vm.runInNewContext(`(${installAppDrafts.toString()})()`, context);
+  await turn();
+
+  // 1. Oversize `notes` (> 16,384 chars).
+  notes.value = 'z'.repeat(17000);
+  listeners.get('input')({ target: notes });
+  await turn();
+
+  // 2. While `notes` is still oversized, make a valid edit to `conditional`, then unmount `conditional`.
+  conditional.value = 'valid-edit-during-overflow';
+  listeners.get('input')({ target: conditional });
+  await turn();
+  mounted = [notes]; // unmount conditional field!
+
+  // While `notes` is still oversized, strict capture still refuses without losing queued `conditional`.
+  await assert.rejects(
+    context.__charioxAppDraftCaptureStrict(),
+    (err) => err?.code === 'form_draft_overflow',
+  );
+
+  // 3. User shortens `notes` back within limits: strict capture succeeds with BOTH fields persisted!
+  notes.value = 'short-notes-after-fix';
+  listeners.get('input')({ target: notes });
+  const strictPromise = context.__charioxAppDraftCaptureStrict();
+  for (let i = 0; i < 8; i++) {
+    await turn();
+    while (store.commits.length) store.commits.shift()();
+  }
+  const captured = await strictPromise;
+  assert.equal(captured.dirty, true);
+  assert.equal(captured.fields['["todo","INPUT","notes"]'], 'short-notes-after-fix');
+  assert.equal(
+    captured.fields['["todo","INPUT","conditional"]'],
+    'valid-edit-during-overflow',
+    'valid edit to conditional field made while another field was oversized must survive unmount once overflow clears',
+  );
+  assert.equal(
+    store.values.get('chariox.form-draft.v1:/')['["todo","INPUT","conditional"]'],
+    'valid-edit-during-overflow',
+  );
+});
