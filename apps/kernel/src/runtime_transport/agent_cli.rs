@@ -38,9 +38,10 @@ pub(super) enum Holder {
     Job(String),
 }
 
-/// A holder whose run or job is still running.
+/// A holder whose run or job is still running. The run is boxed: it is many times the
+/// size of a job's launch intent.
 pub(super) enum Live {
-    Run(RuntimeProviderRun),
+    Run(Box<RuntimeProviderRun>),
     Job { job: LaunchIntent, agent: String },
 }
 
@@ -73,7 +74,9 @@ fn signed(credential: &str) -> Option<(&str, Vec<u8>)> {
 impl Holder {
     pub(super) fn live(&self, router: &CommandRouter) -> Option<Live> {
         match self {
-            Self::Run(run_id) => router.active_agent_cli_run(run_id).map(Live::Run),
+            Self::Run(run_id) => router
+                .active_agent_cli_run(run_id)
+                .map(|run| Live::Run(Box::new(run))),
             Self::Job(exec_id) => {
                 let state = router.runtime_state();
                 let job = state.running_job(exec_id)?;
@@ -129,7 +132,7 @@ impl Live {
 
     pub(super) fn run(&self) -> Option<&RuntimeProviderRun> {
         match self {
-            Self::Run(run) => Some(run),
+            Self::Run(run) => Some(run.as_ref()),
             Self::Job { .. } => None,
         }
     }

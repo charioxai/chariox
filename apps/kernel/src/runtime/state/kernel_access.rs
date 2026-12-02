@@ -1345,16 +1345,19 @@ pub(crate) fn grant_inboxes_to_keep(
         .collect())
 }
 
+/// A paused teardown: the grant id, the signal that it was reached, and the release.
+#[cfg(test)]
+type GrantTeardownPause = (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 /// Test hook: a revocation that took the named grant away waits here, before it writes the
 /// grant's end, until the test lets it go.
 #[cfg(test)]
-static GRANT_TEARDOWN_PAUSE: std::sync::Mutex<
-    Option<(
-        String,
-        std::sync::mpsc::Sender<()>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
-> = std::sync::Mutex::new(None);
+static GRANT_TEARDOWN_PAUSE: std::sync::Mutex<Option<GrantTeardownPause>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(test)]
 fn pause_grant_teardown(revoked: &[Grant]) {
