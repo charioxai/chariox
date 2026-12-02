@@ -1604,6 +1604,11 @@ impl DurableKernelStateStore {
         self.writer.health.received.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_writer_fatal_for_test(&self, fatal: bool) {
+        self.writer.health.fatal.store(fatal, Ordering::Release);
+    }
+
     fn lock_connection(
         &self,
         operation: &'static str,

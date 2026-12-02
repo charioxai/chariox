@@ -8,6 +8,17 @@ use crate::agent_move::{
 
 const AGENT_TURN_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
+fn move_claim_conflict_error(kind: crate::agent_move::MoveClaimKind) -> DaemonError {
+    match kind {
+        crate::agent_move::MoveClaimKind::Deferred => move_error(
+            "This agent already has a Move waiting for its turn to end. Cancel it before requesting another",
+        ),
+        crate::agent_move::MoveClaimKind::Immediate => move_error(
+            "This agent already has a Move in progress. Wait for it to settle before requesting another",
+        ),
+    }
+}
+
 impl KernelRuntimeState {
     pub(super) async fn recover_agent_moves_after_restart(&self) -> usize {
         self.clear_stale_agent_move_statuses().await;
@@ -111,22 +122,43 @@ impl KernelRuntimeState {
         agent_id: &str,
         target_ref: Option<String>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        self.authorize_current_external_command()?;
+        let status_generation = self.owned.agent_moves.allocate_status_generation();
         let wait = self
             .owned
             .agent_moves
             .waiting
-            .begin(crate::agent_move::wait_key(session_id, agent_id))
-            .ok_or_else(|| move_error("This agent already has a Move waiting for its turn to end. Cancel it before requesting another"))?;
-        let waiting = self
-            .publish_agent_move_status(
-                agent_id,
-                Some(AgentMoveStatus::new(
-                    target_ref.clone(),
-                    AgentMoveStage::WaitingForTurn,
-                )),
+            .begin(
+                crate::agent_move::wait_key(session_id, agent_id),
+                status_generation,
             )
-            .await?;
-        let state = self.clone();
+            .map_err(move_claim_conflict_error)?;
+        let waiting = match self
+            .publish_agent_move_status_authorized_for_wait(
+                agent_id,
+                AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::WaitingForTurn),
+                &wait,
+            )
+            .await
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                drop(wait);
+                if !self
+                    .owned
+                    .agent_moves
+                    .dispatch_fenced(session_id, agent_id)
+                {
+                    let _ = self
+                        .as_kernel()
+                        .spawn_agent_move_queue_promotion(session_id, agent_id);
+                }
+                return Err(error);
+            }
+        };
+        // Once the Move wait has been accepted and published, the home kernel owns its deferred
+        // execution so it settles after the requesting controller's provider turn ends.
+        let state = self.as_kernel();
         let (session_id, agent_id) = (session_id.to_string(), agent_id.to_string());
         tokio::spawn(async move {
             state
@@ -170,6 +202,15 @@ impl KernelRuntimeState {
                 serde_json::json!({"agent_id": agent_id, "error": error.to_string()}),
             );
         }
+        // Any exit path from the deferred task has dropped its `MoveWait`; resume queued work if
+        // the agent is no longer fenced.
+        if !self
+            .owned
+            .agent_moves
+            .dispatch_fenced(session_id, agent_id)
+        {
+            let _ = self.spawn_agent_move_queue_promotion(session_id, agent_id);
+        }
     }
 
     /// A deferred Move passes its `wait`: no request waits for the result, so a failure is published as
@@ -183,14 +224,64 @@ impl KernelRuntimeState {
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         let agent_id = agent.id().to_string();
         let deferred = wait.is_some();
-        self.publish_agent_move_status(
-            &agent_id,
-            Some(AgentMoveStatus::new(
-                target_ref.clone(),
-                AgentMoveStage::Moving,
-            )),
-        )
-        .await?;
+        let wait_key = crate::agent_move::wait_key(session_id, &agent_id);
+        if !deferred {
+            if let Some(existing) = self.owned.agent_moves.waiting.active_claim_kind(&wait_key) {
+                return Err(move_claim_conflict_error(existing));
+            }
+        }
+        // Serialize Move admission, `Moving` publication, transaction execution, and settlement
+        // under the per-agent home operation lock, and acquire the shared atomic claim with
+        // deferred wait registration before publishing `Moving`.
+        let _operation = self
+            .owned
+            .agent_moves
+            .operation(format!("home:{session_id}:{agent_id}"))
+            .await;
+        let _immediate_claim = if deferred {
+            None
+        } else {
+            Some(
+                self.owned
+                    .agent_moves
+                    .waiting
+                    .begin_immediate(wait_key)
+                    .map_err(move_claim_conflict_error)?,
+            )
+        };
+        let (wait, move_generation) = if let Some(wait) = wait {
+            match self
+                .publish_agent_move_status_for_wait_transition(
+                    &agent_id,
+                    AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
+                    &wait,
+                )
+                .await?
+            {
+                Some((_, generation)) => (Some(wait), generation),
+                None => {
+                    // The wait was cancelled or superseded before `Moving` took effect; drop the
+                    // wait and promote queued work if the agent is now unfenced.
+                    drop(wait);
+                    if !self
+                        .owned
+                        .agent_moves
+                        .dispatch_fenced(session_id, &agent_id)
+                    {
+                        let _ = self.spawn_agent_move_queue_promotion(session_id, &agent_id);
+                    }
+                    return self.owned.agent_store.get_agent(&agent_id);
+                }
+            }
+        } else {
+            let (_, generation) = self
+                .publish_agent_move_status_with_generation(
+                    &agent_id,
+                    AgentMoveStatus::new(target_ref.clone(), AgentMoveStage::Moving),
+                )
+                .await?;
+            (None, generation)
+        };
         // Publishing waited for the app; a revoked caller must not continue into the peers.
         let result = match self.authorize_current_external_command() {
             Ok(()) => {
@@ -213,7 +304,9 @@ impl KernelRuntimeState {
             )),
             _ => None,
         };
-        let published = self.publish_agent_move_status(&agent_id, settled).await;
+        let published = self
+            .settle_agent_move_status(&agent_id, settled, Some(move_generation))
+            .await;
         // Preflight can also queue work under its temporary transition claim.
         if !self
             .owned
@@ -235,11 +328,6 @@ impl KernelRuntimeState {
         target_ref: Option<String>,
         wait: Option<MoveWait>,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let _operation = self
-            .owned
-            .agent_moves
-            .operation(format!("home:{session_id}:{}", agent.id()))
-            .await;
         let agent = self.owned.agent_store.get_agent(agent.id())?;
         if let Some(previous) = self.owned.agent_moves.for_agent(session_id, agent.id()) {
             if matches!(previous.phase, HomeMovePhase::Complete { .. })
@@ -719,5 +807,15 @@ impl KernelRuntimeState {
                 HomeMovePhase::RolledBack { reason } => return Err(move_error(reason)),
             };
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_agent_move_claim_kind_for_test(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::agent_move::MoveClaimKind> {
+        let key = crate::agent_move::wait_key(session_id, agent_id);
+        self.owned.agent_moves.waiting.active_claim_kind(&key)
     }
 }

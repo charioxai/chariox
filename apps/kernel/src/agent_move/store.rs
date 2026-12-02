@@ -21,6 +21,8 @@ pub(crate) struct AgentMoveStore {
     root: PathBuf,
     records: Arc<Mutex<MoveRecords>>,
     operations: Arc<Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    status_generations: Arc<Mutex<BTreeMap<String, u64>>>,
+    next_status_generation: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) waiting: super::waiting::WaitingMoves,
 }
 
@@ -33,6 +35,8 @@ impl AgentMoveStore {
             root,
             records: Default::default(),
             operations: Default::default(),
+            status_generations: Default::default(),
+            next_status_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             waiting: Default::default(),
         };
         let mut records = store.lock();
@@ -592,6 +596,40 @@ impl AgentMoveStore {
             self.save_target(target)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn allocate_status_generation(&self) -> u64 {
+        self.next_status_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_status_generation(&self, agent_id: &str, generation: u64) {
+        self.status_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id.to_owned(), generation);
+    }
+
+    pub(crate) fn current_status_generation(&self, agent_id: &str) -> Option<u64> {
+        self.status_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(agent_id)
+            .copied()
+    }
+
+    pub(crate) fn status_generation_matches(&self, agent_id: &str, expected: u64) -> bool {
+        self.current_status_generation(agent_id) == Some(expected)
+    }
+
+    pub(crate) fn clear_status_generation_if_matches(&self, agent_id: &str, expected: Option<u64>) {
+        let mut generations = self
+            .status_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if expected.is_none_or(|gen| generations.get(agent_id).copied() == Some(gen)) {
+            generations.remove(agent_id);
+        }
     }
 }
 

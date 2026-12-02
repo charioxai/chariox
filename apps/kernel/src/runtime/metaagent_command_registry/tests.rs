@@ -495,3 +495,47 @@ fn agent_parent_help_describes_the_tree_change_and_continued_peer_control() {
         assert!(!text.contains(promise), "{text}");
     }
 }
+
+#[test]
+fn row275_agent_move_is_discoverable_routed_and_admitted() {
+    for query in [
+        "move-agent-to-kernel",
+        "move_agent_to_remote",
+        "move existing agent history rented machine",
+        "return agent local",
+    ] {
+        let matches = search_commands(MetaCommandSearchArgs {
+            query: Some(query.to_string()),
+            tag: None,
+            scope: None,
+            mutates: None,
+            policy: None,
+            limit: Some(5),
+        });
+        assert!(
+            matches
+                .iter()
+                .any(|item| item.get("name").and_then(serde_json::Value::as_str) == Some("agent move")),
+            "query `{query}` should discover `agent move`: {matches:?}"
+        );
+    }
+    let docs = command_docs(MetaCommandDocsArgs {
+        command: "agent move".to_string(),
+    })
+    .expect("agent move docs should exist");
+    assert_eq!(docs.get("routed").and_then(serde_json::Value::as_bool), Some(true));
+
+    for cmd in [
+        "agent move worker-1 --kernel boat-1",
+        "agent move worker-1 --machine boat-1",
+        "agent move worker-1 --local",
+        "agent move worker-1 --local --abort-pending",
+    ] {
+        let tokens = tokenize_command(cmd).unwrap();
+        assert!(matches!(
+            execution_policy(&tokens),
+            MetaCommandExecutionPolicy::Routed
+        ));
+        assert!(crate::runtime::room_tool_admission::command(&tokens).is_ok());
+    }
+}
