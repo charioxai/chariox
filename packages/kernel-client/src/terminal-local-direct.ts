@@ -34,7 +34,6 @@ type Lease = {
   sequence: number
   key: string
   consecutiveSlowChecks: number
-  turnExpiresAtMs: number | null
 }
 type LeaseDiagnostic = { cause: "lease_response_refused" | "lease_transport_failed";
   retrying?: boolean; sequenceMatches?: boolean; expired?: boolean }
@@ -50,14 +49,12 @@ const speedDemotionCooldownMs = 15_000
 const turnRotationLeadMs = 60_000
 const turnDemoteLeadMs = 15_000
 
-function earliestTurnExpiryMs(servers: readonly RelayIceServer[]): number | null {
-  let earliest: number | null = null
-  for (const server of servers) {
-    if (!server.username || typeof server.expires_at_ms !== "number" || !Number.isFinite(server.expires_at_ms)) continue
-    if (!server.urls.some(u => u.startsWith("turn:") || u.startsWith("turns:"))) continue
-    earliest = earliest === null ? server.expires_at_ms : Math.min(earliest, server.expires_at_ms)
+function retireLocalSocket(socket: WebSocket): void {
+  if (socket instanceof TerminalRtcSocket) {
+    socket.close(1000, "carrier retired")
+  } else {
+    socket.terminate()
   }
-  return earliest
 }
 
 export class TerminalLocalDirect {
@@ -137,11 +134,11 @@ export class TerminalLocalDirect {
       this.stagingInFlight.delete(lane)
       if (!socket) return
       if (this.closed || socket.readyState !== WebSocket.OPEN) {
-        socket.terminate()
+        retireLocalSocket(socket)
         return
       }
       const existing = this.staged.get(lane)
-      if (existing) existing.socket.terminate()
+      if (existing) retireLocalSocket(existing.socket)
       this.staged.set(lane, { socket, key: expectedKey })
       socket.once("close", () => {
         if (this.staged.get(lane)?.socket === socket) this.staged.delete(lane)
@@ -174,7 +171,7 @@ export class TerminalLocalDirect {
       validatePairedOrigin(grant.paired_origin)
       const socket = await this.proveWs(grant, expectedKey)
       if (this.closed || this.epoch !== epoch || !this.input.eligible()) { socket.terminate(); return null }
-      this.registerLease(lane, socket, null, grant, expectedKey, null)
+      this.registerLease(lane, socket, null, grant, expectedKey)
       return socket
     } catch { if (!this.closed) this.cooldown(); return null }
   }
@@ -184,7 +181,6 @@ export class TerminalLocalDirect {
     let offer: TerminalRtcOffer | null = null
     try {
       const stunUrls = relayStunUrls(this.input.relayUrl)
-      const turnExpiresAtMs = earliestTurnExpiryMs(this.latestIceServers)
       offer = await createTerminalRtcOffer(stunUrls, 4_000, this.latestIceServers, this.input.relayUrl)
       if (!offer) return null
       this.pendingOffers.add(offer)
@@ -202,7 +198,7 @@ export class TerminalLocalDirect {
       offer = null
       const socket = await this.proveOnSocket(rtcSocket as unknown as WebSocket, grant, expectedKey)
       if (this.closed || this.epoch !== epoch || !this.input.remoteEligible?.()) {
-        socket.terminate()
+        retireLocalSocket(socket)
         return null
       }
       // Brief settle window so ICE can finish promoting srflx over relayed when both exist.
@@ -212,11 +208,11 @@ export class TerminalLocalDirect {
       const relayProbe = await this.measureRelayRtt(expectedKey)
       const relayRttMs = relayProbe ?? this.lastRelayRttMs
       if (directRttMs !== null && relayRttMs !== null && directRttMs > relayRttMs * promoteRatio + promoteToleranceMs) {
-        socket.terminate()
+        retireLocalSocket(socket)
         this.cooldown(speedDemotionCooldownMs)
         return null
       }
-      this.registerLease(lane, socket, rtcSocket, grant, expectedKey, turnExpiresAtMs)
+      this.registerLease(lane, socket, rtcSocket, grant, expectedKey)
       return socket
     } catch {
       if (offer) {
@@ -234,9 +230,8 @@ export class TerminalLocalDirect {
     rtcSocket: TerminalRtcSocket | null,
     grant: AnyGrant,
     expectedKey: string,
-    turnExpiresAtMs: number | null,
   ): void {
-    const lease: Lease = { lane, socket, rtcSocket, grant, sequence: 1, key: expectedKey, consecutiveSlowChecks: 0, turnExpiresAtMs }
+    const lease: Lease = { lane, socket, rtcSocket, grant, sequence: 1, key: expectedKey, consecutiveSlowChecks: 0 }
     this.leases.add(lease)
     this.sockets.add(socket)
     socket.once("close", () => {
@@ -253,10 +248,10 @@ export class TerminalLocalDirect {
     this.timer = null; this.retry = null
     for (const offer of this.pendingOffers) offer.cancel()
     this.pendingOffers.clear()
-    for (const entry of this.staged.values()) entry.socket.terminate()
+    for (const entry of this.staged.values()) retireLocalSocket(entry.socket)
     this.staged.clear()
-    for (const socket of this.pending) socket.terminate()
-    for (const lease of this.leases) lease.socket.terminate()
+    for (const socket of this.pending) retireLocalSocket(socket)
+    for (const lease of this.leases) retireLocalSocket(lease.socket)
     this.pending.clear(); this.leases.clear()
   }
 
@@ -308,16 +303,16 @@ export class TerminalLocalDirect {
           lease.socket.terminate()
           continue
         }
-        // Proactive make-before-break rotation for TURN-backed WebRTC leases
-        // before their detached TURN credential expires (using the fresh
-        // `ice_servers` just captured from `client_connected` above).
-        if (lease.rtcSocket && lease.turnExpiresAtMs !== null && lease.socket.readyState === WebSocket.OPEN) {
-          const remainingMs = lease.turnExpiresAtMs - Date.now()
+        // Proactive make-before-break rotation ONLY when the carrier's selected
+        // ICE path actually uses a TURN allocation (never for host/srflx RTC).
+        const activeTurnExpiresAtMs = lease.rtcSocket?.activeTurnExpiresAtMs() ?? null
+        if (lease.rtcSocket && activeTurnExpiresAtMs !== null && lease.socket.readyState === WebSocket.OPEN) {
+          const remainingMs = activeTurnExpiresAtMs - Date.now()
           if (remainingMs <= turnDemoteLeadMs) {
             if (this.input.onVoluntaryDemote) {
               this.input.onVoluntaryDemote(lease.socket)
             } else {
-              lease.socket.terminate()
+              retireLocalSocket(lease.socket)
             }
             continue
           }

@@ -85,9 +85,25 @@ export class TerminalRtcSocket extends EventEmitter {
   private readonly pingWaiters = new Map<number, (rttMs: number | null) => void>()
   private readonly bufferedMessages: Buffer[] = []
   private flushScheduled = false
+  private usesTurn: boolean
+  private turnExpiresAtMs: number | null
+  private shutdownKillTimer: NodeJS.Timeout | null = null
 
-  constructor(private readonly child: ChildProcess) {
+  constructor(
+    private readonly child: ChildProcess,
+    initialPath: { usesTurn?: boolean; turnExpiresAtMs?: number | null } = {},
+  ) {
     super()
+    this.usesTurn = initialPath.usesTurn === true
+    this.turnExpiresAtMs = typeof initialPath.turnExpiresAtMs === "number" && Number.isFinite(initialPath.turnExpiresAtMs)
+      ? initialPath.turnExpiresAtMs
+      : null
+    this.child.once("exit", () => {
+      if (this.shutdownKillTimer) {
+        clearTimeout(this.shutdownKillTimer)
+        this.shutdownKillTimer = null
+      }
+    })
     this.on("newListener", (eventName: string | symbol) => {
       if (eventName === "message" && this.bufferedMessages.length > 0 && !this.flushScheduled) {
         this.flushScheduled = true
@@ -101,8 +117,20 @@ export class TerminalRtcSocket extends EventEmitter {
     })
   }
 
+  /** Returns the active TURN allocation's credential expiry ONLY when the selected ICE path actually uses TURN. */
+  activeTurnExpiresAtMs(): number | null {
+    return this.usesTurn ? this.turnExpiresAtMs : null
+  }
+
   /** Internal: delivers events from the `--rtc-dial` stdout reader. */
   handleBridgeEvent(event: Record<string, unknown>): void {
+    if (event.event === "path") {
+      this.usesTurn = event.uses_turn === true
+      this.turnExpiresAtMs = typeof event.turn_expires_at_ms === "number" && Number.isFinite(event.turn_expires_at_ms)
+        ? event.turn_expires_at_ms
+        : null
+      return
+    }
     if (event.event === "message" && typeof event.text === "string") {
       if (this.readyState === WebSocket.OPEN) {
         const buf = Buffer.from(event.text, "utf8")
@@ -189,15 +217,31 @@ export class TerminalRtcSocket extends EventEmitter {
     })
   }
 
-  close(code = 1000, reason = ""): void {
+  close(code = 1000, reason = "", graceMs = 500): void {
     if (this.readyState === WebSocket.CLOSED) return
+    this.readyState = WebSocket.CLOSED
+    for (const waiter of this.pingWaiters.values()) waiter(null)
+    this.pingWaiters.clear()
+    let sentClose = false
     try {
       if (this.child.stdin && !this.child.stdin.destroyed) {
         this.child.stdin.write(`${JSON.stringify({ cmd: "close" })}\n`)
         this.child.stdin.end()
+        sentClose = true
       }
     } catch { /* ignore */ }
-    this.finish(code, reason)
+    if (sentClose && this.child.exitCode === null && !this.child.killed) {
+      this.shutdownKillTimer = setTimeout(() => {
+        this.shutdownKillTimer = null
+        try { this.child.stdin?.destroy() } catch { /* ignore */ }
+        try { if (this.child.exitCode === null && !this.child.killed) this.child.kill("SIGTERM") } catch { /* ignore */ }
+      }, graceMs)
+      this.shutdownKillTimer.unref()
+    } else {
+      try { this.child.stdin?.destroy() } catch { /* ignore */ }
+      try { if (this.child.exitCode === null && !this.child.killed) this.child.kill("SIGTERM") } catch { /* ignore */ }
+    }
+    this.emit("close", code, Buffer.from(reason, "utf8"))
   }
 
   terminate(): void {
@@ -205,12 +249,16 @@ export class TerminalRtcSocket extends EventEmitter {
   }
 
   finish(code: number, reason: string): void {
+    if (this.shutdownKillTimer) {
+      clearTimeout(this.shutdownKillTimer)
+      this.shutdownKillTimer = null
+    }
     if (this.readyState === WebSocket.CLOSED) return
     this.readyState = WebSocket.CLOSED
     for (const waiter of this.pingWaiters.values()) waiter(null)
     this.pingWaiters.clear()
     try { this.child.stdin?.destroy() } catch { /* ignore */ }
-    try { if (!this.child.killed) this.child.kill("SIGTERM") } catch { /* ignore */ }
+    try { if (this.child.exitCode === null && !this.child.killed) this.child.kill("SIGTERM") } catch { /* ignore */ }
     this.emit("close", code, Buffer.from(reason, "utf8"))
   }
 }
@@ -237,7 +285,25 @@ export async function createTerminalRtcOffer(
 
   const killChild = () => {
     try { child.stdin?.destroy() } catch { /* ignore */ }
-    try { if (!child.killed) child.kill("SIGTERM") } catch { /* ignore */ }
+    try { if (child.exitCode === null && !child.killed) child.kill("SIGTERM") } catch { /* ignore */ }
+  }
+
+  const closeChildGracefully = () => {
+    let sentClose = false
+    try {
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(`${JSON.stringify({ cmd: "close" })}\n`)
+        child.stdin.end()
+        sentClose = true
+      }
+    } catch { /* ignore */ }
+    if (!sentClose || child.exitCode !== null || child.killed) {
+      killChild()
+      return
+    }
+    const timer = setTimeout(killChild, 300)
+    timer.unref()
+    child.once("exit", () => clearTimeout(timer))
   }
 
   lines.on("line", (raw) => {
@@ -258,7 +324,10 @@ export async function createTerminalRtcOffer(
       return
     }
     if (event.event === "open") {
-      activeSocket = new TerminalRtcSocket(child)
+      activeSocket = new TerminalRtcSocket(child, {
+        usesTurn: event.uses_turn === true,
+        turnExpiresAtMs: typeof event.turn_expires_at_ms === "number" ? event.turn_expires_at_ms : null,
+      })
       openResolve?.(activeSocket)
       openResolve = null
       openReject = null
@@ -340,6 +409,6 @@ export async function createTerminalRtcOffer(
         rejectOpen(err instanceof Error ? err : new Error(String(err)))
       }
     }),
-    cancel: killChild,
+    cancel: closeChildGracefully,
   }
 }

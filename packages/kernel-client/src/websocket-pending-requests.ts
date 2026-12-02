@@ -8,6 +8,7 @@ export type PendingKernelRequest = {
   timeout: NodeJS.Timeout | null
   relayDecryptResponse: ((payload: EncryptedRelayPayload) => string) | null
   lane: KernelSocketLane
+  socket?: object | undefined
   stallTimeoutMs: number
   deadlineMs: number
 }
@@ -28,6 +29,7 @@ export class KernelPendingRequestRegistry {
     lane: KernelSocketLane,
     timeoutMs = this.timeoutMs,
     maximumWaitMs = timeoutMs,
+    socket?: object,
   ): RegisteredKernelRequest<TResponse> {
     const promise = new Promise<TResponse>((resolve, reject) => {
       // Zero disables the response timer for kernel-owned authorization waits.
@@ -37,6 +39,7 @@ export class KernelPendingRequestRegistry {
         timeout: null,
         relayDecryptResponse: null,
         lane,
+        socket,
         stallTimeoutMs: timeoutMs,
         deadlineMs: Date.now() + Math.max(timeoutMs, maximumWaitMs),
       }
@@ -99,9 +102,28 @@ export class KernelPendingRequestRegistry {
     return false
   }
 
-  rejectMatching(message: string, lane?: KernelSocketLane): void {
+  hasPendingForSocket(socket: object): boolean {
+    for (const pending of this.pending.values()) {
+      if (pending.socket === socket) return true
+    }
+    return false
+  }
+
+  rejectForSocket(socket: object, message: string): void {
     const pendingEntries = Array.from(this.pending.entries())
-      .filter(([, pending]) => !lane || pending.lane === lane)
+      .filter(([, pending]) => pending.socket === socket)
+    for (const [requestId] of pendingEntries) {
+      this.pending.delete(requestId)
+    }
+    for (const [, pending] of pendingEntries) {
+      if (pending.timeout) clearTimeout(pending.timeout)
+      pending.reject(new LocalIpcError("kernel websocket", message, "connection_closed", true))
+    }
+  }
+
+  rejectMatching(message: string, lane?: KernelSocketLane, socket?: object): void {
+    const pendingEntries = Array.from(this.pending.entries())
+      .filter(([, pending]) => (!lane || pending.lane === lane) && (!socket || pending.socket === socket))
     for (const [requestId] of pendingEntries) {
       this.pending.delete(requestId)
     }

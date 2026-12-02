@@ -1,6 +1,7 @@
 import { KernelCatalogReads, captureKernelCatalogRead } from './kernel-catalog-reads.js'
 import { RelayFrameReceiver, relayTransportUrl, relayResponseInProgress } from "./relay-frame-transport.js"
 import { TerminalLocalDirect } from "./terminal-local-direct.js"
+import { TerminalRtcSocket } from "./terminal-rtc-socket.js"
 import { RelayAuthRenewal, type RelayGrantProvider } from "./relay-auth-renewal.js"
 import { RelaySubscriptionDiagnostics, type RelaySubscriptionDiagnostic } from "./relay-subscription-diagnostics.js"
 export type { RelaySubscriptionDiagnostic } from "./relay-subscription-diagnostics.js"
@@ -110,6 +111,7 @@ const MAX_KERNEL_LOCAL_AUTH_TOKEN_BYTES = 8 * 1024
 export type { KernelEvent } from "./kernel-events.js"
 export { LocalIpcError } from "./local-ipc-error.js"
 export { RelayClientIdentity } from "./relay-crypto.js"
+export { TerminalRtcSocket } from "./terminal-rtc-socket.js"
 
 type BoundKernelLocalAuthCredential = {
   endpoint: string
@@ -338,6 +340,7 @@ export class LocalIpcClient {
   private controlWebsocketConnectPromise: Promise<WebSocket> | null = null
   private eventWebsocketConnectPromise: Promise<WebSocket> | null = null
   private readonly pendingRequests = new KernelPendingRequestRegistry(IPC_TIMEOUT_MS)
+  private readonly drainingControlSockets = new Set<WebSocket>()
   private readonly requestLifetime = new KernelRequestLifetime()
   private readonly requestKinds = new Map<string, number>()
   private readonly requestTimeline: Array<[string, number]> = []
@@ -476,12 +479,37 @@ export class LocalIpcClient {
 
   protected localDirectEligible(_target: RelayTarget): boolean { return false }
 
+  private retireSocketGracefully(socket: WebSocket): void {
+    if (socket instanceof TerminalRtcSocket) {
+      socket.close(1000, "carrier rotated")
+      return
+    }
+    socket.terminate()
+  }
+
+  private finishDrainingControlSocket(socket: WebSocket): void {
+    if (!this.drainingControlSockets.delete(socket)) return
+    this.retireSocketGracefully(socket)
+  }
+
   private retryCarrierUpgrade(lane: KernelSocketLane = "control", allowDirectRotation = false): void {
     const socket = this.getWebSocket(lane)
     if (!socket) return
     const currentlyDirect = this.terminalLocalDirect?.isLocal(socket) === true
     if (currentlyDirect && !allowDirectRotation) return
     if (!this.terminalLocalDirect?.hasStaged(lane)) return
+    if (currentlyDirect && allowDirectRotation) {
+      const expectedKey = this.getRelayDaemonPublicKey(lane)
+      const replacement = expectedKey ? this.terminalLocalDirect?.takeStaged(lane, expectedKey) : null
+      if (!replacement || !expectedKey) return
+      // Swap immediately so all new commands route to the live replacement while
+      // any outstanding requests on the expiring carrier drain on the old socket.
+      this.adoptReplacementRelaySocket(lane, socket, replacement, new RelayFrameReceiver(), expectedKey)
+      if (lane === "event" && this.activeKernelSubscription) {
+        this.scheduleReconnect(0)
+      }
+      return
+    }
     if (lane === "control" && this.pendingRequests.hasPending("control")) {
       const timer = setTimeout(() => {
         if (this.terminalLocalDirect?.hasStaged("control")) {
@@ -489,16 +517,6 @@ export class LocalIpcClient {
         }
       }, 25)
       timer.unref()
-      return
-    }
-    if (currentlyDirect && allowDirectRotation) {
-      const expectedKey = this.getRelayDaemonPublicKey(lane)
-      const replacement = expectedKey ? this.terminalLocalDirect?.takeStaged(lane, expectedKey) : null
-      if (!replacement || !expectedKey) return
-      this.adoptReplacementRelaySocket(lane, socket, replacement, new RelayFrameReceiver(), expectedKey)
-      if (lane === "event" && this.activeKernelSubscription) {
-        this.scheduleReconnect()
-      }
       return
     }
     this.destroyWebSocket(lane, "upgrading to direct terminal carrier")
@@ -532,31 +550,16 @@ export class LocalIpcClient {
       // Replacement admission failed: keep serving on the working direct socket.
       return
     }
-    // Wait for in-flight requests on the healthy direct socket to settle first.
-    const drainDeadline = Date.now() + 15_000
-    while (
-      lane === "control"
-      && this.pendingRequests.hasPending("control")
-      && this.getWebSocket("control") === directSocket
-      && directSocket.readyState === WebSocket.OPEN
-      && replacement.socket.readyState === WebSocket.OPEN
-      && !replacement.failed()
-      && Date.now() < drainDeadline
-    ) {
-      await new Promise(resolve => {
-        const timer = setTimeout(resolve, 25)
-        timer.unref()
-      })
-    }
     if (
       this.getWebSocket(lane) !== directSocket
       || replacement.socket.readyState !== WebSocket.OPEN
       || replacement.failed()
-      || (lane === "control" && this.pendingRequests.hasPending("control"))
     ) {
       replacement.socket.terminate()
       return
     }
+    // Swap immediately: new commands route to the live relay socket while any
+    // in-flight requests (including protected commands) drain on directSocket.
     this.adoptReplacementRelaySocket(
       lane,
       directSocket,
@@ -566,7 +569,7 @@ export class LocalIpcClient {
       replacement.detachStandbyError,
     )
     if (lane === "event" && this.activeKernelSubscription) {
-      this.scheduleReconnect()
+      this.scheduleReconnect(0)
     }
   }
 
@@ -671,7 +674,9 @@ export class LocalIpcClient {
     this.setSuppressNextCloseEvent(lane, false)
     this.startKernelHeartbeat(socket, lane)
     socket.on("message", (data: WebSocket.RawData, isBinary: boolean) => {
-      if (this.getWebSocket(lane) !== socket) return
+      const isActive = this.getWebSocket(lane) === socket
+      const isDraining = lane === "control" && this.drainingControlSockets.has(socket)
+      if (!isActive && !isDraining) return
       try {
         if (isBinary) {
           const raw = Buffer.isBuffer(data) ? data : Buffer.concat(Array.isArray(data) ? data : [Buffer.from(data)])
@@ -687,17 +692,30 @@ export class LocalIpcClient {
           this.handleWebSocketMessage(Buffer.from(JSON.stringify({
             ...frame,
             [key]: { ...payload, ciphertext: Buffer.from(payload.ciphertext).toString("base64") },
-          })), lane)
+          })), lane, isDraining ? socket : undefined)
+          if (isDraining && !this.pendingRequests.hasPendingForSocket(socket)) {
+            this.finishDrainingControlSocket(socket)
+          }
           return
         }
         const text = relayFrames.receive(String(data), frame => {
           this.pendingRequests.noteTransportProgress(lane)
           socket.send(frame)
         })
-        if (text !== null) this.handleWebSocketMessage(Buffer.from(text), lane)
+        if (text !== null) {
+          this.handleWebSocketMessage(Buffer.from(text), lane, isDraining ? socket : undefined)
+          if (isDraining && !this.pendingRequests.hasPendingForSocket(socket)) {
+            this.finishDrainingControlSocket(socket)
+          }
+        }
       } catch {
-        this.rejectPending("invalid relay transport frame", lane)
-        socket.terminate()
+        if (isDraining) {
+          this.pendingRequests.rejectForSocket(socket, "invalid relay transport frame")
+          this.finishDrainingControlSocket(socket)
+        } else {
+          this.rejectPending("invalid relay transport frame", lane, socket)
+          socket.terminate()
+        }
       }
     })
     socket.on("pong", () => {
@@ -706,13 +724,17 @@ export class LocalIpcClient {
       this.setMissedKernelPongs(lane, 0)
     })
     socket.once("close", (code: number, reason: Buffer) => {
+      const closeMessage = reason.length > 0 ? reason.toString("utf8") : `kernel websocket closed${code ? ` (${code})` : ""}`
+      if (lane === "control" && this.drainingControlSockets.delete(socket)) {
+        this.pendingRequests.rejectForSocket(socket, closeMessage)
+        return
+      }
       if (this.getWebSocket(lane) !== socket) return
       this.reportTransportDiagnostic(lane, "socket_close", { closeCode: code })
       const suppressed = this.getSuppressNextCloseEvent(lane)
       this.setSuppressNextCloseEvent(lane, false)
-      const closeMessage = reason.length > 0 ? reason.toString("utf8") : `kernel websocket closed${code ? ` (${code})` : ""}`
       if (this.handleRelayTokenRefusal(closeMessage)) return
-      this.rejectPending(closeMessage, lane)
+      this.rejectPending(closeMessage, lane, socket)
       this.setWebSocket(lane, null)
       this.setRelayDaemonPublicKey(lane, null)
       this.clearKernelHeartbeat(lane)
@@ -722,12 +744,16 @@ export class LocalIpcClient {
       }
     })
     socket.on("error", (error: unknown) => {
+      const message = formatTransportError(error, this.socketPath)
+      if (lane === "control" && this.drainingControlSockets.delete(socket)) {
+        this.pendingRequests.rejectForSocket(socket, message)
+        return
+      }
       if (this.getWebSocket(lane) !== socket) return
       this.reportTransportDiagnostic(lane, "socket_error")
-      const message = formatTransportError(error, this.socketPath)
       const suppressed = this.getSuppressNextCloseEvent(lane)
       this.setSuppressNextCloseEvent(lane, false)
-      this.rejectPending(message, lane)
+      this.rejectPending(message, lane, socket)
       this.setWebSocket(lane, null)
       this.setRelayDaemonPublicKey(lane, null)
       this.clearKernelHeartbeat(lane)
@@ -737,7 +763,31 @@ export class LocalIpcClient {
       }
     })
     detachStandbyError?.()
-    previousSocket.terminate()
+    if (lane === "control" && this.pendingRequests.hasPendingForSocket(previousSocket) && previousSocket.readyState === WebSocket.OPEN) {
+      // Keep the retiring carrier open ONLY to receive replies for requests
+      // already written to it; all new commands go to the adopted replacement.
+      this.drainingControlSockets.add(previousSocket)
+    } else {
+      if (lane === "event") {
+        // Retire any in-flight event subscribe bind on previousSocket BEFORE
+        // scheduling the replacement bind so resubscribe never joins a dead socket.
+        this.pendingRequests.rejectForSocket(previousSocket, "event carrier rotated")
+        const activeSub = this.activeKernelSubscription
+        if (activeSub && this.relaySubscriptionSockets.get(activeSub) === previousSocket) {
+          const inflight = this.pendingRelaySubscribes.get(activeSub)
+          if (inflight) {
+            inflight.catch(() => {})
+            this.pendingRelaySubscribes.delete(activeSub)
+          }
+          activeSub.relayDecryptEvent = null
+          activeSub.relayPublicKey = null
+          this.relaySubscriptionSockets.delete(activeSub)
+        }
+      } else {
+        this.pendingRequests.rejectForSocket(previousSocket, "control carrier rotated")
+      }
+      this.retireSocketGracefully(previousSocket)
+    }
     if (!this.terminalLocalDirect?.isLocal(socket)) {
       this.startRelayAuthorizationRenewal()
     }
@@ -1030,6 +1080,10 @@ export class LocalIpcClient {
     this.clearKernelHeartbeat("event")
     this.controlRelayDaemonPublicKey = null
     this.eventRelayDaemonPublicKey = null
+    for (const draining of this.drainingControlSockets) {
+      this.retireSocketGracefully(draining)
+    }
+    this.drainingControlSockets.clear()
     this.rejectPending(pendingMessage)
   }
 
@@ -1070,6 +1124,7 @@ export class LocalIpcClient {
         lane,
         waitsForAuthorization ? 0 : replayAfterWrite ? this.requestAttemptTimeoutMs(lane, retryUntilMs, request) : IPC_TIMEOUT_MS,
         IPC_TIMEOUT_MS,
+        socket,
       )
 
       try {
@@ -1087,7 +1142,7 @@ export class LocalIpcClient {
         const relayRequest = this.isRelayMode() ? relayBinding.request : null
         if (relayRequest) {
           pending.setRelayDecryptResponse((payload) => {
-            if (this.getWebSocket(lane) !== socket) {
+            if (this.getWebSocket(lane) !== socket && !(lane === "control" && this.drainingControlSockets.has(socket))) {
               throw new Error("relay response belongs to a stale connection")
             }
             return relayRequest.decryptResponse(payload)
@@ -1105,6 +1160,9 @@ export class LocalIpcClient {
       try {
         return await pending.promise
       } catch (error) {
+        if (lane === "control" && this.drainingControlSockets.has(socket) && !this.pendingRequests.hasPendingForSocket(socket)) {
+          this.finishDrainingControlSocket(socket)
+        }
         if (this.relayAuthorizationFailure) throw this.relayAuthorizationFailure
         lifetime.throwIfAborted()
         if (!replayAfterWrite && error instanceof LocalIpcError
@@ -1228,7 +1286,7 @@ export class LocalIpcClient {
     subscription.relayDecryptEvent = decryptEvent
     this.relaySubscriptionSockets.set(subscription, socket)
 
-    const pending = this.pendingRequests.register<void>(requestId, lane)
+    const pending = this.pendingRequests.register<void>(requestId, lane, IPC_TIMEOUT_MS, IPC_TIMEOUT_MS, socket)
     pending.setRelayDecryptResponse(decryptEvent)
 
     try {
@@ -1273,7 +1331,7 @@ export class LocalIpcClient {
     const socket = await this.ensureWebSocket(lane)
     const requestId = randomUUID()
 
-    const pending = this.pendingRequests.register<void>(requestId, lane)
+    const pending = this.pendingRequests.register<void>(requestId, lane, IPC_TIMEOUT_MS, IPC_TIMEOUT_MS, socket)
     pending.setRelayDecryptResponse(decryptResponse)
 
     try {
@@ -1386,13 +1444,18 @@ export class LocalIpcClient {
           this.setSuppressNextCloseEvent(lane, false)
           this.startKernelHeartbeat(socket, lane)
           socket.on("message", (data: WebSocket.RawData, isBinary: boolean) => {
-            if (this.getWebSocket(lane) !== socket) {
+            const isActive = this.getWebSocket(lane) === socket
+            const isDraining = lane === "control" && this.drainingControlSockets.has(socket)
+            if (!isActive && !isDraining) {
               return
             }
             try {
               if (!this.isRelayMode()) {
                 const bytes = Buffer.isBuffer(data) ? data : Buffer.concat(Array.isArray(data) ? data : [Buffer.from(data)])
-                this.handleWebSocketMessage(bytes, lane)
+                this.handleWebSocketMessage(bytes, lane, isDraining ? socket : undefined)
+                if (isDraining && !this.pendingRequests.hasPendingForSocket(socket)) {
+                  this.finishDrainingControlSocket(socket)
+                }
                 return
               }
               if (isBinary) {
@@ -1409,7 +1472,10 @@ export class LocalIpcClient {
                 const payload = frame.kind === "client_response" ? frame.encrypted_response : frame.encrypted_event
                 this.handleWebSocketMessage(Buffer.from(JSON.stringify({ ...frame,
                   [key]: { ...payload, ciphertext: Buffer.from(payload.ciphertext).toString("base64") },
-                })), lane)
+                })), lane, isDraining ? socket : undefined)
+                if (isDraining && !this.pendingRequests.hasPendingForSocket(socket)) {
+                  this.finishDrainingControlSocket(socket)
+                }
                 return
               }
               const text = relayFrames.receive(String(data), frame => {
@@ -1418,10 +1484,20 @@ export class LocalIpcClient {
                 this.pendingRequests.noteTransportProgress(lane)
                 socket.send(frame)
               })
-              if (text !== null) this.handleWebSocketMessage(Buffer.from(text), lane)
+              if (text !== null) {
+                this.handleWebSocketMessage(Buffer.from(text), lane, isDraining ? socket : undefined)
+                if (isDraining && !this.pendingRequests.hasPendingForSocket(socket)) {
+                  this.finishDrainingControlSocket(socket)
+                }
+              }
             } catch {
-              this.rejectPending("invalid relay transport frame", lane)
-              socket.terminate()
+              if (isDraining) {
+                this.pendingRequests.rejectForSocket(socket, "invalid relay transport frame")
+                this.finishDrainingControlSocket(socket)
+              } else {
+                this.rejectPending("invalid relay transport frame", lane, socket)
+                socket.terminate()
+              }
             }
           })
           socket.on("pong", () => {
@@ -1430,17 +1506,21 @@ export class LocalIpcClient {
             this.setMissedKernelPongs(lane, 0)
           })
           socket.once("close", (code: number, reason: Buffer) => {
+            const closeMessage = reason.length > 0
+              ? reason.toString("utf8")
+              : `kernel websocket closed${code ? ` (${code})` : ""}`
+            if (lane === "control" && this.drainingControlSockets.delete(socket)) {
+              this.pendingRequests.rejectForSocket(socket, closeMessage)
+              return
+            }
             if (this.getWebSocket(lane) !== socket) {
               return
             }
             this.reportTransportDiagnostic(lane, "socket_close", { closeCode: code })
             const suppressed = this.getSuppressNextCloseEvent(lane)
             this.setSuppressNextCloseEvent(lane, false)
-            const closeMessage = reason.length > 0
-              ? reason.toString("utf8")
-              : `kernel websocket closed${code ? ` (${code})` : ""}`
             if (this.handleRelayTokenRefusal(closeMessage)) return
-            this.rejectPending(closeMessage, lane)
+            this.rejectPending(closeMessage, lane, socket)
             this.setWebSocket(lane, null)
             this.setRelayDaemonPublicKey(lane, null)
             this.clearKernelHeartbeat(lane)
@@ -1455,14 +1535,18 @@ export class LocalIpcClient {
             }
           })
           socket.on("error", (error: unknown) => {
+            const message = formatTransportError(error, this.socketPath)
+            if (lane === "control" && this.drainingControlSockets.delete(socket)) {
+              this.pendingRequests.rejectForSocket(socket, message)
+              return
+            }
             if (this.getWebSocket(lane) !== socket) {
               return
             }
             this.reportTransportDiagnostic(lane, "socket_error")
-            const message = formatTransportError(error, this.socketPath)
             const suppressed = this.getSuppressNextCloseEvent(lane)
             this.setSuppressNextCloseEvent(lane, false)
-            this.rejectPending(message, lane)
+            this.rejectPending(message, lane, socket)
             this.setWebSocket(lane, null)
             this.setRelayDaemonPublicKey(lane, null)
             this.clearKernelHeartbeat(lane)
@@ -1680,7 +1764,7 @@ export class LocalIpcClient {
     this.emitSyntheticEvent({event: "transport_closed", message})
   }
 
-  private handleWebSocketMessage(data: WebSocket.RawData, lane: KernelSocketLane) {
+  private handleWebSocketMessage(data: WebSocket.RawData, lane: KernelSocketLane, sourceSocket?: WebSocket) {
     // MP-08/MP-10: protocol 466 display events arrive as binary messages.
     if (Buffer.isBuffer(data) && data[0] === 0x43) {
       let display: KernelEvent | null = null
@@ -1688,7 +1772,7 @@ export class LocalIpcClient {
         const value = decodeDisplayEvent(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
         display = value ? kernelEventFromValue(value) : null
       } catch (error) {
-        this.rejectPending(error instanceof Error ? error.message : String(error), lane)
+        this.rejectPending(error instanceof Error ? error.message : String(error), lane, sourceSocket)
         return
       }
       if (display) {
@@ -1713,7 +1797,7 @@ export class LocalIpcClient {
         | RelayCloseFrame
         | RelayConnectedFrame
     } catch (error) {
-      this.rejectPending(error instanceof Error ? error.message : String(error), lane)
+      this.rejectPending(error instanceof Error ? error.message : String(error), lane, sourceSocket)
       return
     }
 
@@ -1757,7 +1841,7 @@ export class LocalIpcClient {
         return
       }
       if (this.handleRelayTokenRefusal(frame.reason)) return
-      this.rejectPending(frame.reason, lane)
+      this.rejectPending(frame.reason, lane, sourceSocket)
       if (authorizationRefused) {
         this.invalidateRelayAuthorization(Object.assign(new Error("Relay authorization revoked"), { code: "authorization_denied" }))
       }
@@ -1822,8 +1906,8 @@ export class LocalIpcClient {
     pending.resolve(frame.response)
   }
 
-  private rejectPending(message: string, lane?: KernelSocketLane) {
-    this.pendingRequests.rejectMatching(message, lane)
+  private rejectPending(message: string, lane?: KernelSocketLane, socket?: WebSocket) {
+    this.pendingRequests.rejectMatching(message, lane, socket)
   }
 
   private emitSyntheticEvent(event: KernelEvent) {

@@ -48,6 +48,12 @@ pub(crate) struct RtcDialOptions {
     pub connect_timeout: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RtcPathState {
+    pub uses_turn: bool,
+    pub turn_expires_at_ms: Option<u64>,
+}
+
 pub(crate) struct PendingRtcDial {
     rtc: Rtc,
     pending_offer: SdpPendingOffer,
@@ -61,6 +67,12 @@ pub(crate) struct PendingRtcDial {
 impl PendingRtcDial {
     pub(crate) fn offer_sdp(&self) -> &str {
         &self.offer_sdp
+    }
+
+    pub(crate) async fn close_gracefully(mut self) {
+        if let Some(ref mut turn) = self.turn {
+            turn.refresh(0).await;
+        }
     }
 
     pub(crate) async fn connect(
@@ -79,31 +91,43 @@ impl PendingRtcDial {
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<DialCommand>(128);
         let (incoming_tx, incoming_rx) = mpsc::channel::<String>(256);
-        let (open_tx, open_rx) = oneshot::channel::<Result<(), String>>();
+        let (path_tx, path_rx) = mpsc::unbounded_channel::<RtcPathState>();
+        let (open_tx, open_rx) = oneshot::channel::<Result<RtcPathState, String>>();
 
         let deadline = if self.connect_timeout.is_zero() {
             Duration::from_secs(5)
         } else {
             self.connect_timeout
         };
-        tokio::spawn(drive_dialer(
+        let driver_task = tokio::spawn(drive_dialer(
             self.rtc,
             self.channel_id,
             self.sockets,
             self.turn,
             cmd_rx,
             incoming_tx,
+            path_tx,
             open_tx,
             deadline,
         ));
         match timeout(deadline + Duration::from_millis(250), open_rx).await {
-            Ok(Ok(Ok(()))) => Ok(RtcDialHandle {
+            Ok(Ok(Ok(initial_path))) => Ok(RtcDialHandle {
                 cmd_tx,
                 incoming_rx,
+                initial_path,
+                path_rx,
+                driver_task,
             }),
-            Ok(Ok(Err(reason))) => Err(reason),
+            Ok(Ok(Err(reason))) => {
+                let _ = timeout(Duration::from_millis(300), driver_task).await;
+                Err(reason)
+            }
             Ok(Err(_)) => Err("WebRTC dialer stopped before opening".to_string()),
-            Err(_) => Err("WebRTC data channel timed out before opening".to_string()),
+            Err(_) => {
+                let _ = cmd_tx.try_send(DialCommand::Close);
+                let _ = timeout(Duration::from_millis(300), driver_task).await;
+                Err("WebRTC data channel timed out before opening".to_string())
+            }
         }
     }
 }
@@ -117,6 +141,9 @@ enum DialCommand {
 pub(crate) struct RtcDialHandle {
     cmd_tx: mpsc::Sender<DialCommand>,
     pub(crate) incoming_rx: mpsc::Receiver<String>,
+    pub(crate) initial_path: RtcPathState,
+    pub(crate) path_rx: mpsc::UnboundedReceiver<RtcPathState>,
+    driver_task: tokio::task::JoinHandle<()>,
 }
 
 impl RtcDialHandle {
@@ -156,6 +183,13 @@ impl RtcDialHandle {
 
     pub(crate) fn close(&self) {
         let _ = self.cmd_tx.try_send(DialCommand::Close);
+    }
+
+    pub(crate) async fn close_gracefully(self, wait: Duration) {
+        let _ = self.cmd_tx.send(DialCommand::Close).await;
+        if timeout(wait, self.driver_task).await.is_err() {
+            // Bounded wait elapsed; process exit or task drop cleans up.
+        }
     }
 }
 
@@ -328,10 +362,14 @@ async fn drive_dialer(
     mut turn: Option<TurnClient>,
     mut cmd_rx: mpsc::Receiver<DialCommand>,
     incoming_tx: mpsc::Sender<String>,
-    open_tx: oneshot::Sender<Result<(), String>>,
+    path_tx: mpsc::UnboundedSender<RtcPathState>,
+    open_tx: oneshot::Sender<Result<RtcPathState, String>>,
     connect_timeout: Duration,
 ) {
     let mut open_tx = Some(open_tx);
+    let turn_expires_at_ms = turn.as_ref().and_then(|tc| tc.credential_expires_at_ms());
+    let mut active_via_turn = false;
+    let mut reported_via_turn: Option<bool> = None;
     let (udp_tx, mut udp_rx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr, bool)>(256);
     let mut reader_tasks = Vec::with_capacity(sockets.len() + usize::from(turn.is_some()));
     for socket in &sockets {
@@ -421,8 +459,26 @@ async fn drive_dialer(
                     break;
                 }
                 Output::Transmit(transmit) => {
-                    if let Some(ref mut tc) = turn {
-                        if transmit.source == tc.relayed_addr() {
+                    let is_dtls_or_media = transmit.contents.first().is_some_and(|&b| b >= 20);
+                    let via_turn = turn
+                        .as_ref()
+                        .is_some_and(|tc| transmit.source == tc.relayed_addr());
+                    if is_dtls_or_media {
+                        active_via_turn = via_turn;
+                        if is_open && reported_via_turn != Some(active_via_turn) {
+                            reported_via_turn = Some(active_via_turn);
+                            let _ = path_tx.send(RtcPathState {
+                                uses_turn: active_via_turn,
+                                turn_expires_at_ms: if active_via_turn {
+                                    turn_expires_at_ms
+                                } else {
+                                    None
+                                },
+                            });
+                        }
+                    }
+                    if via_turn {
+                        if let Some(ref mut tc) = turn {
                             tc.send_to_peer(transmit.destination, &transmit.contents).await;
                             continue;
                         }
@@ -451,8 +507,17 @@ async fn drive_dialer(
                         if let Some(mut ch) = rtc.channel(channel_id) {
                             ch.set_buffered_amount_low_threshold(SEND_BUFFER_HIGH / 2);
                         }
+                        let initial = RtcPathState {
+                            uses_turn: active_via_turn,
+                            turn_expires_at_ms: if active_via_turn {
+                                turn_expires_at_ms
+                            } else {
+                                None
+                            },
+                        };
+                        reported_via_turn = Some(active_via_turn);
                         if let Some(tx) = open_tx.take() {
-                            let _ = tx.send(Ok(()));
+                            let _ = tx.send(Ok(initial));
                         }
                     }
                     Event::ChannelData(data) if data.id == channel_id => {
@@ -580,6 +645,21 @@ async fn drive_dialer(
                         Some((bytes, src, dst))
                     };
                     if let Some((payload, real_src, real_dst)) = packet {
+                        if payload.first().is_some_and(|&b| b >= 20) {
+                            let via_turn = from_turn && turn.is_some();
+                            active_via_turn = via_turn;
+                            if is_open && reported_via_turn != Some(active_via_turn) {
+                                reported_via_turn = Some(active_via_turn);
+                                let _ = path_tx.send(RtcPathState {
+                                    uses_turn: active_via_turn,
+                                    turn_expires_at_ms: if active_via_turn {
+                                        turn_expires_at_ms
+                                    } else {
+                                        None
+                                    },
+                                });
+                            }
+                        }
                         if let Ok(contents) = payload.as_slice().try_into() {
                             let _ = rtc.handle_input(Input::Receive(
                                 rx_now,
@@ -672,12 +752,32 @@ enum StdioCommand {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum StdioEvent<'a> {
-    Offer { sdp: &'a str },
-    Open,
-    Message { text: &'a str },
-    Pong { id: u64, rtt_ms: Option<f64> },
-    Close { reason: &'a str },
-    Error { message: &'a str },
+    Offer {
+        sdp: &'a str,
+    },
+    Open {
+        uses_turn: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_expires_at_ms: Option<u64>,
+    },
+    Path {
+        uses_turn: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_expires_at_ms: Option<u64>,
+    },
+    Message {
+        text: &'a str,
+    },
+    Pong {
+        id: u64,
+        rtt_ms: Option<f64>,
+    },
+    Close {
+        reason: &'a str,
+    },
+    Error {
+        message: &'a str,
+    },
 }
 
 fn write_event(event: &StdioEvent<'_>) -> Result<(), std::io::Error> {
@@ -744,17 +844,22 @@ pub async fn run_cli_rtc_dial() -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
-    let second_line = stdin_rx
-        .recv()
-        .await
-        .ok_or_else(|| "stdin closed before answer command".to_string())?;
-    let StdioCommand::Answer { sdp } =
-        serde_json::from_str::<StdioCommand>(&second_line).map_err(|e| e.to_string())?
-    else {
-        let _ = write_event(&StdioEvent::Error {
-            message: "expected answer command",
+    let Some(second_line) = stdin_rx.recv().await else {
+        pending.close_gracefully().await;
+        return Err("stdin closed before answer command".to_string());
+    };
+    let StdioCommand::Answer { sdp } = (match serde_json::from_str::<StdioCommand>(&second_line) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            pending.close_gracefully().await;
+            return Err(e.to_string());
+        }
+    }) else {
+        pending.close_gracefully().await;
+        let _ = write_event(&StdioEvent::Close {
+            reason: "cancelled before answer",
         });
-        return Err("expected answer command".to_string());
+        return Ok(());
     };
     let mut handle = match pending.connect(&sdp).await {
         Ok(h) => h,
@@ -763,12 +868,16 @@ pub async fn run_cli_rtc_dial() -> Result<(), String> {
             return Err(message);
         }
     };
-    write_event(&StdioEvent::Open).map_err(|e| e.to_string())?;
+    write_event(&StdioEvent::Open {
+        uses_turn: handle.initial_path.uses_turn,
+        turn_expires_at_ms: handle.initial_path.turn_expires_at_ms,
+    })
+    .map_err(|e| e.to_string())?;
 
     let sender = handle.clone_sender();
     let (pong_tx, mut pong_rx) = mpsc::channel::<(u64, Option<f64>)>(32);
 
-    loop {
+    let close_reason: Option<&str> = loop {
         tokio::select! {
             line = stdin_rx.recv() => {
                 match line {
@@ -776,8 +885,7 @@ pub async fn run_cli_rtc_dial() -> Result<(), String> {
                         match serde_json::from_str::<StdioCommand>(&raw) {
                             Ok(StdioCommand::Send { text }) => {
                                 if sender.send_text(text).await.is_err() {
-                                    let _ = write_event(&StdioEvent::Close { reason: "send failed" });
-                                    break;
+                                    break Some("send failed");
                                 }
                             }
                             Ok(StdioCommand::Ping { id }) => {
@@ -789,40 +897,50 @@ pub async fn run_cli_rtc_dial() -> Result<(), String> {
                                 });
                             }
                             Ok(StdioCommand::Close) => {
-                                handle.close();
-                                let _ = write_event(&StdioEvent::Close { reason: "client closed" });
-                                break;
+                                break Some("client closed");
                             }
                             _ => {}
                         }
                     }
                     None => {
-                        handle.close();
-                        break;
+                        break None;
                     }
+                }
+            }
+            Some(path) = handle.path_rx.recv() => {
+                if write_event(&StdioEvent::Path {
+                    uses_turn: path.uses_turn,
+                    turn_expires_at_ms: path.turn_expires_at_ms,
+                })
+                .is_err()
+                {
+                    break None;
                 }
             }
             incoming = handle.incoming_rx.recv() => {
                 match incoming {
                     Some(text) => {
                         if write_event(&StdioEvent::Message { text: &text }).is_err() {
-                            handle.close();
-                            break;
+                            break None;
                         }
                     }
                     None => {
-                        let _ = write_event(&StdioEvent::Close { reason: "direct channel closed" });
-                        break;
+                        break Some("direct channel closed");
                     }
                 }
             }
             Some((id, rtt_ms)) = pong_rx.recv() => {
                 if write_event(&StdioEvent::Pong { id, rtt_ms }).is_err() {
-                    handle.close();
-                    break;
+                    break None;
                 }
             }
         }
+    };
+    // Always await bounded graceful shutdown so TURN Refresh(0) completes
+    // before the dialer process exits.
+    handle.close_gracefully(Duration::from_millis(500)).await;
+    if let Some(reason) = close_reason {
+        let _ = write_event(&StdioEvent::Close { reason });
     }
     Ok(())
 }

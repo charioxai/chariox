@@ -47,6 +47,7 @@ pub(crate) struct TurnClient {
     nonce: String,
     key: [u8; 16],
     lifetime_secs: u32,
+    credential_expires_at_ms: Option<u64>,
     /// Only populated upon `CreatePermissionSuccess` acknowledgement.
     permitted_ips: HashMap<IpAddr, Instant>,
     /// Rate-limits unconfirmed `CreatePermission` sends while awaiting server ack.
@@ -80,9 +81,10 @@ impl TurnClient {
                 let Some((host, port)) = parse_turn_udp_url(url, relay_url) else {
                     continue;
                 };
-                if let Some(client) =
+                if let Some(mut client) =
                     allocate_one(&host, port, username, credential, remaining).await
                 {
+                    client.credential_expires_at_ms = server.expires_at_ms;
                     return Some(client);
                 }
             }
@@ -92,6 +94,10 @@ impl TurnClient {
 
     pub(crate) fn socket(&self) -> Arc<UdpSocket> {
         Arc::clone(&self.socket)
+    }
+
+    pub(crate) fn credential_expires_at_ms(&self) -> Option<u64> {
+        self.credential_expires_at_ms
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
@@ -367,6 +373,7 @@ async fn allocate_one(
         nonce,
         key,
         lifetime_secs,
+        credential_expires_at_ms: None,
         permitted_ips: HashMap::new(),
         pending_perm_sent: HashMap::new(),
         pending_ops: HashMap::new(),
@@ -532,6 +539,7 @@ mod tests {
             nonce: "expired-nonce-1".to_string(),
             key,
             lifetime_secs: 600,
+            credential_expires_at_ms: None,
             permitted_ips: HashMap::new(),
             pending_perm_sent: HashMap::new(),
             pending_ops: HashMap::new(),
