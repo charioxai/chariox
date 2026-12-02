@@ -257,14 +257,11 @@ pub(super) fn signal_session(pid: u32, birth: u64, signal: libc::c_int) -> bool 
 }
 
 /// The leader of the isolated group `pid` started at `birth`: it leads its
-/// group (setsid at spawn, `Run::join`) and is the process spawned.
+/// group (setsid at spawn, `Run::join`), is the process spawned, and is still
+/// held unreaped. The run's own witness (`containment::held_leader`).
 #[cfg(target_os = "macos")]
 fn leader(pid: u32, birth: u64) -> io::Result<crate::runtime::containment::Process> {
-    let leader = crate::runtime::containment::process(pid)?;
-    if leader.group != pid || birth == 0 || leader.start != birth {
-        return Err(io::Error::other("process has no isolated owned group"));
-    }
-    Ok(leader)
+    crate::runtime::containment::held_leader(pid, birth)
 }
 
 /// Keep the leader unreaped until every member of its group settles.

@@ -119,9 +119,15 @@ impl RunRecord {
 
     /// Whether the leader's owner may reap it: once the end is over, or
     /// nothing was asked. On Linux a selective end's members are recorded by
-    /// identity, so the leader may go once they are chosen.
+    /// identity, so the leader may go once they are chosen. On macOS a leader
+    /// that exited with nothing asked takes its own group with it first
+    /// (`RunGroup::leader_exited`): its reap frees the group's ID.
     pub(crate) fn may_reap(&self) -> bool {
         let end = self.end();
+        #[cfg(target_os = "macos")]
+        if end.kind.is_none() {
+            self.group.leader_exited();
+        }
         let chosen = matches!(end.kind, Some(EndKind::Selective { .. }))
             && end.phase == Phase::Signalled;
         end.kind.is_none() || end.phase == Phase::Ended || (chosen && cfg!(target_os = "linux"))
@@ -160,16 +166,30 @@ impl RunRecord {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// macOS: as on Linux, with the run's session for its cgroup. The
+    /// members are chosen while the leader is held (`RunGroup`), so the
+    /// leader may be reaped only once they are gone.
+    #[cfg(target_os = "macos")]
     fn step(&self, end: &mut End, kind: EndKind) -> bool {
-        end.phase = Phase::Signalled;
-        #[cfg(target_os = "macos")]
         match kind {
-            EndKind::Whole => self.group.end(),
-            EndKind::Selective { leader } => self.group.end_tree_of(leader),
+            EndKind::Whole => {
+                end.phase = Phase::Signalled;
+                self.group.end()
+            }
+            EndKind::Selective { leader } => {
+                if end.phase == Phase::Selecting {
+                    end.selection = self.group.select_tree_of(leader);
+                    end.phase = Phase::Signalled;
+                }
+                end.selection = crate::runtime::containment::still_present(&end.selection);
+                end.selection.is_empty()
+            }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = kind;
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn step(&self, end: &mut End, _kind: EndKind) -> bool {
+        end.phase = Phase::Signalled;
         true
     }
 }

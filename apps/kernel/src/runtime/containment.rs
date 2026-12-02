@@ -10,10 +10,13 @@
 //! `root` once: the kernel ends every run, every child not yet in one, and
 //! itself, with no census, no new descriptor, no lock and no wait.
 //!
-//! macOS has no cgroups: each run is its own session and process group, and
-//! the stop and the deadline kill each run's group and the other groups of its
-//! session (a terminal's jobs). A descendant that calls `setsid` itself leaves
-//! the session and escapes them.
+//! macOS has no cgroups: each run is its own session and process group. Its
+//! leader stays unreaped until the run's record allows it: while it is held,
+//! its PID names the run's group and session, and the stop and the deadline
+//! kill that group and the other groups of the session (a terminal's jobs).
+//! After its reap only members verified by PID and start, and what they
+//! started, are signalled. A descendant that calls `setsid` itself and whose
+//! parent already left is outside the session and escapes them.
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{end_everything, root, runs};
 #[cfg(target_os = "linux")]
@@ -21,7 +24,10 @@ pub use linux::{end_runs, establish};
 #[cfg(target_os = "macos")]
 pub use macos::end_runs;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{all_processes, end_everything, group_members, process, Process, RunGroup};
+pub(crate) use macos::{
+    all_processes, end_everything, group_members, held_leader, process, still_present, Process,
+    RunGroup,
+};
 
 /// Why a kernel without its own cgroup starts no provider, and what fixes it.
 pub const REFUSAL: &str = "This kernel has no cgroup of its own to contain provider processes, so it starts none. Start it with its systemd unit (Delegate=yes), or start a hand-run kernel with: systemd-run --user --scope -p Delegate=yes <command>";
@@ -193,18 +199,15 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io;
-    use std::sync::{Mutex, PoisonError};
-
-    /// The groups of the runs that are running, each with its leader's start,
-    /// built at spawn. The lock is held only to add, drop or copy entries.
-    static GROUPS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
 
     /// What macOS reports of one process, a zombie included.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Process {
         pub(crate) group: u32,
+        pub(crate) parent: u32,
         /// Microseconds since the epoch: with the PID it tells this process
         /// from a later one that got the same PID.
         pub(crate) start: u64,
@@ -241,6 +244,7 @@ mod macos {
         }
         Ok(Process {
             group: info.pbi_pgid,
+            parent: info.pbi_ppid,
             start: info
                 .pbi_start_tvsec
                 .saturating_mul(1_000_000)
@@ -295,13 +299,50 @@ mod macos {
         }
     }
 
-    /// A run's process group: its first process leads a session of its own,
-    /// recorded with its start so a later process with its PID is never taken
-    /// for it.
+    /// The runs whose leader was recorded, by leader PID: the stop deadline
+    /// ends each through its own state. The lock is held only to add, drop
+    /// or copy entries.
+    static GROUPS: Mutex<BTreeMap<u32, Weak<Mutex<State>>>> = Mutex::new(BTreeMap::new());
+
+    /// A run's leader: its first process leads a session and group of its
+    /// own, recorded with its start so a later process with its PID is never
+    /// taken for it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Leader {
+        pid: u32,
+        start: u64,
+    }
+
+    impl Leader {
+        /// Whether the recorded leader is still this process, running or
+        /// unreaped: while it is, its PID, and so its group's and session's
+        /// ID, can name no other process. Once it is reaped only verified
+        /// members are signalled, never a group by its ID.
+        fn held(&self) -> bool {
+            process(self.pid)
+                .is_ok_and(|found| found.start == self.start && found.group == self.pid)
+        }
+    }
+
     #[derive(Default)]
-    pub(crate) struct RunGroup(Mutex<Option<(u32, u64)>>);
+    struct State {
+        leader: Option<Leader>,
+        /// Members of the leader's session, by PID and start, as read while
+        /// the leader was held: after its reap only these and what they
+        /// started are signalled.
+        members: BTreeMap<u32, u64>,
+    }
+
+    /// A run's process group and session, the macOS side of the run's record
+    /// (`runtime::process_resources`).
+    #[derive(Default)]
+    pub(crate) struct RunGroup(Arc<Mutex<State>>);
 
     impl RunGroup {
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
         /// `leader` was spawned as the leader of a new session; the caller
         /// still holds it unreaped, so this reads the process it started.
         pub(crate) fn record(&self, leader: u32) {
@@ -314,54 +355,123 @@ mod macos {
             GROUPS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(leader, found.start);
-            if let Some((previous, _)) = self
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .replace((leader, found.start))
-            {
-                if previous != leader {
-                    forget(previous);
-                }
+                .insert(leader, Arc::downgrade(&self.0));
+            let mut state = self.state();
+            let previous = state.leader.replace(Leader {
+                pid: leader,
+                start: found.start,
+            });
+            state.members.clear();
+            if let Some(previous) = previous.filter(|previous| previous.pid != leader) {
+                forget(previous.pid);
             }
         }
 
         /// A run whose leader was recorded with `start`.
         #[cfg(test)]
         pub(crate) fn recorded(leader: u32, start: u64) -> Self {
-            Self(Mutex::new(Some((leader, start))))
+            Self(Arc::new(Mutex::new(State {
+                leader: Some(Leader { pid: leader, start }),
+                members: BTreeMap::new(),
+            })))
         }
 
-        /// Kills every process still in the run's group and the other groups
-        /// of its session.
-        pub(crate) fn end(&self) {
-            if let Some((group, start)) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
-                kill(group, start);
-            }
+        /// One step of the run's whole end (Stop): whether no verified member
+        /// of its session runs any more.
+        pub(crate) fn end(&self) -> bool {
+            end_whole(&mut self.state())
         }
 
-        /// Kills the run's group when `leader` leads it, and only that group:
-        /// a provider restart is not the run's end, and a job a terminal handed
-        /// to the agent keeps its group of its own in the session.
-        pub(crate) fn end_tree_of(&self, leader: u32) {
-            if let Some((group, start)) = *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
-                if group == leader {
-                    kill_group(group, start);
+        /// Chooses `pid`, the run's leader, and everything still descending
+        /// from it, in any group, and kills them; jobs whose parent already
+        /// left were handed off and stay. Only while the leader is held: the
+        /// members are stopped by verified PID and the table read again, at
+        /// most `STOP_ROUNDS` times, so none forks past the choice; then the
+        /// stopped set and the groups its members lead are killed. A leader
+        /// already reaped left its children to launchd: nothing descends from
+        /// it any more, and nothing is chosen.
+        pub(crate) fn select_tree_of(&self, pid: u32) -> BTreeSet<(u32, u64)> {
+            let state = self.state();
+            let Some(leader) = state
+                .leader
+                .filter(|leader| leader.pid == pid && leader.held())
+            else {
+                return BTreeSet::new();
+            };
+            let mut stopped = BTreeSet::new();
+            for _ in 0..STOP_ROUNDS {
+                let found = descendants([(leader.pid, leader.start)], &table_since(leader.start));
+                let chosen: Vec<(u32, u64)> = found
+                    .into_iter()
+                    .filter(|member| !stopped.contains(member))
+                    .collect();
+                if chosen.is_empty() {
+                    break;
+                }
+                for (pid, start) in chosen {
+                    if signal_verified(pid, start, libc::SIGSTOP) {
+                        stopped.insert((pid, start));
+                    }
                 }
             }
+            // A foreground job's group is led by a chosen member: it ends
+            // whole, with whatever joined it. The leader's own group may hold
+            // a job handed off in it, so only its chosen members end.
+            for (pid, start) in &stopped {
+                let leads = *pid != leader.pid
+                    && process(*pid)
+                        .is_ok_and(|found| found.group == *pid && found.start == *start);
+                if leads {
+                    // SAFETY: a stopped member verified just now leads this group, so the
+                    // negative PID names exactly it.
+                    unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGKILL) };
+                }
+            }
+            for (pid, start) in &stopped {
+                signal_verified(*pid, *start, libc::SIGKILL);
+            }
+            stopped
+        }
+
+        /// The leader exited on its own and is still held: its session's
+        /// members are noted for a later end, and its own group ends with it
+        /// before the reap frees the group's ID.
+        pub(crate) fn leader_exited(&self) {
+            let mut state = self.state();
+            let exited = |leader: &Leader| {
+                leader.held() && process(leader.pid).is_ok_and(|found| found.exited)
+            };
+            let Some(leader) = state.leader.filter(exited) else {
+                return;
+            };
+            let members = session_members(leader);
+            state
+                .members
+                .extend(members.iter().map(|(pid, found)| (*pid, found.start)));
+            // SAFETY: the held leader's PID names exactly its group.
+            unsafe { libc::kill(-(leader.pid as libc::pid_t), libc::SIGKILL) };
         }
     }
 
+    /// The chosen members still running with the start they were chosen
+    /// with, each signalled again.
+    pub(crate) fn still_present(chosen: &BTreeSet<(u32, u64)>) -> BTreeSet<(u32, u64)> {
+        chosen
+            .iter()
+            .filter(|(pid, start)| signal_verified(*pid, *start, libc::SIGKILL))
+            .copied()
+            .collect()
+    }
+
+    /// How often a selective end stops what it found and reads the table
+    /// again before it kills: a member that forked between two reads is found
+    /// in the next.
+    const STOP_ROUNDS: usize = 3;
+
     impl Drop for RunGroup {
         fn drop(&mut self) {
-            if let Some((group, _)) = self
-                .0
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-            {
-                forget(group);
+            if let Some(leader) = self.state().leader.take() {
+                forget(leader.pid);
             }
         }
     }
@@ -373,72 +483,105 @@ mod macos {
             .remove(&group);
     }
 
-    /// Whether `group` is still the run's group whose leader started at
-    /// `start`. While the leader runs (or waits unreaped) its PID is that
-    /// process's, so a start that differs means the PID was reused and the run's
-    /// group is gone. Once the leader is reaped, members it left keep the group
-    /// ID, and macOS gives no new process a PID that names a living group; the
-    /// members must all have started after the leader. Only a group ID reused
-    /// after a full PID wrap, whose new leader has also exited, would pass.
-    fn still_the_run(group: u32, start: u64) -> bool {
-        match process(group) {
-            Ok(leader) => leader.start == start && leader.group == group,
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => group_members(group)
-                .is_ok_and(|members| {
-                    members
-                        .iter()
-                        .all(|pid| process(*pid).is_ok_and(|member| member.start >= start))
-                }),
-            Err(_) => false,
-        }
-    }
-
-    /// The run's end (Stop, the deadline): its group and the other groups of
-    /// its session.
-    fn kill(group: u32, start: u64) {
-        let Ok(target) = libc::pid_t::try_from(group) else {
-            return;
+    /// Sends `signal` to `pid` only while it is still the process that
+    /// started at `start` and has not exited; whether it was. A PID reused
+    /// between this check and the signal (a full PID wrap inside it) is the
+    /// stated residual risk.
+    fn signal_verified(pid: u32, start: u64, signal: libc::c_int) -> bool {
+        let Ok(target) = libc::pid_t::try_from(pid) else {
+            return false;
         };
-        if target > 1 && still_the_run(group, start) {
-            let jobs = session_jobs(target, start);
-            // SAFETY: a negative PID other than -1 names exactly one process group.
-            unsafe { libc::kill(-target, libc::SIGKILL) };
-            for job in jobs {
-                // SAFETY: as above; each is a group > 1 of the run's session.
-                unsafe { libc::kill(-job, libc::SIGKILL) };
-            }
+        if target <= 1 || !process(pid).is_ok_and(|found| found.start == start && !found.exited) {
+            return false;
         }
+        // SAFETY: one process, verified just now (pid > 1).
+        unsafe { libc::kill(target, signal) };
+        true
     }
 
-    /// The run's own group only.
-    fn kill_group(group: u32, start: u64) {
-        let Ok(target) = libc::pid_t::try_from(group) else {
-            return;
-        };
-        if target > 1 && still_the_run(group, start) {
-            // SAFETY: a negative PID other than -1 names exactly one process group.
-            unsafe { libc::kill(-target, libc::SIGKILL) };
-        }
-    }
-
-    /// The other groups of the session `leader` leads, which it started at
-    /// `start`: a terminal's shell puts each job in a group of its own, still
-    /// in the run's session. Only processes started after the leader count.
-    fn session_jobs(leader: libc::pid_t, start: u64) -> std::collections::BTreeSet<libc::pid_t> {
+    /// Every process started since `start` that has not exited.
+    fn table_since(start: u64) -> Vec<(u32, Process)> {
         all_processes()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|pid| {
-                let pid = libc::pid_t::try_from(pid).ok()?;
-                // SAFETY: getsid only reads the process's session.
-                if unsafe { libc::getsid(pid) } != leader {
-                    return None;
+            .filter_map(|pid| Some((pid, process(pid).ok()?)))
+            .filter(|(_, found)| found.start >= start && !found.exited)
+            .collect()
+    }
+
+    /// The `seeds` still in `table` with their start, and every process of
+    /// `table` whose parent chain reaches one of them.
+    fn descendants(
+        seeds: impl IntoIterator<Item = (u32, u64)>,
+        table: &[(u32, Process)],
+    ) -> BTreeSet<(u32, u64)> {
+        let mut tree: BTreeMap<u32, u64> = seeds
+            .into_iter()
+            .filter(|(pid, start)| {
+                table
+                    .iter()
+                    .any(|(found, process)| found == pid && process.start == *start)
+            })
+            .collect();
+        loop {
+            let before = tree.len();
+            for (pid, found) in table {
+                if tree.contains_key(&found.parent) {
+                    tree.entry(*pid).or_insert(found.start);
                 }
-                let found = process(u32::try_from(pid).ok()?).ok()?;
-                let group = libc::pid_t::try_from(found.group).ok()?;
-                (found.start >= start && group > 1 && group != leader).then_some(group)
+            }
+            if tree.len() == before {
+                break;
+            }
+        }
+        tree.into_iter().collect()
+    }
+
+    /// The members of `leader`'s session started since it that still run.
+    fn session_members(leader: Leader) -> Vec<(u32, Process)> {
+        table_since(leader.start)
+            .into_iter()
+            .filter(|(pid, _)| {
+                // SAFETY: getsid only reads the process's session.
+                libc::pid_t::try_from(*pid)
+                    .is_ok_and(|pid| unsafe { libc::getsid(pid) } == leader.pid as libc::pid_t)
             })
             .collect()
+    }
+
+    /// The run's whole end (Stop, the deadline). While the leader is held:
+    /// its group and the groups of its session that verified members lead,
+    /// and the members are noted. Then, and after its reap, every noted
+    /// member and what it started, by verified PID. Whether none was left.
+    fn end_whole(state: &mut State) -> bool {
+        let Some(leader) = state.leader else {
+            return true;
+        };
+        let table = table_since(leader.start);
+        if leader.held() {
+            let members = session_members(leader);
+            // SAFETY: the held leader's PID names exactly its group.
+            unsafe { libc::kill(-(leader.pid as libc::pid_t), libc::SIGKILL) };
+            for (pid, found) in &members {
+                if found.group == *pid && *pid != leader.pid {
+                    // SAFETY: a session member read just now leads this group.
+                    unsafe { libc::kill(-(*pid as libc::pid_t), libc::SIGKILL) };
+                }
+            }
+            state
+                .members
+                .extend(members.iter().map(|(pid, found)| (*pid, found.start)));
+        }
+        let left = descendants(
+            state.members.iter().map(|(pid, start)| (*pid, *start)),
+            &table,
+        );
+        let mut running = false;
+        for (pid, start) in &left {
+            running |= signal_verified(*pid, *start, libc::SIGKILL);
+        }
+        state.members = left.into_iter().collect();
+        !running
     }
 
     /// A stop that finished in time: what a run started and nothing stopped
@@ -447,15 +590,28 @@ mod macos {
         end_everything();
     }
 
-    /// The stop deadline: kills the groups of every running run.
+    /// The stop deadline: every recorded run's whole end.
     pub(crate) fn end_everything() {
-        let groups = GROUPS
+        let runs: Vec<_> = GROUPS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        for (group, start) in groups {
-            kill(group, start);
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for run in runs {
+            end_whole(&mut run.lock().unwrap_or_else(PoisonError::into_inner));
         }
+    }
+
+    /// The process `pid` started at `birth` while it is held and leads its
+    /// group (`Leader::held`): the one witness for a run's group, which the
+    /// agent process watch shares.
+    pub(crate) fn held_leader(pid: u32, birth: u64) -> io::Result<Process> {
+        let found = process(pid)?;
+        if birth == 0 || !(Leader { pid, start: birth }).held() {
+            return Err(io::Error::other("process has no isolated owned group"));
+        }
+        Ok(found)
     }
 }
 
@@ -509,10 +665,10 @@ mod macos_tests {
     }
 
     /// A run is its own session and process group: stopping it kills its
-    /// leader and every member still in the group. A child that calls setsid
-    /// itself leaves the group and outlives the stop: the stated macOS limit.
+    /// leader and every member still in the group, and a child that called
+    /// setsid itself while its parent is a member (it is found by parentage).
     #[test]
-    fn stopping_a_run_ends_its_process_group_and_a_setsid_child_escapes() {
+    fn stopping_a_run_ends_its_process_group_and_a_setsid_child_it_still_parents() {
         let run = Run::new("macos-group").unwrap();
         let (mut leader, member, escaped) = leader_with_two_children(&run);
         assert_eq!(
@@ -537,8 +693,8 @@ mod macos_tests {
         end_own(escaped);
         assert!(!survived, "a member of the run's group outlived its stop");
         assert!(
-            escaped_runs,
-            "a setsid child leaves the group: the stop does not reach it"
+            !escaped_runs,
+            "a setsid child the leader still parented outlived the stop"
         );
     }
 
@@ -581,40 +737,142 @@ mod macos_tests {
         );
     }
 
-    /// A provider restart ends only its leader's group: a job in a group of
-    /// its own in the session (one a terminal handed to the agent) runs on,
-    /// and the run's Stop ends it.
-    #[test]
-    fn a_job_in_a_group_of_its_own_outlives_a_provider_restart_and_ends_with_the_stop() {
-        let run = Run::new("macos-handed-job").unwrap();
+    /// A provider restart, polled until its record says it is over.
+    fn restart(run: &Run, leader: u32) {
+        use crate::runtime::process_resources::EndPoll;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while run.end_tree_of(leader) != EndPoll::Ended {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the provider restart did not end"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn gone_within(pid: u32, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        while running(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        !running(pid)
+    }
+
+    /// The first PID the run's leader prints.
+    fn spawn_printing(run: &Run, script: &str) -> (std::process::Child, u32) {
         let mut command = std::process::Command::new("/bin/sh");
         command
-            .args([
-                "-c",
-                "/usr/bin/perl -e 'setpgrp(0, 0); $|=1; print \"$$\\n\"; sleep 301' & wait",
-            ])
+            .args(["-c", script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut leader = crate::process_spawn::spawn_command(command, &run).unwrap();
+        let mut leader = crate::process_spawn::spawn_command(command, run).unwrap();
         let mut line = String::new();
         std::io::BufReader::new(leader.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let job: u32 = line.trim().parse().unwrap();
-        run.end_tree_of(leader.id());
+        (leader, line.trim().parse().unwrap())
+    }
+
+    /// One rule on both systems: a job whose parent already left was handed
+    /// off. A job in a group of its own whose launcher exited (a double fork)
+    /// outlives a provider restart, and the run's Stop ends it.
+    #[test]
+    fn a_job_whose_launcher_left_outlives_a_provider_restart_and_ends_with_the_stop() {
+        let run = Run::new("macos-handed-job").unwrap();
+        let (mut leader, job) = spawn_printing(
+            &run,
+            "(/usr/bin/perl -e 'setpgrp(0, 0); $|=1; print \"$$\\n\"; sleep 301' &); wait; sleep 301",
+        );
+        restart(&run, leader.id());
+        assert!(
+            run.may_reap(),
+            "the restart is over: the leader may be reaped"
+        );
         leader.wait().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let kept = running(job);
-        run.end();
+        while !run.end() {}
+        let survived = !gone_within(job, std::time::Duration::from_secs(2));
+        end_own(job);
+        assert!(
+            kept,
+            "a provider restart ended a job its launcher handed off"
+        );
+        assert!(!survived, "the run's Stop left the job running");
+    }
+
+    /// A foreground job the provider still parents, in a group of its own
+    /// and ignoring SIGHUP, is attached: a provider restart ends it.
+    #[test]
+    fn a_foreground_job_that_ignores_sighup_ends_with_a_provider_restart() {
+        let run = Run::new("macos-foreground-job").unwrap();
+        let (mut leader, job) = spawn_printing(
+            &run,
+            "/usr/bin/perl -e '$SIG{HUP} = \"IGNORE\"; setpgrp(0, 0); $|=1; print \"$$\\n\"; sleep 301' & wait",
+        );
+        assert_eq!(
+            process(job).unwrap().group,
+            job,
+            "the job leads a group of its own"
+        );
+        restart(&run, leader.id());
+        leader.wait().unwrap();
+        let survived = !gone_within(job, std::time::Duration::from_secs(2));
+        end_own(job);
+        assert!(
+            !survived,
+            "a foreground job the provider still ran outlived its restart"
+        );
+    }
+
+    /// A leader that exits on its own takes its own group with it while it
+    /// is still held: its owner asks the record before the reap.
+    #[test]
+    fn a_leader_that_exits_on_its_own_takes_its_group_with_it_before_its_reap() {
+        let run = Run::new("macos-natural-exit").unwrap();
+        let (mut leader, member) = spawn_printing(&run, "sleep 301 & echo $!; read never");
+        // The leader exits; the test observes it as a zombie, as an owner
+        // observes with WNOWAIT.
+        unsafe { libc::kill(leader.id() as i32, libc::SIGKILL) };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while running(job) && std::time::Instant::now() < deadline {
+        while !process(leader.id()).is_ok_and(|found| found.exited) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the leader did not exit"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let survived = running(job);
-        end_own(job);
-        assert!(kept, "a provider restart ended a job in a group of its own");
-        assert!(!survived, "the run's stop left the job running");
+        assert!(
+            run.may_reap(),
+            "nothing was asked: the leader may be reaped"
+        );
+        leader.wait().unwrap();
+        let survived = !gone_within(member, std::time::Duration::from_secs(2));
+        end_own(member);
+        assert!(
+            !survived,
+            "a member of the exited leader's group outlived its reap"
+        );
+    }
+
+    /// A leader reaped without the record's leave: its group's ID may name
+    /// another group by now, so no end signals it by that ID.
+    #[test]
+    fn a_leader_reaped_behind_the_records_back_leaves_its_group_unsignalled() {
+        let run = Run::new("macos-reaped-leader").unwrap();
+        let (mut leader, member) = spawn_printing(&run, "sleep 301 & echo $!; read never");
+        unsafe { libc::kill(leader.id() as i32, libc::SIGKILL) };
+        leader.wait().unwrap();
+        let _ = run.may_reap();
+        let _ = run.end();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let untouched = running(member);
+        end_own(member);
+        assert!(
+            untouched,
+            "the group of a reaped leader was signalled by its ID"
+        );
     }
 
     /// A recorded group is signalled only while its leader is the process
@@ -628,7 +886,7 @@ mod macos_tests {
         let start = process(leader.id()).unwrap().start;
         let reused = RunGroup::recorded(leader.id(), start + 1);
         reused.end();
-        reused.end_tree_of(leader.id());
+        reused.select_tree_of(leader.id());
         std::thread::sleep(std::time::Duration::from_millis(200));
         let untouched = running(leader.id()) && running(member);
         run.end();
