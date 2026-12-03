@@ -9,16 +9,7 @@ mod send_point;
 /// times while the turn still runs. Then the turn ends normally.
 async fn arm_and_end_turn(team: &Team, now: u64, before_end: &[u64]) -> AgentWake {
     let store = &team.runtime.owned.durable_state_store;
-    let mut wake = crate::runtime::state::tool_dispatch::agent_wakes::new_wake(
-        &team.task,
-        "timer",
-        "heartbeat".into(),
-        now,
-    );
-    wake.state = "scheduled".into();
-    wake.next_due_ms = Some(now + 60_000);
-    wake.interval_ms = Some(60_000);
-    team.runtime.arm_wake_source(&team.task, &wake).unwrap();
+    let wake = arm_recurring(team, now, "heartbeat");
     for at in before_end {
         store
             .agent_lifecycle(Operation::FireWakes { now: now + at })
@@ -27,6 +18,27 @@ async fn arm_and_end_turn(team: &Team, now: u64, before_end: &[u64]) -> AgentWak
             .await
             .unwrap();
     }
+    end_child_turn(team).await;
+    wake
+}
+
+/// Arms a recurring check-in every minute, labelled `label`, in the child's turn.
+fn arm_recurring(team: &Team, now: u64, label: &str) -> AgentWake {
+    let mut wake = crate::runtime::state::tool_dispatch::agent_wakes::new_wake(
+        &team.task,
+        "timer",
+        label.into(),
+        now,
+    );
+    wake.state = "scheduled".into();
+    wake.next_due_ms = Some(now + 60_000);
+    wake.interval_ms = Some(60_000);
+    team.runtime.arm_wake_source(&team.task, &wake).unwrap();
+    wake
+}
+
+/// The child's turn ends normally.
+async fn end_child_turn(team: &Team) {
     team.runtime
         .apply_owned_structured_output_batch(
             &team.room,
@@ -61,7 +73,6 @@ async fn arm_and_end_turn(team: &Team, now: u64, before_end: &[u64]) -> AgentWak
             false,
         )
         .expect("the turn end is accepted");
-    wake
 }
 
 fn timer_turns(

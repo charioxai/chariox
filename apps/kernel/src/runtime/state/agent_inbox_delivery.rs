@@ -381,21 +381,15 @@ impl KernelRuntimeState {
         )?;
         let through = batch.last().map_or(event.sequence, |last| last.sequence);
         let attachment = self.ensure_agent_message_attachment(room, &target)?;
-        let workflow = match tasks.iter().find(|t| {
-            t.state == ExecutionState::Waiting
-                && (event.payload["task_id"].as_str() == Some(t.task_id.as_str())
-                    || event.payload["task_ids"].as_array().is_some_and(|ids| {
-                        ids.iter().any(|id| id.as_str() == Some(t.task_id.as_str()))
-                    }))
-        }) {
-            Some(task) => self.owned.agent_workflow_task_context(task)?,
-            None => None,
-        };
+        let WakeBatch {
+            text,
+            shown,
+            workflow,
+        } = self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
         let workflow_attachment = workflow
             .as_ref()
             .map(|(run, _)| crate::scheduler::runtime::workflow_prompt_source_attachment_id(run));
         let prompt_id = event.transport_prompt_id(leased);
-        let (text, shown) = self.wake_prompt_text(room, agent, &event, &batch, work.as_deref())?;
         let attachments = std::iter::once(&event)
             .chain(&batch)
             .map(|row| {
@@ -1299,7 +1293,7 @@ impl KernelRuntimeOwnedState {
     /// the dispatch may send: not when the bind withdrew a prompt that carries only fires their
     /// timers' cancels retired (row 619), then the dispatch ends the prompt
     /// (`end_withdrawn_prompt`); nor when it cut such fires out of a batch with live rows, then
-    /// the dispatch sends the prompt again, rendered from those rows (`cut_wake_text`).
+    /// the dispatch sends the prompt again, derived again from those rows (`cut_wake_batch`).
     pub(super) fn bind_agent_event_submission(
         &self,
         dispatch: &crate::app::KernelPromptDispatch,
@@ -1406,16 +1400,27 @@ pub(super) enum RelaySendBoundary {
     Cut,
 }
 
+/// What a wake's prompt carries, derived from its rows (row 619): its text, the rows whose text
+/// it shows, and the workflow context of the task the rows wake (`ledger::batch_woken_task`).
+/// Admission derives it from the rows it admits; every send of a prompt the send boundary cut
+/// rows out of derives it again from the rows the prompt still carries.
+pub(super) struct WakeBatch {
+    pub text: String,
+    pub shown: Vec<u64>,
+    pub workflow: Option<(String, String)>,
+}
+
 impl KernelRuntimeState {
-    /// The text of a prompt the send boundary cut retired fires out of, rendered from the rows it
-    /// still carries the way their delivery rendered it; `None` for a prompt nothing was cut out
-    /// of. Every send of the prompt uses it, so a restart never sends a cut fire either.
-    pub(super) fn cut_wake_text(
+    /// The prompt the send boundary cut retired fires out of, derived again from the rows it
+    /// still carries (`wake_batch`): a workflow context no remaining row wakes leaves the
+    /// prompt. `None` for a prompt nothing was cut out of. Every send of the prompt uses it, so a
+    /// restart never sends a cut fire either.
+    pub(super) fn cut_wake_batch(
         &self,
         room: &str,
         agent: &str,
         prompt: &str,
-    ) -> Result<Option<String>, DaemonError> {
+    ) -> Result<Option<WakeBatch>, DaemonError> {
         let store = &self.owned.durable_state_store;
         if !store.agent_prompt_was_cut(room, agent, prompt)? {
             return Ok(None);
@@ -1425,28 +1430,83 @@ impl KernelRuntimeState {
             return Ok(None);
         };
         let work = self.owned.sudo_work_task(room, agent);
-        let (text, _shown) = self.wake_prompt_text(room, agent, lead, batch, work.as_deref())?;
-        Ok(Some(text))
+        let tasks = store.agent_tasks(Some(room), Some(agent))?;
+        let wake = self.wake_batch(
+            room,
+            agent,
+            lead,
+            batch,
+            work.as_deref(),
+            &tasks,
+            Some(prompt),
+        )?;
+        if wake.workflow.is_none() {
+            self.owned.leave_cut_workflow(room, agent, prompt)?;
+        }
+        Ok(Some(wake))
     }
 
-    /// The prompt text of a wake for `lead` and its `batch`, and the rows whose text it shows.
-    fn wake_prompt_text(
+    /// The facts of a wake for `lead` and its `batch` (`WakeBatch`). `prompt` is the prompt the
+    /// rows already carry, `None` at their admission.
+    #[allow(clippy::too_many_arguments)]
+    fn wake_batch(
         &self,
         room: &str,
         agent: &str,
         lead: &ledger::InboxEvent,
         batch: &[ledger::InboxEvent],
         work: Option<&str>,
-    ) -> Result<(String, Vec<u64>), DaemonError> {
-        if let Some(brief) = self.parent_brief(agent, lead, batch) {
-            return Ok((brief, vec![lead.sequence]));
+        tasks: &[ledger::AgentTaskExecution],
+        prompt: Option<&str>,
+    ) -> Result<WakeBatch, DaemonError> {
+        let (text, shown) = match self.parent_brief(agent, lead, batch) {
+            Some(brief) => (brief, vec![lead.sequence]),
+            None => {
+                let after = self
+                    .owned
+                    .durable_state_store
+                    .agent_read_cursor(lead, work)?;
+                let wake = self.inline_wake(room, agent, lead, batch, after)?;
+                (wake.text, wake.shown)
+            }
+        };
+        let rows: Vec<_> = std::iter::once(lead).chain(batch).cloned().collect();
+        let workflow = match ledger::batch_woken_task(tasks, &rows, prompt) {
+            Some(task) => self.owned.agent_workflow_task_context(task)?,
+            None => None,
+        };
+        Ok(WakeBatch {
+            text,
+            shown,
+            workflow,
+        })
+    }
+}
+
+impl KernelRuntimeOwnedState {
+    /// A cut prompt whose remaining rows wake no task is no workflow node's turn: it leaves the
+    /// workflow context its admission gave it, before it is sent.
+    fn leave_cut_workflow(&self, room: &str, agent: &str, prompt: &str) -> Result<(), DaemonError> {
+        let session = self.session_store.get_session(room)?;
+        let Some(previous) = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .filter(|active| active.id() == prompt && active.workflow_run_id().is_some())
+        else {
+            return Ok(());
+        };
+        let mut replacement = previous.clone();
+        replacement.clear_workflow_context();
+        if !self.prompt_state_owner.replace_active_prompt_if_matches(
+            &session,
+            agent,
+            &previous,
+            replacement,
+        ) {
+            return Ok(());
         }
-        let after = self
-            .owned
-            .durable_state_store
-            .agent_read_cursor(lead, work)?;
-        let wake = self.inline_wake(room, agent, lead, batch, after)?;
-        Ok((wake.text, wake.shown))
+        let (active_prompt, queued_prompts) = self.prompt_state_owner.state_parts(&session, agent);
+        self.mirror_prompt_owner_agent_state(room, agent, active_prompt, queued_prompts)
     }
 }
 

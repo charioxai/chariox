@@ -492,13 +492,13 @@ impl KernelRuntimeState {
             // The send boundary cut retired fires out of this prompt's batch (now or before a
             // restart): what is sent is rendered from the rows it still carries.
             if !dispatch.steering {
-                if let Some(text) = self.cut_wake_text(
+                if let Some(wake) = self.cut_wake_batch(
                     &dispatch.session_id,
                     &dispatch.agent_id,
                     &dispatch.prompt_id,
                 )? {
-                    if text != dispatch.prompt {
-                        dispatch.to_mut().prompt = text;
+                    if wake.text != dispatch.prompt {
+                        dispatch.to_mut().prompt = wake.text;
                     }
                 }
             }
@@ -510,12 +510,12 @@ impl KernelRuntimeState {
                 if owned.prompt_withdrawn_at_send(&dispatch)? {
                     self.end_withdrawn_prompt(&dispatch).await?;
                 } else if self
-                    .cut_wake_text(
+                    .cut_wake_batch(
                         &dispatch.session_id,
                         &dispatch.agent_id,
                         &dispatch.prompt_id,
                     )?
-                    .is_some_and(|text| text != sent)
+                    .is_some_and(|wake| wake.text != sent)
                 {
                     // This send's boundary cut a fire out: send the rest again.
                     continue;

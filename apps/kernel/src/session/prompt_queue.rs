@@ -762,6 +762,13 @@ impl PromptQueueItem {
         self
     }
 
+    /// The prompt is no workflow node's turn any more: the rows that made it one were cut out of
+    /// it before it was sent (row 619).
+    pub(crate) fn clear_workflow_context(&mut self) {
+        self.workflow_run_id = None;
+        self.workflow_node_run_id = None;
+    }
+
     pub fn with_prompt_origin(mut self, prompt_origin: PromptOrigin) -> Self {
         self.prompt_origin = prompt_origin;
         self

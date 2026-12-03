@@ -774,14 +774,57 @@ fn send_boundary(
     if lead.target_prompt_id.is_some() || !batch.iter().any(unsent_retired) {
         return Ok(SendBoundary::Send);
     }
-    for mut e in batch.into_iter().filter(unsent_retired) {
+    let (cut, surviving): (Vec<_>, Vec<_>) = batch.into_iter().partition(unsent_retired);
+    for mut e in cut {
         e.state = "expired".into();
         e.prompt_id = None;
         e.payload[CUT_FROM_PROMPT] = prompt.into();
         save_event(tx, &e)?;
         super::wakes::record_delivery(tx, &e)?;
     }
+    release_unwoken_tasks(tx, &lead.room_id, &lead.agent_id, prompt, &surviving)?;
     Ok(SendBoundary::Cut)
+}
+
+/// The cut took rows out of a prompt's batch: the task the prompt resumed is derived again from
+/// the rows it still carries (`batch_woken_task`). A task none of them wakes waits again, with
+/// the wait it kept for the send, and the prompt is a turn of its own, the one its rows would
+/// have started alone: the task gives the prompt up and the prompt gets its own task.
+fn release_unwoken_tasks(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+    prompt: &str,
+    surviving: &[InboxEvent],
+) -> Result<(), DaemonError> {
+    let tasks = live_tasks(tx, room, agent)?;
+    let woken = batch_woken_task(&tasks, surviving, Some(prompt)).map(|t| t.task_id.clone());
+    for mut t in tasks {
+        if !resumed_unsent(&t, prompt) || woken.as_deref() == Some(t.task_id.as_str()) {
+            continue;
+        }
+        let took_turn = t.prompt_id == prompt;
+        t.state = ExecutionState::Waiting;
+        t.pending_prompt_id = None;
+        if took_turn {
+            t.prompt_id = t.task_id.clone();
+        }
+        t.revision += 1;
+        save(tx, &t)?;
+        if took_turn {
+            let mut own = new_admitted_task(
+                tx,
+                room.into(),
+                agent.into(),
+                prompt.into(),
+                None,
+                crate::session::unix_epoch_ms(),
+            )?;
+            own.owner_user_id = t.owner_user_id.clone();
+            save(tx, &own)?;
+        }
+    }
+    Ok(())
 }
 
 /// Names the prompt a retired fire was cut out of at its send boundary.
@@ -913,18 +956,49 @@ pub(crate) fn woken_task<'a>(
     tasks: &'a [AgentTaskExecution],
     e: &InboxEvent,
 ) -> Option<&'a AgentTaskExecution> {
-    if e.kind == "message" {
-        return None;
-    }
-    tasks.iter().find(|t| {
-        t.room_id == e.room_id
-            && t.agent_id == e.agent_id
-            && t.state == ExecutionState::Waiting
-            && (e.payload.get("task_id").and_then(serde_json::Value::as_str)
-                == Some(t.task_id.as_str())
-                || e.payload["task_ids"].as_array().is_some_and(|ids| {
-                    ids.iter().any(|id| id.as_str() == Some(t.task_id.as_str()))
-                }))
+    tasks
+        .iter()
+        .find(|t| t.state == ExecutionState::Waiting && names_task(e, t))
+}
+
+/// Whether `e` is for `t`'s wait: a row other than a message that names it by `task_id` or
+/// among its `task_ids`.
+fn names_task(e: &InboxEvent, t: &AgentTaskExecution) -> bool {
+    e.kind != "message"
+        && t.room_id == e.room_id
+        && t.agent_id == e.agent_id
+        && (e.payload.get("task_id").and_then(serde_json::Value::as_str)
+            == Some(t.task_id.as_str())
+            || e.payload["task_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(t.task_id.as_str()))))
+}
+
+/// A task `prompt` resumed whose wait it still holds for its send: the prompt took the task
+/// before any of it reached the provider.
+fn resumed_unsent(t: &AgentTaskExecution, prompt: &str) -> bool {
+    t.state == ExecutionState::Working
+        && t.wait.is_some()
+        && t.task_id != prompt
+        && (t.pending_prompt_id.as_deref() == Some(prompt) || t.prompt_id == prompt)
+}
+
+/// The task a batch's rows wake, and whose wait its send consumes (row 619): the first row, in
+/// order, that names a task waiting for it, the way admission takes the rows (`WakeSlot`).
+/// `prompt` is the prompt the rows already carry: the task it resumed keeps its wait until the
+/// send, so it still counts as waiting. Admission and the send boundary derive the batch from its
+/// rows with this one rule, before and after the boundary cut rows out of it.
+pub(crate) fn batch_woken_task<'a>(
+    tasks: &'a [AgentTaskExecution],
+    rows: &[InboxEvent],
+    prompt: Option<&str>,
+) -> Option<&'a AgentTaskExecution> {
+    rows.iter().find_map(|e| {
+        tasks.iter().find(|t| {
+            names_task(e, t)
+                && (t.state == ExecutionState::Waiting
+                    || prompt.is_some_and(|prompt| resumed_unsent(t, prompt)))
+        })
     })
 }
 

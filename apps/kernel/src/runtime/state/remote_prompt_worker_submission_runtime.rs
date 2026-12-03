@@ -880,13 +880,14 @@ impl KernelRuntimeState {
         unexpected_response_message: &'static str,
     ) -> RemotePromptSubmissionAttempt {
         // The send boundary cut retired fires out of this prompt's batch (in an earlier attempt or
-        // before a restart): what is relayed is rendered from the rows it still carries.
-        let prompt = match self.cut_wake_text(
+        // before a restart): what is relayed is derived from the rows it still carries.
+        let (prompt, cut_workflow) = match self.cut_wake_batch(
             &dispatch.session_id,
             &dispatch.agent_id,
             &dispatch.prompt_id,
         ) {
-            Ok(cut) => cut.unwrap_or(prompt),
+            Ok(Some(wake)) => (wake.text, wake.workflow.is_none()),
+            Ok(None) => (prompt, false),
             Err(error) => {
                 return RemotePromptSubmissionAttempt {
                     result: Err(error),
@@ -935,7 +936,7 @@ impl KernelRuntimeState {
         }
         let skill_session_id = dispatch.session_id.clone();
         let skill_prompt_id = dispatch.prompt_id.clone();
-        let workflow_context = dispatch.workflow_context.clone();
+        let workflow_context = dispatch.workflow_context.clone().filter(|_| !cut_workflow);
         let git_context = remote_git_turn_context(dispatch);
         let callback_state = self.clone();
         let send_dispatch = dispatch.clone();

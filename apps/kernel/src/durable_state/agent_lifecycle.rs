@@ -77,6 +77,7 @@ mod tests;
 mod transition_log;
 mod transitions;
 mod types;
+pub(crate) use delivery::batch_woken_task;
 pub(crate) use types::{DelegateGoneReason, ReplyOutcome};
 #[cfg(test)]
 mod wait_recheck_tests;

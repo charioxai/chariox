@@ -426,3 +426,168 @@ async fn a_cancelled_fire_following_a_leased_message_is_cut_from_the_relay() {
     leased_batch_relays_no_cancelled_fire("recurring-cut-relay-follower", Cancelled::Follower)
         .await;
 }
+
+/// Review of #1889 (round 9, design H): what a batch carries is derived from its rows, at
+/// admission and again from the rows the send boundary leaves it.
+///
+/// The child's turn arms its recurring check-in and then waits on another timer, so its task is
+/// Waiting when the schedule fires.
+async fn arm_and_wait(team: &Team, now: u64) -> AgentWake {
+    let store = &team.runtime.owned.durable_state_store;
+    let wake = arm_recurring(team, now, "heartbeat");
+    let mut later = crate::runtime::state::tool_dispatch::agent_wakes::new_wake(
+        &team.task,
+        "timer",
+        "the release window".into(),
+        now,
+    );
+    later.state = "scheduled".into();
+    later.next_due_ms = Some(now + 3_600_000);
+    team.runtime.arm_wake_source(&team.task, &later).unwrap();
+    store
+        .agent_lifecycle(Operation::Yield {
+            task: team.task.task_id.clone(),
+            prompt: team.task.prompt_id.clone(),
+            registrations: vec![later.registration_id.clone()],
+            cursor: 0,
+            deadline: Some(now + 3_600_000),
+            reason: "Wait for the release window".into(),
+            now,
+        })
+        .unwrap();
+    end_child_turn(team).await;
+    assert_eq!(
+        child_task(team).state,
+        ExecutionState::Waiting,
+        "the child's task waits"
+    );
+    wake
+}
+
+fn child_task(team: &Team) -> AgentTaskExecution {
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_task(&team.task.task_id)
+        .unwrap()
+        .unwrap()
+}
+
+fn message_prompt(team: &Team, message: u64) -> String {
+    team.runtime
+        .owned
+        .durable_state_store
+        .agent_inbox_event(message)
+        .unwrap()
+        .unwrap()
+        .0
+        .prompt_id
+        .unwrap()
+}
+
+/// The fire resumed the Waiting task when its batch was admitted.
+fn assert_fire_resumed_the_task(team: &Team, prompt: &str) {
+    let task = child_task(team);
+    assert!(
+        task.state == ExecutionState::Working
+            && (task.prompt_id == prompt || task.pending_prompt_id.as_deref() == Some(prompt)),
+        "the fire's batch resumed the waiting task: {task:?}"
+    );
+}
+
+/// The cut took the only row that woke the task out of the batch: the task waits again with its
+/// wait, and the message runs as an ordinary turn of its own, no continuation of that task.
+fn assert_task_kept_waiting(team: &Team, prompt: &str) {
+    let task = child_task(team);
+    assert_eq!(
+        (&task.state, task.pending_prompt_id.as_deref()),
+        (&ExecutionState::Waiting, None),
+        "the task the cut fire woke waits again: {task:?}"
+    );
+    assert!(task.wait.is_some(), "the task keeps its wait: {task:?}");
+    assert_ne!(
+        task.prompt_id, prompt,
+        "the message's turn is not the task's: {task:?}"
+    );
+    let turn = team
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_turn_task(&team.room, &team.child, prompt)
+        .unwrap();
+    assert!(
+        turn.as_ref()
+            .is_none_or(|t| t.task_id == prompt && t.state == ExecutionState::Working),
+        "the message runs as an ordinary turn of its own: {turn:?}"
+    );
+}
+
+/// Finding 1, local child: a recurring fire admitted while its task waits, with a message in the
+/// same batch; the person cancels the schedule while the batch waits for the provider lane.
+async fn local_cut_keeps_the_task_waiting(label: &str, cancelled: Cancelled) {
+    let team = team_with(label, None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_wait(&team, now).await;
+    let lanes = &team.runtime.provider_runtime_lanes;
+    let held = lanes.acquire(&team.child_run).await;
+    let waiting = lanes.notify_on_next_acquire_for_tests(&team.child_run);
+    let (message, fire) = deliver_message_and_fire(&team, &wake, now, cancelled).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the batch's dispatch waits for the provider lane");
+    let prompt = message_prompt(&team, message);
+    assert_fire_resumed_the_task(&team, &prompt);
+    cancel_schedule(&team, &wake);
+    drop(held);
+    let sent = wait_for_local_send(&prompt).await;
+    assert_sent_without_the_fire(&team, message, fire, &prompt, &sent);
+    assert_task_kept_waiting(&team, &prompt);
+}
+
+/// The texts the local send boundary let through for `prompt`, once the dispatch settled.
+async fn wait_for_local_send(prompt: &str) -> Vec<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::runtime::state::agent_inbox_delivery::sent_prompts_for_test(prompt).is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    crate::runtime::state::agent_inbox_delivery::sent_prompts_for_test(prompt)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_fire_that_woke_a_waiting_task_leaves_it_waiting() {
+    local_cut_keeps_the_task_waiting("recurring-cut-waiting-lead", Cancelled::Lead).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_follower_fire_that_woke_a_waiting_task_leaves_it_waiting() {
+    local_cut_keeps_the_task_waiting("recurring-cut-waiting-follower", Cancelled::Follower).await;
+}
+
+/// Finding 1, leased child: the same batch waits for the leased agent's lane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_leased_fire_that_woke_a_waiting_task_leaves_it_waiting() {
+    let label = "recurring-cut-relay-waiting";
+    let team = team_with(label, None, false).await;
+    let now = crate::session::unix_epoch_ms();
+    let wake = arm_and_wait(&team, now).await;
+    let mut worker = lease_child(&team, label).await;
+    let lane = team
+        .runtime
+        .leased_agent_operations
+        .lock(&worker.leased)
+        .await;
+    let (message, fire) = deliver_message_and_fire(&team, &wake, now, Cancelled::Lead).await;
+    let prompt = message_prompt(&team, message);
+    wait_for_stage(&team, &prompt, "leased_agent_lane_wait_started").await;
+    assert_fire_resumed_the_task(&team, &prompt);
+    cancel_schedule(&team, &wake);
+    drop(lane);
+    let sent = worker
+        .relayed_prompts(std::time::Duration::from_secs(3))
+        .await;
+    assert_sent_without_the_fire(&team, message, fire, &prompt, &sent);
+    assert_task_kept_waiting(&team, &prompt);
+}
