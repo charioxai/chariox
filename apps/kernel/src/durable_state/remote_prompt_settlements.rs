@@ -34,6 +34,10 @@ pub(crate) struct RemotePromptSettlement {
     pub(crate) diagnostic: Option<String>,
     #[serde(default)]
     pub(crate) kind: RemotePromptEndingKind,
+    /// The worker run the agent's binding held when the ending committed: finishing the ending
+    /// clears it, unless a later turn bound its own run since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bound_worker_run: Option<String>,
 }
 
 /// How the leased turn ended, which decides the effects that follow it.
@@ -76,6 +80,7 @@ impl RemotePromptSettlement {
             failure,
             diagnostic,
             kind: RemotePromptEndingKind::TurnEnded,
+            bound_worker_run: None,
         }
     }
 
@@ -179,6 +184,13 @@ pub(super) fn finish_in(
 }
 
 impl DurableKernelStateStore {
+    /// Whether the home committed the ending of `prompt_id` and has not finished it yet; an
+    /// unreadable store counts as not committed.
+    pub(crate) fn remote_prompt_ending_pending(&self, session_id: &str, prompt_id: &str) -> bool {
+        self.pending_remote_prompt_settlement(session_id, prompt_id)
+            .is_ok_and(|pending| pending.is_some())
+    }
+
     /// The ending of `prompt_id` the home committed and has not finished yet.
     pub(crate) fn pending_remote_prompt_settlement(
         &self,

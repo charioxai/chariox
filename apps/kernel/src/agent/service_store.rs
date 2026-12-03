@@ -621,6 +621,15 @@ impl AgentServiceStore {
             .set_remote_execution_active_worker_provider_run_id(agent_id, provider_run_id)
     }
 
+    pub fn clear_remote_execution_active_worker_provider_run_id_if(
+        &self,
+        agent_id: &str,
+        provider_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        self.write()
+            .clear_remote_execution_active_worker_provider_run_id_if(agent_id, provider_run_id)
+    }
+
     pub fn clear_remote_execution(&self, agent_id: &str) -> Result<AgentInstance, DaemonError> {
         self.write().clear_remote_execution(agent_id)
     }

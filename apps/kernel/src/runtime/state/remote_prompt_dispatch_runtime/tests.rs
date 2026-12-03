@@ -2227,6 +2227,133 @@ mod receipt_reconciliation {
         termination
     }
 
+    /// Fails every write that clears `agent_id`'s worker run, until the trigger is dropped.
+    fn fail_worker_run_unbinding(
+        runtime: &KernelRuntimeState,
+        agent_id: &str,
+    ) -> rusqlite::Connection {
+        let fault = rusqlite::Connection::open(runtime.owned.durable_state_store.path())
+            .expect("durable store should open");
+        fault
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_worker_run_unbinding BEFORE INSERT ON durable_state_events
+                 WHEN NEW.kind = 'agent.updated' AND NEW.subject_id = '{agent_id}'
+                   AND json_extract(NEW.payload_json, '$.source') = 'remote_worker_run_changed'
+                   AND json_extract(NEW.payload_json,
+                       '$.agent.remote_execution.active_worker_provider_run_id') IS NULL
+                 BEGIN SELECT RAISE(FAIL, 'injected worker run unbinding failure'); END;"
+            ))
+            .expect("fault trigger should install");
+        fault
+    }
+
+    // Review P1 (#1850 r9): the ending commits, then clearing the agent's worker run fails once.
+    // The home still lets the ended prompt go and its queue goes on; the home itself clears the
+    // ended worker run and finishes the ending once, without a receipt retry or a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_worker_run_unbinding_after_the_ending_commit_keeps_the_queue_moving() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = make_receipt_reconciliation_fixture(&relay_url, "unbinding-fails").await;
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.agent_id.clone();
+        let prompt_id = fixture.dispatch.prompt_id.clone();
+        let successor_prompt_id = fixture.successor_prompt_id.clone();
+        let reason = "The worker restarted while starting this turn, so it may have partly run.";
+        let worker_run = "worker-run-unbinding";
+        let owned = &fixture.runtime.owned;
+        let mut config = owned.config_projection.snapshot();
+        config.room_agent_tools = true;
+        owned.config_projection.update(config);
+        owned
+            .agent_store
+            .set_remote_execution_active_worker_provider_run_id(
+                &agent_id,
+                Some(worker_run.to_string()),
+            )
+            .expect("the worker run should bind");
+        let binding = owned
+            .agent_store
+            .get_agent(&agent_id)
+            .expect("home agent should exist")
+            .remote_execution()
+            .cloned()
+            .expect("home agent should be leased");
+        let fault = fail_worker_run_unbinding(&fixture.runtime, &agent_id);
+        // Whatever this run reports, its unbinding failed after the commit.
+        let _ = fixture
+            .runtime
+            .settle_remote_prompt_receipt(
+                &session_id,
+                &agent_id,
+                super::super::super::remote_prompt_lifecycle_runtime::RemotePromptReceipt {
+                    prompt_id: &prompt_id,
+                    binding: &binding,
+                    provider_run_id: worker_run,
+                    termination: Some(lost_worker_termination(reason)),
+                    diagnostic: None,
+                },
+                None,
+            )
+            .await;
+        let session = owned
+            .session_store
+            .get_session(&session_id)
+            .expect("home session should remain");
+        assert_eq!(
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+                .map(|prompt| prompt.id().to_string()),
+            None,
+            "the committed ending lets its prompt go at home"
+        );
+        let successor = owned
+            .advance_next_queued_remote_prompt_dispatch(&session_id, &agent_id)
+            .expect("the successor should advance")
+            .and_then(|submission| submission.remote_dispatch)
+            .expect("the queued successor starts behind the ended turn");
+        assert_eq!(successor.prompt_id, successor_prompt_id);
+        fault
+            .execute_batch("DROP TRIGGER fail_worker_run_unbinding;")
+            .expect("fault trigger should drop");
+        // Nothing else starts a retry here: the home finishes the recorded ending itself.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while owned
+            .durable_state_store
+            .pending_remote_prompt_settlement(&session_id, &prompt_id)
+            .expect("settlement records should load")
+            .is_some()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the home never finished the ending"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_committed_ending_finished(
+            &fixture.runtime,
+            &session_id,
+            &agent_id,
+            &prompt_id,
+            reason,
+            None,
+        );
+        assert_ne!(
+            owned
+                .agent_store
+                .get_agent(&agent_id)
+                .expect("home agent should exist")
+                .remote_execution()
+                .and_then(|binding| binding.active_worker_provider_run_id.clone())
+                .as_deref(),
+            Some(worker_run),
+            "the ended worker run no longer binds the agent"
+        );
+    }
+
     // Review P2 (#1850 r9): the restart resume reads the pending ending and pauses before it
     // claims it; the receipt retry finishes the ending meanwhile. The resume then finds nothing
     // left to finish: one finished event.

@@ -96,7 +96,7 @@ impl KernelRuntimeOwnedState {
                     let record = rejection.map(|error| {
                         let mut ended = previous.clone();
                         ended.set_status(crate::session::PromptStatus::Cancelled);
-                        crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::dispatch_rejected(
+                        let mut record = crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::dispatch_rejected(
                             &dispatch.session_id,
                             &dispatch.agent_id,
                             ended,
@@ -106,7 +106,12 @@ impl KernelRuntimeOwnedState {
                                 &dispatch.worker_kernel_id,
                             ),
                             error.to_string(),
-                        )
+                        );
+                        // Finishing the refusal clears the run the agent still holds.
+                        record.bound_worker_run = agent
+                            .remote_execution()
+                            .and_then(|binding| binding.active_worker_provider_run_id.clone());
+                        record
                     });
                     // Persist under the ownership locks so a successor cannot
                     // race the durable commit. This briefly blocks readers.
@@ -127,10 +132,14 @@ impl KernelRuntimeOwnedState {
                         )?;
                         return Err(error);
                     }
-                    agents.set_remote_execution_active_worker_provider_run_id(
-                        &dispatch.agent_id,
-                        delivered_run_id.map(str::to_string),
-                    )?;
+                    // A refusal's record is committed: nothing after it may fail, so its
+                    // finisher clears the worker run.
+                    if record.is_none() {
+                        agents.set_remote_execution_active_worker_provider_run_id(
+                            &dispatch.agent_id,
+                            delivered_run_id.map(str::to_string),
+                        )?;
+                    }
                     if delivered_run_id.is_some() {
                         if agent.state() == crate::agent::AgentState::Error {
                             agents.set_agent_state(
@@ -502,12 +511,12 @@ impl KernelRuntimeOwnedState {
             receipt,
         )?;
         let completed = settlement.prompt.clone();
-        let session = self.session_store.get_session(session_id)?;
-        // The queue goes on even if this fails: finishing the record writes it again.
-        if let Err(error) = self.record_remote_prompt_ending_steps(&settlement, true) {
+        // Before any successor starts; the queue goes on even if this fails: finishing the
+        // record does what is left.
+        if let Err(error) = self.record_committed_remote_prompt_ending(session_id, completed.id()) {
             crate::logging::warn_with_fields(
                 "daemon.remote_prompt_dispatch",
-                "a leased turn's ending is committed but its history is not written yet",
+                "a leased turn's ending is committed but not all of it is written yet",
                 serde_json::json!({
                     "session_id": session_id,
                     "agent_id": agent_id,
@@ -516,6 +525,7 @@ impl KernelRuntimeOwnedState {
                 }),
             );
         }
+        let session = self.session_store.get_session(session_id)?;
         let started_next = if let Some(expected_next) = next_queued_prompt {
             match self.begin_managed_activity_admission() {
                 Err(_) => None,
@@ -580,9 +590,9 @@ impl KernelRuntimeOwnedState {
     }
 
     /// Removes the exact active prompt of a leased turn that ended, and records its settlement,
-    /// in one durable write. If it fails the prompt stays active for a retry; once written,
-    /// whatever of the settlement did not happen yet resumes from the record (right after it, on
-    /// a retry of the receipt, or after a restart).
+    /// in one durable write. If it fails the prompt stays active for a retry; once written, the
+    /// prompt leaves the prompt owner and every other effect of the ending is a step of the
+    /// record's finisher (right after it, on a retry of the receipt, or after a restart).
     #[expect(
         clippy::too_many_arguments,
         reason = "Keep the receipt binding and native failure separate from process termination evidence"
@@ -610,7 +620,7 @@ impl KernelRuntimeOwnedState {
                 receipt.map(|(prompt, _)| prompt),
                 |previous, queued| {
                     // Lock order: activity -> session -> prompt owner -> agent.
-                    let mut agents = self.agent_store.write();
+                    let agents = self.agent_store.write();
                     let agent = agents.get_agent(agent_id)?;
                     if agent.session_id() != session_id {
                         return Err(DaemonError::AgentNotInSession {
@@ -632,7 +642,7 @@ impl KernelRuntimeOwnedState {
                     }
                     let mut ended = previous.clone();
                     ended.set_status(crate::session::PromptStatus::Completed);
-                    let record = crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::new(
+                    let mut record = crate::durable_state::remote_prompt_settlements::RemotePromptSettlement::new(
                         session_id,
                         agent_id,
                         ended,
@@ -645,6 +655,9 @@ impl KernelRuntimeOwnedState {
                         failure.clone(),
                         diagnostic.map(str::to_string),
                     );
+                    record.bound_worker_run = agent
+                        .remote_execution()
+                        .and_then(|binding| binding.active_worker_provider_run_id.clone());
                     let mirrored = sessions.mirror_agent_prompt_state(
                         session_id,
                         agent_id,
@@ -666,12 +679,8 @@ impl KernelRuntimeOwnedState {
                         )?;
                         return Err(error);
                     }
-                    agents.set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
-                    // A failed turn puts its agent in Error here, once: finishing its record
-                    // later never puts Error over a turn that started since.
-                    if record.failed() {
-                        agents.set_agent_state(agent_id, crate::agent::AgentState::Error)?;
-                    }
+                    // Nothing after the commit may fail here: the ended worker run, the agent's
+                    // Error and the rest are the record's finisher steps.
                     settlement = Some(record);
                     Ok(())
                 },
