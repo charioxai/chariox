@@ -741,3 +741,326 @@ fn broker_cas_write_and_remove_detect_concurrent_host_edits() {
         .unwrap();
     assert_eq!(fs::read(granted.join("doc.md")).unwrap(), b"v3-merged");
 }
+
+#[test]
+fn publication_boundary_serializes_across_independent_store_handles() {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    let tmp = TempDir::new("independent-handles-fence");
+    let db_path = tmp.path().join("grants.sqlite");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+
+    // Open TWO completely independent `FolderGrantStore::open` handles against the exact
+    // same SQLite file (not `.clone()`).
+    let writer_store = FolderGrantStore::open(&db_path).unwrap();
+    let revoker_store = FolderGrantStore::open(&db_path).unwrap();
+
+    let grant = writer_store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "Shared Fence Write".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    // Part 1: independent handle `revoke` MUST serialize against `write_file` boundary.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_hook = Arc::clone(&gate);
+    let w_gid = grant.grant_id.clone();
+    let w_store = writer_store.clone();
+    let writer = std::thread::spawn(move || {
+        w_store.write_file_with_boundary_hook(
+            "owner-1",
+            "inst-1",
+            &w_gid,
+            "shared/out.txt",
+            b"from-handle-1",
+            move || {
+                let (lock, cv) = &*gate_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv.wait(state).unwrap();
+                }
+                Ok(())
+            },
+        )
+    });
+
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    let revoke_done = Arc::new(Mutex::new(false));
+    let revoke_done_t = Arc::clone(&revoke_done);
+    let r_gid = grant.grant_id.clone();
+    let r_store = revoker_store.clone();
+    let revoker = std::thread::spawn(move || {
+        r_store.revoke("owner-1", &r_gid).unwrap();
+        *revoke_done_t.lock().unwrap() = true;
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !*revoke_done.lock().unwrap(),
+        "independent FolderGrantStore::open handle must block revoke while another handle holds publication fence"
+    );
+
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+    writer.join().unwrap().unwrap();
+    revoker.join().unwrap();
+    assert!(*revoke_done.lock().unwrap());
+    assert_eq!(
+        fs::read(granted.join("shared/out.txt")).unwrap(),
+        b"from-handle-1"
+    );
+    assert_eq!(
+        writer_store
+            .write_file(
+                "owner-1",
+                "inst-1",
+                &grant.grant_id,
+                "shared/late.txt",
+                b"no"
+            )
+            .unwrap_err()
+            .code(),
+        "GRANT_REVOKED"
+    );
+
+    // Part 2: independent handle `revoke_for_installation` MUST serialize against `remove_file`.
+    let grant2 = writer_store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-2".to_string(),
+            label: "Shared Fence Remove".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let gate2 = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate2_hook = Arc::clone(&gate2);
+    let rm_gid = grant2.grant_id.clone();
+    let rm_store = writer_store.clone();
+    let remover = std::thread::spawn(move || {
+        rm_store.remove_file_with_boundary_hook(
+            "owner-1",
+            "inst-2",
+            &rm_gid,
+            "shared/out.txt",
+            move || {
+                let (lock, cv) = &*gate2_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv.wait(state).unwrap();
+                }
+                Ok(())
+            },
+        )
+    });
+
+    {
+        let (lock, cv) = &*gate2;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    let inst_revoke_done = Arc::new(Mutex::new(false));
+    let inst_revoke_done_t = Arc::clone(&inst_revoke_done);
+    let revoker2 = std::thread::spawn(move || {
+        let count = revoker_store
+            .revoke_for_installation("owner-1", "inst-2")
+            .unwrap();
+        assert_eq!(count, 1);
+        *inst_revoke_done_t.lock().unwrap() = true;
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !*inst_revoke_done.lock().unwrap(),
+        "independent handle revoke_for_installation must block while remove holds publication fence"
+    );
+
+    {
+        let (lock, cv) = &*gate2;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+    remover.join().unwrap().unwrap();
+    revoker2.join().unwrap();
+    assert!(!granted.join("shared/out.txt").exists());
+}
+
+#[test]
+fn broker_cas_atomic_syscalls_preserve_host_edits_inside_publication_gap() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new("cas-gap-race");
+    let granted = tmp.path().join("workspace");
+    fs::create_dir_all(&granted).unwrap();
+    fs::write(granted.join("inplace.md"), b"v1-base").unwrap();
+    fs::write(granted.join("atomic.md"), b"v1-base").unwrap();
+    fs::write(granted.join("deleted.md"), b"v1-base").unwrap();
+    fs::write(granted.join("remove-race.md"), b"v1-base").unwrap();
+    let v1_hash: [u8; 32] = Sha256::digest(b"v1-base").into();
+
+    let store = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let grant = store
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-1".to_string(),
+            label: "CAS Gap".to_string(),
+            root_path: granted.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    // Case A: new-file create (`expected = None`) where host creates the file AFTER pre-check,
+    // right before atomic `linkat` no-replace publication.
+    let target_new = granted.join("race-create.md");
+    let err = store
+        .write_file_if_base_matches_with_boundary_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "race-create.md",
+            b"harness-new",
+            None,
+            move || {
+                fs::write(&target_new, b"host-created-in-gap").unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "CONFLICT");
+    assert_eq!(
+        fs::read(granted.join("race-create.md")).unwrap(),
+        b"host-created-in-gap",
+        "atomic no-replace create must never overwrite concurrently created host file"
+    );
+
+    // Case B: replacement (`expected = Some(v1)`) where host edits file IN PLACE inside the gap.
+    let target_inplace = granted.join("inplace.md");
+    let err = store
+        .write_file_if_base_matches_with_boundary_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "inplace.md",
+            b"harness-v2",
+            Some(v1_hash),
+            move || {
+                fs::write(&target_inplace, b"host-inplace-edit-in-gap").unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "CONFLICT");
+    assert_eq!(
+        fs::read(granted.join("inplace.md")).unwrap(),
+        b"host-inplace-edit-in-gap",
+        "atomic swap-and-verify must restore in-place host edit made inside the gap"
+    );
+
+    // Case C: replacement (`expected = Some(v1)`) where host atomically renames a new inode over
+    // the file inside the gap (standard native editor save behavior).
+    let target_atomic = granted.join("atomic.md");
+    let tmp_editor = granted.join("editor-save.tmp");
+    let err = store
+        .write_file_if_base_matches_with_boundary_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "atomic.md",
+            b"harness-v2",
+            Some(v1_hash),
+            move || {
+                fs::write(&tmp_editor, b"host-atomic-rename-in-gap").unwrap();
+                fs::rename(&tmp_editor, &target_atomic).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "CONFLICT");
+    assert_eq!(
+        fs::read(granted.join("atomic.md")).unwrap(),
+        b"host-atomic-rename-in-gap",
+        "atomic swap-and-verify must restore host file replaced via atomic rename in gap"
+    );
+
+    // Case D: replacement (`expected = Some(v1)`) where host deletes file inside the gap.
+    let target_deleted = granted.join("deleted.md");
+    let err = store
+        .write_file_if_base_matches_with_boundary_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "deleted.md",
+            b"harness-v2",
+            Some(v1_hash),
+            move || {
+                fs::remove_file(&target_deleted).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "CONFLICT");
+    assert!(
+        !granted.join("deleted.md").exists(),
+        "concurrently deleted host file must not be resurrected by stale replacement"
+    );
+
+    // Case E: CAS removal (`expected = Some(v1)`) where host edits file inside the gap.
+    let target_rm = granted.join("remove-race.md");
+    let err = store
+        .remove_file_if_base_matches_with_boundary_hook(
+            "owner-1",
+            "inst-1",
+            &grant.grant_id,
+            "remove-race.md",
+            v1_hash,
+            move || {
+                fs::write(&target_rm, b"host-saved-before-remove").unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "CONFLICT");
+    assert_eq!(
+        fs::read(granted.join("remove-race.md")).unwrap(),
+        b"host-saved-before-remove",
+        "quarantine-and-verify remove must restore concurrently modified host file"
+    );
+
+    // Verify zero leftover temporary staging or quarantine files remain in the workspace.
+    let leftovers: Vec<String> = fs::read_dir(&granted)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(".chariox-stage-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "unexpected leftover temp files after conflict recovery: {leftovers:?}"
+    );
+}

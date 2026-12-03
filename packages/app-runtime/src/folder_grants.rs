@@ -8,9 +8,12 @@
 mod fs_broker;
 mod store;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -94,17 +97,118 @@ pub struct CreateFolderGrant {
     pub access_mode: FolderAccessMode,
 }
 
+/// Shared publication/revocation fence keyed by canonical SQLite database path.
+///
+/// Guarantees that even independently opened `FolderGrantStore::open` handles (or
+/// separate OS processes via advisory `flock` on `<db>.pub.lock`) strictly serialize
+/// grant verification + filesystem publication (`mkdirat`/`renameat`/`unlinkat`)
+/// against `revoke` and `revoke_for_installation`.
+struct SharedDbFence {
+    /// Store-wide fence serializing `revoke_for_installation` against in-flight boundaries.
+    installation_revoke_lock: RwLock<()>,
+    /// Per-grant lock serializing final filesystem mutations with per-grant `revoke`.
+    grant_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Cross-process advisory lock file (`<canonical_db>.pub.lock`), `None` for in-memory DBs.
+    flock_path: Option<PathBuf>,
+}
+
+impl SharedDbFence {
+    fn new_in_memory() -> Self {
+        Self {
+            installation_revoke_lock: RwLock::new(()),
+            grant_locks: Mutex::new(HashMap::new()),
+            flock_path: None,
+        }
+    }
+
+    fn for_db_path(canonical_db: PathBuf) -> Arc<Self> {
+        static REGISTRY: OnceLock<Mutex<BTreeMap<PathBuf, Arc<SharedDbFence>>>> = OnceLock::new();
+        let registry = REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut map = registry.lock().expect("db fence registry poisoned");
+        map.entry(canonical_db.clone())
+            .or_insert_with(|| {
+                let mut os = canonical_db.into_os_string();
+                os.push(".pub.lock");
+                Arc::new(SharedDbFence {
+                    installation_revoke_lock: RwLock::new(()),
+                    grant_locks: Mutex::new(HashMap::new()),
+                    flock_path: Some(PathBuf::from(os)),
+                })
+            })
+            .clone()
+    }
+
+    fn grant_lock(&self, grant_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.grant_locks.lock().expect("grant locks mutex poisoned");
+        locks
+            .entry(grant_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn lock_file_shared(&self) -> Result<Option<FlockGuard>> {
+        self.flock_path
+            .as_deref()
+            .map(|p| FlockGuard::acquire(p, libc::LOCK_SH))
+            .transpose()
+    }
+
+    fn lock_file_exclusive(&self) -> Result<Option<FlockGuard>> {
+        self.flock_path
+            .as_deref()
+            .map(|p| FlockGuard::acquire(p, libc::LOCK_EX))
+            .transpose()
+    }
+}
+
+struct FlockGuard {
+    fd: OwnedFd,
+}
+
+impl FlockGuard {
+    fn acquire(path: &Path, op: libc::c_int) -> Result<Self> {
+        let cpath = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| FolderGrantError::InvalidPath("lock path contains NUL".to_string()))?;
+        let raw = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw < 0 {
+            return Err(FolderGrantError::Io(std::io::Error::last_os_error()));
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        loop {
+            if unsafe { libc::flock(fd.as_raw_fd(), op) } == 0 {
+                return Ok(Self { fd });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(FolderGrantError::Io(err));
+        }
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.fd.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 /// Durable SQLite-backed store + object-bound filesystem broker for `FILES-FOLDER-01`.
 #[derive(Clone)]
 pub struct FolderGrantStore {
     conn: Arc<Mutex<Connection>>,
     quotas: FolderQuotas,
     written_bytes: Arc<Mutex<HashMap<String, u64>>>,
-    /// Per-grant lock serializing final filesystem mutations (`mkdirat` + `renameat` / `unlinkat`)
-    /// with `revoke` so no mutation can cross publication after revocation commits.
-    grant_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    /// Store-wide fence serializing `revoke_for_installation` against in-flight publication boundaries.
-    installation_revoke_lock: Arc<RwLock<()>>,
+    /// Process-global + cross-process (`flock`) publication/revocation fence for this database.
+    fence: Arc<SharedDbFence>,
 }
 
 impl FolderGrantStore {
@@ -118,12 +222,13 @@ impl FolderGrantStore {
         let conn = Connection::open(db_path)?;
         store::configure_connection(&conn)?;
         store::init_schema(&conn)?;
+        let canonical_db = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+        let fence = SharedDbFence::for_db_path(canonical_db);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             quotas,
             written_bytes: Arc::new(Mutex::new(HashMap::new())),
-            grant_locks: Arc::new(Mutex::new(HashMap::new())),
-            installation_revoke_lock: Arc::new(RwLock::new(())),
+            fence,
         })
     }
 
@@ -135,17 +240,12 @@ impl FolderGrantStore {
             conn: Arc::new(Mutex::new(conn)),
             quotas: FolderQuotas::default(),
             written_bytes: Arc::new(Mutex::new(HashMap::new())),
-            grant_locks: Arc::new(Mutex::new(HashMap::new())),
-            installation_revoke_lock: Arc::new(RwLock::new(())),
+            fence: Arc::new(SharedDbFence::new_in_memory()),
         })
     }
 
     fn grant_lock(&self, grant_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.grant_locks.lock().expect("grant locks mutex poisoned");
-        locks
-            .entry(grant_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        self.fence.grant_lock(grant_id)
     }
 
     pub fn quotas(&self) -> FolderQuotas {
@@ -235,21 +335,30 @@ impl FolderGrantStore {
     }
 
     /// Marks a grant revoked in SQLite (idempotent if already revoked), serialized
-    /// against the grant's publication boundary so no mutation can publish after ack.
+    /// against the grant's publication boundary (across handles and processes) so no
+    /// mutation can publish after ack.
     pub fn revoke(&self, owner_id: &str, grant_id: &str) -> Result<FolderGrantRecord> {
+        let _inst_guard = self
+            .fence
+            .installation_revoke_lock
+            .read()
+            .expect("installation revoke lock poisoned");
         let grant_lock = self.grant_lock(grant_id);
         let _grant_guard = grant_lock.lock().expect("grant lock poisoned");
+        let _flock_guard = self.fence.lock_file_exclusive()?;
         let conn = self.conn.lock().expect("folder grant mutex poisoned");
         store::revoke(&conn, owner_id, grant_id)
     }
 
     /// Revokes all grants belonging to an installation (e.g. on uninstall or capability removal),
-    /// serialized against all active publication boundaries.
+    /// serialized against all active publication boundaries (across handles and processes).
     pub fn revoke_for_installation(&self, owner_id: &str, installation_id: &str) -> Result<usize> {
         let _inst_guard = self
+            .fence
             .installation_revoke_lock
             .write()
             .expect("installation revoke lock poisoned");
+        let _flock_guard = self.fence.lock_file_exclusive()?;
         let conn = self.conn.lock().expect("folder grant mutex poisoned");
         store::revoke_for_installation(&conn, owner_id, installation_id)
     }
@@ -393,6 +502,39 @@ impl FolderGrantStore {
         )
     }
 
+    /// Testable CAS variant exposing a hook right between base-hash pre-check and the final
+    /// atomic publication syscall (`linkat` / `RENAME_SWAP` / `RENAME_EXCHANGE`) to prove
+    /// concurrent native host edits inside the publication gap are detected and preserved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_file_if_base_matches_with_boundary_hook<F>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        bytes: &[u8],
+        expected_base_sha256: Option<[u8; 32]>,
+        inside_boundary_before_publish: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let expected = match expected_base_sha256 {
+            None => ExpectedBase::Absent,
+            Some(hash) => ExpectedBase::PresentHash(hash),
+        };
+        self.write_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            bytes,
+            expected,
+            || Ok(()),
+            inside_boundary_before_publish,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_file_internal<FPre, FBoundary>(
         &self,
@@ -442,14 +584,17 @@ impl FolderGrantStore {
             let mut staged = root.stage_file_write(rel_path, bytes)?;
             before_publish()?;
 
-            // Single ordered publication boundary: hold per-grant + installation fence across
-            // active check, root identity re-verification, mkdirat, CAS check, and renameat.
+            // Single ordered publication boundary: hold per-grant + installation + cross-process
+            // flock fence across active check, root identity re-verification, mkdirat, CAS check,
+            // and final atomic publication syscall.
             let _inst_guard = self
+                .fence
                 .installation_revoke_lock
                 .read()
                 .expect("installation revoke lock poisoned");
             let grant_lock = self.grant_lock(grant_id);
             let _grant_guard = grant_lock.lock().expect("grant lock poisoned");
+            let _flock_guard = self.fence.lock_file_shared()?;
 
             let fresh = self.require_active(owner_id, installation_id, grant_id)?;
             if fresh.access_mode != FolderAccessMode::ReadWrite {
@@ -521,6 +666,30 @@ impl FolderGrantStore {
         )
     }
 
+    /// Testable CAS removal variant exposing a hook right between base-hash pre-check and
+    /// atomic quarantine-rename to prove concurrent host edits are restored instead of deleted.
+    pub fn remove_file_if_base_matches_with_boundary_hook<F>(
+        &self,
+        owner_id: &str,
+        installation_id: &str,
+        grant_id: &str,
+        rel_path: &str,
+        expected_base_sha256: [u8; 32],
+        inside_boundary_before_unlink: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        self.remove_file_internal(
+            owner_id,
+            installation_id,
+            grant_id,
+            rel_path,
+            ExpectedBase::PresentHash(expected_base_sha256),
+            inside_boundary_before_unlink,
+        )
+    }
+
     /// Testable variant exposing a hook strictly INSIDE the serialized removal boundary
     /// right before `unlinkat` to prove revocation cannot commit/acknowledge concurrently.
     pub fn remove_file_with_boundary_hook<F>(
@@ -557,11 +726,13 @@ impl FolderGrantStore {
         F: FnOnce() -> Result<()>,
     {
         let _inst_guard = self
+            .fence
             .installation_revoke_lock
             .read()
             .expect("installation revoke lock poisoned");
         let grant_lock = self.grant_lock(grant_id);
         let _grant_guard = grant_lock.lock().expect("grant lock poisoned");
+        let _flock_guard = self.fence.lock_file_shared()?;
 
         let record = self.require_active(owner_id, installation_id, grant_id)?;
         if record.access_mode != FolderAccessMode::ReadWrite {

@@ -54,6 +54,11 @@ impl PreparedWorkspace {
         self.access_mode
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn staging_dir(&self) -> Option<&Path> {
+        self.macos_staging.as_ref().map(|s| s.staging_dir.as_path())
+    }
+
     /// Synchronizes changes from the macOS Seatbelt-confined private staging workspace
     /// back through the `folder_grants` broker's held-`dirfd` + verified-identity boundary.
     pub(super) fn sync_back_if_needed(

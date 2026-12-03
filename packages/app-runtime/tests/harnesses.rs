@@ -1006,3 +1006,430 @@ fn macos_sync_back_detects_concurrent_host_edit_and_preserves_staging_for_recove
         b"v2-host-kept-this"
     );
 }
+
+#[test]
+fn registered_parked_launch_cannot_exec_while_revocation_drains_second_pending_launch() {
+    let tmp = TempDir::new("double-parked-race");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("repo");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Double Parked Race".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, tmp.path().join("staging")).unwrap();
+
+    // Launcher 1: registers its ParkedHarness under the grant slot, drops the grant lock,
+    // and pauses in `post_register_hook` right before `release_parked_exec()`.
+    let gate1 = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate1_hook = Arc::clone(&gate1);
+    let sup1 = supervisor.clone();
+    let gid1 = grant.grant_id.clone();
+    let launcher1 = std::thread::spawn(move || {
+        sup1.launch_with_hooks(
+            HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-code".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(gid1),
+                requires_write: true,
+                app_data_dir: None,
+                program: sh_path(),
+                args: vec![
+                    "-c".to_string(),
+                    "echo MUST_NOT_EXEC_1 > ./sentinel-1.txt".to_string(),
+                ],
+                env: vec![],
+            },
+            || {},
+            move || {
+                let (lock, cv) = &*gate1_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv.wait(state).unwrap();
+                }
+            },
+        )
+    });
+
+    // Wait until Launcher 1 is registered and parked right before barrier release.
+    {
+        let (lock, cv) = &*gate1;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    // Launcher 2: pauses in `pre_exec_hook` while holding `pending_launches == 1`.
+    let gate2 = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate2_hook = Arc::clone(&gate2);
+    let sup2 = supervisor.clone();
+    let gid2 = grant.grant_id.clone();
+    let launcher2 = std::thread::spawn(move || {
+        sup2.launch_with_pre_exec_hook(
+            HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-code".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(gid2),
+                requires_write: true,
+                app_data_dir: None,
+                program: sh_path(),
+                args: vec![
+                    "-c".to_string(),
+                    "echo MUST_NOT_EXEC_2 > ./sentinel-2.txt".to_string(),
+                ],
+                env: vec![],
+            },
+            move || {
+                let (lock, cv) = &*gate2_hook;
+                let mut state = lock.lock().unwrap();
+                state.0 = true;
+                cv.notify_all();
+                while !state.1 {
+                    state = cv.wait(state).unwrap();
+                }
+            },
+        )
+    });
+
+    // Wait until Launcher 2 is parked in `pre_exec_hook`.
+    {
+        let (lock, cv) = &*gate2;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    // Start revoker: it commits durable revocation in SQLite, transitions to Revoking,
+    // immediately marks Launcher 1 revoked, and blocks waiting for Launcher 2 to drain!
+    let revoke_done = Arc::new(Mutex::new(false));
+    let revoke_done_t = Arc::clone(&revoke_done);
+    let sup_rev = supervisor.clone();
+    let gid_rev = grant.grant_id.clone();
+    let revoker = std::thread::spawn(move || {
+        let receipt = sup_rev.revoke_grant("owner-1", &gid_rev).unwrap();
+        *revoke_done_t.lock().unwrap() = true;
+        receipt
+    });
+
+    // Wait until durable revocation has committed in SQLite while revoker is still waiting on Launcher 2.
+    for _ in 0..50 {
+        let status = supervisor
+            .grants()
+            .get_record(&grant.grant_id)
+            .unwrap()
+            .status;
+        if status == chariox_app_runtime::folder_grants::FolderGrantStatus::Revoked {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        supervisor
+            .grants()
+            .get_record(&grant.grant_id)
+            .unwrap()
+            .status,
+        chariox_app_runtime::folder_grants::FolderGrantStatus::Revoked
+    );
+    assert!(
+        !*revoke_done.lock().unwrap(),
+        "revoker must still be draining Launcher 2's pending launch slot"
+    );
+
+    // NOW resume Launcher 1 while revoker is still blocked draining Launcher 2!
+    // Launcher 1 MUST fail with GrantRevoked and NEVER execute `execve`!
+    {
+        let (lock, cv) = &*gate1;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+    let err1 = launcher1.join().unwrap().unwrap_err();
+    assert!(
+        matches!(err1, HarnessError::GrantRevoked),
+        "Launcher 1 resumed during revocation drain must abort with GrantRevoked, got {err1:?}"
+    );
+    assert!(
+        !workspace.join("sentinel-1.txt").exists(),
+        "Launcher 1 must NEVER exec or write after durable revocation committed"
+    );
+
+    // Now release Launcher 2 and verify both launches are accounted as aborted before exec.
+    {
+        let (lock, cv) = &*gate2;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+    let err2 = launcher2.join().unwrap().unwrap_err();
+    assert!(
+        matches!(err2, HarnessError::GrantRevoked),
+        "Launcher 2 must abort with GrantRevoked, got {err2:?}"
+    );
+    let receipt = revoker.join().unwrap();
+    assert_eq!(receipt.aborted_launches, 2);
+    assert_eq!(receipt.terminated_runs, 0);
+    assert!(!workspace.join("sentinel-1.txt").exists());
+    assert!(!workspace.join("sentinel-2.txt").exists());
+}
+
+#[test]
+fn detached_setsid_double_fork_grandchild_holding_stdout_is_terminated_by_revocation_and_wait() {
+    let tmp = TempDir::new("setsid-double-fork");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("repo");
+    fs::create_dir_all(&workspace).unwrap();
+    let staging_root = tmp.path().join("staging");
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Detached Grandchild".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root.clone()).unwrap();
+
+    // Part 1 (Mode B live revocation): spawn a process that double-forks + calls `setsid()`
+    // so the grandchild gets a brand-new session/pgid and reparents away from the original
+    // parent, while keeping stdout FD 1 open and sleeping for 60s.
+    let perl_script = concat!(
+        "use POSIX qw(setsid); ",
+        "my $p = fork(); die unless defined $p; ",
+        "if ($p == 0) { ",
+        "  setsid(); ",
+        "  my $g = fork(); die unless defined $g; ",
+        "  if ($g == 0) { ",
+        "    open my $fh, '>', 'detached.pid' or die; ",
+        "    print $fh $$; close $fh; ",
+        "    exec '/bin/sleep', '60'; ",
+        "  } ",
+        "  exit 0; ",
+        "} ",
+        "sleep 60;"
+    );
+
+    let handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id.clone()),
+            requires_write: true,
+            app_data_dir: None,
+            program: PathBuf::from("/usr/bin/perl"),
+            args: vec!["-e".to_string(), perl_script.to_string()],
+            env: vec![],
+        })
+        .unwrap();
+
+    // Locate `detached.pid` inside the live workspace (Linux direct, macOS staging dir).
+    #[cfg(target_os = "macos")]
+    let pid_file = staging_root.join(&handle.run_id).join("detached.pid");
+    #[cfg(not(target_os = "macos"))]
+    let pid_file = workspace.join("detached.pid");
+
+    let mut detached_pid: Option<u32> = None;
+    for _ in 0..80 {
+        if let Ok(raw) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                detached_pid = Some(pid);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let detached_pid = detached_pid.expect("detached setsid grandchild must write its PID");
+    assert!(
+        process_exists(detached_pid),
+        "detached grandchild PID {detached_pid} should be alive before revocation"
+    );
+
+    let sup_waiter = supervisor.clone();
+    let run_id_waiter = handle.run_id.clone();
+    let waiter = std::thread::spawn(move || sup_waiter.wait_run(&run_id_waiter));
+    std::thread::sleep(Duration::from_millis(60));
+
+    let started = std::time::Instant::now();
+    let receipt = supervisor.revoke_grant("owner-1", &grant.grant_id).unwrap();
+    assert_eq!(receipt.terminated_runs, 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "revoke_grant took too long ({:?}) on detached grandchild holding stdout",
+        started.elapsed()
+    );
+    assert!(
+        !process_exists(handle.pid),
+        "root harness PID {} survived revocation",
+        handle.pid
+    );
+    assert!(
+        !process_exists(detached_pid),
+        "detached setsid/double-fork grandchild PID {detached_pid} survived revocation!"
+    );
+
+    let wait_out = waiter.join().unwrap().unwrap();
+    assert!(wait_out.terminated_by_revocation);
+
+    // Part 2 (Direct child exits immediately while leaving a `setsid()` + double-forked
+    // grandchild holding stdout open): `wait_run` MUST terminate the detached grandchild
+    // and return promptly without hanging on the inherited stdout pipe!
+    let app_data = tmp.path().join("app-data-detached");
+    fs::create_dir_all(&app_data).unwrap();
+    let perl_exit_script = concat!(
+        "use POSIX qw(setsid); ",
+        "my $p = fork(); die unless defined $p; ",
+        "if ($p == 0) { ",
+        "  setsid(); ",
+        "  my $g = fork(); die unless defined $g; ",
+        "  if ($g == 0) { ",
+        "    open my $fh, '>', 'orphan.pid' or die; ",
+        "    print $fh $$; close $fh; ",
+        "    exec '/bin/sleep', '60'; ",
+        "  } ",
+        "  exit 0; ",
+        "} ",
+        "select(undef, undef, undef, 0.15); ",
+        "print \"fast-exit\\n\"; ",
+        "exit 0;"
+    );
+
+    let start2 = std::time::Instant::now();
+    let handle2 = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-detached".to_string(),
+            scope: HarnessScope::AppData,
+            grant_id: None,
+            requires_write: false,
+            app_data_dir: Some(app_data.clone()),
+            program: PathBuf::from("/usr/bin/perl"),
+            args: vec!["-e".to_string(), perl_exit_script.to_string()],
+            env: vec![],
+        })
+        .unwrap();
+
+    let out2 = supervisor.wait_run(&handle2.run_id).unwrap();
+    assert!(
+        start2.elapsed() < Duration::from_secs(5),
+        "wait_run hung on detached setsid grandchild holding stdout ({:?})",
+        start2.elapsed()
+    );
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "fast-exit");
+    let orphan_pid: u32 = fs::read_to_string(app_data.join("orphan.pid"))
+        .expect("orphan grandchild wrote its PID")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !process_exists(orphan_pid),
+        "detached orphan PID {orphan_pid} survived wait_run!"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cancel_run_while_wait_run_owns_process_never_syncs_staged_edits() {
+    let tmp = TempDir::new("cancel-vs-wait-sync");
+    let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+    let workspace = tmp.path().join("notes");
+    let staging_root = tmp.path().join("staging");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("existing.txt"), b"original-host-content").unwrap();
+
+    let grant = grants
+        .create_grant(CreateFolderGrant {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            label: "Cancel Fence".to_string(),
+            root_path: workspace.clone(),
+            access_mode: FolderAccessMode::ReadWrite,
+        })
+        .unwrap();
+
+    let supervisor = HarnessSupervisor::new(grants, staging_root.clone()).unwrap();
+
+    // Harness writes edits inside its private staging directory, then stays alive waiting.
+    let handle = supervisor
+        .launch(HarnessRunRequest {
+            owner_id: "owner-1".to_string(),
+            installation_id: "inst-code".to_string(),
+            scope: HarnessScope::ApprovedFolders,
+            grant_id: Some(grant.grant_id),
+            requires_write: true,
+            app_data_dir: None,
+            program: sh_path(),
+            args: vec![
+                "-c".to_string(),
+                "printf 'staged-new' > ./staged-cancelled.txt && \
+                 printf 'staged-overwrite' > ./existing.txt && \
+                 exec sleep 30"
+                    .to_string(),
+            ],
+            env: vec![],
+        })
+        .unwrap();
+
+    // Wait until staged edits definitely exist in the run's staging directory.
+    let staged_new = staging_root
+        .join(&handle.run_id)
+        .join("staged-cancelled.txt");
+    for _ in 0..80 {
+        if staged_new.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        staged_new.exists(),
+        "harness must have written staged edits before wait_run + cancel_run"
+    );
+
+    // Start `wait_run` so it takes ownership of `process` and `workspace` (`WaitingForReap`).
+    let sup_waiter = supervisor.clone();
+    let run_id_waiter = handle.run_id.clone();
+    let waiter = std::thread::spawn(move || sup_waiter.wait_run(&run_id_waiter));
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Cancel the run while `wait_run` owns the child!
+    let cancel_out = supervisor.cancel_run(&handle.run_id).unwrap();
+    let wait_out = waiter.join().unwrap().unwrap();
+
+    assert!(
+        !cancel_out.workspace_synced,
+        "cancel_run must report workspace_synced == false"
+    );
+    assert!(
+        !wait_out.workspace_synced,
+        "wait_run must NEVER sync staged edits from a cancelled run"
+    );
+    assert!(
+        !workspace.join("staged-cancelled.txt").exists(),
+        "cancelled run's newly staged file must NOT be synced to host folder"
+    );
+    assert_eq!(
+        fs::read(workspace.join("existing.txt")).unwrap(),
+        b"original-host-content",
+        "cancelled run's staged overwrite must NOT be synced to host folder"
+    );
+    assert!(
+        !staging_root.join(&handle.run_id).exists(),
+        "cancelled run's staging directory must be cleaned up"
+    );
+}

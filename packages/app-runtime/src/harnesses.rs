@@ -232,7 +232,9 @@ struct ActiveRunState {
     owner_id: String,
     installation_id: String,
     grant_id: Option<String>,
+    slot: Option<Arc<GrantSlot>>,
     terminated_by_revocation: AtomicBool,
+    cancelled: AtomicBool,
     lifecycle: Mutex<RunLifecycle>,
     lifecycle_cv: Condvar,
 }
@@ -243,6 +245,7 @@ impl ActiveRunState {
         owner_id: String,
         installation_id: String,
         grant_id: Option<String>,
+        slot: Option<Arc<GrantSlot>>,
         parked: ParkedHarness,
         workspace: PreparedWorkspace,
     ) -> Self {
@@ -251,7 +254,9 @@ impl ActiveRunState {
             owner_id,
             installation_id,
             grant_id,
+            slot,
             terminated_by_revocation: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             lifecycle: Mutex::new(RunLifecycle::Parked { parked, workspace }),
             lifecycle_cv: Condvar::new(),
         }
@@ -262,6 +267,7 @@ impl ActiveRunState {
         owner_id: String,
         installation_id: String,
         grant_id: Option<String>,
+        slot: Option<Arc<GrantSlot>>,
         process: ManagedHarnessProcess,
         workspace: PreparedWorkspace,
     ) -> Self {
@@ -270,7 +276,9 @@ impl ActiveRunState {
             owner_id,
             installation_id,
             grant_id,
+            slot,
             terminated_by_revocation: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             lifecycle: Mutex::new(RunLifecycle::Running { process, workspace }),
             lifecycle_cv: Condvar::new(),
         }
@@ -282,23 +290,46 @@ impl ActiveRunState {
         self.lifecycle_cv.notify_all();
     }
 
-    /// Transitions a registered `Parked` run to `Running` atomically under `self.lifecycle`,
-    /// or observes that revocation already aborted (or is aborting) it before `execve`.
+    /// Transitions a registered `Parked` run to `Running` serialized under BOTH the grant
+    /// slot lock (`slot.state`) and `self.lifecycle` so a parked harness can NEVER enter
+    /// `execve` after durable revocation commits (even while revocation is draining another
+    /// pending launch). Lock order is strictly `slot.state` -> `self.lifecycle`.
     fn release_parked_exec(&self) -> Result<u32> {
-        let mut lc = self.lifecycle.lock().expect("lifecycle lock poisoned");
         loop {
+            let mut slot_guard = self
+                .slot
+                .as_ref()
+                .map(|s| s.state.lock().expect("grant slot poisoned"));
+            let mut lc = self.lifecycle.lock().expect("lifecycle lock poisoned");
             match std::mem::replace(&mut *lc, RunLifecycle::Terminating) {
                 RunLifecycle::Parked { parked, workspace } => {
-                    if self.terminated_by_revocation.load(Ordering::SeqCst) {
+                    let slot_not_active = slot_guard
+                        .as_ref()
+                        .is_some_and(|g| g.lifecycle != GrantLifecycle::Active);
+                    let revoked =
+                        slot_not_active || self.terminated_by_revocation.load(Ordering::SeqCst);
+                    let cancelled = self.cancelled.load(Ordering::SeqCst);
+                    if revoked || cancelled {
+                        if revoked {
+                            self.terminated_by_revocation.store(true, Ordering::SeqCst);
+                            if let Some(g) = slot_guard.as_deref_mut() {
+                                g.aborted_launches = g.aborted_launches.saturating_add(1);
+                            }
+                        }
                         drop(lc);
+                        drop(slot_guard);
                         parked.abort_before_exec();
                         workspace.cleanup();
                         self.mark_reaped();
-                        return Err(HarnessError::GrantRevoked);
+                        return Err(if revoked {
+                            HarnessError::GrantRevoked
+                        } else {
+                            HarnessError::RunNotFound
+                        });
                     }
-                    // Hold `self.lifecycle` across barrier release so revocation cannot slip
-                    // between `Parked` and `Running`; `release_exec` only writes 1 byte and
-                    // joins the short-lived spawn thread.
+                    // Hold both `slot.state` and `self.lifecycle` across barrier release so
+                    // durable revocation cannot commit until the process is `Running` and
+                    // immediately terminable by revocation.
                     match parked.release_exec() {
                         Ok(managed) => {
                             let pid = managed.pid();
@@ -311,6 +342,7 @@ impl ActiveRunState {
                         }
                         Err(err) => {
                             drop(lc);
+                            drop(slot_guard);
                             workspace.cleanup();
                             self.mark_reaped();
                             return Err(err);
@@ -319,7 +351,11 @@ impl ActiveRunState {
                 }
                 RunLifecycle::Terminating => {
                     *lc = RunLifecycle::Terminating;
+                    // Drop `slot.state` before sleeping on `lifecycle_cv` to avoid holding
+                    // the grant slot lock across teardown waits.
+                    drop(slot_guard);
                     lc = self.lifecycle_cv.wait(lc).expect("lifecycle lock poisoned");
+                    drop(lc);
                 }
                 RunLifecycle::Reaped => {
                     *lc = RunLifecycle::Reaped;
@@ -338,11 +374,13 @@ impl ActiveRunState {
     /// Deterministically aborts a parked launch before `execve` OR terminates a running
     /// harness and its entire descendant tree, waiting until completely reaped.
     fn force_terminate_and_await_reap(&self, by_revocation: bool) -> TeardownOutcome {
+        let mut lc = self.lifecycle.lock().expect("lifecycle lock poisoned");
         if by_revocation {
             self.terminated_by_revocation.store(true, Ordering::SeqCst);
+        } else {
+            self.cancelled.store(true, Ordering::SeqCst);
         }
 
-        let mut lc = self.lifecycle.lock().expect("lifecycle lock poisoned");
         loop {
             match std::mem::replace(&mut *lc, RunLifecycle::Terminating) {
                 RunLifecycle::Parked { parked, workspace } => {
@@ -486,6 +524,7 @@ impl HarnessSupervisor {
                     req.owner_id,
                     req.installation_id,
                     None,
+                    None,
                     managed,
                     workspace,
                 ));
@@ -580,6 +619,7 @@ impl HarnessSupervisor {
                         req.owner_id.clone(),
                         req.installation_id.clone(),
                         Some(grant_id.clone()),
+                        Some(Arc::clone(&slot)),
                         parked,
                         workspace,
                     ));
@@ -598,7 +638,8 @@ impl HarnessSupervisor {
                 // barrier release (revocation owns `ParkedHarness` and aborts it cleanly).
                 post_register_hook();
 
-                // Step 5: Release pre-`exec` barrier atomically under `run_state.lifecycle`.
+                // Step 5: Release pre-`exec` barrier serialized under BOTH `slot.state` and
+                // `run_state.lifecycle` so revocation can never commit before `execve` completes.
                 let pid = match run_state.release_parked_exec() {
                     Ok(pid) => pid,
                     Err(err) => {
@@ -618,8 +659,9 @@ impl HarnessSupervisor {
     }
 
     /// Waits for a running harness to finish, syncs macOS staging workspace changes back
-    /// through the verified `FolderGrantStore` broker (if `ReadWrite`), and cleans up staging
-    /// (preserving staging for recovery if `SyncBackConflict` is detected).
+    /// through the verified `FolderGrantStore` broker (if `ReadWrite` and neither revoked
+    /// nor cancelled), and cleans up staging (preserving staging for recovery if
+    /// `SyncBackConflict` is detected).
     pub fn wait_run(&self, run_id: &str) -> Result<HarnessRunOutput> {
         let run_state = self
             .runs
@@ -646,8 +688,16 @@ impl HarnessSupervisor {
         };
 
         let proc_out = process.wait_output()?;
-        let revoked = run_state.terminated_by_revocation.load(Ordering::SeqCst);
-        let sync_result = if !revoked {
+        // Fence cancellation and revocation under `run_state.lifecycle` before deciding
+        // whether to publish macOS staging changes back to the host folder.
+        let (revoked, cancelled) = {
+            let _lc = run_state.lifecycle.lock().expect("lifecycle lock poisoned");
+            (
+                run_state.terminated_by_revocation.load(Ordering::SeqCst),
+                run_state.cancelled.load(Ordering::SeqCst),
+            )
+        };
+        let sync_result = if !revoked && !cancelled {
             if let Some(grant_id) = &run_state.grant_id {
                 workspace.sync_back_if_needed(
                     &self.grants,
@@ -684,7 +734,8 @@ impl HarnessSupervisor {
     }
 
     /// Terminates a single running harness and its entire descendant tree (`SIGTERM` -> `SIGKILL`
-    /// + `waitpid`), discards any unsynced staging changes, and cleans up staging.
+    /// and `waitpid`), fences against sync-back publication even when `wait_run` already owns
+    /// the child, discards any unsynced staging changes, and cleans up staging.
     pub fn cancel_run(&self, run_id: &str) -> Result<HarnessRunOutput> {
         let run_state = self
             .runs
@@ -696,6 +747,10 @@ impl HarnessSupervisor {
 
         let owned = {
             let mut lc = run_state.lifecycle.lock().expect("lifecycle lock poisoned");
+            // Record cancellation under `run_state.lifecycle` BEFORE terminating so a
+            // concurrent `wait_run` waiter is guaranteed to observe `cancelled == true`
+            // and never sync staged edits back to the host folder.
+            run_state.cancelled.store(true, Ordering::SeqCst);
             match std::mem::replace(&mut *lc, RunLifecycle::Terminating) {
                 RunLifecycle::Running { process, workspace } => Some((process, workspace)),
                 other => {
@@ -739,10 +794,12 @@ impl HarnessSupervisor {
     ///    the in-memory slot lifecycle (so unauthorized/failed revocations never disable an active grant).
     /// 2. If another authorized revocation is already in progress (`Revoking`), waits until
     ///    teardown completes (`Revoked`) before acknowledging.
-    /// 3. Aborts and waits for every pending launch at the pre-`exec` barrier (`pending_launches == 0`).
-    /// 4. Aborts any registered-but-parked launch before `execve` AND terminates (`SIGTERM` -> `SIGKILL`)
+    /// 3. Transitions to `Revoking` and immediately marks every already-registered run as
+    ///    revoked BEFORE waiting for pending launches to drain (so parked runs cannot enter `exec`).
+    /// 4. Aborts and waits for every pending launch at the pre-`exec` barrier (`pending_launches == 0`).
+    /// 5. Aborts any registered-but-parked launch before `execve` AND terminates (`SIGTERM` -> `SIGKILL`)
     ///    and reaps every active harness and its entire execution domain (all descendants).
-    /// 5. Transitions the grant to `Revoked` and only then acknowledges revocation.
+    /// 6. Transitions the grant to `Revoked` and only then acknowledges revocation.
     pub fn revoke_grant(&self, owner_id: &str, grant_id: &str) -> Result<RevocationReceipt> {
         let slot = self.slot_for(grant_id);
         let run_ids_to_kill: Vec<String>;
@@ -776,6 +833,18 @@ impl HarnessSupervisor {
             }
 
             guard.lifecycle = GrantLifecycle::Revoking;
+            // Immediately flag every already-registered run BEFORE dropping `slot.state`
+            // to wait on `pending_launches`, preventing any parked run from entering `execve`.
+            {
+                let runs = self.runs.lock().expect("runs lock poisoned");
+                for run_id in &guard.active_run_ids {
+                    if let Some(run_state) = runs.get(run_id) {
+                        run_state
+                            .terminated_by_revocation
+                            .store(true, Ordering::SeqCst);
+                    }
+                }
+            }
             slot.changed.notify_all();
 
             // Wait for every in-flight pre-`exec` launch slot to observe `Revoking`, abort before
