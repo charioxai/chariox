@@ -1010,24 +1010,91 @@ async fn a_reload_after_a_commands_result_ends_its_pending_run_before_reaping_it
     );
 }
 
-/// The command prints its shell's PID, waits for `go`, leaves a job and
-/// prints its PID, waits for `go2`, and exits.
-#[cfg(target_os = "linux")]
+/// The command prints its shell's PID, waits for `go`, leaves a job (on
+/// macOS in a group of its own) and prints its PID, waits for `go2`, and
+/// exits.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn leaving_a_job_on_cue(go: &Path, go2: &Path) -> String {
+    let job = if cfg!(target_os = "macos") {
+        "/usr/bin/perl -e 'setpgrp(0, 0); sleep 307'"
+    } else {
+        "sleep 307"
+    };
     format!(
-        "echo $$; while [ ! -e '{}' ]; do sleep 0.05; done; sleep 307 & echo $!; \
+        "echo $$; while [ ! -e '{}' ]; do sleep 0.05; done; {job} & echo $!; \
          while [ ! -e '{}' ]; do sleep 0.05; done; exit 0",
         go.display(),
         go2.display()
     )
 }
 
+/// Reads the command `id` (`leaving_a_job_on_cue`) until its result. Its run
+/// cannot be read from before `go` (the sampler reads the run's members: it
+/// cannot see the job either), and on Linux the job sleeps where no signal
+/// is taken: no end gets past it. Returns the leader, the job and the call
+/// that makes the run readable and the job endable again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn result_with_the_job_held(
+    service: &RoomExecService,
+    id: &str,
+    go: &Path,
+    go2: &Path,
+) -> (u32, Option<u32>, impl FnOnce()) {
+    let mut run = None;
+    let pids = pids_until_result(service, id, |line, pid| match line {
+        0 => {
+            let leader = leader_of(pid);
+            run = Some((leader, run_unreadable(leader)));
+            std::fs::write(go, b"").unwrap();
+        }
+        1 => {
+            #[cfg(target_os = "linux")]
+            crate::runtime::process_resources::Run::withhold_kill_for_test(pid, true);
+            std::fs::write(go2, b"").unwrap();
+        }
+        _ => {}
+    })
+    .await;
+    let (leader, readable) = run.expect("the command printed its PID");
+    let job = pids.get(1).copied();
+    let release = move || {
+        readable();
+        #[cfg(target_os = "linux")]
+        if let Some(job) = job {
+            crate::runtime::process_resources::Run::withhold_kill_for_test(job, false);
+        }
+    };
+    (leader, job, release)
+}
+
+/// A table the watch cannot use stops it on its next tick. The job sleeps on
+/// past any one-off cleanup attempt that might follow (a second).
+#[cfg(target_os = "linux")]
+async fn stop_the_watch(leader: u32) {
+    crate::runtime::process_resources::table_fails_for_test(leader, Some(libc::EINVAL));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    crate::runtime::process_resources::table_fails_for_test(leader, None);
+}
+
+/// The kernel's maintenance passes (`step_pending_ends`), until `leader` is
+/// reaped (bounded); whether it is.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn maintenance_reaps(leader: u32) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !unreaped_and_reaped(leader).1 && std::time::Instant::now() < deadline {
+        tokio::task::spawn_blocking(crate::runtime::process_resources::step_pending_ends)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    unreaped_and_reaped(leader).1
+}
+
 /// The run's watch stops on a sampling error while the run's end is
-/// pending (the job sleeps where no signal is taken, and the run's members
-/// cannot be read, so the sampler never saw it). Once the job can be ended,
-/// the next Stop of the command's owner ends it and reaps the leader.
-/// Linux only: on macOS the sampler finds the job by its marker, and a
-/// watch stopped by a sampling error ends what it found.
+/// pending. Once the job can be ended, the next Stop of the command's owner
+/// ends it and reaps the leader. Linux only: on macOS the sampler finds the
+/// job by its marker, and a watch stopped by a sampling error ends what it
+/// found.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_pending_end_whose_watch_stopped_still_ends_with_the_next_stop() {
@@ -1035,39 +1102,11 @@ async fn a_pending_end_whose_watch_stopped_still_ends_with_the_next_stop() {
     let (go, go2) = (directory.path().join("go"), directory.path().join("go2"));
     let service = RoomExecService::default();
     let id = open(&service, &leaving_a_job_on_cue(&go, &go2));
-    let mut run = None;
-    let pids = pids_until_result(&service, &id, |line, pid| match line {
-        0 => {
-            let leader = leader_of(pid);
-            // The sampler reads the run's members: it cannot see the job
-            // either.
-            run = Some((leader, run_unreadable(leader)));
-            std::fs::write(&go, b"").unwrap();
-        }
-        1 => {
-            crate::runtime::process_resources::Run::withhold_kill_for_test(pid, true);
-            std::fs::write(&go2, b"").unwrap();
-        }
-        _ => {}
-    })
-    .await;
-    let (leader, readable) = run.expect("the command printed its PID");
-    let job = pids.get(1).copied();
+    let (leader, job, release) = result_with_the_job_held(&service, &id, &go, &go2).await;
     let pending = unreaped_and_reaped(leader).0;
-    // A table the watch cannot use stops it on its next tick. The job sleeps
-    // on past any one-off cleanup attempt that might follow (a second).
-    crate::runtime::process_resources::table_fails_for_test(leader, Some(libc::EINVAL));
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    crate::runtime::process_resources::table_fails_for_test(leader, None);
+    stop_the_watch(leader).await;
     let kept = unreaped_and_reaped(leader).0;
-    readable();
-    if let Some(job) = job {
-        crate::runtime::process_resources::Run::withhold_kill_for_test(job, false);
-    }
-    // With the watch gone nothing ends the job before the Stop: three of
-    // the watch's ticks pass first.
-    tokio::time::sleep(Duration::from_millis(750)).await;
-    let ran_until_stop = job.is_some_and(|job| crate::test_support::process_alive(job as i32));
+    release();
     let owner = crate::runtime::process_resources::SessionProcessOwner::Terminal(id.clone());
     tokio::task::spawn_blocking(move || {
         crate::runtime::process_resources::stop_released(Some("room"), Some(&owner));
@@ -1082,14 +1121,53 @@ async fn a_pending_end_whose_watch_stopped_still_ends_with_the_next_stop() {
         kept,
         "the leader was reaped with its run's end pending once its watch stopped"
     );
-    assert!(
-        ran_until_stop,
-        "the job ended before the Stop: the stopped watch still ended it"
-    );
     assert!(!job_ran, "a job the command left outlived the next Stop");
     assert!(
         reaped,
         "the next Stop did not reap the leader once its end was over"
+    );
+}
+
+/// The command's owner is deleted while its run's end is pending and its
+/// watch has stopped, and the run still cannot be read: the teardown
+/// returns with the end not over. Once the run can be read, the kernel's
+/// maintenance passes alone end the job and reap the leader: no Stop and no
+/// kernel-wide cleanup follows. On macOS the watch stays (one stopped by a
+/// sampling error ends what it found itself).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_pending_end_outlives_its_deleted_owner_and_stopped_watch_and_ends_once_its_run_can_be_read(
+) {
+    let directory = crate::test_support::TestWorktree::new("exec-end-pending-owner-deleted");
+    let (go, go2) = (directory.path().join("go"), directory.path().join("go2"));
+    let service = RoomExecService::default();
+    let id = open(&service, &leaving_a_job_on_cue(&go, &go2));
+    let (leader, job, release) = result_with_the_job_held(&service, &id, &go, &go2).await;
+    #[cfg(target_os = "linux")]
+    stop_the_watch(leader).await;
+    let owner = crate::runtime::process_resources::SessionProcessOwner::Terminal(id.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::runtime::process_resources::end_owner(Some("room"), Some(&owner));
+    })
+    .await
+    .unwrap();
+    let kept = unreaped_and_reaped(leader).0;
+    let outlived_teardown = job.is_some_and(|job| crate::test_support::process_alive(job as i32));
+    release();
+    let reaped = maintenance_reaps(leader).await;
+    let job_ran = job_ran(job);
+    assert!(job.is_some(), "the command printed no job");
+    assert!(
+        kept && outlived_teardown,
+        "the owner's teardown was over before the run could be read"
+    );
+    assert!(
+        !job_ran,
+        "a job the deleted owner's command left outlived the maintenance passes"
+    );
+    assert!(
+        reaped,
+        "the maintenance passes did not reap the leader once its end was over"
     );
 }
 

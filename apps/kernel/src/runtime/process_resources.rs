@@ -441,7 +441,8 @@ impl Run {
 
     /// As `ProcessDomain::finish_end_later`, for a run no watch follows (a
     /// job whose leader exited during a hot reload), listed under `owner`
-    /// of `session_id`: Stop, a hot reload and the stop deadline end it.
+    /// of `session_id`. The previous program started it, before any end of
+    /// an owner this one records.
     pub(crate) fn finish_end_later(
         &self,
         session_id: &str,
@@ -455,6 +456,7 @@ impl Run {
                 opened_by: None,
             }),
             watch: None,
+            started: 0,
         }
     }
 
@@ -1636,16 +1638,18 @@ pub(crate) struct EndHandover {
     listing: Option<projection::Listing>,
     /// The run's watch, which takes the end one step further on its ticks.
     watch: Option<mpsc::Sender<WatchCommand>>,
+    /// When the workload started, for its owner's end (`control::owner_ended`).
+    started: u64,
 }
 
 impl EndHandover {
     /// Registers the run with its unreaped `leader` and the leader's owner:
     /// `reap` reaps the leader once it has exited and answers whether it is
     /// reaped (or can no longer be). The run stays registered until its end
-    /// is over and its leader reaped, whether or not a watch is left to take
-    /// it further: Stop and a hot reload end it from the registry
-    /// (`stop_released`, `end_pending`), and on macOS the stop deadline
-    /// still finds its group.
+    /// is over and its leader reaped, whatever is left of its watch or its
+    /// owner: the kernel's maintenance pass takes it one step further on
+    /// each pass (`step_pending_ends`), Stop ends it, and on macOS the stop
+    /// deadline still finds its group.
     pub(crate) fn give(self, leader: u32, reap: Box<dyn FnMut() -> bool + Send>) {
         let pending = Arc::new(PendingEnd {
             leader,
@@ -1655,7 +1659,26 @@ impl EndHandover {
                 reap,
             }),
         });
-        pending_ends().push(pending.clone());
+        let owner_ended = {
+            // As `ProcessDomain::release`: under the registry lock, so an
+            // owner's end either finds the run registered or is found here.
+            let _registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+            pending_ends().push(pending.clone());
+            pending.listing.as_ref().is_some_and(|listing| {
+                control::owner_ended(
+                    self.started,
+                    &listing.session_id,
+                    &listing.owner,
+                    listing.opened_by.as_deref(),
+                )
+            })
+        };
+        if owner_ended {
+            // Its owner is gone already: its whole end, as the owner's
+            // teardown asks it of every run it finds.
+            pending.request_whole_end();
+            pending.step();
+        }
         if let Some(watch) = self.watch {
             // A watch already gone leaves it to the registry.
             let _ = watch.send(WatchCommand::FinishEnd(pending));
@@ -1679,10 +1702,18 @@ pub(super) struct PendingEnd {
 }
 
 impl PendingEnd {
-    /// One step of the end, on a tick of the run's watch; whether it is over
-    /// and the leader reaped.
+    /// One step of the end, on a tick of the run's watch or a maintenance
+    /// pass; whether it is over and the leader reaped.
     fn step(self: &Arc<Self>) -> bool {
         self.settle(Leftover::settled)
+    }
+
+    fn request_whole_end(&self) {
+        self.end
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run
+            .request_end(EndKind::Whole);
     }
 
     /// The run's whole end, waited for as `Run::end` waits, and the
@@ -1704,7 +1735,9 @@ impl PendingEnd {
 }
 
 /// Stop: ends the pending runs whose listing `select` names (none: a run
-/// whose owner is not known ends with a Stop of every owner).
+/// whose owner is not known ends with a Stop of every owner). A run whose
+/// end is still not over stays registered with its whole end asked, and
+/// the maintenance pass takes it further (`step_pending_ends`).
 fn end_pending_of(select: impl Fn(Option<&projection::Listing>) -> bool) {
     let chosen: Vec<_> = pending_ends()
         .iter()
@@ -1713,6 +1746,16 @@ fn end_pending_of(select: impl Fn(Option<&projection::Listing>) -> bool) {
         .collect();
     for pending in chosen {
         pending.end_now();
+    }
+}
+
+/// The kernel's maintenance pass (`pump_transport_runtime`): every pending
+/// run's end one bounded step further, whether or not its watch or its
+/// owner is still there, until the end is over and the leader reaped.
+pub(crate) fn step_pending_ends() {
+    let pending: Vec<_> = pending_ends().clone();
+    for pending in pending {
+        pending.step();
     }
 }
 
@@ -1799,6 +1842,7 @@ impl ProcessDomain {
             run,
             listing,
             watch: Some(self.stop.clone()),
+            started: self.started,
         })
     }
 
