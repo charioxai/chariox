@@ -201,6 +201,11 @@ impl DurableKernelStateStore {
         Ok(outcome)
     }
 
+    /// Asks the finished-task publisher for another read, as a committed step does.
+    pub(crate) fn reread_finished_tasks(&self) {
+        self.agent_lifecycle_committed.notify_one();
+    }
+
     /// Returns after the next committed lifecycle step, or at once if one committed since the
     /// last return.
     pub(crate) async fn agent_lifecycle_commit(&self) {

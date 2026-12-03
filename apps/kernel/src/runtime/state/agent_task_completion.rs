@@ -238,9 +238,7 @@ impl KernelRuntimeState {
         terminal: Option<Operation>,
     ) -> Result<bool, DaemonError> {
         // Taken before the claim commits: the publisher that commit wakes finds it in hand.
-        let telling = self
-            .task_work
-            .hold(&format!("{TELL_PARENT}{}", task.task_id));
+        let telling = self.hold_telling(task);
         let delivery = PublicationDelivery {
             failure: failure.cloned(),
             public_answer: public_answer.cloned(),
@@ -266,13 +264,22 @@ impl KernelRuntimeState {
     /// claim kept. Nothing while another path tells it: that path ends telling it, or lets go of
     /// the telling and a later pass of the publisher resumes it.
     async fn resume_task_publication(&self, task: &AgentTaskExecution) -> Result<(), DaemonError> {
-        let Some(telling) = self
-            .task_work
-            .hold(&format!("{TELL_PARENT}{}", task.task_id))
-        else {
+        let Some(telling) = self.hold_telling(task) else {
             return Ok(());
         };
         self.tell_claimed(task, telling).await.map(drop)
+    }
+
+    /// The hold on telling the parent of `task`; none while another path tells it.
+    fn hold_telling(&self, task: &AgentTaskExecution) -> Option<Telling> {
+        Some(Telling {
+            hold: Some(
+                self.task_work
+                    .hold(&format!("{TELL_PARENT}{}", task.task_id))?,
+            ),
+            store: self.owned.durable_state_store.clone(),
+            ended: false,
+        })
     }
 
     /// Under the hold on telling the task's parent, tells it what the claim still has to tell,
@@ -280,18 +287,42 @@ impl KernelRuntimeState {
     async fn tell_claimed(
         &self,
         task: &AgentTaskExecution,
-        _telling: super::task_work_flight::TaskWorkClaim,
+        mut telling: Telling,
     ) -> Result<bool, DaemonError> {
-        let Some(delivery) = self
-            .owned
-            .durable_state_store
-            .agent_task_publication_pending(task)?
-        else {
-            return Ok(false);
-        };
-        self.announce_claimed_child_finished(task, &delivery)
-            .await?;
-        Ok(true)
+        let told = async {
+            let Some(delivery) = self
+                .owned
+                .durable_state_store
+                .agent_task_publication_pending(task)?
+            else {
+                return Ok(false);
+            };
+            self.announce_claimed_child_finished(task, &delivery)
+                .await?;
+            Ok::<_, DaemonError>(true)
+        }
+        .await;
+        telling.ended = true;
+        told
+    }
+}
+
+/// The hold on telling one task's parent. Let go of before its telling ended (its caller was
+/// cut short, as a deadline's cleanup is by its time limit), it wakes the finished-task
+/// publisher, which tells the claim again without waiting for another committed step.
+struct Telling {
+    hold: Option<super::task_work_flight::TaskWorkClaim>,
+    store: crate::durable_state::DurableKernelStateStore,
+    ended: bool,
+}
+
+impl Drop for Telling {
+    fn drop(&mut self) {
+        // Let go of first, so the publisher's resume finds the telling free.
+        drop(self.hold.take());
+        if !self.ended {
+            self.store.reread_finished_tasks();
+        }
     }
 }
 

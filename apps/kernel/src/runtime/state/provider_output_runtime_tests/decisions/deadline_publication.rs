@@ -80,7 +80,7 @@ fn told(t: &Tree, task: &AgentTaskExecution) -> usize {
 
 /// The deadline's cleanup is cut short (as its time limit does) while the decision `p` held
 /// moves up to `g`, after the task's publication was claimed. The publisher tells `g` of the
-/// task from the claim, once, even across the deadline's own retry.
+/// task from the claim, once, with no later ledger step to wake it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deadline_cut_short_while_a_decision_moves_up_still_tells_the_parent_once() {
     let (t, task, g_run) = deadline_over_a_held_decision("deadline-cut-short").await;
@@ -106,11 +106,6 @@ async fn a_deadline_cut_short_while_a_decision_moves_up_still_tells_the_parent_o
     }
     assert_eq!(told(&t, &task), 0, "cut short before g was told");
     drop(lane);
-    // The deadline's next tick retries its cleanup.
-    let _ = t
-        .runtime
-        .tick_agent_deadlines(crate::session::unix_epoch_ms())
-        .await;
     let reached = tokio::time::timeout(Duration::from_secs(10), async {
         while told(&t, &task) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
