@@ -33,5 +33,7 @@ mod lease_fresh_dir_after_restart;
 mod lease_hot_reload;
 #[cfg(unix)]
 mod lease_hot_reload_pending;
+#[cfg(unix)]
+mod lease_hot_reload_unclaimed;
 mod machine_rebind;
 mod skills_stale_lease;

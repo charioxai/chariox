@@ -917,6 +917,13 @@ pub(crate) fn claim_leased_run(
     Some(run_id)
 }
 
+/// The lease went: the run reserved for its agent is no one's.
+pub(crate) fn release_reserved_leased_run(session_id: &str, agent_id: &str) {
+    lock(&LEASED_RUNS).retain(|_, run| {
+        run.session_id() != session_id || run.agent_instance_id() != Some(agent_id)
+    });
+}
+
 /// New runs must not take a handed-over run's id.
 pub(crate) fn is_handed_over_run(run_id: &str) -> bool {
     lock(&RECEIVED_PROVIDERS).iter().any(|p| p.run_id == run_id)

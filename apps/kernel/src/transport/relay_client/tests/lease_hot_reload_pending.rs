@@ -9,7 +9,7 @@ use crate::terminal::TerminalOutputKind;
 use crate::transport::relay_peer::{RelayPeerEvent, RemoteGitTurnContext};
 use std::time::Instant;
 
-fn worker_config(remote_lease_capacity: Option<usize>) -> DaemonConfig {
+pub(super) fn worker_config(remote_lease_capacity: Option<usize>) -> DaemonConfig {
     let mut config = DaemonConfig::for_tests();
     config.daemon_id = "lease-reload-pending-worker".into();
     config.accept_remote_leases = true;
@@ -21,7 +21,11 @@ fn leased_agent(app: &mut DaemonApp, home_agent_id: &str) -> LeasedAgent {
     leased_agent_on(app, home_agent_id, "managed-dev-stub")
 }
 
-fn leased_agent_on(app: &mut DaemonApp, home_agent_id: &str, provider: &str) -> LeasedAgent {
+pub(super) fn leased_agent_on(
+    app: &mut DaemonApp,
+    home_agent_id: &str,
+    provider: &str,
+) -> LeasedAgent {
     let lease = RemoteLeaseRuntime::new(app)
         .create_execution_lease(
             "home-kernel",
@@ -54,7 +58,7 @@ fn home_turn(home_agent_id: &str, home_prompt_id: &str) -> RemoteGitTurnContext 
     }
 }
 
-fn submit(
+pub(super) fn submit(
     app: &mut DaemonApp,
     leased: &LeasedAgent,
     prompt: &str,
@@ -77,7 +81,7 @@ fn submit(
 
 /// The worker stops under a prepared hot reload. `kept_runs` are runs whose provider process the
 /// swap keeps (a Codex or Claude turn goes on); the stub provider keeps none itself.
-fn stop_for_hot_reload(
+pub(super) fn stop_for_hot_reload(
     app: &mut DaemonApp,
     kept_runs: &[String],
 ) -> (
@@ -99,7 +103,7 @@ fn stop_for_hot_reload(
 }
 
 /// The next program starts from the handover, with the same state directory.
-fn next_program(
+pub(super) fn next_program(
     config: &DaemonConfig,
     (prepared, kept): (
         crate::hot_reload::PreparedForTests,
