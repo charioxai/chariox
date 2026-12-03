@@ -805,7 +805,11 @@ async fn leased_delivery_receipt_is_admitted_while_the_home_turn_is_dispatching(
         .prompt_state_owner
         .active_prompt_for_agent(&session, &context.home_agent_id)
         .unwrap();
-    assert_eq!(prompt.status(), crate::session::PromptStatus::Dispatching);
+    // The worker has not acknowledged the submit: home still holds the turn as dispatching.
+    assert_eq!(
+        prompt.durable_delivery_phase(),
+        Some(crate::session::DurablePromptDeliveryPhase::Dispatching)
+    );
     let agent = runtime
         .owned
         .agent_store
