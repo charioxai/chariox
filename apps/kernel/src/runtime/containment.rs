@@ -438,14 +438,22 @@ mod macos {
 
         /// The run the previous program handed over (`hand_over`): the exec
         /// kept its leader this program's unreaped child, so its group's and
-        /// session's IDs still name it.
+        /// session's IDs still name it. A leader whose start was never read
+        /// is taken only while it still is that child: the previous program
+        /// may have reaped it after the handover was written, and its PID may
+        /// name another process since. Without it, only the noted members
+        /// are signalled, never a group by its ID.
         pub(crate) fn adopt(handover: GroupHandover) -> Self {
             let group = Self(Arc::new(Mutex::new(State {
                 leader: handover.start.map(|start| Leader {
                     pid: handover.leader,
                     start,
                 }),
-                unread: handover.start.is_none().then_some(handover.leader),
+                unread: handover
+                    .start
+                    .is_none()
+                    .then_some(handover.leader)
+                    .filter(|leader| unreaped_child(*leader)),
                 members: handover.members,
             })));
             GROUPS
@@ -581,6 +589,27 @@ mod macos {
             })
             .copied()
             .collect()
+    }
+
+    /// Whether `pid` is a child of this process that is not reaped yet,
+    /// running or exited: then its PID names no other process. Never reaps.
+    fn unreaped_child(pid: u32) -> bool {
+        let Ok(pid) = libc::id_t::try_from(pid) else {
+            return false;
+        };
+        loop {
+            // SAFETY: siginfo_t is plain data the kernel fills; WNOWAIT leaves
+            // an exited child unreaped.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            if unsafe { libc::waitid(libc::P_PID, pid, &mut info, options) } == 0 {
+                return true;
+            }
+            // ECHILD: no child of this process (any more).
+            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return false;
+            }
+        }
     }
 
     /// Continues what a selection that chose nothing stopped.
@@ -850,7 +879,8 @@ mod tests;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
     use super::macos::{
-        process, RunGroup, CENSUS_FAILS, LEADER_READS_FAIL, MEMBER_READS_FAIL, RECORD_READ_FAILS,
+        process, GroupHandover, RunGroup, CENSUS_FAILS, LEADER_READS_FAIL, MEMBER_READS_FAIL,
+        RECORD_READ_FAILS,
     };
     use crate::runtime::process_resources::{EndKind, EndPoll, Run};
     use std::io::BufRead;
@@ -1316,6 +1346,52 @@ mod macos_tests {
         assert!(kept, "a member that could not be read was signalled");
         assert_eq!(later, EndPoll::Ended, "a later step did not end the job");
         assert!(ended, "a later step left the job running");
+    }
+
+    /// A hot reload's handover names a leader whose start could not be read.
+    /// The previous program reaped it after the handover was written, and
+    /// its PID now names another process that leads its own group, no child
+    /// of this one. The next program adopts the run without that leader: its
+    /// whole end and its reap signal nothing.
+    #[test]
+    fn a_handed_over_leader_reaped_before_the_exec_never_signals_its_pids_new_owner() {
+        let mut launcher = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "/usr/bin/perl -e 'setpgrp(0, 0); $|=1; print \"$$\\n\"; sleep 301' &",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(launcher.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        launcher.wait().unwrap();
+        let other: u32 = line.trim().parse().unwrap();
+        let leads = process(other).is_ok_and(|found| found.group == other);
+        let handover: GroupHandover = serde_json::from_value(
+            serde_json::json!({"leader": other, "start": null, "members": {}}),
+        )
+        .unwrap();
+        let run = RunGroup::adopt(handover);
+        let ended = run.end();
+        let may_reap = run.before_reap(false);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let untouched = running(other);
+        drop(run);
+        end_own(other);
+        assert!(leads, "the PID's new owner leads no group of its own");
+        assert!(
+            untouched,
+            "the next program signalled the group of a handed-over PID it does not hold"
+        );
+        assert!(
+            ended && may_reap,
+            "a run whose handed-over leader is gone did not end"
+        );
     }
 
     /// A leader whose first read fails at its start is read again on the
