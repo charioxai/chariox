@@ -298,7 +298,10 @@ as `{ entityId: "__chariox_forms__", baseRevision: generation, draft: { forms } 
     Restore with `target.checked = entry.checked`.
   - `kind: "select-multiple"` — `{ name, index, kind: "select-multiple", values }`:
     array of selected option values (including `[]` when all defaults are deselected).
-    Restore by setting each option's `selected` from `entry.values`.
+    Restore by setting each option's `selected` from `entry.values` membership; this
+    automatic fallback therefore requires unique option values, and authors with
+    duplicate option values should register a custom `beforeUpdate` draft recording
+    stable option IDs or indices.
   - `kind: "select-one"` — `{ name, index, kind: "select-one", value, selectedIndex }`:
     single-select state with both `value` and integer `selectedIndex`. Restorers must
     handle `kind: "select-one"` explicitly and restore via `selectedIndex` first:
