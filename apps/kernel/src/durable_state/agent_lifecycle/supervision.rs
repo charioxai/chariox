@@ -145,24 +145,39 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             Ok(Outcome::Saved)
         }
-        Operation::WorkerResultReturned {
+        Operation::WorkerResultsReturned {
             room,
             parent,
-            task,
-            task_room,
+            returned,
+            handled,
+            now,
         } => {
-            tx.execute(
-                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success)
-                 VALUES(?1,?2,?3,1) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
-                params![room, format!("worker-result-returned:{task}"), parent],
-            )
-            .map_err(sql)?;
-            tx.execute(
-                "UPDATE agent_source_occurrences SET success=1,public_answer=NULL
-                 WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published' AND success=0",
-                params![task_room, publication_source(&task)],
-            )
-            .map_err(sql)?;
+            for sequence in handled {
+                super::delivery::apply(
+                    tx,
+                    Operation::Ack {
+                        room: room.clone(),
+                        agent: parent.clone(),
+                        sequence,
+                        handled: true,
+                        now,
+                    },
+                )?;
+            }
+            for ReturnedWorkerTask { task, task_room } in returned {
+                tx.execute(
+                    "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success)
+                     VALUES(?1,?2,?3,1) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                    params![room, format!("worker-result-returned:{task}"), parent],
+                )
+                .map_err(sql)?;
+                tx.execute(
+                    "UPDATE agent_source_occurrences SET success=1,public_answer=NULL
+                     WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published' AND success=0",
+                    params![task_room, publication_source(&task)],
+                )
+                .map_err(sql)?;
+            }
             Ok(Outcome::Saved)
         }
         Operation::ClaimTaskPublication {

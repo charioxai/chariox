@@ -10,6 +10,8 @@
 //! drops one acknowledgement: the next write of that kind commits, the caller is
 //! told it failed (as when the reply is lost after the commit), and the file is
 //! removed, so the retry meets the committed delivery. `drop-ack.log` records it.
+//! While `worker-receipt-fail` names a worker task, a write that records the
+//! return of that worker's end to its blocking call fails before commit.
 //! Without the variable nothing changes.
 use super::Operation;
 use std::path::PathBuf;
@@ -67,6 +69,15 @@ impl AgentFaults {
             return false;
         };
         std::fs::read_to_string(dir.join("drop-ack")).is_ok_and(|text| text.trim() == kind)
+    }
+    /// The `worker-receipt-fail` file names a worker task this write records as returned.
+    pub(super) fn fails_worker_receipt(&self, operation: &Operation) -> bool {
+        let (Some(dir), Operation::WorkerResultsReturned { returned, .. }) = (&self.dir, operation)
+        else {
+            return false;
+        };
+        std::fs::read_to_string(dir.join("worker-receipt-fail"))
+            .is_ok_and(|text| returned.iter().any(|worker| worker.task == text.trim()))
     }
     /// After the commit: the fault fires once, so the retry meets the committed write.
     pub(super) fn ack_dropped(&self, operation_kind: &str) {

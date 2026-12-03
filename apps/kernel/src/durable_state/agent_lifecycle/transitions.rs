@@ -870,7 +870,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
         | Operation::StartFailed { .. }
         | Operation::Ack { .. }) => super::delivery::apply(tx, op),
         op @ (Operation::Progress { .. }
-        | Operation::WorkerResultReturned { .. }
+        | Operation::WorkerResultsReturned { .. }
         | Operation::ClaimTaskPublication { .. }
         | Operation::TaskPublished { .. }
         | Operation::SourceOutcome { .. }

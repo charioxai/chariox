@@ -105,7 +105,7 @@ pub use types::{
 mod wake_receipts;
 pub(crate) use types::{
     unresolved_source_outcome, CancelInitiator, InboxEvent, Operation, Outcome,
-    PublicationDelivery, Registration, UndeliveredDelegateEnd, WakeEnd,
+    PublicationDelivery, Registration, ReturnedWorkerTask, UndeliveredDelegateEnd, WakeEnd,
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -341,19 +341,28 @@ impl DurableKernelStateStore {
             )
             .map_err(sql)
     }
-    /// A blocking waiter took the result. Its receipt is independent of whether the parent's
+    /// A blocking call returned the ends of `returned` to `parent` in one aggregate; `handled`
+    /// are the inbox events of those ends. Every receipt is independent of whether the parent's
     /// delegate source was bound before the worker finished.
-    pub(crate) fn record_agent_worker_result_returned(
+    pub(crate) fn record_agent_worker_results_returned<'a>(
         &self,
         room: &str,
         parent: &str,
-        task: &AgentTaskExecution,
+        returned: impl IntoIterator<Item = &'a AgentTaskExecution>,
+        handled: Vec<u64>,
     ) -> Result<(), DaemonError> {
-        self.agent_lifecycle(Operation::WorkerResultReturned {
+        self.agent_lifecycle(Operation::WorkerResultsReturned {
             room: room.into(),
             parent: parent.into(),
-            task: task.task_id.clone(),
-            task_room: task.room_id.clone(),
+            returned: returned
+                .into_iter()
+                .map(|task| ReturnedWorkerTask {
+                    task: task.task_id.clone(),
+                    task_room: task.room_id.clone(),
+                })
+                .collect(),
+            handled,
+            now: crate::session::unix_epoch_ms(),
         })?;
         Ok(())
     }
@@ -1339,11 +1348,16 @@ pub(super) fn execute(
             .wants_ack_dropped(&request.operation)
             .then(|| faults::delivery_kind(&request.operation))
             .flatten();
+        let receipt_fails = faults.fails_worker_receipt(&request.operation);
         let value = apply(&tx, request.operation)?;
         let applied = std::time::Instant::now();
         if faults.writer_fails() {
             drop(tx);
             return Err(error("agent lifecycle write failed (CHARIOX_AGENT_FAULT_DIR/writer-fail); nothing was committed"));
+        }
+        if receipt_fails {
+            drop(tx);
+            return Err(error("worker receipt write failed (CHARIOX_AGENT_FAULT_DIR/worker-receipt-fail); nothing was committed"));
         }
         let committed = tx.commit();
         if let Some((key, action)) = trace {

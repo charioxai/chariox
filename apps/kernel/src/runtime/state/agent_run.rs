@@ -105,35 +105,32 @@ impl KernelRuntimeState {
         self.owned.agent_run_waiters.abandon(worker, end)
     }
 
-    /// The call handed this worker's end to its caller in place of an inbox event, so the caller's
-    /// delegate obligation is met: handle the end's source event as `chariox.events.ack` would.
-    pub(crate) fn settle_delivered_worker(
+    /// The call returns these worker ends to its caller in its aggregate, in place of inbox
+    /// events, so the caller's delegate obligations are met: one step records every receipt
+    /// and handles the ends' source events as `chariox.events.ack` would. Until it commits,
+    /// each end stays pending, to be told again if the aggregate never reaches the caller.
+    pub(crate) fn settle_returned_workers<'a>(
         &self,
         room: &str,
         caller: &str,
-        end: &WorkerEnd,
+        ends: impl IntoIterator<Item = &'a WorkerEnd>,
     ) -> Result<(), DaemonError> {
         let store = &self.owned.durable_state_store;
-        let mut ends = Vec::new();
+        let tasks = ends.into_iter().map(|end| &end.task).collect::<Vec<_>>();
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let mut handled = Vec::new();
         store.scan_agent_inbox(room, caller, 0, None, |event| {
             if event.is_source_outcome()
-                && event.reports_source(&end.task.task_id)
+                && tasks.iter().any(|task| event.reports_source(&task.task_id))
                 && event.state != "handled"
             {
-                ends.push(event.sequence);
+                handled.push(event.sequence);
             }
             std::ops::ControlFlow::Continue(())
         })?;
-        for sequence in ends {
-            store.agent_lifecycle(Operation::Ack {
-                room: room.into(),
-                agent: caller.into(),
-                sequence,
-                handled: true,
-                now: crate::session::unix_epoch_ms(),
-            })?;
-        }
-        store.record_agent_worker_result_returned(room, caller, &end.task)
+        store.record_agent_worker_results_returned(room, caller, tasks, handled)
     }
 
     /// One worker of a finished call: its status and, for a worker that finished, its answer.

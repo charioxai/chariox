@@ -210,6 +210,12 @@ pub(crate) struct PublicationDelivery {
     pub(crate) failure: Option<crate::provider::TurnOutcome>,
     pub(crate) public_answer: Option<serde_json::Value>,
 }
+/// A worker task whose end a blocking call returned, and the Room of its claimed publication.
+#[derive(Debug, Clone)]
+pub(crate) struct ReturnedWorkerTask {
+    pub(crate) task: String,
+    pub(crate) task_room: String,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InboxEvent {
     pub sequence: u64,
@@ -711,13 +717,16 @@ pub(crate) enum Operation {
         room: String,
         source: String,
     },
-    /// A blocking call returned a worker's end to its caller. The worker task's claimed
-    /// publication, left pending when the call took the end, is marked told in the same step.
-    WorkerResultReturned {
+    /// A blocking call returned its aggregate to its caller: the one receipt of every worker end
+    /// in it. Each worker's receipt, its claimed publication (left pending while the call held
+    /// the end) and the inbox events of those ends (`handled`) commit in one step, so a stop or
+    /// a failure before it leaves every end to be told.
+    WorkerResultsReturned {
         room: String,
         parent: String,
-        task: String,
-        task_room: String,
+        returned: Vec<ReturnedWorkerTask>,
+        handled: Vec<u64>,
+        now: u64,
     },
     /// A path publishing a finished task claims the telling of its parent; the first claim stays.
     /// The claim keeps what the parent is told until it reached the parent (`TaskPublished`),
