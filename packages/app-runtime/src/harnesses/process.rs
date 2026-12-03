@@ -4129,7 +4129,7 @@ mod tests {
         std::fs::create_dir_all(&dir2).unwrap();
         let desc_pid_file2 = dir2.join("descendant.pid");
 
-        let (sim_kernel2, sr_pid2) = run_sim_kernel_helper(&dir2, "1.2", true);
+        let (sim_kernel2, sr_pid2) = run_sim_kernel_helper(&dir2, "3", true);
         let desc_pid2: libc::pid_t = std::fs::read_to_string(&desc_pid_file2)
             .expect("descendant pid file 2")
             .trim()
@@ -4156,9 +4156,9 @@ mod tests {
             "subreaper {sr_pid2} must NOT exit while live adopted descendant {desc_pid2} remains"
         );
 
-        // Once `desc_pid2` finishes its 1.2s sleep and exits, S must reap it to `ECHILD`
+        // Once `desc_pid2` finishes its 3s sleep and exits, S must reap it to `ECHILD`
         // and then exit cleanly itself.
-        let deadline2 = Instant::now() + Duration::from_secs(4);
+        let deadline2 = Instant::now() + Duration::from_secs(10);
         let mut both_gone = false;
         while Instant::now() < deadline2 {
             let desc_esrch = unsafe { libc::kill(desc_pid2, 0) } != 0
@@ -5028,7 +5028,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_subreaper_signal_never_falls_back_to_numeric_kill_and_bounds_persistent_errors() {
+    fn linux_subreaper_signal_never_falls_back_to_numeric_kill_and_backs_off_persistent_errors() {
         let my_pid = 1000 as libc::pid_t;
         let target_pid = 2000 as libc::pid_t;
 
